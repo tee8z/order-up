@@ -172,10 +172,15 @@ fn render_orders_board(
         .iter()
         .filter(|r| r.status == "active")
         .collect();
+    let awaiting: Vec<_> = overview
+        .runs
+        .iter()
+        .filter(|r| r.status == "pr_open")
+        .collect();
     let mut recent: Vec<&OrderRunSummary> = overview
         .runs
         .iter()
-        .filter(|r| r.status != "needs_call" && r.status != "active")
+        .filter(|r| !matches!(r.status.as_str(), "needs_call" | "active" | "pr_open"))
         .collect();
     recent.sort_by(|a, b| b.updated.cmp(&a.updated));
     recent.truncate(12);
@@ -211,10 +216,18 @@ fn render_orders_board(
         .any(|r| Tone::from_state(&r.stage) == Tone::Stopped);
     let recent_all_cancelled = !recent.is_empty() && recent.iter().all(|r| r.stage == "cancelled");
 
-    let builder_value = if board.waiting_count > 0 {
+    let unknown = board
+        .remote
+        .as_ref()
+        .is_some_and(|remote| remote.coverage != order_up_core::builder::Coverage::Fresh);
+    let builder_value = if unknown {
+        "Unknown".to_owned()
+    } else if board.waiting_count > 0 {
         format!("{}+{}", board.running_count, board.waiting_count)
     } else if board.running_count > 0 {
         format!("{} running", board.running_count)
+    } else if board.coding_count > 0 {
+        format!("{} coding", board.coding_count)
     } else {
         "Open".to_owned()
     };
@@ -251,7 +264,9 @@ fn render_orders_board(
         StatItem {
             label: "Builder floor",
             value: builder_value,
-            sub: Some(if !board.stale.is_empty() {
+            sub: Some(if unknown {
+                "Waiting for a fresh worker observation".to_owned()
+            } else if !board.stale.is_empty() {
                 format!(
                     "{} verifying · {} queued · {} stale",
                     board.running_count,
@@ -330,6 +345,15 @@ fn render_orders_board(
                 }
             }
 
+            @if !awaiting.is_empty() {
+                details {
+                    summary { "Runs awaiting PR review (" (awaiting.len()) ")" }
+                    @for run in &awaiting {
+                        @let order_id = order_by_issue.get(run.identifier.as_str()).map(|o| o.id.as_str());
+                        (run_card(run, order_id, false, now, paseo_url, server_id))
+                    }
+                }
+            }
             div class="section-bar" {
                 h2 class="section-title" { "Open work orders (" (active_open_orders.len()) ")" }
                 a class="small" href="/flow" { "Inspect routes in Flow →" }

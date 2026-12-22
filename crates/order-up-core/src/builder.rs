@@ -46,6 +46,8 @@ pub struct RemoteBuilder {
     pub offset: usize,
     pub running: usize,
     pub coding: usize,
+    /// Running verification workers, excluding coding, review and landing.
+    pub gating: usize,
     pub provisioning: usize,
     pub queued: usize,
     pub degraded: usize,

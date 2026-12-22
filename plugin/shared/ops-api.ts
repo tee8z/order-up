@@ -434,6 +434,7 @@ export const fastRunsResult = z.object({
   observed_at: z.string().nullable().default(null),
   total_runs: z.number().int().default(0),
   active_runs: z.number().int().default(0),
+  open_pr_runs: z.number().int().nonnegative().optional(),
   runs: z.array(fastRunSummary).default([]),
 });
 export type FastRunsResult = z.infer<typeof fastRunsResult>;

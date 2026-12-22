@@ -29,13 +29,17 @@ pub struct OrderRunSummary {
 pub struct OrderRunsOverview {
     pub runs: Vec<OrderRunSummary>,
     pub active_count: usize,
+    #[serde(default)]
+    pub open_pr_count: usize,
     pub needs_call_count: usize,
     pub closed_count: usize,
 }
 
 impl OrderRunsOverview {
     pub fn classify_stage(stage: &str) -> &'static str {
-        if matches!(stage, "done" | "merged" | "closed" | "cancelled") {
+        if stage == "pr_open" {
+            "pr_open"
+        } else if matches!(stage, "done" | "merged" | "closed" | "cancelled") {
             match stage {
                 "done" => "done",
                 "merged" => "merged",

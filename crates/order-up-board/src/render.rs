@@ -67,8 +67,12 @@ fn fragment_with_options(board: &Board, link_runs: bool) -> Markup {
                 h1 { "Builder" }
                 p class="cap-note" { "Workers · " (format!("{:?}", remote.coverage)) " · Capacity · " (format!("{:?}", remote.capacity.coverage)) }
                 @if remote.observed_ms.is_some() || remote.observed > 0 {
+                    @if remote.coverage != order_up_core::builder::Coverage::Fresh {
+                        p class="queue-meta" { "Worker activity unknown" }
+                    } @else {
                     p class="queue-meta" { (remote.running) " running · " (remote.provisioning) " provisioning · " (remote.queued) " queued"
                         " · " (remote.observed) " observed · " (activity_label(remote.activity)) }
+                    }
                     @for group in remote.workers.chunk_by(|a,b| a.origin == b.origin && a.node_name == b.node_name && (a.state=="queued") == (b.state=="queued")) {
                         @let first = &group[0];
                         @let observed = first.origin == order_up_core::builder::Origin::Observed;

@@ -958,6 +958,7 @@ impl OrderUpReadDb {
             let workers = self.store.working_agents(snap.conn(), now_unix).await?;
             let latest = self.store.latest_run_per_issue(snap.conn()).await?;
             let mut active_count = 0usize;
+            let mut open_pr_count = 0usize;
             let mut needs_call_count = 0usize;
             let mut closed_count = 0usize;
             let mut runs = Vec::with_capacity(latest.len());
@@ -965,6 +966,7 @@ impl OrderUpReadDb {
                 let status = OrderRunsOverview::classify_stage(&run.stage);
                 match status {
                     "active" => active_count += 1,
+                    "pr_open" => open_pr_count += 1,
                     "needs_call" => needs_call_count += 1,
                     _ => closed_count += 1,
                 }
@@ -985,6 +987,7 @@ impl OrderUpReadDb {
             Ok(OrderRunsOverview {
                 runs,
                 active_count,
+                open_pr_count,
                 needs_call_count,
                 closed_count,
             })

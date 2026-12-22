@@ -224,3 +224,120 @@ async fn replacement_waits_for_merge_and_preserves_unrelated_attention() {
     }
     close_writer(h.writer).await;
 }
+
+#[tokio::test]
+async fn stopped_dismissal_is_guarded_and_preserves_history() {
+    let h = landing_harness("merge='review'", false).await;
+    for stage in [
+        "coding",
+        "pr_open",
+        "ready",
+        "needs_you",
+        "failed",
+        "interrupted",
+    ] {
+        let id = bound_run(&h, "engineering", 72, stage).await;
+        let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        let mut req = json!({"action":"dismiss_stopped","run_id":id,"attempt":row.attempt,"updated":row.updated});
+        if !order_up_core::workstreams::STALLED.contains(&stage) {
+            assert!(h.controller.handle_rpc(req).await.is_err());
+            continue;
+        }
+        req["attempt"] = json!(row.attempt + 1);
+        assert!(h.controller.handle_rpc(req.clone()).await.is_err());
+        req["attempt"] = json!(row.attempt);
+        h.controller.handle_rpc(req.clone()).await.unwrap();
+        assert!(h.controller.handle_rpc(req).await.is_err());
+        let snapshot =
+            h.db.read_handle()
+                .run_thread_snapshot(&id, 0)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(snapshot.stage, "closed");
+        assert!(snapshot.events.iter().any(|e| e.kind == "dismissed"));
+        let board = h.db.read_handle().stored_workstreams_board().await.unwrap();
+        assert!(!board.needs_you.iter().any(|item| item["runId"] == id));
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn github_hint_checks_actual_pr_and_replays_confirmed_replacements() {
+    let h = landing_harness("merge='review'", false).await;
+    let old = bound_run(&h, "engineering", 87, "needs_you").await;
+    let row = h.db.read_handle().run_by_id(&old).await.unwrap().unwrap();
+    let question =
+        h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+            question_id: None,
+            run_id: old.clone(),
+            attempt: row.attempt,
+            worker_agent_id: None,
+            prompt: "Still needed?".into(),
+        })
+        .await
+        .unwrap();
+    assert!(h.controller.handle_rpc(json!({"action":"dismiss_stopped","run_id":old,"attempt":row.attempt,"updated":row.updated})).await.is_err());
+    let active = bound_run(&h, "engineering", 87, "pr_open").await;
+    let hint = json!({"action":"github_pr_changed","repository":"example/demo","number":87,"state":"merged"});
+    *h.github.pr_state.lock().unwrap() = PullRequestState::Open;
+    assert_eq!(
+        h.controller.handle_rpc(hint.clone()).await.unwrap()["settled"],
+        0
+    );
+    *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
+    assert_eq!(
+        h.controller
+            .handle_rpc(json!({"action":"github_pr_changed","repository":"other/demo","number":87}))
+            .await
+            .unwrap()["settled"],
+        0
+    );
+    assert_eq!(
+        h.controller.handle_rpc(hint.clone()).await.unwrap()["settled"],
+        1
+    );
+    assert_eq!(h.controller.handle_rpc(hint).await.unwrap()["settled"], 0);
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id(&active)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "merged"
+    );
+    h.controller
+        .handle_rpc(json!({"action":"clear_resolved"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id(&old)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "needs_you"
+    );
+    h.db.answer_run_question(order_up_db::AnswerRunQuestionRequest {
+        run_id: old.clone(),
+        attempt: row.attempt,
+        question_id: question.question_id,
+        owner: "owner".into(),
+        answer: "Resolved by the merge.".into(),
+        reply_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.db.clear_resolved().await.unwrap(), 1);
+    assert_eq!(h.db.clear_resolved().await.unwrap(), 0);
+    let snapshot =
+        h.db.read_handle()
+            .run_thread_snapshot(&old, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(snapshot.superseded_by.as_ref(), Some(&active));
+    close_writer(h.writer).await;
+}

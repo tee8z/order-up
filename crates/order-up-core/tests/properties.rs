@@ -131,7 +131,7 @@ proptest! {
     #[test]
     fn classify_stage_is_total_and_bounded(stage in ".*") {
         let cls = OrderRunsOverview::classify_stage(&stage);
-        prop_assert!(matches!(cls, "done" | "merged" | "closed" | "cancelled" | "needs_call" | "active"));
+        prop_assert!(matches!(cls, "done" | "merged" | "closed" | "cancelled" | "needs_call" | "active" | "pr_open"));
     }
 
     #[test]

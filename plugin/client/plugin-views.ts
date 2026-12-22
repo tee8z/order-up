@@ -8,10 +8,24 @@ import type {
   BuilderPulse,
   BuilderSummary,
 } from "../shared/builder-board";
+import type { FastRunsResult } from "../shared/ops-api";
 import { normalizeHostAlias } from "../shared/host";
 import type { AndonSignal } from "./andon-view";
 import { signalSpec } from "./andon-view";
 import { activeTurn, signal as rowSignal, working, type Agent, type Row } from "./board-view";
+
+// Older controllers include open PRs and publication decisions in "active".
+// A newer controller sends global totals even when the response is paginated.
+export function managedRunActivity(data: FastRunsResult) {
+  const active = data.runs.filter(r => r.active && !["pr_open", "ready", "publication_attention"].includes(r.stage));
+  const awaiting = data.runs.filter(r => r.stage === "pr_open");
+  return {
+    active,
+    awaiting,
+    activeCount: data.open_pr_runs == null ? active.length : data.active_runs,
+    awaitingCount: data.open_pr_runs ?? awaiting.length,
+  };
+}
 
 export const ORDER_UP_TABS = ["Now", "Builder", "Evals", "Health", "Providers"] as const;
 export const ORDER_UP_TABS_WITH_FLEET = ["Now", "Builder", "Evals", "Health", "Providers", "Fleet"] as const;
@@ -72,6 +86,10 @@ export function orderUpRowLabel(
       details.push(`${pulse.gating} ${gatingWord}`);
     } else if (pulse.queued > 0) {
       details.push(`${pulse.blocked ? "⊘ " : ""}${pulse.queued} queued`);
+    } else if (pulse.provisioning) {
+      details.push(`${pulse.provisioning} provisioning`);
+    } else if (pulse.other) {
+      details.push(`${pulse.other} other running`);
     }
   }
   const alias = normalizeHostAlias(hostAlias);

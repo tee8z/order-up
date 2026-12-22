@@ -30,7 +30,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
   const hostInfo = useHostInfo(host.id);
   const board = useRpc(orderUpBoard);
   const shown = useQuery({queryKey:["order-up.board", host.id], queryFn:() => board({}),
-    refetchInterval:30000});
+    refetchInterval:15000});
   const builder = useBuilderLive(host.id);
   const candidateGroups = useAgents({
     hosts:[host.id],
@@ -38,8 +38,9 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
     groupBy:encodeAgentGroup,
   });
   const candidates = useMemo(() => decodeAgents(candidateGroups), [candidateGroups]);
+  const live = liveBoardData(shown);
   const count = sidebarAttentionCount({
-    board:liveBoardData(shown),
+    board:live,
     builder:builder.data,
     agents:candidates,
   });
@@ -54,7 +55,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
     : null;
   return <SidebarRow icon="LayoutDashboard"
     active={currentScreen?.screenId === "order-up"}
-    label={orderUpRowLabel(count, pulse, alias)}
+    label={orderUpRowLabel(count, pulse, alias) + (shown.isError || (shown.data && !live) || live?.pending || builder.isError || (builder.data && !pulse) ? " · Status unknown" : "")}
     onPress={() => openScreen({screenId:"order-up", params:{tab:targetTab, navSeq:String(Date.now())}})}/>;
 }
 

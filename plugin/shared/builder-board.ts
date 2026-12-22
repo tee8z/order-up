@@ -284,12 +284,15 @@ export type BuilderPulse = {
   queued: number;
   blocked: boolean;
   exclusive: boolean;
+  provisioning?: number;
+  other?: number;
 };
 
 // The board's coding bench also holds agents that stopped with an error or wait on
 // the owner. Those are not coding; the order up row counts them as "at the pass".
 export function builderPulse(summary: PulseSource | null | undefined): BuilderPulse | null {
   if (!summary || !summary.reachable) return null;
+  if (summary.remote && summary.remote.coverage !== "fresh") return null;
   const held = (summary.codingUnits ?? []).filter(
     (unit) => unit.signal === "stopped" || unit.signal === "decision",
   ).length;
@@ -299,6 +302,10 @@ export function builderPulse(summary: PulseSource | null | undefined): BuilderPu
     queued: summary.waiting,
     blocked: Boolean(summary.gateBlocked),
     exclusive: summary.layout?.mode === "exclusive",
+    ...(summary.remote ? {
+      provisioning: summary.remote.provisioning,
+      other: Math.max(0, summary.remote.running - summary.remote.coding - summary.running),
+    } : {}),
   };
 }
 
@@ -308,18 +315,20 @@ export function builderPulse(summary: PulseSource | null | undefined): BuilderPu
  * carries `⊘` so a stuck head-of-queue stands out at a glance.
  */
 export function builderPulseLabel(pulse: BuilderPulse): string {
-  if (pulse.coding + pulse.gating + pulse.queued === 0) return "idle";
+  if (pulse.coding + pulse.gating + pulse.queued + (pulse.provisioning ?? 0) + (pulse.other ?? 0) === 0) return "idle";
   const gatingWord = pulse.exclusive && pulse.gating > 0 ? "whole" : "gating";
   const parts = [`${pulse.coding} coding`, `${pulse.gating} ${gatingWord}`];
   if (pulse.queued > 0) {
     parts.push(`${pulse.blocked ? "⊘ " : ""}${pulse.queued} queued`);
   }
+  if (pulse.provisioning) parts.push(`${pulse.provisioning} provisioning`);
+  if (pulse.other) parts.push(`${pulse.other} other running`);
   return parts.join(" · ");
 }
 
 /** Spoken label for screen readers (avoids raw symbols like `⊘`). */
 export function builderPulseA11y(pulse: BuilderPulse): string {
-  if (pulse.coding + pulse.gating + pulse.queued === 0) return "Builder idle";
+  if (pulse.coding + pulse.gating + pulse.queued + (pulse.provisioning ?? 0) + (pulse.other ?? 0) === 0) return "Builder idle";
   const gatingPart =
     pulse.exclusive && pulse.gating > 0
       ? `${pulse.gating} whole builder`
@@ -328,6 +337,8 @@ export function builderPulseA11y(pulse: BuilderPulse): string {
   if (pulse.queued > 0) {
     parts.push(`${pulse.queued} queued${pulse.blocked ? ", blocked" : ""}`);
   }
+  if (pulse.provisioning) parts.push(`${pulse.provisioning} provisioning`);
+  if (pulse.other) parts.push(`${pulse.other} other running`);
   return `Builder: ${parts.join(", ")}`;
 }
 

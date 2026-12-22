@@ -2416,6 +2416,28 @@ impl ControllerStore {
             now,
         )
         .await?;
+        // Settle the latest matching dequeue in the same transaction as the
+        // run. Older attempts and any subsequent queue admission keep their history.
+        if matches!(req.terminal_stage.as_str(), "merged" | "closed") {
+            let merged = req.terminal_stage == "merged";
+            sqlx::query(
+                "UPDATE land_queue SET state=?, reason=?, updated_at=?
+                 WHERE id=(SELECT MAX(id) FROM land_queue WHERE pr_url=?)
+                   AND state='dequeued' AND updated_at<=?",
+            )
+            .bind(if merged { "merged" } else { "cancelled" })
+            .bind(if merged {
+                "Merged externally after dequeue."
+            } else {
+                "PR closed after dequeue."
+            })
+            .bind(format_utc_seconds(now))
+            .bind(&req.pr_url)
+            .bind(&req.finished_at)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        }
         if req.terminal_stage == "merged" {
             self.mark_run_consolidated_lessons_on_merge(
                 conn,

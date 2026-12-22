@@ -1301,6 +1301,9 @@ impl Controller {
             .db
             .recover_interrupted_runs(target_profiles)
             .await?;
+        if let Err(error) = self.deps.db.clear_resolved().await {
+            tracing::warn!(%error, "could not reconcile stopped attempts at startup");
+        }
         for run_id in &outcome.interrupted_run_ids {
             if let Ok(uuid) = Uuid::parse_str(run_id) {
                 let _ = self.deps.paseo.stop_run(uuid).await;
@@ -2149,7 +2152,7 @@ impl Controller {
             }
             due
         };
-        if should_refresh_board {
+        if should_refresh_board || report.prs_settled > 0 {
             if let Err(err) = self.refresh_workstreams_board(now).await {
                 tracing::warn!(
                     error = %err,
@@ -2251,6 +2254,9 @@ impl Controller {
                 .await
                 {
                     Ok(land_out) => {
+                        if land_out.merged > 0 {
+                            self.lock_tick_state().next_pr_watch = None;
+                        }
                         report.land_merged = land_out.merged;
                         report.land_dequeued = land_out.dequeued;
                     }
@@ -2318,14 +2324,19 @@ impl Controller {
                                 let deps_c = land_deps.clone();
                                 let reg_c = reg.clone();
                                 let rec_cancel = cancel.clone();
+                                let controller = self.clone();
                                 let handle = tokio::spawn(async move {
-                                    let _ = reconcile_dequeued_entries_with_throttle(
+                                    let changed = reconcile_dequeued_entries_with_throttle(
                                         &deps_c,
                                         &reg_c,
                                         rec_cancel,
                                         &mut throttle,
                                     )
                                     .await;
+                                    if changed.is_ok_and(|count| count > 0) {
+                                        controller.lock_tick_state().next_pr_watch = None;
+                                        controller.wake();
+                                    }
                                     throttle
                                 });
                                 st.land_dequeued_reconcile_task = Some(handle);
@@ -2366,10 +2377,15 @@ impl Controller {
                             let deps_c = land_deps.clone();
                             let reg_c = reg.clone();
                             let land_cancel = cancel.clone();
+                            let controller = self.clone();
                             let handle = tokio::spawn(async move {
-                                let _ =
+                                let changes =
                                     run_repository_land_work(&deps_c, &reg_c, work, land_cancel)
                                         .await;
+                                if changes.merged > 0 {
+                                    controller.lock_tick_state().next_pr_watch = None;
+                                    controller.wake();
+                                }
                             });
                             st.land_queue_tasks.insert(
                                 repo_key,
@@ -3490,6 +3506,41 @@ impl Controller {
             "mark_lessons_consolidated" => self.rpc_mark_lessons_consolidated(&request).await,
             "attach_session" => self.rpc_attach_session(&request).await,
             "reply_run_question" => self.rpc_reply_run_question(&request).await,
+            "github_pr_changed" => {
+                let repo = req_str(&request, "repository")?;
+                let number = request["number"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .context("Missing PR number")?;
+                let count = crate::pr_watch::reconcile_pr_event(
+                    &self.deps.db,
+                    self.deps.github.as_ref(),
+                    repo,
+                    number,
+                    self.deps.db.now(),
+                )
+                .await?;
+                if count > 0 {
+                    self.refresh_workstreams_board(self.deps.db.now()).await?;
+                }
+                Ok(json!({"settled": count}))
+            }
+            "dismiss_stopped" => {
+                let id = req_str(&request, "run_id")?;
+                let attempt = request["attempt"].as_i64().context("Missing attempt")?;
+                let updated = req_str(&request, "updated")?;
+                self.deps
+                    .db
+                    .dismiss_stopped(id.into(), attempt, updated.into())
+                    .await?;
+                Ok(json!({"message":"Dismissed. The attempt is still in history."}))
+            }
+            "clear_resolved" => {
+                let count = self.deps.db.clear_resolved().await?;
+                Ok(
+                    json!({"message":format!("Cleared {count} stopped runs with confirmed merges.")}),
+                )
+            }
             "cancel" => {
                 let run_id = req_str(&request, "run_id")?;
                 self.deps.db.request_cancel(run_id.to_owned()).await?;
@@ -3962,6 +4013,17 @@ impl Controller {
             "builder_watcher" => self.rpc_builder_watcher(&request).await,
             _ => bail!("Unknown inbox action: {action}"),
         };
+        if result.is_ok()
+            && matches!(
+                action,
+                "dismiss_stopped" | "clear_resolved" | "link_replacement" | "retry" | "cancel"
+            )
+        {
+            if let Err(error) = self.refresh_workstreams_board(self.deps.db.now()).await {
+                tracing::warn!(%error, "could not refresh workstreams after run action");
+                self.lock_tick_state().next_board_refresh = None;
+            }
+        }
         if result.is_ok()
             && matches!(
                 action,

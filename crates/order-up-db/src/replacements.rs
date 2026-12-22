@@ -1,4 +1,4 @@
-//! Only a confirmed merge can retire a stopped implementation run. Use the
+//! Automatic retirement requires a confirmed merge. Owners may also dismiss a stopped attempt. Use the
 //! existing closed/history stage and keep the reason and prior result in its thread.
 use crate::paseo_threads::{
     append_run_thread_event, pending_question_for_run, AppendRunThreadEventRequest,
@@ -133,7 +133,59 @@ async fn retire(
         .pr_url
         .as_deref()
         .ok_or_else(|| OrderUpError::Conflict("Merged replacement has no PR".into()))?;
-    let summary = format!("Superseded by {} ({url}).", new.identifier);
+    archive(
+        conn,
+        old,
+        "superseded",
+        format!("Superseded by {} ({url}).", new.identifier),
+        serde_json::json!({"replacement_run_id":new.id,"pr_url":url}),
+        now,
+    )
+    .await
+}
+
+/// Owner acknowledgement, never a request to cancel an executing process.
+pub(crate) async fn dismiss(
+    conn: &mut SqliteConnection,
+    id: &str,
+    attempt: i64,
+    updated: &str,
+    now: OffsetDateTime,
+) -> Result<()> {
+    let old = OrderUpReadStore
+        .run_by_id(conn, id)
+        .await?
+        .ok_or_else(|| OrderUpError::NotFound("Run missing".into()))?;
+    if old.attempt != attempt
+        || old.updated != updated
+        || !order_up_core::workstreams::STALLED.contains(&old.stage.as_str())
+        || pending_question_for_run(conn, id, attempt).await?.is_some()
+    {
+        return Err(OrderUpError::Conflict(
+            "Only an unchanged stopped attempt without a pending question can be dismissed. Refresh the board.".into()
+        ));
+    }
+    archive(
+        conn,
+        &old,
+        "dismissed",
+        "Stopped attempt dismissed by owner.".into(),
+        serde_json::json!({}),
+        now,
+    )
+    .await
+}
+
+async fn archive(
+    conn: &mut SqliteConnection,
+    old: &RunRow,
+    kind: &str,
+    summary: String,
+    mut payload: serde_json::Value,
+    now: OffsetDateTime,
+) -> Result<()> {
+    payload["previous_stage"] = serde_json::json!(old.stage);
+    payload["previous_summary"] = serde_json::json!(old.summary);
     sqlx::query("UPDATE runs SET stage='closed',summary=?,updated=? WHERE id=?")
         .bind(&summary)
         .bind(format_utc_seconds(now))
@@ -154,14 +206,12 @@ async fn retire(
         conn,
         &AppendRunThreadEventRequest {
             run_id: old.id.clone(),
-            event_id: format!("run:{}:att:{}:superseded", old.id, old.attempt),
+            event_id: format!("run:{}:att:{}:{kind}", old.id, old.attempt),
             attempt: old.attempt,
-            kind: "superseded".into(),
+            kind: kind.into(),
             stage: "closed".into(),
             summary,
-            payload_json: serde_json::json!({"replacement_run_id":new.id,"pr_url":url,
-            "previous_stage":old.stage,"previous_summary":old.summary})
-            .to_string(),
+            payload_json: payload.to_string(),
             record_in_history: false,
         },
         now,
@@ -170,15 +220,42 @@ async fn retire(
     Ok(())
 }
 
+/// Replay confirmed merge transitions after downtime or late conversation
+/// binding. Use the original merge stamp, never the time of this sweep.
+pub(crate) async fn clear_resolved(
+    conn: &mut SqliteConnection,
+    now: OffsetDateTime,
+) -> Result<usize> {
+    let merges: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT m.id,t.stamp FROM runs r
+         JOIN run_paseo_bindings a ON a.run_id=r.id
+         JOIN run_paseo_bindings b USING(owner,paseo_server_id,conversation_agent_id)
+         JOIN runs m ON m.id=b.run_id AND m.target_id=r.target_id
+         JOIN run_transitions t ON t.run_id=m.id AND t.attempt=m.attempt AND t.stage='merged'
+         WHERE r.stage IN ('needs_you','failed','interrupted') AND m.stage='merged'
+           AND r.updated<=t.stamp AND (r.pr_url=m.pr_url OR EXISTS (
+             SELECT 1 FROM run_thread_events e WHERE e.run_id=r.id AND e.attempt=r.attempt
+               AND e.kind='replacement_linked' AND json_extract(e.payload_json,'$.replacement_run_id')=m.id))",
+    ).fetch_all(&mut *conn).await.map_err(db_err)?;
+    let mut cleared = 0;
+    for (id, stamp) in merges {
+        if let Some(new) = OrderUpReadStore.run_by_id(conn, &id).await? {
+            cleared += settle(conn, &new, &stamp, now).await?;
+        }
+    }
+    Ok(cleared)
+}
+
 pub(crate) async fn settle(
     conn: &mut SqliteConnection,
     new: &RunRow,
     merged_at: &str,
     now: OffsetDateTime,
-) -> Result<()> {
+) -> Result<usize> {
     if !implementation(new) || new.pr_url.as_deref().is_none_or(str::is_empty) {
-        return Ok(());
+        return Ok(0);
     }
+    let mut cleared = 0;
     // A revision may stop after the original run opened the draft. Compare
     // against the merge time so both runs can converge when the watcher catches up.
     let ids: Vec<String> = sqlx::query_scalar(
@@ -205,8 +282,9 @@ pub(crate) async fn settle(
                     .is_none()
             {
                 retire(conn, &old, new, now).await?;
+                cleared += 1;
             }
         }
     }
-    Ok(())
+    Ok(cleared)
 }

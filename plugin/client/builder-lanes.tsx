@@ -29,14 +29,13 @@ import {
   type SpeculativeLaneRecord,
 } from "../shared/land-queue";
 import {
-  orderUpRuns,
   orderUpSchedule,
   scheduleAccess,
   type FastRunSummary,
   type FastRunsResult,
 } from "../shared/ops-api";
 import { signalSpec, type AndonSignal } from "./andon-view";
-import { buildWorkInMotion, formatObservedTime, type WorkInMotionRow } from "./plugin-views";
+import { buildWorkInMotion, managedRunActivity, formatObservedTime, type WorkInMotionRow } from "./plugin-views";
 import { formatProviderModel } from "./provider-format";
 import {
   BridgeBurner,
@@ -1414,7 +1413,7 @@ function ManagedRunsPanel({
   const kitchen = useRpc(kitchenRpc);
   const askSchedule = useRpc(orderUpSchedule);
   const cache = useQueryClient();
-  const [scope, setScope] = useState<"active" | "all">("all");
+  const [scope, setScope] = useState<"active" | "prs" | "all">("active");
   const [notice, setNotice] = useState("");
   const readFlow = useRpc(orderUpFlow);
   const targets = useQuery({
@@ -1448,11 +1447,13 @@ function ManagedRunsPanel({
     return null;
   }
   if (!runsData || !runsData.reachable) {
-    return null;
+    return <Text style={{ color:c.statusWarning }}>Managed run status unknown</Text>;
   }
 
-  const activeRuns = runsData.runs.filter((r) => r.active);
-  const shownRuns = scope === "active" ? activeRuns : runsData.runs;
+  const { active: activeRuns, awaiting, activeCount, awaitingCount } = managedRunActivity(runsData);
+  const shownRuns = scope === "active" ? activeRuns : scope === "prs" ? awaiting
+    : [...runsData.runs].sort((a, b) => b.updated.localeCompare(a.updated)).slice(0, 25);
+  const scopeCount = scope === "active" ? activeCount : scope === "prs" ? awaitingCount : shownRuns.length;
 
   const stageTone = (run: FastRunSummary): string => {
     if (run.stage === "failed" || run.stage === "interrupted") return c.statusDanger;
@@ -1490,13 +1491,14 @@ function ManagedRunsPanel({
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
           05 · <Text style={{ color: passBrassText(c) }}>ORDER UP</Text> · MANAGED RUNS (
-          {runsData.active_runs} active · {runsData.total_runs} total)
+          {activeCount} active · {runsData.total_runs} total)
         </Text>
         <View accessibilityRole="tablist" style={{ flexDirection: "row", alignItems: "center" }}>
           {(
             [
-              { id: "active", label: `Active (${activeRuns.length})` },
-              { id: "all", label: `Recent (${runsData.runs.length})` },
+              { id: "active", label: `Active (${activeCount})` },
+              { id: "prs", label: `Awaiting PR review (${awaitingCount})` },
+              { id: "all", label: `Recent (${Math.min(25, runsData.runs.length)})` },
             ] as const
           ).map((opt) => {
             const selected = scope === opt.id;
@@ -1577,14 +1579,17 @@ function ManagedRunsPanel({
         </Text>
       )}
 
-      {shownRuns.length === 0 ? (
+      {scopeCount > shownRuns.length && <Text style={{color:c.foregroundMuted}}>
+        Showing {shownRuns.length} of {scopeCount} runs
+      </Text>}
+      {shownRuns.length === 0 && scopeCount === 0 ? (
         <Text style={{ color: c.foregroundMuted, fontSize: 12.5 }}>
           {scope === "active"
             ? "No active controller-managed runs right now (ad-hoc Paseo coding sessions appear in 01 PREP above)."
-            : "No controller-managed runs recorded yet."}
+            : scope === "prs" ? "No runs awaiting PR review." : "No controller-managed runs recorded yet."}
         </Text>
       ) : (
-        shownRuns.slice(0, 15).map((run, idx) => {
+        shownRuns.map((run, idx) => {
           const tone = stageTone(run);
           const coder = formatProviderModel(run.coder_provider, run.coder_model);
           const reviewer = formatProviderModel(run.reviewer_provider, run.reviewer_model);
@@ -1821,7 +1826,7 @@ function ManagedRunsPanel({
                     </Text>
                   </Pressable>
                 )}
-                {canMutate && run.active && (
+                {canMutate && run.active && !["pr_open","publishing","publication_retry","publication_attention"].includes(run.stage) && (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityState={{ disabled: actionMutation.isPending }}
@@ -1864,10 +1869,13 @@ function LandQueuePanel({
   openUrl?: (url: string) => void;
   c: Colors;
 }) {
+  const [history, setHistory] = useState(false);
   if (!snapshot || !snapshot.reachable) return null;
-  const entries = visibleLandQueueEntries(snapshot);
+  const live = visibleLandQueueEntries(snapshot, 0);
+  const dequeued = snapshot.entries.filter(entry => entry.state === "dequeued");
+  const entries = history ? [...live, ...dequeued] : live;
   const activeLanes = snapshot.speculativeLanes.filter((l) => isSpeculativeLaneActive(l.state));
-  if (entries.length === 0 && activeLanes.length === 0) return null;
+  if (live.length === 0 && activeLanes.length === 0 && dequeued.length === 0) return null;
 
   const lanesByEntry = new Map<number, SpeculativeLaneRecord[]>();
   for (const lane of activeLanes) {
@@ -1890,8 +1898,6 @@ function LandQueuePanel({
     }
   };
 
-  const visibleDequeuedCount = entries.filter((entry) => entry.state === "dequeued").length;
-
   return (
     <View
       style={{
@@ -1899,7 +1905,7 @@ function LandQueuePanel({
         borderRadius: 12,
         padding: 12,
         borderWidth: 1,
-        borderColor: visibleDequeuedCount > 0 ? c.statusDanger : c.border,
+        borderColor: c.border,
         marginBottom: 16,
       }}
     >
@@ -1917,7 +1923,7 @@ function LandQueuePanel({
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
           <Text style={{ color: passBrassText(c) }}>THE PASS</Text> ·{" "}
-          {snapshot.activeCount > 0 ? `${snapshot.activeCount} ACTIVE` : "RECENT DEQUEUES"}
+          {`${snapshot.activeCount} ACTIVE`}
           {snapshot.activeSpeculativeLanes > 0
             ? ` · ${snapshot.activeSpeculativeLanes} SPECULATIVE`
             : ""}
@@ -1928,13 +1934,15 @@ function LandQueuePanel({
             snapshot.counts.merging > 0 ? `${snapshot.counts.merging} merging` : "",
             snapshot.counts.waitingChecks > 0 ? `${snapshot.counts.waitingChecks} waiting checks` : "",
             snapshot.counts.queued > 0 ? `${snapshot.counts.queued} queued` : "",
-            visibleDequeuedCount > 0 ? `${visibleDequeuedCount} dequeued` : "",
           ]
             .filter(Boolean)
             .join(" · ")}
         </Text>
       </View>
 
+      {dequeued.length > 0 && <PassButton
+        label={history ? "Hide dequeue history" : `Dequeue history (${dequeued.length})`}
+        variant="subtle" onPress={() => setHistory(!history)} c={c}/>}
       {entries.map((entry, idx) => {
         const tone = stateTone(entry);
         const repoShort = entry.repository.split("/").pop() ?? entry.repository;
@@ -2095,7 +2103,7 @@ function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilde
           `${value(capacity.used_cpu_millis)}/${value(capacity.quota_cpu_millis)} mCPU · ` +
           `${value(capacity.used_mem_mib)}/${value(capacity.quota_mem_mib)} MiB`}
       </Text>
-      {(first.observed_ms !== null || first.observed > 0) && (
+      {first.coverage !== "fresh" ? <Text style={{color:c.statusWarning}}>Worker activity unknown</Text> : (
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
           {first.running} running · {first.provisioning} provisioning · {first.queued} queued · {first.observed} observed{activityLabel(first.activity)}
         </Text>
@@ -2163,6 +2171,7 @@ function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilde
 
 export function BuilderLanes({
   hostId,
+  runsQuery,
   builder,
   isLoading,
   liveStream = false,
@@ -2176,6 +2185,7 @@ export function BuilderLanes({
   c,
 }: {
   hostId: string;
+  runsQuery: {data?: FastRunsResult; isLoading: boolean; isError: boolean};
   builder: BuilderSummary | undefined;
   isLoading: boolean;
   liveStream?: boolean;
@@ -2189,16 +2199,10 @@ export function BuilderLanes({
   c: Colors;
 }) {
   const askLandQueue = useRpc(orderUpLandQueue);
-  const askRuns = useRpc(orderUpRuns);
   const landQueueQuery = useQuery<LandQueueSnapshot>({
     queryKey: ["order-up.land-queue", hostId],
     queryFn: () => askLandQueue({ limit: 30 }),
     refetchInterval: 15000,
-  });
-  const runsQuery = useQuery<FastRunsResult>({
-    queryKey: ["order-up.runs", hostId],
-    queryFn: () => askRuns({ limit: 25 }),
-    refetchInterval: 20000,
   });
 
   if (isLoading && !builder) {
@@ -2249,13 +2253,13 @@ export function BuilderLanes({
     (r) => r.refiredFromGate && (Boolean(r.gateLabel) || r.queuePosition !== null),
   ).length;
   const refireHot = failedCount > 0 || refiredInCodingCount > 0 || refiredRetryingCount > 0;
-  const unknown = builder.remote && builder.remote.observed_ms === null;
+  const pulse = builderPulse(builder);
+  const unknown = !pulse;
   const shared = builder.layout?.mode === "shared" ? builder.layout : null;
   const exclusive = builder.layout?.mode === "exclusive" ? builder.layout : null;
   const remGb = shared ? Math.max(0, shared.limitGb - shared.usedGb) : 0;
   const remJobs = shared ? Math.max(0, shared.limitJobs - shared.usedJobs) : 0;
-  const pulse = builderPulse(builder);
-  const activeCoding = pulse ? pulse.coding : builder.coding;
+  const activeCoding = pulse?.coding ?? 0;
   const longestCodingMinutes = builder.codingUnits.reduce<number | null>(
     (max, u) => (u.minutes !== null && (max === null || u.minutes > max) ? u.minutes : max),
     null,
@@ -2347,7 +2351,7 @@ export function BuilderLanes({
               {unknown ? "—" : activeCoding === 0 ? "Idle" : `${activeCoding} coding`}
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
-              {unknown ? "No observation" : builder.errors > 0
+              {unknown ? "Activity unknown" : builder.errors > 0
                 ? `■ ${builder.errors} stopped`
                 : builder.attention > 0
                   ? `! ${builder.attention} at the pass`
@@ -2360,7 +2364,7 @@ export function BuilderLanes({
                         : null,
                     ]
                       .filter(Boolean)
-                      .join(" · ") || "no agents coding"}
+                      .join(" · ") || (activeCoding > 0 ? "Coding in progress" : "No agents coding")}
             </Text>
           </View>
 
@@ -2393,7 +2397,7 @@ export function BuilderLanes({
               {unknown ? "—" : builder.waiting === 0 ? "Clear" : `${builder.waiting} queued`}
             </Text>
             <Text style={{ color: builder.gateBlocked ? c.statusWarning : c.foregroundMuted, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
-              {unknown ? "No observation" : builder.waiting === 0
+              {unknown ? "Activity unknown" : builder.waiting === 0
                 ? "ready to admit"
                 : [
                     builder.queueOldestMinutes !== null
@@ -2481,7 +2485,7 @@ export function BuilderLanes({
               </View>
             )}
             <Text style={{ color: builder.gateBlocked ? c.statusWarning : c.foregroundMuted, fontSize: 12, marginTop: 3 }} numberOfLines={1}>
-              {builder.remote ? (unknown ? "No observation" : `${builder.remote.provisioning} provisioning`) : shared
+              {builder.remote ? (unknown ? "Activity unknown" : `${builder.remote.provisioning} provisioning`) : shared
                 ? `${gb(shared.usedGb)}/${shared.limitGb} GiB · ${shared.usedJobs}/${shared.limitJobs} jobs`
                 : `${gb(builder.poolGb)} GiB · ${builder.poolJobs} jobs`}
             </Text>
@@ -2831,13 +2835,13 @@ export function BuilderLanes({
 
       )}
 
-      {/* The Pass (shown when active or recently dequeued PRs exist) */}
+      {/* Active admissions with optional dequeue history */}
       <LandQueuePanel snapshot={landQueueQuery.data} openUrl={openUrl} c={c} />
 
       {/* Managed Runs & Recent History (fast /api/v1/runs) */}
       <ManagedRunsPanel
         hostId={hostId}
-        runsData={runsQuery.data}
+        runsData={runsQuery.isError ? undefined : runsQuery.data}
         isLoading={runsQuery.isLoading}
         openAgent={openAgent}
         openUrl={openUrl}

@@ -587,6 +587,27 @@ and points to the merged work. Order Up preserves the prior result in the
 thread event and leaves active runs, pending questions and independent reviews
 alone. This operation never closes a PR on GitHub.
 
+### Reconcile PR status and stopped runs
+
+The controller polls open PRs every five minutes. A merge or an external PR
+closure detected by the land queue schedules an earlier check. On startup
+and on **Clear resolved**, it replays recorded merge transitions using the
+original merge time. Only the same PR or an explicit replacement link in the
+same owner, host, conversation and target can retire an attempt automatically.
+
+An optional trusted GitHub event relay can request an immediate check after
+a `pull_request` closure or merge. After validating the delivery, send this
+payload through the existing authenticated loopback `POST /api/v1/rpc`
+transport to the relevant controller.
+
+```json
+{"action":"github_pr_changed","repository":"example/demo","number":87}
+```
+
+Keep the loopback endpoint private. The controller looks up the stored PR URL
+and reads GitHub before making any change. A duplicate or unrelated notification
+returns zero settled runs. Polling works without a relay.
+
 ### Follow a resumed pull request
 
 When you resume a draft from a different verified Paseo conversation on the same server, Order Up adds a read-only card after your assistant finishes its turn.

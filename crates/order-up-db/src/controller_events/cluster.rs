@@ -270,9 +270,8 @@ pub(crate) async fn record(
         let interval_id = sandbox_interval_id(&obs.namespace, &sb.name, sb.created_at_ns);
         active_ids.insert(interval_id.clone());
 
-        let is_provisioning = sb.pod_phase.as_deref() == Some("Pending")
-            || sb.container_state.as_deref() == Some("waiting")
-            || sb.container_state.is_none();
+        let is_provisioning = sb.pod_phase.as_deref() != Some("Running")
+            || sb.container_state.as_deref() != Some("running");
         let interval_kind = if is_provisioning {
             "provision"
         } else {

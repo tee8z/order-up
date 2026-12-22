@@ -23,11 +23,29 @@ See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fle
 
 1. Open **Now** to answer a question or inspect a stopped ticket.
 2. Use **+ New task** to create work. Check the target and branch before submitting.
-3. Follow the Kitchen Brigade in **Builder**. The Pass shows queued pull requests and recent failures.
+3. Follow live work in **Builder**. Use **Awaiting PR review**, **Recent**, and **Dequeue history** to inspect other runs.
 4. Use **Health** to investigate repeated failures. Compare results in **Evals** before changing **Providers**.
 
 Choose different model families for the Line Cook and Sous Chef. The Head Chef coordinates runs. The Expeditor checks each candidate.
 Production releases require separate approval.
+
+## Reading the counts
+
+The sidebar and **Now** count decisions and stopped attempts once per card.
+**Builder** opens on **Active**. A managed run can use several workers.
+Coding counts running agents, and gating counts running verification workers.
+Queued and provisioning workers have separate counts.
+
+The controller samples Kubernetes every 30 seconds. Worker data expires after
+five minutes. A successful empty cluster poll establishes idle status even
+after a long quiet period. When telemetry goes stale, inspect the last
+observation under **Cloud workers**. The dashboard also flags a saved **Now**
+snapshot more than three minutes old.
+
+Use **Dismiss** on a stopped attempt you no longer plan to retry. This moves
+it to history and keeps the earlier result. Answer pending questions first.
+**Clear resolved** rechecks stopped attempts across projects against recorded
+merges in this kitchen. Both controls leave GitHub branches and PRs unchanged.
 
 ## Troubleshooting
 

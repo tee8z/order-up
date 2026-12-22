@@ -2397,6 +2397,21 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn dismiss_stopped(
+        &self,
+        id: String,
+        attempt: i64,
+        updated: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::replacements::dismiss(conn, &id, attempt, &updated, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn clear_resolved(&self) -> std::result::Result<usize, OrderWriteError> {
+        Ok(crate::replacements::clear_resolved(conn, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn link_replacement(
         &self,
         old_id: String,

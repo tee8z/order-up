@@ -58,6 +58,8 @@ pub struct SummaryResponse {
     pub needs_you_count: usize,
     #[serde(rename = "activeRuns")]
     pub active_runs: usize,
+    #[serde(rename = "openPrRuns")]
+    pub open_pr_runs: usize,
     #[serde(rename = "openOrders")]
     pub open_orders: usize,
     #[serde(rename = "signalsCount")]
@@ -66,6 +68,8 @@ pub struct SummaryResponse {
     pub nightly_failures: usize,
     #[serde(rename = "builderCoding")]
     pub builder_coding: usize,
+    #[serde(rename = "builderCoverage")]
+    pub builder_coverage: order_up_core::builder::Coverage,
     #[serde(rename = "builderRunning")]
     pub builder_running: usize,
     #[serde(rename = "builderWaiting")]
@@ -173,10 +177,15 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
     json_ok(SummaryResponse {
         needs_you_count,
         active_runs: overview.active_count,
+        open_pr_runs: overview.open_pr_count,
         open_orders,
         signals_count,
         nightly_failures,
         builder_coding: board.coding_count,
+        builder_coverage: board
+            .remote
+            .as_ref()
+            .map_or(order_up_core::builder::Coverage::Fresh, |r| r.coverage),
         builder_running: board.running_count,
         builder_waiting: board.waiting_count,
         hold,

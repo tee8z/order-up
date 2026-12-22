@@ -31,8 +31,8 @@ pub struct Completion {
     pub finished_at_ns: i64,
 }
 
-/// An empty worker set is only an observed zero if we have seen remote activity.
-/// Independent capacity evidence cannot establish worker coverage.
+/// A full cluster poll establishes coverage even when no workers are left.
+/// Unrelated quota samples cannot establish worker coverage.
 pub async fn snapshot(
     pool: &SqlitePool,
     now: i64,
@@ -69,15 +69,13 @@ pub async fn snapshot(
          WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1) AND runtime='remote'
            AND COALESCE(provider,'') != 'github-actions'",
     ).fetch_one(&mut *tx).await?;
-    board.coverage = coverage(latest, now);
-    board.observed_ms = latest.map(|ns| ns / 1_000_000);
 
     // Group overlapping phases by claim UID, never by a reusable pod name.
     // Compute node badges and full totals before pagination, including on an empty page.
     let rows = sqlx::query(
         "WITH phases AS (
             SELECT CASE WHEN i.claim_uid IS NULL THEN 'interval:' || i.interval_id
-                        ELSE 'claim:' || i.claim_uid END AS id, i.repo,
+                        ELSE 'claim:' || i.claim_uid END AS id, i.repo, i.kind,
                    CASE WHEN i.provider='github-actions' THEN 'observed' ELSE 'managed' END AS origin,
                    CASE WHEN i.provider='github-actions' THEN COALESCE(i.stage,i.kind)
                         ELSE COALESCE(i.worker,c.worker) END AS pod,
@@ -105,10 +103,12 @@ pub async fn snapshot(
             SELECT COUNT(*) FILTER (WHERE origin='managed') AS total,
                    COUNT(*) FILTER (WHERE origin='observed') AS observed_count,
                    COUNT(*) FILTER (WHERE origin='observed' AND NOT stale) AS observed_fresh,
-                   COUNT(*) FILTER (WHERE origin='managed' AND state='running') AS running,
-                   COUNT(*) FILTER (WHERE origin='managed' AND state='running' AND role IN ('agent','coding')) AS coding,
-                   COUNT(*) FILTER (WHERE origin='managed' AND state='provisioning') AS provisioning,
-                   COUNT(*) FILTER (WHERE origin='managed' AND state='queued') AS queued,
+                   COUNT(*) FILTER (WHERE origin='managed' AND NOT stale AND state='running') AS running,
+                   COUNT(*) FILTER (WHERE origin='managed' AND NOT stale AND state='running' AND role IN ('agent','coding')) AS coding,
+                   COUNT(*) FILTER (WHERE origin='managed' AND NOT stale AND state='running'
+                     AND role NOT IN ('agent','coding') AND (kind='verify' OR role IN ('verify','verifier'))) AS gating,
+                   COUNT(*) FILTER (WHERE origin='managed' AND NOT stale AND state='provisioning') AS provisioning,
+                   COUNT(*) FILTER (WHERE origin='managed' AND NOT stale AND state='queued') AS queued,
                    COUNT(*) FILTER (WHERE origin='managed' AND degraded) AS degraded_count FROM active
         ), page AS (
             SELECT *, COUNT(*) OVER node AS node_total, SUM(degraded) OVER node AS node_degraded
@@ -126,6 +126,7 @@ pub async fn snapshot(
         observed_fresh = row.try_get::<i64, _>("observed_fresh")? as usize;
         board.running = row.try_get::<i64, _>("running")? as usize;
         board.coding = row.try_get::<i64, _>("coding")? as usize;
+        board.gating = row.try_get::<i64, _>("gating")? as usize;
         board.provisioning = row.try_get::<i64, _>("provisioning")? as usize;
         board.queued = row.try_get::<i64, _>("queued")? as usize;
         board.degraded = row.try_get::<i64, _>("degraded_count")? as usize;
@@ -155,7 +156,22 @@ pub async fn snapshot(
     // (flagged stale) instead of vanishing, but an interval last seen hours ago
     // is not activity, and saying so would contradict Health, which calls the
     // same row stale after [`STALE_NS`].
-    board.activity = if board.total > 0 {
+    let live = board.running + board.queued + board.provisioning;
+    // The controller records k8s1-cap-* in the same transaction as the complete
+    // sandbox census. A generic capacity sample does not imply an idle kitchen.
+    let census: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(source_time_ns) FROM controller_events
+         WHERE kitchen_id=(SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+           AND observer='controller' AND source_event_id >= 'k8s1-cap-' AND source_event_id < 'k8s1-cap.'",
+    ).fetch_one(&mut *tx).await?;
+    let last = latest.max(census);
+    board.observed_ms = last.map(|ns| ns / 1_000_000);
+    board.coverage = if board.total > live && live == 0 {
+        Coverage::Stale
+    } else {
+        coverage(last, now)
+    };
+    board.activity = if live > 0 {
         Activity::Managed
     } else if observed_fresh > 0 {
         Activity::Observed

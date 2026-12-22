@@ -576,7 +576,24 @@ async fn model_performance_recent_runs_and_schedule_snapshot_fast() {
     // Fast bounded runs snapshot (active first!)
     let runs = rdb.recent_runs_fast(10, None, now).await.unwrap();
     assert_eq!(runs.total_runs, 3);
-    assert_eq!(runs.active_runs, 2); // coding + pr_open
+    assert_eq!(runs.active_runs, 1);
+    assert_eq!(runs.open_pr_runs, 1);
+    let overview = rdb
+        .runs_overview(now.unix_timestamp() as f64)
+        .await
+        .unwrap();
+    assert_eq!((overview.active_count, overview.open_pr_count), (1, 1));
+    assert!(
+        !runs
+            .runs
+            .iter()
+            .find(|r| r.stage == "pr_open")
+            .unwrap()
+            .active
+    );
+    let first = rdb.recent_runs_fast(1, None, now).await.unwrap();
+    assert_eq!(first.runs[0].stage, "coding");
+    assert_eq!((first.active_runs, first.open_pr_runs), (1, 1));
     assert!(runs.runs[0].active);
     let done_row = runs.runs.iter().find(|r| r.id == "run-done").unwrap();
     assert_eq!(done_row.coder_provider.as_deref(), Some("kitchen-claude"));

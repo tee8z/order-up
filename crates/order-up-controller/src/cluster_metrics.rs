@@ -116,7 +116,11 @@ pub(crate) fn observation_from_snapshot(snapshot: &ClusterSnapshot) -> ClusterOb
     let mut sandbox_placement: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
     let mut sandboxes = Vec::new();
     for sb in &snapshot.sandboxes {
-        if !sb.is_active() || sb.deleting {
+        if !sb.is_active()
+            || sb.deleting
+            || sb.operating_mode.as_deref() == Some("Suspended")
+            || sb.container_state.as_deref() == Some("terminated")
+        {
             continue;
         }
         sandbox_placement.insert(
@@ -345,6 +349,14 @@ mod tests {
             obs.worker_claims[0].node_name.as_deref(),
             Some("ip-10-0-1-20")
         );
+
+        // A terminating pod can still be Running while its sandbox is suspended.
+        let mut suspended = snap.clone();
+        suspended.sandboxes[0].operating_mode = Some("Suspended".into());
+        assert!(observation_from_snapshot(&suspended).sandboxes.is_empty());
+        let mut ended = snap.clone();
+        ended.sandboxes[0].container_state = Some("terminated".into());
+        assert!(observation_from_snapshot(&ended).sandboxes.is_empty());
 
         // Empty pod_metrics while pods_used > 0 still falls back to quota requests.
         snap.pod_metrics = Some(NamespacePodMetrics {

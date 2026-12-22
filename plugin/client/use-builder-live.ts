@@ -22,8 +22,8 @@ export type LiveBuilderResult = {
  *
  * Streams `BuilderSummary` updates directly over `orderUpBuilderStream` (which is
  * backed by the builder's `/api/events` JSON SSE endpoint via a single multiplexed
- * upstream connection on the plugin host). Only falls back to `orderUpBuilderBoard`
- * RPC reads if the subscription itself closes or errors.
+ * upstream connection on the plugin host). A silent stream also needs a
+ * fallback read, even when the transport still reports a live connection.
  */
 export function useBuilderLive(
   hostId: string,
@@ -45,19 +45,16 @@ export function useBuilderLive(
   const query = useQuery({
     queryKey,
     queryFn: () => readBuilder({}),
-    enabled: needsFallback,
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    refetchInterval: needsFallback ? 10000 : false,
+    staleTime: 30000,
+    refetchInterval: needsFallback ? 10000 : 45000,
     retry: false,
   });
 
   return {
-    data: query.data,
+    data: query.isError ? undefined : query.data,
     isLoading: !query.data && (stream.status === "connecting" || query.isLoading),
-    isError: needsFallback && query.isError,
-    liveStream: stream.status === "live",
+    isError: query.isError,
+    liveStream: stream.status === "live" && !query.isError,
     streamStatus: stream.status,
     refetch: () => query.refetch(),
   };

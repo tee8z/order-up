@@ -111,6 +111,7 @@ export type AttentionCard = {
   readonly action: Attention["action"] | null;
   readonly hasHistory: boolean;
   readonly watcherFingerprint?: string | null;
+  readonly stoppedAttempt?: {run_id: string; attempt: number; updated: string};
 };
 
 export type InFlightRow = {
@@ -363,11 +364,18 @@ export function activeBuilderAgentIds(
 
 // Drop stale cached board data while the controller board query is in an error state
 // so mid-session controller outages fall back to surfacing finished worker threads.
-export function liveBoardData<T>(query: {
+export function liveBoardData<T extends {observed?: string | null}>(query: {
   readonly data?: T | null;
   readonly isError?: boolean;
-}): T | null {
-  return query.isError ? null : (query.data ?? null);
+}, nowMs = Date.now()): T | null {
+  if (query.isError || !query.data) return null;
+  // The controller publishes once per minute. A healthy HTTP response can
+  // still be a saved snapshot left behind by an offline controller.
+  if (query.data.observed) {
+    const age = nowMs - Date.parse(query.data.observed);
+    if (!Number.isFinite(age) || age > 180_000 || age < -60_000) return null;
+  }
+  return query.data;
 }
 
 // Whether a live Paseo agent genuinely needs a person right now.
@@ -884,6 +892,9 @@ export function buildAndonBoard(input: {
         issueId: item.issueId ?? null,
         action: item.action,
         hasHistory: Boolean(item.runId && historyRows.has(item.runId)),
+        stoppedAttempt: item.runId && item.attempt && item.movedAt &&
+          ["needs_you", "failed", "interrupted"].includes(item.stage ?? "")
+          ? {run_id:item.runId, attempt:item.attempt, updated:item.movedAt} : undefined,
         watcherFingerprint,
       });
     }
@@ -1276,61 +1287,10 @@ export function buildAndonBoard(input: {
   };
 }
 
-// Sidebar badge count: exact parity with buildAndonBoard's needsYouCount using lightweight inputs.
-export function sidebarAttentionCount(input: {
-  readonly board: Pick<OrderUpBoard, "pending" | "needsYou" | "needsYouCount"> | null | undefined;
-  readonly builder:
-    | (Pick<BuilderSummary, "reachable" | "activeUnits" | "staleGates"> & {
-        readonly witnessAlerts?: readonly BuilderWitnessAlert[];
-      })
-    | null
-    | undefined;
-  readonly agents: readonly Pick<AndonAgentInput,
-    "id" | "status" | "requiresAttention" | "attentionReason" | "isRunWorker" | "runId" | "issueRef"
-  >[];
-}): number {
-  const builderAgents = activeBuilderAgentIds(input.builder);
-  const runIds = new Set<string>();
-  const issueRefs = new Set<string>();
-  const attentionAgentIds = new Set<string>();
-  let total = 0;
-
-  if (input.board && !input.board.pending) {
-    total += input.board.needsYou.length;
-    for (const item of input.board.needsYou) {
-      if (item.runId) runIds.add(item.runId);
-      if (item.issueRef) issueRefs.add(item.issueRef);
-    }
-  }
-  if (input.builder?.reachable) {
-    for (const stale of input.builder.staleGates ?? []) {
-      if (stale.agentId) attentionAgentIds.add(stale.agentId);
-    }
-    total += (input.builder.staleGates ?? []).length;
-  }
-  for (const agent of input.agents) {
-    if (agent.status === "closed") continue;
-    if (agent.runId && runIds.has(agent.runId)) {
-      attentionAgentIds.add(agent.id);
-      continue;
-    }
-    if (agent.issueRef && issueRefs.has(agent.issueRef)) {
-      attentionAgentIds.add(agent.id);
-      continue;
-    }
-    if (isAgentWaitingOnOwner(agent, builderAgents, input.board)) {
-      attentionAgentIds.add(agent.id);
-      total += 1;
-    }
-  }
-  if (input.builder?.reachable) {
-    const seenWitness = new Set<string>();
-    for (const alert of input.builder.witnessAlerts ?? []) {
-      if (alert.kind !== "thrashing" && alert.kind !== "hung") continue;
-      if (attentionAgentIds.has(alert.agentId) || seenWitness.has(alert.agentId)) continue;
-      seenWitness.add(alert.agentId);
-      total += 1;
-    }
-  }
-  return total;
+// Use exactly the same deduplication and attention rules as Now. Project
+// and workspace metadata affect labels only, so the sidebar can omit them.
+export function sidebarAttentionCount(
+  input: Pick<Parameters<typeof buildAndonBoard>[0], "board" | "builder" | "agents">,
+): number {
+  return buildAndonBoard({ ...input, projects: [], workspaces: [], nowMs: Date.now() }).needsYouCount;
 }

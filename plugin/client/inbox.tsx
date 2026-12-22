@@ -84,7 +84,6 @@ const attentionStages = new Set([
   "interrupted",
   "ready",
   "publication_attention",
-  "pr_open",
 ]);
 
 function toneColor(tone: RunTone, c: Colors): string {
@@ -455,6 +454,9 @@ function HostInbox({
   const now = Date.now();
   // One card per ticket. A superseded attempt is history, not something to act on.
   const { current, earlier } = currentRuns(runs);
+  const active = current.filter(r => !attentionStages.has(r.stage) &&
+    !["pr_open", "done", "merged", "closed", "cancelled"].includes(r.stage));
+  const awaiting = current.filter(r => r.stage === "pr_open");
   const attention = current.filter((r) => attentionStages.has(r.stage));
   // A task's run is its implementation line, not a check or a follow-up on it.
   const runFor = new Map(
@@ -1139,8 +1141,8 @@ function HostInbox({
               const badgeCount =
                 name === "Needs you"
                   ? needs.length + attention.length
-                  : name === "Runs" && current.length > 0
-                    ? current.length
+                  : name === "Runs" && active.length > 0
+                    ? active.length
                     : null;
               return (
                 <Pressable
@@ -1494,14 +1496,12 @@ function HostInbox({
                 right={
                   <Text
                     style={{
-                      color: current.length > 0 ? c.accent : c.foregroundMuted,
+                      color: active.length > 0 ? c.accent : c.foregroundMuted,
                       fontSize: 12,
                       fontWeight: "600",
                     }}
                   >
-                    {current.length > 0
-                      ? `${current.length} ${current.length === 1 ? "run" : "runs"}`
-                      : "Idle"}
+                    {active.length} active · {awaiting.length} awaiting PR review
                   </Text>
                 }
                 c={c}

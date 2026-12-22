@@ -384,53 +384,7 @@ pub async fn watch_open_prs(
             continue;
         }
 
-        // PR reached terminal state (MERGED or CLOSED).
-        let terminal_stage = match pr.state {
-            PullRequestState::Merged => "merged",
-            PullRequestState::Closed => "closed",
-            PullRequestState::Open => unreachable!(),
-        };
-        let (Some(opened), Some(finished)) = (
-            pr.created_at,
-            if terminal_stage == "merged" {
-                pr.merged_at
-            } else {
-                pr.closed_at
-            },
-        ) else {
-            continue;
-        };
-
-        let delivery = parse_pr_url(url)
-            .ok()
-            .map(|(repo_lower, number)| UpsertDeliveryPrRequest {
-                issue_ref: run.identifier.clone(),
-                repository: repo_lower,
-                number: number as i64,
-                opened_at: format_utc_seconds(opened),
-                merged_at: pr.merged_at.map(format_utc_seconds),
-                closed_at: pr.closed_at.map(format_utc_seconds),
-                url: url.clone(),
-                observed_at: observed_str.clone(),
-            });
-
-        let accepted = db
-            .settle_terminal_pr(
-                RecordTerminalPrRequest {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
-                    expected_stage: run.stage.clone(),
-                    expected_pr_url: run.pr_url.clone(),
-                    terminal_stage: terminal_stage.to_owned(),
-                    pr_url: url.clone(),
-                    opened_at: format_utc_seconds(opened),
-                    finished_at: format_utc_seconds(finished),
-                },
-                delivery,
-            )
-            .await?;
-
-        if accepted {
+        if settle_observation(db, &run, &pr, &observed_str).await? {
             settled += 1;
         }
     }
@@ -561,4 +515,90 @@ pub async fn watch_abandoned_publication(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// A relay event is a hint, never a source of PR state or a URL to fetch.
+/// Re-read only a matching stored URL and fence the write by attempt and stage.
+pub(crate) async fn reconcile_pr_event(
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    repository: &str,
+    number: u64,
+    now: OffsetDateTime,
+) -> Result<usize> {
+    let mut settled = 0;
+    let observed = format_utc_seconds(now);
+    for run in db.runs_in_stages(&["pr_open"]).await? {
+        let Some(url) = run.pr_url.as_deref() else {
+            continue;
+        };
+        if !parse_pr_url(url)
+            .is_ok_and(|(repo, n)| n == number && repo.eq_ignore_ascii_case(repository))
+        {
+            continue;
+        }
+        let pr = github.view_pr(url).await?;
+        if pr.state != PullRequestState::Open
+            && settle_observation(db, &run, &pr, &observed).await?
+        {
+            settled += 1;
+        }
+    }
+    Ok(settled)
+}
+
+async fn settle_observation(
+    db: &OrderUpWriteDb,
+    run: &order_up_core::model::RunRow,
+    pr: &order_up_adapters::github::PullRequestView,
+    observed: &str,
+) -> Result<bool> {
+    let Some(url) = run.pr_url.as_ref() else {
+        return Ok(false);
+    };
+    // PR reached terminal state (MERGED or CLOSED).
+    let terminal_stage = match pr.state {
+        PullRequestState::Merged => "merged",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Open => return Ok(false),
+    };
+    let (Some(opened), Some(finished)) = (
+        pr.created_at,
+        if terminal_stage == "merged" {
+            pr.merged_at
+        } else {
+            pr.closed_at
+        },
+    ) else {
+        return Ok(false);
+    };
+
+    let delivery = parse_pr_url(url)
+        .ok()
+        .map(|(repo_lower, number)| UpsertDeliveryPrRequest {
+            issue_ref: run.identifier.clone(),
+            repository: repo_lower,
+            number: number as i64,
+            opened_at: format_utc_seconds(opened),
+            merged_at: pr.merged_at.map(format_utc_seconds),
+            closed_at: pr.closed_at.map(format_utc_seconds),
+            url: url.clone(),
+            observed_at: observed.to_owned(),
+        });
+
+    db.settle_terminal_pr(
+        RecordTerminalPrRequest {
+            run_id: run.id.clone(),
+            attempt: run.attempt,
+            expected_stage: run.stage.clone(),
+            expected_pr_url: run.pr_url.clone(),
+            terminal_stage: terminal_stage.to_owned(),
+            pr_url: url.clone(),
+            opened_at: format_utc_seconds(opened),
+            finished_at: format_utc_seconds(finished),
+        },
+        delivery,
+    )
+    .await
+    .map_err(Into::into)
 }

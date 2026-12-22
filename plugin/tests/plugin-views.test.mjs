@@ -364,3 +364,17 @@ test("buildWorkInMotion marks active work as refired when its latest matching ga
   assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-104")?.provider, "antigravity");
   assert.equal(isolatedRows.find((r) => r.issueRef === "LAB-104")?.model, "gemini-4-neon");
 });
+
+test("managed totals separate decisions and PRs from execution, including older hosts and bounded pages", async () => {
+  const {managedRunActivity} = await import("../client/plugin-views.ts");
+  const runs = ["ready", "pr_open", "publication_attention", "coding", "merged"].map(stage => ({
+    stage, active:stage !== "merged",
+  }));
+  const old = managedRunActivity({runs, active_runs:4});
+  assert.deepEqual(old.active, [runs[3]]);
+  assert.deepEqual(old.awaiting, [runs[1]]);
+  assert.equal(old.activeCount, 1);
+  const page = managedRunActivity({runs, active_runs:30, open_pr_runs:7});
+  assert.equal(page.activeCount, 30);
+  assert.equal(page.awaitingCount, 7);
+});

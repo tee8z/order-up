@@ -6,6 +6,7 @@ import test from "node:test";
 register("./ts-resolve.mjs", import.meta.url);
 const {
   builderPulse,
+  builderPulseLabel,
   groupWorkers,
   builderPulseA11y,
   builderRowLabel,
@@ -1104,4 +1105,15 @@ test("oversized detail fallback remains visible with its original totals", () =>
   assert.equal(summary.detailsOmitted, true);
   assert.equal(summary.running, 5050);
   assert.equal(summary.waiting, 10);
+});
+
+test("remote worker totals are unknown until coverage is fresh", () => {
+  const summary = parseBoardPayload(cloudBoard(3, "coding"), null);
+  for (const coverage of ["stale", "missing", "unavailable"]) {
+    assert.equal(builderPulse({...summary, remote:{...summary.remote, coverage}}), null);
+  }
+  assert.equal(builderPulse(summary).gating, 2);
+  const idle = {...summary, running:0, remote:{...summary.remote,running:0}};
+  assert.match(builderPulseLabel(builderPulse(idle)), /1 provisioning/);
+  assert.equal(builderPulseLabel(builderPulse({...idle,remote:{...idle.remote,provisioning:0}})), "idle");
 });

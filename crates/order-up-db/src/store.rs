@@ -799,14 +799,16 @@ impl OrderUpReadStore {
             .transpose()
     }
 
+    /// Direct orders can share a sentinel issue ID. Also retain parallel live
+    /// lanes for a tracker issue so the overview agrees with the runs endpoint.
     pub async fn latest_run_per_issue(&self, conn: &mut SqliteConnection) -> Result<Vec<RunRow>> {
         let rows = sqlx::query(concat!(
             "SELECT ",
             run_columns!(),
             " FROM ( \
-                SELECT *, ROW_NUMBER() OVER (PARTITION BY issue_id ORDER BY created DESC, rowid DESC) AS n \
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY issue_id, CASE WHEN issue_id <= 0 THEN id END ORDER BY created DESC, rowid DESC) AS n \
                 FROM runs \
-             ) WHERE n = 1 ORDER BY identifier"
+             ) WHERE n = 1 OR stage NOT IN ('done','merged','closed','cancelled','failed','interrupted','needs_you') ORDER BY identifier"
         ))
         .fetch_all(&mut *conn)
         .await

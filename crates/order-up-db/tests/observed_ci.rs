@@ -335,6 +335,7 @@ async fn builder_and_health_tell_observed_from_managed_and_idle() {
     let (both, _) = order_up_db::builder::snapshot(&pool, now, 0).await.unwrap();
     assert_eq!(both.activity, Activity::Managed);
     assert_eq!((both.total, both.running, both.observed), (1, 1, 1));
+    assert_eq!(both.gating, 1);
     assert_eq!(both.omitted, 0);
     let origins: Vec<_> = both.workers.iter().map(|w| w.origin).collect();
     assert_eq!(origins, [Origin::Managed, Origin::Observed]);

@@ -497,6 +497,8 @@ pub struct FastRunsResponse {
     pub observed_at: String,
     pub total_runs: i64,
     pub active_runs: i64,
+    #[serde(default)]
+    pub open_pr_runs: i64,
     pub runs: Vec<FastRunSummary>,
 }
 

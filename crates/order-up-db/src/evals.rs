@@ -78,6 +78,7 @@ fn sanitize_json_text(value: &Value) -> Result<String> {
 
 fn is_active_stage(stage: &str) -> bool {
     ACTIVE_STAGES.contains(&stage)
+        && order_up_core::delivery::OrderRunsOverview::classify_stage(stage) == "active"
 }
 
 fn is_verified_stage(stage: &str) -> bool {
@@ -1021,6 +1022,7 @@ pub async fn recent_runs_fast(
     let clamped = limit.clamp(1, 200);
     let active_list = ACTIVE_STAGES
         .iter()
+        .filter(|s| is_active_stage(s))
         .map(|s| format!("'{s}'"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -1028,6 +1030,7 @@ pub async fn recent_runs_fast(
     let counts_sql = format!(
         "SELECT
             COUNT(*) AS total_runs,
+            COUNT(*) FILTER (WHERE stage='pr_open') AS open_pr_runs,
             COALESCE(SUM(CASE WHEN stage IN ({active_list}) THEN 1 ELSE 0 END), 0) AS active_runs
          FROM runs"
     );
@@ -1058,7 +1061,7 @@ pub async fn recent_runs_fast(
             "SELECT id, issue_id, identifier, title, target_id, stage, attempt,
                     created, updated, head, agent_id, summary, pr_url, order_id, task_spec
              FROM runs
-             ORDER BY CASE WHEN stage IN ({active_list}) THEN 0 ELSE 1 END,
+             ORDER BY CASE WHEN stage IN ({active_list}) THEN 0 WHEN stage='pr_open' THEN 1 ELSE 2 END,
                       updated DESC, rowid DESC
              LIMIT ?"
         );
@@ -1220,6 +1223,7 @@ pub async fn recent_runs_fast(
         observed_at: format_utc_seconds(now),
         total_runs,
         active_runs,
+        open_pr_runs: count_row.try_get("open_pr_runs").map_err(db_err)?,
         runs: out,
     })
 }

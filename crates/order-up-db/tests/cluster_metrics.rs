@@ -124,6 +124,24 @@ async fn cluster_observation_populates_remote_builder_and_health_and_closes_ende
         .any(|w| w.pod.as_deref() == Some("sb-running-pod")
             && w.node_name.as_deref() == Some("ip-10-0-1-42")));
 
+    assert_eq!(board.coding, 1);
+    let (stale, _) = order_up_db::builder::snapshot(&readers, ns(t0() + Duration::minutes(6)), 0)
+        .await
+        .unwrap();
+    assert_eq!(stale.coverage, Coverage::Stale);
+    assert_eq!(stale.activity, Activity::Idle);
+    assert_eq!(
+        (
+            stale.running,
+            stale.coding,
+            stale.queued,
+            stale.provisioning
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(stale.workers.len(), 2);
+    assert!(stale.workers.iter().all(|w| w.stale));
+
     // Remote Health sees fresh capacity_samples and computes utilization WITHOUT
     // inflating delivery/attempt counts from provider = 'kubernetes' intervals.
     let health = order_up_db::health::report(&readers, ns(t0()), 1)
@@ -195,9 +213,31 @@ async fn cluster_observation_populates_remote_builder_and_health_and_closes_ende
     };
     let ack3 = db.record_cluster_observation(obs3).await.unwrap();
     assert_eq!(ack3.pruned_capacity, 2);
+    let (idle, _) =
+        order_up_db::builder::snapshot(&readers, ns(t_old_prune + Duration::minutes(7)), 0)
+            .await
+            .unwrap();
+    assert_eq!(idle.coverage, Coverage::Stale);
+    at(&db, t_old_prune + Duration::minutes(8));
+    db.record_cluster_observation(ClusterObservation {
+        namespace: NS.into(),
+        repo: REPO.into(),
+        capacity: sample_capacity(0, 0, 0),
+        sandboxes: vec![],
+        worker_claims: vec![],
+    })
+    .await
+    .unwrap();
+    let (idle, _) =
+        order_up_db::builder::snapshot(&readers, ns(t_old_prune + Duration::minutes(8)), 0)
+            .await
+            .unwrap();
+    assert_eq!(idle.coverage, Coverage::Fresh);
+    assert_eq!(idle.total, 0);
+    assert_eq!(idle.activity, Activity::Idle);
     assert_eq!(
         count(&readers, "SELECT COUNT(*) FROM capacity_samples").await,
-        1
+        2
     );
     assert_eq!(
         count(

@@ -244,7 +244,7 @@ impl AppState {
         if let Layout::Shared { slots, .. } = &mut board.layout {
             slots.clear();
         }
-        board.running_count = remote.running - remote.coding;
+        board.running_count = remote.gating;
         board.coding_count = remote.coding;
         board.waiting_count = remote.queued;
         board.attention_count = remote.degraded;

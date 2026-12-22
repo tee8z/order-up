@@ -867,6 +867,8 @@ async fn remote_builder_replays_nodes_and_bounds_pages_and_wire_frames() {
     let (_, stale) = send(&app, get_loopback("/builder/api/board.json")).await;
     assert_eq!(stale["remote"]["coverage"], "stale");
     assert_eq!(stale["remote"]["workers"][0]["stale"], true);
+    assert_eq!(stale["running_count"], 0);
+    assert_eq!(stale["remote"]["running"], 0);
     assert_eq!(stale["remote"]["capacity"]["slots_used"], 0);
     assert!(stale["remote"]["capacity"]["quota_mem_mib"].is_null());
 
@@ -926,6 +928,7 @@ async fn remote_builder_replays_nodes_and_bounds_pages_and_wire_frames() {
     let (_, first) = send(&app, get_loopback("/builder/api/board.json")).await;
     assert!(serde_json::to_vec(&first).unwrap().len() <= 256 * 1024);
     assert_eq!(first["remote"]["running"], 1999);
+    assert_eq!(first["running_count"], 1999);
     assert_eq!(first["remote"]["provisioning"], 1);
     assert_eq!(first["remote"]["omitted"], 1976);
     assert!(first["remote"]["workers"][0]["node_name"].is_null());

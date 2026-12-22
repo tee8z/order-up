@@ -1097,3 +1097,16 @@ test("builder watcher escalations surface at priority 1 with WATCHER · ESCALATI
     1,
   );
 });
+
+test("saved board expires even on successful reads and only unchanged stopped attempts can be dismissed", () => {
+  const observed = new Date(NOW).toISOString();
+  const item = {key:"run:a", runId:"a", issueRef:null, title:"Task", reason:"Stopped",
+    action:"retry", attempt:2, stage:"needs_you", movedAt:observed};
+  const board = {observed, pending:false, projects:[], unfiled:[], needsYou:[item], needsYouCount:1};
+  const model = data => buildAndonBoard({projects:[], workspaces:[], agents:[], builder:null, board:data, nowMs:NOW});
+  assert.equal(liveBoardData({data:board}, NOW), board);
+  assert.equal(liveBoardData({data:board}, NOW + 180001), null);
+  assert.equal(liveBoardData({data:{...board,observed:"bad"}}, NOW), null);
+  assert.deepEqual(model(board).attention[0].stoppedAttempt, {run_id:"a", attempt:2, updated:observed});
+  assert.equal(model({...board, needsYou:[{...item, stage:"ready"}]}).attention[0].stoppedAttempt, undefined);
+});

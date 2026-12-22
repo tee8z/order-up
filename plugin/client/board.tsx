@@ -7,6 +7,7 @@ import {orderUpBoard, orderUpWorkstream, type Attempt, type Workstream} from "..
 import {builderPulse, builderPulseA11y, builderPulseLabel, orderUpWebUrl,
   type BuilderSummary} from "../shared/builder-board";
 import {resolveHostDisplayAlias} from "../shared/host";
+import {orderUpRuns, orderUpSchedule, scheduleAccess} from "../shared/ops-api";
 import {kitchenRpc} from "../shared/contracts";
 import {actionLabel, everyRow, marks, runStageLabel, signal, took} from "./board-view";
 import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
@@ -27,7 +28,7 @@ import {
   exclusiveAccent,
   passBrassText,
 } from "./pass-ui";
-import {DEFAULT_ORDER_UP_TAB, formatObservedTime, parseOrderUpTab, visibleOrderUpTabs, type OrderUpTab} from "./plugin-views";
+import {managedRunActivity, DEFAULT_ORDER_UP_TAB, formatObservedTime, parseOrderUpTab, visibleOrderUpTabs, type OrderUpTab} from "./plugin-views";
 import {ProvidersView} from "./providers-view";
 import {useBuilderLive} from "./use-builder-live";
 import {useHostInfo} from "./use-host-info";
@@ -255,7 +256,7 @@ function AndonProjectStrip({activeProjects, clearProjects, totals, selectedKey, 
   </View>;
 }
 
-function AttentionCardView({card, c, openAgent, openTask, openHistory, openBuilder, openHealth, openOps, retry, retryingRunId, dismissEscalation, dismissingFingerprint}:{
+function AttentionCardView({card, c, openAgent, openTask, openHistory, openBuilder, openHealth, openOps, retry, retryingRunId, dismissStopped, clearing, dismissEscalation, dismissingFingerprint}:{
     card:AttentionCard;
     c:Colors;
     openAgent?:(id:string)=>void;
@@ -266,6 +267,8 @@ function AttentionCardView({card, c, openAgent, openTask, openHistory, openBuild
     openOps:()=>void;
     retry:(runId:string)=>void;
     retryingRunId:string|null;
+    dismissStopped:(attempt:NonNullable<AttentionCard["stoppedAttempt"]>)=>void;
+    clearing:boolean;
     dismissEscalation:(fingerprint:string)=>void;
     dismissingFingerprint:string|null}) {
   const spec = signalSpec(card.signal);
@@ -291,7 +294,7 @@ function AttentionCardView({card, c, openAgent, openTask, openHistory, openBuild
     (card.action === "retry" && card.runId) ||
     (card.action && card.action !== "retry" && card.issueId != null) ||
     (card.hasHistory && card.runId) ||
-    card.watcherFingerprint,
+    card.watcherFingerprint || card.stoppedAttempt,
   );
   const hasWitnessHealthAction = card.kind === "witness" && canOpenAgent;
 
@@ -342,7 +345,7 @@ function AttentionCardView({card, c, openAgent, openTask, openHistory, openBuild
       {card.action === "retry" && card.runId &&
         <ActionButton
           label={retryingRunId === card.runId ? "Retrying…" : actionLabel(card.action)}
-          disabled={retryingRunId !== null}
+          disabled={clearing || retryingRunId !== null}
           tone={card.signal === "stopped" ? "danger" : "attention"} c={c}
           press={() => retry(card.runId!)}/>}
       {card.action && card.action !== "retry" && card.issueId != null &&
@@ -350,6 +353,9 @@ function AttentionCardView({card, c, openAgent, openTask, openHistory, openBuild
           press={() => openTask(card.issueId!)}/>}
       {card.hasHistory && card.runId &&
         <ActionButton label="Attempt history" c={c} press={() => openHistory(card.runId!)}/>}
+      {card.stoppedAttempt && <ActionButton label="Dismiss" tone="subtle" c={c}
+          a11y="Dismiss stopped attempt and keep history" disabled={clearing || retryingRunId !== null}
+          press={() => dismissStopped(card.stoppedAttempt!)}/>}
       {card.watcherFingerprint &&
         <ActionButton
           label={dismissingFingerprint === card.watcherFingerprint ? "Dismissing…" : "Dismiss"}
@@ -412,6 +418,22 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const {theme, layout, host, navigation} = props;
   const c = theme.colors;
   const boardRpc = useRpc(orderUpBoard);
+  const readRuns = useRpc(orderUpRuns);
+  const readSchedule = useRpc(orderUpSchedule);
+  const access = useQuery({
+    queryKey:["order-up.schedule", host.id],
+    queryFn:() => readSchedule({}),
+    refetchInterval:30000,
+    retry:false,
+  });
+  const canClear = !access.isError && scheduleAccess(access.data).canMutate;
+  const runsQuery = useQuery({
+    queryKey:["order-up.runs", host.id],
+    queryFn:() => readRuns({limit:100}),
+    refetchInterval:20000,
+    retry:false,
+  });
+  const managed = !runsQuery.isError && runsQuery.data?.reachable ? managedRunActivity(runsQuery.data) : null;
   const kitchen = useRpc(kitchenRpc);
   const cache = useQueryClient();
   const boardKey = ["order-up.board", host.id];
@@ -476,8 +498,18 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     onSuccess:() => {
       setNotice("Queued again.");
       void cache.invalidateQueries({queryKey:boardKey});
+      void cache.invalidateQueries({queryKey:["order-up.runs", host.id]});
     },
     onError:(error:Error) => setNotice(cleanRpcError(error.message)),
+  });
+  const clear = useMutation({
+    mutationFn:(attempt:AttentionCard["stoppedAttempt"]) => attempt
+      ? kitchen({action:"dismiss_stopped", ...attempt}) : kitchen({action:"clear_resolved"}),
+    onSuccess:res => setNotice(res.message ?? "Updated runs."),
+    onError:(error:Error) => setNotice(cleanRpcError(error.message)),
+    onSettled:async () => {
+      await Promise.all([boardKey, ["order-up.runs", host.id]].map(queryKey => cache.invalidateQueries({queryKey})));
+    },
   });
   const dismissEscalation = useMutation({
     mutationFn:(fingerprint:string) =>
@@ -553,8 +585,8 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const openUrl = (url:string) => { void openExternalUrl(url).catch(() => {}); };
 
   const pad = layout.compact ? 14 : 24;
-  const serverLoading = shown.isLoading && !shown.data;
-  const serverError = Boolean(shown.error && !shown.data);
+  const serverLoading = (shown.isLoading && !shown.data) || Boolean(boardData?.pending);
+  const serverError = shown.isError || Boolean(shown.data && !boardData);
   const exclColor = exclusiveAccent(c);
   const brassText = passBrassText(c);
 
@@ -571,7 +603,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
         {serverError && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
             borderWidth:1, borderColor:c.statusDanger, marginRight:6, marginTop:2}}>
           <Text style={{color:c.statusDanger, fontSize:12, fontWeight:"700"}}>
-            ! Server unreachable</Text>
+            {shown.isError ? "! Server unreachable" : "Status unknown · stale snapshot"}</Text>
         </View>}
         {!serverError && !serverLoading && model.stoppedCount > 0 && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
             borderWidth:1, borderColor:c.statusDanger, marginRight:6, marginTop:2}}>
@@ -583,10 +615,13 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           <Text style={{color:c.statusWarning, fontSize:12, fontWeight:"700", fontVariant:["tabular-nums"]}}>
             ! {model.decisionCount} at the pass</Text>
         </View>}
-        {!serverError && !serverLoading && model.needsYouCount === 0 && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
+        {!serverError && !serverLoading && pulse && managed && model.needsYouCount === 0 && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
             borderWidth:1, borderColor:c.statusSuccess, marginRight:6, marginTop:2}}>
           <Text style={{color:c.statusSuccess, fontSize:12, fontWeight:"700"}}>● Service nominal</Text>
         </View>}
+        {!!managed?.awaitingCount && <Text style={{color:c.foregroundMuted, marginRight:8}}>
+          {managed.awaitingCount} awaiting PR review</Text>}
+        {!pulse && !builder.isLoading && <Text style={{color:c.statusWarning}}>Worker activity unknown</Text>}
         {!!pulse && !!pulseLabel && <Pressable accessibilityRole="button"
             accessibilityLabel={"Open " + builderPulseA11y(pulse)}
             hitSlop={8}
@@ -697,6 +732,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
 
       {!taskOverlay && !opened && activeTab === "Builder" && <BuilderLanes
         hostId={host.id}
+        runsQuery={runsQuery}
         builder={builder.data}
         isLoading={builder.isLoading}
         liveStream={builder.liveStream}
@@ -804,6 +840,10 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             </View>
           </View>
 
+          {canClear && !activeFilter && visibleAttention.some(card => card.stoppedAttempt) &&
+            <ActionButton label="Clear resolved" tone="subtle" c={c}
+              a11y="Clear stopped runs with confirmed replacement merges" disabled={clear.isPending}
+              press={() => clear.mutate(undefined)}/>}
           {serverLoading
             ? <View style={{backgroundColor:c.surface1, borderRadius:10, padding:14,
                 borderWidth:1, borderColor:c.border}}>
@@ -819,7 +859,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
               : visibleAttention.length === 0
                 ? <View style={{backgroundColor:c.surface1, borderRadius:10, padding:14,
                     borderWidth:1, borderColor:c.border, borderLeftWidth:4, borderLeftColor:c.statusSuccess}}>
-                    <Text style={{color:c.statusSuccess, fontSize:15, fontWeight:"700"}}>✓ All clear</Text>
+                    <Text style={{color:c.statusSuccess, fontSize:15, fontWeight:"700"}}>{pulse && managed && pulseLabel === "idle" && !managed.activeCount && !visibleInFlight.length ? "✓ All clear" : "✓ No decisions waiting"}</Text>
                     <Text style={{color:c.foregroundMuted, fontSize:13, marginTop:2}}>
                       Nothing needs your attention{activeProjectTile ? " in " + activeProjectTile.label : ""} right now.
                     </Text>
@@ -827,6 +867,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
                 : visibleAttention.map(card => <AttentionCardView key={card.key} card={card} c={c}
                     openAgent={openAgent} openTask={openTask} openHistory={openHistoryByRun}
                     openBuilder={openBuilderTab} openHealth={openHealthTab} openOps={openOps}
+                    dismissStopped={attempt => clear.mutate(attempt)} clearing={!canClear || clear.isPending}
                     retry={runId => retry.mutate(runId)}
                     retryingRunId={retry.isPending ? (retry.variables ?? null) : null}
                     dismissEscalation={fp => dismissEscalation.mutate(fp)}
@@ -840,7 +881,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             <Text accessibilityRole="header"
               style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700", letterSpacing:0.8}}>
               <Text style={{color:brassText}}>FIRING</Text> · IN FLIGHT{visibleInFlight.length > 0 ? ` (${visibleInFlight.length})` : ""}</Text>
-            {builder.data?.reachable && (builder.data.running > 0 || builder.data.waiting > 0 || builder.data.gateBlocked) &&
+            {pulse && builder.data?.reachable && (builder.data.running > 0 || builder.data.waiting > 0 || builder.data.gateBlocked) &&
               <Pressable accessibilityRole="button" onPress={openBuilderTab}
                 style={({pressed}) => ({minHeight:44, justifyContent:"center", flexShrink:1, maxWidth:"100%", opacity:pressed ? 0.65 : 1})}>
                 <Text numberOfLines={2} style={{color:builder.data.gateBlocked ? c.statusWarning : c.foregroundMuted,
@@ -856,7 +897,11 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
               ? <Text style={{color:c.foregroundMuted, fontSize:13}}>Active runs unavailable until the server responds.</Text>
               : visibleInFlight.length === 0
                 ? <Text style={{color:c.foregroundMuted, fontSize:13}}>
-                    Nothing currently in flight{activeProjectTile ? " in " + activeProjectTile.label : ""}.
+                    {!managed ? "Managed run status unknown." : managed.activeCount > 0 && !activeProjectTile
+                      ? `${managed.activeCount} active managed ${managed.activeCount === 1 ? "run" : "runs"} in Builder.`
+                      : !pulse ? "Worker activity unknown." : pulseLabel !== "idle" && !activeProjectTile
+                      ? "See Builder for current worker activity."
+                      : `No threads in flight${activeProjectTile ? " in " + activeProjectTile.label : ""}.`}
                   </Text>
                 : <View style={{backgroundColor:c.surface1, borderRadius:10, paddingHorizontal:12, paddingVertical:2,
                     borderWidth:1, borderColor:c.border}}>
