@@ -203,7 +203,7 @@ const MAX_PAYLOAD: usize = 256 * 1024 - 4096;
 
 pub(crate) fn encode(mut board: Board) -> (Uuid, String) {
     let fp = order_up_board::web::board_fingerprint(&board);
-    let cursor = Uuid::new_v5(&Uuid::NAMESPACE_URL, fp.as_bytes());
+    let cursor = Uuid::new_v5(&Uuid::NAMESPACE_URL, &fp);
     loop {
         let body = serde_json::to_string(&board).expect("serializable Builder snapshot");
         if body.len() <= MAX_PAYLOAD {

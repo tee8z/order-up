@@ -12,7 +12,7 @@ use order_up_core::config::{normalize_host_alias, ProjectRegistry, RuntimeMode};
 use order_up_db::{ForecastReadDb, OrderUpReadDb, OrderUpWriteDb, DEFAULT_WRITE_CAPACITY};
 use order_up_server::http::{serve, DEFAULT_HEADER_READ_TIMEOUT};
 use order_up_server::router::{job_events_router, metrics_router, router};
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use sole_writer::{
     OpenOptions as SoleWriterOpenOptions, WriterObserver, DEFAULT_LOCK_WAIT, DEFAULT_QUEUE_WAIT,
     DEFAULT_READER_MAX_CONNECTIONS,
@@ -667,14 +667,20 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         paseo_cgroup: paseo_cgroup_opt,
     });
 
-    let mut initial_projects = projects_file
+    let initial_projects = projects_file
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok());
-    let fallback_registry = initial_projects
+    let initial_parsed = initial_projects
         .as_deref()
-        .and_then(|raw| ProjectRegistry::from_toml_str(raw).ok())
-        .unwrap_or_default();
+        .and_then(|raw| ProjectRegistry::from_toml_str(raw).ok());
+    let initial_published_projects = initial_parsed
+        .is_some()
+        .then(|| initial_projects.clone())
+        .flatten();
+    let fallback_registry = initial_parsed.clone().unwrap_or_default();
+    let (registry_tx, registry_rx) = tokio::sync::watch::channel(initial_parsed.map(Arc::new));
 
+    let mut initial_synced_projects = initial_projects.clone();
     if let Some(ref wdb) = writer_db {
         let initial_meta = order_up_core::digest::FleetInstanceMeta::from_registry(
             &fallback_registry,
@@ -684,7 +690,7 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
             wdb.now(),
         );
         if let Err(err) = wdb.sync_fleet_meta(initial_meta).await {
-            initial_projects = None;
+            initial_synced_projects = None;
             eprintln!("order-up-server: warning: cannot persist fleet metadata: {err}");
         }
     }
@@ -729,27 +735,30 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
                 }
             }
         };
-    let state = AppState {
-        bundled_benchmarks,
-        db: db.clone(),
-        writer: writer_db.clone(),
-        controller: controller.clone(),
-        api_write_token,
-        forecasts: forecasts.clone(),
-        builder,
-        logs_dir,
-        projects_file: projects_file.clone(),
-        fallback_registry,
-        limits,
-        live_environments,
-        allowed_hosts,
-        paseo_url,
-        host_alias: host_alias.clone(),
-        public_url: public_url.clone(),
-        fleet,
-        fixed_now: None,
-        metrics: metrics.clone(),
-    };
+    let state = AppState::with_registry_watch(
+        AppStateInner {
+            bundled_benchmarks,
+            db: db.clone(),
+            writer: writer_db.clone(),
+            controller: controller.clone(),
+            api_write_token,
+            forecasts: forecasts.clone(),
+            builder,
+            logs_dir,
+            projects_file: projects_file.clone(),
+            fallback_registry,
+            limits,
+            live_environments,
+            allowed_hosts,
+            paseo_url,
+            host_alias: host_alias.clone(),
+            public_url: public_url.clone(),
+            fleet,
+            fixed_now: None,
+            metrics: metrics.clone(),
+        },
+        registry_rx,
+    );
 
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(l) => l,
@@ -805,32 +814,46 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
             order_up_server::replication::monitor(config, &metrics.replication, token).await;
         });
     }
-    if let (Some(wdb), Some(path)) = (writer_db.clone(), projects_file.clone()) {
+    if let Some(path) = projects_file.clone() {
         let token = app_shutdown.clone();
+        let wdb = writer_db.clone();
         let owner = instance_owner.clone();
         let alias = host_alias.clone();
         let pub_url = public_url.clone();
         bg_tasks.spawn(async move {
-            let mut applied = initial_projects;
+            let mut published = initial_published_projects;
+            let mut synced = initial_synced_projects;
             loop {
                 // Subscribe before reading, including on startup. Atomic renames
                 // can preserve mtimes, so compare the actual registry bytes.
                 let changes = project_watch::arm(&path);
                 if let Ok(raw) = tokio::fs::read_to_string(&path).await {
-                    if applied.as_ref() != Some(&raw) {
+                    let need_publish = published.as_ref() != Some(&raw);
+                    let need_sync = wdb.is_some() && synced.as_ref() != Some(&raw);
+                    if need_publish || need_sync {
                         if let Ok(reg) = ProjectRegistry::from_toml_str(&raw) {
-                            let meta = order_up_core::digest::FleetInstanceMeta::from_registry(
-                                &reg,
-                                owner.as_deref(),
-                                alias.as_deref(),
-                                pub_url.as_deref(),
-                                wdb.now(),
-                            );
-                            match wdb.sync_fleet_meta(meta).await {
-                                Ok(_) => applied = Some(raw),
-                                Err(err) => eprintln!(
-                                    "order-up-server: failed to sync fleet metadata: {err}"
-                                ),
+                            let reg = Arc::new(reg);
+                            if need_publish {
+                                registry_tx.send_replace(Some(Arc::clone(&reg)));
+                                published = Some(raw.clone());
+                            }
+                            if let Some(ref wdb) = wdb {
+                                if need_sync {
+                                    let meta =
+                                        order_up_core::digest::FleetInstanceMeta::from_registry(
+                                            &reg,
+                                            owner.as_deref(),
+                                            alias.as_deref(),
+                                            pub_url.as_deref(),
+                                            wdb.now(),
+                                        );
+                                    match wdb.sync_fleet_meta(meta).await {
+                                        Ok(_) => synced = Some(raw),
+                                        Err(err) => eprintln!(
+                                            "order-up-server: failed to sync fleet metadata: {err}"
+                                        ),
+                                    }
+                                }
                             }
                         }
                     }

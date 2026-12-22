@@ -1,6 +1,8 @@
 //! Order detail (`/orders/{id}`), Run detail (`/runs/{id}`), and structured
 //! Maud + htmx decision controls (disabled while running in `--read-only` mode).
 
+use std::borrow::Cow;
+
 use axum::extract::{Form, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -562,7 +564,7 @@ pub async fn run_page(
     let label = if detail.run.identifier.is_empty() {
         short_id(&detail.run.id, 14)
     } else {
-        detail.run.identifier.clone()
+        Cow::Borrowed(detail.run.identifier.as_str())
     };
     let title = format!("Run {label}");
     let log_tail_short = state.read_run_log_tail(&detail.run.id, 22);

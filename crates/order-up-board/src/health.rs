@@ -9,6 +9,7 @@ use crate::board::{
 };
 use crate::source::{Event, Ledger, PaseoAgent};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -212,22 +213,32 @@ fn pct1(num: f64, den: f64) -> Option<f64> {
     Some(round1((num / den) * 100.0))
 }
 
-fn percentile(values: &[f64], p: f64) -> Option<f64> {
-    let mut vals: Vec<f64> = values
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .collect();
-    if vals.is_empty() {
+fn prepare_percentiles(values: &mut Vec<f64>) {
+    values.retain(|v| v.is_finite() && *v >= 0.0);
+    values.sort_by(f64::total_cmp);
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
         return None;
     }
-    vals.sort_by(f64::total_cmp);
-    if (p - 0.5).abs() < 1e-9 && vals.len() % 2 == 0 {
-        let mid = vals.len() / 2;
-        return Some(round1((vals[mid - 1] + vals[mid]) / 2.0));
+    if (p - 0.5).abs() < 1e-9 && sorted.len() % 2 == 0 {
+        let mid = sorted.len() / 2;
+        return Some(round1((sorted[mid - 1] + sorted[mid]) / 2.0));
     }
-    let idx = ((vals.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
-    Some(round1(vals[idx.min(vals.len() - 1)]))
+    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
+    Some(round1(sorted[idx.min(sorted.len() - 1)]))
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn classify_outcome(end: &Event) -> Outcome {
@@ -247,27 +258,27 @@ fn normalize_lane(raw: Option<&str>) -> &'static str {
     }
 }
 
-fn classify_wait_reason(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("without a contract")
-        || lower.contains("whole pool")
-        || lower.contains("whole-builder")
-        || lower.contains("whole builder")
+fn classify_wait_reason(raw: &str) -> Cow<'static, str> {
+    if contains_ascii_ci(raw, "without a contract")
+        || contains_ascii_ci(raw, "whole pool")
+        || contains_ascii_ci(raw, "whole-builder")
+        || contains_ascii_ci(raw, "whole builder")
     {
-        "Whole-builder drain (no budget contract)".to_string()
-    } else if lower.contains("repository or build directory") {
-        "Same-repo / build dir lock".to_string()
-    } else if lower.contains("capacity pool cannot fit") || lower.contains("shared build resources")
+        Cow::Borrowed("Whole-builder drain (no budget contract)")
+    } else if contains_ascii_ci(raw, "repository or build directory") {
+        Cow::Borrowed("Same-repo / build dir lock")
+    } else if contains_ascii_ci(raw, "capacity pool cannot fit")
+        || contains_ascii_ci(raw, "shared build resources")
     {
-        "Capacity pool full (RAM / jobs)".to_string()
-    } else if lower.contains("gate slots are occupied") {
-        "All shared gate slots occupied".to_string()
-    } else if lower.contains("reserved lane") || lower.contains("background") {
-        "Reserved lane / background contention".to_string()
-    } else if raw == GENERIC_OLDER_WAIT || lower.contains("older gate request") {
-        "Behind older gate in FIFO queue".to_string()
+        Cow::Borrowed("Capacity pool full (RAM / jobs)")
+    } else if contains_ascii_ci(raw, "gate slots are occupied") {
+        Cow::Borrowed("All shared gate slots occupied")
+    } else if contains_ascii_ci(raw, "reserved lane") || contains_ascii_ci(raw, "background") {
+        Cow::Borrowed("Reserved lane / background contention")
+    } else if raw == GENERIC_OLDER_WAIT || contains_ascii_ci(raw, "older gate request") {
+        Cow::Borrowed("Behind older gate in FIFO queue")
     } else {
-        clip(raw.trim(), 56)
+        Cow::Owned(clip(raw.trim(), 56))
     }
 }
 
@@ -278,9 +289,7 @@ fn primary_wait_reason<'a>(reasons: &[&'a str]) -> Option<&'a str> {
     reasons
         .iter()
         .copied()
-        .find(|r| {
-            *r != GENERIC_OLDER_WAIT && !r.to_ascii_lowercase().contains("older gate request")
-        })
+        .find(|r| *r != GENERIC_OLDER_WAIT && !contains_ascii_ci(r, "older gate request"))
         .or_else(|| reasons.first().copied())
 }
 
@@ -546,7 +555,7 @@ pub fn build(
         total_wait_minutes: f64,
         waits: Vec<f64>,
     }
-    let mut wait_cause_map: BTreeMap<String, WaitCauseAcc> = BTreeMap::new();
+    let mut wait_cause_map: BTreeMap<Cow<'static, str>, WaitCauseAcc> = BTreeMap::new();
 
     struct AgentOutcome {
         end_at: f64,
@@ -567,11 +576,11 @@ pub fn build(
         last_project: Option<String>,
         last_end_at: f64,
     }
-    let mut agent_acc_map: HashMap<String, AgentAcc> = HashMap::new();
+    let mut agent_acc_map: HashMap<&str, AgentAcc> = HashMap::new();
 
-    struct ModelAcc {
-        provider: Option<String>,
-        agent_ids: HashSet<String>,
+    struct ModelAcc<'a> {
+        provider: Option<&'a str>,
+        agent_ids: HashSet<&'a str>,
         gates: usize,
         passed: usize,
         failed: usize,
@@ -579,7 +588,7 @@ pub fn build(
         total_run: f64,
         total_wait: f64,
     }
-    let mut model_acc_map: BTreeMap<String, ModelAcc> = BTreeMap::new();
+    let mut model_acc_map: BTreeMap<&str, ModelAcc<'_>> = BTreeMap::new();
 
     struct ProjectAcc {
         gates: usize,
@@ -592,7 +601,7 @@ pub fn build(
         total_run: f64,
         slowest_job: Option<(f64, String)>,
     }
-    let mut project_acc_map: BTreeMap<String, ProjectAcc> = BTreeMap::new();
+    let mut project_acc_map: BTreeMap<&str, ProjectAcc> = BTreeMap::new();
 
     for adm in &admissions {
         let Some(end) = adm.end else {
@@ -643,27 +652,21 @@ pub fn build(
             acc.waits.push(wait_min);
         }
 
-        let project = adm
-            .queued
-            .project
-            .clone()
-            .unwrap_or_else(|| "unknown project".to_string());
+        let project = adm.queued.project.as_deref().unwrap_or("unknown project");
         let title = admission_title(adm);
 
         // Project rollup.
-        let p_acc = project_acc_map
-            .entry(project.clone())
-            .or_insert(ProjectAcc {
-                gates: 0,
-                passed: 0,
-                failed: 0,
-                exclusive_gates: 0,
-                waits: Vec::new(),
-                runs: Vec::new(),
-                total_wait: 0.0,
-                total_run: 0.0,
-                slowest_job: None,
-            });
+        let p_acc = project_acc_map.entry(project).or_insert(ProjectAcc {
+            gates: 0,
+            passed: 0,
+            failed: 0,
+            exclusive_gates: 0,
+            waits: Vec::new(),
+            runs: Vec::new(),
+            total_wait: 0.0,
+            total_run: 0.0,
+            slowest_job: None,
+        });
         p_acc.gates += 1;
         if outcome == Outcome::Ok {
             p_acc.passed += 1;
@@ -689,21 +692,19 @@ pub fn build(
 
         // Agent + Model rollups.
         if let Some(agent_id) = adm.queued.paseo_agent.as_deref() {
-            let a_acc = agent_acc_map
-                .entry(agent_id.to_string())
-                .or_insert(AgentAcc {
-                    gates: 0,
-                    passed: 0,
-                    failed: 0,
-                    hung: 0,
-                    cancelled: 0,
-                    total_wait: 0.0,
-                    total_run: 0.0,
-                    outcomes: Vec::new(),
-                    last_gate_title: None,
-                    last_project: None,
-                    last_end_at: f64::NEG_INFINITY,
-                });
+            let a_acc = agent_acc_map.entry(agent_id).or_insert(AgentAcc {
+                gates: 0,
+                passed: 0,
+                failed: 0,
+                hung: 0,
+                cancelled: 0,
+                total_wait: 0.0,
+                total_run: 0.0,
+                outcomes: Vec::new(),
+                last_gate_title: None,
+                last_project: None,
+                last_end_at: f64::NEG_INFINITY,
+            });
             a_acc.gates += 1;
             match outcome {
                 Outcome::Ok => a_acc.passed += 1,
@@ -723,16 +724,16 @@ pub fn build(
             });
             if end.at >= a_acc.last_end_at {
                 a_acc.last_end_at = end.at;
-                a_acc.last_gate_title = Some(title.clone());
-                a_acc.last_project = Some(project.clone());
+                a_acc.last_gate_title = Some(title);
+                a_acc.last_project = Some(project.to_string());
             }
 
             let meta = agent_map.get(agent_id).copied();
             let model_name = meta
-                .and_then(|m| m.model.clone().or_else(|| m.provider.clone()))
-                .unwrap_or_else(|| "unattributed".to_string());
+                .and_then(|m| m.model.as_deref().or(m.provider.as_deref()))
+                .unwrap_or("unattributed");
             let m_acc = model_acc_map.entry(model_name).or_insert(ModelAcc {
-                provider: meta.and_then(|m| m.provider.clone()),
+                provider: meta.and_then(|m| m.provider.as_deref()),
                 agent_ids: HashSet::new(),
                 gates: 0,
                 passed: 0,
@@ -741,7 +742,7 @@ pub fn build(
                 total_run: 0.0,
                 total_wait: 0.0,
             });
-            m_acc.agent_ids.insert(agent_id.to_string());
+            m_acc.agent_ids.insert(agent_id);
             m_acc.gates += 1;
             if outcome == Outcome::Ok {
                 m_acc.passed += 1;
@@ -763,9 +764,9 @@ pub fn build(
         }
         let active_floor =
             agent.status == "running" || agent.status == "error" || agent.requires_attention;
-        if active_floor && !agent_acc_map.contains_key(&agent.id) {
+        if active_floor && !agent_acc_map.contains_key(agent.id.as_str()) {
             agent_acc_map.insert(
-                agent.id.clone(),
+                agent.id.as_str(),
                 AgentAcc {
                     gates: 0,
                     passed: 0,
@@ -793,13 +794,16 @@ pub fn build(
         .sum();
     let mut wait_causes: Vec<WaitCauseStat> = wait_cause_map
         .into_iter()
-        .map(|(cause, acc)| WaitCauseStat {
-            cause,
-            admissions: acc.admissions,
-            events: acc.events,
-            total_wait_minutes: round1(acc.total_wait_minutes),
-            p90_wait_minutes: percentile(&acc.waits, 0.9),
-            share_pct: pct1(acc.total_wait_minutes, attributed_wait_total).unwrap_or(0.0),
+        .map(|(cause, mut acc)| {
+            prepare_percentiles(&mut acc.waits);
+            WaitCauseStat {
+                cause: cause.into_owned(),
+                admissions: acc.admissions,
+                events: acc.events,
+                total_wait_minutes: round1(acc.total_wait_minutes),
+                p90_wait_minutes: percentile_sorted(&acc.waits, 0.9),
+                share_pct: pct1(acc.total_wait_minutes, attributed_wait_total).unwrap_or(0.0),
+            }
         })
         .collect();
     wait_causes.sort_by(|a, b| {
@@ -814,8 +818,8 @@ pub fn build(
     let mut agent_rows: Vec<(u64, AgentHealthRow)> = Vec::new();
     for (agent_id, mut acc) in agent_acc_map {
         acc.outcomes.sort_by(|a, b| a.end_at.total_cmp(&b.end_at));
-        let meta = agent_map.get(agent_id.as_str()).copied();
-        let on_live_gate = live_gate_agents.contains(agent_id.as_str());
+        let meta = agent_map.get(agent_id).copied();
+        let on_live_gate = live_gate_agents.contains(agent_id);
         let status = meta
             .map(|m| {
                 if m.archived {
@@ -955,13 +959,13 @@ pub fn build(
             .map(|o| o.outcome.as_str().to_string())
             .collect();
 
-        let paseo_url_val = paseo_thread_url(paseo_url, server_id, &agent_id);
-        let paseo_app_url_val = paseo_app_deep_link(server_id, &agent_id);
+        let paseo_url_val = paseo_thread_url(paseo_url, server_id, agent_id);
+        let paseo_app_url_val = paseo_app_deep_link(server_id, agent_id);
 
         agent_rows.push((
             friction,
             AgentHealthRow {
-                agent_id,
+                agent_id: agent_id.to_string(),
                 title,
                 project,
                 model: meta.and_then(|m| m.model.clone()),
@@ -1010,8 +1014,8 @@ pub fn build(
             let agent_count = acc.agent_ids.len();
             let decided = acc.passed + acc.failed;
             ModelHealthRow {
-                model,
-                provider: acc.provider,
+                model: model.to_string(),
+                provider: acc.provider.map(str::to_string),
                 agents: agent_count,
                 gates: acc.gates,
                 passed: acc.passed,
@@ -1039,21 +1043,23 @@ pub fn build(
     // Finalize project rows.
     let mut projects: Vec<ProjectHealthRow> = project_acc_map
         .into_iter()
-        .map(|(project, acc)| {
+        .map(|(project, mut acc)| {
             let decided = acc.passed + acc.failed;
             let unmeasured_offender =
                 acc.exclusive_gates >= 3 && acc.exclusive_gates * 2 >= acc.gates;
+            prepare_percentiles(&mut acc.waits);
+            prepare_percentiles(&mut acc.runs);
             ProjectHealthRow {
-                project,
+                project: project.to_string(),
                 gates: acc.gates,
                 passed: acc.passed,
                 failed: acc.failed,
                 pass_rate_pct: pct1(acc.passed as f64, decided as f64),
                 exclusive_gates: acc.exclusive_gates,
-                wait_p50_minutes: percentile(&acc.waits, 0.5),
-                wait_p90_minutes: percentile(&acc.waits, 0.9),
-                run_p50_minutes: percentile(&acc.runs, 0.5),
-                run_p90_minutes: percentile(&acc.runs, 0.9),
+                wait_p50_minutes: percentile_sorted(&acc.waits, 0.5),
+                wait_p90_minutes: percentile_sorted(&acc.waits, 0.9),
+                run_p50_minutes: percentile_sorted(&acc.runs, 0.5),
+                run_p90_minutes: percentile_sorted(&acc.runs, 0.9),
                 total_wait_minutes: round1(acc.total_wait),
                 total_run_minutes: round1(acc.total_run),
                 top_slow_job: acc.slowest_job.map(|(_, title)| title),
@@ -1071,6 +1077,8 @@ pub fn build(
 
     let decided_gates = passed_gates + failed_gates;
     let timeline = build_timeline(&admissions, ledger, now);
+    prepare_percentiles(&mut all_waits);
+    prepare_percentiles(&mut all_runs);
 
     HealthReport {
         scheduling: scheduling::report(&admissions, ledger, now, window_start),
@@ -1090,12 +1098,12 @@ pub fn build(
         total_wait_minutes: round1(total_wait_minutes),
         total_run_minutes: round1(total_run_minutes),
         flow_efficiency_pct: pct1(total_run_minutes, total_run_minutes + total_wait_minutes),
-        wait_p50_minutes: percentile(&all_waits, 0.5),
-        wait_p90_minutes: percentile(&all_waits, 0.9),
-        wait_max_minutes: all_waits.iter().copied().reduce(f64::max).map(round1),
-        run_p50_minutes: percentile(&all_runs, 0.5),
-        run_p90_minutes: percentile(&all_runs, 0.9),
-        run_max_minutes: all_runs.iter().copied().reduce(f64::max).map(round1),
+        wait_p50_minutes: percentile_sorted(&all_waits, 0.5),
+        wait_p90_minutes: percentile_sorted(&all_waits, 0.9),
+        wait_max_minutes: all_waits.last().copied().map(round1),
+        run_p50_minutes: percentile_sorted(&all_runs, 0.5),
+        run_p90_minutes: percentile_sorted(&all_runs, 0.9),
+        run_max_minutes: all_runs.last().copied().map(round1),
         stuck_agent_count,
         timeline_hours: TIMELINE_HOURS,
         timeline,

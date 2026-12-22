@@ -13,7 +13,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -22,6 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::actor::Actor;
@@ -166,8 +166,72 @@ impl Tracker {
         self.error = Some(error);
     }
 
+    fn summary(&self, stale_after: Duration) -> ReplicationSummary {
+        ReplicationSummary {
+            stale_after_seconds: stale_after.as_secs(),
+            last_attempt_at: self.last_attempt_at,
+            last_success_at: self.last_success_at,
+            observed_txid: self.observed,
+            replicated_txid: self.replicated,
+            pending_positions: self.pending.len(),
+            error: self.error,
+        }
+    }
+
+    #[cfg(test)]
     fn status(&self, now: i64, stale_after: Duration) -> ReplicationStatus {
-        let stale_after_seconds = stale_after.as_secs();
+        self.summary(stale_after).status(now)
+    }
+
+    /// Publish both positions together. During a slow listing, readers keep
+    /// seeing the previous completed check, including any failure.
+    async fn confirm(
+        &mut self,
+        cell: &ReplicationCell,
+        stale_after: Duration,
+        observed: u64,
+        at: i64,
+        listing: impl std::future::Future<Output = Result<u64, &'static str>>,
+    ) {
+        let result = listing.await;
+        let finished = now_unix();
+        self.flushed(observed, at);
+        match result {
+            Ok(replicated) => self.replicated(replicated, finished),
+            Err(error) => self.failed(finished, error),
+        }
+        cell.publish(self.summary(stale_after));
+    }
+}
+
+/// Compact `Copy` snapshot published by the single-owner monitor task so
+/// [`ReplicationCell::snapshot`] computes `lag_seconds` and `state` lock-free
+/// without touching `Tracker`'s pending queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplicationSummary {
+    stale_after_seconds: u64,
+    last_attempt_at: Option<i64>,
+    last_success_at: Option<i64>,
+    observed_txid: Option<u64>,
+    replicated_txid: Option<u64>,
+    pending_positions: usize,
+    error: Option<&'static str>,
+}
+
+impl ReplicationSummary {
+    fn pending(stale_after: Duration) -> Self {
+        Self {
+            stale_after_seconds: stale_after.as_secs(),
+            last_attempt_at: None,
+            last_success_at: None,
+            observed_txid: None,
+            replicated_txid: None,
+            pending_positions: 0,
+            error: None,
+        }
+    }
+
+    fn status(self, now: i64) -> ReplicationStatus {
         let lag_seconds = self.last_success_at.map(|at| now.saturating_sub(at).max(0));
         let state = if self.error.is_some() {
             ReplicationState::Failed
@@ -175,7 +239,9 @@ impl Tracker {
             ReplicationState::Pending
         } else {
             match lag_seconds {
-                Some(lag) if lag.unsigned_abs() <= stale_after_seconds => ReplicationState::Healthy,
+                Some(lag) if lag.unsigned_abs() <= self.stale_after_seconds => {
+                    ReplicationState::Healthy
+                }
                 _ => ReplicationState::Lagging,
             }
         };
@@ -184,63 +250,83 @@ impl Tracker {
             last_attempt_at: self.last_attempt_at,
             last_success_at: self.last_success_at,
             lag_seconds,
-            stale_after_seconds,
-            observed_txid: self.observed,
-            replicated_txid: self.replicated,
-            pending_positions: self.pending.len(),
+            stale_after_seconds: self.stale_after_seconds,
+            observed_txid: self.observed_txid,
+            replicated_txid: self.replicated_txid,
+            pending_positions: self.pending_positions,
             error: self.error,
         }
     }
 }
 
-/// Shared slot for the monitor's results. Unconfigured until
+/// Shared lock-free slot for the monitor's latest summary. Unconfigured until
 /// [`ReplicationCell::configure`] runs, so servers without Litestream report
 /// nothing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReplicationCell {
-    inner: Mutex<Option<(Tracker, Duration)>>,
+    tx: watch::Sender<Option<ReplicationSummary>>,
+    rx: watch::Receiver<Option<ReplicationSummary>>,
+}
+
+impl Default for ReplicationCell {
+    fn default() -> Self {
+        let (tx, rx) = watch::channel(None);
+        Self { tx, rx }
+    }
 }
 
 impl ReplicationCell {
     pub fn configure(&self, stale_after: Duration) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.is_none() {
-            *inner = Some((Tracker::default(), stale_after));
-        }
+        self.tx.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(ReplicationSummary::pending(stale_after));
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// `None` when replication is not configured.
     pub fn snapshot(&self, now: i64) -> Option<ReplicationStatus> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .as_ref()
-            .map(|(tracker, stale_after)| tracker.status(now, *stale_after))
+        let summary = *self.rx.borrow();
+        summary.map(|s| s.status(now))
     }
 
-    fn update(&self, apply: impl FnOnce(&mut Tracker)) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((tracker, _)) = inner.as_mut() {
-            apply(tracker);
-        }
+    fn publish(&self, summary: ReplicationSummary) {
+        self.tx.send_replace(Some(summary));
     }
+}
 
-    /// Publish both positions together. During a slow listing, readers keep
-    /// seeing the previous completed check, including any failure.
-    async fn confirm(
-        &self,
-        observed: u64,
-        at: i64,
-        listing: impl std::future::Future<Output = Result<u64, &'static str>>,
-    ) {
-        let result = listing.await;
-        let finished = now_unix();
-        self.update(|tracker| {
-            tracker.flushed(observed, at);
-            match result {
-                Ok(replicated) => tracker.replicated(replicated, finished),
-                Err(error) => tracker.failed(finished, error),
+/// Privately owned pending-flush tracker for the monitor task (and stateful
+/// multi-step tests), keeping the 10k-entry `VecDeque` off the reader path.
+#[derive(Debug, Default)]
+pub struct ReplicationTracker {
+    tracker: Tracker,
+}
+
+impl ReplicationTracker {
+    /// One confirmation: flush, compare with the replica's position, and
+    /// publish the compact summary into `cell`.
+    pub async fn check_once(&mut self, config: &ReplicationConfig, cell: &ReplicationCell) {
+        cell.configure(config.stale_after);
+        // Every change committed before this moment is in the flushed position.
+        let at = now_unix();
+        let flushed = tokio::time::timeout(FLUSH_TIMEOUT, flush(&config.socket, &config.database))
+            .await
+            .unwrap_or(Err("Litestream flush timed out"));
+        let observed = match flushed {
+            Ok(txid) => txid,
+            Err(error) => {
+                self.tracker.failed(now_unix(), error);
+                cell.publish(self.tracker.summary(config.stale_after));
+                return;
             }
-        });
+        };
+        let listing = replica_position(&config.program, &config.replica);
+        self.tracker
+            .confirm(cell, config.stale_after, observed, at, listing)
+            .await;
     }
 }
 
@@ -248,13 +334,15 @@ fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-/// Runs [`check_once`] every minute until `shutdown`.
+/// Runs [`ReplicationTracker::check_once`] every minute until `shutdown`,
+/// keeping `Tracker` privately owned by this monitor task.
 pub async fn monitor(
     config: ReplicationConfig,
     cell: &ReplicationCell,
     shutdown: CancellationToken,
 ) {
     cell.configure(config.stale_after);
+    let mut tracker = ReplicationTracker::default();
     let mut interval = tokio::time::interval(CHECK_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -263,27 +351,17 @@ pub async fn monitor(
             _ = interval.tick() => {
                 tokio::select! {
                     () = shutdown.cancelled() => break,
-                    () = check_once(&config, cell) => {}
+                    () = tracker.check_once(&config, cell) => {}
                 }
             }
         }
     }
 }
 
-/// One confirmation: flush, then compare with the replica's position.
+/// One confirmation using a fresh tracker: flush, then compare with the replica's position.
 pub async fn check_once(config: &ReplicationConfig, cell: &ReplicationCell) {
-    cell.configure(config.stale_after);
-    // Every change committed before this moment is in the flushed position.
-    let at = now_unix();
-    let flushed = tokio::time::timeout(FLUSH_TIMEOUT, flush(&config.socket, &config.database))
-        .await
-        .unwrap_or(Err("Litestream flush timed out"));
-    let observed = match flushed {
-        Ok(txid) => txid,
-        Err(error) => return cell.update(|t| t.failed(now_unix(), error)),
-    };
-    let listing = replica_position(&config.program, &config.replica);
-    cell.confirm(observed, at, listing).await;
+    let mut tracker = ReplicationTracker::default();
+    tracker.check_once(config, cell).await;
 }
 
 /// Asks the daemon to copy pending WAL into local LTX files and returns the
@@ -629,23 +707,37 @@ mod tests {
     async fn listing_publishes_both_positions_only_when_complete() {
         let cell = ReplicationCell::default();
         cell.configure(STALE);
-        cell.confirm(7, 100, async { Err("cannot list the replica") })
+        let mut tracker = Tracker::default();
+        tracker
+            .confirm(&cell, STALE, 7, 100, async {
+                Err("cannot list the replica")
+            })
             .await;
         let failed = cell.snapshot(200).unwrap();
         assert_eq!(failed.state, ReplicationState::Failed);
         assert_eq!(failed.pending_positions, 1);
         assert_eq!(failed.observed_txid, None);
 
-        cell.confirm(8, 200, async {
-            assert_eq!(cell.snapshot(200).unwrap(), failed);
-            Ok(7)
-        })
-        .await;
+        tracker
+            .confirm(&cell, STALE, 8, 200, async {
+                assert_eq!(cell.snapshot(200).unwrap(), failed);
+                Ok(7)
+            })
+            .await;
         let status = cell.snapshot(200).unwrap();
         assert_eq!(status.observed_txid, Some(8));
         assert_eq!(status.replicated_txid, Some(7));
         assert_eq!(status.last_success_at, Some(100));
         assert_eq!(status.pending_positions, 1);
+
+        // Lock-free snapshot computes lag and transitions Healthy -> Lagging dynamically as `now` advances.
+        assert_eq!(
+            cell.snapshot(1_000).unwrap().state,
+            ReplicationState::Healthy
+        );
+        let aged = cell.snapshot(1_001).unwrap();
+        assert_eq!(aged.state, ReplicationState::Lagging);
+        assert_eq!(aged.lag_seconds, Some(901));
     }
 
     #[test]

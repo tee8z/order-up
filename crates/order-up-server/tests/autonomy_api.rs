@@ -15,7 +15,7 @@ use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_core::format_utc_seconds;
 use order_up_db::{OrderUpReadDb, MIGRATOR};
 use order_up_server::router::router;
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::ConnectOptions;
 use tempfile::TempDir;
@@ -111,7 +111,7 @@ deployment = "Manual rollout."
     let fallback_registry =
         ProjectRegistry::from_toml_str(&std::fs::read_to_string(&projects_path).unwrap()).unwrap();
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db,
         writer: None,
         controller: None,
@@ -131,7 +131,7 @@ deployment = "Manual rollout."
         fleet: None,
         fixed_now: Some(now),
         metrics: Arc::new(ServerMetrics::default()),
-    };
+    });
     (tmp, state)
 }
 

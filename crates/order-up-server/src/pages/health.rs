@@ -1,5 +1,6 @@
 //! Kitchen health, bottleneck, wait-cause, and stuck-agent diagnostics (`/health` and `/builder/api/health.json`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use axum::extract::{Query, State};
@@ -295,30 +296,39 @@ pub fn render_health(report: &HealthReport) -> Markup {
     let stats = [
         StatItem {
             label: "Gates & pass rate",
-            value: format!("{} · {}", report.total_gates, fmt_pct(report.pass_rate_pct)),
-            sub: Some(format!(
-                "{} ✓ · {} ✗ · {} cancelled",
-                report.passed_gates, report.failed_gates, report.cancelled_gates
-            )),
+            value: format!("{} · {}", report.total_gates, fmt_pct(report.pass_rate_pct)).into(),
+            sub: Some(
+                format!(
+                    "{} ✓ · {} ✗ · {} cancelled",
+                    report.passed_gates, report.failed_gates, report.cancelled_gates
+                )
+                .into(),
+            ),
             class: "",
         },
         StatItem {
             label: "Flow efficiency",
-            value: fmt_pct(report.flow_efficiency_pct),
-            sub: Some(format!(
-                "{} run / {} wait",
-                fmt_mins(report.total_run_minutes),
-                fmt_mins(report.total_wait_minutes)
-            )),
+            value: fmt_pct(report.flow_efficiency_pct).into(),
+            sub: Some(
+                format!(
+                    "{} run / {} wait",
+                    fmt_mins(report.total_run_minutes),
+                    fmt_mins(report.total_wait_minutes)
+                )
+                .into(),
+            ),
             class: eff_cls,
         },
         StatItem {
             label: "Whole-builder share",
-            value: fmt_pct(report.exclusive_pct),
-            sub: Some(format!(
-                "{} whole · {} shared · {} hung",
-                report.exclusive_gates, report.shared_gates, report.hung_gates
-            )),
+            value: fmt_pct(report.exclusive_pct).into(),
+            sub: Some(
+                format!(
+                    "{} whole · {} shared · {} hung",
+                    report.exclusive_gates, report.shared_gates, report.hung_gates
+                )
+                .into(),
+            ),
             class: if report.exclusive_pct.is_some_and(|p| p >= 30.0) {
                 "warn"
             } else {
@@ -327,12 +337,15 @@ pub fn render_health(report: &HealthReport) -> Markup {
         },
         StatItem {
             label: "Stuck / thrashing agents",
-            value: report.stuck_agent_count.to_string(),
-            sub: Some(format!(
-                "wait p90 {} · run p90 {}",
-                fmt_opt_mins(report.wait_p90_minutes),
-                fmt_opt_mins(report.run_p90_minutes)
-            )),
+            value: report.stuck_agent_count.to_string().into(),
+            sub: Some(
+                format!(
+                    "wait p90 {} · run p90 {}",
+                    fmt_opt_mins(report.wait_p90_minutes),
+                    fmt_opt_mins(report.run_p90_minutes)
+                )
+                .into(),
+            ),
             class: stuck_cls,
         },
     ];
@@ -631,15 +644,15 @@ fn render_self_correction_and_schedule(
         StatItem {
             label: "Repeat-violation rate",
             value: match (lessons_summary, repeat_rate_pct) {
-                (Some(s), Some(pct)) if s.total_lessons > 0 => format!("{pct:.0}%"),
-                (Some(_), _) => "—".to_owned(),
-                (None, _) => "Unavailable".to_owned(),
+                (Some(s), Some(pct)) if s.total_lessons > 0 => Cow::Owned(format!("{pct:.0}%")),
+                (Some(_), _) => Cow::Borrowed("—"),
+                (None, _) => Cow::Borrowed("Unavailable"),
             },
             sub: lessons_summary.map(|s| {
-                format!(
+                Cow::Owned(format!(
                     "{} repeat / {} total lessons",
                     s.repeat_violations, s.total_lessons
-                )
+                ))
             }),
             class: match (lessons_summary, repeat_rate_pct) {
                 (Some(_), Some(pct)) if pct >= 25.0 => "bad",
@@ -651,13 +664,15 @@ fn render_self_correction_and_schedule(
         StatItem {
             label: "Unconsolidated lessons",
             value: brief
-                .map(|b| b.total_unconsolidated.to_string())
-                .or_else(|| lessons_summary.map(|s| s.unconsolidated_lessons.to_string()))
-                .unwrap_or_else(|| "Unavailable".to_owned()),
+                .map(|b| Cow::Owned(b.total_unconsolidated.to_string()))
+                .or_else(|| {
+                    lessons_summary.map(|s| Cow::Owned(s.unconsolidated_lessons.to_string()))
+                })
+                .unwrap_or(Cow::Borrowed("Unavailable")),
             sub: schedule
                 .and_then(|s| s.skill_consolidate.latest_run_stage.as_ref())
-                .map(|stage| format!("last skill-consolidate: {stage}"))
-                .or_else(|| brief.map(|b| format!("{} in brief", b.included_lessons))),
+                .map(|stage| Cow::Owned(format!("last skill-consolidate: {stage}")))
+                .or_else(|| brief.map(|b| Cow::Owned(format!("{} in brief", b.included_lessons)))),
             class: if brief
                 .map(|b| b.total_unconsolidated)
                 .or_else(|| lessons_summary.map(|s| s.unconsolidated_lessons))
@@ -672,28 +687,30 @@ fn render_self_correction_and_schedule(
         StatItem {
             label: "Deterministic check candidates",
             value: lessons_summary
-                .map(|s| s.deterministic_check_candidates.to_string())
-                .unwrap_or_else(|| "Unavailable".to_owned()),
+                .map(|s| Cow::Owned(s.deterministic_check_candidates.to_string()))
+                .unwrap_or(Cow::Borrowed("Unavailable")),
             sub: brief
                 .map(|b| {
-                    format!(
+                    Cow::Owned(format!(
                         "{} unconsolidated · {} owner rules",
                         b.deterministic_candidate_count, b.owner_profile_count
-                    )
+                    ))
                 })
-                .or_else(|| Some("Rules promotable into lint/gate checks".to_owned())),
+                .or(Some(Cow::Borrowed(
+                    "Rules promotable into lint/gate checks",
+                ))),
             class: "",
         },
         StatItem {
             label: "Advisor rescue rate",
             value: advisor
-                .map(|a| fmt_pct(a.rescue_rate_pct))
-                .unwrap_or_else(|| "Unavailable".to_owned()),
+                .map(|a| Cow::Owned(fmt_pct(a.rescue_rate_pct)))
+                .unwrap_or(Cow::Borrowed("Unavailable")),
             sub: advisor.map(|a| {
-                format!(
+                Cow::Owned(format!(
                     "{}/{} consulted runs · {} calls",
                     a.rescued_runs, a.consulted_runs, a.total_rounds
-                )
+                ))
             }),
             class: if advisor.is_some_and(|a| a.rescued_runs > 0) {
                 "ok"

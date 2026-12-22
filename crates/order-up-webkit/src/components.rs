@@ -1,6 +1,8 @@
 //! Reusable Maud UI components for order up's read-only and operator views.
 
-use maud::{html, Markup};
+use std::borrow::Cow;
+
+use maud::{html, Markup, Render};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -42,6 +44,17 @@ impl Tone {
         }
     }
 
+    pub fn chip_css_class(self) -> &'static str {
+        match self {
+            Self::Moving => "chip moving",
+            Self::Decision => "chip decision",
+            Self::Stopped => "chip stopped",
+            Self::Done => "chip done",
+            Self::Waiting => "chip waiting",
+            Self::Idle => "chip idle",
+        }
+    }
+
     pub fn symbol(self) -> &'static str {
         match self {
             Self::Moving => "▶",
@@ -57,7 +70,7 @@ impl Tone {
 /// Andon signal chip carrying symbol + label + color so meaning never relies on color alone.
 pub fn signal_chip(tone: Tone, label: &str) -> Markup {
     html! {
-        span class=(format!("chip {}", tone.css_class())) {
+        span class=(tone.chip_css_class()) {
             (tone.symbol()) " " (label)
         }
     }
@@ -106,9 +119,21 @@ pub fn ref_badge(text: &str) -> Markup {
 /// KPI item rendered in [`stat_strip`].
 pub struct StatItem<'a> {
     pub label: &'a str,
-    pub value: String,
-    pub sub: Option<String>,
+    pub value: Cow<'a, str>,
+    pub sub: Option<Cow<'a, str>>,
     pub class: &'a str,
+}
+
+struct StatClass<'a>(&'a str);
+
+impl Render for StatClass<'_> {
+    fn render_to(&self, buffer: &mut String) {
+        buffer.push_str("stat");
+        if !self.0.is_empty() {
+            buffer.push(' ');
+            self.0.render_to(buffer);
+        }
+    }
 }
 
 /// Responsive KPI strip for page summaries.
@@ -116,7 +141,7 @@ pub fn stat_strip(items: &[StatItem<'_>]) -> Markup {
     html! {
         div class="stats" {
             @for item in items {
-                div class=(if item.class.is_empty() { "stat".to_owned() } else { format!("stat {}", item.class) }) {
+                div class=(StatClass(item.class)) {
                     div class="stat-label" { (item.label) }
                     div class="stat-value" { (item.value) }
                     @if let Some(sub) = &item.sub {
@@ -150,14 +175,16 @@ pub fn error_panel(status_code: u16, heading: &str, detail: &str) -> Markup {
 
 /// Sanitizes an external GitHub PR URL before rendering a link (rejects non-https/non-github URLs).
 pub fn pr_link(url: &str) -> Markup {
-    let safe = url.starts_with("https://github.com/");
-    if safe {
-        let short = url
-            .trim_start_matches("https://github.com/")
-            .replace("/pull/", " #");
+    if let Some(rest) = url.strip_prefix("https://github.com/") {
+        let mut parts = rest.split("/pull/");
+        let first = parts.next().unwrap_or(rest);
         html! {
             a href=(url) target="_blank" rel="noopener noreferrer" {
-                (short) " ↗"
+                (first)
+                @for part in parts {
+                    " #" (part)
+                }
+                " ↗"
             }
         }
     } else {
@@ -210,36 +237,36 @@ pub fn paseo_agent_link(
 }
 
 /// Formats an ISO-8601/RFC-3339 timestamp relative to `now` (e.g. `just now`, `14m ago`, `3h ago`).
-pub fn relative_age(stamp: &str, now: OffsetDateTime) -> String {
+pub fn relative_age(stamp: &str, now: OffsetDateTime) -> Cow<'_, str> {
     let trimmed = stamp.trim();
     if trimmed.is_empty() {
-        return "—".to_owned();
+        return Cow::Borrowed("—");
     }
     let Ok(parsed) = OffsetDateTime::parse(trimmed, &Rfc3339) else {
-        return trimmed.to_owned();
+        return Cow::Borrowed(trimmed);
     };
     let secs = (now - parsed).whole_seconds();
     format_elapsed_secs(secs)
 }
 
 /// Formats an elapsed duration in seconds cleanly for humans.
-pub fn format_elapsed_secs(secs: i64) -> String {
+pub fn format_elapsed_secs(secs: i64) -> Cow<'static, str> {
     if secs < 0 {
-        return "in the future".to_owned();
+        return Cow::Borrowed("in the future");
     }
     if secs < 45 {
-        return "just now".to_owned();
+        return Cow::Borrowed("just now");
     }
     let mins = secs / 60;
     if mins < 60 {
-        return format!("{mins}m ago");
+        return Cow::Owned(format!("{mins}m ago"));
     }
     let hours = mins / 60;
     if hours < 48 {
-        return format!("{hours}h ago");
+        return Cow::Owned(format!("{hours}h ago"));
     }
     let days = hours / 24;
-    format!("{days}d ago")
+    Cow::Owned(format!("{days}d ago"))
 }
 
 /// Formats a UTC timestamp (`HH:MM:SS UTC`) for live refresh banners.
@@ -254,46 +281,50 @@ pub fn format_utc_clock(now: OffsetDateTime) -> String {
 
 /// Formats an RFC-3339 observed timestamp consistently as `HH:MM:SS UTC` (falling back
 /// to the trimmed input if unparseable).
-pub fn format_observed_clock(stamp: &str) -> String {
+pub fn format_observed_clock(stamp: &str) -> Cow<'_, str> {
     let trimmed = stamp.trim();
     if trimmed.is_empty() {
-        return "—".to_owned();
+        return Cow::Borrowed("—");
     }
     match OffsetDateTime::parse(trimmed, &Rfc3339) {
-        Ok(parsed) => format_utc_clock(parsed.to_offset(time::UtcOffset::UTC)),
-        Err(_) => trimmed.to_owned(),
+        Ok(parsed) => Cow::Owned(format_utc_clock(parsed.to_offset(time::UtcOffset::UTC))),
+        Err(_) => Cow::Borrowed(trimmed),
     }
 }
 
 /// Formats an RFC-3339 timestamp with calendar month/day (`MM-DD HH:MM UTC`) so
 /// multi-day logbook timelines never confuse a 19-minute step across a 24h boundary.
-pub fn format_short_utc(stamp: &str) -> String {
+pub fn format_short_utc(stamp: &str) -> Cow<'_, str> {
     let trimmed = stamp.trim();
     if trimmed.is_empty() {
-        return "—".to_owned();
+        return Cow::Borrowed("—");
     }
     match OffsetDateTime::parse(trimmed, &Rfc3339) {
         Ok(parsed) => {
             let utc = parsed.to_offset(time::UtcOffset::UTC);
-            format!(
+            Cow::Owned(format!(
                 "{:02}-{:02} {:02}:{:02} UTC",
                 u8::from(utc.month()),
                 utc.day(),
                 utc.hour(),
                 utc.minute()
-            )
+            ))
         }
-        Err(_) => trimmed.to_owned(),
+        Err(_) => Cow::Borrowed(trimmed),
     }
 }
 
 /// Shortens long identifiers / git SHAs cleanly without splitting UTF-8 boundaries.
-pub fn short_id(value: &str, max_chars: usize) -> String {
-    let mut out: String = value.chars().take(max_chars).collect();
-    if value.chars().count() > max_chars {
-        out.push('…');
+pub fn short_id(value: &str, max_chars: usize) -> Cow<'_, str> {
+    match value.char_indices().nth(max_chars) {
+        None => Cow::Borrowed(value),
+        Some((cut, _)) => {
+            let mut out = String::with_capacity(cut + '…'.len_utf8());
+            out.push_str(&value[..cut]);
+            out.push('…');
+            Cow::Owned(out)
+        }
     }
-    out
 }
 
 #[cfg(test)]
@@ -388,6 +419,23 @@ mod tests {
         assert_eq!(format_short_utc(""), "—");
 
         assert_eq!(short_id("abc", 3), "abc");
+        assert!(matches!(short_id("abc", 3), Cow::Borrowed("abc")));
         assert_eq!(short_id("abcd", 3), "abc…");
+        assert_eq!(short_id("éééé", 3), "ééé…");
+        assert!(matches!(format_elapsed_secs(10), Cow::Borrowed("just now")));
+        assert_eq!(Tone::Moving.chip_css_class(), "chip moving");
+        assert_eq!(Tone::Idle.chip_css_class(), "chip idle");
+
+        let plain_stat = stat_strip(&[StatItem {
+            label: "Idle",
+            value: Cow::Borrowed("0"),
+            sub: None,
+            class: "",
+        }])
+        .into_string();
+        assert!(plain_stat.contains(r#"<div class="stat">"#), "{plain_stat}");
+        assert!(pr_link("https://github.com/org/repo/pull/42")
+            .into_string()
+            .contains("org/repo #42 ↗"));
     }
 }

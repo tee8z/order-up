@@ -1,7 +1,10 @@
 //! The read-only HTTP surface: the page, its polled fragment, JSON for the Paseo row, and
 //! two embedded assets. There is no route that changes anything.
 
-use crate::board::{build, Board, Live};
+use crate::board::{
+    build, Board, Finished, GateItemState, Item, Layout, Live, Phase, PhaseState, RepeatFailure,
+    RunningGateItem, SignalState, WaitingGateItem, WitnessAlert, WorkAgent, WorkUnit,
+};
 use crate::health::{self, HealthReport};
 use crate::render;
 use crate::source::{
@@ -16,13 +19,21 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use order_up_core::capacity::{CapacityBackend, CapacityScope, CapacityView};
+use order_up_core::builder::{
+    Activity, BuilderCapacity, BuilderWorker, Coverage, Origin, RemoteBuilder,
+};
+use order_up_core::capacity::{
+    CapacityBackend, CapacityLimits, CapacityScope, CapacityUsage, CapacityVerdict, CapacityView,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
 /// htmx 4.0.0, the file Demo vendors (`assets/htmx/README.md` gives its source and hash).
@@ -56,12 +67,14 @@ pub struct Config {
 struct WebState {
     config: Arc<Config>,
     sse_permits: Arc<Semaphore>,
+    sampler: Arc<BoardSampler>,
 }
 
 pub fn router(config: Arc<Config>) -> Router {
     let state = WebState {
         config: config.clone(),
         sse_permits: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
+        sampler: BoardSampler::new(config.clone()),
     };
     Router::new()
         .route("/", get(page))
@@ -295,93 +308,780 @@ async fn health_json(State(state): State<WebState>, Query(query): Query<HealthQu
     guarded(Json(health_snapshot(&state.config, query.hours).await).into_response())
 }
 
-fn quantize_minutes(value: &mut Option<f64>) {
-    if let Some(v) = value {
-        *v = v.floor();
-    }
+fn quantized_minutes(v: f64) -> f64 {
+    v.floor()
 }
 
-fn quantize_gb(value: &mut Option<f64>) {
-    if let Some(v) = value {
-        *v = (*v * 10.0).round() / 10.0;
-    }
+fn quantized_gb(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
 }
 
-fn normalize_phase(phase: &mut crate::board::Phase) {
-    quantize_minutes(&mut phase.queued_minutes);
-    quantize_minutes(&mut phase.ran_minutes);
+fn hash_u8(h: &mut Sha256, v: u8) {
+    h.update([v]);
 }
 
-fn normalize_item(item: &mut crate::board::Item) {
-    match &mut item.state {
-        crate::board::GateItemState::Running(run) => {
-            quantize_minutes(&mut run.minutes);
-            quantize_minutes(&mut run.queued_minutes);
-            quantize_gb(&mut run.memory_gb);
+fn hash_bool(h: &mut Sha256, v: bool) {
+    hash_u8(h, u8::from(v));
+}
+
+fn hash_u32(h: &mut Sha256, v: u32) {
+    h.update(v.to_le_bytes());
+}
+
+fn hash_u64(h: &mut Sha256, v: u64) {
+    h.update(v.to_le_bytes());
+}
+
+fn hash_i64(h: &mut Sha256, v: i64) {
+    h.update(v.to_le_bytes());
+}
+
+fn hash_usize(h: &mut Sha256, v: usize) {
+    hash_u64(h, v as u64);
+}
+
+fn hash_f64(h: &mut Sha256, v: f64) {
+    let bits = if v == 0.0 {
+        0.0_f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    };
+    h.update(bits.to_le_bytes());
+}
+
+fn hash_str(h: &mut Sha256, s: &str) {
+    hash_u64(h, s.len() as u64);
+    h.update(s.as_bytes());
+}
+
+fn hash_opt<T>(h: &mut Sha256, opt: &Option<T>, f: impl FnOnce(&mut Sha256, &T)) {
+    match opt {
+        None => hash_u8(h, 0),
+        Some(v) => {
+            hash_u8(h, 1);
+            f(h, v);
         }
-        crate::board::GateItemState::Waiting(wait) => {
-            quantize_minutes(&mut wait.minutes);
-        }
-    }
-    for phase in &mut item.phases {
-        normalize_phase(phase);
     }
 }
 
-fn normalize_unit(unit: &mut crate::board::WorkUnit) {
-    quantize_minutes(&mut unit.minutes);
-    for agent in &mut unit.agents {
-        quantize_minutes(&mut agent.activity_minutes);
+fn hash_opt_str(h: &mut Sha256, opt: &Option<String>) {
+    hash_opt(h, opt, |h, s| hash_str(h, s));
+}
+
+fn hash_opt_f64(h: &mut Sha256, opt: Option<f64>) {
+    match opt {
+        None => hash_u8(h, 0),
+        Some(v) => {
+            hash_u8(h, 1);
+            hash_f64(h, v);
+        }
     }
-    for phase in &mut unit.phases {
-        normalize_phase(phase);
+}
+
+fn hash_opt_minutes(h: &mut Sha256, opt: Option<f64>) {
+    hash_opt_f64(h, opt.map(quantized_minutes));
+}
+
+fn hash_opt_gb(h: &mut Sha256, opt: Option<f64>) {
+    hash_opt_f64(h, opt.map(quantized_gb));
+}
+
+fn hash_signal(h: &mut Sha256, sig: SignalState) {
+    hash_u8(
+        h,
+        match sig {
+            SignalState::Stopped => 0,
+            SignalState::Decision => 1,
+            SignalState::Moving => 2,
+            SignalState::Waiting => 3,
+            SignalState::Idle => 4,
+        },
+    );
+}
+
+fn hash_phase(h: &mut Sha256, phase: &Phase) {
+    let Phase {
+        title,
+        state,
+        queued_minutes,
+        ran_minutes,
+    } = phase;
+    hash_str(h, title);
+    hash_u8(
+        h,
+        match state {
+            PhaseState::Done => 0,
+            PhaseState::Failed => 1,
+            PhaseState::Stopped => 2,
+            PhaseState::Running => 3,
+            PhaseState::Waiting => 4,
+        },
+    );
+    hash_opt_minutes(h, *queued_minutes);
+    hash_opt_minutes(h, *ran_minutes);
+}
+
+fn hash_work_agent(h: &mut Sha256, agent: &WorkAgent) {
+    let WorkAgent {
+        id,
+        provider,
+        model,
+        role,
+        status,
+        requires_attention,
+        attention_reason,
+        kitchen_run,
+        activity_minutes,
+        paseo_url,
+        paseo_app_url,
+    } = agent;
+    hash_str(h, id);
+    hash_opt_str(h, provider);
+    hash_opt_str(h, model);
+    hash_opt_str(h, role);
+    hash_str(h, status);
+    hash_bool(h, *requires_attention);
+    hash_opt_str(h, attention_reason);
+    hash_opt_str(h, kitchen_run);
+    hash_opt_minutes(h, *activity_minutes);
+    hash_opt_str(h, paseo_url);
+    hash_opt_str(h, paseo_app_url);
+}
+
+fn hash_work_unit(h: &mut Sha256, unit: &WorkUnit) {
+    let WorkUnit {
+        key,
+        issue_ref,
+        project,
+        title,
+        place,
+        station,
+        signal,
+        attention_reason,
+        kitchen_run,
+        minutes,
+        agents,
+        gate_lane,
+        queue_position,
+        wait_reason,
+        phases,
+        paseo_url,
+        paseo_app_url,
+    } = unit;
+    hash_str(h, key);
+    hash_opt_str(h, issue_ref);
+    hash_opt_str(h, project);
+    hash_str(h, title);
+    hash_opt_str(h, place);
+    hash_str(h, station);
+    hash_signal(h, *signal);
+    hash_opt_str(h, attention_reason);
+    hash_opt_str(h, kitchen_run);
+    hash_opt_minutes(h, *minutes);
+    hash_usize(h, agents.len());
+    for agent in agents {
+        hash_work_agent(h, agent);
     }
+    hash_opt_str(h, gate_lane);
+    hash_opt(h, queue_position, |h, v| hash_usize(h, *v));
+    hash_opt_str(h, wait_reason);
+    hash_usize(h, phases.len());
+    for phase in phases {
+        hash_phase(h, phase);
+    }
+    hash_opt_str(h, paseo_url);
+    hash_opt_str(h, paseo_app_url);
+}
+
+fn hash_item(h: &mut Sha256, item: &Item) {
+    let Item {
+        project,
+        lane,
+        class,
+        priority,
+        budget_gb,
+        jobs,
+        title,
+        command,
+        place,
+        caller,
+        agent,
+        agent_title,
+        agent_provider,
+        agent_model,
+        issue_ref,
+        paseo_url,
+        paseo_app_url,
+        signal,
+        attention_reason,
+        run,
+        owner,
+        state,
+        stale,
+        phases,
+    } = item;
+    hash_str(h, project);
+    hash_str(h, lane);
+    hash_opt_str(h, class);
+    hash_i64(h, *priority);
+    hash_opt_f64(h, *budget_gb);
+    hash_opt(h, jobs, |h, v| hash_u64(h, *v));
+    hash_str(h, title);
+    hash_opt_str(h, command);
+    hash_opt_str(h, place);
+    hash_opt_str(h, caller);
+    hash_opt_str(h, agent);
+    hash_opt_str(h, agent_title);
+    hash_opt_str(h, agent_provider);
+    hash_opt_str(h, agent_model);
+    hash_opt_str(h, issue_ref);
+    hash_opt_str(h, paseo_url);
+    hash_opt_str(h, paseo_app_url);
+    hash_signal(h, *signal);
+    hash_opt_str(h, attention_reason);
+    hash_opt_str(h, run);
+    hash_opt_str(h, owner);
+    match state {
+        GateItemState::Running(RunningGateItem {
+            minutes,
+            queued_minutes,
+            memory_gb,
+        }) => {
+            hash_u8(h, 0);
+            hash_opt_minutes(h, *minutes);
+            hash_opt_minutes(h, *queued_minutes);
+            hash_opt_gb(h, *memory_gb);
+        }
+        GateItemState::Waiting(WaitingGateItem {
+            minutes,
+            reason,
+            queue_position,
+            display_reason,
+        }) => {
+            hash_u8(h, 1);
+            hash_opt_minutes(h, *minutes);
+            hash_opt_str(h, reason);
+            hash_opt(h, queue_position, |h, v| hash_usize(h, *v));
+            hash_opt_str(h, display_reason);
+        }
+    }
+    hash_bool(h, *stale);
+    hash_usize(h, phases.len());
+    for phase in phases {
+        hash_phase(h, phase);
+    }
+}
+
+fn hash_finished(h: &mut Sha256, fin: &Finished) {
+    let Finished {
+        project,
+        title,
+        outcome,
+        ok,
+        queued_minutes,
+        ran_minutes,
+        ago_minutes,
+        lane,
+        run,
+        paseo_agent,
+        paseo_url,
+        paseo_app_url,
+    } = fin;
+    hash_str(h, project);
+    hash_str(h, title);
+    hash_str(h, outcome);
+    hash_bool(h, *ok);
+    hash_opt_minutes(h, *queued_minutes);
+    hash_opt_minutes(h, *ran_minutes);
+    hash_f64(h, quantized_minutes(*ago_minutes));
+    hash_opt_str(h, lane);
+    hash_opt_str(h, run);
+    hash_opt_str(h, paseo_agent);
+    hash_opt_str(h, paseo_url);
+    hash_opt_str(h, paseo_app_url);
+}
+
+fn hash_witness_alert(h: &mut Sha256, alert: &WitnessAlert) {
+    let WitnessAlert {
+        kind,
+        agent_id,
+        title,
+        project,
+        model,
+        fail_streak,
+        minutes,
+        summary,
+        paseo_url,
+        paseo_app_url,
+    } = alert;
+    hash_str(h, kind);
+    hash_str(h, agent_id);
+    hash_str(h, title);
+    hash_opt_str(h, project);
+    hash_opt_str(h, model);
+    hash_usize(h, *fail_streak);
+    hash_opt_minutes(h, *minutes);
+    hash_str(h, summary);
+    hash_opt_str(h, paseo_url);
+    hash_opt_str(h, paseo_app_url);
+}
+
+fn hash_coverage(h: &mut Sha256, cov: Coverage) {
+    hash_u8(
+        h,
+        match cov {
+            Coverage::Missing => 0,
+            Coverage::Stale => 1,
+            Coverage::Fresh => 2,
+            Coverage::Unavailable => 3,
+        },
+    );
+}
+
+fn hash_remote(h: &mut Sha256, remote: &RemoteBuilder) {
+    let RemoteBuilder {
+        activity,
+        observed,
+        coverage,
+        observed_ms,
+        capacity,
+        total,
+        omitted,
+        offset,
+        running,
+        coding,
+        provisioning,
+        queued,
+        degraded,
+        workers,
+    } = remote;
+    hash_u8(
+        h,
+        match activity {
+            Activity::Idle => 0,
+            Activity::Observed => 1,
+            Activity::Managed => 2,
+        },
+    );
+    hash_usize(h, *observed);
+    hash_coverage(h, *coverage);
+    hash_opt(h, observed_ms, |h, v| hash_i64(h, *v));
+    let BuilderCapacity {
+        coverage: cap_cov,
+        observed_ms: cap_obs,
+        scope,
+        quota_cpu_millis,
+        used_cpu_millis,
+        quota_mem_mib,
+        used_mem_mib,
+        slots_total,
+        slots_used,
+    } = capacity;
+    hash_coverage(h, *cap_cov);
+    hash_opt(h, cap_obs, |h, v| hash_i64(h, *v));
+    hash_opt_str(h, scope);
+    hash_opt(h, quota_cpu_millis, |h, v| hash_i64(h, *v));
+    hash_opt(h, used_cpu_millis, |h, v| hash_i64(h, *v));
+    hash_opt(h, quota_mem_mib, |h, v| hash_i64(h, *v));
+    hash_opt(h, used_mem_mib, |h, v| hash_i64(h, *v));
+    hash_opt(h, slots_total, |h, v| hash_i64(h, *v));
+    hash_opt(h, slots_used, |h, v| hash_i64(h, *v));
+    hash_usize(h, *total);
+    hash_usize(h, *omitted);
+    hash_usize(h, *offset);
+    hash_usize(h, *running);
+    hash_usize(h, *coding);
+    hash_usize(h, *provisioning);
+    hash_usize(h, *queued);
+    hash_usize(h, *degraded);
+    hash_usize(h, workers.len());
+    for worker in workers {
+        let BuilderWorker {
+            id,
+            origin,
+            repo,
+            pod,
+            node_name,
+            node_total,
+            node_degraded,
+            role,
+            state,
+            reason,
+            observed_ms,
+            stale,
+        } = worker;
+        hash_str(h, id);
+        hash_u8(
+            h,
+            match origin {
+                Origin::Managed => 0,
+                Origin::Observed => 1,
+            },
+        );
+        hash_str(h, repo);
+        hash_opt_str(h, pod);
+        hash_opt_str(h, node_name);
+        hash_usize(h, *node_total);
+        hash_usize(h, *node_degraded);
+        hash_str(h, role);
+        hash_str(h, state);
+        hash_opt_str(h, reason);
+        hash_i64(h, *observed_ms);
+        hash_bool(h, *stale);
+    }
+}
+
+fn hash_capacity_view(h: &mut Sha256, view: &CapacityView) {
+    let CapacityView {
+        backend,
+        source,
+        scope,
+        observed_at,
+        limits,
+        usage,
+        verdict,
+        fresh_after_secs,
+    } = view;
+    hash_u8(
+        h,
+        match backend {
+            CapacityBackend::LocalGate => 0,
+            CapacityBackend::KubernetesClaims => 1,
+            CapacityBackend::Fixed => 2,
+        },
+    );
+    hash_str(h, source);
+    hash_u8(
+        h,
+        match scope {
+            CapacityScope::Coding => 0,
+            CapacityScope::Verification => 1,
+            CapacityScope::Provider => 2,
+            CapacityScope::Landing => 3,
+        },
+    );
+    hash_i64(h, *observed_at);
+    let CapacityLimits {
+        concurrent,
+        cpu_millis,
+        mem_mib,
+        pods,
+    } = limits;
+    hash_opt(h, concurrent, |h, v| hash_u32(h, *v));
+    hash_opt(h, cpu_millis, |h, v| hash_u64(h, *v));
+    hash_opt(h, mem_mib, |h, v| hash_u64(h, *v));
+    hash_opt(h, pods, |h, v| hash_u32(h, *v));
+    let CapacityUsage {
+        running,
+        pending,
+        reserved,
+        cpu_millis,
+        mem_mib,
+        pods,
+    } = usage;
+    hash_u32(h, *running);
+    hash_u32(h, *pending);
+    hash_u32(h, *reserved);
+    hash_u64(h, *cpu_millis);
+    hash_u64(h, *mem_mib);
+    hash_u32(h, *pods);
+    match verdict {
+        CapacityVerdict::Available => hash_u8(h, 0),
+        CapacityVerdict::Saturated { dim } => {
+            hash_u8(h, 1);
+            hash_str(h, dim);
+        }
+        CapacityVerdict::QuotaExhausted { quota, dim } => {
+            hash_u8(h, 2);
+            hash_str(h, quota);
+            hash_str(h, dim);
+        }
+        CapacityVerdict::Provisioning { oldest_age_secs } => {
+            hash_u8(h, 3);
+            hash_u64(h, *oldest_age_secs);
+        }
+        CapacityVerdict::ProviderLimited { provider, until } => {
+            hash_u8(h, 4);
+            hash_str(h, provider);
+            hash_opt(h, until, |h, v| hash_i64(h, *v));
+        }
+        CapacityVerdict::LockHeld { key } => {
+            hash_u8(h, 5);
+            hash_str(h, key);
+        }
+        CapacityVerdict::DependencyBlocked { what } => {
+            hash_u8(h, 6);
+            hash_str(h, what);
+        }
+        CapacityVerdict::Zero => hash_u8(h, 7),
+        CapacityVerdict::Unknown { reason } => {
+            hash_u8(h, 8);
+            hash_str(h, reason);
+        }
+        CapacityVerdict::Stale { age_secs } => {
+            hash_u8(h, 9);
+            hash_u64(h, *age_secs);
+        }
+    }
+    hash_u64(h, *fresh_after_secs);
 }
 
 /// Stable semantic fingerprint of a `Board` snapshot for SSE diff-gating.
-/// Strips wall-clock `now` and quantizes sub-minute ages / sub-0.1 GiB memory jitter
-/// so idle streams stay quiet while real state changes fire immediately.
-pub fn board_fingerprint(board: &Board) -> String {
-    let mut normalized = board.clone();
-    normalized.now = 0.0;
-    quantize_minutes(&mut normalized.queue_oldest_minutes);
-    quantize_minutes(&mut normalized.recent_median_wait_minutes);
-    quantize_minutes(&mut normalized.recent_median_run_minutes);
-    quantize_gb(&mut normalized.paseo_memory_gb);
-    quantize_gb(&mut normalized.agents_memory_gb);
-    for unit in &mut normalized.coding {
-        normalize_unit(unit);
+/// Directly stream-hashes quantized fields into SHA-256 without cloning `Board`
+/// or serializing JSON, stripping wall-clock `now` and quantizing sub-minute
+/// ages / sub-0.1 GiB memory jitter so idle streams stay quiet while real state
+/// changes fire immediately.
+pub fn board_fingerprint(board: &Board) -> [u8; 32] {
+    let Board {
+        now: _,
+        cores,
+        mem_total_gb,
+        pool_gb,
+        pool_jobs,
+        running_count,
+        waiting_count,
+        coding_count,
+        attention_count,
+        error_count,
+        coding_signal,
+        gate_signal,
+        gate_full,
+        gate_blocked,
+        next_wait_summary,
+        queue_oldest_minutes,
+        recent_median_wait_minutes,
+        recent_median_run_minutes,
+        paseo_url,
+        paseo_server_id,
+        paseo_memory_gb,
+        paseo_memory_max_gb,
+        agents_memory_gb,
+        agents_memory_max_gb,
+        coding,
+        work_units,
+        layout,
+        remote,
+        waiting,
+        stale,
+        recent,
+        repeat_failures,
+        witness_alerts,
+        unreadable,
+        capacity,
+    } = board;
+
+    let mut h = Sha256::new();
+    hash_u64(&mut h, *cores);
+    hash_u64(&mut h, *mem_total_gb);
+    hash_u64(&mut h, *pool_gb);
+    hash_u64(&mut h, *pool_jobs);
+    hash_usize(&mut h, *running_count);
+    hash_usize(&mut h, *waiting_count);
+    hash_usize(&mut h, *coding_count);
+    hash_usize(&mut h, *attention_count);
+    hash_usize(&mut h, *error_count);
+    hash_signal(&mut h, *coding_signal);
+    hash_signal(&mut h, *gate_signal);
+    hash_bool(&mut h, *gate_full);
+    hash_bool(&mut h, *gate_blocked);
+    hash_opt_str(&mut h, next_wait_summary);
+    hash_opt_minutes(&mut h, *queue_oldest_minutes);
+    hash_opt_minutes(&mut h, *recent_median_wait_minutes);
+    hash_opt_minutes(&mut h, *recent_median_run_minutes);
+    hash_opt_str(&mut h, paseo_url);
+    hash_opt_str(&mut h, paseo_server_id);
+    hash_opt_gb(&mut h, *paseo_memory_gb);
+    hash_opt_f64(&mut h, *paseo_memory_max_gb);
+    hash_opt_gb(&mut h, *agents_memory_gb);
+    hash_opt_f64(&mut h, *agents_memory_max_gb);
+
+    hash_usize(&mut h, coding.len());
+    for unit in coding {
+        hash_work_unit(&mut h, unit);
     }
-    for unit in &mut normalized.work_units {
-        normalize_unit(unit);
+    hash_usize(&mut h, work_units.len());
+    for unit in work_units {
+        hash_work_unit(&mut h, unit);
     }
-    match &mut normalized.layout {
-        crate::board::Layout::Exclusive { items } => {
+    match layout {
+        Layout::Exclusive { items } => {
+            hash_u8(&mut h, 0);
+            hash_usize(&mut h, items.len());
             for item in items {
-                normalize_item(item);
+                hash_item(&mut h, item);
             }
         }
-        crate::board::Layout::Shared { slots, .. } => {
-            for item in slots.iter_mut().flatten() {
-                normalize_item(item);
+        Layout::Shared {
+            slots,
+            used_gb,
+            used_jobs,
+            limit_gb,
+            limit_jobs,
+        } => {
+            hash_u8(&mut h, 1);
+            hash_f64(&mut h, *used_gb);
+            hash_u64(&mut h, *used_jobs);
+            hash_u64(&mut h, *limit_gb);
+            hash_u64(&mut h, *limit_jobs);
+            hash_usize(&mut h, slots.len());
+            for slot in slots {
+                hash_opt(&mut h, slot, hash_item);
             }
         }
     }
-    for item in &mut normalized.waiting {
-        normalize_item(item);
+    hash_opt(&mut h, remote, hash_remote);
+    hash_usize(&mut h, waiting.len());
+    for item in waiting {
+        hash_item(&mut h, item);
     }
-    for item in &mut normalized.stale {
-        normalize_item(item);
+    hash_usize(&mut h, stale.len());
+    for item in stale {
+        hash_item(&mut h, item);
     }
-    for fin in &mut normalized.recent {
-        quantize_minutes(&mut fin.queued_minutes);
-        quantize_minutes(&mut fin.ran_minutes);
-        fin.ago_minutes = fin.ago_minutes.floor();
+    hash_usize(&mut h, recent.len());
+    for fin in recent {
+        hash_finished(&mut h, fin);
     }
-    for alert in &mut normalized.witness_alerts {
-        quantize_minutes(&mut alert.minutes);
+    hash_usize(&mut h, repeat_failures.len());
+    for RepeatFailure { project, count } in repeat_failures {
+        hash_str(&mut h, project);
+        hash_usize(&mut h, *count);
     }
-    serde_json::to_string(&normalized).unwrap_or_default()
+    hash_usize(&mut h, witness_alerts.len());
+    for alert in witness_alerts {
+        hash_witness_alert(&mut h, alert);
+    }
+    hash_usize(&mut h, *unreadable);
+    hash_opt(&mut h, capacity, hash_capacity_view);
+    h.finalize().into()
+}
+
+struct BoardSample {
+    board: Arc<Board>,
+    fingerprint: [u8; 32],
+}
+
+/// Shared background board sampler active ONLY while at least one SSE client
+/// is subscribed. Publishes immutable `Arc<BoardSample>` snapshots over a
+/// lock-free `watch` channel so N concurrent SSE clients share 1 snapshot/s.
+struct BoardSampler {
+    config: Arc<Config>,
+    tx: watch::Sender<Option<Arc<BoardSample>>>,
+    subscribers: AtomicUsize,
+    running: AtomicBool,
+    idle_notify: Notify,
+    #[cfg(test)]
+    samples_taken: AtomicUsize,
+}
+
+impl BoardSampler {
+    fn new(config: Arc<Config>) -> Arc<Self> {
+        let (tx, _) = watch::channel(None);
+        Arc::new(Self {
+            config,
+            tx,
+            subscribers: AtomicUsize::new(0),
+            running: AtomicBool::new(false),
+            idle_notify: Notify::new(),
+            #[cfg(test)]
+            samples_taken: AtomicUsize::new(0),
+        })
+    }
+
+    fn subscribe(self: &Arc<Self>) -> BoardSubscription {
+        self.subscribers.fetch_add(1, Ordering::SeqCst);
+        let rx = self.tx.subscribe();
+        self.ensure_running();
+        BoardSubscription {
+            rx,
+            sampler: Arc::clone(self),
+        }
+    }
+
+    fn ensure_running(self: &Arc<Self>) {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                this.run_loop().await;
+            });
+        }
+    }
+
+    async fn run_loop(self: Arc<Self>) {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate tick so the first snapshot runs right away and
+        // subsequent ticks are spaced by 1s.
+        interval.tick().await;
+        loop {
+            if self.subscribers.load(Ordering::SeqCst) == 0 {
+                self.tx.send_replace(None);
+                self.running.store(false, Ordering::SeqCst);
+                if self.subscribers.load(Ordering::SeqCst) > 0
+                    && self
+                        .running
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+            let board = snapshot(&self.config).await;
+            let fingerprint = board_fingerprint(&board);
+            #[cfg(test)]
+            self.samples_taken.fetch_add(1, Ordering::Relaxed);
+            let sample = Arc::new(BoardSample {
+                board: Arc::new(board),
+                fingerprint,
+            });
+            self.tx.send_replace(Some(sample));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => break,
+                    _ = self.idle_notify.notified() => {
+                        if self.subscribers.load(Ordering::SeqCst) == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct BoardSubscription {
+    rx: watch::Receiver<Option<Arc<BoardSample>>>,
+    sampler: Arc<BoardSampler>,
+}
+
+impl BoardSubscription {
+    fn current(&mut self) -> Option<Arc<BoardSample>> {
+        self.rx.borrow_and_update().clone()
+    }
+
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.rx.changed().await
+    }
+}
+
+impl Drop for BoardSubscription {
+    fn drop(&mut self) {
+        if self.sampler.subscribers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.sampler.idle_notify.notify_one();
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HtmlFrame<'a> {
+    html: &'a str,
 }
 
 fn sse_response(rx: mpsc::Receiver<Result<SseEvent, Infallible>>) -> Response {
@@ -405,8 +1105,9 @@ fn sse_response(rx: mpsc::Receiver<Result<SseEvent, Infallible>>) -> Response {
 }
 
 /// Real-time Server-Sent Events stream for the builder board HTML (`/events`).
-/// Checks board state every 1s and pushes HTML fragments only when semantic state changes
-/// (plus a 15s clock refresh and keep-alive comments).
+/// Shares one background 1s sampler across all connected clients and pushes HTML
+/// fragments only when semantic state changes (plus a 15s clock refresh and
+/// keep-alive comments).
 async fn events(State(state): State<WebState>) -> Response {
     let Ok(permit) = state.sse_permits.clone().try_acquire_owned() else {
         return (
@@ -416,32 +1117,49 @@ async fn events(State(state): State<WebState>) -> Response {
             .into_response();
     };
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
-    let config = state.config.clone();
+    let mut sub = state.sampler.subscribe();
     tokio::spawn(async move {
         let _permit = permit;
-        let mut last_fp: Option<String> = None;
+        let mut last_fp: Option<[u8; 32]> = None;
         let mut ticks_since_send: u32 = 0;
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if tx.is_closed() {
-                break;
+
+        if let Some(sample) = sub.current() {
+            let html = render::fragment(&sample.board).into_string();
+            if let Ok(payload) = serde_json::to_string(&HtmlFrame { html: &html }) {
+                let event = SseEvent::default().event("fragment").data(payload);
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
+                }
+                last_fp = Some(sample.fingerprint);
             }
-            let board = snapshot(&config).await;
-            let fp = board_fingerprint(&board);
-            let changed = last_fp.as_deref() != Some(fp.as_str());
+        }
+
+        loop {
+            tokio::select! {
+                res = sub.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                _ = tx.closed() => break,
+            }
+            let Some(sample) = sub.current() else {
+                continue;
+            };
+            let changed = last_fp != Some(sample.fingerprint);
             ticks_since_send = ticks_since_send.saturating_add(1);
             if !changed && ticks_since_send < 15 {
                 continue;
             }
-            let html = render::fragment(&board).into_string();
-            let payload = serde_json::json!({ "html": html }).to_string();
+            let html = render::fragment(&sample.board).into_string();
+            let Ok(payload) = serde_json::to_string(&HtmlFrame { html: &html }) else {
+                continue;
+            };
             let event = SseEvent::default().event("fragment").data(payload);
             if tx.send(Ok(event)).await.is_err() {
                 break;
             }
-            last_fp = Some(fp);
+            last_fp = Some(sample.fingerprint);
             ticks_since_send = 0;
         }
     });
@@ -449,8 +1167,8 @@ async fn events(State(state): State<WebState>) -> Response {
 }
 
 /// Real-time structured JSON Server-Sent Events stream for API/plugin consumers (`/api/events`).
-/// Pushes `event: board` with the full `Board` JSON immediately on connect and whenever
-/// semantic board state changes (with 15s SSE keep-alive comments when idle).
+/// Shares the background 1s sampler and pushes `event: board` with the full `Board` JSON
+/// immediately on connect and whenever semantic board state changes (with 15s keep-alive comments).
 async fn api_events(State(state): State<WebState>) -> Response {
     let Ok(permit) = state.sse_permits.clone().try_acquire_owned() else {
         return (
@@ -460,30 +1178,44 @@ async fn api_events(State(state): State<WebState>) -> Response {
             .into_response();
     };
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
-    let config = state.config.clone();
+    let mut sub = state.sampler.subscribe();
     tokio::spawn(async move {
         let _permit = permit;
-        let mut last_fp: Option<String> = None;
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if tx.is_closed() {
-                break;
+        let mut last_fp: Option<[u8; 32]> = None;
+
+        if let Some(sample) = sub.current() {
+            if let Ok(payload) = serde_json::to_string(sample.board.as_ref()) {
+                let event = SseEvent::default().event("board").data(payload);
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
+                }
+                last_fp = Some(sample.fingerprint);
             }
-            let board = snapshot(&config).await;
-            let fp = board_fingerprint(&board);
-            if last_fp.as_deref() == Some(fp.as_str()) {
+        }
+
+        loop {
+            tokio::select! {
+                res = sub.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                _ = tx.closed() => break,
+            }
+            let Some(sample) = sub.current() else {
+                continue;
+            };
+            if last_fp == Some(sample.fingerprint) {
                 continue;
             }
-            let Ok(payload) = serde_json::to_string(&board) else {
+            let Ok(payload) = serde_json::to_string(sample.board.as_ref()) else {
                 continue;
             };
             let event = SseEvent::default().event("board").data(payload);
             if tx.send(Ok(event)).await.is_err() {
                 break;
             }
-            last_fp = Some(fp);
+            last_fp = Some(sample.fingerprint);
         }
     });
     sse_response(rx)
@@ -539,7 +1271,6 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use http_body_util::BodyExt;
-    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
     const NOW: f64 = 1_796_745_600.0;
@@ -967,5 +1698,69 @@ mod tests {
         assert_eq!(board.waiting_count, 2);
         assert!(!board.gate_full);
         assert_eq!(board.capacity.as_ref().unwrap().observed_at, NOW as i64 - 5);
+    }
+
+    #[tokio::test]
+    async fn shared_sampler_runs_lazily_shares_samples_and_stops_when_idle() {
+        let (_home, config) = fixture();
+        let sampler = BoardSampler::new(config);
+        assert!(!sampler.running.load(Ordering::Acquire));
+        assert_eq!(sampler.samples_taken.load(Ordering::Acquire), 0);
+
+        let mut sub1 = sampler.subscribe();
+        let mut sub2 = sampler.subscribe();
+        // Wait for the first shared sample.
+        let sample1 = loop {
+            if let Some(s) = sub1.current() {
+                break s;
+            }
+            tokio::time::timeout(Duration::from_secs(2), sub1.changed())
+                .await
+                .expect("sampler publishes promptly")
+                .unwrap();
+        };
+        let sample2 = loop {
+            if let Some(s) = sub2.current() {
+                break s;
+            }
+            tokio::time::timeout(Duration::from_secs(2), sub2.changed())
+                .await
+                .expect("second subscriber receives shared sample")
+                .unwrap();
+        };
+        assert!(Arc::ptr_eq(&sample1, &sample2));
+        assert_eq!(sample1.board.running_count, 1);
+        assert_eq!(
+            sampler.samples_taken.load(Ordering::Acquire),
+            1,
+            "multiple subscribers share one snapshot"
+        );
+
+        // Dropping the last subscriber stops the sampler promptly and releases the cached Board.
+        drop(sub1);
+        assert!(sampler.running.load(Ordering::Acquire));
+        drop(sub2);
+        for _ in 0..50 {
+            if !sampler.running.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!sampler.running.load(Ordering::Acquire));
+        assert!(sampler.tx.borrow().is_none());
+
+        // Re-subscribing lazily restarts the sampler.
+        let mut sub3 = sampler.subscribe();
+        let sample3 = loop {
+            if let Some(s) = sub3.current() {
+                break s;
+            }
+            tokio::time::timeout(Duration::from_secs(2), sub3.changed())
+                .await
+                .expect("restarted sampler publishes promptly")
+                .unwrap();
+        };
+        assert_eq!(sample3.fingerprint, sample1.fingerprint);
+        drop(sub3);
     }
 }

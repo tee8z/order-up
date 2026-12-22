@@ -3,11 +3,13 @@
 //! Read only: this module takes no lock and never deletes or writes a file. A record that
 //! disappears while it is read is skipped; the next refresh shows the new state.
 
-use serde::Serialize;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 /// The ledger directory, relative to the home directory (`slots.POOL_DIR`).
@@ -228,7 +230,434 @@ fn string_list(object: &Map<String, Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+struct LenientOptStringVisitor;
+
+impl<'de> Visitor<'de> for LenientOptStringVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional string (other JSON types ignored)")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        drain_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        drain_map(map)?;
+        Ok(None)
+    }
+}
+
+struct LenientOptString(Option<String>);
+
+impl<'de> Deserialize<'de> for LenientOptString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(LenientOptStringVisitor)
+            .map(Self)
+    }
+}
+
+fn de_opt_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    deserializer.deserialize_any(LenientOptStringVisitor)
+}
+
+fn de_opt_f64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<f64>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional float (other JSON types ignored)")
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(v.is_finite().then_some(v))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+fn de_opt_whole<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional non-negative whole number (other JSON types ignored)")
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok((v.is_finite()
+                && v >= 0.0
+                && v.fract().abs() < f64::EPSILON
+                && v <= u64::MAX as f64)
+                .then_some(v as u64))
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+fn de_opt_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<i64>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional integer (other JSON types ignored)")
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(i64::try_from(v).ok())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+fn de_bool_lenient<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = bool;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a boolean (other JSON types default to false)")
+        }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(false)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(false)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+fn de_opt_run_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a non-empty string or number run ID")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if trimmed.len() == v.len() {
+                Ok(Some(v))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(serde_json::Number::from_f64(v).map(|n| n.to_string()))
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+fn de_string_list_lenient<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of strings (non-strings ignored, capped at 64)")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < 64 {
+                let Some(item) = seq.next_element::<LenientOptString>()? else {
+                    return Ok(out);
+                };
+                if let Some(s) = item.0 {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.len() == s.len() {
+                            out.push(s);
+                        } else {
+                            out.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            drain_seq(seq)?;
+            Ok(out)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(V)
+}
+
+#[derive(Deserialize)]
+struct RawEvent {
+    #[serde(default, deserialize_with = "de_opt_string")]
+    class: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    mem_gb: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_whole")]
+    memory_peak_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    memory_advice: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_whole")]
+    late_secs: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_whole")]
+    typical_secs: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_whole")]
+    window_secs: Option<u64>,
+    #[serde(default, deserialize_with = "de_bool_lenient")]
+    backfilled: bool,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    event: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    at: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    owner: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    project: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    command: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    caller: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    cwd: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    branch: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    lane: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_run_id")]
+    order_up_run: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    paseo_agent: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    reason: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    exit: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    during: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    error: Option<String>,
+    #[serde(default, deserialize_with = "de_string_list_lenient")]
+    failed_tests: Vec<String>,
+    #[serde(default, deserialize_with = "de_string_list_lenient")]
+    hung_tests: Vec<String>,
+}
+
 impl Event {
+    /// Directly deserializes one JSON object line into an [`Event`] without
+    /// allocating an intermediate `serde_json::Value` DOM, falling back to
+    /// [`Event::from_value`] when duplicate JSON fields occur so last-value
+    /// semantics are preserved.
+    fn from_json_str(line: &str) -> Option<Event> {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        match serde_json::from_str::<RawEvent>(trimmed) {
+            Ok(raw) => Some(Event {
+                class: raw.class,
+                mem_gb: raw.mem_gb,
+                memory_peak_bytes: raw.memory_peak_bytes,
+                memory_advice: raw.memory_advice,
+                late_secs: raw.late_secs,
+                typical_secs: raw.typical_secs,
+                window_secs: raw.window_secs,
+                backfilled: raw.backfilled,
+                event: raw.event?,
+                at: raw.at?,
+                owner: raw.owner,
+                project: raw.project,
+                label: raw.label,
+                command: raw.command,
+                caller: raw.caller,
+                cwd: raw.cwd,
+                branch: raw.branch,
+                lane: raw.lane,
+                order_up_run: raw.order_up_run,
+                paseo_agent: raw.paseo_agent,
+                reason: raw.reason,
+                exit: raw.exit,
+                during: raw.during,
+                error: raw.error,
+                failed_tests: raw.failed_tests,
+                hung_tests: raw.hung_tests,
+            }),
+            Err(_) => serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|value| Event::from_value(&value)),
+        }
+    }
+
     /// An event needs its kind and time; every other field is read on its own.
     pub fn from_value(value: &Value) -> Option<Event> {
         let object = value.as_object()?;
@@ -270,24 +699,75 @@ impl Event {
     }
 }
 
+/// Opens `path` without following symlinks or blocking on FIFOs, then verifies
+/// on the opened file descriptor that it is a regular file within `max_bytes`.
+fn open_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<(File, u64)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > max_bytes {
+            return None;
+        }
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    Some((file, meta.len()))
+}
+
+/// Streams a bounded regular JSONL history file line-by-line into `events`,
+/// reusing `line` so large history files never allocate a full-file buffer or
+/// `serde_json::Value` DOM. Skips symlinks, non-regular files, oversized files,
+/// invalid UTF-8, and damaged JSON lines.
+fn stream_events_file(path: &Path, line: &mut String, events: &mut Vec<Event>) {
+    let Some((file, _)) = open_bounded_regular_file(path, MAX_HISTORY_FILE_BYTES) else {
+        return;
+    };
+    let mut reader = BufReader::new(file.take(MAX_HISTORY_FILE_BYTES + 1));
+    let start_len = events.len();
+    let mut total_bytes: u64 = 0;
+    loop {
+        line.clear();
+        match reader.read_line(line) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > MAX_HISTORY_FILE_BYTES {
+                    events.truncate(start_len);
+                    return;
+                }
+                if let Some(ev) = Event::from_json_str(line) {
+                    events.push(ev);
+                }
+            }
+            Err(_) => {
+                events.truncate(start_len);
+                return;
+            }
+        }
+    }
+}
+
 /// Events from the last `days` UTC day files (clamped to `1..=8`), oldest first.
 /// Skips symlinks, oversized files, and damaged JSON lines.
 pub fn read_events_days(home: &Path, now: f64, days: usize) -> Vec<Event> {
     let directory = home.join(HISTORY_DIR);
     let count = days.clamp(1, MAX_HISTORY_DAYS);
     let mut events = Vec::new();
+    let mut line = String::new();
     for back in (0..count).rev() {
         let day = utc_date(now - (back as f64) * 86_400.0);
         let path = directory.join(format!("{day}.jsonl"));
-        let Some(text) = read_bounded_regular_file(&path, MAX_HISTORY_FILE_BYTES) else {
-            continue;
-        };
-        events.extend(text.lines().filter_map(|line| {
-            serde_json::from_str::<Value>(line)
-                .ok()
-                .as_ref()
-                .and_then(Event::from_value)
-        }));
+        stream_events_file(&path, &mut line, &mut events);
     }
     events
 }
@@ -563,12 +1043,8 @@ impl PaseoAgent {
 
 /// Read up to `max_bytes` from a regular (non-symlink) file, returning `None` if larger or unreadable.
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::new();
+    let (file, len) = open_bounded_regular_file(path, max_bytes)?;
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
     file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > max_bytes {
         return None;
@@ -1217,5 +1693,82 @@ mod tests {
         write(dir.path(), "memory.max", "max\n");
         let mem = read_cgroup_memory(dir.path()).unwrap();
         assert_eq!(mem.max_gb, None);
+    }
+
+    #[test]
+    fn streaming_jsonl_matches_lenient_event_parsing_and_skips_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let history = home.path().join(HISTORY_DIR);
+        let many_tests: Vec<String> = (0..70).map(|i| format!("  t_{i}  ")).collect();
+        let valid_line = serde_json::json!({
+            "event": "finished",
+            "at": 100.5,
+            "owner": "lab-gate-1.service",
+            "project": "org/repo",
+            "mem_gb": 8,
+            "memory_peak_bytes": 1024.0,
+            "late_secs": 3.5,
+            "typical_secs": 42,
+            "window_secs": -5,
+            "backfilled": true,
+            "order_up_run": 99,
+            "exit": "bad",
+            "failed_tests": many_tests,
+            "hung_tests": [1, " ", "hang_a"],
+            "extra_nested": {"ignored": [1, 2, {"deep": true}]}
+        })
+        .to_string();
+        let str_run_line = r#"{"event":"queued","at":101,"order_up_run":"  run-abc  ","backfilled":1,"failed_tests":"not-a-list"}"#;
+        let dup_and_float_line =
+            r#"{"event":"queued","at":102,"label":"first","label":"second","order_up_run":1.0}"#;
+        let fake_array = r#"[null,null,null,null,null,null,null,false,"queued",102]"#;
+        write(
+            &history,
+            "2026-12-09.jsonl",
+            &format!(
+                "{valid_line}\n{str_run_line}\n{dup_and_float_line}\n{fake_array}\nnot json\n"
+            ),
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            history.join("2026-12-09.jsonl"),
+            history.join("2026-12-08.jsonl"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_path = history.join("2026-12-07.jsonl");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        }
+
+        let events = read_events_days(home.path(), 1_796_774_400.0 + 60.0, 3);
+        // Symlinked 2026-12-08.jsonl and FIFO 2026-12-07.jsonl must be skipped without blocking;
+        // only the 3 valid objects from 2026-12-09 remain.
+        assert_eq!(events.len(), 3);
+        let expected0 = Event::from_value(&serde_json::from_str(&valid_line).unwrap()).unwrap();
+        let expected1 = Event::from_value(&serde_json::from_str(str_run_line).unwrap()).unwrap();
+        let expected2 =
+            Event::from_value(&serde_json::from_str(dup_and_float_line).unwrap()).unwrap();
+        assert_eq!(events[0], expected0);
+        assert_eq!(events[1], expected1);
+        assert_eq!(events[2], expected2);
+        assert_eq!(events[0].failed_tests.len(), 64);
+        assert_eq!(events[0].failed_tests[0], "t_0");
+        assert_eq!(events[0].hung_tests, vec!["hang_a"]);
+        assert_eq!(events[0].order_up_run.as_deref(), Some("99"));
+        assert_eq!(events[0].late_secs, None);
+        assert_eq!(events[0].memory_peak_bytes, Some(1024));
+        assert_eq!(events[0].exit, None);
+        assert_eq!(events[1].order_up_run.as_deref(), Some("run-abc"));
+        assert!(!events[1].backfilled);
+        assert_eq!(events[2].label.as_deref(), Some("second"));
+        assert_eq!(events[2].order_up_run.as_deref(), Some("1.0"));
+        // Also exercise the direct RawEvent f64 path without duplicate keys.
+        let float_only =
+            Event::from_json_str(r#"{"event":"queued","at":103,"order_up_run":1.0}"#).unwrap();
+        assert_eq!(float_only.order_up_run.as_deref(), Some("1.0"));
     }
 }

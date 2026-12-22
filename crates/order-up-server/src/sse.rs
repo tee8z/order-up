@@ -12,7 +12,11 @@ use axum::extract::{Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use order_up_webkit::{topbar_oob, NavItem};
+use order_up_board::board::Board;
+use order_up_webkit::{
+    combine_fragment_digest, hash_clock_masked_fragment, sha256_bytes, topbar_oob, NavItem,
+};
+use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -20,6 +24,38 @@ use crate::actor::Actor;
 use crate::pages::flow::FlowPageQuery;
 use crate::pages::workstreams::WorkstreamsQuery;
 use crate::state::AppState;
+
+enum FragmentFingerprint {
+    ClockMaskedHtml,
+    Prehashed([u8; 32]),
+}
+
+struct RenderedFragment {
+    html: String,
+    fp: FragmentFingerprint,
+    board: Option<Board>,
+}
+
+impl RenderedFragment {
+    fn clock_masked(html: String) -> Self {
+        Self {
+            html,
+            fp: FragmentFingerprint::ClockMaskedHtml,
+            board: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FragmentPayload<'a> {
+    html: &'a str,
+    oob: &'a str,
+}
+
+#[derive(Serialize)]
+struct ThreadRunsPayload<'a, T> {
+    runs: &'a [T],
+}
 
 /// `GET /builder/events` — real-time SSE stream for the embedded Builder floor + live topbar.
 pub async fn builder_events(_actor: Actor, State(state): State<AppState>) -> Response {
@@ -31,7 +67,11 @@ pub async fn builder_events(_actor: Actor, State(state): State<AppState>) -> Res
             let board = st.order_up_board().await;
             let html = order_up_board::render::fragment_embedded(&board).into_string();
             let fp = order_up_board::web::board_fingerprint(&board);
-            Ok((html, fp))
+            Ok(RenderedFragment {
+                html,
+                fp: FragmentFingerprint::Prehashed(fp),
+                board: Some(board),
+            })
         },
     )
 }
@@ -168,38 +208,22 @@ pub async fn paseo_thread_events(
 
     tokio::spawn(async move {
         let _permit = permit;
-        let load = |st: AppState,
-                    srv: Option<String>,
-                    rid: Option<String>,
-                    conv: Option<String>| async move {
-            let runs = if let Some(id) = rid.as_deref() {
-                match st.db.run_thread_snapshot(id, 0).await.ok()? {
-                    Some(snap) => vec![snap],
-                    None => Vec::new(),
-                }
-            } else {
-                st.db
-                    .run_thread_snapshots_for_server(srv.as_deref(), conv.as_deref(), 100)
-                    .await
-                    .ok()?
-            };
-            serde_json::to_string(&serde_json::json!({ "runs": runs })).ok()
-        };
-        let initial = load(
-            state.clone(),
-            server_filter.clone(),
-            run_filter.clone(),
-            conv_filter.clone(),
+        let initial = load_thread_runs_json(
+            &state,
+            server_filter.as_deref(),
+            run_filter.as_deref(),
+            conv_filter.as_deref(),
         )
         .await;
         let mut failed = initial.is_none();
-        let mut last = initial.unwrap_or_else(|| r#"{"runs":[]}"#.to_string());
+        let initial_payload = initial.unwrap_or_else(|| r#"{"runs":[]}"#.to_string());
+        let mut last_hash = sha256_bytes(initial_payload.as_bytes());
         let mut seq: u64 = 1;
         if tx
             .send(Ok(SseEvent::default()
                 .event("thread_runs")
                 .id(seq.to_string())
-                .data(last.clone())))
+                .data(initial_payload)))
             .await
             .is_err()
         {
@@ -217,11 +241,11 @@ pub async fn paseo_thread_events(
                 }
                 _ = tx.closed() => break,
             }
-            let Some(next) = load(
-                state.clone(),
-                server_filter.clone(),
-                run_filter.clone(),
-                conv_filter.clone(),
+            let Some(next) = load_thread_runs_json(
+                &state,
+                server_filter.as_deref(),
+                run_filter.as_deref(),
+                conv_filter.as_deref(),
             )
             .await
             else {
@@ -229,19 +253,20 @@ pub async fn paseo_thread_events(
                 continue;
             };
             failed = false;
-            if next != last {
+            let next_hash = sha256_bytes(next.as_bytes());
+            if next_hash != last_hash {
                 seq += 1;
                 if tx
                     .send(Ok(SseEvent::default()
                         .event("thread_runs")
                         .id(seq.to_string())
-                        .data(next.clone())))
+                        .data(next)))
                     .await
                     .is_err()
                 {
                     break;
                 }
-                last = next;
+                last_hash = next_hash;
             }
         }
     });
@@ -264,6 +289,26 @@ pub async fn paseo_thread_events(
     response
 }
 
+async fn load_thread_runs_json(
+    st: &AppState,
+    srv: Option<&str>,
+    rid: Option<&str>,
+    conv: Option<&str>,
+) -> Option<String> {
+    let runs = if let Some(id) = rid {
+        match st.db.run_thread_snapshot(id, 0).await.ok()? {
+            Some(snap) => vec![snap],
+            None => Vec::new(),
+        }
+    } else {
+        st.db
+            .run_thread_snapshots_for_server(srv, conv, 100)
+            .await
+            .ok()?
+    };
+    serde_json::to_string(&ThreadRunsPayload { runs: &runs }).ok()
+}
+
 /// `GET /events/orders` — real-time SSE stream for `/` (Orders home board) + live topbar.
 pub async fn orders_events(_actor: Actor, State(state): State<AppState>) -> Response {
     stream_fragments(
@@ -275,8 +320,7 @@ pub async fn orders_events(_actor: Actor, State(state): State<AppState>) -> Resp
                 .await
                 .map_err(|e| e.to_string())?
                 .into_string();
-            let fp = strip_clock_digits(&html);
-            Ok((html, fp))
+            Ok(RenderedFragment::clock_masked(html))
         },
     )
 }
@@ -298,8 +342,7 @@ pub async fn flow_events(
                     .await
                     .map_err(|e| e.to_string())?
                     .into_string();
-            let fp = strip_clock_digits(&html);
-            Ok((html, fp))
+            Ok(RenderedFragment::clock_masked(html))
         }
     })
 }
@@ -315,8 +358,7 @@ pub async fn signals_events(_actor: Actor, State(state): State<AppState>) -> Res
                 .await
                 .map_err(|e| e.to_string())?
                 .into_string();
-            let fp = strip_clock_digits(&html);
-            Ok((html, fp))
+            Ok(RenderedFragment::clock_masked(html))
         },
     )
 }
@@ -340,8 +382,7 @@ pub async fn workstreams_events(
             let html = crate::pages::workstreams::build_workstreams_markup(&st, view)
                 .await?
                 .into_string();
-            let fp = strip_clock_digits(&html);
-            Ok((html, fp))
+            Ok(RenderedFragment::clock_masked(html))
         },
     )
 }
@@ -357,37 +398,9 @@ pub async fn calls_events(_actor: Actor, State(state): State<AppState>) -> Respo
             let html = crate::pages::calls::build_calls_markup_with_notice(&st, now, None)
                 .await?
                 .into_string();
-            let fp = strip_clock_digits(&html);
-            Ok((html, fp))
+            Ok(RenderedFragment::clock_masked(html))
         },
     )
-}
-
-/// Strips `HH:MM:SS` UTC timestamps when fingerprinting fragments so unchanged pages don't churn.
-fn strip_clock_digits(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let bytes = html.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 8 <= bytes.len()
-            && bytes[i].is_ascii_digit()
-            && bytes[i + 1].is_ascii_digit()
-            && bytes[i + 2] == b':'
-            && bytes[i + 3].is_ascii_digit()
-            && bytes[i + 4].is_ascii_digit()
-            && bytes[i + 5] == b':'
-            && bytes[i + 6].is_ascii_digit()
-            && bytes[i + 7].is_ascii_digit()
-        {
-            out.push_str("00:00:00");
-            i += 8;
-        } else {
-            let ch = html[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
 }
 
 fn stream_fragments<F, Fut>(
@@ -398,7 +411,7 @@ fn stream_fragments<F, Fut>(
 ) -> Response
 where
     F: Fn(AppState) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<(String, String), String>> + Send + 'static,
+    Fut: Future<Output = Result<RenderedFragment, String>> + Send + 'static,
 {
     let live_rx = state.subscribe_live();
     stream_fragments_with_rx(state, active, poll_every, live_rx, render_fn)
@@ -413,7 +426,7 @@ fn stream_fragments_with_rx<F, Fut>(
 ) -> Response
 where
     F: Fn(AppState) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<(String, String), String>> + Send + 'static,
+    Fut: Future<Output = Result<RenderedFragment, String>> + Send + 'static,
 {
     let Some(permit) = state.try_acquire_sse_permit() else {
         return (
@@ -425,7 +438,7 @@ where
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
     tokio::spawn(async move {
         let _permit = permit;
-        let mut last_fp: Option<String> = None;
+        let mut last_fp: Option<[u8; 32]> = None;
         let mut ticks_since_send: u32 = 0;
         let clock_refresh_ticks = (15 / poll_every.as_secs().max(1)).max(1) as u32;
         let mut interval = tokio::time::interval(poll_every);
@@ -453,18 +466,33 @@ where
             if tx.is_closed() {
                 break;
             }
-            let Ok((html, fp)) = render_fn(state.clone()).await else {
+            let Ok(rendered) = render_fn(state.clone()).await else {
                 continue;
             };
-            let counts = state.nav_counts().await;
+            let counts = match rendered.board.as_ref() {
+                Some(board) => state.nav_counts_with_board(board).await,
+                None => state.nav_counts().await,
+            };
             let oob = topbar_oob(Some(active), &counts).into_string();
-            let combined_fp = format!("{fp}\x1f{oob}");
-            let changed = last_fp.as_deref() != Some(combined_fp.as_str());
+            let combined_fp = match rendered.fp {
+                FragmentFingerprint::ClockMaskedHtml => {
+                    hash_clock_masked_fragment(&rendered.html, &oob)
+                }
+                FragmentFingerprint::Prehashed(board_fp) => {
+                    combine_fragment_digest(&board_fp, &oob)
+                }
+            };
+            let changed = last_fp != Some(combined_fp);
             ticks_since_send = ticks_since_send.saturating_add(1);
             if !changed && !forced_write && ticks_since_send < clock_refresh_ticks {
                 continue;
             }
-            let payload = serde_json::json!({ "html": html, "oob": oob }).to_string();
+            let Ok(payload) = serde_json::to_string(&FragmentPayload {
+                html: &rendered.html,
+                oob: &oob,
+            }) else {
+                continue;
+            };
             let event = SseEvent::default().event("fragment").data(payload);
             if tx.send(Ok(event)).await.is_err() {
                 break;
@@ -509,7 +537,7 @@ mod tests {
     use order_up_db::OrderUpWriteDb;
     use tokio::sync::broadcast;
 
-    use crate::state::ServerMetrics;
+    use crate::state::{AppStateInner, ServerMetrics};
 
     #[tokio::test]
     async fn stream_fragments_exits_when_live_channel_closes() {
@@ -523,7 +551,7 @@ mod tests {
         drop(writer);
         drop(writer_task);
 
-        let state = AppState {
+        let state = AppState::new(AppStateInner {
             db,
             writer: None,
             controller: None,
@@ -558,7 +586,7 @@ mod tests {
             fleet: None,
             fixed_now: None,
             metrics: Arc::new(ServerMetrics::default()),
-        };
+        });
 
         let (live_tx, live_rx) = broadcast::channel::<()>(1);
         let render_calls = Arc::new(AtomicUsize::new(0));
@@ -572,7 +600,9 @@ mod tests {
                 let calls = Arc::clone(&calls);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(("<div>ok</div>".to_owned(), "fp-1".to_owned()))
+                    Ok(RenderedFragment::clock_masked(
+                        "<div>ok 12:34:56 UTC</div>".to_owned(),
+                    ))
                 }
             },
         );
@@ -590,5 +620,97 @@ mod tests {
             .expect("stream closes promptly after live_tx drop");
         assert!(next.is_none());
         assert_eq!(render_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stream_fragments_suppresses_clock_only_churn_and_emits_real_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (writer, writer_task) =
+            OrderUpWriteDb::open(&db_path, order_up_db::DEFAULT_WRITE_CAPACITY, None)
+                .await
+                .unwrap();
+        let db = writer.read_handle();
+        drop(writer);
+        drop(writer_task);
+
+        let state = AppState::new(AppStateInner {
+            db,
+            writer: None,
+            controller: None,
+            api_write_token: None,
+            forecasts: None,
+            builder: Arc::new(BuilderConfig {
+                home: tmp.path().to_path_buf(),
+                policy: tmp.path().join("missing-policy.toml"),
+                units: Units::Fixed {
+                    states: HashMap::new(),
+                    memory: HashMap::new(),
+                },
+                host: Some(Host {
+                    cores: 4,
+                    mem_total_gb: 16,
+                }),
+                now: Some(1_700_000_000.0),
+                allowed_hosts: vec![],
+                paseo_url: None,
+                paseo_cgroup: None,
+            }),
+            logs_dir: None,
+            bundled_benchmarks: None,
+            projects_file: None,
+            fallback_registry: ProjectRegistry::default(),
+            limits: Limits::default(),
+            live_environments: vec![],
+            allowed_hosts: vec![],
+            paseo_url: None,
+            host_alias: None,
+            public_url: None,
+            fleet: None,
+            fixed_now: None,
+            metrics: Arc::new(ServerMetrics::default()),
+        });
+
+        let (_live_tx, live_rx) = broadcast::channel::<()>(1);
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_ref = Arc::clone(&step);
+        let response = stream_fragments_with_rx(
+            state,
+            NavItem::Orders,
+            Duration::from_millis(25),
+            live_rx,
+            move |_| {
+                let n = step_ref.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let html = match n {
+                        0 => "<div>Updated 01:02:03 UTC · count=1</div>".to_owned(),
+                        1 => "<div>Updated 01:02:04 UTC · count=1</div>".to_owned(),
+                        _ => "<div>Updated 01:02:05 UTC · count=2</div>".to_owned(),
+                    };
+                    Ok(RenderedFragment::clock_masked(html))
+                }
+            },
+        );
+        let mut body = response.into_body();
+        let first_bytes = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("initial fragment")
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let first_text = String::from_utf8(first_bytes.to_vec()).unwrap();
+        assert!(first_text.contains("count=1"), "{first_text}");
+
+        // Second render only changes clock digits and is skipped; next emitted frame is count=2.
+        let second_bytes = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("changed fragment")
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let second_text = String::from_utf8(second_bytes.to_vec()).unwrap();
+        assert!(second_text.contains("count=2"), "{second_text}");
     }
 }

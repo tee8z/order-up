@@ -1,11 +1,14 @@
 //! HTTP, SSE, and read-only MCP Axum server for `order-up-fleet`.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use axum::extract::{Query, State};
@@ -17,8 +20,9 @@ use axum::{Json, Router};
 use order_up_core::digest::{clamp_window_hours, FleetAnalyticsWindow};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
-use tokio_stream::{wrappers::IntervalStream, StreamExt};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio_stream::Stream;
 
 use crate::auth::{AuthError, CallerIdentity, FleetAuthenticator};
 use crate::config::{AuthPolicyConfig, SourceBinding};
@@ -27,6 +31,7 @@ use crate::mcp::{handle_mcp_request, JsonRpcRequest};
 use crate::warehouse::AnalyticsError;
 
 const MAX_SSE_CLIENTS: usize = 64;
+const MAX_POLICY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Margin strictly exceeding 1-second POSIX filesystem timestamp granularity so
 /// a same-length in-place rewrite within the same timestamp tick can never
 /// leave `mtime`/`ctime` unchanged once an entry is marked settled.
@@ -142,15 +147,34 @@ where
         };
         let open_stamp = FileStamp::from_metadata(&open_meta);
         let settled_before_read = open_stamp.is_settled(SystemTime::now(), settle_window);
-
-        let mut raw = String::new();
-        if file.read_to_string(&mut raw).is_err() {
+        if open_meta.len() > MAX_POLICY_FILE_BYTES {
             return CachedPolicy {
                 stamp: None,
                 settled: false,
                 auth: Err(AuthError::InvalidToken),
             };
         }
+
+        let mut buf = Vec::with_capacity(open_meta.len().min(MAX_POLICY_FILE_BYTES) as usize);
+        if (&mut file)
+            .take(MAX_POLICY_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_POLICY_FILE_BYTES
+        {
+            return CachedPolicy {
+                stamp: None,
+                settled: false,
+                auth: Err(AuthError::InvalidToken),
+            };
+        }
+        let Ok(raw) = String::from_utf8(buf) else {
+            return CachedPolicy {
+                stamp: None,
+                settled: false,
+                auth: Err(AuthError::InvalidToken),
+            };
+        };
 
         let auth = AuthPolicyConfig::parse_str(path, &raw)
             .map_err(|_| AuthError::InvalidToken)
@@ -241,8 +265,8 @@ impl PolicyFileCache {
         // Lock-free fast path when the file stamp is already settled and cached.
         if let Ok(meta) = tokio::fs::metadata(&self.path).await {
             let stamp = FileStamp::from_metadata(&meta);
-            if let Some(auth) = self.cached_if_settled(&stamp) {
-                return auth;
+            if let Some(hit) = self.cached_if_settled(&stamp) {
+                return hit;
             }
         }
 
@@ -250,8 +274,8 @@ impl PolicyFileCache {
         let _reload_guard = self.reload_lock.lock().await;
         if let Ok(meta) = tokio::fs::metadata(&self.path).await {
             let stamp = FileStamp::from_metadata(&meta);
-            if let Some(auth) = self.cached_if_settled(&stamp) {
-                return auth;
+            if let Some(hit) = self.cached_if_settled(&stamp) {
+                return hit;
             }
         }
 
@@ -277,52 +301,65 @@ impl PolicyFileCache {
     }
 }
 
-#[derive(Clone)]
-pub struct FleetAppState {
-    pub engine: Arc<FleetEngine>,
-    pub auth: FleetAuthenticator,
-    policy_file: Option<Arc<PolicyFileCache>>,
-    pub sse_permits: Arc<Semaphore>,
+struct FleetAppStateInner {
+    engine: Arc<FleetEngine>,
+    auth: FleetAuthenticator,
+    policy_file: Option<PolicyFileCache>,
 }
+
+#[derive(Clone)]
+pub struct FleetAppState(Arc<FleetAppStateInner>);
 
 impl FleetAppState {
     pub fn new(engine: Arc<FleetEngine>, auth: FleetAuthenticator) -> Self {
-        Self {
+        Self(Arc::new(FleetAppStateInner {
             engine,
             auth,
             policy_file: None,
-            sse_permits: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
-        }
+        }))
     }
 
     /// Cache viewer grants in lock-free watch state and reload immediately
     /// whenever the policy file's metadata stamp changes (or fail closed if
     /// unreadable or source bindings drifted). Source changes still require a
     /// restart to rebuild projections against the new trust boundary.
-    pub fn with_policy_file(mut self, path: PathBuf, sources: Vec<SourceBinding>) -> Self {
-        self.policy_file = Some(Arc::new(PolicyFileCache::new(path, sources)));
-        self
+    pub fn with_policy_file(self, path: PathBuf, sources: Vec<SourceBinding>) -> Self {
+        Self(Arc::new(FleetAppStateInner {
+            engine: self.0.engine.clone(),
+            auth: self.0.auth.clone(),
+            policy_file: Some(PolicyFileCache::new(path, sources)),
+        }))
+    }
+
+    /// Remaining concurrent SSE stream slots derived atomically from `sse_clients_connected`.
+    pub fn available_sse_slots(&self) -> usize {
+        let active = self
+            .0
+            .engine
+            .metrics
+            .sse_clients_connected
+            .load(Ordering::Acquire)
+            .max(0) as usize;
+        MAX_SSE_CLIENTS.saturating_sub(active)
     }
 
     async fn current_auth(&self) -> Result<FleetAuthenticator, AuthError> {
-        let Some(cache) = self.policy_file.as_ref() else {
-            return Ok(self.auth.clone());
+        let Some(cache) = self.0.policy_file.as_ref() else {
+            return Ok(self.0.auth.clone());
         };
         cache.current().await
     }
 
-    async fn authenticate(&self, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
-        let auth_header = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-        match self
-            .current_auth()
-            .await
-            .and_then(|auth| auth.authenticate_header(auth_header, self.engine.now()))
-        {
+    async fn authenticate_header_value(
+        &self,
+        auth_header: Option<&str>,
+    ) -> Result<CallerIdentity, Response> {
+        let auth_res = self.current_auth().await;
+        match auth_res.and_then(|auth| auth.authenticate_header(auth_header, self.0.engine.now())) {
             Ok(identity) => Ok(identity),
             Err(err) => {
-                self.engine
+                self.0
+                    .engine
                     .metrics
                     .auth_rejected_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -341,6 +378,13 @@ impl FleetAppState {
                     .into_response())
             }
         }
+    }
+
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<CallerIdentity, Response> {
+        let auth_header = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        self.authenticate_header_value(auth_header).await
     }
 }
 
@@ -374,7 +418,7 @@ async fn metrics(State(state): State<FleetAppState>, headers: HeaderMap) -> Resp
         }
         Err(resp) => return resp,
     }
-    let body = state.engine.render_metrics().await;
+    let body = state.0.engine.render_metrics().await;
     (
         StatusCode::OK,
         [
@@ -404,7 +448,7 @@ async fn fleet_digest(
         Err(resp) => return resp,
     };
     let hours = clamp_window_hours(params.hours);
-    let snapshot = state.engine.snapshot_for(&caller, hours).await;
+    let snapshot = state.0.engine.snapshot_for(&caller, hours).await;
     (
         StatusCode::OK,
         [
@@ -447,8 +491,8 @@ async fn fleet_timeline(
     {
         return (StatusCode::FORBIDDEN, headers).into_response();
     }
-    let now = state.engine.now();
-    let data = state.engine.timeline_sources(&caller, &query, now).await;
+    let now = state.0.engine.now();
+    let data = state.0.engine.timeline_sources(&caller, &query, now).await;
     let now_ms = (now.unix_timestamp_nanos() / 1_000_000) as i64;
     match tokio::task::spawn_blocking(move || query.report(caller, data, now_ms)).await {
         Ok(report) => (headers, Json(report)).into_response(),
@@ -490,8 +534,8 @@ async fn fleet_delivery(
     let Some(selection) = query.selection() else {
         return invalid();
     };
-    let now = state.engine.now();
-    let (sources, partial) = state.engine.delivery_sources(&caller, now).await;
+    let now = state.0.engine.now();
+    let (sources, partial) = state.0.engine.delivery_sources(&caller, now).await;
     match tokio::task::spawn_blocking(move || selection.report(caller, sources, now, partial)).await
     {
         Ok(report) => (headers, Json(report)).into_response(),
@@ -526,6 +570,7 @@ async fn fleet_analytics(
             .into_response();
     };
     match state
+        .0
         .engine
         .analytics_for(&caller, window, params.repo, params.dev)
         .await
@@ -564,15 +609,153 @@ async fn fleet_analytics(
 }
 
 struct SseClientGuard {
-    _permit: OwnedSemaphorePermit,
     metrics: Arc<crate::engine::FleetMetrics>,
+}
+
+impl SseClientGuard {
+    fn try_acquire(metrics: Arc<crate::engine::FleetMetrics>) -> Option<Self> {
+        let limit = MAX_SSE_CLIENTS as i64;
+        let mut current = metrics.sse_clients_connected.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match metrics.sse_clients_connected.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { metrics }),
+                Err(observed) => current = observed,
+            }
+        }
+    }
 }
 
 impl Drop for SseClientGuard {
     fn drop(&mut self) {
         self.metrics
             .sse_clients_connected
-            .fetch_sub(1, Ordering::Relaxed);
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum TickOutcome {
+    Revoked,
+    Unchanged,
+    Event(Event),
+}
+
+struct FleetSseState {
+    state: FleetAppState,
+    caller: CallerIdentity,
+    auth_header: Option<String>,
+    hours: u32,
+    _guard: SseClientGuard,
+    last_digest: Option<[u8; 32]>,
+}
+
+impl FleetSseState {
+    async fn evaluate_tick(mut self) -> (Self, TickOutcome) {
+        let Ok(current) = self
+            .state
+            .authenticate_header_value(self.auth_header.as_deref())
+            .await
+        else {
+            return (self, TickOutcome::Revoked);
+        };
+        if current != self.caller {
+            return (self, TickOutcome::Revoked);
+        }
+
+        let mut snapshot = self.state.0.engine.snapshot_for(&current, self.hours).await;
+        let observed_at = std::mem::take(&mut snapshot.observed_at);
+        snapshot.digest.observed_at.clear();
+        let mut digest_writer = Sha256Writer(Sha256::new());
+        if serde_json::to_writer(&mut digest_writer, &snapshot).is_err() {
+            return (self, TickOutcome::Unchanged);
+        }
+        let digest: [u8; 32] = digest_writer.0.finalize().into();
+        if self.last_digest == Some(digest) {
+            return (self, TickOutcome::Unchanged);
+        }
+        self.last_digest = Some(digest);
+        snapshot.digest.observed_at = observed_at.clone();
+        snapshot.observed_at = observed_at;
+        let Ok(payload) = serde_json::to_string(&snapshot) else {
+            return (self, TickOutcome::Unchanged);
+        };
+        (
+            self,
+            TickOutcome::Event(Event::default().event("fleet").data(payload)),
+        )
+    }
+}
+
+type TickFuture = Pin<Box<dyn Future<Output = (FleetSseState, TickOutcome)> + Send>>;
+
+enum FleetSsePhase {
+    WaitingTick(FleetSseState),
+    Evaluating(TickFuture),
+    Done,
+}
+
+struct FleetSseStream {
+    ticks: tokio::time::Interval,
+    phase: FleetSsePhase,
+}
+
+impl Stream for FleetSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match std::mem::replace(&mut self.phase, FleetSsePhase::Done) {
+                FleetSsePhase::Done => return Poll::Ready(None),
+                FleetSsePhase::WaitingTick(sse_state) => match self.ticks.poll_tick(cx) {
+                    Poll::Pending => {
+                        self.phase = FleetSsePhase::WaitingTick(sse_state);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(_) => {
+                        self.phase = FleetSsePhase::Evaluating(Box::pin(sse_state.evaluate_tick()));
+                    }
+                },
+                FleetSsePhase::Evaluating(mut fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        self.phase = FleetSsePhase::Evaluating(fut);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready((sse_state, outcome)) => match outcome {
+                        TickOutcome::Revoked => {
+                            self.phase = FleetSsePhase::Done;
+                            return Poll::Ready(None);
+                        }
+                        TickOutcome::Unchanged => {
+                            self.phase = FleetSsePhase::WaitingTick(sse_state);
+                        }
+                        TickOutcome::Event(event) => {
+                            self.phase = FleetSsePhase::WaitingTick(sse_state);
+                            return Poll::Ready(Some(Ok(event)));
+                        }
+                    },
+                },
+            }
+        }
     }
 }
 
@@ -581,26 +764,24 @@ async fn fleet_stream(
     headers: HeaderMap,
     Query(params): Query<DigestParams>,
 ) -> Response {
-    let caller = match state.authenticate(&headers).await {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let caller = match state
+        .authenticate_header_value(auth_header.as_deref())
+        .await
+    {
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let Ok(permit) = state.sse_permits.clone().try_acquire_owned() else {
+    let Some(guard) = SseClientGuard::try_acquire(state.0.engine.metrics.clone()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({ "error": "too many concurrent fleet SSE clients" })),
         )
             .into_response();
-    };
-    state
-        .engine
-        .metrics
-        .sse_clients_connected
-        .fetch_add(1, Ordering::Relaxed);
-    let guard = SseClientGuard {
-        _permit: permit,
-        metrics: state.engine.metrics.clone(),
     };
 
     let hours = clamp_window_hours(params.hours);
@@ -609,36 +790,17 @@ async fn fleet_stream(
     // cannot leave a queue of sensitive events waiting behind a slow client.
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let stream = IntervalStream::new(ticks)
-        .then(move |_| {
-            let _permit = &guard;
-            let state = state.clone();
-            let caller = caller.clone();
-            let headers = headers.clone();
-            async move {
-                let current = state.authenticate(&headers).await.ok()?;
-                if current != caller {
-                    return None;
-                }
-                Some(state.engine.snapshot_for(&current, hours).await)
-            }
-        })
-        .map_while(|snapshot| snapshot);
-    let mut previous = None;
-    let stream = stream.filter_map(move |mut snapshot| {
-        let observed_at = std::mem::take(&mut snapshot.observed_at);
-        snapshot.digest.observed_at.clear();
-        if previous.as_ref() == Some(&snapshot) {
-            return None;
-        }
-        previous = Some(snapshot.clone());
-        snapshot.digest.observed_at = observed_at.clone();
-        snapshot.observed_at = observed_at;
-        let payload = serde_json::to_string(&snapshot).ok()?;
-        Some(Ok::<_, Infallible>(
-            Event::default().event("fleet").data(payload),
-        ))
-    });
+    let stream = FleetSseStream {
+        ticks,
+        phase: FleetSsePhase::WaitingTick(FleetSseState {
+            state,
+            caller,
+            auth_header,
+            hours,
+            _guard: guard,
+            last_digest: None,
+        }),
+    };
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -665,7 +827,7 @@ async fn mcp_endpoint(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let reply = handle_mcp_request(&state.engine, &caller, req).await;
+    let reply = handle_mcp_request(&state.0.engine, &caller, req).await;
     (
         StatusCode::OK,
         [
@@ -814,5 +976,97 @@ mod tests {
         // Sanity check: the final file on disk IS valid (same `sources`) when stable.
         let stable = load_policy_snapshot(&path, &policy.sources, POLICY_SETTLE_WINDOW, |_| {});
         assert!(stable.auth.is_ok());
+    }
+
+    #[test]
+    fn sse_client_guard_enforces_atomic_cap_and_releases_on_drop() {
+        let metrics = Arc::new(crate::engine::FleetMetrics::default());
+        let mut guards = Vec::new();
+        for _ in 0..MAX_SSE_CLIENTS {
+            guards.push(
+                SseClientGuard::try_acquire(metrics.clone()).expect("slot below cap succeeds"),
+            );
+        }
+        assert_eq!(
+            metrics.sse_clients_connected.load(Ordering::Acquire),
+            MAX_SSE_CLIENTS as i64
+        );
+        assert!(
+            SseClientGuard::try_acquire(metrics.clone()).is_none(),
+            "cap must reject over-limit streams atomically"
+        );
+        guards.pop();
+        assert_eq!(
+            metrics.sse_clients_connected.load(Ordering::Acquire),
+            (MAX_SSE_CLIENTS - 1) as i64
+        );
+        let reopened = SseClientGuard::try_acquire(metrics.clone());
+        assert!(reopened.is_some());
+        drop(reopened);
+        drop(guards);
+        assert_eq!(metrics.sse_clients_connected.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn load_policy_snapshot_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.json");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_POLICY_FILE_BYTES + 1).unwrap();
+        let loaded = load_policy_snapshot(&path, &[], POLICY_SETTLE_WINDOW, |_| {});
+        assert!(loaded.stamp.is_none());
+        assert!(matches!(loaded.auth, Err(AuthError::InvalidToken)));
+    }
+
+    #[tokio::test]
+    async fn sse_tick_deduplicates_unchanged_snapshots_and_emits_on_clock_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let policy = sample_policy(vec!["tok-a"]);
+        let mut config = crate::config::EngineConfig::new(dir.path().join("work"));
+        config.sources = crate::config::SourceRegistry::new(&policy.sources).unwrap();
+        let base_now = time::macros::datetime!(2026-12-20 12:00:00 UTC);
+        let engine = FleetEngine::with_fixed_now(
+            Arc::new(crate::storage::LocalLtxStore::new(store_dir)),
+            config,
+            base_now,
+        );
+        // Seed a stale replica whose health bucket stays Stale while lag_secs increases.
+        engine.seed_test_replica_synced_at(
+            "alice",
+            "org/repo",
+            base_now - time::Duration::hours(2),
+        );
+        let auth = FleetAuthenticator::from_policy(&policy).unwrap();
+        let state = FleetAppState::new(engine.clone(), auth);
+        let caller = state
+            .authenticate_header_value(Some("Bearer tok-a"))
+            .await
+            .unwrap();
+        let guard = SseClientGuard::try_acquire(engine.metrics.clone()).unwrap();
+        let sse = FleetSseState {
+            state,
+            caller,
+            auth_header: Some("Bearer tok-a".to_owned()),
+            hours: 24,
+            _guard: guard,
+            last_digest: None,
+        };
+        let (sse, first) = sse.evaluate_tick().await;
+        assert!(matches!(first, TickOutcome::Event(_)));
+        assert!(sse.last_digest.is_some());
+        let (sse, second) = sse.evaluate_tick().await;
+        assert!(matches!(second, TickOutcome::Unchanged));
+
+        // Advancing the clock changes lag_secs even though the replica is already stale
+        // and no new LTX transaction arrived; SSE must emit the updated snapshot.
+        engine.advance_test_clock(60);
+        let (mut sse, third) = sse.evaluate_tick().await;
+        assert!(matches!(third, TickOutcome::Event(_)));
+
+        sse.auth_header = Some("Bearer revoked".to_owned());
+        let (_sse, fourth) = sse.evaluate_tick().await;
+        assert!(matches!(fourth, TickOutcome::Revoked));
     }
 }
