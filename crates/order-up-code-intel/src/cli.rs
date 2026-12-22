@@ -7,6 +7,16 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+use crate::cache::{resolve_cache_entry, CacheEcosystem};
+use crate::extractors::{
+    contracts::{extract_openapi_or_schema, extract_proto},
+    go_doc::extract_go_doc,
+    python::extract_griffe_json,
+    read_capped_bytes, read_capped_utf8,
+    rustdoc::extract_rustdoc_json,
+    typescript::extract_ts_dts_path,
+    ExtractFormat, DEFAULT_MAX_EXTRACT_INPUT_BYTES,
+};
 use crate::model::{EdgeKind, IndexScope, ScopeFilter};
 use crate::scip::{decode_index, DEFAULT_MAX_SCIP_INPUT_BYTES};
 use crate::store::{
@@ -16,6 +26,8 @@ use crate::store::{
 
 const USAGE: &str = "usage:
   order-up code-intel build --scip PATH --output PATH [--repo-root DIR] [--scope workspace|dep|contract] [--git-sha SHA] [--lockfile PATH]
+  order-up code-intel extract --format <rustdoc|ts-dts|griffe|go-doc|openapi|proto> --input PATH [--input PATH ...] --output PATH [--scope dep|contract|workspace] [--package NAME] [--version VER] [--lockfile PATH] [--git-sha SHA]
+  order-up code-intel cache-path --cache-dir DIR --ecosystem <cargo|npm|python|gomod|contract> --lockfile PATH
   order-up code-intel status --db PATH [--deps-db PATH] [--repo-root DIR] [--json]
   order-up code-intel query --db PATH [--deps-db PATH] [--repo-root DIR] <search|symbol|refs|impls|api> <value> [action flags...]
   order-up code-intel serve --db PATH [--deps-db PATH] [--repo-root DIR]";
@@ -37,11 +49,300 @@ pub async fn run_cli(args: Vec<OsString>) -> Result<()> {
             Ok(())
         }
         "build" => run_build(&strings[1..]).await,
+        "extract" => run_extract(&strings[1..]).await,
+        "cache-path" => run_cache_path(&strings[1..]),
         "status" => run_status(&strings[1..]).await,
         "query" => run_query(&strings[1..]).await,
         "serve" => run_serve(&strings[1..]).await,
         other => bail!("unknown code-intel subcommand '{other}'\n{USAGE}"),
     }
+}
+
+async fn run_extract(args: &[String]) -> Result<()> {
+    let mut format: Option<ExtractFormat> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut output_path: Option<PathBuf> = None;
+    let mut scope: Option<IndexScope> = None;
+    let mut package: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut git_sha: Option<String> = None;
+    let mut lockfile: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                let raw = next_arg(args, &mut i, "--format")?;
+                format = Some(ExtractFormat::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid --format '{raw}' (expected rustdoc|ts-dts|griffe|go-doc|openapi|proto)"
+                    )
+                })?);
+            }
+            "--input" => inputs.push(PathBuf::from(next_arg(args, &mut i, "--input")?)),
+            "--output" => output_path = Some(PathBuf::from(next_arg(args, &mut i, "--output")?)),
+            "--scope" => {
+                let raw = next_arg(args, &mut i, "--scope")?;
+                scope = Some(IndexScope::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!("invalid --scope '{raw}' (expected workspace|dep|contract)")
+                })?);
+            }
+            "--package" => package = Some(next_arg(args, &mut i, "--package")?),
+            "--version" => version = Some(next_arg(args, &mut i, "--version")?),
+            "--git-sha" => git_sha = Some(next_arg(args, &mut i, "--git-sha")?),
+            "--lockfile" => lockfile = Some(PathBuf::from(next_arg(args, &mut i, "--lockfile")?)),
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            other => bail!("unknown extract flag '{other}'\n{USAGE}"),
+        }
+        i += 1;
+    }
+
+    let format = format.ok_or_else(|| anyhow::anyhow!("missing required --format"))?;
+    if inputs.is_empty() {
+        bail!("missing required --input PATH");
+    }
+    let output_path =
+        output_path.ok_or_else(|| anyhow::anyhow!("missing required --output PATH"))?;
+    let resolved_scope = scope.unwrap_or_else(|| format.default_scope());
+    let lockfile_sha = match lockfile {
+        Some(path) => {
+            hash_file_sha256(&path).with_context(|| format!("hash lockfile {}", path.display()))?
+        }
+        None => String::new(),
+    };
+
+    let input_labels = derive_distinct_input_paths(&inputs)?;
+
+    let mut builder = IndexBuilder::create_for(
+        &output_path,
+        BuildMetadata {
+            scope: resolved_scope,
+            git_sha: git_sha.unwrap_or_default(),
+            lockfile_sha,
+            repo_root: None,
+        },
+    )
+    .await?;
+
+    let mut truncated_packages = 0usize;
+    for (input, rel_display) in inputs.iter().zip(input_labels.iter()) {
+        let batch = match format {
+            ExtractFormat::RustdocJson => {
+                let bytes = read_capped_bytes(input, DEFAULT_MAX_EXTRACT_INPUT_BYTES)?;
+                extract_rustdoc_json(
+                    &bytes,
+                    resolved_scope,
+                    package.as_deref(),
+                    version.as_deref(),
+                )?
+            }
+            ExtractFormat::TsDts => extract_ts_dts_path(
+                input,
+                resolved_scope,
+                package.as_deref(),
+                version.as_deref(),
+            )?,
+            ExtractFormat::GriffeJson => {
+                let bytes = read_capped_bytes(input, DEFAULT_MAX_EXTRACT_INPUT_BYTES)?;
+                extract_griffe_json(
+                    &bytes,
+                    resolved_scope,
+                    package.as_deref(),
+                    version.as_deref(),
+                )?
+            }
+            ExtractFormat::GoDoc => {
+                let text = read_capped_utf8(input, DEFAULT_MAX_EXTRACT_INPUT_BYTES)?;
+                extract_go_doc(
+                    &text,
+                    resolved_scope,
+                    package.as_deref(),
+                    version.as_deref(),
+                )?
+            }
+            ExtractFormat::OpenApi => {
+                let bytes = read_capped_bytes(input, DEFAULT_MAX_EXTRACT_INPUT_BYTES)?;
+                extract_openapi_or_schema(
+                    &bytes,
+                    rel_display,
+                    resolved_scope,
+                    package.as_deref(),
+                    version.as_deref(),
+                )?
+            }
+            ExtractFormat::Proto => {
+                let text = read_capped_utf8(input, DEFAULT_MAX_EXTRACT_INPUT_BYTES)?;
+                extract_proto(
+                    &text,
+                    rel_display,
+                    resolved_scope,
+                    package.as_deref(),
+                    version.as_deref(),
+                )?
+            }
+        };
+        truncated_packages = truncated_packages.saturating_add(batch.truncated_packages);
+        builder = builder.ingest_records(&batch).await?;
+    }
+
+    let published = builder.finalize(&output_path).await?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "path": published.path,
+            "format": format.tool_name(),
+            "scope": resolved_scope.as_str(),
+            "files": published.files_count,
+            "symbols": published.symbols_count,
+            "edges": published.edges_count,
+            "truncated_packages": truncated_packages,
+        })
+    );
+    Ok(())
+}
+
+/// Derive stable, distinct relative display paths for CLI `--input` arguments so
+/// repeated files sharing a basename (`a/service.proto`, `b/service.proto`) never
+/// alias the same `files.rel_path` row. Resolves existing paths (applying `..` and
+/// symlinks) before checking duplicate identity and computing their common ancestor.
+fn derive_distinct_input_paths(inputs: &[PathBuf]) -> Result<Vec<String>> {
+    use std::collections::BTreeSet;
+    use std::path::Component;
+
+    let cwd = std::env::current_dir().context("resolve current working directory")?;
+    let mut resolved: Vec<PathBuf> = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd.join(p)
+            };
+            normalize_lexical_path(&abs)
+        });
+        resolved.push(canonical);
+    }
+
+    // Reject duplicate resolved identities before computing display labels.
+    let mut seen_resolved = BTreeSet::new();
+    for path in &resolved {
+        if !seen_resolved.insert(path.clone()) {
+            bail!(
+                "duplicate --input path resolving to '{}'; pass distinct files",
+                path.display()
+            );
+        }
+    }
+
+    let mut labels = Vec::with_capacity(inputs.len());
+    if resolved.len() == 1 {
+        let label = resolved[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("invalid --input path: {}", inputs[0].display()))?;
+        labels.push(label.to_owned());
+    } else {
+        let segs_list: Vec<Vec<String>> = resolved
+            .iter()
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let min_parent_len = segs_list
+            .iter()
+            .map(|segs| segs.len().saturating_sub(1))
+            .min()
+            .unwrap_or(0);
+        let mut common_len = 0usize;
+        while common_len < min_parent_len
+            && segs_list
+                .iter()
+                .all(|segs| segs[common_len] == segs_list[0][common_len])
+        {
+            common_len += 1;
+        }
+        for segs in &segs_list {
+            let rel = segs[common_len..].join("/");
+            if rel.is_empty() {
+                bail!("invalid empty --input path");
+            }
+            labels.push(rel);
+        }
+    }
+
+    let mut seen_labels = BTreeSet::new();
+    for label in &labels {
+        if !seen_labels.insert(label.as_str()) {
+            bail!("ambiguous or duplicate --input path '{label}'; pass distinct file paths");
+        }
+    }
+    Ok(labels)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn run_cache_path(args: &[String]) -> Result<()> {
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut ecosystem: Option<CacheEcosystem> = None;
+    let mut lockfile: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?))
+            }
+            "--ecosystem" => {
+                let raw = next_arg(args, &mut i, "--ecosystem")?;
+                ecosystem = Some(CacheEcosystem::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid --ecosystem '{raw}' (expected cargo|npm|python|gomod|contract)"
+                    )
+                })?);
+            }
+            "--lockfile" => lockfile = Some(PathBuf::from(next_arg(args, &mut i, "--lockfile")?)),
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            other => bail!("unknown cache-path flag '{other}'\n{USAGE}"),
+        }
+        i += 1;
+    }
+
+    let cache_dir = cache_dir.ok_or_else(|| anyhow::anyhow!("missing required --cache-dir DIR"))?;
+    let ecosystem = ecosystem.ok_or_else(|| anyhow::anyhow!("missing required --ecosystem"))?;
+    let lockfile = lockfile.ok_or_else(|| anyhow::anyhow!("missing required --lockfile PATH"))?;
+
+    let entry = resolve_cache_entry(&cache_dir, ecosystem, &lockfile)?;
+    println!("{}", serde_json::to_string_pretty(&entry)?);
+    Ok(())
 }
 
 async fn run_build(args: &[String]) -> Result<()> {
@@ -103,7 +404,7 @@ async fn run_build(args: &[String]) -> Result<()> {
         None => String::new(),
     };
 
-    let bytes = read_capped_file(&scip_path, DEFAULT_MAX_SCIP_INPUT_BYTES)
+    let bytes = read_capped_bytes(&scip_path, DEFAULT_MAX_SCIP_INPUT_BYTES)
         .with_context(|| format!("read SCIP file {}", scip_path.display()))?;
     let decoded = decode_index(&bytes)
         .with_context(|| format!("decode SCIP protobuf {}", scip_path.display()))?;
@@ -385,21 +686,4 @@ fn detect_git_head(repo_root: &Path) -> Option<String> {
     }
     let sha = String::from_utf8(out.stdout).ok()?.trim().to_owned();
     (!sha.is_empty()).then_some(sha)
-}
-
-/// Open `path` once and read at most `max_bytes + 1` bytes from that handle.
-fn read_capped_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if (bytes.len() as u64) > max_bytes {
-        bail!(
-            "SCIP input {} exceeded {} byte budget",
-            path.display(),
-            max_bytes
-        );
-    }
-    Ok(bytes)
 }

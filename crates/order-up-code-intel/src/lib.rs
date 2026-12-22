@@ -37,7 +37,9 @@
 //! }
 //! ```
 
+pub mod cache;
 pub mod cli;
+pub mod extractors;
 pub mod mcp;
 pub mod model;
 pub mod scip;
