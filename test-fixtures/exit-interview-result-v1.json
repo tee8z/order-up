@@ -1,0 +1,35 @@
+{
+  "scope": {
+    "kitchen": "kitchen-1",
+    "run": "run-1",
+    "session": "11000000-0000-4000-8000-000000000002",
+    "attempt": "1",
+    "project": "demo"
+  },
+  "channel_id": "c142f9ba-f5ff-4d34-aecf-12928baaf755",
+  "thread_root": "abababababababababababababababababababababababababababababababab",
+  "result": {
+    "kind": "exit_interview",
+    "schema_version": 1,
+    "request_id": "808ab2ae-6703-443e-ae97-c535cc6e50ba",
+    "trace_id": "run-1",
+    "attempt": "1",
+    "role": "implement",
+    "turn_ref": "c142f9ba-f5ff-4d34-aecf-12928baaf754",
+    "evidence_id": "f5eb6e745ae41d6ae92aa45c08d83c729741286695221eb66b165cedc4ae73e6",
+    "outcome": "complete",
+    "friction": [
+      {
+        "category": "tool_error",
+        "summary": "a tool call failed",
+        "suggested_fix": "check tool availability before starting",
+        "impact": "medium"
+      }
+    ],
+    "usage": {
+      "input_tokens": 330,
+      "output_tokens": 32,
+      "cost_microusd": null
+    }
+  }
+}

@@ -394,6 +394,7 @@ struct TickState {
     builder_watcher_task: Option<tokio::task::JoinHandle<()>>,
     discovery_cancel: Option<CancellationToken>,
     discovery_task: Option<tokio::task::JoinHandle<()>>,
+    next_interview_sweep: Option<i64>,
     next_paseo_watch_unix: Option<i64>,
     paseo_watch_task: Option<tokio::task::JoinHandle<()>>,
     next_worktree_hygiene_unix: Option<i64>,
@@ -877,6 +878,7 @@ impl Controller {
                 builder_watcher_task: None,
                 discovery_cancel: None,
                 discovery_task: None,
+                next_interview_sweep: None,
                 next_paseo_watch_unix: None,
                 paseo_watch_task: None,
                 next_worktree_hygiene_unix: None,
@@ -1377,6 +1379,23 @@ impl Controller {
     /// Mark `shutting_down`, cancel all supervised background tasks, and drain
     /// them cleanly before closing sole-writer.
     async fn shutdown_background_tasks(&self) {
+        if self
+            .deps
+            .config
+            .job_events
+            .as_ref()
+            .is_some_and(|j| j.exit_interview.is_some())
+        {
+            let _ = self
+                .deps
+                .db
+                .hosted_interview(
+                    String::new(),
+                    order_up_db::hosted_interviews::Operation::Shutdown,
+                )
+                .await;
+        }
+
         // Mark `shutting_down` first and await `watcher_task` before taking
         // `worktree_hygiene_task` so builder-watcher cannot race a new sweep
         // past drain, then shut down worktree hygiene cooperatively without
@@ -1972,6 +1991,28 @@ impl Controller {
         self.capture_expiring_coder_checkpoints(&owned, now_unix)
             .await;
         let _ = self.deps.db.settle_stops(owned).await?;
+
+        if self
+            .deps
+            .config
+            .job_events
+            .as_ref()
+            .is_some_and(|j| j.exit_interview.is_some())
+            && self
+                .lock_tick_state()
+                .next_interview_sweep
+                .is_none_or(|at| at <= now.unix_timestamp())
+        {
+            self.lock_tick_state().next_interview_sweep = Some(now.unix_timestamp() + 60);
+            let _ = self
+                .deps
+                .db
+                .hosted_interview(
+                    String::new(),
+                    order_up_db::hosted_interviews::Operation::Sweep,
+                )
+                .await;
+        }
 
         // 2. Heartbeat.
         self.deps.db.record_heartbeat(now_unix).await?;
@@ -3051,6 +3092,22 @@ impl Controller {
             return;
         };
         for entry in rows {
+            if self
+                .deps
+                .config
+                .job_events
+                .as_ref()
+                .is_some_and(|j| j.exit_interview.is_some())
+            {
+                let _ = self
+                    .deps
+                    .db
+                    .hosted_interview(
+                        entry.session.clone(),
+                        order_up_db::hosted_interviews::Operation::Stop,
+                    )
+                    .await;
+            }
             if entry.manual != 0 {
                 continue;
             }

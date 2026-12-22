@@ -111,7 +111,7 @@ pub(crate) async fn read_trace_sql(
         return Ok(None);
     }
 
-    let (turn_refs, turn_refs_truncated) =
+    let (mut turn_refs, turn_refs_truncated, supporting) =
         read_turn_refs(conn, scope, grade.attempt, &grade.role).await?;
     let mut timeline = read_events(conn, scope.run_id, grade.attempt).await?;
     let timeline_truncated = timeline.len() > EVENT_LIMIT;
@@ -122,7 +122,7 @@ pub(crate) async fn read_trace_sql(
     sessions.truncate(SESSION_LIMIT);
     sessions.reverse();
     // Read friction last, on the same authorized snapshot and grade.
-    let friction = crate::exit_interviews::trace_friction_sql(
+    let mut friction = crate::exit_interviews::trace_friction_sql(
         conn,
         scope.target_id,
         scope.run_id,
@@ -130,6 +130,22 @@ pub(crate) async fn read_trace_sql(
         &grade.role,
     )
     .await?;
+    // Never signal a withheld interview by changing the visible reference
+    // list. Local fork evidence uses UUIDs and has no worker turn.
+    if let Some(id) = friction
+        .first()
+        .map(|n| &n.evidence_id)
+        .filter(|id| id.len() == 64)
+    {
+        if !turn_refs.iter().any(|t| t.evidence_id == *id) {
+            if let Some(reference) = supporting.filter(|t| t.evidence_id == *id) {
+                turn_refs.truncate(TURN_LIMIT - 1);
+                turn_refs.push(reference);
+            } else {
+                friction.clear();
+            }
+        }
+    }
     Ok(Some(ExecutionTrace {
         trace_id: scope.run_id.to_owned(),
         attempt: grade.attempt,
@@ -157,6 +173,11 @@ struct TurnReference {
     evidence_id: String,
 }
 
+pub(crate) fn turn_digest(run: &str, attempt: i64, turn: &str) -> String {
+    let key = format!("buzz-turn-v1:{run}:{attempt}:implement:{turn}");
+    format!("{:x}", Sha256::digest(key))
+}
+
 /// Match the Ghost Kitchen NIP-JE identifier alphabet and decimal attempt
 /// encoding. The digest is a correlation key, never a transcript capability.
 fn turn_reference(run: &str, attempt: i64, turn_ref: String) -> Option<TurnReference> {
@@ -164,13 +185,13 @@ fn turn_reference(run: &str, attempt: i64, turn_ref: String) -> Option<TurnRefer
     if turn.get_version_num() != 4 || turn.to_string() != turn_ref {
         return None;
     }
-    let key = format!("buzz-turn-v1:{run}:{attempt}:implement:{turn_ref}");
+    let evidence_id = turn_digest(run, attempt, &turn_ref);
     Some(TurnReference {
         trace_id: run.to_owned(),
         attempt: attempt.to_string(),
         role: "implement",
         turn_ref,
-        evidence_id: format!("{:x}", Sha256::digest(key)),
+        evidence_id,
     })
 }
 
@@ -179,7 +200,7 @@ async fn read_turn_refs(
     scope: &TraceScope<'_>,
     attempt: i64,
     role: &str,
-) -> Result<(Vec<TurnReference>, bool)> {
+) -> Result<(Vec<TurnReference>, bool, Option<TurnReference>)> {
     let run = scope.run_id;
     if role != "implement"
         || run.is_empty()
@@ -190,7 +211,7 @@ async fn read_turn_refs(
         || !has_table(conn, "job_turn_usage").await?
         || !has_table(conn, "session_usage").await?
     {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, None));
     }
 
     // Recheck the receiver's assignment before joining accounting rows. Valid
@@ -203,10 +224,10 @@ async fn read_turn_refs(
             .await
             .map_err(db_error)?;
     let Some(session) = session else {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, None));
     };
     if !uuid::Uuid::parse_str(&session).is_ok_and(|id| !id.is_nil() && id.to_string() == session) {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, None));
     }
 
     let assignment = crate::controller_events::job_usage::verified_assignment(
@@ -216,13 +237,14 @@ async fn read_turn_refs(
         &session,
         scope.repository,
         scope.target_id,
+        None,
     )
     .await?;
     let Some((target, provider, model)) = assignment else {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, None));
     };
     if target != scope.target_id {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, None));
     }
 
     // The usage key includes the session. Group initial/final measurements
@@ -243,7 +265,7 @@ async fn read_turn_refs(
     .bind(provider)
     .bind(model)
     .bind(TURN_LIMIT as i64 + 1)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await
     .map_err(db_error)?;
     let truncated = ids.len() > TURN_LIMIT;
@@ -252,7 +274,24 @@ async fn read_turn_refs(
         .into_iter()
         .filter_map(|id| turn_reference(run, attempt, id))
         .collect();
-    Ok((refs, truncated))
+    // Fetch at most one extra candidate inside this snapshot. It is only
+    // exposed when the verified final usage and authorized digest match.
+    let supporting = if truncated && has_table(conn, "hosted_interviews").await? {
+        let turn: Option<String> = sqlx::query_scalar(
+            "SELECT final_turn FROM hosted_current WHERE run_id=? AND attempt=? AND session=?
+            AND result_hash IS NOT NULL AND final_turn IS NOT NULL",
+        )
+        .bind(run)
+        .bind(attempt)
+        .bind(&session)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_error)?;
+        turn.and_then(|id| turn_reference(run, attempt, id))
+    } else {
+        None
+    };
+    Ok((refs, truncated, supporting))
 }
 
 async fn read_sessions(

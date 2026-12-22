@@ -1,0 +1,20 @@
+{
+  "developer": "dev",
+  "agent_pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+  "channel_id": "c142f9ba-f5ff-4d34-aecf-12928baaf755",
+  "thread_root": "abababababababababababababababababababababababababababababababab",
+  "job_events": {
+    "scope": {
+      "kitchen": "kitchen-1",
+      "run": "run-1",
+      "session": "11000000-0000-4000-8000-000000000002",
+      "attempt": "1",
+      "project": "demo"
+    },
+    "repository": "example/demo",
+    "ingest_url": "https://order.example.invalid/api/v1/job-events",
+    "ingest_token": "synthetic-observer-only",
+    "exit_interview_token": "synthetic-interview-only-00000000000000000000",
+    "isolated": true
+  }
+}

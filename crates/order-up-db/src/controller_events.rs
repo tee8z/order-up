@@ -358,6 +358,8 @@ impl DecodedBatch {
 /// Scope supplied by the direct job endpoint, never inferred from a source ID.
 #[derive(Debug)]
 pub struct DirectJobScope {
+    /// Producer order for attempt-scoped direct usage only.
+    pub seq: Option<u64>,
     pub session: String,
     pub project: String,
 }
@@ -1785,6 +1787,28 @@ impl AuthorizedBatch {
                         &event.payload.job_observation
                     {
                         job_usage::record(conn, event, usage, received_at_ns).await?;
+                        if let (Some(seq), Some(run)) =
+                            (direct.and_then(|s| s.seq), event.run_id.as_deref())
+                        {
+                            if !usage.initial
+                                && has_table(conn, "hosted_turns").await.map_err(db_err)?
+                            {
+                                sqlx::query(
+                                    "INSERT OR IGNORE INTO hosted_turns(run_id,turn_id,seq)
+                                    SELECT run_id,?,? FROM hosted_interviews
+                                    WHERE run_id=? AND session=? AND attempt=?
+                                    AND (token_hash IS NOT NULL OR result_hash IS NOT NULL)",
+                                )
+                                .bind(usage.turn_id.to_string())
+                                .bind(seq.to_be_bytes().to_vec())
+                                .bind(run)
+                                .bind(usage.session.to_string())
+                                .bind(event.attempt)
+                                .execute(&mut *conn)
+                                .await
+                                .map_err(db_err)?;
+                            }
+                        }
                     }
                     insert_event(conn, event, received_at_ns).await?;
                     if let Some(scope) = direct {

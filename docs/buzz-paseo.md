@@ -635,3 +635,81 @@ Recovery keeps the same attempt. A new review result can therefore appear after 
 | Verification reports no checks | Confirm the repository runs CI on draft PRs or branch pushes. Check the reported commit on GitHub and the controller's read permissions. |
 
 To disable the integration, stop intake and wait for active runs to finish. Remove the daemon variables and controller container together. Retain the volume for recovery.
+
+### Optional hosted exit interviews
+
+This feature is off by default. Do not enable it until both ends support the
+contract and the independent withdrawal sidecar is integrated.
+The fixtures in `test-fixtures/exit-interview*-v1.json` are synthetic. Their
+clock is 1800000000 Unix seconds.
+
+An operator explicitly pins one known assignment model and positive conservative
+`input_microusd_per_token` and `output_microusd_per_token` ceilings in
+`job_events.exit_interview`. The controller omits the field on ordinary
+launches, plain HTTP transports, signed relay grants, non-isolated jobs,
+unknown prices or model mismatches, and whenever `ORDER_UP_EXIT_LAUNCHER`
+is set, even to an invalid path. The writer also checks this setting before
+staging, activation, claim, grant check and submission. Keep it unset on
+both controller and server for hosted interviews. Managers whose Git policy requires Nostr grants are incompatible
+with this grantless isolated mode. Keep interviews off for those jobs and
+preserve their existing Git policy, grants and launch path. Never retry an
+incompatible job with weaker Git permissions. Both the manager and ingest endpoints must use trusted HTTPS
+without userinfo, query or fragment. The internal listener must be reachable
+only through authenticated infrastructure with TLS termination and no request
+body or credential logging. Pin the exact ingest URL on the manager using
+`BUZZ_EXIT_INTERVIEW_INGEST_URL`. Older managers reject the new field.
+
+After verifying the one-use bridge reservation, Order Up stages a hash for
+the actual channel, root, agent, assignment round, session, target, forge and
+repository. Only the manager receives the random `job_events.exit_interview_token`
+at launch. It must mount it separately at mode 0400 for the agent alone.
+Keep it out of environment variables, prompts, logs, sockets, relays and
+outboxes. No launch retry is made for interviews. The manager must return
+`exit_interview_expires_at` on successful start. The earliest of this time,
+the original coding deadline and four hours bounds access. Missing confirmation
+or an expiry more than four hours ahead leaves no usable capability. Coding observer expiry and revocation are unchanged.
+
+The agent posts a claim to `{ingest_url}/exit-interview` using only the
+interview bearer. HTTP 202 permits a bounded retry only while naturally idle
+in the same live session. HTTP 204 skips. The worker must never wait for the
+run or keep the sandbox alive. Coding often ends before verification and review,
+so many jobs will already be gone. A coder exit alone cannot yield a grant.
+The run must reach done, merged, closed or failed and have matching durable
+non-initial turn usage. The writer orders completed turns by direct producer
+sequence, never receipt time. A replay of an existing turn cannot change its
+position. Newer turns invalidate an outstanding grant at check and submission.
+The stable SHA-256 run cohort uses 26 of 256 buckets
+for ordinary successes and 128 for failures, retries or runs with recorded tool errors.
+
+A 200 grant lasts at most 50 seconds. Reserve 4096 input and 256 output
+tokens against a ceiling of 50000 micro-USD using checked arithmetic. The
+agent must check the identical grant again before posting the closed v1
+result to `{ingest_url}/exit-interview/result`. HTTP 204 acknowledges the
+committed report or its identical replay. Interview usage remains separate
+from coding spend. Treat the fixed vocabulary as advisory, never as evidence
+for a change without independent corroboration.
+
+Both processes need the same trusted absolute `ORDER_UP_EXIT_AUTHORITY`
+file with target_id, repository, forge_authority, valid_until_unix (within
+one day) and withdrawn_runs. The writer rereads it for each operation.
+Cancellation, reassignment, stop and withdrawal invalidate access.
+A periodic sweep removes withdrawn reports and expired unfinished work.
+
+Migration 0034 tracks direct bindings and turn order. Local and hosted
+interviews reserve one shared dispatch per run in `exit_interviews`.
+Authorized traces display only the matching grade attempt and implement role.
+Local evidence uses an independent UUID. Hosted evidence uses the worker
+turn digest and must join the original assignment and final usage in the
+same snapshot. Only category and impact codes are stored for friction.
+
+A conflicting primary PR URL blocks grants, submissions and reads. Interview
+withdrawal follows the launch target, repository and forge even during a PR
+conflict. Stopping the worker burns its bearer. A completed report retains
+its proof, so a later authorized usage write can still invalidate it. When
+a trace exceeds 128 turns, the authorized supporting turn takes the last
+slot if necessary. Rolling back 0034 removes hosted proof and leaves the
+0033 receipt in place to prevent another dispatch on upgrade.
+
+Before enablement, add the independent withdrawal sidecar at staging,
+consumption, publication and recall for every contributing run. Withhold
+mixed summaries and recompute from permitted sources only.

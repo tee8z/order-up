@@ -18051,6 +18051,7 @@ async fn direct_sandbox_manager_starts_job_from_bind_callback_on_real_thread_roo
                 lifetime_secs: 14400,
                 isolated: true,
                 timeout_secs: 60,
+                exit_interview: None,
                 sandbox_manager_url: Some(
                     "http://buzz-sandbox-manager.buzz-sandbox-manager.svc.cluster.local:8081"
                         .to_owned(),
@@ -18305,6 +18306,7 @@ fn direct_job_events_config(token_file: &Path) -> order_up_adapters::buzz::BuzzJ
         lifetime_secs: 14400,
         isolated: true,
         timeout_secs: 60,
+        exit_interview: None,
         sandbox_manager_url: Some(
             "http://buzz-sandbox-manager.buzz-sandbox-manager.svc.cluster.local:8081".to_owned(),
         ),
@@ -18506,6 +18508,54 @@ async fn isolated_allow_root_agents_md_edits_reflected_in_prompt_and_policy() {
 
 #[tokio::test]
 async fn direct_sandbox_manager_launch_failure_stops_the_bound_job_and_burns_the_nonce() {
+    exercise_failed_direct_launch(InterviewConfig::Disabled).await;
+}
+
+#[tokio::test]
+async fn direct_sandbox_manager_revokes_confirmed_interview_on_launch_failure() {
+    if let Ok(mode) = std::env::var("OU_TEST_INTERVIEW_BIND") {
+        let config = match mode.as_str() {
+            "hosted" => InterviewConfig::Hosted,
+            "both" => InterviewConfig::Both,
+            _ => panic!("unexpected interview fixture"),
+        };
+        exercise_failed_direct_launch(config).await;
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let authority = tmp.path().join("authority.json");
+    std::fs::write(&authority,json!({"repository":"example/demo","forge_authority":"github.com","target_id":"demo",
+        "valid_until_unix":time::OffsetDateTime::now_utc().unix_timestamp()+3600,"withdrawn_runs":[]}).to_string()).unwrap();
+    // Only the local launcher setting differs between eligible job launches.
+    for mode in ["hosted", "both"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "direct_sandbox_manager_revokes_confirmed_interview_on_launch_failure",
+                "--nocapture",
+            ])
+            .env("OU_TEST_INTERVIEW_BIND", mode)
+            .env("ORDER_UP_EXIT_AUTHORITY", &authority)
+            .env_remove("ORDER_UP_EXIT_LAUNCHER");
+        if mode == "both" {
+            child.env(
+                "ORDER_UP_EXIT_LAUNCHER",
+                tmp.path().join("synthetic-launcher"),
+            );
+        }
+        assert!(child.status().unwrap().success(), "interview mode {mode}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterviewConfig {
+    Disabled,
+    Hosted,
+    Both,
+}
+
+async fn exercise_failed_direct_launch(interview: InterviewConfig) {
     let roster_dir = TempDir::new().unwrap();
     let channel_id = Uuid::new_v4().to_string();
     let agent_pk = "a".repeat(64);
@@ -18513,7 +18563,7 @@ async fn direct_sandbox_manager_launch_failure_stops_the_bound_job_and_burns_the
     std::fs::write(
         &roster_path,
         serde_json::to_vec(&json!([
-            { "id": "codex", "label": "Codex", "agent": agent_pk, "channel": channel_id },
+            { "id": "codex", "label": "Codex", "agent": agent_pk, "channel": channel_id, "models": ["gpt-5.4"] },
             { "id": "claude", "label": "Claude", "agent": "b".repeat(64), "channel": channel_id }
         ]))
         .unwrap(),
@@ -18521,7 +18571,16 @@ async fn direct_sandbox_manager_launch_failure_stops_the_bound_job_and_burns_the
     .unwrap();
     let token_file = roster_dir.path().join("manager.token");
     std::fs::write(&token_file, "direct-manager-secret\n").unwrap();
-    let je = direct_job_events_config(&token_file);
+    let mut je = direct_job_events_config(&token_file);
+    if interview != InterviewConfig::Disabled {
+        je.sandbox_manager_url = Some("https://manager.example.invalid".into());
+        je.ingest_url = Some("https://order.example.invalid/api/v1/job-events".into());
+        je.exit_interview = Some(order_up_adapters::buzz::InterviewPolicy {
+            model: "gpt-5.4".into(),
+            input_microusd_per_token: 5,
+            output_microusd_per_token: 25,
+        });
+    }
     let mut h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
         MockVerifier::new(true),
@@ -18545,6 +18604,8 @@ async fn direct_sandbox_manager_launch_failure_stops_the_bound_job_and_burns_the
     let root = "f".repeat(64);
     let store = h.controller.job_bind_store();
     let bound_nonce = Arc::new(Mutex::new(None::<String>));
+    let inspect = mock_manager.clone();
+    let db = h.db.clone();
     *h.paseo.coder_launch_hook.lock().unwrap() = Some({
         let (store, manager, je, root, channel_id, agent_pk, bound_nonce) = (
             store.clone(),
@@ -18565,6 +18626,8 @@ async fn direct_sandbox_manager_launch_failure_stops_the_bound_job_and_burns_the
                 agent_pk.clone(),
                 bound_nonce.clone(),
             );
+            let inspect = inspect.clone();
+            let db = db.clone();
             Box::pin(async move {
                 let nonce = bind_marker_nonce(&prompt);
                 *bound_nonce.lock().unwrap() = Some(nonce.clone());
@@ -18582,6 +18645,25 @@ async fn direct_sandbox_manager_launch_failure_stops_the_bound_job_and_burns_the
                     )
                     .await
                     .expect("bind before the launch fails");
+                let calls = inspect.start_calls();
+                let request = &calls[0];
+                assert_eq!(
+                    request.job_events.exit_interview_token.is_some(),
+                    interview == InterviewConfig::Hosted
+                );
+                if let Some(token) = &request.job_events.exit_interview_token {
+                    assert!(!request.env.values().any(|v| v.contains(token)));
+                    assert!(!prompt.contains(token));
+                    assert!(request.job_events.ingest_token.as_ref() != Some(token));
+                    assert!(
+                        order_up_db::hosted_interviews::known(
+                            db.readers(),
+                            &order_up_db::hosted_interviews::fingerprint(token),
+                            db.now().unix_timestamp()
+                        )
+                        .await
+                    );
+                }
                 Err(AdapterError::unavailable("paseo run timed out"))
             })
         })
@@ -18598,6 +18680,16 @@ async fn direct_sandbox_manager_launch_failure_stops_the_bound_job_and_burns_the
     let starts = mock_manager.start_calls();
     assert_eq!(starts.len(), 1, "the bind callback started one sandbox");
     assert_eq!(starts[0].thread_root, root);
+    if let Some(token) = &starts[0].job_events.exit_interview_token {
+        assert!(
+            !order_up_db::hosted_interviews::known(
+                h.db.readers(),
+                &order_up_db::hosted_interviews::fingerprint(token),
+                h.db.now().unix_timestamp()
+            )
+            .await
+        );
+    }
     let stops = mock_manager.stop_calls();
     assert_eq!(stops.len(), 1, "launch failure must stop the bound sandbox");
     assert_eq!(stops[0].developer, "tee8z");
@@ -18719,6 +18811,7 @@ async fn legacy_job_events_without_sandbox_manager_url_preserves_bind_marker_and
                 lifetime_secs: 14400,
                 isolated: true,
                 timeout_secs: 60,
+                exit_interview: None,
                 sandbox_manager_url: None,
                 sandbox_manager_token_file: None,
                 ingest_url: None,
