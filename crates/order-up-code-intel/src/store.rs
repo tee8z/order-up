@@ -13,6 +13,7 @@ use tempfile::NamedTempFile;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::Mutex;
 
+use crate::extractors::ExtractedRecordBatch;
 use crate::model::{
     AmbiguousSymbol, BoundedList, DeletedFile, EdgeKind, FileFreshness, FreshFile, IndexDbMeta,
     IndexScope, IndexStatusReport, MissingSymbol, ModifiedFile, ReferenceHit, ScopeFilter,
@@ -30,6 +31,8 @@ pub const MAX_DOC_CHARS: usize = 4000;
 pub const MAX_PAGE_LOAD_BYTES: usize = 64 * 1024;
 /// Maximum aggregate exact merge-key byte size loaded across multi-mount query windows.
 pub const MAX_MERGE_KEYS_BYTES: usize = 256 * 1024;
+/// Default streaming byte limit for lockfile SHA-256 hashing (64 MiB).
+pub const DEFAULT_MAX_LOCKFILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STALE_SAMPLE: usize = 20;
 const MAX_AMBIGUOUS_CANDIDATES: usize = 10;
 
@@ -261,10 +264,18 @@ impl IndexBuilder<Staging> {
                 if parsed.is_local || info.symbol.is_empty() {
                     continue;
                 }
-                let entry = sym_accum.entry(info.symbol.clone()).or_insert_with(|| {
-                    StagedSymbol::from_parsed(&info.symbol, &parsed, default_scope)
-                });
-                entry.merge_info(info, file_id);
+                let cand = StagedSymbol::from_scip_info(
+                    &info.symbol,
+                    &parsed,
+                    default_scope,
+                    info,
+                    file_id,
+                    (!rel_path.is_empty()).then(|| rel_path.clone()),
+                );
+                sym_accum
+                    .entry(info.symbol.clone())
+                    .and_modify(|existing| existing.merge_from(&cand))
+                    .or_insert(cand);
                 for rel in &info.relationships {
                     if rel.symbol.is_empty() || parse_scip_symbol(&rel.symbol).is_local {
                         continue;
@@ -318,10 +329,11 @@ impl IndexBuilder<Staging> {
                 IndexScope::Workspace => IndexScope::Dep,
                 other => other,
             };
-            let entry = sym_accum
+            let cand = StagedSymbol::from_scip_info(&info.symbol, &parsed, scope, info, None, None);
+            sym_accum
                 .entry(info.symbol.clone())
-                .or_insert_with(|| StagedSymbol::from_parsed(&info.symbol, &parsed, scope));
-            entry.merge_info(info, None);
+                .and_modify(|existing| existing.merge_from(&cand))
+                .or_insert(cand);
         }
 
         // Pass 3: walk occurrences for definition locations and stream callsite references into SQLite.
@@ -341,25 +353,20 @@ impl IndexBuilder<Staging> {
                 let col_1based = span.map(|s| s.start_col.saturating_add(1));
 
                 if occ.is_definition() {
-                    let entry = sym_accum.entry(occ.symbol.clone()).or_insert_with(|| {
-                        StagedSymbol::from_parsed(&occ.symbol, &parsed, default_scope)
-                    });
-                    if default_scope.rank() >= entry.scope.rank() {
-                        entry.scope = default_scope;
-                    }
-                    // Replace `(file_id, line, col)` atomically as one unit.
-                    if let Some(fid) = file_id {
-                        let should_replace_loc = entry.file_id.is_none()
-                            || (entry.line.is_none() && line_1based.is_some());
-                        if should_replace_loc {
-                            entry.file_id = Some(fid);
-                            entry.line = line_1based;
-                            entry.col = col_1based;
-                        }
-                    }
-                    if entry.docs.is_empty() && !occ.override_documentation.is_empty() {
-                        entry.docs = clean_docs(&occ.override_documentation);
-                    }
+                    let cand = StagedSymbol::from_scip_def_occ(
+                        &occ.symbol,
+                        &parsed,
+                        default_scope,
+                        file_id,
+                        (!rel_path.is_empty()).then(|| rel_path.clone()),
+                        line_1based,
+                        col_1based,
+                        &occ.override_documentation,
+                    );
+                    sym_accum
+                        .entry(occ.symbol.clone())
+                        .and_modify(|existing| existing.merge_from(&cand))
+                        .or_insert(cand);
                 } else if !occ.is_import()
                     || (occ.symbol_roles & ScipOccurrence::ROLE_READ_ACCESS) != 0
                 {
@@ -377,90 +384,13 @@ impl IndexBuilder<Staging> {
             }
         }
 
-        // Persist symbols in deterministic order, promoting definition metadata
-        // and `(file_id, line, col)` atomically as one unit across repeated ingests.
+        // Persist symbols in deterministic order using per-field rank merging so
+        // any permutation of any number of records produces identical rows & FTS5 text.
         let mut sorted_symbols: Vec<StagedSymbol> = sym_accum.into_values().collect();
         sorted_symbols.sort_by(|a, b| a.symbol.cmp(&b.symbol));
 
         for sym in &sorted_symbols {
-            let sig = clip_chars(&sym.signature, MAX_SIG_CHARS);
-            let docs = clip_chars(&sym.docs, MAX_DOC_CHARS);
-            sqlx::query(
-                "INSERT INTO symbols(symbol, scope, scope_rank, package, version, name, kind, signature, docs, enclosing_symbol, file_id, line, col)
-                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(symbol) DO UPDATE SET
-                   scope = CASE
-                     WHEN excluded.scope_rank > symbols.scope_rank THEN excluded.scope
-                     ELSE symbols.scope
-                   END,
-                   scope_rank = CASE
-                     WHEN excluded.scope_rank > symbols.scope_rank THEN excluded.scope_rank
-                     ELSE symbols.scope_rank
-                   END,
-                   name = CASE
-                     WHEN excluded.scope_rank > symbols.scope_rank AND length(excluded.name) > 0 THEN excluded.name
-                     WHEN length(symbols.name) = 0 THEN excluded.name
-                     ELSE symbols.name
-                   END,
-                   kind = CASE
-                     WHEN excluded.scope_rank > symbols.scope_rank AND excluded.kind != 'symbol' THEN excluded.kind
-                     WHEN symbols.kind = 'symbol' AND excluded.kind != 'symbol' THEN excluded.kind
-                     ELSE symbols.kind
-                   END,
-                   signature = CASE
-                     WHEN excluded.scope_rank > symbols.scope_rank AND length(excluded.signature) > 0 THEN excluded.signature
-                     WHEN length(excluded.signature) > length(symbols.signature) THEN excluded.signature
-                     ELSE symbols.signature
-                   END,
-                   docs = CASE
-                     WHEN excluded.scope_rank > symbols.scope_rank AND length(excluded.docs) > 0 THEN excluded.docs
-                     WHEN length(excluded.docs) > length(symbols.docs) THEN excluded.docs
-                     ELSE symbols.docs
-                   END,
-                   enclosing_symbol = CASE
-                     WHEN length(symbols.enclosing_symbol) = 0 THEN excluded.enclosing_symbol
-                     ELSE symbols.enclosing_symbol
-                   END,
-                   file_id = CASE
-                     WHEN excluded.file_id IS NOT NULL AND (
-                       symbols.file_id IS NULL
-                       OR excluded.scope_rank > symbols.scope_rank
-                       OR (symbols.line IS NULL AND excluded.line IS NOT NULL)
-                     ) THEN excluded.file_id
-                     ELSE symbols.file_id
-                   END,
-                   line = CASE
-                     WHEN excluded.file_id IS NOT NULL AND (
-                       symbols.file_id IS NULL
-                       OR excluded.scope_rank > symbols.scope_rank
-                       OR (symbols.line IS NULL AND excluded.line IS NOT NULL)
-                     ) THEN excluded.line
-                     ELSE symbols.line
-                   END,
-                   col = CASE
-                     WHEN excluded.file_id IS NOT NULL AND (
-                       symbols.file_id IS NULL
-                       OR excluded.scope_rank > symbols.scope_rank
-                       OR (symbols.line IS NULL AND excluded.line IS NOT NULL)
-                     ) THEN excluded.col
-                     ELSE symbols.col
-                   END",
-            )
-            .bind(&sym.symbol)
-            .bind(sym.scope.as_str())
-            .bind(i64::from(sym.scope.rank()))
-            .bind(&sym.package)
-            .bind(&sym.version)
-            .bind(&sym.name)
-            .bind(&sym.kind)
-            .bind(&sig)
-            .bind(&docs)
-            .bind(&sym.enclosing_symbol)
-            .bind(sym.file_id)
-            .bind(sym.line.map(i64::from))
-            .bind(sym.col.map(i64::from))
-            .execute(&mut *tx)
-            .await?;
+            upsert_staged_symbol(&mut tx, sym).await?;
         }
 
         let files_total: i64 = sqlx::query_scalar("SELECT count(*) FROM files")
@@ -476,6 +406,114 @@ impl IndexBuilder<Staging> {
         tx.commit().await?;
 
         // Update builder state only after the transaction has durably committed.
+        self.tool_name = next_tool_name;
+        self.tool_version = next_tool_version;
+        self.files_count = u64::try_from(files_total).unwrap_or(0);
+        self.symbols_count = u64::try_from(symbols_total).unwrap_or(0);
+        self.edges_count = u64::try_from(edges_total).unwrap_or(0);
+
+        Ok(self)
+    }
+
+    /// Ingest a normalized Layer 1 extractor batch (`rustdoc` JSON, TypeScript `.d.ts`,
+    /// Python `griffe` JSON, Go `go doc`, OpenAPI/JSON Schema, or Protobuf) inside
+    /// one atomic transaction. Consumes `self` on failure just like [`Self::ingest_scip`].
+    pub async fn ingest_records(mut self, batch: &ExtractedRecordBatch) -> Result<Self> {
+        let next_tool_name = if !batch.tool_name.is_empty() {
+            batch.tool_name.clone()
+        } else {
+            self.tool_name.clone()
+        };
+        let next_tool_version = if !batch.tool_version.is_empty() {
+            batch.tool_version.clone()
+        } else {
+            self.tool_version.clone()
+        };
+
+        let mut tx = self.conn.begin().await?;
+        let mut file_ids: HashMap<String, i64> = HashMap::new();
+
+        for file in &batch.files {
+            let rel_path = normalize_rel_path(&file.rel_path);
+            if rel_path.is_empty() || file_ids.contains_key(&rel_path) {
+                continue;
+            }
+            let sha = if self.meta.scope == IndexScope::Workspace {
+                self.meta
+                    .repo_root
+                    .as_deref()
+                    .and_then(|root| open_regular_file_beneath_root(root, &rel_path).ok())
+                    .and_then(|opened| hash_opened_file_sha256(opened).ok())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let row = sqlx::query(
+                "INSERT INTO files(rel_path, content_sha256, language) VALUES(?, ?, ?)
+                 ON CONFLICT(rel_path) DO UPDATE SET
+                   content_sha256 = CASE WHEN length(excluded.content_sha256) > 0 THEN excluded.content_sha256 ELSE files.content_sha256 END,
+                   language = CASE WHEN length(excluded.language) > 0 THEN excluded.language ELSE files.language END
+                 RETURNING id",
+            )
+            .bind(&rel_path)
+            .bind(&sha)
+            .bind(&file.language)
+            .fetch_one(&mut *tx)
+            .await?;
+            file_ids.insert(rel_path, row.get(0));
+        }
+
+        let mut sym_indices: Vec<usize> = (0..batch.symbols.len()).collect();
+        sym_indices.sort_by(|&a, &b| batch.symbols[a].symbol.cmp(&batch.symbols[b].symbol));
+
+        for sym_idx in sym_indices {
+            let sym = &batch.symbols[sym_idx];
+            if sym.symbol.is_empty() {
+                continue;
+            }
+            let norm_path = sym
+                .rel_path
+                .as_deref()
+                .map(normalize_rel_path)
+                .filter(|p| !p.is_empty());
+            let file_id = norm_path.as_deref().and_then(|p| file_ids.get(p).copied());
+            let staged = StagedSymbol::from_extracted(sym, file_id, norm_path);
+            upsert_staged_symbol(&mut tx, &staged).await?;
+        }
+
+        for edge in &batch.edges {
+            if edge.to_symbol.is_empty() {
+                continue;
+            }
+            let file_id = edge
+                .rel_path
+                .as_deref()
+                .map(normalize_rel_path)
+                .and_then(|p| file_ids.get(&p).copied());
+            insert_edge(
+                &mut tx,
+                edge.from_symbol.as_deref(),
+                &edge.to_symbol,
+                edge.kind,
+                file_id,
+                edge.line,
+                edge.col,
+            )
+            .await?;
+        }
+
+        let files_total: i64 = sqlx::query_scalar("SELECT count(*) FROM files")
+            .fetch_one(&mut *tx)
+            .await?;
+        let symbols_total: i64 = sqlx::query_scalar("SELECT count(*) FROM symbols")
+            .fetch_one(&mut *tx)
+            .await?;
+        let edges_total: i64 = sqlx::query_scalar("SELECT count(*) FROM edges")
+            .fetch_one(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+
         self.tool_name = next_tool_name;
         self.tool_version = next_tool_version;
         self.files_count = u64::try_from(files_total).unwrap_or(0);
@@ -532,6 +570,21 @@ impl IndexBuilder<Staging> {
     }
 }
 
+/// Per-field provenance ranks tracked during staging so merging any `N` records
+/// in any permutation (`N!`) is strictly commutative and associative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FieldRanks {
+    package: u8,
+    version: u8,
+    name: u8,
+    kind: u8,
+    signature: u8,
+    docs: u8,
+    enclosing_symbol: u8,
+    loc: u8,
+}
+
+#[derive(Debug, Clone)]
 struct StagedSymbol {
     symbol: String,
     scope: IndexScope,
@@ -543,56 +596,392 @@ struct StagedSymbol {
     docs: String,
     enclosing_symbol: String,
     file_id: Option<i64>,
+    rel_path: Option<String>,
     line: Option<u32>,
     col: Option<u32>,
+    ranks: FieldRanks,
 }
 
 impl StagedSymbol {
-    fn from_parsed(raw: &str, parsed: &crate::scip::ParsedScipSymbol, scope: IndexScope) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new_from_fields(
+        symbol: String,
+        scope: IndexScope,
+        package: String,
+        version: String,
+        name: String,
+        kind: String,
+        signature: String,
+        docs: String,
+        enclosing_symbol: String,
+        file_id: Option<i64>,
+        rel_path: Option<String>,
+        line: Option<u32>,
+        col: Option<u32>,
+    ) -> Self {
+        let rank = scope.rank();
+        let signature = clip_chars(&signature, MAX_SIG_CHARS);
+        let docs = clip_chars(&docs, MAX_DOC_CHARS);
+        let kind_norm = if kind.is_empty() {
+            "symbol".to_owned()
+        } else {
+            kind
+        };
+        let ranks = FieldRanks {
+            package: if package.is_empty() { 0 } else { rank },
+            version: if version.is_empty() { 0 } else { rank },
+            name: if name.is_empty() { 0 } else { rank },
+            kind: if kind_norm == "symbol" { 0 } else { rank },
+            signature: if signature.is_empty() { 0 } else { rank },
+            docs: if docs.is_empty() { 0 } else { rank },
+            enclosing_symbol: if enclosing_symbol.is_empty() { 0 } else { rank },
+            loc: if file_id.is_some() { rank } else { 0 },
+        };
         Self {
-            symbol: raw.to_owned(),
+            symbol,
             scope,
-            package: parsed.package.clone(),
-            version: parsed.version.clone(),
-            name: parsed.short_name.clone(),
-            kind: "symbol".to_owned(),
-            signature: parsed.descriptors.clone(),
-            docs: String::new(),
-            enclosing_symbol: String::new(),
-            file_id: None,
-            line: None,
-            col: None,
+            package,
+            version,
+            name,
+            kind: kind_norm,
+            signature,
+            docs,
+            enclosing_symbol,
+            file_id,
+            rel_path: file_id.and(rel_path),
+            line: file_id.and(line),
+            col: file_id.and(col),
+            ranks,
         }
     }
 
-    fn merge_info(&mut self, info: &crate::scip::ScipSymbolInformation, file_id: Option<i64>) {
-        if !info.display_name.is_empty() {
-            self.name = info.display_name.clone();
+    fn from_extracted(
+        sym: &crate::extractors::ExtractedSymbol,
+        file_id: Option<i64>,
+        rel_path: Option<String>,
+    ) -> Self {
+        Self::new_from_fields(
+            sym.symbol.clone(),
+            sym.scope,
+            sym.package.clone(),
+            sym.version.clone(),
+            sym.name.clone(),
+            sym.kind.clone(),
+            sym.signature.clone(),
+            sym.docs.clone(),
+            sym.enclosing_symbol.clone(),
+            file_id,
+            rel_path,
+            sym.line,
+            sym.col,
+        )
+    }
+
+    fn from_scip_info(
+        raw: &str,
+        parsed: &crate::scip::ParsedScipSymbol,
+        scope: IndexScope,
+        info: &crate::scip::ScipSymbolInformation,
+        file_id: Option<i64>,
+        rel_path: Option<String>,
+    ) -> Self {
+        let name = if !info.display_name.is_empty() {
+            info.display_name.clone()
+        } else {
+            parsed.short_name.clone()
+        };
+        let kind = if info.kind != 0 {
+            scip_kind_name(info.kind).to_owned()
+        } else {
+            "symbol".to_owned()
+        };
+        let signature = info
+            .signature_documentation
+            .as_ref()
+            .map(|s| s.text.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| parsed.descriptors.clone());
+        let docs = clean_docs(&info.documentation);
+        Self::new_from_fields(
+            raw.to_owned(),
+            scope,
+            parsed.package.clone(),
+            parsed.version.clone(),
+            name,
+            kind,
+            signature,
+            docs,
+            info.enclosing_symbol.clone(),
+            file_id,
+            rel_path,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_scip_def_occ(
+        raw: &str,
+        parsed: &crate::scip::ParsedScipSymbol,
+        scope: IndexScope,
+        file_id: Option<i64>,
+        rel_path: Option<String>,
+        line: Option<u32>,
+        col: Option<u32>,
+        override_docs: &[String],
+    ) -> Self {
+        Self::new_from_fields(
+            raw.to_owned(),
+            scope,
+            parsed.package.clone(),
+            parsed.version.clone(),
+            parsed.short_name.clone(),
+            "symbol".to_owned(),
+            parsed.descriptors.clone(),
+            clean_docs(override_docs),
+            String::new(),
+            file_id,
+            rel_path,
+            line,
+            col,
+        )
+    }
+
+    /// Commutative, associative total-order merge across every field independently.
+    fn merge_from(&mut self, inc: &Self) {
+        if inc.scope.rank() > self.scope.rank() {
+            self.scope = inc.scope;
         }
-        if info.kind != 0 {
-            self.kind = scip_kind_name(info.kind).to_owned();
-        }
-        if let Some(sig) = &info.signature_documentation {
-            let trimmed = sig.text.trim();
-            if !trimmed.is_empty() {
-                self.signature = trimmed.to_owned();
-            }
-        }
-        if !info.documentation.is_empty() {
-            let cleaned = clean_docs(&info.documentation);
-            if cleaned.len() > self.docs.len() {
-                self.docs = cleaned;
-            }
-        }
-        if !info.enclosing_symbol.is_empty() {
-            self.enclosing_symbol = info.enclosing_symbol.clone();
-        }
-        if self.file_id.is_none() && file_id.is_some() {
-            self.file_id = file_id;
-            self.line = None;
-            self.col = None;
+        merge_ranked_text(
+            &mut self.package,
+            &mut self.ranks.package,
+            &inc.package,
+            inc.ranks.package,
+        );
+        merge_ranked_text(
+            &mut self.version,
+            &mut self.ranks.version,
+            &inc.version,
+            inc.ranks.version,
+        );
+        merge_ranked_text(
+            &mut self.name,
+            &mut self.ranks.name,
+            &inc.name,
+            inc.ranks.name,
+        );
+        merge_ranked_kind(
+            &mut self.kind,
+            &mut self.ranks.kind,
+            &inc.kind,
+            inc.ranks.kind,
+        );
+        merge_ranked_text(
+            &mut self.signature,
+            &mut self.ranks.signature,
+            &inc.signature,
+            inc.ranks.signature,
+        );
+        merge_ranked_text(
+            &mut self.docs,
+            &mut self.ranks.docs,
+            &inc.docs,
+            inc.ranks.docs,
+        );
+        merge_ranked_text(
+            &mut self.enclosing_symbol,
+            &mut self.ranks.enclosing_symbol,
+            &inc.enclosing_symbol,
+            inc.ranks.enclosing_symbol,
+        );
+
+        let cur_loc_key = (
+            if self.file_id.is_some() {
+                self.ranks.loc
+            } else {
+                0
+            },
+            self.line.is_some(),
+            self.col.is_some(),
+            std::cmp::Reverse(self.rel_path.as_deref().unwrap_or("")),
+            std::cmp::Reverse(self.line.unwrap_or(0)),
+            std::cmp::Reverse(self.col.unwrap_or(0)),
+        );
+        let inc_loc_key = (
+            if inc.file_id.is_some() {
+                inc.ranks.loc
+            } else {
+                0
+            },
+            inc.line.is_some(),
+            inc.col.is_some(),
+            std::cmp::Reverse(inc.rel_path.as_deref().unwrap_or("")),
+            std::cmp::Reverse(inc.line.unwrap_or(0)),
+            std::cmp::Reverse(inc.col.unwrap_or(0)),
+        );
+        if inc.file_id.is_some() && inc_loc_key > cur_loc_key {
+            self.file_id = inc.file_id;
+            self.rel_path = inc.rel_path.clone();
+            self.line = inc.line;
+            self.col = inc.col;
+            self.ranks.loc = inc.ranks.loc;
         }
     }
+}
+
+fn merge_ranked_text(cur: &mut String, cur_rank: &mut u8, inc: &str, inc_rank: u8) {
+    let c_eff = if cur.is_empty() { 0 } else { *cur_rank };
+    let i_eff = if inc.is_empty() { 0 } else { inc_rank };
+    let cur_key = (c_eff, cur.len(), std::cmp::Reverse(cur.as_str()));
+    let inc_key = (i_eff, inc.len(), std::cmp::Reverse(inc));
+    if inc_key > cur_key {
+        *cur = inc.to_owned();
+        *cur_rank = i_eff;
+    }
+}
+
+fn merge_ranked_kind(cur: &mut String, cur_rank: &mut u8, inc: &str, inc_rank: u8) {
+    let c_eff = if cur.is_empty() || cur == "symbol" {
+        0
+    } else {
+        *cur_rank
+    };
+    let i_eff = if inc.is_empty() || inc == "symbol" {
+        0
+    } else {
+        inc_rank
+    };
+    let cur_key = (c_eff, std::cmp::Reverse(cur.as_str()));
+    let inc_key = (i_eff, std::cmp::Reverse(inc));
+    if inc_key > cur_key {
+        *cur = inc.to_owned();
+        *cur_rank = i_eff;
+    }
+}
+
+async fn upsert_staged_symbol(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    incoming: &StagedSymbol,
+) -> Result<()> {
+    let existing_row = sqlx::query(
+        "SELECT
+            s.scope, s.package, s.version, s.name, s.kind, s.signature, s.docs,
+            s.enclosing_symbol, s.file_id, f.rel_path, s.line, s.col,
+            COALESCE(r.package_rank, s.scope_rank),
+            COALESCE(r.version_rank, s.scope_rank),
+            COALESCE(r.name_rank, s.scope_rank),
+            COALESCE(r.kind_rank, s.scope_rank),
+            COALESCE(r.signature_rank, s.scope_rank),
+            COALESCE(r.docs_rank, s.scope_rank),
+            COALESCE(r.enclosing_rank, s.scope_rank),
+            COALESCE(r.loc_rank, s.scope_rank)
+         FROM symbols s
+         LEFT JOIN files f ON f.id = s.file_id
+         LEFT JOIN temp.symbol_field_ranks r ON r.symbol = s.symbol
+         WHERE s.symbol = ?",
+    )
+    .bind(&incoming.symbol)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let merged = if let Some(row) = existing_row {
+        let scope_str: String = row.get(0);
+        let package: String = row.get(1);
+        let version: String = row.get(2);
+        let name: String = row.get(3);
+        let kind: String = row.get(4);
+        let signature: String = row.get(5);
+        let docs: String = row.get(6);
+        let enclosing_symbol: String = row.get(7);
+        let file_id: Option<i64> = row.get(8);
+        let rel_path: Option<String> = row.get(9);
+        let line: Option<i64> = row.get(10);
+        let col: Option<i64> = row.get(11);
+        let ranks = FieldRanks {
+            package: u8::try_from(row.get::<i64, _>(12)).unwrap_or(0),
+            version: u8::try_from(row.get::<i64, _>(13)).unwrap_or(0),
+            name: u8::try_from(row.get::<i64, _>(14)).unwrap_or(0),
+            kind: u8::try_from(row.get::<i64, _>(15)).unwrap_or(0),
+            signature: u8::try_from(row.get::<i64, _>(16)).unwrap_or(0),
+            docs: u8::try_from(row.get::<i64, _>(17)).unwrap_or(0),
+            enclosing_symbol: u8::try_from(row.get::<i64, _>(18)).unwrap_or(0),
+            loc: u8::try_from(row.get::<i64, _>(19)).unwrap_or(0),
+        };
+        let mut cur = StagedSymbol {
+            symbol: incoming.symbol.clone(),
+            scope: IndexScope::parse(&scope_str).unwrap_or(IndexScope::Dep),
+            package,
+            version,
+            name,
+            kind,
+            signature,
+            docs,
+            enclosing_symbol,
+            file_id,
+            rel_path,
+            line: line.and_then(|v| u32::try_from(v).ok()),
+            col: col.and_then(|v| u32::try_from(v).ok()),
+            ranks,
+        };
+        cur.merge_from(incoming);
+        cur
+    } else {
+        incoming.clone()
+    };
+
+    sqlx::query(
+        "INSERT INTO symbols(symbol, scope, scope_rank, package, version, name, kind, signature, docs, enclosing_symbol, file_id, line, col)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(symbol) DO UPDATE SET
+           scope = excluded.scope,
+           scope_rank = excluded.scope_rank,
+           package = excluded.package,
+           version = excluded.version,
+           name = excluded.name,
+           kind = excluded.kind,
+           signature = excluded.signature,
+           docs = excluded.docs,
+           enclosing_symbol = excluded.enclosing_symbol,
+           file_id = excluded.file_id,
+           line = excluded.line,
+           col = excluded.col",
+    )
+    .bind(&merged.symbol)
+    .bind(merged.scope.as_str())
+    .bind(i64::from(merged.scope.rank()))
+    .bind(&merged.package)
+    .bind(&merged.version)
+    .bind(&merged.name)
+    .bind(&merged.kind)
+    .bind(&merged.signature)
+    .bind(&merged.docs)
+    .bind(&merged.enclosing_symbol)
+    .bind(merged.file_id)
+    .bind(merged.line.map(i64::from))
+    .bind(merged.col.map(i64::from))
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT OR REPLACE INTO temp.symbol_field_ranks(
+            symbol, package_rank, version_rank, name_rank, kind_rank,
+            signature_rank, docs_rank, enclosing_rank, loc_rank
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&merged.symbol)
+    .bind(i64::from(merged.ranks.package))
+    .bind(i64::from(merged.ranks.version))
+    .bind(i64::from(merged.ranks.name))
+    .bind(i64::from(merged.ranks.kind))
+    .bind(i64::from(merged.ranks.signature))
+    .bind(i64::from(merged.ranks.docs))
+    .bind(i64::from(merged.ranks.enclosing_symbol))
+    .bind(i64::from(merged.ranks.loc))
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
 }
 
 async fn insert_edge(
@@ -701,6 +1090,21 @@ async fn init_schema(conn: &mut SqliteConnection) -> Result<()> {
     sqlx::query(
         "CREATE UNIQUE INDEX idx_edges_unique
          ON edges(coalesce(from_symbol, ''), to_symbol, kind, coalesce(file_id, 0), coalesce(line, 0), coalesce(col, 0))",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "CREATE TEMP TABLE IF NOT EXISTS symbol_field_ranks(
+            symbol TEXT PRIMARY KEY,
+            package_rank INTEGER NOT NULL,
+            version_rank INTEGER NOT NULL,
+            name_rank INTEGER NOT NULL,
+            kind_rank INTEGER NOT NULL,
+            signature_rank INTEGER NOT NULL,
+            docs_rank INTEGER NOT NULL,
+            enclosing_rank INTEGER NOT NULL,
+            loc_rank INTEGER NOT NULL
+        )",
     )
     .execute(&mut *conn)
     .await?;
@@ -2002,27 +2406,120 @@ fn escape_like(s: &str) -> String {
 }
 
 fn normalize_rel_path(path: &str) -> String {
-    path.trim().trim_start_matches("./").replace('\\', "/")
+    let stripped = path.trim_start_matches("./");
+    #[cfg(windows)]
+    {
+        stripped.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_owned()
+    }
 }
 
-enum SafeOpenError {
+#[derive(Debug)]
+pub(crate) enum SafeOpenError {
     NotFound,
     PathRejected(&'static str),
     Io(std::io::Error),
 }
 
-/// Open a regular file strictly beneath a pinned `repo_root` directory handle.
-///
-/// On Unix, resolves every path segment step-by-step via `openat(..., O_NOFOLLOW)`
-/// from a pinned root directory FD (eliminating TOCTOU symlink-swap races) and
-/// opens the final file with `O_NONBLOCK` so FIFOs/devices fail immediately
-/// before regular-file verification.
+/// Open a directory handle once so all subsequent lookups can run relative to it.
 #[cfg(unix)]
-fn open_regular_file_beneath_root(
-    repo_root: &Path,
+pub(crate) fn open_pinned_dir(
+    dir: &Path,
+) -> std::result::Result<rustix::fd::OwnedFd, SafeOpenError> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| map_unix_open_err(e, "unable to open directory"))
+}
+
+/// Open an immediate child directory strictly beneath `parent_fd` without following symlinks.
+#[cfg(unix)]
+pub(crate) fn open_direct_subdir_nofollow(
+    parent_fd: &rustix::fd::BorrowedFd<'_>,
+    name: &str,
+) -> std::result::Result<rustix::fd::OwnedFd, SafeOpenError> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use rustix::io::Errno;
+
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(SafeOpenError::PathRejected("invalid direct child name"));
+    }
+    openat(
+        *parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        Errno::LOOP | Errno::NOTDIR => {
+            SafeOpenError::PathRejected("child is a symlink or not a directory")
+        }
+        other => map_unix_open_err(other, "open_direct_subdir_nofollow failed"),
+    })
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum DirScanError {
+    CeilingExceeded(usize),
+    Io(std::io::Error),
+}
+
+/// Enumerate entry names directly from an already-pinned directory FD (zero pathname
+/// reopening), enforcing a hard scan ceiling so hostile directories fail explicitly.
+#[cfg(unix)]
+pub(crate) fn read_dir_entry_names_from_fd(
+    dir_fd: &rustix::fd::BorrowedFd<'_>,
+    scanned: &mut usize,
+    max_raw_scan: usize,
+) -> std::result::Result<Vec<String>, DirScanError> {
+    use rustix::fs::{openat, Dir, Mode, OFlags};
+
+    // Open an independent stream FD referencing the exact same pinned directory inode.
+    let stream_fd = openat(
+        *dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| DirScanError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+    let mut dir = Dir::new(stream_fd)
+        .map_err(|e| DirScanError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+    let mut names = Vec::new();
+    while let Some(entry_res) = dir.read() {
+        let entry = entry_res
+            .map_err(|e| DirScanError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+        let raw_name = entry.file_name().to_bytes();
+        if raw_name == b"." || raw_name == b".." {
+            continue;
+        }
+        *scanned += 1;
+        if *scanned > max_raw_scan {
+            return Err(DirScanError::CeilingExceeded(max_raw_scan));
+        }
+        if let Ok(name) = std::str::from_utf8(raw_name) {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Open a regular file strictly beneath an already-pinned directory FD, rejecting
+/// absolute paths, `..`, intermediate/final symlinks, and non-regular files (e.g. FIFOs).
+#[cfg(unix)]
+pub(crate) fn open_regular_file_beneath_dir_fd(
+    root_fd: &rustix::fd::BorrowedFd<'_>,
     rel_path: &str,
 ) -> std::result::Result<File, SafeOpenError> {
-    use rustix::fs::{open, openat, Mode, OFlags};
+    use rustix::fd::AsFd;
+    use rustix::fs::{openat, Mode, OFlags};
     use rustix::io::Errno;
 
     let rel = Path::new(rel_path);
@@ -2036,7 +2533,7 @@ fn open_regular_file_beneath_root(
             Component::Normal(seg) => segments.push(seg),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(SafeOpenError::PathRejected("path outside repository root"));
+                return Err(SafeOpenError::PathRejected("path outside root directory"));
             }
         }
     }
@@ -2044,36 +2541,33 @@ fn open_regular_file_beneath_root(
         return Err(SafeOpenError::PathRejected("empty relative path"));
     }
 
-    let mut dir_fd = open(
-        repo_root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| map_unix_open_err(e, "unable to open repo root"))?;
-
+    let mut owned_dir: Option<rustix::fd::OwnedFd> = None;
     for dir_seg in &segments[..segments.len() - 1] {
-        dir_fd = openat(
-            &dir_fd,
+        let parent = owned_dir.as_ref().map_or(*root_fd, |fd| fd.as_fd());
+        let next = openat(
+            parent,
             *dir_seg,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|e| match e {
             Errno::LOOP | Errno::NOTDIR => SafeOpenError::PathRejected(
-                "intermediate symlink or non-directory rejected beneath repo root",
+                "intermediate symlink or non-directory rejected beneath root",
             ),
             other => map_unix_open_err(other, "intermediate openat failed"),
         })?;
+        owned_dir = Some(next);
     }
 
+    let parent = owned_dir.as_ref().map_or(*root_fd, |fd| fd.as_fd());
     let final_fd = openat(
-        &dir_fd,
+        parent,
         segments[segments.len() - 1],
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| match e {
-        Errno::LOOP => SafeOpenError::PathRejected("final symlink rejected beneath repo root"),
+        Errno::LOOP => SafeOpenError::PathRejected("final symlink rejected beneath root"),
         Errno::NXIO => SafeOpenError::PathRejected("non-regular special file rejected"),
         other => map_unix_open_err(other, "final openat failed"),
     })?;
@@ -2086,6 +2580,122 @@ fn open_regular_file_beneath_root(
     Ok(file)
 }
 
+/// Resolve a subdirectory strictly beneath a pinned `root_fd`, safely following
+/// relative symlinks (such as pnpm store links into `.pnpm/...`) ONLY when every
+/// resolved hop stays inside `root_fd`. Never reopens by pathname.
+#[cfg(unix)]
+pub(crate) fn open_subdir_beneath_pinned_root(
+    root_fd: &rustix::fd::BorrowedFd<'_>,
+    segments: &[String],
+    max_symlink_hops: usize,
+) -> std::result::Result<rustix::fd::OwnedFd, SafeOpenError> {
+    use rustix::fd::AsFd;
+    use rustix::fs::{openat, readlinkat, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::ffi::OsString;
+
+    if segments.is_empty() {
+        return Err(SafeOpenError::PathRejected("empty relative directory path"));
+    }
+
+    let mut queue: Vec<OsString> = segments.iter().map(OsString::from).collect();
+    let mut hops_left = max_symlink_hops;
+
+    'restart: loop {
+        let mut resolved_prefix: Vec<OsString> = Vec::new();
+        let mut owned_dir: Option<rustix::fd::OwnedFd> = None;
+
+        for idx in 0..queue.len() {
+            let seg = &queue[idx];
+            let parent = owned_dir.as_ref().map_or(*root_fd, |fd| fd.as_fd());
+            match openat(
+                parent,
+                seg.as_os_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    resolved_prefix.push(seg.clone());
+                    owned_dir = Some(fd);
+                }
+                Err(Errno::LOOP | Errno::NOTDIR) => {
+                    // On Linux, `openat(..., O_DIRECTORY | O_NOFOLLOW)` on a symlink may return
+                    // either `ELOOP` or `ENOTDIR`. Distinguish symlinks from non-directories via `readlinkat`.
+                    let target = match readlinkat(parent, seg.as_os_str(), Vec::new()) {
+                        Ok(t) => t,
+                        Err(Errno::INVAL) => {
+                            return Err(SafeOpenError::PathRejected(
+                                "path component is not a directory",
+                            ));
+                        }
+                        Err(e) => return Err(map_unix_open_err(e, "readlinkat failed")),
+                    };
+                    if hops_left == 0 {
+                        return Err(SafeOpenError::PathRejected("symlink hop limit exceeded"));
+                    }
+                    hops_left -= 1;
+                    let target_path =
+                        Path::new(std::ffi::OsStr::new(target.to_str().map_err(|_| {
+                            SafeOpenError::PathRejected("non-UTF-8 symlink target rejected")
+                        })?));
+                    if target_path.is_absolute() {
+                        return Err(SafeOpenError::PathRejected(
+                            "absolute symlink escapes pinned root",
+                        ));
+                    }
+                    let mut next_queue = resolved_prefix;
+                    for comp in target_path.components() {
+                        match comp {
+                            Component::Normal(c) => next_queue.push(c.to_os_string()),
+                            Component::CurDir => {}
+                            Component::ParentDir => {
+                                if next_queue.pop().is_none() {
+                                    return Err(SafeOpenError::PathRejected(
+                                        "relative symlink escapes pinned root",
+                                    ));
+                                }
+                            }
+                            Component::RootDir | Component::Prefix(_) => {
+                                return Err(SafeOpenError::PathRejected(
+                                    "symlink escapes pinned root",
+                                ));
+                            }
+                        }
+                    }
+                    next_queue.extend_from_slice(&queue[idx + 1..]);
+                    if next_queue.is_empty() {
+                        return Err(SafeOpenError::PathRejected(
+                            "symlink resolved to root itself",
+                        ));
+                    }
+                    queue = next_queue;
+                    continue 'restart;
+                }
+                Err(other) => return Err(map_unix_open_err(other, "openat subdir failed")),
+            }
+        }
+
+        return owned_dir.ok_or(SafeOpenError::PathRejected("empty directory resolution"));
+    }
+}
+
+/// Open a regular file strictly beneath a pinned `repo_root` directory handle.
+///
+/// On Unix, resolves every path segment step-by-step via `openat(..., O_NOFOLLOW)`
+/// from a pinned root directory FD (eliminating TOCTOU symlink-swap races) and
+/// opens the final file with `O_NONBLOCK` so FIFOs/devices fail immediately
+/// before regular-file verification.
+#[cfg(unix)]
+pub(crate) fn open_regular_file_beneath_root(
+    repo_root: &Path,
+    rel_path: &str,
+) -> std::result::Result<File, SafeOpenError> {
+    use rustix::fd::AsFd;
+
+    let root_fd = open_pinned_dir(repo_root)?;
+    open_regular_file_beneath_dir_fd(&root_fd.as_fd(), rel_path)
+}
+
 #[cfg(unix)]
 fn map_unix_open_err(err: rustix::io::Errno, _ctx: &'static str) -> SafeOpenError {
     if err == rustix::io::Errno::NOENT {
@@ -2096,7 +2706,7 @@ fn map_unix_open_err(err: rustix::io::Errno, _ctx: &'static str) -> SafeOpenErro
 }
 
 #[cfg(not(unix))]
-fn open_regular_file_beneath_root(
+pub(crate) fn open_regular_file_beneath_root(
     repo_root: &Path,
     rel_path: &str,
 ) -> std::result::Result<File, SafeOpenError> {
@@ -2148,24 +2758,80 @@ fn open_regular_file_beneath_root(
     Ok(file)
 }
 
-/// Stream lowercase hex SHA-256 directly from an opened regular file handle.
-fn hash_opened_file_sha256(mut file: File) -> std::io::Result<String> {
+/// Stream lowercase hex SHA-256 directly from an opened regular file handle,
+/// enforcing a streaming byte budget (`max_bytes`).
+fn hash_opened_file_sha256_capped(mut file: File, max_bytes: u64) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
+    let mut total: u64 = 0;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file exceeded {max_bytes} byte hash budget"),
+            ));
         }
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Compute lowercase hex SHA-256 of an explicit CLI path (e.g. `--lockfile`).
-pub fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
+/// Stream lowercase hex SHA-256 directly from an opened regular file handle.
+fn hash_opened_file_sha256(file: File) -> std::io::Result<String> {
+    hash_opened_file_sha256_capped(file, DEFAULT_MAX_LOCKFILE_BYTES)
+}
+
+/// Open an explicit CLI input path nonblocking on Unix and verify it is a regular file.
+/// Prevents FIFOs, sockets, or device nodes from blocking reads or hashing.
+#[cfg(unix)]
+pub(crate) fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("target {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<File> {
     let file = File::open(path)?;
-    hash_opened_file_sha256(file)
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("target {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Compute lowercase hex SHA-256 of an explicit CLI path with a custom streaming byte budget.
+pub fn hash_file_sha256_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let file = open_regular_file_nonblocking(path)?;
+    hash_opened_file_sha256_capped(file, max_bytes)
+}
+
+/// Compute lowercase hex SHA-256 of an explicit CLI path (e.g. `--lockfile`),
+/// capped at [`DEFAULT_MAX_LOCKFILE_BYTES`].
+pub fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
+    hash_file_sha256_capped(path, DEFAULT_MAX_LOCKFILE_BYTES)
 }
 
 fn clean_docs(docs: &[String]) -> String {
@@ -2662,5 +3328,737 @@ mod tests {
             matches!(fifo_res, FileFreshness::Unchecked(_)),
             "FIFO must fail nonblocking as Unchecked: {fifo_res:?}"
         );
+
+        // Explicit CLI file hashing and capped reads must also reject FIFOs without blocking.
+        assert!(hash_file_sha256(&repo.join("src/pipe.rs")).is_err());
+        assert!(crate::extractors::read_capped_bytes(&repo.join("src/pipe.rs"), 1024).is_err());
+    }
+
+    #[tokio::test]
+    async fn ingest_records_publishes_searchable_dep_and_contract_indexes_with_fts_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let dep_db = dir.path().join("deps.sqlite");
+
+        let rustdoc_fixture = serde_json::json!({
+            "format_version": 42,
+            "root": 0,
+            "crate_version": "1.2.3",
+            "index": {
+                "0": { "name": "sqlx", "visibility": "public", "inner": { "module": {} } },
+                "1": {
+                    "name": "query_scalar",
+                    "visibility": "public",
+                    "docs": "Execute a query returning one scalar.",
+                    "span": { "filename": "src/query.rs", "begin": [42, 0] },
+                    "inner": {
+                        "function": {
+                            "header": { "is_async": false },
+                            "sig": {
+                                "inputs": [["sql", { "borrowed_ref": { "is_mutable": false, "type": { "primitive": "str" } } }]],
+                                "output": { "resolved_path": { "path": "QueryScalar" } }
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "1": { "path": ["sqlx", "query_scalar"] }
+            }
+        });
+        let batch = crate::extractors::rustdoc::extract_rustdoc_json(
+            rustdoc_fixture.to_string().as_bytes(),
+            IndexScope::Dep,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let published = IndexBuilder::create_for(
+            &dep_db,
+            BuildMetadata {
+                scope: IndexScope::Dep,
+                git_sha: String::new(),
+                lockfile_sha: "abcd".to_owned(),
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap()
+        .ingest_records(&batch)
+        .await
+        .unwrap()
+        .finalize(&dep_db)
+        .await
+        .unwrap();
+
+        assert_eq!(published.symbols_count, 2);
+
+        // Verify external-content FTS5 integrity with rank=1 (checks against `symbols` table).
+        let mut check_conn = SqliteConnectOptions::new()
+            .filename(&dep_db)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO symbols_fts(symbols_fts, rank) VALUES('integrity-check', 1)")
+            .execute(&mut check_conn)
+            .await
+            .unwrap();
+        check_conn.close().await.unwrap();
+
+        let store = CodeIntelStore::open(&dep_db, None, Box::new(NoopFreshnessChecker))
+            .await
+            .unwrap();
+        let page = store
+            .search_symbols("query_scalar", ScopeFilter::Dep, Some("sqlx"), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].package, "sqlx");
+        assert!(page.items[0].signature.contains("QueryScalar"));
+    }
+
+    #[tokio::test]
+    async fn symbol_merge_is_strictly_order_independent_for_stored_fields_and_fts() {
+        use crate::extractors::{ExtractedFile, ExtractedRecordBatch, ExtractedSymbol};
+
+        let make_workspace_batch = || {
+            let mut b = ExtractedRecordBatch::new("test", "1");
+            b.push_file(ExtractedFile {
+                rel_path: "src/ws.rs".to_owned(),
+                language: "rust".to_owned(),
+            })
+            .unwrap();
+            b.push_symbol(ExtractedSymbol {
+                symbol: "rustdoc cargo demo 1.0.0 Foo#".to_owned(),
+                scope: IndexScope::Workspace,
+                package: "demo".to_owned(),
+                version: "1.0.0".to_owned(),
+                name: "Foo".to_owned(),
+                kind: "struct".to_owned(),
+                signature: "pub struct Foo".to_owned(),
+                docs: "workspace_unique_doc".to_owned(),
+                enclosing_symbol: String::new(),
+                rel_path: Some("src/ws.rs".to_owned()),
+                line: Some(10),
+                col: Some(1),
+            })
+            .unwrap();
+            b
+        };
+
+        // Lower-ranked Dep stub deliberately carries a LONGER signature & docs than Workspace!
+        // Workspace fields must win in BOTH ingestion orders.
+        let make_dep_batch = || {
+            let mut b = ExtractedRecordBatch::new("test", "1");
+            b.push_file(ExtractedFile {
+                rel_path: "deps/stub.rs".to_owned(),
+                language: "rust".to_owned(),
+            })
+            .unwrap();
+            b.push_symbol(ExtractedSymbol {
+                symbol: "rustdoc cargo demo 1.0.0 Foo#".to_owned(),
+                scope: IndexScope::Dep,
+                package: "demo".to_owned(),
+                version: "1.0.0".to_owned(),
+                name: "Foo".to_owned(),
+                kind: "symbol".to_owned(),
+                signature: "pub struct Foo /* much longer dependency stub signature */".to_owned(),
+                docs: "dep_stub_longer_doc_text_that_must_not_overwrite_workspace".to_owned(),
+                enclosing_symbol: String::new(),
+                rel_path: Some("deps/stub.rs".to_owned()),
+                line: Some(99),
+                col: Some(9),
+            })
+            .unwrap();
+            b
+        };
+
+        // Also verify equal-rank tie-breaking in both orders.
+        let make_eq_a = || {
+            let mut b = ExtractedRecordBatch::new("test", "1");
+            b.push_file(ExtractedFile {
+                rel_path: "a.rs".to_owned(),
+                language: "rust".to_owned(),
+            })
+            .unwrap();
+            b.push_symbol(ExtractedSymbol {
+                symbol: "rustdoc cargo demo 1.0.0 Tie#".to_owned(),
+                scope: IndexScope::Dep,
+                package: "demo".to_owned(),
+                version: "1.0.0".to_owned(),
+                name: "Tie".to_owned(),
+                kind: "struct".to_owned(),
+                signature: "fn alpha()".to_owned(),
+                docs: "doc_alpha".to_owned(),
+                enclosing_symbol: String::new(),
+                rel_path: Some("a.rs".to_owned()),
+                line: Some(5),
+                col: Some(2),
+            })
+            .unwrap();
+            b
+        };
+        let make_eq_b = || {
+            let mut b = ExtractedRecordBatch::new("test", "1");
+            b.push_file(ExtractedFile {
+                rel_path: "z.rs".to_owned(),
+                language: "rust".to_owned(),
+            })
+            .unwrap();
+            b.push_symbol(ExtractedSymbol {
+                symbol: "rustdoc cargo demo 1.0.0 Tie#".to_owned(),
+                scope: IndexScope::Dep,
+                package: "demo".to_owned(),
+                version: "1.0.0".to_owned(),
+                name: "Tie".to_owned(),
+                kind: "struct".to_owned(),
+                signature: "fn omega()".to_owned(),
+                docs: "doc_omega".to_owned(),
+                enclosing_symbol: String::new(),
+                rel_path: Some("z.rs".to_owned()),
+                line: Some(1),
+                col: Some(1),
+            })
+            .unwrap();
+            b
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut results = Vec::new();
+        for (label, ws_first) in [("ws_then_dep", true), ("dep_then_ws", false)] {
+            let db = dir.path().join(format!("{label}.sqlite"));
+            let mut builder = IndexBuilder::create_for(
+                &db,
+                BuildMetadata {
+                    scope: IndexScope::Workspace,
+                    git_sha: String::new(),
+                    lockfile_sha: String::new(),
+                    repo_root: None,
+                },
+            )
+            .await
+            .unwrap();
+            if ws_first {
+                builder = builder
+                    .ingest_records(&make_workspace_batch())
+                    .await
+                    .unwrap();
+                builder = builder.ingest_records(&make_dep_batch()).await.unwrap();
+                builder = builder.ingest_records(&make_eq_a()).await.unwrap();
+                builder = builder.ingest_records(&make_eq_b()).await.unwrap();
+            } else {
+                builder = builder.ingest_records(&make_dep_batch()).await.unwrap();
+                builder = builder
+                    .ingest_records(&make_workspace_batch())
+                    .await
+                    .unwrap();
+                builder = builder.ingest_records(&make_eq_b()).await.unwrap();
+                builder = builder.ingest_records(&make_eq_a()).await.unwrap();
+            }
+            builder.finalize(&db).await.unwrap();
+
+            let store = CodeIntelStore::open(&db, None, Box::new(NoopFreshnessChecker))
+                .await
+                .unwrap();
+            let SymbolLookup::Found(foo) = store
+                .get_symbol("rustdoc cargo demo 1.0.0 Foo#")
+                .await
+                .unwrap()
+            else {
+                panic!("{label}: Foo missing");
+            };
+            let SymbolLookup::Found(tie) = store
+                .get_symbol("rustdoc cargo demo 1.0.0 Tie#")
+                .await
+                .unwrap()
+            else {
+                panic!("{label}: Tie missing");
+            };
+            // FTS must match workspace docs and must NOT match overwritten dep stub docs.
+            let ws_fts = store
+                .search_symbols("workspace_unique_doc", ScopeFilter::All, None, 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(ws_fts.items.len(), 1, "{label}");
+            let dep_fts = store
+                .search_symbols(
+                    "dep_stub_longer_doc_text_that_must_not_overwrite_workspace",
+                    ScopeFilter::All,
+                    None,
+                    10,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert!(
+                dep_fts.items.is_empty(),
+                "{label}: dep stub leaked into FTS"
+            );
+
+            results.push((foo, tie));
+        }
+
+        assert_eq!(
+            results[0].0, results[1].0,
+            "Foo differed by ingestion order"
+        );
+        assert_eq!(
+            results[0].1, results[1].1,
+            "Tie differed by ingestion order"
+        );
+        assert_eq!(results[0].0.signature, "pub struct Foo");
+        assert_eq!(results[0].0.docs, "workspace_unique_doc");
+        assert_eq!(results[0].0.file.as_deref(), Some("src/ws.rs"));
+        assert_eq!(results[0].1.signature, "fn alpha()");
+        assert_eq!(results[0].1.file.as_deref(), Some("a.rs"));
+    }
+
+    #[tokio::test]
+    async fn three_record_symbol_merge_is_order_independent_across_all_six_permutations_for_records_and_scip(
+    ) {
+        use crate::extractors::{ExtractedRecordBatch, ExtractedSymbol};
+
+        // 3 records for the same symbol:
+        //   0 = Workspace with EMPTY docs
+        //   1 = Dep with short docs ("dep_short_doc")
+        //   2 = Dep with longer docs ("dep_longer_winning_doc_text")
+        // All 6 permutations (3!) must converge to Workspace scope + "dep_longer_winning_doc_text"
+        // in BOTH `ingest_records` and `ingest_scip`!
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let sym_id = "rust-analyzer cargo demo 1.0.0 Engine#";
+
+        // Part A: `ingest_records` across all 6 permutations.
+        let make_rec_batch = |which: usize| {
+            let mut b = ExtractedRecordBatch::new("test", "1");
+            let (scope, docs) = match which {
+                0 => (IndexScope::Workspace, ""),
+                1 => (IndexScope::Dep, "dep_short_doc"),
+                _ => (IndexScope::Dep, "dep_longer_winning_doc_text"),
+            };
+            b.push_symbol(ExtractedSymbol {
+                symbol: sym_id.to_owned(),
+                scope,
+                package: "demo".to_owned(),
+                version: "1.0.0".to_owned(),
+                name: "Engine".to_owned(),
+                kind: "struct".to_owned(),
+                signature: "pub struct Engine".to_owned(),
+                docs: docs.to_owned(),
+                enclosing_symbol: String::new(),
+                rel_path: None,
+                line: None,
+                col: None,
+            })
+            .unwrap();
+            b
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut baseline_rec: Option<Box<SymbolDetail>> = None;
+        for (p_idx, perm) in perms.iter().enumerate() {
+            let db = dir.path().join(format!("rec_perm_{p_idx}.sqlite"));
+            let mut builder = IndexBuilder::create_for(
+                &db,
+                BuildMetadata {
+                    scope: IndexScope::Workspace,
+                    git_sha: String::new(),
+                    lockfile_sha: String::new(),
+                    repo_root: None,
+                },
+            )
+            .await
+            .unwrap();
+            for &which in perm {
+                builder = builder
+                    .ingest_records(&make_rec_batch(which))
+                    .await
+                    .unwrap();
+            }
+            builder.finalize(&db).await.unwrap();
+            let store = CodeIntelStore::open(&db, None, Box::new(NoopFreshnessChecker))
+                .await
+                .unwrap();
+            let SymbolLookup::Found(detail) = store.get_symbol(sym_id).await.unwrap() else {
+                panic!("records perm {perm:?}: Engine missing");
+            };
+            assert_eq!(detail.scope, IndexScope::Workspace, "records perm {perm:?}");
+            assert_eq!(
+                detail.docs, "dep_longer_winning_doc_text",
+                "records perm {perm:?}"
+            );
+            let fts_win = store
+                .search_symbols("dep_longer_winning_doc_text", ScopeFilter::All, None, 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(fts_win.items.len(), 1, "records perm {perm:?}");
+            let fts_lose = store
+                .search_symbols("dep_short_doc", ScopeFilter::All, None, 10, 0)
+                .await
+                .unwrap();
+            assert!(fts_lose.items.is_empty(), "records perm {perm:?}");
+            if let Some(ref base) = baseline_rec {
+                assert_eq!(&detail, base, "records perm {perm:?} diverged");
+            } else {
+                baseline_rec = Some(detail);
+            }
+        }
+
+        // Part B: `ingest_scip` across all 6 permutations.
+        let make_scip_idx = |which: usize| match which {
+            0 => ScipIndex {
+                metadata: None,
+                documents: vec![ScipDocument {
+                    relative_path: "src/engine.rs".to_owned(),
+                    language: "rust".to_owned(),
+                    position_encoding: 1,
+                    occurrences: vec![],
+                    symbols: vec![ScipSymbolInformation {
+                        symbol: sym_id.to_owned(),
+                        documentation: vec![],
+                        relationships: vec![],
+                        kind: 49,
+                        display_name: "Engine".to_owned(),
+                        signature_documentation: Some(ScipSignature {
+                            language: "rust".to_owned(),
+                            text: "pub struct Engine".to_owned(),
+                        }),
+                        enclosing_symbol: String::new(),
+                    }],
+                }],
+                external_symbols: vec![],
+            },
+            1 => ScipIndex {
+                metadata: None,
+                documents: vec![],
+                external_symbols: vec![ScipSymbolInformation {
+                    symbol: sym_id.to_owned(),
+                    documentation: vec!["dep_short_doc".to_owned()],
+                    relationships: vec![],
+                    kind: 49,
+                    display_name: "Engine".to_owned(),
+                    signature_documentation: None,
+                    enclosing_symbol: String::new(),
+                }],
+            },
+            _ => ScipIndex {
+                metadata: None,
+                documents: vec![],
+                external_symbols: vec![ScipSymbolInformation {
+                    symbol: sym_id.to_owned(),
+                    documentation: vec!["dep_longer_winning_doc_text".to_owned()],
+                    relationships: vec![],
+                    kind: 49,
+                    display_name: "Engine".to_owned(),
+                    signature_documentation: None,
+                    enclosing_symbol: String::new(),
+                }],
+            },
+        };
+
+        let mut baseline_scip: Option<Box<SymbolDetail>> = None;
+        for (p_idx, perm) in perms.iter().enumerate() {
+            let db = dir.path().join(format!("scip_perm_{p_idx}.sqlite"));
+            let mut builder = IndexBuilder::create_for(
+                &db,
+                BuildMetadata {
+                    scope: IndexScope::Workspace,
+                    git_sha: String::new(),
+                    lockfile_sha: String::new(),
+                    repo_root: None,
+                },
+            )
+            .await
+            .unwrap();
+            for &which in perm {
+                builder = builder.ingest_scip(&make_scip_idx(which)).await.unwrap();
+            }
+            builder.finalize(&db).await.unwrap();
+            let store = CodeIntelStore::open(&db, None, Box::new(NoopFreshnessChecker))
+                .await
+                .unwrap();
+            let SymbolLookup::Found(detail) = store.get_symbol(sym_id).await.unwrap() else {
+                panic!("scip perm {perm:?}: Engine missing");
+            };
+            assert_eq!(detail.scope, IndexScope::Workspace, "scip perm {perm:?}");
+            assert_eq!(
+                detail.docs, "dep_longer_winning_doc_text",
+                "scip perm {perm:?}"
+            );
+            let fts_win = store
+                .search_symbols("dep_longer_winning_doc_text", ScopeFilter::All, None, 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(fts_win.items.len(), 1, "scip perm {perm:?}");
+            let fts_lose = store
+                .search_symbols("dep_short_doc", ScopeFilter::All, None, 10, 0)
+                .await
+                .unwrap();
+            assert!(fts_lose.items.is_empty(), "scip perm {perm:?}");
+            if let Some(ref base) = baseline_scip {
+                assert_eq!(&detail, base, "scip perm {perm:?} diverged");
+            } else {
+                baseline_scip = Some(detail);
+            }
+        }
+    }
+
+    #[test]
+    fn hash_file_sha256_capped_enforces_exact_boundary_and_rejects_one_byte_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.lock");
+        let over = dir.path().join("over.lock");
+        std::fs::write(&exact, vec![b'x'; 64]).unwrap();
+        std::fs::write(&over, vec![b'x'; 65]).unwrap();
+
+        let ok_sha = hash_file_sha256_capped(&exact, 64).unwrap();
+        assert_eq!(ok_sha.len(), 64);
+
+        let err = hash_file_sha256_capped(&over, 64).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn batch_budget_exhaustion_leaves_previously_published_index_intact() {
+        use crate::extractors::typescript::extract_ts_dts_path_with_limits;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("published.sqlite");
+
+        // Publish an initial valid index.
+        let mut initial = crate::extractors::ExtractedRecordBatch::new("seed", "1");
+        initial
+            .push_symbol(crate::extractors::ExtractedSymbol {
+                symbol: "seed pkg 1.0.0 KeepMe#".to_owned(),
+                scope: IndexScope::Dep,
+                package: "pkg".to_owned(),
+                version: "1.0.0".to_owned(),
+                name: "KeepMe".to_owned(),
+                kind: "struct".to_owned(),
+                signature: "struct KeepMe".to_owned(),
+                docs: String::new(),
+                enclosing_symbol: String::new(),
+                rel_path: None,
+                line: None,
+                col: None,
+            })
+            .unwrap();
+        IndexBuilder::create_for(
+            &db,
+            BuildMetadata {
+                scope: IndexScope::Dep,
+                git_sha: String::new(),
+                lockfile_sha: String::new(),
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap()
+        .ingest_records(&initial)
+        .await
+        .unwrap()
+        .finalize(&db)
+        .await
+        .unwrap();
+
+        // Start a rebuild into a temp staging file, then hit batch byte budget exhaustion
+        // across multiple packages before finalize.
+        let nm = dir.path().join("node_modules");
+        for name in ["pkg-a", "pkg-b"] {
+            let p = nm.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0","types":"index.d.ts"}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                p.join("index.d.ts"),
+                format!("export declare function {name}_fn(arg: string): void;\n"),
+            )
+            .unwrap();
+        }
+        let _staged = IndexBuilder::create_for(
+            &db,
+            BuildMetadata {
+                scope: IndexScope::Dep,
+                git_sha: String::new(),
+                lockfile_sha: String::new(),
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            extract_ts_dts_path_with_limits(&nm, IndexScope::Dep, None, None, 10, 200).is_err()
+        );
+        drop(_staged);
+
+        // Previously published index must remain completely intact and readable.
+        let store = CodeIntelStore::open(&db, None, Box::new(NoopFreshnessChecker))
+            .await
+            .unwrap();
+        let found = store.get_symbol("seed pkg 1.0.0 KeepMe#").await.unwrap();
+        assert!(matches!(found, SymbolLookup::Found(_)));
+    }
+
+    #[tokio::test]
+    async fn location_merge_prefers_some_zero_column_over_none_in_both_orders() {
+        use crate::extractors::{ExtractedFile, ExtractedRecordBatch, ExtractedSymbol};
+
+        let make_batch = |col: Option<u32>| {
+            let mut b = ExtractedRecordBatch::new("test", "1");
+            b.push_file(ExtractedFile {
+                rel_path: "src/loc.rs".to_owned(),
+                language: "rust".to_owned(),
+            })
+            .unwrap();
+            b.push_symbol(ExtractedSymbol {
+                symbol: "test pkg 1.0.0 LocSym#".to_owned(),
+                scope: IndexScope::Dep,
+                package: "pkg".to_owned(),
+                version: "1.0.0".to_owned(),
+                name: "LocSym".to_owned(),
+                kind: "struct".to_owned(),
+                signature: "struct LocSym".to_owned(),
+                docs: String::new(),
+                enclosing_symbol: String::new(),
+                rel_path: Some("src/loc.rs".to_owned()),
+                line: Some(12),
+                col,
+            })
+            .unwrap();
+            b
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        for (label, order) in [
+            ("none_then_some0", [None, Some(0)]),
+            ("some0_then_none", [Some(0), None]),
+        ] {
+            let db = dir.path().join(format!("{label}.sqlite"));
+            let mut builder = IndexBuilder::create_for(
+                &db,
+                BuildMetadata {
+                    scope: IndexScope::Dep,
+                    git_sha: String::new(),
+                    lockfile_sha: String::new(),
+                    repo_root: None,
+                },
+            )
+            .await
+            .unwrap();
+            for col in order {
+                builder = builder.ingest_records(&make_batch(col)).await.unwrap();
+            }
+            builder.finalize(&db).await.unwrap();
+
+            let store = CodeIntelStore::open(&db, None, Box::new(NoopFreshnessChecker))
+                .await
+                .unwrap();
+            let SymbolLookup::Found(detail) =
+                store.get_symbol("test pkg 1.0.0 LocSym#").await.unwrap()
+            else {
+                panic!("{label}: LocSym missing");
+            };
+            assert_eq!(detail.file.as_deref(), Some("src/loc.rs"), "{label}");
+            assert_eq!(detail.line, Some(12), "{label}");
+            assert_eq!(detail.col, Some(0), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn distinct_leading_whitespace_filenames_preserve_separate_file_rows_and_symbol_paths() {
+        use crate::extractors::contracts::extract_openapi_or_schema;
+
+        let plain = serde_json::json!({
+            "title": "PlainSchema",
+            "type": "object",
+            "properties": { "a": { "type": "string" } }
+        });
+        let spaced = serde_json::json!({
+            "title": "SpacedSchema",
+            "type": "object",
+            "properties": { "b": { "type": "integer" } }
+        });
+
+        let batch_plain = extract_openapi_or_schema(
+            plain.to_string().as_bytes(),
+            "./schema.json",
+            IndexScope::Contract,
+            Some("ws"),
+            Some("1.0"),
+        )
+        .unwrap();
+        let batch_plain_dup_prefix = extract_openapi_or_schema(
+            plain.to_string().as_bytes(),
+            "././schema.json",
+            IndexScope::Contract,
+            Some("ws"),
+            Some("1.0"),
+        )
+        .unwrap();
+        let batch_spaced = extract_openapi_or_schema(
+            spaced.to_string().as_bytes(),
+            " schema.json",
+            IndexScope::Contract,
+            Some("ws"),
+            Some("1.0"),
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("whitespace_files.sqlite");
+        let published = IndexBuilder::create_for(
+            &db,
+            BuildMetadata {
+                scope: IndexScope::Contract,
+                git_sha: String::new(),
+                lockfile_sha: String::new(),
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap()
+        .ingest_records(&batch_plain)
+        .await
+        .unwrap()
+        .ingest_records(&batch_plain_dup_prefix)
+        .await
+        .unwrap()
+        .ingest_records(&batch_spaced)
+        .await
+        .unwrap()
+        .finalize(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(published.files_count, 2);
+
+        let store = CodeIntelStore::open(&db, None, Box::new(NoopFreshnessChecker))
+            .await
+            .unwrap();
+        let SymbolLookup::Found(plain_sym) = store
+            .get_symbol("openapi http ws 1.0 doc1/schema.json/ptr#")
+            .await
+            .unwrap()
+        else {
+            panic!("missing plain schema symbol");
+        };
+        let SymbolLookup::Found(spaced_sym) = store
+            .get_symbol("openapi http ws 1.0 doc1/%20schema.json/ptr#")
+            .await
+            .unwrap()
+        else {
+            panic!("missing spaced schema symbol");
+        };
+        assert_eq!(plain_sym.file.as_deref(), Some("schema.json"));
+        assert_eq!(spaced_sym.file.as_deref(), Some(" schema.json"));
     }
 }
