@@ -241,6 +241,8 @@ pub struct ProfileSummary {
     pub topology: String,
     #[serde(default)]
     pub review_mode: String,
+    #[serde(default)]
+    pub code_intel_mcp: bool,
     pub coder: ModelTier,
     pub prompt_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -630,6 +632,7 @@ fn summarize_profile(profile: &RoutingProfile, all_trials: &[TrialRecord]) -> Pr
         profile_id: profile.id.clone(),
         topology: profile.topology_label().to_owned(),
         review_mode: profile.review_mode.as_str().to_owned(),
+        code_intel_mcp: profile.code_intel_mcp,
         coder: profile.coder.clone(),
         prompt_version: profile.prompt_version.clone(),
         advisor: profile.advisor.clone(),
@@ -727,6 +730,7 @@ mod tests {
             recon: None,
             reviewer: None,
             review_mode: ReviewMode::Independent,
+            code_intel_mcp: false,
         };
         let trial = TrialRecord {
             task: "t1".into(),

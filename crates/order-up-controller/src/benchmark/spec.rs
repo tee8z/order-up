@@ -234,6 +234,10 @@ pub struct RoutingProfile {
     pub reviewer: Option<ModelTier>,
     #[serde(default)]
     pub review_mode: ReviewMode,
+    /// Enable `order-up code-intel` MCP tooling and prompt guidance for this profile
+    /// (used for paired A/B evaluation against a baseline profile with `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_intel_mcp: bool,
 }
 
 impl RoutingProfile {
@@ -1022,6 +1026,7 @@ base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             recon: None,
             reviewer: None,
             review_mode: ReviewMode::Independent,
+            code_intel_mcp: false,
         };
         let err = unknown_adv.validate(Some(&policy)).unwrap_err().to_string();
         assert!(err.contains("could not be resolved"), "unexpected: {err}");
@@ -1044,6 +1049,7 @@ base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             recon: None,
             reviewer: None,
             review_mode: ReviewMode::Independent,
+            code_intel_mcp: false,
         };
         let err = writable_adv
             .validate(Some(&policy))

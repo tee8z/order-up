@@ -61,6 +61,10 @@ pub struct BenchmarkRunOptions {
     pub max_attempts_override: Option<u8>,
     pub run_review_override: Option<bool>,
     pub poll_interval: Duration,
+    /// Optional path to a built `order-up code-intel` SQLite index DB. Required when
+    /// executing a profile with `code_intel_mcp: true` so the enabled arm mounts a real
+    /// project-local MCP server (`.mcp.json` + `.codex/config.toml`) while baseline omits it.
+    pub code_intel_db: Option<PathBuf>,
 }
 
 /// Deterministic dry-run plan describing every trial that would run.
@@ -89,7 +93,49 @@ pub struct PlannedTrial {
     pub recon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_intel_mcp: bool,
     pub repeat: usize,
+}
+
+/// Optional hard ceilings enforced by [`run_suite_budgeted`] for fast in-loop evaluations.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunBudget {
+    pub max_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    pub max_wall: Option<Duration>,
+    pub max_trials: Option<usize>,
+}
+
+/// Reason a budgeted eval run stopped early before exhausting all planned trials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetStopReason {
+    Tokens,
+    CostUsd,
+    WallTime,
+    MaxTrials,
+}
+
+impl BudgetStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokens => "tokens",
+            Self::CostUsd => "cost_usd",
+            Self::WallTime => "wall_time",
+            Self::MaxTrials => "max_trials",
+        }
+    }
+}
+
+/// Output of [`run_suite_budgeted`], pairing the partial or complete [`BenchmarkReport`]
+/// with budget accounting.
+#[derive(Debug, Clone)]
+pub struct BudgetedSuiteOutcome {
+    pub report: BenchmarkReport,
+    pub trials_planned: usize,
+    pub stop_reason: Option<BudgetStopReason>,
+    pub elapsed_ms: u64,
 }
 
 fn verify_task_commits<'a>(
@@ -117,6 +163,57 @@ fn verify_task_commits<'a>(
         }
     }
     Ok(())
+}
+
+async fn verify_task_commits_async(tasks: &[&TaskSpec], repo_path: &Path) -> Result<()> {
+    for &task in tasks {
+        for (ref_name, sha) in &task.starting_refs {
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(repo_path)
+                .args(["rev-parse", "--verify", &format!("{sha}^{{commit}}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let output = cmd.output().await.with_context(|| {
+                format!(
+                    "Running git rev-parse for task `{}` starting_refs.{ref_name} ({sha}) in {}",
+                    task.slug,
+                    repo_path.display()
+                )
+            })?;
+            ensure!(
+                output.status.success(),
+                "Task `{}` starting_refs.{ref_name} ({sha}) not found in {}: {}",
+                task.slug,
+                repo_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            ensure!(
+                resolved == *sha,
+                "Task `{}` starting_refs.{ref_name} resolved to `{resolved}` instead of `{sha}`",
+                task.slug
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Async, cancellation-safe counterpart to [`build_plan`] that uses `kill_on_drop(true)`
+/// subprocesses so timing out preflight immediately kills child `git` processes without
+/// leaving orphaned blocking tasks on the Tokio runtime.
+async fn build_plan_async<'a>(
+    suite: &'a LoadedSuite,
+    opts: &BenchmarkRunOptions,
+    verify_commits: bool,
+) -> Result<(BenchmarkPlan, Vec<&'a TaskSpec>, Vec<&'a RoutingProfile>)> {
+    let (plan, tasks, profiles) = build_plan(suite, opts, false)?;
+    if verify_commits {
+        verify_task_commits_async(&tasks, &opts.repo_path).await?;
+    }
+    Ok((plan, tasks, profiles))
 }
 
 /// Verify that every pinned 40-char SHA in `tasks` exists as a commit in `repo_path`.
@@ -213,6 +310,7 @@ pub fn build_plan<'a>(
                         .advisor
                         .as_ref()
                         .map(|a| format!("{}/{}", a.provider, a.model)),
+                    code_intel_mcp: profile.code_intel_mcp,
                     repeat,
                 });
             }
@@ -241,17 +339,539 @@ pub async fn run_suite(
     verifier: Arc<dyn Verifier>,
     cancel: CancellationToken,
 ) -> Result<BenchmarkReport> {
-    let (plan, tasks, profiles) = build_plan(suite, opts, true)?;
-    let registry = load_project_registry(opts.projects_file.as_deref())?;
-    let mut trials = Vec::with_capacity(plan.entries.len());
+    let outcome = run_suite_budgeted(
+        suite,
+        opts,
+        &RunBudget::default(),
+        agent_policy,
+        paseo,
+        verifier,
+        cancel,
+    )
+    .await?;
+    Ok(outcome.report)
+}
 
-    for &task in &tasks {
+/// Grace window given to an in-flight trial after firing its cancellation token on wall timeout
+/// so spawned agents and staged bundles finish cleanup cleanly before returning.
+const TRIAL_CLEANUP_GRACE: Duration = Duration::from_secs(5);
+
+/// Short cap applied to post-cancellation log/usage queries so a stalled adapter cannot consume
+/// the trial cleanup grace window.
+const CANCELLED_TELEMETRY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Per-call timeout for best-effort cleanup RPCs so a wedged adapter cannot hang cleanup.
+const CLEANUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct TrialCleanupState {
+    run_id: Uuid,
+    base_sha: String,
+    spawned_agents: BTreeSet<Uuid>,
+    spawned_cwds: BTreeSet<PathBuf>,
+    staged_bundles: Vec<PathBuf>,
+    attempts: Vec<AttemptRecord>,
+    recon: Option<ReconRecord>,
+    advisor_calls: Vec<AdvisorCallRecord>,
+    review: Option<ReviewSummary>,
+    judge: Option<JudgeSummary>,
+    inner_budget_stop: Option<BudgetStopReason>,
+    cleaned: bool,
+}
+
+/// Shared handle owned by `run_suite_budgeted` so agent IDs, staged bundles, partial records,
+/// and mid-trial budget stops survive even if `run_single_trial` is dropped on grace timeout.
+/// Cleanup runs once outside the timed trial future so grace expiry can never interrupt
+/// in-flight cleanup RPCs.
+#[derive(Debug, Clone)]
+struct TrialCleanupHandle {
+    inner: Arc<std::sync::Mutex<TrialCleanupState>>,
+}
+
+impl TrialCleanupHandle {
+    fn new(run_id: Uuid) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(TrialCleanupState {
+                run_id,
+                base_sha: String::new(),
+                spawned_agents: BTreeSet::new(),
+                spawned_cwds: BTreeSet::new(),
+                staged_bundles: Vec::new(),
+                attempts: Vec::new(),
+                recon: None,
+                advisor_calls: Vec::new(),
+                review: None,
+                judge: None,
+                inner_budget_stop: None,
+                cleaned: false,
+            })),
+        }
+    }
+
+    fn run_id(&self) -> Uuid {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).run_id
+    }
+
+    fn set_base_sha(&self, sha: String) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_sha = sha;
+    }
+
+    fn record_agent(&self, id: Uuid) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spawned_agents
+            .insert(id);
+    }
+
+    fn record_cwd(&self, cwd: PathBuf) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spawned_cwds
+            .insert(cwd);
+    }
+
+    fn record_bundle(&self, bundle: PathBuf) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staged_bundles
+            .push(bundle);
+    }
+
+    fn record_recon(&self, rec: ReconRecord) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).recon = Some(rec);
+    }
+
+    fn record_advisor(&self, call: AdvisorCallRecord) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .advisor_calls
+            .push(call);
+    }
+
+    fn record_attempt(&self, att: AttemptRecord) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.attempts.iter_mut().find(|a| a.attempt == att.attempt) {
+            *existing = att;
+        } else {
+            guard.attempts.push(att);
+        }
+    }
+
+    fn record_review(&self, summary: ReviewSummary) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).review = Some(summary);
+    }
+
+    fn record_judge(&self, summary: JudgeSummary) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).judge = Some(summary);
+    }
+
+    fn set_inner_budget_stop(&self, reason: BudgetStopReason) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.inner_budget_stop.is_none() {
+            guard.inner_budget_stop = Some(reason);
+        }
+    }
+
+    fn take_inner_budget_stop(&self) -> Option<BudgetStopReason> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inner_budget_stop
+    }
+
+    fn snapshot_fallback_trial(
+        &self,
+        task: &TaskSpec,
+        profile: &RoutingProfile,
+        repeat: usize,
+        run_review: bool,
+        trial_start: Instant,
+        cleanup_errors: Vec<String>,
+    ) -> TrialRecord {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_review_mode = if run_review {
+            profile.review_mode
+        } else {
+            ReviewMode::None
+        };
+        TrialRecord {
+            task: task.slug.clone(),
+            profile: profile.id.clone(),
+            topology: profile.topology_label().to_owned(),
+            review_mode: Some(effective_review_mode.as_str().to_owned()),
+            repeat,
+            base_sha: guard.base_sha.clone(),
+            status: TrialStatus::Error,
+            attempts: guard.attempts.clone(),
+            recon: guard.recon.clone(),
+            advisor_calls: guard.advisor_calls.clone(),
+            advisor_unstuck_retry: false,
+            review: guard.review.clone(),
+            judge: guard.judge.clone(),
+            total_elapsed_ms: trial_start.elapsed().as_millis(),
+            error: Some("Trial wall-time cleanup grace expired".to_owned()),
+            cleanup_errors,
+        }
+    }
+}
+
+async fn cleanup_trial_resources(handle: &TrialCleanupHandle, paseo: &dyn Paseo) -> Vec<String> {
+    let (run_id, staged_bundles, mut spawned_agents, spawned_cwds) = {
+        let mut guard = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cleaned {
+            return Vec::new();
+        }
+        guard.cleaned = true;
+        (
+            guard.run_id,
+            std::mem::take(&mut guard.staged_bundles),
+            std::mem::take(&mut guard.spawned_agents),
+            std::mem::take(&mut guard.spawned_cwds),
+        )
+    };
+
+    let mut cleanup_errors = Vec::new();
+    for bundle in staged_bundles {
+        if let Err(err) = std::fs::remove_file(&bundle) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                cleanup_errors.push(format!("remove bundle {}: {err}", bundle.display()));
+            }
+        }
+    }
+    match tokio::time::timeout(CLEANUP_RPC_TIMEOUT, paseo.stop_run(run_id)).await {
+        Ok(Ok(stopped)) => {
+            spawned_agents.extend(
+                stopped
+                    .into_iter()
+                    .filter_map(|raw| Uuid::parse_str(raw.trim()).ok()),
+            );
+        }
+        Ok(Err(err)) => cleanup_errors.push(format!("stop_run {run_id}: {err}")),
+        Err(_) => cleanup_errors.push(format!("stop_run {run_id}: timed out")),
+    }
+    for id in spawned_agents {
+        let _ = tokio::time::timeout(CLEANUP_RPC_TIMEOUT, paseo.stop_agent(id)).await;
+        match tokio::time::timeout(CLEANUP_RPC_TIMEOUT, paseo.archive_agent(id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => cleanup_errors.push(format!("archive {id}: {err}")),
+            Err(_) => cleanup_errors.push(format!("archive {id}: timed out")),
+        }
+    }
+    let mut workspace_ids: BTreeSet<String> = BTreeSet::new();
+    let mut project_ids: BTreeSet<String> = BTreeSet::new();
+    for cwd in &spawned_cwds {
+        if let Ok(Ok(ws_ids)) =
+            tokio::time::timeout(CLEANUP_RPC_TIMEOUT, paseo.workspaces_for_cwd(cwd)).await
+        {
+            workspace_ids.extend(ws_ids);
+        }
+        if let Ok(Ok(proj_ids)) =
+            tokio::time::timeout(CLEANUP_RPC_TIMEOUT, paseo.projects_for_cwd(cwd)).await
+        {
+            project_ids.extend(proj_ids);
+        }
+    }
+    for ws in workspace_ids {
+        match tokio::time::timeout(CLEANUP_RPC_TIMEOUT, paseo.archive_workspace(&ws)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => cleanup_errors.push(format!("archive workspace {ws}: {err}")),
+            Err(_) => cleanup_errors.push(format!("archive workspace {ws}: timed out")),
+        }
+    }
+    for proj in project_ids {
+        match tokio::time::timeout(CLEANUP_RPC_TIMEOUT, paseo.delete_project(&proj)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => cleanup_errors.push(format!("delete project {proj}: {err}")),
+            Err(_) => cleanup_errors.push(format!("delete project {proj}: timed out")),
+        }
+    }
+    cleanup_errors
+}
+
+fn ensure_regular_file_nonblocking(path: &Path) -> Result<()> {
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open_opts
+        .open(path)
+        .with_context(|| format!("--code-intel-db path cannot be opened: {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat --code-intel-db path: {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "--code-intel-db path is not a regular file: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrialSpendingCap {
+    max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
+    spent_tokens: u64,
+    spent_cost_usd: f64,
+}
+
+impl TrialSpendingCap {
+    fn exceeded(&self, trial_tokens: u64, trial_cost_usd: f64) -> Option<BudgetStopReason> {
+        let total_tokens = self.spent_tokens.saturating_add(trial_tokens);
+        if let Some(max_tok) = self.max_tokens {
+            if total_tokens >= max_tok {
+                return Some(BudgetStopReason::Tokens);
+            }
+        }
+        let total_cost = self.spent_cost_usd
+            + if trial_cost_usd.is_finite() && trial_cost_usd > 0.0 {
+                trial_cost_usd
+            } else {
+                0.0
+            };
+        if let Some(max_cost) = self.max_cost_usd {
+            if total_cost.is_finite() && total_cost >= max_cost {
+                return Some(BudgetStopReason::CostUsd);
+            }
+        }
+        None
+    }
+}
+
+/// Replay selected trials under optional token, USD, wall-time, and trial-count ceilings.
+/// Runs cancellation-safe async preflight (`kill_on_drop` git checks, nonblocking regular-file
+/// reads, production code-intel SQLite validation) under `max_wall`, enforces token/USD limits
+/// between attempts/phases and between trials (reporting exact-cap and overrun stops even on the
+/// final trial), and runs trial resource cleanup once outside the timed trial future so a grace
+/// timeout can never interrupt active cleanup RPCs or lose already-collected usage.
+pub async fn run_suite_budgeted(
+    suite: &LoadedSuite,
+    opts: &BenchmarkRunOptions,
+    budget: &RunBudget,
+    agent_policy: &AgentPolicy,
+    paseo: Arc<dyn Paseo>,
+    verifier: Arc<dyn Verifier>,
+    cancel: CancellationToken,
+) -> Result<BudgetedSuiteOutcome> {
+    run_suite_budgeted_with_grace(
+        suite,
+        opts,
+        budget,
+        agent_policy,
+        paseo,
+        verifier,
+        cancel,
+        TRIAL_CLEANUP_GRACE,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_suite_budgeted_with_grace(
+    suite: &LoadedSuite,
+    opts: &BenchmarkRunOptions,
+    budget: &RunBudget,
+    agent_policy: &AgentPolicy,
+    paseo: Arc<dyn Paseo>,
+    verifier: Arc<dyn Verifier>,
+    cancel: CancellationToken,
+    cleanup_grace: Duration,
+) -> Result<BudgetedSuiteOutcome> {
+    let run_start = Instant::now();
+    run_suite_budgeted_with_grace_and_clock(
+        suite,
+        opts,
+        budget,
+        agent_policy,
+        paseo,
+        verifier,
+        cancel,
+        cleanup_grace,
+        &|| run_start.elapsed(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_suite_budgeted_with_grace_and_clock(
+    suite: &LoadedSuite,
+    opts: &BenchmarkRunOptions,
+    budget: &RunBudget,
+    agent_policy: &AgentPolicy,
+    paseo: Arc<dyn Paseo>,
+    verifier: Arc<dyn Verifier>,
+    cancel: CancellationToken,
+    cleanup_grace: Duration,
+    elapsed_fn: &(dyn Fn() -> Duration + Send + Sync),
+) -> Result<BudgetedSuiteOutcome> {
+    let wall_timeout_empty = |trials_planned: usize, profiles: Vec<RoutingProfile>| {
+        let report = BenchmarkReport::build(
+            suite.spec.slug.clone(),
+            suite.spec.name.clone(),
+            suite.spec.defaults.verifier_phase.clone(),
+            opts.run_review_override
+                .unwrap_or(suite.spec.defaults.run_review),
+            opts.max_attempts_override
+                .unwrap_or(suite.spec.defaults.max_attempts),
+            opts.repeats_override.unwrap_or(suite.spec.defaults.repeats),
+            &profiles,
+            vec![],
+        );
+        BudgetedSuiteOutcome {
+            report,
+            trials_planned,
+            stop_reason: Some(BudgetStopReason::WallTime),
+            elapsed_ms: u64::try_from(elapsed_fn().as_millis()).unwrap_or(u64::MAX),
+        }
+    };
+
+    // Check `max_wall` BEFORE starting any preflight work so a zero budget starts zero tasks.
+    if let Some(max_wall) = budget.max_wall {
+        if max_wall.saturating_sub(elapsed_fn()).is_zero() {
+            return Ok(wall_timeout_empty(0, vec![]));
+        }
+    }
+
+    // Cancellation-safe async preflight: `verify_task_commits_async` uses `kill_on_drop(true)`
+    // subprocesses and never leaves detached `spawn_blocking` threads behind on timeout.
+    let preflight_fut = async {
+        let (plan, tasks, profiles) = build_plan_async(suite, opts, true).await?;
+        if let Some(proj_path) = opts.projects_file.as_deref() {
+            ensure_regular_file_nonblocking(proj_path)?;
+        }
+        let registry = load_project_registry(opts.projects_file.as_deref())?;
+        Ok::<_, anyhow::Error>((plan, tasks, profiles, registry))
+    };
+    let (plan, tasks, profiles, registry) = if let Some(max_wall) = budget.max_wall {
+        let rem = max_wall.saturating_sub(elapsed_fn());
+        if rem.is_zero() {
+            return Ok(wall_timeout_empty(0, vec![]));
+        }
+        match tokio::time::timeout(rem, preflight_fut).await {
+            Ok(res) => res?,
+            Err(_) => return Ok(wall_timeout_empty(0, vec![])),
+        }
+    } else {
+        preflight_fut.await?
+    };
+
+    let trials_planned = plan.entries.len();
+
+    // Refuse live execution of any `code_intel_mcp: true` profile unless `--code-intel-db`
+    // points to a readable regular SQLite file matching the production code-intel schema.
+    if profiles.iter().any(|p| p.code_intel_mcp) {
+        let db_path = opts.code_intel_db.as_deref().ok_or_else(|| {
+            anyhow!(
+                "profile with `code_intel_mcp: true` requires `--code-intel-db PATH` pointing to a built code-intel index"
+            )
+        })?;
+        ensure_regular_file_nonblocking(db_path)?;
+        let verify_fut = order_up_db::verify_code_intel_sqlite_db(db_path);
+        if let Some(max_wall) = budget.max_wall {
+            let rem = max_wall.saturating_sub(elapsed_fn());
+            if rem.is_zero() {
+                return Ok(wall_timeout_empty(
+                    trials_planned,
+                    profiles.iter().copied().cloned().collect(),
+                ));
+            }
+            match tokio::time::timeout(rem, verify_fut).await {
+                Ok(res) => res.with_context(|| {
+                    format!(
+                        "--code-intel-db is not a valid code-intel SQLite index: {}",
+                        db_path.display()
+                    )
+                })?,
+                Err(_) => {
+                    return Ok(wall_timeout_empty(
+                        trials_planned,
+                        profiles.iter().copied().cloned().collect(),
+                    ));
+                }
+            }
+        } else {
+            verify_fut.await.with_context(|| {
+                format!(
+                    "--code-intel-db is not a valid code-intel SQLite index: {}",
+                    db_path.display()
+                )
+            })?;
+        }
+    }
+
+    let mut trials = Vec::with_capacity(trials_planned);
+    let mut cumulative_usage = TokenUsage::default();
+    let mut stop_reason: Option<BudgetStopReason> = None;
+
+    'outer: for &task in &tasks {
         for &profile in &profiles {
             for repeat in 1..=plan.repeats {
                 if cancel.is_cancelled() {
                     bail!("Benchmark run cancelled");
                 }
-                let trial = run_single_trial(
+                if let Some(limit) = budget.max_trials {
+                    if trials.len() >= limit {
+                        stop_reason = Some(BudgetStopReason::MaxTrials);
+                        break 'outer;
+                    }
+                }
+                if let Some(max_tok) = budget.max_tokens {
+                    if cumulative_usage.normalized_total() >= max_tok {
+                        stop_reason = Some(BudgetStopReason::Tokens);
+                        break 'outer;
+                    }
+                }
+                if let Some(max_cost) = budget.max_cost_usd {
+                    if cumulative_usage.cost_usd.is_finite()
+                        && cumulative_usage.cost_usd >= max_cost
+                    {
+                        stop_reason = Some(BudgetStopReason::CostUsd);
+                        break 'outer;
+                    }
+                }
+                let remaining_wall = if let Some(max_wall) = budget.max_wall {
+                    let elapsed = elapsed_fn();
+                    if elapsed >= max_wall {
+                        stop_reason = Some(BudgetStopReason::WallTime);
+                        break 'outer;
+                    }
+                    Some(max_wall.saturating_sub(elapsed))
+                } else {
+                    None
+                };
+
+                let trial_start = Instant::now();
+                let cleanup_handle = TrialCleanupHandle::new(Uuid::new_v4());
+                let trial_cancel = cancel.child_token();
+                let deadline_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let deadline_task = remaining_wall.map(|rem| {
+                    let tc = trial_cancel.clone();
+                    let hit = Arc::clone(&deadline_hit);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(rem).await;
+                        hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tc.cancel();
+                    })
+                });
+                let spending_cap = (budget.max_tokens.is_some() || budget.max_cost_usd.is_some())
+                    .then_some(TrialSpendingCap {
+                        max_tokens: budget.max_tokens,
+                        max_cost_usd: budget.max_cost_usd,
+                        spent_tokens: cumulative_usage.normalized_total(),
+                        spent_cost_usd: cumulative_usage.cost_usd,
+                    });
+
+                let trial_fut = run_single_trial(
                     suite,
                     task,
                     profile,
@@ -263,16 +883,97 @@ pub async fn run_suite(
                     agent_policy,
                     paseo.clone(),
                     verifier.clone(),
-                    cancel.clone(),
-                )
-                .await;
-                trials.push(trial);
+                    trial_cancel.clone(),
+                    spending_cap,
+                    cleanup_handle.clone(),
+                );
+                let trial_res = if let Some(rem) = remaining_wall {
+                    tokio::time::timeout(rem.saturating_add(cleanup_grace), trial_fut).await
+                } else {
+                    Ok(trial_fut.await)
+                };
+                if let Some(handle) = deadline_task {
+                    handle.abort();
+                }
+
+                // Run cleanup ONCE outside the timed trial future so grace timeout expiry
+                // can never drop an active cleanup RPC or leave launched agents unarchived.
+                let cleanup_errors = cleanup_trial_resources(&cleanup_handle, paseo.as_ref()).await;
+
+                match trial_res {
+                    Ok(mut trial) => {
+                        trial.cleanup_errors.extend(cleanup_errors);
+                        accumulate_trial_usage(&trial, &mut cumulative_usage);
+                        trials.push(trial);
+                    }
+                    Err(_) => {
+                        let partial = cleanup_handle.snapshot_fallback_trial(
+                            task,
+                            profile,
+                            repeat,
+                            plan.run_review,
+                            trial_start,
+                            cleanup_errors,
+                        );
+                        accumulate_trial_usage(&partial, &mut cumulative_usage);
+                        trials.push(partial);
+                        stop_reason = Some(BudgetStopReason::WallTime);
+                        break 'outer;
+                    }
+                }
+
+                if deadline_hit.load(std::sync::atomic::Ordering::SeqCst) {
+                    stop_reason = Some(BudgetStopReason::WallTime);
+                    break 'outer;
+                }
+
+                // Propagate an in-trial budget stop even if usage landed at the exact ceiling on
+                // the final planned trial (e.g. attempt 1 hit exact `max_tokens`, skipping attempt 2).
+                if let Some(inner_reason) = cleanup_handle.take_inner_budget_stop() {
+                    stop_reason = Some(inner_reason);
+                    break 'outer;
+                }
+
+                // Always report strict token/USD overruns even on the final trial so a run
+                // exceeding its ceiling never returns `pass`.
+                let more_remain = trials.len() < trials_planned;
+                if let Some(max_tok) = budget.max_tokens {
+                    let used = cumulative_usage.normalized_total();
+                    if used > max_tok || (more_remain && used >= max_tok) {
+                        stop_reason = Some(BudgetStopReason::Tokens);
+                        break 'outer;
+                    }
+                }
+                if let Some(max_cost) = budget.max_cost_usd {
+                    let used = cumulative_usage.cost_usd;
+                    if used.is_finite() && (used > max_cost || (more_remain && used >= max_cost)) {
+                        stop_reason = Some(BudgetStopReason::CostUsd);
+                        break 'outer;
+                    }
+                }
+                // Always apply the same wall-clock deadline rule whether or not more trials remain,
+                // so a final trial whose cleanup crosses `max_wall` reports `wall_time` consistently.
+                if let Some(max_wall) = budget.max_wall {
+                    let elapsed = elapsed_fn();
+                    if elapsed > max_wall || (more_remain && elapsed >= max_wall) {
+                        stop_reason = Some(BudgetStopReason::WallTime);
+                        break 'outer;
+                    }
+                }
+                if more_remain {
+                    if let Some(limit) = budget.max_trials {
+                        if trials.len() >= limit {
+                            stop_reason = Some(BudgetStopReason::MaxTrials);
+                            break 'outer;
+                        }
+                    }
+                }
             }
         }
     }
 
     let report_profiles: Vec<RoutingProfile> = profiles.iter().copied().cloned().collect();
-    Ok(BenchmarkReport::build(
+    let report = BenchmarkReport::build(
         suite.spec.slug.clone(),
         suite.spec.name.clone(),
         plan.verifier_phase,
@@ -281,7 +982,41 @@ pub async fn run_suite(
         plan.repeats,
         &report_profiles,
         trials,
-    ))
+    );
+    Ok(BudgetedSuiteOutcome {
+        report,
+        trials_planned,
+        stop_reason,
+        elapsed_ms: u64::try_from(elapsed_fn().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+pub(crate) fn accumulate_trial_usage(trial: &TrialRecord, dst: &mut TokenUsage) {
+    for att in &trial.attempts {
+        if let Some(ref tok) = att.coder_tokens {
+            dst.add_assign(tok);
+        }
+    }
+    if let Some(ref recon) = trial.recon {
+        if let Some(ref tok) = recon.tokens {
+            dst.add_assign(tok);
+        }
+    }
+    for adv in &trial.advisor_calls {
+        if let Some(ref tok) = adv.tokens {
+            dst.add_assign(tok);
+        }
+    }
+    if let Some(ref rev) = trial.review {
+        if let Some(ref tok) = rev.tokens {
+            dst.add_assign(tok);
+        }
+    }
+    if let Some(ref judge) = trial.judge {
+        if let Some(ref tok) = judge.tokens {
+            dst.add_assign(tok);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,6 +1033,8 @@ async fn run_single_trial(
     paseo: Arc<dyn Paseo>,
     verifier: Arc<dyn Verifier>,
     cancel: CancellationToken,
+    spending_cap: Option<TrialSpendingCap>,
+    cleanup: TrialCleanupHandle,
 ) -> TrialRecord {
     let trial_start = Instant::now();
     let base_sha = match task.primary_base_sha() {
@@ -314,12 +1051,10 @@ async fn run_single_trial(
             );
         }
     };
+    cleanup.set_base_sha(base_sha.clone());
 
-    let run_id = Uuid::new_v4();
-    let mut cleanup_errors = Vec::new();
-    let mut spawned_agents: BTreeSet<Uuid> = BTreeSet::new();
-    let mut spawned_cwds: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut staged_bundles: Vec<PathBuf> = Vec::new();
+    let run_id = cleanup.run_id();
+    let cleanup_errors: Vec<String> = Vec::new();
 
     // Prepare workspace roots (session checkout layout matches `order-up-cook-launch`
     // `<work_root>/<run_id>/<attempt>/<role>/<session_id>` and verifier `<inputs_dir>`).
@@ -429,7 +1164,7 @@ async fn run_single_trial(
     let mut recon_brief = String::new();
     if let Some(ref recon_tier) = profile.recon {
         let recon_session = Uuid::new_v4();
-        match prepare_session_checkout(
+        match prepare_session_checkout_async(
             &work_root,
             run_id,
             1,
@@ -437,9 +1172,12 @@ async fn run_single_trial(
             recon_session,
             &opts.repo_path,
             &base_sha,
-        ) {
+            &cancel,
+        )
+        .await
+        {
             Ok(recon_checkout) => {
-                spawned_cwds.insert(recon_checkout.repo().to_path_buf());
+                cleanup.record_cwd(recon_checkout.repo().to_path_buf());
                 let (rec, brief, agent_opt) = run_recon_turn(
                     run_id,
                     recon_session,
@@ -451,22 +1189,25 @@ async fn run_single_trial(
                 )
                 .await;
                 if let Some(id) = agent_opt {
-                    spawned_agents.insert(id);
+                    cleanup.record_agent(id);
                 }
                 if let Some(text) = brief {
                     recon_brief = text;
                 }
+                cleanup.record_recon(rec.clone());
                 recon_record = Some(rec);
             }
             Err(err) => {
-                recon_record = Some(ReconRecord {
+                let rec = ReconRecord {
                     provider: recon_tier.provider.clone(),
                     model: recon_tier.model.clone(),
                     elapsed_ms: 0,
                     tokens: None,
                     succeeded: false,
                     error: Some(format!("Failed to prepare recon checkout: {err:#}")),
-                });
+                };
+                cleanup.record_recon(rec.clone());
+                recon_record = Some(rec);
             }
         }
     }
@@ -480,7 +1221,7 @@ async fn run_single_trial(
             && advisor_calls.len() < ap.max_calls as usize
         {
             let adv_session = Uuid::new_v4();
-            match prepare_session_checkout(
+            match prepare_session_checkout_async(
                 &work_root,
                 run_id,
                 1,
@@ -488,9 +1229,12 @@ async fn run_single_trial(
                 adv_session,
                 &opts.repo_path,
                 &base_sha,
-            ) {
+                &cancel,
+            )
+            .await
+            {
                 Ok(adv_checkout) => {
-                    spawned_cwds.insert(adv_checkout.repo().to_path_buf());
+                    cleanup.record_cwd(adv_checkout.repo().to_path_buf());
                     let packet = build_plan_lock_packet(task, &recon_brief);
                     let (call_rec, advice_opt, agent_opt) = run_advisor_turn(
                         run_id,
@@ -506,15 +1250,16 @@ async fn run_single_trial(
                     )
                     .await;
                     if let Some(id) = agent_opt {
-                        spawned_agents.insert(id);
+                        cleanup.record_agent(id);
                     }
                     if let Some(advice) = advice_opt {
                         plan_brief = advice;
                     }
+                    cleanup.record_advisor(call_rec.clone());
                     advisor_calls.push(call_rec);
                 }
                 Err(err) => {
-                    advisor_calls.push(AdvisorCallRecord {
+                    let call_rec = AdvisorCallRecord {
                         checkpoint: AdvisorCheckpoint::PlanLock,
                         attempt: 0,
                         provider: advisor_tier.provider.clone(),
@@ -524,7 +1269,9 @@ async fn run_single_trial(
                         succeeded: false,
                         summary: None,
                         error: Some(format!("Failed to prepare advisor checkout: {err:#}")),
-                    });
+                    };
+                    cleanup.record_advisor(call_rec.clone());
+                    advisor_calls.push(call_rec);
                 }
             }
         }
@@ -545,6 +1292,34 @@ async fn run_single_trial(
             trial_error = Some("Cancelled".to_owned());
             break;
         }
+        if let Some(cap) = spending_cap {
+            let mut trial_usage = TokenUsage::default();
+            for att in &attempts {
+                if let Some(ref tok) = att.coder_tokens {
+                    trial_usage.add_assign(tok);
+                }
+            }
+            if let Some(ref r) = recon_record {
+                if let Some(ref tok) = r.tokens {
+                    trial_usage.add_assign(tok);
+                }
+            }
+            for adv in &advisor_calls {
+                if let Some(ref tok) = adv.tokens {
+                    trial_usage.add_assign(tok);
+                }
+            }
+            if let Some(reason) = cap.exceeded(trial_usage.normalized_total(), trial_usage.cost_usd)
+            {
+                cleanup.set_inner_budget_stop(reason);
+                terminal_status = TrialStatus::Error;
+                trial_error = Some(format!(
+                    "Stopped before attempt {attempt}: {} budget reached",
+                    reason.as_str()
+                ));
+                break;
+            }
+        }
 
         let coder_mode = match profile.coder.mode.as_deref() {
             Some(m) => m.to_owned(),
@@ -559,7 +1334,7 @@ async fn run_single_trial(
         };
 
         let session_id = Uuid::new_v4();
-        let checkout = match prepare_session_checkout(
+        let checkout = match prepare_session_checkout_async(
             &work_root,
             run_id,
             attempt,
@@ -567,9 +1342,12 @@ async fn run_single_trial(
             session_id,
             &opts.repo_path,
             &base_sha,
-        ) {
+            &cancel,
+        )
+        .await
+        {
             Ok(c) => {
-                spawned_cwds.insert(c.repo().to_path_buf());
+                cleanup.record_cwd(c.repo().to_path_buf());
                 c
             }
             Err(err) => {
@@ -587,7 +1365,54 @@ async fn run_single_trial(
             &recon_brief,
             &plan_brief,
             &prior_feedback,
+            profile.code_intel_mcp,
         );
+        let mut extra_env = Vec::new();
+        let mcp_guard = if profile.code_intel_mcp {
+            let Some(db_path) = opts.code_intel_db.as_deref() else {
+                terminal_status = TrialStatus::Error;
+                trial_error = Some(
+                    "profile sets `code_intel_mcp: true` without `--code-intel-db`".to_owned(),
+                );
+                break;
+            };
+            let canonical_db =
+                std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+            let code_intel_bin = std::env::current_exe()
+                .ok()
+                .filter(|p| p.file_name().is_some_and(|n| n == "order-up"))
+                .unwrap_or_else(|| PathBuf::from("order-up"));
+            let guard =
+                match CodeIntelMcpGuard::install(checkout.repo(), &canonical_db, &code_intel_bin) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        terminal_status = TrialStatus::Error;
+                        trial_error = Some(format!(
+                            "Failed to provision code-intel MCP config: {err:#}"
+                        ));
+                        break;
+                    }
+                };
+            extra_env.push(("ORDER_UP_CODE_INTEL_MCP".to_owned(), "1".to_owned()));
+            extra_env.push((
+                "ORDER_UP_CODE_INTEL_DB".to_owned(),
+                canonical_db.to_string_lossy().into_owned(),
+            ));
+            Some(guard)
+        } else {
+            if let Err(err) =
+                ensure_no_ambient_code_intel_mcp(checkout.repo(), &profile.coder.provider)
+            {
+                terminal_status = TrialStatus::Error;
+                trial_error = Some(format!(
+                    "Baseline arm rejected ambient code-intel MCP config: {err:#}"
+                ));
+                break;
+            }
+            extra_env.push(("ORDER_UP_CODE_INTEL_MCP".to_owned(), "0".to_owned()));
+            extra_env.push(("ORDER_UP_CODE_INTEL_DB".to_owned(), String::new()));
+            None
+        };
         let coding_start = Instant::now();
         let launch_res = paseo
             .launch_coder(&LaunchCoderRequest {
@@ -606,7 +1431,7 @@ async fn run_single_trial(
                 kitchen_id: None,
                 repository: None,
                 target_id: None,
-                extra_env: Vec::new(),
+                extra_env,
                 resume: None,
                 workspace_id: None,
             })
@@ -614,11 +1439,12 @@ async fn run_single_trial(
 
         let agent_id = match launch_res {
             Ok(id) => {
-                spawned_agents.insert(id);
+                cleanup.record_agent(id);
                 id
             }
             Err(err) => {
-                attempts.push(AttemptRecord {
+                drop(mcp_guard);
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms: coding_start.elapsed().as_millis(),
                     coder_tokens: None,
@@ -629,7 +1455,9 @@ async fn run_single_trial(
                     skipped_stages: vec![],
                     detail: Some(err.to_string()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::Error;
                 trial_error = Some(format!("Coder launch failed: {err}"));
                 break;
@@ -645,16 +1473,53 @@ async fn run_single_trial(
             &cancel,
         )
         .await;
+        // Remove temporary project-local MCP config files before inspecting git diffs or bundling.
+        drop(mcp_guard);
         let coding_elapsed_ms = coding_start.elapsed().as_millis();
 
-        let logs = paseo.agent_logs(agent_id, 200).await.ok();
-        let coder_tokens = collect_agent_token_usage(paseo.as_ref(), agent_id, logs.as_ref()).await;
+        // When cancelled on wall timeout, bound post-cancel log/usage queries tightly so a
+        // stalled adapter cannot exhaust the cleanup grace window before agent archival runs.
+        let (logs, coder_tokens) = if cancel.is_cancelled() {
+            let logs =
+                tokio::time::timeout(CANCELLED_TELEMETRY_TIMEOUT, paseo.agent_logs(agent_id, 200))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok);
+            let tokens = tokio::time::timeout(
+                CANCELLED_TELEMETRY_TIMEOUT,
+                collect_agent_token_usage(paseo.as_ref(), agent_id, logs.as_ref()),
+            )
+            .await
+            .ok()
+            .flatten();
+            (logs, tokens)
+        } else {
+            let logs = paseo.agent_logs(agent_id, 200).await.ok();
+            let tokens = collect_agent_token_usage(paseo.as_ref(), agent_id, logs.as_ref()).await;
+            (logs, tokens)
+        };
 
         match wait_result {
-            Ok(status) if status == "idle" => {}
+            Ok(status) if status == "idle" => {
+                // Snapshot already-measured coder usage immediately before candidate collection
+                // and verification so a grace timeout during verification preserves known tokens
+                // and USD cost in the fallback TrialRecord.
+                cleanup.record_attempt(AttemptRecord {
+                    attempt,
+                    coding_elapsed_ms,
+                    coder_tokens: coder_tokens.clone(),
+                    verification_elapsed_ms: 0,
+                    outcome: AttemptOutcome::VerifierError,
+                    head_sha: None,
+                    failed_stage: None,
+                    skipped_stages: vec![],
+                    detail: Some("Attempt interrupted before verification completed".to_owned()),
+                    advisor_intervened_before: advisor_intervened_next,
+                });
+            }
             Ok(other_status) => {
                 let msg = format!("Coder session exited with status `{other_status}`");
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -665,14 +1530,16 @@ async fn run_single_trial(
                     skipped_stages: vec![],
                     detail: Some(msg.clone()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::Error;
                 trial_error = Some(msg);
                 break;
             }
             Err(err) => {
                 let msg = err.to_string();
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -683,7 +1550,9 @@ async fn run_single_trial(
                     skipped_stages: vec![],
                     detail: Some(msg.clone()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::Error;
                 trial_error = Some(msg);
                 break;
@@ -691,7 +1560,7 @@ async fn run_single_trial(
         }
 
         if let Some(reason) = logs.as_ref().and_then(detect_needs_owner) {
-            attempts.push(AttemptRecord {
+            let rec = AttemptRecord {
                 attempt,
                 coding_elapsed_ms,
                 coder_tokens,
@@ -702,7 +1571,9 @@ async fn run_single_trial(
                 skipped_stages: vec![],
                 detail: Some(reason),
                 advisor_intervened_before: advisor_intervened_next,
-            });
+            };
+            cleanup.record_attempt(rec.clone());
+            attempts.push(rec);
             terminal_status = TrialStatus::NeedsOwner;
             break;
         }
@@ -717,6 +1588,7 @@ async fn run_single_trial(
             &inputs_dir,
             run_id,
             attempt,
+            &cancel,
         )
         .await;
         let (head_sha, changed_paths, bundle_path) = match collected {
@@ -725,11 +1597,11 @@ async fn run_single_trial(
                 changed_paths,
                 bundle_path,
             }) => {
-                staged_bundles.push(bundle_path.clone());
+                cleanup.record_bundle(bundle_path.clone());
                 (head_sha, changed_paths, bundle_path)
             }
             Ok(CandidateCollection::NoChanges) => {
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -740,12 +1612,14 @@ async fn run_single_trial(
                     skipped_stages: vec![],
                     detail: Some("Coder produced no changes on top of base commit".to_owned()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::NoChanges;
                 break;
             }
             Ok(CandidateCollection::IntegrityViolation(reason)) => {
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -756,13 +1630,15 @@ async fn run_single_trial(
                     skipped_stages: vec![],
                     detail: Some(reason),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::IntegrityViolation;
                 break;
             }
             Err(err) => {
                 let msg = format!("Failed to collect candidate commit: {err:#}");
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -773,7 +1649,9 @@ async fn run_single_trial(
                     skipped_stages: vec![],
                     detail: Some(msg.clone()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::Error;
                 trial_error = Some(msg);
                 break;
@@ -792,9 +1670,10 @@ async fn run_single_trial(
                 && advisor_calls.len() + reserve_for_retry < ap.max_calls as usize
             {
                 let adv_session = Uuid::new_v4();
-                let patch = clipped_git_diff(checkout.repo(), &base_sha, &head_sha);
+                let patch =
+                    clipped_git_diff_async(checkout.repo(), &base_sha, &head_sha, &cancel).await;
                 let packet = build_pre_done_packet(task, &changed_paths, &patch);
-                if let Ok(adv_checkout) = prepare_session_checkout(
+                if let Ok(adv_checkout) = prepare_session_checkout_async(
                     &work_root,
                     run_id,
                     attempt,
@@ -802,8 +1681,11 @@ async fn run_single_trial(
                     adv_session,
                     checkout.repo(),
                     &head_sha,
-                ) {
-                    spawned_cwds.insert(adv_checkout.repo().to_path_buf());
+                    &cancel,
+                )
+                .await
+                {
+                    cleanup.record_cwd(adv_checkout.repo().to_path_buf());
                     let (call_rec, advice_opt, agent_opt) = run_advisor_turn(
                         run_id,
                         adv_session,
@@ -818,9 +1700,10 @@ async fn run_single_trial(
                     )
                     .await;
                     if let Some(id) = agent_opt {
-                        spawned_agents.insert(id);
+                        cleanup.record_agent(id);
                     }
                     pre_done_notes = advice_opt;
+                    cleanup.record_advisor(call_rec.clone());
                     advisor_calls.push(call_rec);
                 }
             }
@@ -834,7 +1717,7 @@ async fn run_single_trial(
                     "Unsupported benchmark verifier_phase `{}`",
                     suite.spec.defaults.verifier_phase
                 );
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -845,7 +1728,9 @@ async fn run_single_trial(
                     skipped_stages: vec![],
                     detail: Some(msg.clone()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::Error;
                 trial_error = Some(msg);
                 break;
@@ -857,7 +1742,7 @@ async fn run_single_trial(
                 Ok(pair) => pair,
                 Err(err) => {
                     let msg = format!("Failed to resolve verifier stages: {err:#}");
-                    attempts.push(AttemptRecord {
+                    let rec = AttemptRecord {
                         attempt,
                         coding_elapsed_ms,
                         coder_tokens,
@@ -868,7 +1753,9 @@ async fn run_single_trial(
                         skipped_stages: vec![],
                         detail: Some(msg.clone()),
                         advisor_intervened_before: advisor_intervened_next,
-                    });
+                    };
+                    cleanup.record_attempt(rec.clone());
+                    attempts.push(rec);
                     terminal_status = TrialStatus::Error;
                     trial_error = Some(msg);
                     break;
@@ -927,7 +1814,7 @@ async fn run_single_trial(
                     .map(|e| e.skipped_stages)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(skipped_stages);
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -938,7 +1825,9 @@ async fn run_single_trial(
                     skipped_stages: effective_skipped,
                     detail: None,
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 verified_candidate = Some((attempt, head_sha, checkout));
                 terminal_status = TrialStatus::Passed;
                 break;
@@ -950,7 +1839,7 @@ async fn run_single_trial(
                     .unwrap_or_else(|| "verification".to_owned());
                 let clipped_tail: String =
                     ev.tail.chars().take(MAX_DIAGNOSTIC_TAIL_CHARS).collect();
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -965,12 +1854,16 @@ async fn run_single_trial(
                     },
                     detail: Some(clipped_tail.clone()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::FailedVerification;
 
                 if attempt < max_attempts {
                     advisor_intervened_next = false;
-                    let patch = clipped_git_diff(checkout.repo(), &base_sha, &head_sha);
+                    let patch =
+                        clipped_git_diff_async(checkout.repo(), &base_sha, &head_sha, &cancel)
+                            .await;
                     let mut feedback = format!(
                         "Prior attempt {attempt} failed verification stage `{stage_name}`.\nDiagnostic tail:\n{clipped_tail}\n"
                     );
@@ -995,7 +1888,7 @@ async fn run_single_trial(
                                 &clipped_tail,
                                 &patch,
                             );
-                            if let Ok(adv_checkout) = prepare_session_checkout(
+                            if let Ok(adv_checkout) = prepare_session_checkout_async(
                                 &work_root,
                                 run_id,
                                 attempt,
@@ -1003,8 +1896,11 @@ async fn run_single_trial(
                                 adv_session,
                                 checkout.repo(),
                                 &head_sha,
-                            ) {
-                                spawned_cwds.insert(adv_checkout.repo().to_path_buf());
+                                &cancel,
+                            )
+                            .await
+                            {
+                                cleanup.record_cwd(adv_checkout.repo().to_path_buf());
                                 let (call_rec, advice_opt, agent_opt) = run_advisor_turn(
                                     run_id,
                                     adv_session,
@@ -1019,13 +1915,14 @@ async fn run_single_trial(
                                 )
                                 .await;
                                 if let Some(id) = agent_opt {
-                                    spawned_agents.insert(id);
+                                    cleanup.record_agent(id);
                                 }
                                 if let Some(advice) = advice_opt {
                                     feedback.push_str("\nAdvisor diagnosis & course correction:\n");
                                     feedback.push_str(&advice);
                                     advisor_intervened_next = true;
                                 }
+                                cleanup.record_advisor(call_rec.clone());
                                 advisor_calls.push(call_rec);
                             }
                         }
@@ -1035,7 +1932,7 @@ async fn run_single_trial(
             }
             Err(err) => {
                 let msg = format!("Verifier error: {err}");
-                attempts.push(AttemptRecord {
+                let rec = AttemptRecord {
                     attempt,
                     coding_elapsed_ms,
                     coder_tokens,
@@ -1046,7 +1943,9 @@ async fn run_single_trial(
                     skipped_stages,
                     detail: Some(msg.clone()),
                     advisor_intervened_before: advisor_intervened_next,
-                });
+                };
+                cleanup.record_attempt(rec.clone());
+                attempts.push(rec);
                 terminal_status = TrialStatus::Error;
                 trial_error = Some(msg);
                 break;
@@ -1065,7 +1964,7 @@ async fn run_single_trial(
     if let Some((verified_attempt, ref head_sha, ref coder_checkout)) = verified_candidate {
         if effective_review_mode != ReviewMode::None {
             let review_session = Uuid::new_v4();
-            let review_checkout = prepare_session_checkout(
+            let review_checkout = prepare_session_checkout_async(
                 &work_root,
                 run_id,
                 verified_attempt,
@@ -1073,10 +1972,12 @@ async fn run_single_trial(
                 review_session,
                 coder_checkout.repo(),
                 head_sha,
-            );
+                &cancel,
+            )
+            .await;
             match review_checkout {
                 Ok(rev_co) => {
-                    spawned_cwds.insert(rev_co.repo().to_path_buf());
+                    cleanup.record_cwd(rev_co.repo().to_path_buf());
                     match run_benchmark_review(
                         run_id,
                         review_session,
@@ -1094,11 +1995,12 @@ async fn run_single_trial(
                     {
                         Ok((summary, rev_agent_id)) => {
                             if let Some(id) = rev_agent_id {
-                                spawned_agents.insert(id);
+                                cleanup.record_agent(id);
                             }
                             if summary.decision != "pass" {
                                 terminal_status = TrialStatus::VerifiedReviewHeld;
                             }
+                            cleanup.record_review(summary.clone());
                             review_summary = Some(summary);
                         }
                         Err(err) => {
@@ -1118,7 +2020,7 @@ async fn run_single_trial(
         if terminal_status != TrialStatus::Error {
             if let Some(ref judge_tier) = suite.spec.defaults.judge {
                 let judge_session = Uuid::new_v4();
-                let judge_checkout = prepare_session_checkout(
+                let judge_checkout = prepare_session_checkout_async(
                     &work_root,
                     run_id,
                     verified_attempt,
@@ -1126,10 +2028,12 @@ async fn run_single_trial(
                     judge_session,
                     coder_checkout.repo(),
                     head_sha,
-                );
+                    &cancel,
+                )
+                .await;
                 match judge_checkout {
                     Ok(judge_co) => {
-                        spawned_cwds.insert(judge_co.repo().to_path_buf());
+                        cleanup.record_cwd(judge_co.repo().to_path_buf());
                         match run_rubric_judge_turn(
                             run_id,
                             judge_session,
@@ -1146,7 +2050,7 @@ async fn run_single_trial(
                         {
                             Ok((summary, judge_agent_id)) => {
                                 if let Some(id) = judge_agent_id {
-                                    spawned_agents.insert(id);
+                                    cleanup.record_agent(id);
                                 }
                                 if let Some(min_score) = suite.spec.defaults.min_correctness_score {
                                     if summary.correctness_score < min_score
@@ -1155,6 +2059,7 @@ async fn run_single_trial(
                                         terminal_status = TrialStatus::VerifiedJudgeFailed;
                                     }
                                 }
+                                cleanup.record_judge(summary.clone());
                                 judge_summary = Some(summary);
                             }
                             Err(err) => {
@@ -1172,50 +2077,8 @@ async fn run_single_trial(
         }
     }
 
-    // Clean up staged candidate bundles and spawned Paseo sessions.
-    for bundle in staged_bundles {
-        if let Err(err) = std::fs::remove_file(&bundle) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                cleanup_errors.push(format!("remove bundle {}: {err}", bundle.display()));
-            }
-        }
-    }
-    // Stop any orphaned sessions launched under `run_id` (including timed-out turns)
-    // and archive all known spawned agents, workspaces, and ephemeral projects.
-    if let Ok(stopped) = paseo.stop_run(run_id).await {
-        spawned_agents.extend(
-            stopped
-                .into_iter()
-                .filter_map(|raw| Uuid::parse_str(raw.trim()).ok()),
-        );
-    }
-    for id in spawned_agents {
-        let _ = paseo.stop_agent(id).await;
-        if let Err(err) = paseo.archive_agent(id).await {
-            cleanup_errors.push(format!("archive {id}: {err}"));
-        }
-    }
-    let mut workspace_ids: BTreeSet<String> = BTreeSet::new();
-    let mut project_ids: BTreeSet<String> = BTreeSet::new();
-    for cwd in &spawned_cwds {
-        if let Ok(ws_ids) = paseo.workspaces_for_cwd(cwd).await {
-            workspace_ids.extend(ws_ids);
-        }
-        if let Ok(proj_ids) = paseo.projects_for_cwd(cwd).await {
-            project_ids.extend(proj_ids);
-        }
-    }
-    for ws in workspace_ids {
-        if let Err(err) = paseo.archive_workspace(&ws).await {
-            cleanup_errors.push(format!("archive workspace {ws}: {err}"));
-        }
-    }
-    for proj in project_ids {
-        if let Err(err) = paseo.delete_project(&proj).await {
-            cleanup_errors.push(format!("delete project {proj}: {err}"));
-        }
-    }
-
+    // Resource cleanup runs once in `run_suite_budgeted_with_grace` outside the timed trial
+    // future so a grace timeout can never interrupt active cleanup RPCs.
     TrialRecord {
         task: task.slug.clone(),
         profile: profile.id.clone(),
@@ -2003,10 +2866,12 @@ async fn collect_candidate_commit(
     inputs_dir: &Path,
     run_id: Uuid,
     attempt: u8,
+    cancel: &CancellationToken,
 ) -> Result<CandidateCollection> {
-    // Stage any working-tree edits on top of current HEAD (preserving any direct commits
-    // made by the coder so post-commit range checks always inspect the full `base..HEAD`).
-    git_sync(repo, &["add", "--all"])?;
+    // Stage any working-tree edits on top of current HEAD using cancellable async Git
+    // (preserving any direct commits made by the coder so post-commit range checks always
+    // inspect the full `base..HEAD`).
+    git_async(repo, &["add", "--all"], cancel).await?;
     let staged = diff_cached_raw_entries(cmd_runner, repo).await?;
     if !staged.is_empty() {
         let protected = protected_diff_entries_for_task(&staged, None);
@@ -2021,9 +2886,9 @@ async fn collect_candidate_commit(
                 "Secret scan rejected candidate: {err:#}"
             )));
         }
-        let current_head = git_sync(repo, &["rev-parse", "HEAD"])?;
-        let tree = git_sync(repo, &["write-tree"])?;
-        let new_head = git_sync(
+        let current_head = git_async(repo, &["rev-parse", "HEAD"], cancel).await?;
+        let tree = git_async(repo, &["write-tree"], cancel).await?;
+        let new_head = git_async(
             repo,
             &[
                 "commit-tree",
@@ -2033,11 +2898,13 @@ async fn collect_candidate_commit(
                 "-m",
                 "Order Up benchmark candidate",
             ],
-        )?;
-        git_sync(repo, &["update-ref", "HEAD", &new_head])?;
+            cancel,
+        )
+        .await?;
+        git_async(repo, &["update-ref", "HEAD", &new_head], cancel).await?;
     }
 
-    let head_sha = git_sync(repo, &["rev-parse", "HEAD"])?;
+    let head_sha = git_async(repo, &["rev-parse", "HEAD"], cancel).await?;
     if head_sha == base_sha {
         return Ok(CandidateCollection::NoChanges);
     }
@@ -2080,18 +2947,997 @@ async fn collect_candidate_commit(
     })
 }
 
+fn token_basename_lower(token: &str) -> Option<String> {
+    Path::new(token)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let trimmed = token.trim();
+    if let Some((key, _)) = trimmed.split_once('=') {
+        !key.is_empty()
+            && !key.as_bytes()[0].is_ascii_digit()
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    } else {
+        false
+    }
+}
+
+fn is_shell_binary(basename: &str) -> bool {
+    matches!(
+        basename,
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ash" | "ksh" | "sh.exe" | "bash.exe"
+    )
+}
+
+fn is_shell_eval_flag(token: &str) -> bool {
+    token == "-c"
+        || token == "--command"
+        || (token.starts_with('-')
+            && !token.starts_with("--")
+            && token.len() <= 5
+            && token.bytes().skip(1).any(|b| b == b'c'))
+}
+
+#[derive(Clone, Debug)]
+struct CmdToken {
+    text: String,
+    /// True when this token contained an unescaped runtime variable/command expansion
+    /// (`${VAR}` in `env -S`, or `$VAR`/`$(...)`/`` `...` `` in a shell script).
+    dynamic: bool,
+}
+
+fn split_shell_script_tokens(script: &str) -> Vec<CmdToken> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut dynamic = false;
+    let mut quote: Option<char> = None;
+    let mut chars = script.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    if q == '"' && (ch == '$' || ch == '`') {
+                        dynamic = true;
+                    }
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(CmdToken {
+                            text: std::mem::take(&mut cur),
+                            dynamic,
+                        });
+                        dynamic = false;
+                    }
+                }
+                ';' | '|' | '&' => {
+                    if !cur.is_empty() {
+                        out.push(CmdToken {
+                            text: std::mem::take(&mut cur),
+                            dynamic,
+                        });
+                        dynamic = false;
+                    }
+                    out.push(CmdToken {
+                        text: ch.to_string(),
+                        dynamic: false,
+                    });
+                }
+                '$' | '`' => {
+                    dynamic = true;
+                    cur.push(ch);
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        out.push(CmdToken { text: cur, dynamic });
+    }
+    out
+}
+
+/// Splits an `env -S` argument string into literal argv tokens following GNU Coreutils
+/// `env -S` rules (whitespace, quotes, unquoted `\_` argument separator, `\c` stop,
+/// `#` comment, `${VAR}` dynamic expansion tracking, without treating `;`, `|`, or `&`
+/// as shell operators).
+fn split_env_s_tokens(raw: &str) -> Vec<CmdToken> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut dynamic = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    match chars.next() {
+                        Some('_') => cur.push(' '),
+                        Some('t') => cur.push('\t'),
+                        Some('n') => cur.push('\n'),
+                        Some('r') => cur.push('\r'),
+                        Some('c') => break,
+                        Some(next) => cur.push(next),
+                        None => break,
+                    }
+                } else {
+                    if q == '"' && ch == '$' && chars.peek() == Some(&'{') {
+                        dynamic = true;
+                    }
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '#' if cur.is_empty() => break,
+                '\\' => match chars.next() {
+                    // GNU `env -S`: unquoted `\_` acts as an argument separator (space).
+                    Some('_') => {
+                        if !cur.is_empty() {
+                            out.push(CmdToken {
+                                text: std::mem::take(&mut cur),
+                                dynamic,
+                            });
+                            dynamic = false;
+                        }
+                    }
+                    Some('c') => break,
+                    Some('t') => cur.push('\t'),
+                    Some('n') => cur.push('\n'),
+                    Some('r') => cur.push('\r'),
+                    Some(next) => cur.push(next),
+                    None => break,
+                },
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(CmdToken {
+                            text: std::mem::take(&mut cur),
+                            dynamic,
+                        });
+                        dynamic = false;
+                    }
+                }
+                '$' if chars.peek() == Some(&'{') => {
+                    dynamic = true;
+                    cur.push(ch);
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        out.push(CmdToken { text: cur, dynamic });
+    }
+    out
+}
+
+/// Evaluates one literal argv command (no shell separator splitting) starting strictly at
+/// executable position. Unwraps known command wrappers (including operands like `timeout 30`,
+/// `sudo -u user`, `env -u VAR`, `env -S ...`, `nice -n 5`, `direnv exec dir`, and shell `-c`
+/// scripts) and checks ONLY the resolved executable (never positional path arguments to
+/// unrelated servers such as `mcp-fs ; /workspace/order-up-code-intel`).
+///
+/// Fails closed (returns `true`) if an unescaped runtime variable/command expansion appears
+/// in executable position (or `order-up` subcommand position), because the effective target
+/// executable cannot be statically ruled out.
+fn command_segment_invokes_code_intel(tokens: &[CmdToken], depth: usize) -> bool {
+    if depth > 4 {
+        // Excessively nested wrappers are indeterminate -> fail closed.
+        return true;
+    }
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok_entry = &tokens[idx];
+        let tok = tok_entry.text.trim();
+        if tok.is_empty() || is_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        // Dynamic expansion in executable position (e.g. `env -S "${ORDER_UP_BIN}\_code-intel"`
+        // or `sh -c '$BIN code-intel serve'`) is indeterminate -> fail closed.
+        if tok_entry.dynamic {
+            return true;
+        }
+        let Some(base) = token_basename_lower(tok) else {
+            return false;
+        };
+
+        // Direct code-intel executable at command position.
+        if matches!(
+            base.as_str(),
+            "order-up-code-intel" | "order-up-code-intel.exe" | "code-intel" | "code-intel.exe"
+        ) {
+            return true;
+        }
+
+        // `order-up [flags...] code-intel ...` at command position.
+        if matches!(base.as_str(), "order-up" | "order-up.exe") {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let arg_entry = &tokens[j];
+                let arg = arg_entry.text.trim();
+                if arg.is_empty() || arg.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                return arg_entry.dynamic || arg.eq_ignore_ascii_case("code-intel");
+            }
+            return false;
+        }
+
+        // Shell wrapper (`sh -c '...'`, `bash -lc '...'`, `bash --command='...'`, etc.).
+        if is_shell_binary(&base) {
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                let arg = tokens[j].text.trim();
+                if arg == "--" {
+                    break;
+                }
+                if let Some(script) = arg.strip_prefix("--command=") {
+                    if tokens[j].dynamic {
+                        return true;
+                    }
+                    let parsed = split_shell_script_tokens(script);
+                    return tokens_invoke_code_intel(&parsed, depth + 1);
+                }
+                if is_shell_eval_flag(arg) {
+                    if let Some(script) = tokens.get(j + 1) {
+                        if script.dynamic {
+                            return true;
+                        }
+                        let parsed = split_shell_script_tokens(&script.text);
+                        return tokens_invoke_code_intel(&parsed, depth + 1);
+                    }
+                    return false;
+                }
+                if !arg.starts_with('-') {
+                    break;
+                }
+                j += 1;
+            }
+            return false;
+        }
+
+        // Known command-prefix wrappers: advance past wrapper flags + wrapper-owned operands.
+        match base.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.trim();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    // Attached `--split-string=<VAL>` or `-S<VAL>` form.
+                    if let Some(split_arg) = arg
+                        .strip_prefix("--split-string=")
+                        .or_else(|| arg.strip_prefix("-S").filter(|rest| !rest.is_empty()))
+                    {
+                        if tokens[idx].dynamic {
+                            return true;
+                        }
+                        let mut combined = split_env_s_tokens(split_arg);
+                        combined.extend_from_slice(&tokens[(idx + 1)..]);
+                        return command_segment_invokes_code_intel(&combined, depth + 1);
+                    }
+                    if matches!(
+                        arg,
+                        "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+                    ) {
+                        if arg == "-S" || arg == "--split-string" {
+                            if let Some(split_arg) = tokens.get(idx + 1) {
+                                if split_arg.dynamic {
+                                    return true;
+                                }
+                                let mut combined = split_env_s_tokens(&split_arg.text);
+                                combined.extend_from_slice(&tokens[(idx + 2)..]);
+                                return command_segment_invokes_code_intel(&combined, depth + 1);
+                            }
+                            return false;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') || is_env_assignment(arg) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.trim();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-k" | "-s" | "--kill-after" | "--signal") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                // Consume the single required DURATION positional operand (e.g. `30`, `30s`).
+                if idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.trim();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-n" | "--adjustment") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.trim();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "sudo" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.trim();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "-u" | "-g" | "-C" | "-D" | "-r" | "-t" | "-p" | "-h" | "-U"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') || is_env_assignment(arg) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "exec" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.trim();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-a" {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "nohup" | "command" | "time" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].text.trim();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "direnv" if tokens.get(idx + 1).is_some_and(|s| s.text.trim() == "exec") => {
+                idx += 3;
+            }
+            "nix" => {
+                let mut j = idx + 1;
+                let mut found = None;
+                while j < tokens.len() {
+                    let arg = tokens[j].text.trim();
+                    if matches!(arg, "-c" | "--command" | "--") {
+                        found = Some(j + 1);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(next_idx) = found {
+                    idx = next_idx;
+                } else {
+                    return false;
+                }
+            }
+            "nix-shell" => {
+                let mut j = idx + 1;
+                while j < tokens.len() {
+                    let arg = tokens[j].text.trim();
+                    if let Some(script) = arg
+                        .strip_prefix("--run=")
+                        .or_else(|| arg.strip_prefix("--command="))
+                    {
+                        if tokens[j].dynamic {
+                            return true;
+                        }
+                        let parsed = split_shell_script_tokens(script);
+                        return tokens_invoke_code_intel(&parsed, depth + 1);
+                    }
+                    if matches!(arg, "--run" | "--command") {
+                        if let Some(script) = tokens.get(j + 1) {
+                            if script.dynamic {
+                                return true;
+                            }
+                            let parsed = split_shell_script_tokens(&script.text);
+                            return tokens_invoke_code_intel(&parsed, depth + 1);
+                        }
+                        return false;
+                    }
+                    j += 1;
+                }
+                return false;
+            }
+            // Any other executable (e.g. `mcp-fs`): never inspect its positional path arguments.
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn tokens_invoke_code_intel(tokens: &[CmdToken], depth: usize) -> bool {
+    if depth > 4 {
+        return true;
+    }
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    for (idx, raw) in tokens.iter().enumerate() {
+        let tok = raw.text.trim();
+        if !raw.dynamic && matches!(tok, ";" | "|" | "&" | "&&" | "||") {
+            if command_segment_invokes_code_intel(&tokens[start..idx], depth) {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    command_segment_invokes_code_intel(&tokens[start..], depth)
+}
+
+fn is_code_intel_mcp_entry(name: &str, command: Option<&str>, args: &[String]) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    if matches!(
+        lower_name.as_str(),
+        "order-up-code-intel" | "order_up_code_intel" | "code-intel" | "code_intel"
+    ) {
+        return true;
+    }
+    let mut tokens: Vec<CmdToken> = Vec::with_capacity(args.len() + 1);
+    if let Some(cmd) = command {
+        tokens.push(CmdToken {
+            text: cmd.to_owned(),
+            dynamic: false,
+        });
+    }
+    for arg in args {
+        tokens.push(CmdToken {
+            text: arg.clone(),
+            dynamic: false,
+        });
+    }
+    // Literal `execve` argv is never split on shell operators (`;`, `|`, `&`);
+    // shell segmentation happens strictly inside `sh -c` / `nix-shell --run` scripts.
+    command_segment_invokes_code_intel(&tokens, 0)
+}
+
+fn check_mcp_json_no_code_intel(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "baseline config contains non-regular or symlinked {}",
+            path.display()
+        );
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read baseline {}", path.display()))?;
+        let doc: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parse baseline {}", path.display()))?;
+        if let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) {
+            for (name, cfg) in servers {
+                let cmd = cfg.get("command").and_then(Value::as_str);
+                let args: Vec<String> = cfg
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ensure!(
+                    !is_code_intel_mcp_entry(name, cmd, &args),
+                    "baseline environment already configures code-intel MCP server `{name}` in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_codex_toml_no_code_intel(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "baseline config contains non-regular or symlinked {}",
+            path.display()
+        );
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read baseline {}", path.display()))?;
+        let doc: toml::Value =
+            toml::from_str(&raw).with_context(|| format!("parse baseline {}", path.display()))?;
+        if let Some(servers) = doc.get("mcp_servers").and_then(toml::Value::as_table) {
+            for (name, cfg) in servers {
+                let cmd = cfg.get("command").and_then(toml::Value::as_str);
+                let args: Vec<String> = cfg
+                    .get("args")
+                    .and_then(toml::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ensure!(
+                    !is_code_intel_mcp_entry(name, cmd, &args),
+                    "baseline environment already configures code-intel MCP server `{name}` in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed if a baseline (`code_intel_mcp: false`) trial would inherit a code-intel MCP
+/// server from the active coder provider's checkout-local or user-level MCP configuration
+/// (`.mcp.json`, `$HOME/.claude.json`, `$CLAUDE_CONFIG_DIR` for Claude; `.codex/config.toml`,
+/// `$CODEX_HOME/config.toml` for Codex; both for unknown providers).
+fn ensure_no_ambient_code_intel_mcp(repo_dir: &Path, coder_provider: &str) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".claude")));
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+    ensure_no_ambient_code_intel_mcp_with_homes(
+        repo_dir,
+        coder_provider,
+        home.as_deref(),
+        claude_dir.as_deref(),
+        codex_home.as_deref(),
+    )
+}
+
+fn ensure_no_ambient_code_intel_mcp_with_homes(
+    repo_dir: &Path,
+    coder_provider: &str,
+    home: Option<&Path>,
+    claude_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+) -> Result<()> {
+    let raw = coder_provider.trim().to_ascii_lowercase();
+    let base = raw
+        .strip_prefix("kitchen-")
+        .or_else(|| raw.strip_prefix("factory-"))
+        .or_else(|| raw.strip_prefix("shipyard-"))
+        .unwrap_or(&raw);
+    let (check_claude, check_codex) = match base {
+        "claude" | "anthropic" => (true, false),
+        "codex" | "openai" => (false, true),
+        _ => (true, true),
+    };
+
+    if check_claude {
+        check_mcp_json_no_code_intel(&repo_dir.join(".mcp.json"))?;
+        if let Some(h) = home {
+            check_mcp_json_no_code_intel(&h.join(".claude.json"))?;
+        }
+        if let Some(c) = claude_dir {
+            check_mcp_json_no_code_intel(&c.join(".claude.json"))?;
+            check_mcp_json_no_code_intel(&c.join("settings.json"))?;
+        }
+    }
+    if check_codex {
+        check_codex_toml_no_code_intel(&repo_dir.join(".codex/config.toml"))?;
+        if let Some(cx) = codex_home {
+            check_codex_toml_no_code_intel(&cx.join("config.toml"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+/// RAII guard that provisions project-local MCP config files (`.mcp.json` for Claude Code
+/// and `.codex/config.toml` for Codex) pointing to `order-up code-intel serve --db <DB> --repo-root <CWD>`,
+/// hides them via `.git/info/exclude`, and removes them cleanly on drop before diffing/bundling.
+///
+/// Rejects symlinked parent directories or pre-existing/dangling targets, creates files
+/// exclusively (`create_new(true)` + Unix `O_NOFOLLOW`), retains the open `.git/info/exclude`
+/// file descriptor so restoration never reopens by pathname or follows symlinks created during
+/// the session, and builds state incrementally so partial installation failures roll back cleanly.
+struct CodeIntelMcpGuard {
+    repo_dir: PathBuf,
+    git_dir: PathBuf,
+    git_info_dir: PathBuf,
+    mcp_json: PathBuf,
+    mcp_json_id: Option<(u64, u64)>,
+    codex_config: PathBuf,
+    codex_config_id: Option<(u64, u64)>,
+    codex_dir: PathBuf,
+    exclude_path: PathBuf,
+    exclude_file: Option<std::fs::File>,
+    exclude_id: Option<(u64, u64)>,
+    prior_exclude: Option<String>,
+    wrote_exclude: bool,
+    wrote_mcp_json: bool,
+    created_codex_dir: bool,
+    wrote_codex_config: bool,
+}
+
+fn reject_symlink_if_present(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "refusing to follow symlink in session checkout: {}",
+                path.display()
+            );
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("lstat {}", path.display())),
+    }
+}
+
+fn create_exclusive_nofollow(path: &Path) -> Result<(std::fs::File, (u64, u64))> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("create exclusive {}", path.display()))?;
+    let id = file_identity(
+        &file
+            .metadata()
+            .with_context(|| format!("fstat {}", path.display()))?,
+    );
+    Ok((file, id))
+}
+
+fn same_regular_file_unfollowed(path: &Path, expected_id: Option<(u64, u64)>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        expected_id.is_some_and(|id| file_identity(&meta) == id)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_id;
+        true
+    }
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+impl CodeIntelMcpGuard {
+    fn install(repo_dir: &Path, db_path: &Path, order_up_bin: &Path) -> Result<Self> {
+        let git_dir = repo_dir.join(".git");
+        let git_info_dir = git_dir.join("info");
+        let exclude_path = git_info_dir.join("exclude");
+        let mcp_json = repo_dir.join(".mcp.json");
+        let codex_dir = repo_dir.join(".codex");
+        let codex_config = codex_dir.join("config.toml");
+
+        // Reject symlinked parents or pre-existing (including dangling-symlink) target files
+        // before mutating anything inside the session checkout.
+        let _ = reject_symlink_if_present(repo_dir)?;
+        if let Some(meta) = reject_symlink_if_present(&git_dir)? {
+            ensure!(
+                meta.is_dir(),
+                "expected `.git` directory in session checkout: {}",
+                git_dir.display()
+            );
+        }
+        if let Some(meta) = reject_symlink_if_present(&git_info_dir)? {
+            ensure!(
+                meta.is_dir(),
+                "expected `.git/info` directory in session checkout: {}",
+                git_info_dir.display()
+            );
+        }
+        let exclude_existed = reject_symlink_if_present(&exclude_path)?.is_some();
+        ensure!(
+            std::fs::symlink_metadata(&mcp_json).is_err(),
+            "refusing to overwrite existing {} in session checkout",
+            mcp_json.display()
+        );
+        if let Some(meta) = reject_symlink_if_present(&codex_dir)? {
+            ensure!(
+                meta.is_dir(),
+                "refusing to provision MCP config under non-directory {}",
+                codex_dir.display()
+            );
+            ensure!(
+                std::fs::symlink_metadata(&codex_config).is_err(),
+                "refusing to overwrite existing {} in session checkout",
+                codex_config.display()
+            );
+        }
+
+        let mut guard = Self {
+            repo_dir: repo_dir.to_path_buf(),
+            git_dir: git_dir.clone(),
+            git_info_dir: git_info_dir.clone(),
+            mcp_json,
+            mcp_json_id: None,
+            codex_config,
+            codex_config_id: None,
+            codex_dir,
+            exclude_path,
+            exclude_file: None,
+            exclude_id: None,
+            prior_exclude: None,
+            wrote_exclude: false,
+            wrote_mcp_json: false,
+            created_codex_dir: false,
+            wrote_codex_config: false,
+        };
+
+        if !git_info_dir.exists() {
+            std::fs::create_dir_all(&git_info_dir)?;
+            let _ = reject_symlink_if_present(&git_info_dir)?;
+        }
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts
+                .open(&guard.exclude_path)
+                .with_context(|| format!("open {}", guard.exclude_path.display()))?;
+            let meta = f
+                .metadata()
+                .with_context(|| format!("fstat {}", guard.exclude_path.display()))?;
+            ensure!(
+                meta.is_file(),
+                "refusing to edit non-regular {}",
+                guard.exclude_path.display()
+            );
+            let mut prior = String::new();
+            f.read_to_string(&mut prior)
+                .with_context(|| format!("read {}", guard.exclude_path.display()))?;
+            // Register the opened handle and prior contents BEFORE the first fallible
+            // truncation/write so `Drop` restores the original file even on partial write failure.
+            guard.prior_exclude = exclude_existed.then_some(prior.clone());
+            guard.exclude_id = Some(file_identity(&meta));
+            guard.exclude_file = Some(f);
+            guard.wrote_exclude = true;
+
+            let mut updated_exclude = prior;
+            if !updated_exclude.is_empty() && !updated_exclude.ends_with('\n') {
+                updated_exclude.push('\n');
+            }
+            updated_exclude.push_str("/.mcp.json\n/.codex/config.toml\n");
+            let f = guard
+                .exclude_file
+                .as_mut()
+                .expect("exclude_file registered");
+            f.seek(SeekFrom::Start(0))?;
+            f.set_len(0)?;
+            f.write_all(updated_exclude.as_bytes())
+                .with_context(|| format!("write {}", guard.exclude_path.display()))?;
+            f.flush()?;
+        }
+
+        let bin_str = order_up_bin.to_string_lossy().into_owned();
+        let db_str = db_path.to_string_lossy().into_owned();
+        let repo_str = repo_dir.to_string_lossy().into_owned();
+        let args = [
+            "code-intel".to_owned(),
+            "serve".to_owned(),
+            "--db".to_owned(),
+            db_str,
+            "--repo-root".to_owned(),
+            repo_str,
+        ];
+
+        let mcp_payload = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "order-up-code-intel": {
+                    "command": bin_str,
+                    "args": args,
+                }
+            }
+        }))?;
+        {
+            use std::io::Write;
+            let (mut f, id) = create_exclusive_nofollow(&guard.mcp_json)?;
+            guard.mcp_json_id = Some(id);
+            guard.wrote_mcp_json = true;
+            f.write_all(format!("{mcp_payload}\n").as_bytes())
+                .with_context(|| format!("write {}", guard.mcp_json.display()))?;
+        }
+
+        if reject_symlink_if_present(&guard.codex_dir)?.is_none() {
+            std::fs::create_dir(&guard.codex_dir)
+                .with_context(|| format!("create {}", guard.codex_dir.display()))?;
+            guard.created_codex_dir = true;
+        }
+        let codex_toml = format!(
+            "[mcp_servers.order_up_code_intel]\ncommand = {}\nargs = [{}]\n",
+            serde_json::to_string(&bin_str)?,
+            args.iter()
+                .map(serde_json::to_string)
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .join(", ")
+        );
+        {
+            use std::io::Write;
+            let (mut f, id) = create_exclusive_nofollow(&guard.codex_config)?;
+            guard.codex_config_id = Some(id);
+            guard.wrote_codex_config = true;
+            f.write_all(codex_toml.as_bytes())
+                .with_context(|| format!("write {}", guard.codex_config.display()))?;
+        }
+
+        Ok(guard)
+    }
+}
+
+impl Drop for CodeIntelMcpGuard {
+    fn drop(&mut self) {
+        if self.wrote_mcp_json
+            && is_non_symlink_dir(&self.repo_dir)
+            && same_regular_file_unfollowed(&self.mcp_json, self.mcp_json_id)
+        {
+            let _ = std::fs::remove_file(&self.mcp_json);
+        }
+        if self.wrote_codex_config
+            && is_non_symlink_dir(&self.repo_dir)
+            && is_non_symlink_dir(&self.codex_dir)
+            && same_regular_file_unfollowed(&self.codex_config, self.codex_config_id)
+        {
+            let _ = std::fs::remove_file(&self.codex_config);
+        }
+        if self.created_codex_dir
+            && is_non_symlink_dir(&self.repo_dir)
+            && is_non_symlink_dir(&self.codex_dir)
+        {
+            let _ = std::fs::remove_dir(&self.codex_dir);
+        }
+        if self.wrote_exclude {
+            use std::io::{Seek, SeekFrom, Write};
+            // Always restore or truncate through the pinned original file handle so
+            // teardown can never follow a symlink created during the coder session.
+            if let Some(ref mut f) = self.exclude_file {
+                let _ = f.seek(SeekFrom::Start(0));
+                let _ = f.set_len(0);
+                if let Some(ref orig) = self.prior_exclude {
+                    let _ = f.write_all(orig.as_bytes());
+                }
+                let _ = f.flush();
+            }
+            if self.prior_exclude.is_none()
+                && is_non_symlink_dir(&self.repo_dir)
+                && is_non_symlink_dir(&self.git_dir)
+                && is_non_symlink_dir(&self.git_info_dir)
+                && same_regular_file_unfollowed(&self.exclude_path, self.exclude_id)
+            {
+                let _ = std::fs::remove_file(&self.exclude_path);
+            }
+        }
+    }
+}
+
 fn build_benchmark_coder_prompt(
     template: &str,
     task: &TaskSpec,
     recon_brief: &str,
     plan_brief: &str,
     prior_feedback: &str,
+    code_intel_mcp: bool,
 ) -> String {
     let mut discussion_parts = Vec::new();
     discussion_parts.push(format!(
         "Success criteria:\n{}",
         format_criteria(&task.success_criteria)
     ));
+    if code_intel_mcp {
+        discussion_parts.push(
+            "Code intelligence tooling (`order-up code-intel` MCP) is enabled for this trial. \
+             Prefer exact symbol lookup (`search_symbols`, `get_symbol`, `find_edges`, `list_package_api`) \
+             over brute-force file scanning when checking signatures, trait impls, and callers."
+                .to_owned(),
+        );
+    }
     if !recon_brief.trim().is_empty() {
         discussion_parts.push(format!("Recon brief (read-only repo map):\n{recon_brief}"));
     }
@@ -2377,6 +4223,76 @@ impl Drop for SessionCheckout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn prepare_session_checkout_async(
+    work_root: &Path,
+    run_id: Uuid,
+    attempt: u8,
+    role: &str,
+    session_id: Uuid,
+    source_repo: &Path,
+    base_sha: &str,
+    cancel: &CancellationToken,
+) -> Result<SessionCheckout> {
+    ensure!(
+        matches!(attempt, 1..=3) && matches!(role, "implement" | "review" | "second-review"),
+        "Invalid session checkout identity: attempt={attempt}, role={role}"
+    );
+    let session_dir = work_root
+        .join(run_id.hyphenated().to_string())
+        .join(attempt.to_string())
+        .join(role)
+        .join(session_id.hyphenated().to_string());
+    std::fs::create_dir_all(&session_dir)
+        .with_context(|| format!("Creating session checkout dir {}", session_dir.display()))?;
+
+    let checkout = SessionCheckout {
+        cleanup_dir: session_dir.clone(),
+        repo: session_dir.clone(),
+    };
+
+    git_async(
+        &session_dir,
+        &["init", "--quiet", "--template=", "--object-format=sha1"],
+        cancel,
+    )
+    .await?;
+    let source_abs = source_repo
+        .canonicalize()
+        .unwrap_or_else(|_| source_repo.to_path_buf());
+    let source_str = source_abs.to_string_lossy().into_owned();
+    git_async(
+        &session_dir,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--upload-pack=git -c uploadpack.allowReachableSHA1InWant=true -c uploadpack.allowAnySHA1InWant=true upload-pack",
+            "--",
+            &source_str,
+            base_sha,
+        ],
+        cancel,
+    )
+    .await?;
+    git_async(
+        &session_dir,
+        &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+        cancel,
+    )
+    .await?;
+    let _ = git_async(&session_dir, &["update-ref", "-d", "FETCH_HEAD"], cancel).await;
+    git_async(&session_dir, &["clean", "-ffdx", "-q"], cancel).await?;
+    let resolved = git_async(&session_dir, &["rev-parse", "HEAD"], cancel).await?;
+    ensure!(
+        resolved == base_sha,
+        "Pinned checkout HEAD `{resolved}` does not match expected `{base_sha}`"
+    );
+
+    Ok(checkout)
+}
+
+#[cfg(test)]
 fn prepare_session_checkout(
     work_root: &Path,
     run_id: Uuid,
@@ -2443,6 +4359,7 @@ fn prepare_session_checkout(
 /// exits cleanly and its exit status can be checked. Matches
 /// `String::from_utf8(all)?.trim()` followed by char-boundary truncation at
 /// `max_bytes` with `"\n...[diff truncated]"`.
+#[cfg(test)]
 fn read_clipped_utf8_stream<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Option<String> {
     let mut kept = String::with_capacity(max_bytes.min(8 * 1024));
     let mut pending_utf8 = Vec::with_capacity(4);
@@ -2509,8 +4426,87 @@ fn read_clipped_utf8_stream<R: std::io::Read>(mut reader: R, max_bytes: usize) -
     Some(kept)
 }
 
-fn clipped_git_diff(repo: &Path, base_sha: &str, head_sha: &str) -> String {
-    let Ok(mut child) = Command::new("git")
+async fn read_clipped_utf8_stream_async<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut kept = String::with_capacity(max_bytes.min(8 * 1024));
+    let mut pending_utf8 = Vec::with_capacity(4);
+    let mut buf = Vec::with_capacity(8 * 1024 + 4);
+    let mut chunk = [0u8; 8 * 1024];
+    let mut started = false;
+    let mut overflow_ws = false;
+    let mut exceeded = false;
+
+    loop {
+        let n = reader.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            if !pending_utf8.is_empty() {
+                return None;
+            }
+            break;
+        }
+        buf.clear();
+        buf.extend_from_slice(&pending_utf8);
+        pending_utf8.clear();
+        buf.extend_from_slice(&chunk[..n]);
+
+        let valid_str = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(err) if err.error_len().is_none() => {
+                let valid_up_to = err.valid_up_to();
+                pending_utf8.extend_from_slice(&buf[valid_up_to..]);
+                std::str::from_utf8(&buf[..valid_up_to]).ok()?
+            }
+            Err(_) => return None,
+        };
+
+        if exceeded {
+            continue;
+        }
+        let slice = if !started {
+            let trimmed = valid_str.trim_start();
+            if trimmed.is_empty() {
+                continue;
+            }
+            started = true;
+            trimmed
+        } else {
+            valid_str
+        };
+        for ch in slice.chars() {
+            if !overflow_ws && kept.len() + ch.len_utf8() <= max_bytes {
+                kept.push(ch);
+            } else if ch.is_whitespace() {
+                overflow_ws = true;
+            } else {
+                exceeded = true;
+                break;
+            }
+        }
+    }
+
+    if exceeded {
+        kept.push_str("\n...[diff truncated]");
+    } else {
+        let trimmed_end = kept.trim_end().len();
+        kept.truncate(trimmed_end);
+    }
+    Some(kept)
+}
+
+async fn clipped_git_diff_async(
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    cancel: &CancellationToken,
+) -> String {
+    if cancel.is_cancelled() {
+        return String::new();
+    }
+    let Ok(mut child) = tokio::process::Command::new("git")
         .current_dir(repo)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -2526,25 +4522,77 @@ fn clipped_git_diff(repo: &Path, base_sha: &str, head_sha: &str) -> String {
             base_sha,
             head_sha,
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
     else {
         return String::new();
     };
-    let clipped = child
-        .stdout
-        .take()
-        .and_then(|stdout| read_clipped_utf8_stream(stdout, MAX_ADVISOR_PATCH_BYTES));
-    let Some(diff) = clipped else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
         return String::new();
     };
-    match child.wait() {
-        Ok(status) if status.success() => diff,
-        _ => String::new(),
+    let diff_fut = async {
+        let clipped = read_clipped_utf8_stream_async(stdout, MAX_ADVISOR_PATCH_BYTES).await;
+        let Some(diff) = clipped else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return String::new();
+        };
+        match child.wait().await {
+            Ok(status) if status.success() => diff,
+            _ => String::new(),
+        }
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => String::new(),
+        out = diff_fut => out,
     }
+}
+
+async fn git_async(repo: &Path, args: &[&str], cancel: &CancellationToken) -> Result<String> {
+    if cancel.is_cancelled() {
+        bail!("Cancelled");
+    }
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Order Up Benchmark",
+            "-c",
+            "user.email=benchmark@example.invalid",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::select! {
+        _ = cancel.cancelled() => bail!("Cancelled"),
+        res = cmd.output() => res.with_context(|| format!("Running git {}", args.first().copied().unwrap_or("")))?,
+    };
+    ensure!(
+        output.status.success(),
+        "git {} failed in {}: {}",
+        args.join(" "),
+        repo.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn git_sync(repo: &Path, args: &[&str]) -> Result<String> {
@@ -2662,13 +4710,16 @@ hours = 1
         (dir, base)
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     enum CoderBehavior {
         EditSource,
         EditProtected,
         DirectCommitProtected,
         NeedsOwner,
         FixOnAttempt2,
+        HangRunning,
+        StallLogsOnCancel,
+        AdvanceClockOnArchive(Arc<std::sync::atomic::AtomicU64>),
     }
 
     struct MockPaseo {
@@ -2701,9 +4752,17 @@ hours = 1
         }
 
         async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+            let status = if matches!(
+                self.behavior,
+                CoderBehavior::HangRunning | CoderBehavior::StallLogsOnCancel
+            ) {
+                "running"
+            } else {
+                "idle"
+            };
             Ok(AgentInspection {
                 id: agent_id.to_string(),
-                status: "idle".into(),
+                status: status.into(),
                 provider: "claude".into(),
                 model: "claude-sonnet-5".into(),
                 cwd: String::new(),
@@ -2760,6 +4819,9 @@ hours = 1
         }
 
         async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
+            if matches!(self.behavior, CoderBehavior::StallLogsOnCancel) {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
             let text = match self.behavior {
                 CoderBehavior::NeedsOwner => "NEEDS_OWNER: Clarify return value\n".to_owned(),
                 _ => "Implemented cleanly.".to_owned(),
@@ -2795,7 +4857,7 @@ hours = 1
             assert_eq!(rel_components[3], req.run_id.hyphenated().to_string());
 
             match self.behavior {
-                CoderBehavior::EditSource => {
+                CoderBehavior::EditSource | CoderBehavior::AdvanceClockOnArchive(_) => {
                     std::fs::write(req.cwd.join("lib.rs"), "pub fn value() -> i32 { 42 }\n")
                         .map_err(AdapterError::Io)?;
                 }
@@ -2827,7 +4889,9 @@ hours = 1
                     std::fs::write(req.cwd.join("lib.rs"), "pub fn value() -> i32 { 42 }\n")
                         .map_err(AdapterError::Io)?;
                 }
-                CoderBehavior::NeedsOwner => {}
+                CoderBehavior::NeedsOwner
+                | CoderBehavior::HangRunning
+                | CoderBehavior::StallLogsOnCancel => {}
                 CoderBehavior::FixOnAttempt2 => {
                     let body = if req.attempt == 1 {
                         "pub fn value() -> i32 { 0 }\n"
@@ -2903,6 +4967,9 @@ hours = 1
         }
 
         async fn archive_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+            if let CoderBehavior::AdvanceClockOnArchive(ref clock_ms) = self.behavior {
+                clock_ms.store(61_000, std::sync::atomic::Ordering::SeqCst);
+            }
             self.archived_agents.lock().unwrap().push(agent_id);
             Ok(())
         }
@@ -3121,6 +5188,7 @@ success_criteria:
             max_attempts_override: None,
             run_review_override: None,
             poll_interval: Duration::from_millis(5),
+            code_intel_db: None,
         };
         let report = run_suite(
             &suite,
@@ -3196,6 +5264,7 @@ success_criteria:
             max_attempts_override: Some(1),
             run_review_override: Some(false),
             poll_interval: Duration::from_millis(5),
+            code_intel_db: None,
         };
 
         let run_case = |behavior, review_verdict: &str, run_review: bool| {
@@ -3421,6 +5490,7 @@ rubric:
             max_attempts_override: None,
             run_review_override: None,
             poll_interval: Duration::from_millis(5),
+            code_intel_db: None,
         };
         let paseo = Arc::new(MockPaseo {
             behavior: CoderBehavior::EditSource,
@@ -3513,5 +5583,1106 @@ rubric:
         );
         // Invalid UTF-8 anywhere in stream fails closed to None.
         assert_eq!(read_clipped_utf8_stream(&[b'a', 0xff, b'b'][..], 4), None);
+    }
+
+    #[tokio::test]
+    async fn run_suite_budgeted_enforces_trial_token_cost_and_code_intel_prompt_flag() {
+        let (repo_dir, base_sha) = init_sample_repo();
+        let suite_root = TempDir::new().unwrap();
+        let prompts_dir = suite_root.path().join("prompts");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::write(
+            prompts_dir.join("implement-v2.txt"),
+            "Implement $identifier: $title\n\n$instructions\n\n$discussion",
+        )
+        .unwrap();
+        let projects_file = suite_root.path().join("projects.toml");
+        std::fs::write(
+            &projects_file,
+            r#"
+version = 2
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "example/demo"
+branch = "main"
+deployment = "builder"
+"#,
+        )
+        .unwrap();
+        let suite_dir = suite_root.path().join("budget-suite");
+        std::fs::create_dir_all(suite_dir.join("tasks")).unwrap();
+        std::fs::write(
+            suite_dir.join("suite.yaml"),
+            r#"
+version: 1
+slug: budget-suite
+name: Budgeted Eval Suite
+default_target: demo
+default_repository: example/demo
+tasks:
+  - return-42
+profiles:
+  - id: baseline
+    coder:
+      provider: claude
+      model: claude-sonnet-5
+    prompt_version: implement-v2
+    review_mode: none
+    code_intel_mcp: false
+  - id: with-code-intel
+    coder:
+      provider: claude
+      model: claude-sonnet-5
+    prompt_version: implement-v2
+    review_mode: none
+    code_intel_mcp: true
+defaults:
+  max_attempts: 1
+  repeats: 2
+  verifier_phase: quick
+  run_review: false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            suite_dir.join("tasks/return-42.yaml"),
+            format!(
+                r#"
+version: 1
+slug: return-42
+title: Return 42 from value()
+starting_refs:
+  base: {base_sha}
+instructions: Update `value()` in `lib.rs` to return 42.
+success_criteria:
+  - `value()` returns 42
+"#
+            ),
+        )
+        .unwrap();
+
+        let inputs_dir = TempDir::new().unwrap();
+        let work_root = TempDir::new().unwrap();
+        let stub_db = suite_root.path().join("stub.sqlite");
+        std::fs::write(&stub_db, b"stub-sqlite").unwrap();
+        let wrong_meta_db = suite_root.path().join("wrong-meta.sqlite");
+        order_up_db::create_sqlite_tables_for_test(
+            &wrong_meta_db,
+            &[
+                "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)",
+                "CREATE TABLE files (path TEXT PRIMARY KEY)",
+                "CREATE TABLE symbols (id TEXT PRIMARY KEY)",
+                "CREATE TABLE edges (src TEXT, dst TEXT)",
+                "CREATE VIRTUAL TABLE symbols_fts USING fts5(id)",
+            ],
+        )
+        .await
+        .unwrap();
+        let code_intel_db = suite_root.path().join("index.sqlite");
+        order_up_db::create_sqlite_tables_for_test(
+            &code_intel_db,
+            &[
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '1'), ('scope', 'workspace')",
+                "CREATE TABLE files (path TEXT PRIMARY KEY)",
+                "CREATE TABLE symbols (id TEXT PRIMARY KEY)",
+                "CREATE TABLE edges (src TEXT, dst TEXT)",
+                "CREATE VIRTUAL TABLE symbols_fts USING fts5(id)",
+            ],
+        )
+        .await
+        .unwrap();
+        let policy = AgentPolicy::default();
+        let suite = LoadedSuite::load(&suite_dir, Some(&policy)).unwrap();
+        let mut opts = BenchmarkRunOptions {
+            repo_path: repo_dir.path().to_path_buf(),
+            prompts_dir: prompts_dir.clone(),
+            types_dir: None,
+            projects_file: Some(projects_file),
+            inputs_dir: Some(inputs_dir.path().to_path_buf()),
+            work_root: Some(work_root.path().to_path_buf()),
+            profile_filter: vec![],
+            task_filter: vec![],
+            repeats_override: None,
+            max_attempts_override: None,
+            run_review_override: Some(false),
+            poll_interval: Duration::from_millis(5),
+            code_intel_db: None,
+        };
+
+        // 0. Live `code_intel_mcp: true` without `--code-intel-db` must fail closed.
+        let missing_db_err = run_suite_budgeted(
+            &suite,
+            &opts,
+            &RunBudget::default(),
+            &policy,
+            Arc::new(MockPaseo {
+                behavior: CoderBehavior::EditSource,
+                advisor_prompts: Arc::new(Mutex::new(vec![])),
+                recon_calls: Arc::new(Mutex::new(0)),
+                review_verdict: "pass".into(),
+                archived_agents: Arc::new(Mutex::new(vec![])),
+            }),
+            Arc::new(MockVerifier {
+                fail_first_attempt: false,
+                expected_inputs_dir: inputs_dir.path().to_path_buf(),
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_db_err.contains("--code-intel-db"),
+            "unexpected error: {missing_db_err}"
+        );
+
+        // 0a. Stub non-SQLite AND wrong-schema `meta(k, v)` `--code-intel-db` must fail closed.
+        for bad_db in [&stub_db, &wrong_meta_db] {
+            opts.code_intel_db = Some(bad_db.clone());
+            let bad_db_err = run_suite_budgeted(
+                &suite,
+                &opts,
+                &RunBudget::default(),
+                &policy,
+                Arc::new(MockPaseo {
+                    behavior: CoderBehavior::EditSource,
+                    advisor_prompts: Arc::new(Mutex::new(vec![])),
+                    recon_calls: Arc::new(Mutex::new(0)),
+                    review_verdict: "pass".into(),
+                    archived_agents: Arc::new(Mutex::new(vec![])),
+                }),
+                Arc::new(MockVerifier {
+                    fail_first_attempt: false,
+                    expected_inputs_dir: inputs_dir.path().to_path_buf(),
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                bad_db_err.contains("--code-intel-db"),
+                "bad DB {} must be rejected with clear error, got: {bad_db_err}",
+                bad_db.display()
+            );
+        }
+
+        // Baseline ambient code-intel MCP config check:
+        // - allows unrelated MCP servers including a filesystem server serving `/workspace/code-intel-docs`
+        // - ignores commented-out TOML entries
+        // - rejects arbitrarily named code-intel servers (`local-index` running `order-up code-intel serve`)
+        // - rejects inherited user-level `$CODEX_HOME/config.toml` and `$HOME/.claude.json` code-intel configs
+        // - fails closed on malformed JSON/TOML
+        {
+            let ambient_dir = TempDir::new().unwrap();
+            let fake_home = TempDir::new().unwrap();
+            let fake_claude = fake_home.path().join(".claude");
+            let fake_codex = fake_home.path().join(".codex");
+            std::fs::create_dir_all(&fake_claude).unwrap();
+            std::fs::create_dir_all(&fake_codex).unwrap();
+
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_ok());
+
+            // Unrelated filesystem MCP server whose path arg contains `code-intel`,
+            // `order-up-code-intel`, or literal `;` argv tokens is ALLOWED.
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"fs":{"command":"mcp-fs","args":["/workspace/code-intel-docs"]},"fs_exact":{"command":"mcp-fs","args":["/workspace/order-up-code-intel"]},"fs_semi":{"command":"mcp-fs","args":[";","/workspace/order-up-code-intel"]},"fs_env":{"command":"/usr/bin/env","args":["mcp-fs","/workspace/code-intel"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_ok());
+
+            // Commented-out TOML entry is ignored.
+            std::fs::create_dir_all(ambient_dir.path().join(".codex")).unwrap();
+            std::fs::write(
+                ambient_dir.path().join(".codex/config.toml"),
+                "# [mcp_servers.order_up_code_intel]\n# command = \"order-up\"\n",
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "codex",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_ok());
+
+            // Provider scoping: code-intel ONLY in `$CODEX_HOME/config.toml` rejects a Codex
+            // baseline but ALLOWS a Claude-only baseline.
+            std::fs::write(
+                fake_codex.join("config.toml"),
+                "[mcp_servers.local_index]\ncommand = \"/usr/local/bin/order-up\"\nargs = [\"code-intel\", \"serve\", \"--db\", \"idx.sqlite\"]\n",
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "codex",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+            assert!(
+                ensure_no_ambient_code_intel_mcp_with_homes(
+                    ambient_dir.path(),
+                    "claude",
+                    Some(fake_home.path()),
+                    Some(&fake_claude),
+                    Some(&fake_codex),
+                )
+                .is_ok(),
+                "Claude-only baseline must not be rejected for code-intel configured solely in $CODEX_HOME/config.toml"
+            );
+            std::fs::remove_file(fake_codex.join("config.toml")).unwrap();
+
+            // Provider scoping: code-intel ONLY in `$HOME/.claude.json` rejects a Claude
+            // baseline but ALLOWS a Codex-only baseline.
+            std::fs::write(
+                fake_home.path().join(".claude.json"),
+                r#"{"mcpServers":{"local-index":{"command":"order-up","args":["code-intel","serve","--db","x.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+            assert!(
+                ensure_no_ambient_code_intel_mcp_with_homes(
+                    ambient_dir.path(),
+                    "codex",
+                    Some(fake_home.path()),
+                    Some(&fake_claude),
+                    Some(&fake_codex),
+                )
+                .is_ok(),
+                "Codex-only baseline must not be rejected for code-intel configured solely in $HOME/.claude.json"
+            );
+            std::fs::remove_file(fake_home.path().join(".claude.json")).unwrap();
+
+            // Wrapped command (`/usr/bin/env order-up code-intel serve ...`) and shell wrapper
+            // (`/bin/sh -c "exec order-up code-intel serve ..."`) under an unrelated name are REJECTED.
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"/usr/bin/env","args":["order-up","code-intel","serve","--db","x.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"/bin/sh","args":["-c","exec order-up code-intel serve --db x.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            // Multi-wrapper with positional operand (`timeout 30 sh -c 'exec order-up code-intel serve ...'`)
+            // and `env -S` preserving trailing argv (`env -S order-up code-intel serve ...`)
+            // must also be REJECTED.
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"timeout","args":["30","sh","-c","exec order-up code-intel serve --db index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"env","args":["-S","order-up","code-intel","serve","--db","index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            // Attached `--split-string=...` and `-S...` forms must also be REJECTED.
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"env","args":["--split-string=order-up code-intel","serve","--db","index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"env","args":["-Sorder-up code-intel","serve","--db","index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            // GNU `env -S` documented unquoted `\_` argument separator must also be REJECTED.
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"env","args":["--split-string=order-up\\_code-intel","serve","--db","index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            // Expandable executable (`${ORDER_UP_BIN}\_code-intel` in `env -S` or `$BIN` in `sh -c`)
+            // is indeterminate without runtime env -> fail closed and REJECT baseline.
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"env","args":["--split-string=${ORDER_UP_BIN}\\_code-intel","serve","--db","index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"sh","args":["-c","$BIN code-intel serve --db index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            // Nested `sh -c` -> `env -S "$BIN code-intel"` preserves the outer expansion flag
+            // and fails closed.
+            std::fs::write(
+                ambient_dir.path().join(".mcp.json"),
+                r#"{"mcpServers":{"local-index":{"command":"sh","args":["-c","env -S \"$BIN code-intel\" serve --db index.sqlite"]}}}"#,
+            )
+            .unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+
+            // Malformed `.mcp.json` must fail closed for Claude.
+            std::fs::write(ambient_dir.path().join(".mcp.json"), "{not-valid-json").unwrap();
+            assert!(ensure_no_ambient_code_intel_mcp_with_homes(
+                ambient_dir.path(),
+                "claude",
+                Some(fake_home.path()),
+                Some(&fake_claude),
+                Some(&fake_codex),
+            )
+            .is_err());
+        }
+
+        opts.code_intel_db = Some(code_intel_db.clone());
+
+        // 0b. CodeIntelMcpGuard provisions `.mcp.json` + `.codex/config.toml` hidden from
+        // `git status`, refuses overwrite, rejects symlinked `.codex` escapes, rolls back
+        // partial installs on failure, and removes both cleanly on drop.
+        {
+            let guard = CodeIntelMcpGuard::install(
+                repo_dir.path(),
+                &code_intel_db,
+                Path::new("/usr/local/bin/order-up"),
+            )
+            .unwrap();
+            assert!(repo_dir.path().join(".mcp.json").is_file());
+            assert!(repo_dir.path().join(".codex/config.toml").is_file());
+            let mcp_text = std::fs::read_to_string(repo_dir.path().join(".mcp.json")).unwrap();
+            assert!(mcp_text.contains("order-up-code-intel"));
+            assert!(mcp_text.contains("code-intel"));
+            let codex_text =
+                std::fs::read_to_string(repo_dir.path().join(".codex/config.toml")).unwrap();
+            assert!(codex_text.contains("[mcp_servers.order_up_code_intel]"));
+            let status = git_sync(repo_dir.path(), &["status", "--porcelain"]).unwrap();
+            assert!(
+                status.trim().is_empty(),
+                "MCP guard files must be excluded from git status, got: {status}"
+            );
+            assert!(CodeIntelMcpGuard::install(
+                repo_dir.path(),
+                &code_intel_db,
+                Path::new("/usr/local/bin/order-up"),
+            )
+            .is_err());
+            drop(guard);
+        }
+        assert!(!repo_dir.path().join(".mcp.json").exists());
+        assert!(!repo_dir.path().join(".codex/config.toml").exists());
+
+        #[cfg(unix)]
+        {
+            let outside_dir = TempDir::new().unwrap();
+            let codex_symlink = repo_dir.path().join(".codex");
+            std::os::unix::fs::symlink(outside_dir.path(), &codex_symlink).unwrap();
+            let exclude_before =
+                std::fs::read_to_string(repo_dir.path().join(".git/info/exclude")).ok();
+            let symlink_err = CodeIntelMcpGuard::install(
+                repo_dir.path(),
+                &code_intel_db,
+                Path::new("/usr/local/bin/order-up"),
+            )
+            .err()
+            .expect("symlinked .codex dir must be rejected");
+            assert!(
+                symlink_err.to_string().contains("symlink"),
+                "unexpected symlink error: {symlink_err:#}"
+            );
+            assert!(
+                !outside_dir.path().join("config.toml").exists(),
+                "must not write config.toml outside session checkout"
+            );
+            assert!(!repo_dir.path().join(".mcp.json").exists());
+            assert_eq!(
+                std::fs::read_to_string(repo_dir.path().join(".git/info/exclude")).ok(),
+                exclude_before
+            );
+            std::fs::remove_file(&codex_symlink).unwrap();
+
+            // Partial-install rollback: make `.codex` read-only so writing `.codex/config.toml`
+            // fails AFTER `.git/info/exclude` and `.mcp.json` were written, and verify rollback.
+            use std::os::unix::fs::PermissionsExt;
+            let codex_dir = repo_dir.path().join(".codex");
+            std::fs::create_dir(&codex_dir).unwrap();
+            std::fs::set_permissions(&codex_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let partial_err = CodeIntelMcpGuard::install(
+                repo_dir.path(),
+                &code_intel_db,
+                Path::new("/usr/local/bin/order-up"),
+            );
+            std::fs::set_permissions(&codex_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir(&codex_dir).unwrap();
+            assert!(partial_err.is_err(), "read-only .codex must fail install");
+            assert!(
+                !repo_dir.path().join(".mcp.json").exists(),
+                "partial install failure must roll back .mcp.json"
+            );
+            assert_eq!(
+                std::fs::read_to_string(repo_dir.path().join(".git/info/exclude")).ok(),
+                exclude_before,
+                "partial install failure must restore .git/info/exclude"
+            );
+
+            // Teardown symlink safety: if `.git/info/exclude` is replaced with a symlink to an
+            // external sentinel file while the guard is live, dropping the guard must restore
+            // through its original open file handle and NEVER overwrite the external file.
+            let outside_sentinel = outside_dir.path().join("sentinel.txt");
+            std::fs::write(&outside_sentinel, "UNTOUCHED_EXTERNAL_SENTINEL\n").unwrap();
+            let exclude_path = repo_dir.path().join(".git/info/exclude");
+            std::fs::write(&exclude_path, "# original exclude\n").unwrap();
+            {
+                let guard = CodeIntelMcpGuard::install(
+                    repo_dir.path(),
+                    &code_intel_db,
+                    Path::new("/usr/local/bin/order-up"),
+                )
+                .unwrap();
+                std::fs::remove_file(&exclude_path).unwrap();
+                std::os::unix::fs::symlink(&outside_sentinel, &exclude_path).unwrap();
+                drop(guard);
+            }
+            assert_eq!(
+                std::fs::read_to_string(&outside_sentinel).unwrap(),
+                "UNTOUCHED_EXTERNAL_SENTINEL\n",
+                "guard Drop must never overwrite symlink target when .git/info/exclude changes"
+            );
+            std::fs::remove_file(&exclude_path).unwrap();
+            if let Some(orig) = exclude_before {
+                std::fs::write(&exclude_path, orig).unwrap();
+            }
+        }
+
+        // 1. Prompt toggle: `code_intel_mcp: true` injects code-intel guidance; `false` omits it.
+        let template = load_prompt_template(&prompts_dir, "implement-v2").unwrap();
+        let prompt_off =
+            build_benchmark_coder_prompt(&template, &suite.tasks[0], "", "", "", false);
+        let prompt_on = build_benchmark_coder_prompt(&template, &suite.tasks[0], "", "", "", true);
+        assert!(!prompt_off.contains("order-up code-intel"));
+        assert!(prompt_on.contains("order-up code-intel"));
+
+        let make_paseo = || {
+            Arc::new(MockPaseo {
+                behavior: CoderBehavior::EditSource,
+                advisor_prompts: Arc::new(Mutex::new(vec![])),
+                recon_calls: Arc::new(Mutex::new(0)),
+                review_verdict: "pass".into(),
+                archived_agents: Arc::new(Mutex::new(vec![])),
+            })
+        };
+        let make_verifier = || {
+            Arc::new(MockVerifier {
+                fail_first_attempt: false,
+                expected_inputs_dir: inputs_dir.path().to_path_buf(),
+            })
+        };
+
+        // 2. `max_trials = 1` stops after 1 of 4 planned trials.
+        let out_trials = run_suite_budgeted(
+            &suite,
+            &opts,
+            &RunBudget {
+                max_trials: Some(1),
+                ..Default::default()
+            },
+            &policy,
+            make_paseo(),
+            make_verifier(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_trials.trials_planned, 4);
+        assert_eq!(out_trials.report.trials.len(), 1);
+        assert_eq!(out_trials.stop_reason, Some(BudgetStopReason::MaxTrials));
+
+        // 3. `max_cost_usd = 0.05` stops after 1 trial (MockPaseo reports $0.05/coder turn).
+        let out_cost = run_suite_budgeted(
+            &suite,
+            &opts,
+            &RunBudget {
+                max_cost_usd: Some(0.05),
+                ..Default::default()
+            },
+            &policy,
+            make_paseo(),
+            make_verifier(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_cost.report.trials.len(), 1);
+        assert_eq!(out_cost.stop_reason, Some(BudgetStopReason::CostUsd));
+
+        // 4. `max_tokens = 1` stops after 1 trial once usage exceeds 1 token.
+        let out_tok = run_suite_budgeted(
+            &suite,
+            &opts,
+            &RunBudget {
+                max_tokens: Some(1),
+                ..Default::default()
+            },
+            &policy,
+            make_paseo(),
+            make_verifier(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_tok.report.trials.len(), 1);
+        assert_eq!(out_tok.stop_reason, Some(BudgetStopReason::Tokens));
+
+        // 5. Final-trial token overrun: even with 1 planned passing trial, `--max-tokens 1`
+        // reports BudgetStopReason::Tokens so verdict is `budget_exceeded` (never `pass`).
+        let mut one_trial_opts = opts.clone();
+        one_trial_opts.profile_filter = vec!["baseline".to_owned()];
+        one_trial_opts.repeats_override = Some(1);
+        let out_final_overrun = run_suite_budgeted(
+            &suite,
+            &one_trial_opts,
+            &RunBudget {
+                max_tokens: Some(1),
+                ..Default::default()
+            },
+            &policy,
+            make_paseo(),
+            make_verifier(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_final_overrun.trials_planned, 1);
+        assert_eq!(out_final_overrun.report.trials.len(), 1);
+        assert_eq!(
+            out_final_overrun.stop_reason,
+            Some(BudgetStopReason::Tokens)
+        );
+        let eval_res = crate::benchmark::in_loop::evaluate_outcome(
+            &out_final_overrun,
+            &crate::benchmark::in_loop::EvalBudgetConfig::default(),
+            None,
+        );
+        assert_eq!(
+            eval_res.verdict,
+            crate::benchmark::in_loop::EvalVerdict::BudgetExceeded
+        );
+
+        // 6. Wall timeout cancels the active trial cooperatively while keeping it alive so
+        // launched coder agents are archived instead of leaked.
+        let slow_archived = Arc::new(Mutex::new(Vec::new()));
+        let slow_paseo = Arc::new(MockPaseo {
+            behavior: CoderBehavior::HangRunning,
+            advisor_prompts: Arc::new(Mutex::new(vec![])),
+            recon_calls: Arc::new(Mutex::new(0)),
+            review_verdict: "pass".into(),
+            archived_agents: Arc::clone(&slow_archived),
+        });
+        let out_wall = run_suite_budgeted(
+            &suite,
+            &one_trial_opts,
+            &RunBudget {
+                max_wall: Some(Duration::from_millis(400)),
+                ..Default::default()
+            },
+            &policy,
+            slow_paseo,
+            make_verifier(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_wall.stop_reason, Some(BudgetStopReason::WallTime));
+        assert_eq!(
+            out_wall.report.trials.len(),
+            1,
+            "timed-out trial must complete cleanup and record its partial TrialRecord"
+        );
+        let archived_ids = slow_archived.lock().unwrap().clone();
+        assert_eq!(
+            archived_ids.len(),
+            1,
+            "wall-timed-out active trial must archive its launched coder agent"
+        );
+
+        // 7. Exact-cap mid-trial termination on the final planned trial (attempt 1 fails
+        // verification and spends exactly 620 tokens / $0.05; attempt 2 is skipped by inner cap):
+        // must preserve `BudgetStopReason::{Tokens,CostUsd}` and `EvalVerdict::BudgetExceeded`.
+        let mut two_attempt_opts = one_trial_opts.clone();
+        two_attempt_opts.max_attempts_override = Some(2);
+        let fail_first_verifier = Arc::new(MockVerifier {
+            fail_first_attempt: true,
+            expected_inputs_dir: inputs_dir.path().to_path_buf(),
+        });
+        let out_exact_tok = run_suite_budgeted(
+            &suite,
+            &two_attempt_opts,
+            &RunBudget {
+                max_tokens: Some(620),
+                ..Default::default()
+            },
+            &policy,
+            make_paseo(),
+            fail_first_verifier.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_exact_tok.report.trials.len(), 1);
+        assert_eq!(out_exact_tok.report.trials[0].attempts.len(), 1);
+        assert_eq!(out_exact_tok.stop_reason, Some(BudgetStopReason::Tokens));
+        assert_eq!(
+            crate::benchmark::in_loop::evaluate_outcome(
+                &out_exact_tok,
+                &crate::benchmark::in_loop::EvalBudgetConfig::default(),
+                None,
+            )
+            .verdict,
+            crate::benchmark::in_loop::EvalVerdict::BudgetExceeded
+        );
+
+        let out_exact_cost = run_suite_budgeted(
+            &suite,
+            &two_attempt_opts,
+            &RunBudget {
+                max_cost_usd: Some(0.05),
+                ..Default::default()
+            },
+            &policy,
+            make_paseo(),
+            fail_first_verifier,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_exact_cost.report.trials.len(), 1);
+        assert_eq!(out_exact_cost.report.trials[0].attempts.len(), 1);
+        assert_eq!(out_exact_cost.stop_reason, Some(BudgetStopReason::CostUsd));
+        assert_eq!(
+            crate::benchmark::in_loop::evaluate_outcome(
+                &out_exact_cost,
+                &crate::benchmark::in_loop::EvalBudgetConfig::default(),
+                None,
+            )
+            .verdict,
+            crate::benchmark::in_loop::EvalVerdict::BudgetExceeded
+        );
+
+        // 8. Stalled `agent_logs` after cancellation must NOT blow the 5s cleanup grace window
+        // or lose agent archival / trial recording.
+        let stall_archived = Arc::new(Mutex::new(Vec::new()));
+        let stall_paseo = Arc::new(MockPaseo {
+            behavior: CoderBehavior::StallLogsOnCancel,
+            advisor_prompts: Arc::new(Mutex::new(vec![])),
+            recon_calls: Arc::new(Mutex::new(0)),
+            review_verdict: "pass".into(),
+            archived_agents: Arc::clone(&stall_archived),
+        });
+        let stall_start = Instant::now();
+        let out_stall = run_suite_budgeted(
+            &suite,
+            &one_trial_opts,
+            &RunBudget {
+                max_wall: Some(Duration::from_millis(400)),
+                ..Default::default()
+            },
+            &policy,
+            stall_paseo,
+            make_verifier(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            stall_start.elapsed() < Duration::from_secs(3),
+            "stalled post-cancel agent_logs should be bounded well below grace timeout, took {:?}",
+            stall_start.elapsed()
+        );
+        assert_eq!(out_stall.stop_reason, Some(BudgetStopReason::WallTime));
+        assert_eq!(out_stall.report.trials.len(), 1);
+        assert_eq!(
+            stall_archived.lock().unwrap().len(),
+            1,
+            "stalled-log trial must still archive its launched coder agent"
+        );
+
+        // 9. Grace-expiry during stalled post-cancel work drops `trial_fut` BEFORE `run_single_trial`
+        // returns; because cleanup runs ONCE outside the timed future, the launched agent is STILL
+        // archived and the fallback record preserves full collected usage (attempts + recon +
+        // advisor + review + judge) identical to a normal TrialRecord.
+        let grace_archived = Arc::new(Mutex::new(Vec::new()));
+        let grace_paseo = Arc::new(MockPaseo {
+            behavior: CoderBehavior::StallLogsOnCancel,
+            advisor_prompts: Arc::new(Mutex::new(vec![])),
+            recon_calls: Arc::new(Mutex::new(0)),
+            review_verdict: "pass".into(),
+            archived_agents: Arc::clone(&grace_archived),
+        });
+        // `cleanup_grace = 60ms` < `CANCELLED_TELEMETRY_TIMEOUT = 250ms` guarantees `trial_fut`
+        // is dropped mid-stall by `tokio::time::timeout`, exercising the caller-side cleanup path.
+        let out_grace_drop = run_suite_budgeted_with_grace(
+            &suite,
+            &one_trial_opts,
+            &RunBudget {
+                max_wall: Some(Duration::from_millis(400)),
+                ..Default::default()
+            },
+            &policy,
+            grace_paseo,
+            make_verifier(),
+            CancellationToken::new(),
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_grace_drop.stop_reason, Some(BudgetStopReason::WallTime));
+        assert_eq!(out_grace_drop.report.trials.len(), 1);
+        assert!(
+            out_grace_drop.report.trials[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("grace expired"),
+            "expected grace-expiry fallback trial, got: {:?}",
+            out_grace_drop.report.trials[0].error
+        );
+        assert_eq!(
+            grace_archived.lock().unwrap().len(),
+            1,
+            "caller-owned post-timeout cleanup must archive agent even when trial future is dropped"
+        );
+
+        // Verify `snapshot_fallback_trial` preserves identical token/cost totals across
+        // attempts, recon, advisor, review, and judge as a normal TrialRecord.
+        let usage_unit = |toks: u64, usd: f64| TokenUsage {
+            input_tokens: toks / 2,
+            output_tokens: toks - toks / 2,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: toks,
+            cost_usd: usd,
+        };
+        let handle = TrialCleanupHandle::new(Uuid::new_v4());
+        handle.set_base_sha(base_sha.clone());
+        let att_rec = AttemptRecord {
+            attempt: 1,
+            coding_elapsed_ms: 100,
+            coder_tokens: Some(usage_unit(600, 0.05)),
+            verification_elapsed_ms: 50,
+            outcome: AttemptOutcome::Verified,
+            head_sha: Some(base_sha.clone()),
+            failed_stage: None,
+            skipped_stages: vec![],
+            detail: None,
+            advisor_intervened_before: false,
+        };
+        let recon_rec = ReconRecord {
+            provider: "claude".into(),
+            model: "claude-sonnet-5".into(),
+            elapsed_ms: 20,
+            tokens: Some(usage_unit(200, 0.01)),
+            succeeded: true,
+            error: None,
+        };
+        let adv_rec = AdvisorCallRecord {
+            checkpoint: AdvisorCheckpoint::PlanLock,
+            attempt: 0,
+            provider: "codex".into(),
+            model: "gpt-6.2-astra".into(),
+            elapsed_ms: 30,
+            tokens: Some(usage_unit(300, 0.02)),
+            succeeded: true,
+            summary: Some("ok".into()),
+            error: None,
+        };
+        let rev_rec = ReviewSummary {
+            provider: "codex".into(),
+            model: "gpt-6.2-astra".into(),
+            independence: "cross-family".into(),
+            decision: "pass".into(),
+            verdict: "pass".into(),
+            findings_count: 0,
+            repeat_violations_count: 0,
+            deterministic_check_candidates_count: 0,
+            elapsed_ms: 40,
+            tokens: Some(usage_unit(400, 0.03)),
+        };
+        let judge_rec = JudgeSummary {
+            provider: "codex".into(),
+            model: "gpt-6.2-astra".into(),
+            elapsed_ms: 50,
+            correctness_score: 1.0,
+            criteria: vec![],
+            summary: "clean".into(),
+            tokens: Some(usage_unit(500, 0.04)),
+        };
+        handle.record_attempt(att_rec.clone());
+        handle.record_recon(recon_rec.clone());
+        handle.record_advisor(adv_rec.clone());
+        handle.record_review(rev_rec.clone());
+        handle.record_judge(judge_rec.clone());
+        let fallback = handle.snapshot_fallback_trial(
+            &suite.tasks[0],
+            &suite.spec.profiles[0],
+            1,
+            true,
+            Instant::now(),
+            vec![],
+        );
+        let normal = TrialRecord {
+            task: suite.tasks[0].slug.clone(),
+            profile: suite.spec.profiles[0].id.clone(),
+            topology: "solo".into(),
+            review_mode: Some("none".into()),
+            repeat: 1,
+            base_sha: base_sha.clone(),
+            status: TrialStatus::Passed,
+            attempts: vec![att_rec],
+            recon: Some(recon_rec),
+            advisor_calls: vec![adv_rec],
+            advisor_unstuck_retry: false,
+            review: Some(rev_rec),
+            judge: Some(judge_rec),
+            total_elapsed_ms: 240,
+            error: None,
+            cleanup_errors: vec![],
+        };
+        let mut fallback_usage = TokenUsage::default();
+        accumulate_trial_usage(&fallback, &mut fallback_usage);
+        let mut normal_usage = TokenUsage::default();
+        accumulate_trial_usage(&normal, &mut normal_usage);
+        assert_eq!(fallback_usage.total_tokens, 2000);
+        assert_eq!(fallback_usage.total_tokens, normal_usage.total_tokens);
+        assert!((fallback_usage.cost_usd - 0.15).abs() < 1e-9);
+        assert!((fallback_usage.cost_usd - normal_usage.cost_usd).abs() < 1e-9);
+
+        // 10. Grace expiry DURING verification preserves already-measured coder tokens and USD
+        // cost in the fallback TrialRecord (and still archives the launched agent).
+        struct HangingVerifier;
+        #[async_trait]
+        impl Verifier for HangingVerifier {
+            async fn probe(&self, _probe_name: &str) -> AdapterResult<Option<Value>> {
+                Ok(None)
+            }
+            async fn run(
+                &self,
+                _request: &VerifierRequest,
+                _log_path: &Path,
+                _limits: VerifierLimits,
+                _cancel: CancellationToken,
+            ) -> AdapterResult<VerificationOutcome> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                unreachable!()
+            }
+        }
+        let verif_hang_archived = Arc::new(Mutex::new(Vec::new()));
+        let verif_hang_paseo = Arc::new(MockPaseo {
+            behavior: CoderBehavior::EditSource,
+            advisor_prompts: Arc::new(Mutex::new(vec![])),
+            recon_calls: Arc::new(Mutex::new(0)),
+            review_verdict: "pass".into(),
+            archived_agents: Arc::clone(&verif_hang_archived),
+        });
+        let out_verif_grace = run_suite_budgeted_with_grace(
+            &suite,
+            &one_trial_opts,
+            &RunBudget {
+                max_wall: Some(Duration::from_millis(500)),
+                ..Default::default()
+            },
+            &policy,
+            verif_hang_paseo,
+            Arc::new(HangingVerifier),
+            CancellationToken::new(),
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out_verif_grace.stop_reason,
+            Some(BudgetStopReason::WallTime)
+        );
+        assert_eq!(out_verif_grace.report.trials.len(), 1);
+        let mut verif_fallback_usage = TokenUsage::default();
+        accumulate_trial_usage(&out_verif_grace.report.trials[0], &mut verif_fallback_usage);
+        assert_eq!(
+            verif_fallback_usage.total_tokens, 620,
+            "grace expiry during verification must retain already-measured coder tokens"
+        );
+        assert!(
+            (verif_fallback_usage.cost_usd - 0.05).abs() < 1e-9,
+            "grace expiry during verification must retain already-measured coder USD cost"
+        );
+        assert_eq!(verif_hang_archived.lock().unwrap().len(), 1);
+
+        // 11. Crossing `max_wall` during post-trial cleanup on the FINAL planned trial
+        // reports `BudgetStopReason::WallTime` deterministically via an injectable clock
+        // (independent of host speed): elapsed starts at 0ms under a 60s budget, trial finishes
+        // passing, and `archive_agent` advances the clock to 61s.
+        let fake_elapsed_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let slow_archive_archived = Arc::new(Mutex::new(Vec::new()));
+        let slow_archive_paseo = Arc::new(MockPaseo {
+            behavior: CoderBehavior::AdvanceClockOnArchive(Arc::clone(&fake_elapsed_ms)),
+            advisor_prompts: Arc::new(Mutex::new(vec![])),
+            recon_calls: Arc::new(Mutex::new(0)),
+            review_verdict: "pass".into(),
+            archived_agents: Arc::clone(&slow_archive_archived),
+        });
+        let clock_ref = Arc::clone(&fake_elapsed_ms);
+        let out_slow_archive = run_suite_budgeted_with_grace_and_clock(
+            &suite,
+            &one_trial_opts,
+            &RunBudget {
+                max_wall: Some(Duration::from_secs(60)),
+                ..Default::default()
+            },
+            &policy,
+            slow_archive_paseo,
+            make_verifier(),
+            CancellationToken::new(),
+            TRIAL_CLEANUP_GRACE,
+            &move || Duration::from_millis(clock_ref.load(std::sync::atomic::Ordering::SeqCst)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_slow_archive.trials_planned, 1);
+        assert_eq!(out_slow_archive.report.trials.len(), 1);
+        assert_eq!(
+            out_slow_archive.report.trials[0].status,
+            TrialStatus::Passed,
+            "trial itself must finish passing before cleanup crosses max_wall; err={:?}",
+            out_slow_archive.report.trials[0].error
+        );
+        assert_eq!(
+            out_slow_archive.stop_reason,
+            Some(BudgetStopReason::WallTime),
+            "crossing max_wall during cleanup on final trial must report WallTime consistently"
+        );
+        assert_eq!(slow_archive_archived.lock().unwrap().len(), 1);
+
+        // 12. Zero wall-time budget bounds preflight and returns `BudgetStopReason::WallTime`.
+        let out_zero_wall = run_suite_budgeted(
+            &suite,
+            &one_trial_opts,
+            &RunBudget {
+                max_wall: Some(Duration::ZERO),
+                ..Default::default()
+            },
+            &policy,
+            make_paseo(),
+            make_verifier(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_zero_wall.stop_reason, Some(BudgetStopReason::WallTime));
+        assert!(out_zero_wall.report.trials.is_empty());
     }
 }

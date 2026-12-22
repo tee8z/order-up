@@ -1,0 +1,51 @@
+version: 1
+slug: code-intel-ab
+name: Code Intel MCP Paired A/B Suite
+description: >-
+  Paired A/B benchmark suite comparing baseline coding profiles against identical
+  profiles with `order-up code-intel` MCP enabled (`code_intel_mcp: true`) across
+  reachable pinned-SHA tasks from `tee8z/order-up`. Run with `--code-intel-db PATH`
+  in an isolated sandbox without ambient global `order-up-code-intel` MCP servers so
+  the baseline arm has clean tool isolation.
+default_target: order-up
+default_repository: tee8z/order-up
+tasks:
+  - verifier-backup-tempdir-isolation
+  - runtime-pipe-deadlock-and-bounds
+  - land-queue-merge-typestate
+profiles:
+  - id: claude-baseline
+    description: Solo Claude coder baseline without code-intel MCP.
+    coder:
+      provider: claude
+      model: claude-sonnet-5
+    prompt_version: implement-v2
+    code_intel_mcp: false
+  - id: claude-code-intel
+    description: Solo Claude coder with `order-up code-intel` MCP enabled.
+    coder:
+      provider: claude
+      model: claude-sonnet-5
+    prompt_version: implement-v2
+    code_intel_mcp: true
+  - id: codex-baseline
+    description: Solo Codex coder baseline without code-intel MCP.
+    coder:
+      provider: codex
+      model: gpt-6.2-sol
+    prompt_version: implement-v2
+    code_intel_mcp: false
+  - id: codex-code-intel
+    description: Solo Codex coder with `order-up code-intel` MCP enabled.
+    coder:
+      provider: codex
+      model: gpt-6.2-sol
+    prompt_version: implement-v2
+    code_intel_mcp: true
+defaults:
+  max_attempts: 2
+  repeats: 1
+  coder_timeout_secs: 1800
+  review_timeout_secs: 900
+  verifier_phase: verification
+  run_review: false

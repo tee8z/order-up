@@ -1,10 +1,13 @@
 //! Pinned-SHA benchmark harness for comparing models, providers, prompts, and
 //! cross-provider routing topologies (`LAB-113`).
 
+pub mod in_loop;
 pub mod report;
 pub mod runner;
 pub mod spec;
 pub mod yaml;
+
+pub use in_loop::run_eval_cli;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -813,6 +816,7 @@ async fn run_execute_cli(args: Vec<String>) -> Result<()> {
         max_attempts_override,
         run_review_override,
         poll_interval: Duration::from_secs(2),
+        code_intel_db: None,
     };
 
     if dry_run {

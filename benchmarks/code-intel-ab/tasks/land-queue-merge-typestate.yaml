@@ -1,0 +1,19 @@
+version: 1
+slug: land-queue-merge-typestate
+title: Introduce typed merge typestate and settings in order-up-controller land queue
+starting_refs:
+  base: 6d6f73ea083b3cf41c554a3c8dfe53b713019d17
+instructions: |
+  Refactor land-queue merge execution in `crates/order-up-controller/src/land_queue/` to
+  encode pre-merge verification and merge authorization as a consuming typestate with typed
+  settings so unverified candidates cannot invoke merge side effects at compile time.
+
+  Preserve existing SQLite/JSON wire compatibility and add unit/compile-fail tests covering
+  the typestate transitions.
+success_criteria:
+  - Merge execution uses a consuming typestate requiring verification evidence before merge.
+  - Existing land-queue tests and new transition tests pass cleanly under `cargo test`, `cargo clippy`, and `cargo fmt --check`.
+tags:
+  - rust
+  - controller
+  - typestate
