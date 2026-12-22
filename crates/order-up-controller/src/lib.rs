@@ -16,6 +16,7 @@ mod cluster_metrics;
 pub mod config;
 pub mod controller;
 pub mod delivery_forecasts;
+mod exit_interviews;
 pub mod fanout;
 pub mod git_queue;
 pub mod job_events;

@@ -22,6 +22,7 @@ pub mod controller_store;
 pub mod db;
 pub mod durable_splits;
 pub mod evals;
+pub mod exit_interviews;
 pub mod forecasts;
 mod git_queue;
 pub mod harness;
