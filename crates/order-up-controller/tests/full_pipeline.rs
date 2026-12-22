@@ -10025,6 +10025,16 @@ async fn simultaneous_hosted_orders_prefer_distinct_available_workers() {
                 .await
                 .unwrap()
                 .unwrap();
+        let assignments =
+            h.db.rounds_for_run_kind(&run.id, "coder_assignment")
+                .await
+                .unwrap();
+        let detail: Value =
+            serde_json::from_str(assignments[0].detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["session"], session.session);
+        assert_eq!(detail["coder"]["provider"], session.provider);
+        assert_eq!(detail["coder"]["model"], session.model);
+        assert!(detail.get("job_usage").is_none());
         providers.insert(session.provider);
     }
     assert_eq!(providers, BTreeSet::from(["claude".into(), "codex".into()]));
@@ -12547,6 +12557,57 @@ async fn enqueue_land_pr_rejects_stack_cycle_atomically() {
     close_writer(h.writer).await;
 }
 
+async fn assert_review_eval_completed(h: &TestHarness, id: &str) {
+    use order_up_controller::controller::EvalBlocker;
+    use order_up_core::evals::EvalRunStatus;
+
+    // The supervisor holds the permit through the terminal write. Wait for its
+    // release before checking persistence or attempting another launch.
+    let mut last_blocker = None;
+    let released = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            last_blocker = h.controller.eval_blocker().await.unwrap();
+            match &last_blocker {
+                None => break,
+                Some(EvalBlocker::RunInProgress) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await
+                }
+                Some(other) => panic!("review_eval {id} unexpectedly blocked by {other:?}"),
+            }
+        }
+    })
+    .await;
+    let detail = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.db.read_handle().eval_run_detail(id),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("review_eval {id} detail read timed out, last blocker {last_blocker:?}")
+    })
+    .unwrap_or_else(|err| panic!("review_eval {id} detail read failed: {err}"))
+    .unwrap_or_else(|| panic!("review_eval {id} missing, last blocker {last_blocker:?}"));
+    assert!(released.is_ok(),
+        "review_eval {id} permit still held after 30s, last blocker {last_blocker:?}, status {:?}, trials {}, error {:?}",
+        detail.run.status, detail.trials.len(), detail.run.error_message);
+    assert_eq!(
+        detail.run.status,
+        EvalRunStatus::Completed,
+        "review_eval {id} error {:?}",
+        detail.run.error_message
+    );
+    assert_eq!(detail.trials.len(), 2, "review_eval {id}");
+    assert_eq!(
+        detail
+            .trials
+            .iter()
+            .map(|trial| trial.profile_id.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["baseline", "challenger"]),
+        "review_eval {id}"
+    );
+}
+
 #[tokio::test]
 async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_model() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
@@ -12643,128 +12704,65 @@ async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_mode
     );
     assert_eq!(h.controller.eval_blocker().await.unwrap(), None);
 
-    // Valid review_eval launches asynchronously, persists trials, and releases its single-flight permit.
+    let request = order_up_controller::LaunchEvalRequest {
+        kind: "review_eval".to_owned(),
+        baseline_provider: Some("codex".to_owned()),
+        baseline_model: Some("gpt-5.4".to_owned()),
+        challenger_provider: Some("claude".to_owned()),
+        challenger_model: Some("claude-sonnet-4-6".to_owned()),
+        case_id: Some("descriptive-parameter".to_owned()),
+        challenger_instructions: None,
+        suite_slug: None,
+        target_id: None,
+        profile_filter: vec![],
+        task_filter: vec![],
+        repeats: Some(1),
+        max_attempts: None,
+        run_review: None,
+    };
+    // Hold the mock reviewers until the competing launch has been rejected.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *h.paseo.review_gate.lock().unwrap() = Some((started.clone(), release.clone()));
     let launched = h
         .controller
-        .launch_eval_run(
-            order_up_controller::LaunchEvalRequest {
-                kind: "review_eval".to_owned(),
-                baseline_provider: Some("codex".to_owned()),
-                baseline_model: Some("gpt-5.4".to_owned()),
-                challenger_provider: Some("claude".to_owned()),
-                challenger_model: Some("claude-sonnet-4-6".to_owned()),
-                case_id: Some("descriptive-parameter".to_owned()),
-                challenger_instructions: None,
-                suite_slug: None,
-                target_id: None,
-                profile_filter: vec![],
-                task_filter: vec![],
-                repeats: Some(1),
-                max_attempts: None,
-                run_review: None,
-            },
-            &[],
-        )
+        .launch_eval_run(request.clone(), &[])
         .await
         .unwrap();
     assert_eq!(
         launched.status,
         order_up_core::evals::EvalRunStatus::Running
     );
+    tokio::time::timeout(Duration::from_secs(30), started.notified())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "review_eval {} never reached the mock reviewer",
+                launched.id
+            )
+        });
 
-    // Concurrent launch while first eval holds the single-flight permit fails with Conflict.
     let concurrent = h
         .controller
-        .launch_eval_run(
-            order_up_controller::LaunchEvalRequest {
-                kind: "review_eval".to_owned(),
-                baseline_provider: Some("codex".to_owned()),
-                baseline_model: Some("gpt-5.4".to_owned()),
-                challenger_provider: Some("claude".to_owned()),
-                challenger_model: Some("claude-sonnet-4-6".to_owned()),
-                case_id: Some("descriptive-parameter".to_owned()),
-                challenger_instructions: None,
-                suite_slug: None,
-                target_id: None,
-                profile_filter: vec![],
-                task_filter: vec![],
-                repeats: Some(1),
-                max_attempts: None,
-                run_review: None,
-            },
-            &[],
-        )
+        .launch_eval_run(request.clone(), &[])
         .await
         .unwrap_err();
     assert!(
-        matches!(concurrent, order_up_core::OrderUpError::Conflict(_)),
+        matches!(concurrent, order_up_core::OrderUpError::Conflict(_))
+            && concurrent.to_string().contains("already in progress"),
         "expected Conflict during active eval, got: {concurrent}"
     );
+    *h.paseo.review_gate.lock().unwrap() = None;
+    release.notify_waiters();
+    assert_review_eval_completed(&h, &launched.id).await;
 
-    let mut finished_detail = None;
-    for _ in 0..80 {
-        if let Some(d) =
-            h.db.read_handle()
-                .eval_run_detail(&launched.id)
-                .await
-                .unwrap()
-        {
-            if d.run.status != order_up_core::evals::EvalRunStatus::Running {
-                finished_detail = Some(d);
-                break;
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let detail = finished_detail.expect("review_eval should finish and persist");
-    assert_eq!(
-        detail.run.status,
-        order_up_core::evals::EvalRunStatus::Completed,
-        "err: {:?}",
-        detail.run.error_message
-    );
-    assert_eq!(detail.trials.len(), 2);
-
-    // Give the supervisor task a brief moment to drop its semaphore permit after terminal commit.
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-
-    // Permit recovered: a second run can launch immediately after completion.
     let second = h
         .controller
-        .launch_eval_run(
-            order_up_controller::LaunchEvalRequest {
-                kind: "review_eval".to_owned(),
-                baseline_provider: Some("codex".to_owned()),
-                baseline_model: Some("gpt-5.4".to_owned()),
-                challenger_provider: Some("claude".to_owned()),
-                challenger_model: Some("claude-sonnet-4-6".to_owned()),
-                case_id: Some("descriptive-parameter".to_owned()),
-                challenger_instructions: None,
-                suite_slug: None,
-                target_id: None,
-                profile_filter: vec![],
-                task_filter: vec![],
-                repeats: Some(1),
-                max_attempts: None,
-                run_review: None,
-            },
-            &[],
-        )
+        .launch_eval_run(request.clone(), &[])
         .await
         .unwrap();
-    for _ in 0..80 {
-        if let Some(d) =
-            h.db.read_handle()
-                .eval_run_detail(&second.id)
-                .await
-                .unwrap()
-        {
-            if d.run.status != order_up_core::evals::EvalRunStatus::Running {
-                break;
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    assert_ne!(second.id, launched.id);
+    assert_review_eval_completed(&h, &second.id).await;
 
     // Execution hold refuses new eval launches with Conflict.
     h.db.set_setting(
@@ -12775,25 +12773,7 @@ async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_mode
     .unwrap();
     let held = h
         .controller
-        .launch_eval_run(
-            order_up_controller::LaunchEvalRequest {
-                kind: "review_eval".to_owned(),
-                baseline_provider: Some("codex".to_owned()),
-                baseline_model: Some("gpt-5.4".to_owned()),
-                challenger_provider: Some("claude".to_owned()),
-                challenger_model: Some("claude-sonnet-4-6".to_owned()),
-                case_id: Some("descriptive-parameter".to_owned()),
-                challenger_instructions: None,
-                suite_slug: None,
-                target_id: None,
-                profile_filter: vec![],
-                task_filter: vec![],
-                repeats: Some(1),
-                max_attempts: None,
-                run_review: None,
-            },
-            &[],
-        )
+        .launch_eval_run(request, &[])
         .await
         .unwrap_err();
     assert!(
@@ -18160,6 +18140,19 @@ async fn direct_sandbox_manager_starts_job_from_bind_callback_on_real_thread_roo
     assert!(first.job_events.owner.is_none());
     assert!(first.job_events.grant.is_none());
 
+    let assignments =
+        h.db.rounds_for_run_kind(&run_id, "coder_assignment")
+            .await
+            .unwrap();
+    let detail: serde_json::Value =
+        serde_json::from_str(assignments[0].detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["session"], first.job_events.scope.session);
+    assert_eq!(
+        detail["job_usage"]["project"],
+        first.job_events.scope.project
+    );
+    assert_eq!(detail["job_usage"]["repository"], "example/demo");
+
     let token1 = first
         .job_events
         .ingest_token
@@ -18749,6 +18742,21 @@ async fn legacy_job_events_without_sandbox_manager_url_preserves_bind_marker_and
     let run_id = queued["run_id"].as_str().unwrap().to_owned();
     let (stage, summary) = run_until_stage(&h, &run_id, "coding", 10).await;
     assert_eq!(stage, "coding", "summary: {summary}");
+
+    let assignments =
+        h.db.rounds_for_run_kind(&run_id, "coder_assignment")
+            .await
+            .unwrap();
+    let detail: Value = serde_json::from_str(assignments[0].detail.as_deref().unwrap()).unwrap();
+    let session = h.db.coding_session(&run_id, 1).await.unwrap().unwrap();
+    assert_eq!(detail["session"], session.session);
+    assert_eq!(detail["coder"]["provider"], session.provider);
+    assert_eq!(
+        detail["job_usage"],
+        json!({
+            "target_id": "demo", "project": "demo", "repository": "example/demo"
+        })
+    );
 
     {
         let prompts = h.paseo.coder_prompts.lock().unwrap();

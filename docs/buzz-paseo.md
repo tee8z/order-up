@@ -259,6 +259,36 @@ This direct path bypasses `buzz-job-receiver bind` and the `buzz-job-receiver se
 The bind callback waits at most 210 seconds (or `timeout_secs`, if lower) for the start, below the bridge's 240-second callback timeout.
 When `sandbox_manager_url` is omitted, Order Up preserves the legacy bind and relay workflow below.
 
+### Optional implementation turn usage
+
+Upgrade Order Up and any relay receiver before enabling usage on a Ghost Kitchen
+manager. Enable it only for newly assigned jobs. An older assignment has no
+stored usage scope, so Order Up refuses its reports. Local single-binary sessions
+continue to use the adapter summary.
+
+For direct HTTP, send the [turn usage fixture](../crates/order-up-server/tests/fixtures/turn-usage.json)
+as the event payload. The session and project come from the direct scope. The
+relay receiver adds these two fields from the verified binding to the observation.
+Order Up checks them against the implementation assignment, repository, target,
+run and attempt. It obtains the provider and model from the coding session.
+
+For direct HTTP retries, Order Up compares the body using the original event
+timestamp when the stored session and project match the verified assignment.
+This covers runner results and usage in the same batch. Relay events and older
+events without a recorded direct scope still require the original timestamp.
+
+A direct sequence identifies one observation across all kinds. Repeated delivery
+through either transport counts once per session, turn UUID and initial flag.
+Conflicting measurements fail without a receipt. Send explicit nulls for missing
+measurements. To protect aggregate reports from overflow, Order Up rejects a
+turn or cumulative session exceeding 2,147,483,647 for any token counter or
+1,000,000,000,000 microdollars ($1 million). The turn ledger retains nulls
+and integer microdollars. Session totals sum each reported field independently,
+falling back to adapter values when a field is absent throughout the session.
+A missing field without an adapter value displays as zero in the existing
+reports. Partial reports can therefore undercount spend. Usage cannot satisfy
+a verification gate or authorize a merge.
+
 ### Legacy workspace bind fallback
 
 When `job_events` is enabled without `sandbox_manager_url`, the bind callback runs `buzz-job-receiver bind` instead of starting a sandbox.

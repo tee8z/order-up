@@ -5742,8 +5742,9 @@ impl ControllerStore {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format_utc_seconds(now));
 
-        let has_table: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_usage')",
+        let (has_table, has_turn_usage): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_usage'),
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'job_turn_usage')",
         )
         .fetch_one(&mut *conn)
         .await
@@ -5787,6 +5788,9 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
 
+        if has_turn_usage {
+            crate::controller_events::job_usage::refresh(conn, &id).await?;
+        }
         Ok(id)
     }
 
