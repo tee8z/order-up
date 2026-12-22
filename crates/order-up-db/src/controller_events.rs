@@ -13,6 +13,8 @@
 
 mod cluster;
 mod job_observations;
+pub(crate) mod job_usage;
+pub use job_usage::TurnUsagePayload;
 mod observed;
 pub(crate) use cluster::record as cluster_record;
 pub use cluster::{
@@ -348,8 +350,16 @@ impl DecodedBatch {
         Ok(AuthorizedBatch {
             kitchen_id: scope.kitchen_id,
             events: self.0,
+            direct_scopes: None,
         })
     }
+}
+
+/// Scope supplied by the direct job endpoint, never inferred from a source ID.
+#[derive(Debug)]
+pub struct DirectJobScope {
+    pub session: String,
+    pub project: String,
 }
 
 /// The sole writer accepts the checked events and their kitchen as one unit.
@@ -362,6 +372,7 @@ impl DecodedBatch {
 pub struct AuthorizedBatch {
     kitchen_id: String,
     events: Vec<ControllerEvent>,
+    direct_scopes: Option<Vec<DirectJobScope>>,
 }
 
 /// Decode a request body (`{"events": [...]}` or a bare array) into validated
@@ -673,6 +684,7 @@ pub struct TestCasePayload {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum JobObservation<'a> {
+    TurnUsage(TurnUsagePayload),
     HeavyGateAdmission {
         wait_ms: u64,
         outcome: AdmissionOutcome,
@@ -716,6 +728,7 @@ pub struct WorkSplitPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OwnedJobObservation {
+    TurnUsage(TurnUsagePayload),
     HeavyGateAdmission(HeavyGateAdmissionPayload),
     RunnerResult(RunnerResultPayload),
     WorkSplit(WorkSplitPayload),
@@ -763,6 +776,12 @@ fn parse_job_observation(value: &Value) -> Result<OwnedJobObservation, EventErro
     let invalid = || EventError::Invalid("invalid payload.job_observation".to_owned());
     let observation = JobObservation::deserialize(value).map_err(|_| invalid())?;
     let owned = match &observation {
+        JobObservation::TurnUsage(usage) => {
+            if !usage.is_valid() {
+                return Err(invalid());
+            }
+            OwnedJobObservation::TurnUsage(usage.clone())
+        }
         JobObservation::HeavyGateAdmission { wait_ms, outcome } => {
             OwnedJobObservation::HeavyGateAdmission(HeavyGateAdmissionPayload {
                 wait_ms: *wait_ms,
@@ -1361,6 +1380,27 @@ fn write_canonical_capacity<W: Write>(w: &mut W, cap: &CapacityPayload) {
 fn write_canonical_job_observation<W: Write>(w: &mut W, obs: &OwnedJobObservation) {
     let _ = w.write_all(b"{");
     match obs {
+        OwnedJobObservation::TurnUsage(u) => {
+            let mut first = true;
+            write_nullable_i64(w, &mut first, "cache_read_tokens", u.cache_read_tokens);
+            write_nullable_i64(w, &mut first, "cache_write_tokens", u.cache_write_tokens);
+            write_nullable_i64(w, &mut first, "cost_microusd", u.cost_microusd);
+            write_key(w, &mut first, "initial");
+            let _ = write!(w, "{}", u.initial);
+            write_nullable_i64(w, &mut first, "input_tokens", u.input_tokens);
+            write_key(w, &mut first, "kind");
+            write_json_str(w, "turn_usage");
+            write_nullable_i64(w, &mut first, "output_tokens", u.output_tokens);
+            write_key(w, &mut first, "project");
+            write_json_str(w, &u.project);
+            write_key(w, &mut first, "role");
+            write_json_str(w, &u.role);
+            write_key(w, &mut first, "session");
+            let _ = write!(w, r#""{}""#, u.session);
+            write_nullable_i64(w, &mut first, "total_tokens", u.total_tokens);
+            write_key(w, &mut first, "turn_id");
+            let _ = write!(w, r#""{}""#, u.turn_id);
+        }
         OwnedJobObservation::HeavyGateAdmission(HeavyGateAdmissionPayload { wait_ms, outcome }) => {
             let _ = write!(
                 w,
@@ -1501,6 +1541,10 @@ fn write_canonical_payload<W: Write>(w: &mut W, payload: &ControllerEventPayload
 }
 
 fn hash_event(event: &ControllerEvent) -> String {
+    hash_event_at(event, event.source_time_ns)
+}
+
+fn hash_event_at(event: &ControllerEvent, source_time_ns: i64) -> String {
     let ControllerEvent {
         event_id: _,
         observer,
@@ -1519,7 +1563,7 @@ fn hash_event(event: &ControllerEvent) -> String {
         target_sha,
         pr_number,
         gate,
-        source_time_ns,
+        source_time_ns: _,
         payload: _,
         payload_json,
         payload_hash: _,
@@ -1659,6 +1703,19 @@ async fn has_column(conn: &mut SqliteConnection, table: &str, column: &str) -> s
 }
 
 impl AuthorizedBatch {
+    pub fn with_direct_scopes(mut self, scopes: Vec<DirectJobScope>) -> Result<Self, EventError> {
+        if scopes.len() != self.events.len()
+            || self
+                .events
+                .iter()
+                .any(|e| e.payload.job_observation.is_none())
+        {
+            return Err(EventError::Invalid("invalid direct job batch".into()));
+        }
+        self.direct_scopes = Some(scopes);
+        Ok(self)
+    }
+
     // Internal collectors build events one at a time and can exceed the HTTP batch cap.
     fn collected(
         kitchen_id: String,
@@ -1696,9 +1753,10 @@ impl AuthorizedBatch {
             conflicts: 0,
             events: Vec::with_capacity(events.len()),
         };
-        for event in events {
-            let existing: Option<(String, String)> = sqlx::query_as(
-                "SELECT event_id, payload_hash FROM controller_events
+        for (index, event) in events.iter().enumerate() {
+            let direct = self.direct_scopes.as_ref().map(|scopes| &scopes[index]);
+            let existing: Option<(String, String, i64)> = sqlx::query_as(
+                "SELECT event_id, payload_hash, source_time_ns FROM controller_events
              WHERE kitchen_id = ? AND repo = ? AND COALESCE(run_id, '') = COALESCE(?, '')
                AND observer = ? AND source_event_id = ?",
             )
@@ -1711,17 +1769,29 @@ impl AuthorizedBatch {
             .await
             .map_err(db_err)?;
             let (status, projected) = match existing {
-                Some((_, hash)) if hash == event.payload_hash => {
+                Some((ref original, ref hash, time))
+                    if matches_delivery(conn, event, direct, original, hash, time).await? =>
+                {
                     ack.duplicates += 1;
                     (AckStatus::Duplicate, false)
                 }
-                Some((original, hash)) => {
+                Some((original, hash, _)) => {
                     record_conflict(conn, event, &original, &hash, received_at_ns).await?;
                     ack.conflicts += 1;
                     (AckStatus::Conflict, false)
                 }
                 None => {
+                    if let Some(OwnedJobObservation::TurnUsage(usage)) =
+                        &event.payload.job_observation
+                    {
+                        job_usage::record(conn, event, usage, received_at_ns).await?;
+                    }
                     insert_event(conn, event, received_at_ns).await?;
+                    if let Some(scope) = direct {
+                        sqlx::query("INSERT INTO direct_job_event_scopes (event_id, session, project) VALUES (?, ?, ?)")
+                            .bind(&event.event_id).bind(&scope.session).bind(&scope.project)
+                            .execute(&mut *conn).await.map_err(db_err)?;
+                    }
                     if event.observer == Observer::Gate && event.kind == EventKind::Point {
                         job_observations::flush_pending_in_tx(conn, &event.kitchen_id)
                             .await
@@ -1750,6 +1820,47 @@ impl AuthorizedBatch {
 
 fn db_err(e: sqlx::Error) -> order_up_core::OrderUpError {
     order_up_core::OrderUpError::Database(e.to_string())
+}
+
+// Only the direct HTTP sender stamps each delivery anew. Keep historical hashes
+// and relay semantics intact, even for a relay using a direct-looking source ID.
+async fn matches_delivery(
+    conn: &mut SqliteConnection,
+    event: &ControllerEvent,
+    direct: Option<&DirectJobScope>,
+    original: &str,
+    hash: &str,
+    time: i64,
+) -> Result<bool, order_up_core::OrderUpError> {
+    let Some(scope) = direct else {
+        return Ok(hash == event.payload_hash);
+    };
+    let same_scope: Option<bool> = sqlx::query_scalar(
+        "SELECT session = ? AND project = ? FROM direct_job_event_scopes WHERE event_id = ?",
+    )
+    .bind(&scope.session)
+    .bind(&scope.project)
+    .bind(original)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    match same_scope {
+        // Pre-upgrade events have no stored direct scope. Retain exact replay only.
+        None => return Ok(hash == event.payload_hash),
+        Some(false) => return Ok(false),
+        Some(true) => {}
+    }
+    if hash == event.payload_hash {
+        return Ok(true);
+    }
+    if time == event.source_time_ns || hash_event_at(event, time) != hash {
+        return Ok(false);
+    }
+    Ok(
+        job_usage::assignment(conn, event, &scope.session, &scope.project)
+            .await?
+            .is_some(),
+    )
 }
 
 async fn insert_event(
@@ -3041,6 +3152,22 @@ mod tests {
                     observed_ms: 1000,
                     managed_ms: 800,
                     idle_ms: 200,
+                })),
+                ..Default::default()
+            },
+            ControllerEventPayload {
+                job_observation: Some(OwnedJobObservation::TurnUsage(TurnUsagePayload {
+                    session: uuid::Uuid::from_u128(1),
+                    project: "test-project".into(),
+                    role: "implement".into(),
+                    turn_id: uuid::Uuid::from_u128(2),
+                    initial: false,
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    total_tokens: Some(12),
+                    cache_read_tokens: None,
+                    cache_write_tokens: Some(0),
+                    cost_microusd: None,
                 })),
                 ..Default::default()
             },

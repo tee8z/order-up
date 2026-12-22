@@ -129,6 +129,7 @@ pub async fn summarize_in_tx(
            AND source_time_ns >= ?1
            AND source_time_ns <= ?2
            AND json_type(payload_json, '$.job_observation') = 'object'
+           AND json_extract(payload_json, '$.job_observation.kind') != 'turn_usage'
          ORDER BY source_time_ns DESC, event_id DESC
          LIMIT ?3",
     )
@@ -155,6 +156,7 @@ pub async fn summarize_in_tx(
         };
         out.observations += 1;
         match obs {
+            JobObservation::TurnUsage(_) => continue,
             JobObservation::HeavyGateAdmission { wait_ms, outcome } => {
                 match outcome {
                     AdmissionOutcome::Admitted => out.heavy_gate.admitted += 1,
@@ -285,6 +287,7 @@ impl RollupRunnerRow {
 
 fn apply_observation_to_totals(totals: &mut JobObservationTotals, obs: &JobObservation<'_>) {
     match obs {
+        JobObservation::TurnUsage(_) => {}
         JobObservation::HeavyGateAdmission { wait_ms, outcome } => {
             match outcome {
                 AdmissionOutcome::Admitted => {

@@ -3342,6 +3342,30 @@ impl PipelineContext {
         let bundle_str = bundle_path.to_string_lossy().into_owned();
         let session_str = session_uuid.to_string();
 
+        // Both automatic and pinned assignments must bind remote usage to
+        // the same launch scope, even if the target is reconfigured later.
+        let mut detail = json!({
+            "assignment_version": 1,
+            "role": "implement",
+            "session": session_str,
+        });
+        if self.config.buzz.is_none()
+            && self.config.runtime == order_up_core::config::RuntimeMode::Remote
+            && self.config.job_events.is_some()
+        {
+            detail["job_usage"] = json!({
+                "repository": profile.repository,
+                "target_id": run.target_id,
+                "project": order_up_adapters::buzz::sanitize_scope_project(
+                    Some(run.target_id.as_str()), &profile.repository),
+            });
+        }
+        let describe_assignment = move |coder: &crate::config::AgentActor, family: Option<&str>| {
+            detail["coder"] = json!({ "provider": coder.provider, "model": coder.model });
+            detail["coder_family"] = json!(family);
+            detail
+        };
+
         let actor = if hosted && prefs.coder.is_none() {
             let agent_policy_c = agent_policy.clone();
             let prefs_c = prefs.clone();
@@ -3363,13 +3387,7 @@ impl PipelineContext {
                     );
                     let coder_family =
                         agent_policy_c.model_family_for(&chosen.provider, &chosen.model);
-                    let assignment_detail = json!({
-                        "assignment_version": 1,
-                        "role": "implement",
-                        "coder": { "provider": chosen.provider, "model": chosen.model },
-                        "session": session_str,
-                        "coder_family": coder_family,
-                    });
+                    let assignment_detail = describe_assignment(&chosen, coder_family.as_deref());
                     let detail = serde_json::to_string(&assignment_detail)
                         .map_err(|err| order_up_core::OrderUpError::InvalidData(err.to_string()))?;
                     Ok(order_up_db::write_db::CodingAssignmentSelection {
@@ -3406,13 +3424,7 @@ impl PipelineContext {
             chosen
         } else {
             let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
-            let assignment_detail = json!({
-                "assignment_version": 1,
-                "role": "implement",
-                "coder": { "provider": actor.provider, "model": actor.model },
-                "session": session_str,
-                "coder_family": coder_family,
-            });
+            let assignment_detail = describe_assignment(&actor, coder_family.as_deref());
             self.db
                 .begin_coding_assignment(
                     (actor.provider.clone(), actor.model.clone()),

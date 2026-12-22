@@ -1743,3 +1743,416 @@ async fn scoped_observer_tokens_isolate_repos_reject_gate_test_cases_and_capacit
     drop(writer);
     drop(db);
 }
+
+const USAGE_SESSION: &str = "22000000-0000-4000-8000-000000000001";
+
+async fn seed_remote_assignment(path: &Path, attempt: i64, session: &str) {
+    use sqlx::ConnectOptions;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, created, updated, target_id)
+         VALUES ('run-usage', 1, 'TEST-1', 'Usage', '', 'fp', 'coding', '2026-12-15', '2026-12-15', 'widgets')")
+        .execute(&mut conn).await.unwrap();
+    sqlx::query(
+        "INSERT INTO coding_sessions (run_id, attempt, session, base, bundle, provider, model, preferences, deadline)
+         VALUES ('run-usage', ?, ?, 'base', '', 'provider-a', 'model-a', '{}', 0)")
+        .bind(attempt).bind(session).execute(&mut conn).await.unwrap();
+    sqlx::query(
+        "INSERT INTO rounds (run_id, attempt, round, kind, detail)
+         VALUES ('run-usage', ?, 0, 'coder_assignment', ?)",
+    )
+    .bind(attempt)
+    .bind(
+        json!({"assignment_version":1,"coder":{"provider":"provider-a","model":"model-a"},
+            "session":session,"role":"implement","job_usage":{
+            "target_id":"widgets","project":"widgets","repository":"example/widgets"
+        }})
+        .to_string(),
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+fn direct_usage(kitchen: &str) -> Value {
+    let body: Value = serde_json::from_str(include_str!("fixtures/turn-usage.json")).unwrap();
+    json!({"events":[{"scope":{
+        "kitchen": kitchen, "run":"run-usage", "attempt":"1", "session":USAGE_SESSION,
+        "project":"widgets", "repository":"example/widgets"
+    }, "seq": 0, "payload":body, "observed_at": "2026-12-15T17:59:00Z"}]})
+}
+
+async fn usage_token(app: &axum::Router, attempt: i64) -> String {
+    let (status, token) = send(
+        app,
+        post_owner_json(
+            "/api/v1/events/tokens",
+            &json!({
+                "observer":"gate", "repo":"example/widgets", "run_id":"run-usage",
+                "attempt":attempt, "capability":"job_events", "ttl_seconds":3600
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{token}");
+    token["token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn direct_mixed_retry_after_lost_response_checks_body_scope_and_assignment() {
+    use sqlx::ConnectOptions;
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&path, tmp.path()).await;
+    seed_remote_assignment(&path, 1, USAGE_SESSION).await;
+    let token = usage_token(&app, 1).await;
+    let post = |batch: &Value| {
+        post_bearer_json("order-up.lab.example", "/api/v1/job-events", &token, batch)
+    };
+    let mut batch = direct_usage(&fetch_kitchen_id(&app).await);
+    let mut runner = batch["events"][0].clone();
+    runner["payload"] = json!({"kind":"runner_result","runner":"cargo-test",
+        "outcome":"passed","duration_ms":420});
+    batch["events"][0]["seq"] = json!(1);
+    batch["events"].as_array_mut().unwrap().insert(0, runner);
+    let (status, ack) = send(&app, post(&batch)).await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["accepted"], 2);
+    let stored = || {
+        sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT event_id, source_time_ns, payload_hash FROM controller_events ORDER BY event_id"
+    ).fetch_all(db.readers())
+    };
+    let original = stored().await.unwrap();
+    assert_eq!(original.len(), 2);
+
+    // A lost HTTP response leaves both sequences pending. The next POST
+    // stamps the entire batch with the new delivery time.
+    for item in batch["events"].as_array_mut().unwrap() {
+        item["observed_at"] = json!("2026-12-15T18:00:00Z");
+    }
+    let (status, retry) = send(&app, post(&batch)).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["acked_seqs"], json!([0, 1]), "{retry}");
+    assert_eq!(retry["deduplicated"], 2);
+    assert!(retry.get("conflicts").is_none());
+    assert_eq!(stored().await.unwrap(), original);
+    let totals = order_up_db::controller_events::summarize_job_observation_totals(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(totals.runner_results_total, 1);
+    let tokens: i64 = sqlx::query_scalar("SELECT SUM(total_tokens) FROM session_usage")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(tokens, 22);
+
+    for (field, value, remaining) in [
+        (
+            "/events/0/payload",
+            batch["events"][1]["payload"].clone(),
+            1,
+        ),
+        ("/events/0/payload/duration_ms", json!(421), 1),
+        ("/events/0/scope/project", json!("other"), 1),
+        ("/events/0/scope/session", json!("other"), 1),
+        ("/events/1/payload/cost_microusd", json!(0), 0),
+    ] {
+        let mut changed = batch.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        let (status, ack) = send(&app, post(&changed)).await;
+        assert_eq!(status, StatusCode::OK, "{field} {ack}");
+        assert_eq!(ack["acked_seqs"], json!([remaining]), "{field} {ack}");
+        assert_eq!(ack["conflicts"], 1);
+    }
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("UPDATE coding_sessions SET model='different' WHERE run_id='run-usage'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (_, ack) = send(&app, post(&batch)).await;
+    assert_eq!(ack["acked_seqs"], json!([]), "{ack}");
+    assert_eq!(ack["conflicts"], 2);
+    assert_eq!(stored().await.unwrap(), original);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn direct_and_relay_usage_share_one_session_even_across_adapter_writes() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&path, tmp.path()).await;
+    seed_remote_assignment(&path, 1, USAGE_SESSION).await;
+    let kitchen = fetch_kitchen_id(&app).await;
+    let token = usage_token(&app, 1).await;
+    let direct = |batch: &Value| {
+        post_bearer_json("order-up.lab.example", "/api/v1/job-events", &token, batch)
+    };
+    let mut batch = direct_usage(&kitchen);
+    let (status, ack) = send(&app, direct(&batch)).await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["acked_seqs"], json!([0]));
+    batch["events"][0]["observed_at"] = json!("2026-12-15T17:59:01Z");
+    let (_, retry) = send(&app, direct(&batch)).await;
+    assert_eq!(retry["deduplicated"], 1, "{retry}");
+
+    let mut body = batch["events"][0]["payload"].clone();
+    body["session"] = json!(USAGE_SESSION);
+    body["project"] = json!("widgets");
+    let relay = json!([{"schema_version":1, "observer":"gate", "kind":"point",
+        "source_event_id":"relay-turn-0", "kitchen_id":kitchen, "repo":"example/widgets",
+        "run_id":"run-usage", "attempt":1, "source_time_ns":1_797_357_540_000_000_000_i64,
+        "payload":{"job_observation":body}}]);
+    let (status, ack) = send(&app, post_owner_json("/api/v1/events", &relay)).await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["events"][0]["job_observation_stored"], true);
+    let mut changed_relay = relay.clone();
+    changed_relay[0]["source_time_ns"] = json!(1_797_357_541_000_000_000_i64);
+    let (_, ack) = send(&app, post_owner_json("/api/v1/events", &changed_relay)).await;
+    assert_eq!(ack["conflicts"], 1, "{ack}");
+    let usage_id = format!("run-usage:1:implement:{USAGE_SESSION}");
+    let read = || {
+        sqlx::query_as::<_,(i64,i64,i64,i64,f64,i64)>(
+        "SELECT input_tokens, output_tokens, total_tokens, cached_tokens, cost_usd, insertions
+         FROM session_usage WHERE provider='provider-a' AND model='model-a' AND target_id='widgets'")
+        .fetch_all(db.readers())
+    };
+    assert_eq!(read().await.unwrap(), vec![(15, 7, 22, 3, 0.0, 0)]);
+    db.record_session_usage(
+        serde_json::from_value(json!({
+            "id":usage_id, "target_id":"widgets", "run_id":"run-usage", "attempt":1,
+            "role":"implement", "provider":"provider-a", "model":"model-a",
+            "insertions":42, "cost_usd":0.25, "total_tokens":999
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read().await.unwrap(), vec![(15, 7, 22, 3, 0.25, 42)]);
+
+    // The initial snapshot may arrive after its turn. Explicit zero overrides
+    // adapter cost while a missing cost above retained the adapter's estimate.
+    batch["events"][0]["seq"] = json!(1);
+    batch["events"][0]["payload"]["initial"] = json!(true);
+    batch["events"][0]["payload"]["cost_microusd"] = json!(0);
+    let (_, ack) = send(&app, direct(&batch)).await;
+    assert_eq!(ack["acked_seqs"], json!([1]), "{ack}");
+    assert_eq!(read().await.unwrap(), vec![(30, 14, 44, 6, 0.0, 42)]);
+    batch["events"][0]["seq"] = json!(2);
+    batch["events"][0]["payload"]["turn_id"] = json!("33000000-0000-4000-8000-000000000001");
+    batch["events"][0]["payload"]["cost_microusd"] = json!(123456);
+    let (_, ack) = send(&app, direct(&batch)).await;
+    assert_eq!(ack["acked_seqs"], json!([2]));
+    assert_eq!(read().await.unwrap(), vec![(45, 21, 66, 9, 0.123456, 42)]);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn turn_usage_fails_closed_and_rolls_back_conflicting_batches() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&path, tmp.path()).await;
+    let batch = direct_usage(&fetch_kitchen_id(&app).await);
+    let token = usage_token(&app, 1).await;
+    let post = |value: &Value| {
+        post_bearer_json("order-up.lab.example", "/api/v1/job-events", &token, value)
+    };
+    assert_eq!(send(&app, post(&batch)).await.0, StatusCode::FORBIDDEN);
+    seed_remote_assignment(&path, 1, USAGE_SESSION).await;
+    for (key, bad) in [
+        ("session", json!("44000000-0000-4000-8000-000000000001")),
+        ("repository", json!("example/other")),
+        ("attempt", json!(2)),
+        ("project", json!("other")),
+    ] {
+        let mut altered = batch.clone();
+        altered["events"][0]["scope"][key] = bad;
+        let (status, ack) = send(&app, post(&altered)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key} {ack}");
+    }
+    for (key, bad) in [
+        ("role", json!("review")),
+        ("input_tokens", json!(-1)),
+        ("model", json!("spoof")),
+        ("session", json!(USAGE_SESSION)),
+        ("turn_id", json!("invalid")),
+    ] {
+        let mut altered = batch.clone();
+        altered["events"][0]["payload"][key] = bad;
+        let (status, ack) = send(&app, post(&altered)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{key} {ack}");
+    }
+    let mut second = batch["events"][0].clone();
+    second["seq"] = json!(1);
+    second["payload"]["cost_microusd"] = json!(0);
+    let conflict = json!({"events":[batch["events"][0],second]});
+    let (status, ack) = send(&app, post(&conflict)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{ack}");
+    use sqlx::ConnectOptions;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM rounds WHERE kind='coder_assignment'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    let original: Value = serde_json::from_str(&detail).unwrap();
+    let mut wrong_model = original.clone();
+    wrong_model["coder"]["model"] = json!("other");
+    let mut legacy = original;
+    legacy.as_object_mut().unwrap().remove("job_usage");
+    for changed in [wrong_model, legacy] {
+        sqlx::query("UPDATE rounds SET detail=? WHERE kind='coder_assignment'")
+            .bind(changed.to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(send(&app, post(&batch)).await.0, StatusCode::FORBIDDEN);
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM controller_events), (SELECT COUNT(*) FROM job_turn_usage),
+                (SELECT COUNT(*) FROM session_usage)",
+    )
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn oversized_usage_does_not_break_session_or_fleet_totals() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&path, tmp.path()).await;
+    let kitchen = fetch_kitchen_id(&app).await;
+    for (attempt, session) in [
+        (1, USAGE_SESSION),
+        (2, "22000000-0000-4000-8000-000000000002"),
+    ] {
+        seed_remote_assignment(&path, attempt, session).await;
+        let token = usage_token(&app, attempt).await;
+        let post = |batch: &Value| {
+            post_bearer_json("order-up.lab.example", "/api/v1/job-events", &token, batch)
+        };
+        let mut batch = direct_usage(&kitchen);
+        batch["events"][0]["scope"]["session"] = json!(session);
+        batch["events"][0]["scope"]["attempt"] = json!(attempt);
+        batch["events"][0]["payload"]["cost_microusd"] = json!(125_000);
+        if attempt == 2 {
+            // A single counter this large would overflow the fleet SUM with attempt 1.
+            let mut oversized = batch.clone();
+            oversized["events"][0]["payload"]["input_tokens"] = json!(i64::MAX);
+            assert_eq!(
+                send(&app, post(&oversized)).await.0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        assert_eq!(send(&app, post(&batch)).await.0, StatusCode::OK);
+        // Individually valid deltas can still exceed a cumulative limit.
+        batch["events"][0]["seq"] = json!(1);
+        batch["events"][0]["payload"]["initial"] = json!(true);
+        for (key, limit) in [
+            ("input_tokens", i64::from(i32::MAX)),
+            ("cost_microusd", 1_000_000_000_000),
+        ] {
+            let mut oversized = batch.clone();
+            oversized["events"][0]["payload"][key] = json!(limit);
+            assert_eq!(
+                send(&app, post(&oversized)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    let summary = db.summarize_session_usage(None).await.unwrap();
+    assert_eq!(summary.total_sessions, 2);
+    assert_eq!(summary.input_tokens, 30);
+    assert_eq!(summary.cost_usd, 0.25);
+    let turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_turn_usage")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(turns, 2);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn merged_pr_cost_includes_failed_attempt_once_across_replays() {
+    use sqlx::ConnectOptions;
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&path, tmp.path()).await;
+    let kitchen = fetch_kitchen_id(&app).await;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    for (attempt, session, micros) in [
+        (1, USAGE_SESSION, 125_000),
+        (2, "22000000-0000-4000-8000-000000000002", 375_000),
+    ] {
+        seed_remote_assignment(&path, attempt, session).await;
+        sqlx::query("UPDATE runs SET attempt=? WHERE id='run-usage'")
+            .bind(attempt)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let token = usage_token(&app, attempt).await;
+        // The new attempt may reuse both the sequence and turn UUID.
+        let mut batch = direct_usage(&kitchen);
+        batch["events"][0]["scope"]["session"] = json!(session);
+        batch["events"][0]["scope"]["attempt"] = json!(attempt);
+        batch["events"][0]["payload"]["cost_microusd"] = json!(micros);
+        for _ in 0..2 {
+            let (status, ack) = send(
+                &app,
+                post_bearer_json("order-up.lab.example", "/api/v1/job-events", &token, &batch),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{ack}");
+            assert_eq!(ack["acked_seqs"], json!([0]));
+        }
+        sqlx::query(
+            "INSERT INTO rounds (run_id,attempt,round,kind,outcome)
+            VALUES ('run-usage',?,1,'full',?)",
+        )
+        .bind(attempt)
+        .bind(if attempt == 1 { "fail" } else { "pass" })
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE runs SET stage='merged', pr_url='https://github.com/example/widgets/pull/5'
+        WHERE id='run-usage'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let report = order_up_db::autonomy::verified_autonomy_from_db(
+        &mut conn,
+        &std::collections::BTreeMap::from([("widgets".into(), "example/widgets".into())]),
+        30,
+        None,
+        datetime!(2026-12-15 18:00:00 UTC),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.overall.total_tokens, 44);
+    assert_eq!(report.overall.merged_prs, 1);
+    assert_eq!(report.overall.reported_cost_per_merged_pr_usd, Some(0.5));
+    drop(db);
+    close_writer(writer).await;
+}

@@ -3397,6 +3397,7 @@ pub async fn ingest_job_events(
         .clamp(1, i64::MAX as i128) as i64;
     let mut envelopes = Vec::with_capacity(batch.events.len());
     let mut seqs = Vec::with_capacity(batch.events.len());
+    let mut scopes = Vec::with_capacity(batch.events.len());
 
     for item in batch.events {
         let kitchen = match validate_direct_scope_str(&item.scope.kitchen, "scope.kitchen") {
@@ -3485,7 +3486,17 @@ pub async fn ingest_job_events(
             ));
         }
 
+        // A sequence identifies one immutable observation, regardless of kind.
         let source_event_id = format!("job-event:{run_id}:{attempt_key}:{}", item.seq);
+        if obs_map.get("kind").and_then(serde_json::Value::as_str) == Some("turn_usage") {
+            if obs_map.contains_key("session") || obs_map.contains_key("project") {
+                return event_error_response(EventError::Invalid(
+                    "turn usage scope belongs in scope only".to_owned(),
+                ));
+            }
+            obs_map.insert("session".to_owned(), serde_json::json!(item.scope.session));
+            obs_map.insert("project".to_owned(), serde_json::json!(item.scope.project));
+        }
         let mut envelope = serde_json::Map::new();
         envelope.insert(
             "schema_version".to_owned(),
@@ -3515,6 +3526,10 @@ pub async fn ingest_job_events(
         );
         envelopes.push(serde_json::Value::Object(envelope));
         seqs.push(item.seq);
+        scopes.push(order_up_db::controller_events::DirectJobScope {
+            session: item.scope.session,
+            project: item.scope.project,
+        });
     }
 
     let encoded = match serde_json::to_vec(&envelopes) {
@@ -3525,7 +3540,10 @@ pub async fn ingest_job_events(
         Ok(events) => events,
         Err(err) => return event_error_response(err),
     };
-    let batch = match events.authorize(scope) {
+    let batch = match events
+        .authorize(scope)
+        .and_then(|batch| batch.with_direct_scopes(scopes))
+    {
         Ok(batch) => batch,
         Err(err) => return event_error_response(err),
     };
