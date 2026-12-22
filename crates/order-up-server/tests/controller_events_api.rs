@@ -64,6 +64,7 @@ async fn open_with_router(
         paseo_cgroup: None,
     });
 
+    let projects = tmp_dir.join("projects.toml");
     let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db.clone()),
@@ -73,7 +74,7 @@ async fn open_with_router(
         builder,
         logs_dir: None,
         bundled_benchmarks: None,
-        projects_file: None,
+        projects_file: projects.is_file().then_some(projects),
         fallback_registry: ProjectRegistry::default(),
         limits: Limits::default(),
         live_environments: vec!["staging".to_owned()],
@@ -1747,6 +1748,10 @@ async fn scoped_observer_tokens_isolate_repos_reject_gate_test_cases_and_capacit
 const USAGE_SESSION: &str = "22000000-0000-4000-8000-000000000001";
 
 async fn seed_remote_assignment(path: &Path, attempt: i64, session: &str) {
+    seed_assignment_for_repo(path, attempt, session, "example/widgets").await
+}
+
+async fn seed_assignment_for_repo(path: &Path, attempt: i64, session: &str, repository: &str) {
     use sqlx::ConnectOptions;
     let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
@@ -1769,7 +1774,7 @@ async fn seed_remote_assignment(path: &Path, attempt: i64, session: &str) {
     .bind(
         json!({"assignment_version":1,"coder":{"provider":"provider-a","model":"model-a"},
             "session":session,"role":"implement","job_usage":{
-            "target_id":"widgets","project":"widgets","repository":"example/widgets"
+            "target_id":"widgets","project":"widgets","repository":repository
         }})
         .to_string(),
     )
@@ -1787,12 +1792,16 @@ fn direct_usage(kitchen: &str) -> Value {
 }
 
 async fn usage_token(app: &axum::Router, attempt: i64) -> String {
+    usage_token_for_repo(app, attempt, "example/widgets").await
+}
+
+async fn usage_token_for_repo(app: &axum::Router, attempt: i64, repository: &str) -> String {
     let (status, token) = send(
         app,
         post_owner_json(
             "/api/v1/events/tokens",
             &json!({
-                "observer":"gate", "repo":"example/widgets", "run_id":"run-usage",
+                "observer":"gate", "repo":repository, "run_id":"run-usage",
                 "attempt":attempt, "capability":"job_events", "ttl_seconds":3600
             }),
         ),
@@ -1882,6 +1891,136 @@ async fn direct_mixed_retry_after_lost_response_checks_body_scope_and_assignment
     assert_eq!(ack["acked_seqs"], json!([]), "{ack}");
     assert_eq!(ack["conflicts"], 2);
     assert_eq!(stored().await.unwrap(), original);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn retried_initial_and_final_usage_charge_once_each_and_link_one_scored_turn() {
+    use sqlx::ConnectOptions;
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    std::fs::write(
+        tmp.path().join("projects.toml"),
+        r#"version = 2
+[targets.widgets]
+name = "Widgets"
+project = "TEST"
+repository = "Acme/Widget"
+branch = "main"
+deployment = "Manual."
+"#,
+    )
+    .unwrap();
+    let (app, db, writer) = open_app(&path, tmp.path()).await;
+    seed_assignment_for_repo(&path, 1, USAGE_SESSION, "Acme/Widget").await;
+    let token = usage_token_for_repo(&app, 1, "Acme/Widget").await;
+    let post = |batch: &Value| {
+        post_bearer_json("order-up.lab.example", "/api/v1/job-events", &token, batch)
+    };
+    let mut batch = direct_usage(&fetch_kitchen_id(&app).await);
+    // A lowercased event with its own matching token still cannot claim
+    // the mixed-case assignment. Only trace identity checks normalize slugs.
+    batch["events"][0]["scope"]["repository"] = json!("acme/widget");
+    let other = usage_token_for_repo(&app, 1, "acme/widget").await;
+    let wrong_case = post_bearer_json("order-up.lab.example", "/api/v1/job-events", &other, &batch);
+    assert_eq!(send(&app, wrong_case).await.0, StatusCode::FORBIDDEN);
+    batch["events"][0]["scope"]["repository"] = json!("Acme/Widget");
+    for (seq, initial, charge) in [(0, true, 125_000), (1, false, 375_000)] {
+        batch["events"][0]["seq"] = json!(seq);
+        batch["events"][0]["payload"]["initial"] = json!(initial);
+        batch["events"][0]["payload"]["cost_microusd"] = json!(charge);
+        let (status, ack) = send(&app, post(&batch)).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert_eq!(ack["accepted"], 1);
+        assert_eq!(ack["acked_seqs"], json!([seq]));
+    }
+
+    // The final response was lost. Only its transport timestamp changes.
+    batch["events"][0]["observed_at"] = json!("2026-12-15T18:00:00Z");
+    let (status, retry) = send(&app, post(&batch)).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["deduplicated"], 1);
+    assert_eq!(retry["acked_seqs"], json!([1]));
+    let charges: Vec<(bool, i64)> =
+        sqlx::query_as("SELECT initial, cost_microusd FROM job_turn_usage ORDER BY initial DESC")
+            .fetch_all(db.readers())
+            .await
+            .unwrap();
+    assert_eq!(charges, [(true, 125_000), (false, 375_000)]);
+    let totals: Vec<(i64, f64)> =
+        sqlx::query_as("SELECT total_tokens, cost_usd FROM session_usage")
+            .fetch_all(db.readers())
+            .await
+            .unwrap();
+    assert_eq!(totals, [(44, 0.5)]);
+
+    let mut events = Vec::new();
+    for phase in ["quick", "verification", "regression-proof"] {
+        for status in ["ok", "replayed"] {
+            events.push(order_up_db::harness::RecordAttemptEventRequest {
+                ts: None,
+                source: "verifier".into(),
+                kind: "stage_pass".into(),
+                tool_name: Some(phase.into()),
+                target: Some("private-stage".into()),
+                status: Some(status.into()),
+                summary: "private-stage".into(),
+                digest: None,
+                source_event_id: format!("verifier:{phase}:{status}"),
+            });
+        }
+    }
+    assert_eq!(
+        db.append_attempt_events("run-usage".into(), 1, events)
+            .await
+            .unwrap(),
+        6
+    );
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE runs SET stage='merged', pr_url='https://github.com/acme/widget/pull/1'
+         WHERE id='run-usage';
+         INSERT INTO post_run_quality_scores (id,target_id,repository,forge_authority,run_id,attempt,role,
+            source_event,scorer_id,scorer_version,status,passing_score,passed,evidence_state,run_stage,created_at)
+         VALUES ('grade','widgets','acme/widget','github.com','run-usage',1,'implement',
+            'terminal:merged','efficiency','v1','scored',0.7,1,'complete','merged','2026-12-15T18:00:00Z');")
+        .execute(&mut conn).await.unwrap();
+    drop(conn);
+    let (status, scores) = send(
+        &app,
+        get_loopback("/api/v1/quality-scores?repos=acme/widget&status=scored"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scores}");
+    let url = scores["scores"][0]["trace_url"].as_str().unwrap();
+    let (status, trace) = send(&app, get_loopback(url)).await;
+    assert_eq!(status, StatusCode::OK, "{trace}");
+    let timeline = trace["timeline"].as_array().unwrap();
+    assert_eq!(timeline.len(), 6);
+    for (pair, phase) in timeline
+        .chunks_exact(2)
+        .zip(["quick", "verification", "regression-proof"])
+    {
+        assert_eq!(pair[0]["tool"], phase);
+        assert_eq!(pair[1]["tool"], phase);
+        assert_eq!(pair[0]["status"], "success");
+        assert_eq!(pair[1]["status"], "replayed");
+    }
+    assert!(!trace.to_string().contains("private-stage"));
+    assert_eq!(trace["turn_refs_truncated"], false);
+    assert_eq!(
+        trace["turn_refs"],
+        json!([{
+            "trace_id":"run-usage", "attempt":"1", "role":"implement",
+            "turn_ref":"11000000-0000-4000-8000-000000000001",
+            "evidence_id":"c052d49df3d34aaba1b7485689a4cc463dd08a62703450ec2eeddd5b79d6e51b"
+        }])
+    );
     close_writer(writer).await;
 }
 

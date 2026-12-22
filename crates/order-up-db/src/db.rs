@@ -327,6 +327,17 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Authorize the sampled grade and read retained evidence in one snapshot.
+    pub async fn execution_trace(
+        &self,
+        scope: &crate::trace::TraceScope<'_>,
+    ) -> Result<Option<crate::trace::ExecutionTrace>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let result = crate::trace::read_trace_sql(snap.conn(), scope).await;
+        snap.rollback().await;
+        result
+    }
+
     /// Reads both the filtered post-run quality score rows and their matching aggregate
     /// summary from a single SQLite read snapshot so both fields describe one point in time (`LAB-114`).
     pub async fn list_quality_scores_with_summary(

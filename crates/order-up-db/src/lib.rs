@@ -35,6 +35,7 @@ pub mod sandbox_receipts;
 pub mod scorers;
 pub mod store;
 pub mod timeline;
+pub mod trace;
 pub mod write_db;
 pub mod write_store;
 
