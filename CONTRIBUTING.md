@@ -84,6 +84,15 @@ just flake-fast
 just flake-all
 ```
 
+## Rust modeling and control flow
+
+Prefer strong algebraic types over raw `serde_json::Value` probing, stringly-typed discriminants, option bags, or boolean state flags.
+
+- Use wrapped-struct enums (`Variant(VariantStruct)` or `Box<VariantStruct>`) for commands, RPC actions, protocol messages, and runtime states.
+- Put variant-specific data, validation, and methods on each inner struct `impl`. Keep shared behavior and exhaustive `match` dispatch on the outer enum `impl`.
+- Use linear consuming typestates (`self -> NextState`) for multi-step lifecycles, authorization gates, and side-effect execution. Verify unrepresentable transitions with `compile_fail` doctests and real validator-bound proofs.
+- Parse untrusted JSON and database rows into typed models at the boundary while preserving existing wire compatibility and fail-closed safety.
+
 ## Pull request guidelines
 
 - Open pull requests against `main` from a feature branch using conventional commit messages (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
