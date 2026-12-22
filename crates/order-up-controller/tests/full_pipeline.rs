@@ -476,6 +476,8 @@ impl Drop for InFlightGuard<'_> {
 }
 
 struct MockPaseo {
+    lose_launch_reply: AtomicBool,
+    launcher: Mutex<Option<order_up_adapters::paseo::CookLauncher>>,
     requested_reports: Mutex<Vec<Uuid>>,
     replies: Mutex<Vec<(Uuid, String)>>,
     behavior: CoderBehavior,
@@ -514,9 +516,32 @@ type CoderLaunchHook = Arc<
 >;
 
 impl MockPaseo {
+    fn isolate(&self, root: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let collector = root.join("fixture-collector");
+        std::fs::write(
+            &collector,
+            r#"#!/usr/bin/env bash
+set -eu
+cd "$1"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git add -A
+git diff --cached --binary HEAD
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&collector, std::fs::Permissions::from_mode(0o700)).unwrap();
+        *self.launcher.lock().unwrap() = Some(order_up_adapters::paseo::CookLauncher {
+            root: root.to_owned(),
+            collector,
+        });
+    }
+
     fn new(behavior: CoderBehavior) -> Self {
         Self {
             behavior,
+            lose_launch_reply: AtomicBool::new(false),
+            launcher: Mutex::new(None),
             requested_reports: Mutex::new(Vec::new()),
             replies: Mutex::new(Vec::new()),
             launched: Mutex::new(BTreeMap::new()),
@@ -561,6 +586,10 @@ impl MockPaseo {
 
 #[async_trait]
 impl Paseo for MockPaseo {
+    fn cook_launcher(&self) -> Option<order_up_adapters::paseo::CookLauncher> {
+        self.launcher.lock().unwrap().clone()
+    }
+
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
         if let Some(custom) = self.custom_providers.lock().unwrap().clone() {
             return Ok(custom);
@@ -652,6 +681,11 @@ impl Paseo for MockPaseo {
 
     async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>> {
         let guard = self.launched.lock().unwrap();
+        if self.cook_launcher().is_some() {
+            if let Some((_, cwd)) = guard.get(&query.session) {
+                assert_eq!(cwd, &query.expected_cwd);
+            }
+        }
         let remote_candidate = self.remote_candidate.lock().unwrap().clone();
         let status = self
             .coder_status_override
@@ -832,10 +866,25 @@ fn mul_test() {{
             .lock()
             .unwrap()
             .insert(req.session, (agent_id, req.cwd.clone()));
+        if self.lose_launch_reply.swap(false, Ordering::SeqCst) {
+            return Err(AdapterError::refused(None, "lost launch reply"));
+        }
         Ok(agent_id)
     }
 
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
+        if let Some(launcher) = self.cook_launcher() {
+            use std::os::unix::fs::PermissionsExt;
+            let role = if req.role == "second-review" {
+                "second-review"
+            } else {
+                "review"
+            };
+            assert!(req.cwd.starts_with(launcher.root));
+            assert!(req.cwd.ends_with(format!("{role}/{}", req.session)));
+            assert_eq!(req.cwd.metadata().unwrap().permissions().mode() & 0o022, 0);
+            assert_eq!(git_stdout(&req.cwd, &["rev-parse", "HEAD"]), req.head);
+        }
         let now_in_flight = self.review_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         let _guard = InFlightGuard(&self.review_in_flight);
         self.review_peak_in_flight
@@ -2341,8 +2390,39 @@ async fn daily_admission_requires_an_explicit_limit() {
 }
 
 #[tokio::test]
+async fn isolated_coder_adopts_lost_launch_reply_and_replayed_dispatch() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate(&h.state_dir);
+    h.paseo.lose_launch_reply.store(true, Ordering::SeqCst);
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let original = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    for _ in 0..2 {
+        h.controller
+            .pipeline_context()
+            .step_run(&original, CancellationToken::new())
+            .await
+            .unwrap();
+        let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(run.stage, "coding", "{}", run.summary);
+        let row = h.db.coding_session(id, 1).await.unwrap().unwrap();
+        let cwd = h.state_dir.join(id).join("1/implement").join(row.session);
+        assert!(cwd.join("src/lib.rs").is_file());
+        assert_eq!(h.paseo.launched.lock().unwrap().len(), 1);
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_forecasts() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate(&h.state_dir);
     let cancel = CancellationToken::new();
 
     // 1. Acquire exclusive controller lock and verify second lock fails fast.
@@ -2375,6 +2455,16 @@ async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_fo
             .unwrap();
     assert_eq!(run.stage, "coding");
 
+    let session = h.db.coding_session(&run_id, 1).await.unwrap().unwrap();
+    let checkout = h
+        .state_dir
+        .join(&run_id)
+        .join("1/implement")
+        .join(&session.session);
+    assert!(checkout.join("src/lib.rs").is_file());
+    let controller_repo = h.state_dir.join("work").join(&run_id).join("1");
+    assert!(git_stdout(&controller_repo, &["status", "--porcelain"]).is_empty());
+    assert_eq!(git_stdout(&checkout, &["remote"]), "");
     // Verify Prometheus textfile was exported cleanly on first tick.
     let prom_text = std::fs::read_to_string(&h.metrics_path).unwrap();
     assert!(prom_text.contains("kitchen_controller_heartbeat_timestamp_seconds"));
@@ -2388,6 +2478,7 @@ async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_fo
             .await
             .unwrap()
             .unwrap();
+    assert!(!checkout.exists());
     assert_eq!(run.stage, "verification_queued");
     let head = run.head.clone().expect("candidate head recorded");
 
@@ -2414,6 +2505,13 @@ async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_fo
         h.paseo.review_providers.lock().unwrap().as_slice(),
         &["claude".to_owned()],
         "expected cross-family independent reviewer"
+    );
+
+    assert_eq!(
+        std::fs::read_dir(h.state_dir.join(&run_id).join("1/review"))
+            .unwrap()
+            .count(),
+        0
     );
 
     // 7. Owner approves publication via RPC `publish` -> publish_queued.
@@ -2534,6 +2632,7 @@ async fn integrity_protected_paths_and_verifier_failure_halt_at_needs_you() {
     // Case B: Candidate edits protected `.order-up.toml` -> halts at `needs_you`.
     {
         let h = setup_harness(CoderBehavior::ModifyProtectedPath, true).await;
+        h.paseo.isolate(&h.state_dir);
         let q = h
             .controller
             .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
@@ -14716,6 +14815,7 @@ paths = ["src/**"]
     // Attempt 1 fails verification so a `verify_fail` local_patch checkpoint is captured.
     let verifier = MockVerifier::new(false);
     let h = setup_harness_custom(CoderBehavior::AddFeatureAndTest, verifier, Some(manifest)).await;
+    h.paseo.isolate(&h.state_dir);
     *h.paseo.agent_log_items.lock().unwrap() = vec![
         json!({
             "type": "tool_call",
@@ -14760,7 +14860,7 @@ paths = ["src/**"]
         .unwrap();
 
     // Step queued -> coding on attempt 2: checkpoint should be verified, restored into
-    // `<work>/<run_id>/2`, and summarized in attempt 2's coder prompt.
+    // the isolated session, and summarized in attempt 2's coder prompt.
     h.controller.run_tick(cancel.clone(), true).await.unwrap();
 
     let cp_after =
@@ -14771,10 +14871,11 @@ paths = ["src/**"]
     assert_eq!(cp_after.verification_status, "valid");
 
     let att2_repo = h.controller.pipeline_context().run_work_dir(&run_id, 2);
-    assert!(
-        att2_repo.join("src/feature.rs").exists() || att2_repo.join("src/lib.rs").exists(),
-        "expected attempt 2 checkout to exist with restored edits"
-    );
+    assert!(git_stdout(&att2_repo, &["status", "--porcelain"]).is_empty());
+    let pre_edit = h.paseo.coder_pre_edit_lib_rs.lock().unwrap().clone();
+    assert_eq!(pre_edit.len(), 2);
+    assert!(!pre_edit[0].contains("pub fn mul"));
+    assert!(pre_edit[1].contains("pub fn mul"), "missing verified edits");
 
     let coder_prompts = h.paseo.coder_prompts.lock().unwrap().clone();
     assert_eq!(
@@ -15543,6 +15644,7 @@ async fn coder_loop_guard_recover_mode_stops_coder_captures_checkpoint_and_auto_
         },
     )
     .await;
+    h.paseo.isolate(&h.state_dir);
 
     *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
     *h.paseo.agent_log_items.lock().unwrap() = repeating_error_log_items(3);
@@ -15580,6 +15682,14 @@ async fn coder_loop_guard_recover_mode_stops_coder_captures_checkpoint_and_auto_
             .unwrap()
             .expect("checkpoint captured on loop break");
     assert_eq!(cp.attempt, 1);
+    assert_eq!(cp.storage_kind, "local_patch");
+    assert!(h
+        .paseo
+        .launched
+        .lock()
+        .unwrap()
+        .values()
+        .all(|(_, path)| !path.exists()));
     assert_eq!(cp.trigger, "coder_error");
 
     let metrics =
@@ -15973,6 +16083,7 @@ async fn review_fanout_all_pass_reaches_ready_with_specialist_audit_trail() {
     )
     .await;
 
+    h.paseo.isolate(&h.state_dir);
     h.paseo.set_role_verdict(
         "review",
         json!({

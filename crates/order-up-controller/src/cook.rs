@@ -1,0 +1,347 @@
+//! Local Line Cook sessions. Only a bounded collector patch crosses back into
+//! the controller repository. Never run controller Git in a published checkout.
+use anyhow::{ensure, Context, Result};
+use order_up_adapters::paseo::CookLauncher;
+use std::fs::{self, DirBuilder, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use uuid::Uuid;
+
+const MAX_PATCH: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Role {
+    Implement,
+    Review,
+    SecondReview,
+}
+
+#[derive(Clone)]
+pub(crate) struct Session {
+    launcher: CookLauncher,
+    pub path: PathBuf,
+    role: Role,
+}
+
+impl Session {
+    pub fn new(
+        launcher: CookLauncher,
+        run: Uuid,
+        attempt: i64,
+        role: Role,
+        session: Uuid,
+    ) -> Result<Self> {
+        ensure!((1..=3).contains(&attempt), "Invalid cook attempt {attempt}");
+        let path = launcher
+            .root
+            .join(run.to_string())
+            .join(attempt.to_string())
+            .join(match role {
+                Role::Implement => "implement",
+                Role::Review => "review",
+                Role::SecondReview => "second-review",
+            })
+            .join(session.to_string());
+        Ok(Self {
+            launcher,
+            path,
+            role,
+        })
+    }
+
+    pub async fn prepare(
+        &self,
+        repo: &Path,
+        bundle: Option<&Path>,
+        head: &str,
+    ) -> Result<Checkout> {
+        let session = self.clone();
+        let repo = repo.to_owned();
+        let source = bundle.unwrap_or(&repo).to_owned();
+        let head = head.to_owned();
+        tokio::task::spawn_blocking(move || {
+            session.parents(true)?;
+            DirBuilder::new().mode(0o700).create(&session.path)?;
+            let checkout = Checkout(Some(session));
+            let session = checkout.0.as_ref().unwrap();
+            clone_at(&source, &session.path, &head)?;
+            let writable = session.role == Role::Implement;
+            if writable {
+                // Recovery, prior review and conflict repair may have seeded
+                // tracked and new files. The collector diffs against HEAD, so
+                // return the private worktree to HEAD before accepting output.
+                git(&repo, &["add", "-A"])?;
+                let seed = git(
+                    &repo,
+                    &[
+                        "diff",
+                        "--cached",
+                        "--binary",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "HEAD",
+                    ],
+                )?;
+                if !seed.is_empty() {
+                    apply(&session.path, &seed)?;
+                    git(
+                        &repo,
+                        &[
+                            "restore",
+                            "--source=HEAD",
+                            "--staged",
+                            "--worktree",
+                            "--",
+                            ".",
+                        ],
+                    )?;
+                }
+            }
+            publish(&session.path, writable)?;
+            Ok(checkout)
+        })
+        .await?
+    }
+
+    // The sticky, setgid root protects owned entries. Check each parent before
+    // descending, including on restart, and never follow a pre-created link.
+    fn parents(&self, create: bool) -> Result<()> {
+        let mut parent = self.launcher.root.clone();
+        ensure!(parent.symlink_metadata()?.is_dir(), "Invalid cook root");
+        for part in self
+            .path
+            .parent()
+            .unwrap()
+            .strip_prefix(&self.launcher.root)?
+        {
+            parent.push(part);
+            if create {
+                match DirBuilder::new().mode(0o700).create(&parent) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                    _ => {}
+                }
+            }
+            let meta = parent.symlink_metadata()?;
+            // SAFETY: geteuid takes no arguments or pointers.
+            ensure!(
+                meta.is_dir()
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.mode() & 0o022 == 0,
+                "Unsafe cook session parent"
+            );
+            if create {
+                fs::set_permissions(&parent, Permissions::from_mode(0o2750))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn collect(&self, repo: &Path) -> Result<()> {
+        let session = self.clone();
+        let repo = repo.to_owned();
+        tokio::task::spawn_blocking(move || {
+            ensure!(session.role == Role::Implement, "Cannot collect a review");
+            session.parents(false)?;
+            let mut child = Command::new(&session.launcher.collector)
+                .arg(&session.path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .context("Starting order-up-cook-patch")?;
+            let mut patch = Vec::new();
+            let read = child
+                .stdout
+                .take()
+                .unwrap()
+                .take(MAX_PATCH + 1)
+                .read_to_end(&mut patch);
+            if read.is_err() || patch.len() as u64 > MAX_PATCH {
+                let _ = child.kill();
+            }
+            let status = child.wait()?;
+            read?;
+            ensure!(patch.len() as u64 <= MAX_PATCH, "Cook patch exceeds 8 MiB");
+            ensure!(status.success(), "order-up-cook-patch failed ({status})");
+            apply(&repo, &patch)
+        })
+        .await?
+    }
+
+    pub async fn snapshot(&self, bundle: PathBuf, base: String) -> Result<tempfile::TempDir> {
+        let tmp = tokio::task::spawn_blocking(move || -> Result<_> {
+            let tmp = tempfile::tempdir()?;
+            clone_at(&bundle, tmp.path(), &base)?;
+            Ok(tmp)
+        })
+        .await??;
+        self.collect(tmp.path()).await?;
+        Ok(tmp)
+    }
+
+    pub fn cleanup(self) -> Checkout {
+        Checkout(Some(self))
+    }
+}
+
+pub(crate) struct Checkout(Option<Session>);
+
+impl Checkout {
+    pub fn persist(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            if let Err(err) = session
+                .parents(false)
+                .and_then(|_| Ok(fs::remove_dir_all(&session.path)?))
+            {
+                tracing::warn!(%err, "Could not remove cook checkout");
+            }
+        }
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "Cook git {} failed: {}",
+        args[0],
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out.stdout)
+}
+
+fn clone_at(source: &Path, dest: &Path, head: &str) -> Result<()> {
+    git(
+        dest,
+        &[
+            "clone",
+            "--no-local",
+            "--no-checkout",
+            "--template=",
+            "--",
+            &source.to_string_lossy(),
+            ".",
+        ],
+    )?;
+    git(dest, &["config", "core.hooksPath", "/dev/null"])?;
+    git(dest, &["checkout", "--detach", head])?;
+    git(dest, &["remote", "remove", "origin"])?;
+    Ok(())
+}
+
+fn apply(repo: &Path, patch: &[u8]) -> Result<()> {
+    if !patch.is_empty() {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(patch)?;
+        git(
+            repo,
+            &[
+                "apply",
+                "--index",
+                "--binary",
+                "--whitespace=nowarn",
+                "--",
+                &file.path().to_string_lossy(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+// Start private. Grant group access bottom-up, never through symlinks.
+// Metadata must stay read-only even under a permissive controller umask.
+fn publish(dir: &Path, writable: bool) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            publish(&path, writable && entry.file_name() != ".git")?;
+        } else if kind.is_file() {
+            let owner = entry.metadata()?.mode() & 0o700;
+            let group = if writable { 0o060 } else { 0o040 };
+            fs::set_permissions(
+                path,
+                Permissions::from_mode(owner | group | ((owner & 0o100) >> 3)),
+            )?;
+        }
+    }
+    fs::set_permissions(
+        dir,
+        Permissions::from_mode(if writable { 0o2770 } else { 0o2750 }),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn collector_rejects_partial_oversized_and_review_output() {
+        let root = tempfile::tempdir().unwrap();
+        let launcher = CookLauncher {
+            root: root.path().to_owned(),
+            collector: root.path().join("collector"),
+        };
+        let run = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let session = Session::new(launcher.clone(), run, 1, Role::Implement, id).unwrap();
+        session.parents(true).unwrap();
+        fs::create_dir(&session.path).unwrap();
+        for (script, expected) in [
+            ("echo partial; exit 1", "order-up-cook-patch failed"),
+            ("head -c 8388609 /dev/zero", "exceeds 8 MiB"),
+        ] {
+            fs::write(
+                &launcher.collector,
+                format!("#!/usr/bin/env bash\n{script}\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&launcher.collector, Permissions::from_mode(0o700)).unwrap();
+            let err = session.collect(root.path()).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        let review = Session::new(launcher, run, 1, Role::SecondReview, id).unwrap();
+        assert!(review
+            .collect(root.path())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Cannot collect"));
+    }
+
+    #[test]
+    fn invalid_attempts_and_symlinked_parents_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let launcher = CookLauncher {
+            root: root.path().to_owned(),
+            collector: root.path().join("collector"),
+        };
+        let run = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        for attempt in [0, 4] {
+            assert!(Session::new(launcher.clone(), run, attempt, Role::Review, id).is_err());
+        }
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target.path(), root.path().join(run.to_string())).unwrap();
+        let session = Session::new(launcher, run, 2, Role::Review, id).unwrap();
+        assert!(session.parents(true).is_err());
+        assert!(!target.path().join("2").exists());
+    }
+}

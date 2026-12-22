@@ -1658,9 +1658,20 @@ pub struct StructuredTurnResult {
     pub payload: Value,
 }
 
+/// Local Line Cook launcher contract. Remote adapters own their own workspaces.
+#[derive(Clone, Debug)]
+pub struct CookLauncher {
+    pub root: PathBuf,
+    pub collector: PathBuf,
+}
+
 /// Paseo agent daemon adapter trait.
 #[async_trait]
 pub trait Paseo: Send + Sync {
+    fn cook_launcher(&self) -> Option<CookLauncher> {
+        None
+    }
+
     /// Only a directly attached local daemon can attest native session handles.
     fn local_agent_home(&self) -> Option<&Path> {
         None
@@ -2238,6 +2249,13 @@ fn model_name_valid(name: &str) -> bool {
 
 #[async_trait]
 impl Paseo for PaseoCliClient {
+    fn cook_launcher(&self) -> Option<CookLauncher> {
+        (!self.config.remote_mode).then(|| CookLauncher {
+            root: "/var/lib/order-up-cook/work".into(),
+            collector: "/run/current-system/sw/bin/order-up-cook-patch".into(),
+        })
+    }
+
     fn local_agent_home(&self) -> Option<&Path> {
         (!self.config.remote_mode && self.config.host.is_none())
             .then_some(self.config.home_dir.as_path())

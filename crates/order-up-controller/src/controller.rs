@@ -3060,13 +3060,29 @@ impl Controller {
             let Ok(sess_uuid) = Uuid::parse_str(&entry.session) else {
                 continue;
             };
-            let cwd = self
+            let ctx = self.pipeline_context();
+            let cook = match self
                 .deps
-                .config
-                .state
-                .join("work")
-                .join(&entry.run_id)
-                .join(entry.attempt.to_string());
+                .db
+                .coding_session(&entry.run_id, entry.attempt)
+                .await
+            {
+                Ok(Some(row)) if row.session == entry.session && row.bundle.is_empty() => None,
+                Err(_) => continue,
+                _ => match ctx.cook_session(
+                    run_uuid,
+                    entry.attempt,
+                    crate::cook::Role::Implement,
+                    sess_uuid,
+                ) {
+                    Ok(session) => session,
+                    Err(_) => continue,
+                },
+            };
+            let cwd = cook.as_ref().map_or_else(
+                || ctx.run_work_dir(&entry.run_id, entry.attempt),
+                |c| c.path.clone(),
+            );
             let mut observed = self
                 .deps
                 .paseo
@@ -3082,7 +3098,7 @@ impl Controller {
                 .await
                 .ok()
                 .flatten();
-            if observed.is_none() {
+            if observed.is_none() && cook.is_none() {
                 if let Some(ref known_id) = entry.agent_id {
                     if let Ok(agent_uuid) = Uuid::parse_str(known_id) {
                         observed = self
@@ -3121,6 +3137,7 @@ impl Controller {
                         let _ = self.deps.paseo.stop_agent(id).await;
                         continue;
                     }
+                    let _cleanup = cook.map(crate::cook::Session::cleanup);
                     let _ = self
                         .deps
                         .db

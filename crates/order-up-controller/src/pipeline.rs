@@ -1422,6 +1422,58 @@ pub(crate) fn run_work_dir(state_dir: &Path, run_id: &str, attempt: i64) -> Path
 }
 
 impl PipelineContext {
+    pub(crate) fn cook_session(
+        &self,
+        run: Uuid,
+        attempt: i64,
+        role: crate::cook::Role,
+        session: Uuid,
+    ) -> Result<Option<crate::cook::Session>> {
+        if self.is_remote_runtime() {
+            return Ok(None);
+        }
+        self.paseo
+            .cook_launcher()
+            .map(|launcher| crate::cook::Session::new(launcher, run, attempt, role, session))
+            .transpose()
+    }
+
+    fn local_coder(
+        &self,
+        row: &order_up_db::CodingSessionRow,
+    ) -> Result<Option<crate::cook::Session>> {
+        // Externally attached workers have no controller-issued base bundle.
+        if row.bundle.is_empty() || self.is_remote_runtime() || self.paseo.cook_launcher().is_none()
+        {
+            return Ok(None);
+        }
+        self.cook_session(
+            Uuid::parse_str(&row.run_id)?,
+            row.attempt,
+            crate::cook::Role::Implement,
+            Uuid::parse_str(&row.session)?,
+        )
+    }
+
+    async fn review_checkout(
+        &self,
+        run: &RunRow,
+        repo: &Path,
+        head: &str,
+        role: crate::cook::Role,
+        session: Uuid,
+        checkouts: &mut Vec<crate::cook::Checkout>,
+    ) -> Result<PathBuf> {
+        if let Some(cook) =
+            self.cook_session(Uuid::parse_str(&run.id)?, run.attempt, role, session)?
+        {
+            checkouts.push(cook.prepare(repo, None, head).await?);
+            Ok(cook.path)
+        } else {
+            Ok(repo.to_owned())
+        }
+    }
+
     pub fn run_work_dir(&self, run_id: &str, attempt: i64) -> PathBuf {
         run_work_dir(&self.config.state, run_id, attempt)
     }
@@ -1895,6 +1947,22 @@ impl PipelineContext {
                 }
             }
         }
+        // Never read the worker's files or index directly, even for recovery.
+        let mut snapshot = None;
+        if matches!(trigger, "coder_error" | "coder_timeout" | "periodic") {
+            if let Some(row) = self.db.coding_session(&run.id, run.attempt).await.ok()? {
+                if let Some(cook) = self.local_coder(&row).ok()? {
+                    match cook.snapshot(row.bundle.into(), row.base).await {
+                        Ok(tmp) => snapshot = Some(tmp),
+                        Err(err) => {
+                            tracing::warn!(%err, "Could not collect isolated checkpoint");
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        let repo = snapshot.as_ref().map_or(repo, |tmp| tmp.path());
         match crate::checkpoints::capture_local_worktree_checkpoint(
             self.runner.as_ref(),
             &self.db,
@@ -2091,7 +2159,8 @@ impl PipelineContext {
             .unwrap_or_else(|e| e.into_inner())
             .remove_attempt(&run.id, run.attempt);
 
-        if let Err(err) = self.paseo.stop_agent(agent_id).await {
+        let stopped = self.paseo.stop_agent(agent_id).await;
+        if let Err(ref err) = stopped {
             tracing::warn!(
                 run_id = %run.id,
                 attempt = run.attempt,
@@ -2100,6 +2169,15 @@ impl PipelineContext {
                 "best-effort stop_agent failed while breaking coder loop"
             );
         }
+
+        // Keep the checkout through checkpoint capture. A failed stop may
+        // still have a live worker, so leave that session for reconciliation.
+        let _cleanup = if stopped.is_ok() {
+            self.local_coder(session)?
+                .map(crate::cook::Session::cleanup)
+        } else {
+            None
+        };
 
         let recovery_note = det.recovery_error_note();
         let cp_id = self
@@ -3016,7 +3094,8 @@ impl PipelineContext {
             return Ok(false);
         };
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
-        let Ok(Some(ObservedSession::Found { id: agent_id, .. })) = self
+        let cook = self.local_coder(&existing)?;
+        let observed = self
             .paseo
             .find_coder(&FindSessionQuery {
                 run_id: run_uuid,
@@ -3024,12 +3103,17 @@ impl PipelineContext {
                 role: "implement".to_owned(),
                 provider: existing.provider.clone(),
                 model: existing.model.clone(),
-                expected_cwd: repo.to_path_buf(),
+                expected_cwd: cook
+                    .as_ref()
+                    .map_or_else(|| repo.to_owned(), |c| c.path.clone()),
                 for_cleanup: false,
             })
-            .await
-        else {
-            return Ok(false);
+            .await;
+        let agent_id = match observed {
+            Ok(Some(ObservedSession::Found { id, .. })) => id,
+            Ok(Some(ObservedSession::Conflict(message))) if cook.is_some() => bail!("{message}"),
+            Err(err) if cook.is_some() => return Err(err.into()),
+            _ => return Ok(false),
         };
         let saved_ws = self
             .db
@@ -3694,8 +3778,19 @@ impl PipelineContext {
         if !self.buzz_execution_allowed(run).await? {
             bail!("Buzz dispatch unavailable");
         }
+        let cook = self.cook_session(
+            run_uuid,
+            run.attempt,
+            crate::cook::Role::Implement,
+            session_uuid,
+        )?;
+        let checkout = match &cook {
+            Some(c) => Some(c.prepare(&repo, Some(&bundle_path), &base).await?),
+            None => None,
+        };
+        let coder_cwd = cook.as_ref().map_or(&repo, |c| &c.path);
         let background_workspace_id = match self
-            .resolve_run_background_workspace(run, run_uuid, &repo)
+            .resolve_run_background_workspace(run, run_uuid, coder_cwd)
             .await
         {
             Ok(ws) => ws,
@@ -4077,7 +4172,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 provider: actor.provider.clone(),
                 model: actor.model.clone(),
                 mode: mode.to_owned(),
-                cwd: repo.clone(),
+                cwd: coder_cwd.clone(),
                 prompt,
                 title: format!(
                     "{} · Attempt {} · {}",
@@ -4107,7 +4202,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         role: "implement".to_owned(),
                         provider: actor.provider.clone(),
                         model: actor.model.clone(),
-                        expected_cwd: repo.clone(),
+                        expected_cwd: coder_cwd.clone(),
                         for_cleanup: false,
                     })
                     .await
@@ -4138,6 +4233,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
             }
         };
+        // Preserve this session across ticks and a crash before mark_coding_started.
+        if let Some(checkout) = checkout {
+            checkout.persist();
+        }
         let _ = self
             .db
             .record_worker_session(order_up_db::RecordWorkerSessionRequest {
@@ -4297,6 +4396,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let session_uuid = Uuid::parse_str(&session.session).unwrap_or_else(|_| Uuid::new_v4());
         let repo = self.run_work_dir(&run.id, run.attempt);
 
+        let cook = self.local_coder(&session)?;
         let mut observed = self
             .paseo
             .find_coder(&FindSessionQuery {
@@ -4305,7 +4405,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 role: "implement".to_owned(),
                 provider: session.provider.clone(),
                 model: session.model.clone(),
-                expected_cwd: repo.clone(),
+                expected_cwd: cook
+                    .as_ref()
+                    .map_or_else(|| repo.clone(), |c| c.path.clone()),
                 for_cleanup: false,
             })
             .await?;
@@ -4313,7 +4415,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let matched_labels = observed.is_some();
         // Support sessions adopted via `attach_session` (kicked off by the Paseo PA
         // via `create_agent` without OrderUp's launch labels).
-        if observed.is_none() {
+        if observed.is_none() && cook.is_none() {
             if let Some(ref known_id) = session.agent_id {
                 if let Ok(agent_uuid) = Uuid::parse_str(known_id) {
                     observed = self.paseo.observe_coder_by_id(agent_uuid).await?;
@@ -4364,6 +4466,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return Ok(());
         }
         if status == "error" {
+            let _cleanup = cook.map(crate::cook::Session::cleanup);
             self.ingest_coder_attempt_events(run, agent_id, true).await;
             self.coder_poll_trackers
                 .lock()
@@ -4682,6 +4785,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
         let coder_telemetry = self.paseo.capture_session_telemetry(agent_id).await.ok();
 
+        // Owner questions above must retain the same checkout for the reply.
+        let _cleanup = cook.clone().map(crate::cook::Session::cleanup);
         // Coder finished -> package changes in `repo`.
         self.db
             .record_run_event(RecordRunEventRequest {
@@ -4811,6 +4916,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await?;
             return Ok(());
         } else {
+            if let Some(cook) = cook {
+                anyhow::ensure!(
+                    self.git.rev_parse(&repo, "HEAD").await? == session.base
+                        && self.git.status_porcelain(&repo).await?.is_empty(),
+                    "Controller checkout changed during isolated coding"
+                );
+                cook.collect(&repo).await?;
+            }
             // Local coder path: stage, check protected paths & secrets, and commit locally.
             let status_out = self.git.status_porcelain(&repo).await?;
             if !status_out.is_empty() {
@@ -7752,8 +7865,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return Ok(FreshReviewOutcome::Cancelled);
         }
 
+        let mut checkouts = Vec::new();
+        let review_cwd = self
+            .review_checkout(
+                run,
+                repo,
+                head,
+                crate::cook::Role::Review,
+                review_session,
+                &mut checkouts,
+            )
+            .await?;
         let review_workspace_id = match self
-            .resolve_run_background_workspace(run, run_uuid, repo)
+            .resolve_run_background_workspace(run, run_uuid, &review_cwd)
             .await
         {
             Ok(ws) => ws,
@@ -7777,7 +7901,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             provider: plan.reviewer.provider.clone(),
             model: plan.reviewer.model.clone(),
             mode: mode.to_owned(),
-            cwd: repo.to_path_buf(),
+            cwd: review_cwd.clone(),
             prompt,
             title: format!("order up review {}", &run.id[..run.id.len().min(8)]),
             schema_path,
@@ -7805,7 +7929,23 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .mode_for_role(&actor.provider, "second-review")?
                 .to_owned();
             let second_session = Uuid::new_v4();
+            let cwd = self
+                .review_checkout(
+                    run,
+                    repo,
+                    head,
+                    crate::cook::Role::SecondReview,
+                    second_session,
+                    &mut checkouts,
+                )
+                .await?;
             let second_request = LaunchReviewRequest {
+                workspace_id: if cwd == repo {
+                    review_workspace_id.clone()
+                } else {
+                    None
+                },
+                cwd,
                 session: second_session,
                 role: "second-review".to_owned(),
                 mode: second_mode,
@@ -7822,7 +7962,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             "review",
             ReviewFanoutUnitInput::Primary {
                 request,
-                repo: repo.to_path_buf(),
+                repo: review_cwd,
                 head: head.to_owned(),
             },
         ));
@@ -7892,6 +8032,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             &run.instructions,
                             &remote_ref_note,
                         );
+                        let cwd = self
+                            .review_checkout(
+                                run,
+                                repo,
+                                head,
+                                crate::cook::Role::Review,
+                                sp_session,
+                                &mut checkouts,
+                            )
+                            .await?;
                         let sp_request = LaunchReviewRequest {
                             run_id: run_uuid,
                             session: sp_session,
@@ -7900,7 +8050,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             provider: plan.reviewer.provider.clone(),
                             model: specialist_model.clone(),
                             mode: mode.to_owned(),
-                            cwd: repo.to_path_buf(),
+                            cwd: cwd.clone(),
                             prompt: sp_prompt,
                             title: format!(
                                 "order up {} specialist {}",
@@ -7910,7 +8060,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             schema_path: sp_schema_path,
                             wait_timeout: wait_timeout.clone(),
                             extra_env: Vec::new(),
-                            workspace_id: review_workspace_id.clone(),
+                            workspace_id: if cwd == repo {
+                                review_workspace_id.clone()
+                            } else {
+                                None
+                            },
                         };
                         let sp_active = ActiveReviewSession {
                             session: sp_session,
@@ -7942,6 +8096,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return Ok(FreshReviewOutcome::Cancelled);
         }
 
+        // A local secondary review has its own cwd. Paseo allocates a
+        // matching background workspace when the request omits the primary ID.
+        let workspace_for = |role: &str| {
+            if checkouts.is_empty() || role == "review" {
+                review_workspace_id.clone()
+            } else {
+                None
+            }
+        };
         for active in &upfront_sessions {
             let _ = self
                 .db
@@ -7951,7 +8114,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     role: active.role.clone(),
                     session_uuid: active.session.to_string(),
                     agent_id: None,
-                    workspace_id: review_workspace_id.clone(),
+                    workspace_id: workspace_for(&active.role),
                     provider: active.provider.clone(),
                     model: active.model.clone(),
                     status: "running".to_owned(),
@@ -7973,7 +8136,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let paseo = self.paseo.clone();
                 let run_id_full = run.id.clone();
                 let attempt = run.attempt;
-                let ws_id = review_workspace_id.clone();
+                let ws_id = workspace_for(&unit.key);
                 let session_states = Arc::clone(&session_states);
                 async move {
                     let session_state = &session_states[unit.index];
@@ -8121,7 +8284,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     run.attempt,
                                     &active.role,
                                     active.session,
-                                    review_workspace_id.as_deref(),
+                                    workspace_for(&active.role).as_deref(),
                                     &active.provider,
                                     &active.model,
                                     cancel_reason,
@@ -8139,7 +8302,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             role: active.role.clone(),
                                             session_uuid: active.session.to_string(),
                                             agent_id: None,
-                                            workspace_id: review_workspace_id.clone(),
+                                            workspace_id: workspace_for(&active.role),
                                             provider: active.provider.clone(),
                                             model: active.model.clone(),
                                             status: "cancelled".to_owned(),
@@ -8160,7 +8323,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     role: active.role.clone(),
                                     session_uuid: active.session.to_string(),
                                     agent_id: None,
-                                    workspace_id: review_workspace_id.clone(),
+                                    workspace_id: workspace_for(&active.role),
                                     provider: active.provider.clone(),
                                     model: active.model.clone(),
                                     status: "cancelled".to_owned(),
@@ -8195,7 +8358,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             role: active.role.clone(),
                             session_uuid: active.session.to_string(),
                             agent_id: agent_ids.iter().next().map(ToString::to_string),
-                            workspace_id: review_workspace_id.clone(),
+                            workspace_id: workspace_for(&active.role),
                             provider: active.provider.clone(),
                             model: active.model.clone(),
                             status: "failed".to_owned(),
@@ -8212,7 +8375,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         role: active.role.clone(),
                         session_uuid: active.session.to_string(),
                         agent_id: None,
-                        workspace_id: review_workspace_id.clone(),
+                        workspace_id: workspace_for(&active.role),
                         provider: active.provider.clone(),
                         model: active.model.clone(),
                         status: "done".to_owned(),
