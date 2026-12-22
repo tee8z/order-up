@@ -2146,8 +2146,11 @@ pub(crate) fn watcher_cwd(state: &Path, provider: &str, work_root: &Path) -> Res
             path.display()
         );
         if created {
-            // The controller runs with umask 0077. Line Cook needs group traversal.
-            dir.set_permissions(std::fs::Permissions::from_mode(0o2750))?;
+            // Restore group traversal after umask 0077. Preserve setgid inherited
+            // from the shared root, but don't request it on ordinary directories
+            // where the build sandbox can reject it with EPERM.
+            let mode = 0o750 | (meta.mode() & 0o2000);
+            dir.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
     }
     path.pop();
@@ -2714,8 +2717,12 @@ mod tests {
         assert_eq!(parts[2], "review");
         assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 1);
         let git = cwd.join(".git");
+        let inherited = work.metadata().unwrap().permissions().mode() & 0o2000;
         for dir in git.ancestors().take(5) {
-            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+            assert_eq!(
+                dir.metadata().unwrap().permissions().mode() & 0o7777,
+                0o750 | inherited
+            );
         }
         assert_eq!(
             watcher_cwd(&state, "claude", &work).unwrap(),

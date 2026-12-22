@@ -521,7 +521,7 @@ impl MockPaseo {
         let collector = root.join("fixture-collector");
         std::fs::write(
             &collector,
-            r#"#!/usr/bin/env bash
+            r#"#!/bin/sh
 set -eu
 cd "$1"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
