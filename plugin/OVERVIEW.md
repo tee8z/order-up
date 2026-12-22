@@ -40,3 +40,21 @@ For workstream overrides, use `~/.config/order-up/order-up.json`. Keep the plan 
 The original conversation can correct draft text without a coding run.
 After a merge, the card labels replaced attempts **Superseded** and keeps their history.
 See [draft corrections and replacement runs](../docs/buzz-paseo.md#correct-draft-text-and-retire-replaced-work) for the controller operations.
+
+## Owner decisions
+
+Open **Inbox → Needs you** to see each open owner question. A matching implementation
+run appears with the question. Follow-ups, separate questions and failed checks
+keep their own actions. Use **View task** for the run history. **Reply in Paseo**
+checks the current request before opening its delivered conversation. If the
+request changed, refresh and read the replacement before answering.
+
+The count shows the last known items during an outage. Older controllers can
+show the task without the question text. A task comment on a Paseo decision
+adds context and leaves the question open.
+
+For a hosted run with a pending worker question, **Open question** checks the
+current attempt, question, host and originating conversation. It opens that
+conversation. A worker session stays separate from the owner conversation.
+If the controller cannot verify a wait's recipient, use the original decision
+chat. Unavailable requester and request time fields are labeled explicitly.

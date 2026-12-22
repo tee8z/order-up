@@ -13,6 +13,10 @@ export const issue = z.object({
     kind: z.string().nullish().transform(value => value ?? "user"),
     note: z.string().nullish().transform(value => value ?? ""),
     can_clear: z.boolean().optional(),
+    created_at: z.string().nullish().catch(null),
+    created_by: z.string().nullish().catch(null),
+    owner_wait: z.boolean().optional(),
+    decision_question: z.string().optional(),
     paseo_decision: z.boolean().optional(),
     paseo_decision_closed: z.boolean().optional(),
     paseo_agent_id: z.string().uuid().nullish(),
@@ -26,6 +30,10 @@ export const run = z.object({
   stage: z.string(), attempt: z.number(), created: z.string(), updated: z.string(),
   head: z.string().nullable(), tree: z.string().nullable(), agent_id: z.string().nullable(),
   target_id: z.string(), stage_id: z.string().default(""),
+  inbox_question: z.object({
+    question_id: z.string(), server_id: z.string(), conversation_agent_id: z.string(),
+    worker_agent_id: z.string().nullable(), created: z.string(),
+  }).optional(),
   task_kind:z.string().optional(),
   ci_environment:z.object({observed:z.string(),total:z.number(),checks:z.array(z.object({name:z.string(),url:z.string(),message:z.string()}))}).optional(),
   owner_feedback:z.object({observed:z.string(), total:z.number(), reviews:z.array(z.object({

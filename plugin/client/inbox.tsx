@@ -44,6 +44,7 @@ import {
   passBrassText,
 } from "./pass-ui";
 import type { RpcInput } from "@getpaseo/plugin";
+import { currentChat, currentRunChat, inboxStatus, ownerInbox, type OwnerCard } from "./owner-inbox";
 import { openPaseoAgent } from "./web";
 
 type Colors = PluginScreenProps["theme"]["colors"];
@@ -78,15 +79,6 @@ const fleetPreparation: Record<string, string> = {
   linking: "Link pending",
   rejected: "Creation rejected",
 };
-const attentionStages = new Set([
-  "needs_you",
-  "failed",
-  "interrupted",
-  "ready",
-  "publication_attention",
-  "pr_open",
-]);
-
 function toneColor(tone: RunTone, c: Colors): string {
   switch (tone) {
     case "danger":
@@ -455,7 +447,34 @@ function HostInbox({
   const now = Date.now();
   // One card per ticket. A superseded attempt is history, not something to act on.
   const { current, earlier } = currentRuns(runs);
-  const attention = current.filter((r) => attentionStages.has(r.stage));
+  const inbox = ownerInbox(issues, current);
+  const complete = !!(data?.inbox && data.issues && data.runs) && !snapshot.error && !snapshot.isPaused;
+  async function navigateToDecision(agentId?: string) {
+    if (!agentId) {
+      void snapshot.refetch();
+      if (selected !== null) void detail.refetch();
+      setNotice("This decision changed. Check the refreshed inbox.");
+      return;
+    }
+    if (navigation) await navigation.openAgent({ agentId, serverId: host.id });
+    else await openPaseoAgent(host.id, agentId);
+  }
+  const decisionError = () => setNotice("Could not verify or open this decision. Refresh and try again.");
+  const openDecision = useMutation({
+    mutationFn: async (item: OwnerCard) => {
+      const fresh = await rpc({ action: "detail", issue_id: item.issue.id });
+      await navigateToDecision(currentChat(fresh.issue, item));
+    },
+    onError: decisionError,
+  });
+  const openRunDecision = useMutation({
+    mutationFn: async (run: Run) => {
+      const fresh = await rpc({ action: "snapshot" });
+      const latest = currentRuns(fresh.runs ?? []).current.find(row => row.id === run.id);
+      await navigateToDecision(currentRunChat(run, latest, host.id));
+    },
+    onError: decisionError,
+  });
   // A task's run is its implementation line, not a check or a follow-up on it.
   const runFor = new Map(
     current.filter((run) => laneOf(run) === run.identifier).map((run) => [run.identifier, run]),
@@ -629,6 +648,12 @@ function HostInbox({
               </View>
             )}
           </View>
+        )}
+        {run.inbox_question && (
+          <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 8 }}>
+            {run.inbox_question.worker_agent_id ? `Worker ${run.inbox_question.worker_agent_id.slice(0, 8)}` : "Requester unavailable"}
+            {" · "}{ago(run.inbox_question.created, now) || "Request time unavailable"}
+          </Text>
         )}
         {!!run.summary && (
           <Text
@@ -813,7 +838,15 @@ function HostInbox({
         )}
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 4 }}>
-          {run.agent_id && navigation && (
+          {run.inbox_question ? (
+            <ActionBtn
+              label={openRunDecision.isPending && openRunDecision.variables.id === run.id ? "Checking…" : "Open question"}
+              a11y={`Open question for ${run.identifier} in the originating conversation`}
+              disabled={!complete || openRunDecision.isPending || run.inbox_question.server_id !== host.id}
+              tone="attention"
+              onPress={() => openRunDecision.mutate(run)}
+            />
+          ) : run.agent_id && navigation && (
             <ActionBtn
               label="Open chat ↗"
               tone="primary"
@@ -872,8 +905,9 @@ function HostInbox({
     );
   }
 
-  function IssueCard({ issue }: { issue: Issue }) {
-    const run = runFor.get(issue.identifier);
+  function IssueCard({ issue, item }: { issue: Issue; item?: OwnerCard }) {
+    const wait = item?.wait;
+    const run = wait ? item?.run : runFor.get(issue.identifier);
     const mine = agentsOf(run?.id ?? null, agents, issue.identifier);
     const touched = ago(issue.updated_at, now);
     const needsCall = Boolean(issue.needs_owner ?? (issue.needs_human && !issue.assignees.length));
@@ -899,7 +933,7 @@ function HostInbox({
             setEditSeq(null);
             setNotice("");
           }}
-          accessibilityLabel={`${issue.identifier}: ${issue.title}`}
+          accessibilityLabel={[`${issue.identifier}: ${issue.title}`, wait?.decision_question || wait?.note].filter(Boolean).join(". ")}
           style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
         >
           <View
@@ -946,13 +980,40 @@ function HostInbox({
           <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "700" }}>
             {issue.title}
           </Text>
-          {issue.waits.length > 0 && (
+          {wait ? (
+            <Text style={{ color: c.foreground, fontSize: 15, lineHeight: 22, marginTop: 8 }}>
+              {wait.decision_question || wait.note || `Decision #${wait.id} awaiting your reply`}
+            </Text>
+          ) : issue.waits.length > 0 && (
             <Text style={{ color: c.statusWarning, fontSize: 12.5, marginTop: 4 }}>
               {issue.waits.map((w) => w.paseo_decision ? "Needs your call in Paseo" :
                 w.note || `Waiting for ${w.username || "a date"}`).join(" · ")}
             </Text>
           )}
         </Pressable>
+        {item && wait && (
+          <View style={{ marginTop: 8 }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13, marginBottom: 8 }}>
+              {run ? `${run.target_id} · Attempt ${run.attempt}` : `Lific · Request #${wait.id}`}
+              {" · "}{wait.created_by || "Requester unavailable"}
+              {" · "}{ago(wait.created_at, now) || "Request time unavailable"}
+              {wait.paseo_decision && !wait.paseo_agent_id ? " · Chat pending" : ""}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {wait.paseo_decision && wait.paseo_agent_id && (
+                <ActionBtn
+                  label={openDecision.isPending && openDecision.variables?.issue.id === issue.id && openDecision.variables?.wait?.id === wait.id ? "Checking…" : "Reply in Paseo"}
+                  a11y={`Reply to ${issue.identifier} request ${wait.id} in Paseo`}
+                  disabled={openDecision.isPending || !complete}
+                  tone="attention"
+                  onPress={() => openDecision.mutate(item)}
+                />
+              )}
+              <ActionBtn label="View task" a11y={`View ${issue.identifier} task and runs`}
+                onPress={() => setSelected(issue.id)} />
+            </View>
+          </View>
+        )}
         {mine.map((agent) => (
           <AgentChip
             key={agent.key}
@@ -1028,14 +1089,13 @@ function HostInbox({
   }
 
   const selectedIssue = detail.data?.issue;
-  const needs = issues.filter((i) => i.needs_owner ?? (i.needs_human && !i.assignees.length));
   const holds = selectedIssue?.waits.filter((w) => w.state === "holding") ?? [];
   const hasPaseoDecision = holds.some((wait) => wait.paseo_decision);
   const selectedState =
     selectedIssue &&
     ["done", "cancelled", "closed", "merged", "completed", "failed"].includes(selectedIssue.status)
       ? selectedIssue.status
-      : holds.some((w) => w.can_clear) || needs.some((i) => i.id === selectedIssue?.id)
+      : holds.some((w) => w.can_clear) || inbox.cards.some(({ issue }) => issue.id === selectedIssue?.id)
         ? "needs_call"
         : holds.length
           ? "blocked"
@@ -1138,7 +1198,7 @@ function HostInbox({
               const isSelected = tab === name;
               const badgeCount =
                 name === "Needs you"
-                  ? needs.length + attention.length
+                  ? inbox.count
                   : name === "Runs" && current.length > 0
                     ? current.length
                     : null;
@@ -1409,22 +1469,20 @@ function HostInbox({
                   <Text
                     style={{
                       color:
-                        needs.length + attention.length > 0 ? c.statusWarning : c.statusSuccess,
+                        !complete || inbox.count > 0 ? c.statusWarning : c.statusSuccess,
                       fontSize: 12,
                       fontWeight: "700",
                     }}
                   >
-                    {needs.length + attention.length > 0
-                      ? `${needs.length + attention.length} waiting`
-                      : "✓ Clear"}
+                    {snapshot.isLoading ? "Loading…" : inboxStatus(inbox.count, complete)}
                   </Text>
                 }
                 c={c}
               />
-              {needs.map((issue) => (
-                <IssueCard key={issue.id} issue={issue} />
+              {inbox.cards.map((item) => (
+                <IssueCard key={`${item.issue.id}/${item.wait?.id ?? "task"}`} issue={item.issue} item={item} />
               ))}
-              {attention.map((run) => (
+              {inbox.runs.map((run) => (
                 <RunCard key={run.id} run={run} />
               ))}
               {data && !data.inbox && (
@@ -1432,11 +1490,7 @@ function HostInbox({
                   Open Tasks to see named assignments on this controller version.
                 </Text>
               )}
-              {!!data?.inbox &&
-                !needs.length &&
-                !attention.length &&
-                !snapshot.isLoading &&
-                !snapshot.error && (
+              {complete && inbox.count === 0 && (
                   <View
                     style={{
                       ...card,
@@ -3214,16 +3268,17 @@ function HostInbox({
                   {w.paseo_decision ? (
                     w.paseo_decision_closed ? (
                       <Text style={{ color: c.foreground, fontSize: 13 }}>Decision closed</Text>
+                    ) : w.owner_wait !== true ? (
+                      <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
+                        This controller cannot verify the recipient. Use the original decision chat.
+                      </Text>
                     ) : w.paseo_agent_id ? (
                       <ActionBtn
                         label="Reply in Paseo"
+                        a11y={`Reply to ${selectedIssue.identifier} request ${w.id} in Paseo`}
                         tone="attention"
-                        onPress={() => {
-                          const agentId = w.paseo_agent_id!;
-                          if (navigation) navigation.openAgent({ agentId, serverId: host.id });
-                          else void openPaseoAgent(host.id, agentId).catch(() =>
-                            setNotice("Could not open the chat. Reopen Order Up in Paseo and try again."));
-                        }}
+                        disabled={openDecision.isPending || detail.isError || detail.isPaused}
+                        onPress={() => openDecision.mutate({ issue: selectedIssue, wait: w })}
                       />
                     ) : (
                       <ActionBtn

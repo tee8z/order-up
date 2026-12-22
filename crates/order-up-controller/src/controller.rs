@@ -5111,10 +5111,16 @@ impl Controller {
         }
     }
 
-    async fn enrich_runs_json(&self, runs: &[order_up_core::model::RunRow]) -> Vec<Value> {
+    async fn enrich_runs_json(&self, runs: &[order_up_core::model::RunRow]) -> Result<Vec<Value>> {
         if runs.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        let mut questions = if runs.iter().any(|run| run.stage == "needs_you") {
+            order_up_db::paseo_threads::inbox_questions(self.deps.db.readers(), self.owner())
+                .await?
+        } else {
+            HashMap::new()
+        };
         let assignments = self
             .deps
             .db
@@ -5129,9 +5135,15 @@ impl Controller {
                 .map(|((id, att), assign)| ((id.as_str(), *att), assign))
                 .collect()
         };
-        runs.iter()
+        Ok(runs
+            .iter()
             .map(|run| {
                 let mut v = serde_json::to_value(run).unwrap_or(Value::Null);
+                if run.stage == "needs_you" {
+                    if let Some(question) = questions.remove(&(run.id.clone(), run.attempt)) {
+                        v["inbox_question"] = json!(question);
+                    }
+                }
                 if let (Some(obj), Some(assign)) = (
                     v.as_object_mut(),
                     assignments_by_key
@@ -5153,7 +5165,7 @@ impl Controller {
                 }
                 v
             })
-            .collect()
+            .collect())
     }
 
     fn enrich_issue_json(
@@ -5188,8 +5200,23 @@ impl Controller {
                         if w.get("state").is_none_or(Value::is_null) {
                             w.insert("state".into(), json!("holding"));
                         }
+                        // Tracker extensions are flattened. Only the controller may bind
+                        // an owner question to a delivered Paseo conversation.
+                        for key in [
+                            "paseo_decision",
+                            "paseo_decision_closed",
+                            "paseo_agent_id",
+                            "decision_question",
+                        ] {
+                            w.remove(key);
+                        }
+                        let owns = !owner.is_empty() && record.username.as_deref() == Some(owner);
+                        w.insert("owner_wait".into(), json!(owns));
                         if let Some((wait_id, _)) = decision_chat::decision_wait(record, owner) {
                             let call = calls.iter().find(|call| call.wait_id == wait_id);
+                            if let Some(call) = call {
+                                w.insert("decision_question".into(), json!(call.question));
+                            }
                             w.insert("paseo_decision".into(), json!(true));
                             w.insert("paseo_decision_closed".into(), json!(call.is_none()));
                             w.insert(
@@ -5201,8 +5228,6 @@ impl Controller {
                             w.insert("note".into(), json!(""));
                         }
                         if include_can_clear {
-                            let owns = !owner.is_empty()
-                                && w.get("username").and_then(Value::as_str) == Some(owner);
                             w.insert("can_clear".into(), json!(owns));
                         }
                     }
@@ -5227,7 +5252,7 @@ impl Controller {
         let stored_agents = self.deps.db.setting_value("agents").await?;
         let prefs = policy.effective_preferences(stored_agents.as_ref());
         let enriched_agents = self.enriched_agents_json(&policy, &prefs, false).await;
-        let enriched_runs = self.enrich_runs_json(&all_runs).await;
+        let enriched_runs = self.enrich_runs_json(&all_runs).await?;
         let registry = self.deps.config.load_registry();
         let default_project = self
             .deps
@@ -5316,7 +5341,7 @@ impl Controller {
                 )
             })
             .unwrap_or_default();
-        let enriched_runs = self.enrich_runs_json(&runs).await;
+        let enriched_runs = self.enrich_runs_json(&runs).await?;
         Ok(json!({
             "issue": enriched_issue,
             "comments": comments,

@@ -1158,6 +1158,52 @@ pub async fn questions_for_run(
     rows.iter().map(question_from_row).collect()
 }
 
+/// Only the owner of the originating conversation can follow this question.
+#[derive(Debug, Serialize)]
+pub struct InboxQuestion {
+    pub question_id: String,
+    pub server_id: String,
+    pub conversation_agent_id: String,
+    pub worker_agent_id: Option<String>,
+    pub created: String,
+}
+
+/// Read the current conversation and question together, without one lookup per run.
+pub async fn inbox_questions(
+    readers: &sqlx::SqlitePool,
+    owner: &str,
+) -> Result<std::collections::HashMap<(String, i64), InboxQuestion>> {
+    let rows = sqlx::query(
+        "SELECT q.run_id, q.attempt, q.question_id, q.worker_agent_id, q.created,
+                b.paseo_server_id, b.conversation_agent_id
+         FROM run_questions q
+         JOIN run_paseo_bindings b ON b.run_id = q.run_id
+         JOIN runs r ON r.id = q.run_id AND r.attempt = q.attempt
+         WHERE b.owner = ? AND b.owner <> '' AND b.parent_unavailable = 0
+           AND q.status = 'pending' AND r.stage = 'needs_you'",
+    )
+    .bind(owner)
+    .fetch_all(readers)
+    .await
+    .map_err(db_err)?;
+    rows.into_iter()
+        .map(|row| {
+            let key = (
+                row.try_get("run_id").map_err(db_err)?,
+                row.try_get("attempt").map_err(db_err)?,
+            );
+            let question = InboxQuestion {
+                question_id: row.try_get("question_id").map_err(db_err)?,
+                server_id: row.try_get("paseo_server_id").map_err(db_err)?,
+                conversation_agent_id: row.try_get("conversation_agent_id").map_err(db_err)?,
+                worker_agent_id: row.try_get("worker_agent_id").map_err(db_err)?,
+                created: row.try_get("created").map_err(db_err)?,
+            };
+            Ok((key, question))
+        })
+        .collect()
+}
+
 pub async fn pending_question_for_run(
     conn: &mut SqliteConnection,
     run_id: &str,

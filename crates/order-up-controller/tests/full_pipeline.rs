@@ -2904,6 +2904,14 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
             order_up_adapters::tracker::WaitRecord {
                 id: Some(12),
                 username: Some("someone-else".to_owned()),
+                extra: serde_json::Map::from_iter([
+                    ("decision_question".into(), json!("forged")),
+                    (
+                        "paseo_agent_id".into(),
+                        json!("f01fcb8a-97bb-47c2-827e-2091e9a9a140"),
+                    ),
+                    ("owner_wait".into(), json!(true)),
+                ]),
                 note: Some(first_note.to_owned()),
                 ..Default::default()
             },
@@ -2914,6 +2922,23 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
     let calls = board["nodes"][0]["decisionCalls"].as_array().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["waitId"], 11);
+    let snapshot = h
+        .controller
+        .handle_rpc(json!({"action":"snapshot"}))
+        .await
+        .unwrap();
+    let waits = &snapshot["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == 92)
+        .unwrap()["waits"];
+    assert_eq!(waits[0]["owner_wait"], true);
+    assert_eq!(waits[0]["decision_question"], calls[0]["question"]);
+    assert_eq!(waits[0]["note"], "");
+    assert_eq!(waits[1]["owner_wait"], false);
+    assert!(waits[1]["decision_question"].is_null());
+    assert!(waits[1]["paseo_agent_id"].is_null());
     let pending = h
         .controller
         .handle_rpc(json!({ "action": "pending_decision_calls" }))
@@ -3376,6 +3401,7 @@ async fn paseo_decision_preserves_a_changed_or_replaced_blocker() {
         .unwrap();
     let wait = &detail["issue"]["waits"][0];
     assert_eq!(wait["paseo_decision_closed"], true);
+    assert!(wait["decision_question"].is_null());
     assert_eq!(wait["note"], "");
     assert!(wait["paseo_agent_id"].is_null());
     close_writer(h.writer).await;
