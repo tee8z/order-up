@@ -15,6 +15,7 @@ pub mod checkpoints;
 mod cluster_metrics;
 pub mod config;
 pub mod controller;
+mod cook;
 pub mod delivery_forecasts;
 mod exit_interviews;
 pub mod fanout;
