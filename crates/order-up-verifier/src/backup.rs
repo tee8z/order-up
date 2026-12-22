@@ -38,6 +38,40 @@ fn ensure_trusted_dir(dir_fd: BorrowedFd<'_>, path: &Path, euid: libc::uid_t) ->
     Ok(())
 }
 
+fn walk_verified_trusted_dir(
+    mut current_fd: OwnedFd,
+    mut traversed: PathBuf,
+    relative: &Path,
+    display_dir: &Path,
+    euid: libc::uid_t,
+) -> Result<OwnedFd> {
+    for component in relative.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                bail!(
+                    "backup destination directory must not contain '..': {}",
+                    display_dir.display()
+                );
+            }
+            std::path::Component::Normal(part) => {
+                traversed.push(part);
+                let c_part = CString::new(part.as_bytes()).with_context(|| {
+                    format!("path component contains NUL byte: {}", traversed.display())
+                })?;
+                let next_fd =
+                    open_or_mkdir_trusted_child(current_fd.as_fd(), &c_part, &traversed, euid)?;
+                current_fd = next_fd;
+            }
+            other => bail!(
+                "unsupported path component {other:?} in backup destination {}",
+                display_dir.display()
+            ),
+        }
+    }
+    Ok(current_fd)
+}
+
 /// Walk `dir` component-by-component from `/` with `O_NOFOLLOW` (without calling
 /// `canonicalize`), verifying that every existing ancestor is owned by `euid` or
 /// `root` and is not group/world-writable without the sticky bit. Missing tail
@@ -66,35 +100,47 @@ fn open_or_create_verified_trusted_dir(dir: &Path) -> Result<OwnedFd> {
         return Err(std::io::Error::last_os_error()).context("opening root directory /");
     }
     // SAFETY: `root_raw` is a freshly opened owned file descriptor.
-    let mut current_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
-    let mut traversed = PathBuf::from("/");
+    let current_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let traversed = PathBuf::from("/");
     ensure_trusted_dir(current_fd.as_fd(), &traversed, euid)?;
+    walk_verified_trusted_dir(current_fd, traversed, &target_dir, dir, euid)
+}
 
-    for component in target_dir.components() {
-        match component {
-            std::path::Component::RootDir | std::path::Component::CurDir => continue,
-            std::path::Component::ParentDir => {
-                bail!(
-                    "backup destination directory must not contain '..': {}",
-                    dir.display()
-                );
-            }
-            std::path::Component::Normal(part) => {
-                traversed.push(part);
-                let c_part = CString::new(part.as_bytes()).with_context(|| {
-                    format!("path component contains NUL byte: {}", traversed.display())
-                })?;
-                let next_fd =
-                    open_or_mkdir_trusted_child(current_fd.as_fd(), &c_part, &traversed, euid)?;
-                current_fd = next_fd;
-            }
-            other => bail!(
-                "unsupported path component {other:?} in backup destination {}",
-                dir.display()
-            ),
-        }
+#[cfg(test)]
+fn open_or_create_verified_trusted_dir_from_anchor(anchor: &Path, dir: &Path) -> Result<OwnedFd> {
+    let target_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolving current working directory for relative backup path")?
+            .join(dir)
+    };
+    let relative = target_dir.strip_prefix(anchor).with_context(|| {
+        format!(
+            "test anchor {} is not a prefix of backup destination {}",
+            anchor.display(),
+            target_dir.display()
+        )
+    })?;
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    let euid = unsafe { libc::geteuid() };
+    let c_anchor = CString::new(anchor.as_os_str().as_bytes())
+        .with_context(|| format!("test anchor contains NUL byte: {}", anchor.display()))?;
+    // SAFETY: `c_anchor` is a valid NUL-terminated path for `open`.
+    let anchor_raw = unsafe {
+        libc::open(
+            c_anchor.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if anchor_raw < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("opening test anchor directory {}", anchor.display()));
     }
-    Ok(current_fd)
+    // SAFETY: `anchor_raw` is a freshly opened owned file descriptor.
+    let anchor_fd = unsafe { OwnedFd::from_raw_fd(anchor_raw) };
+    ensure_trusted_dir(anchor_fd.as_fd(), anchor, euid)?;
+    walk_verified_trusted_dir(anchor_fd, anchor.to_path_buf(), relative, dir, euid)
 }
 
 fn open_or_mkdir_trusted_child(
@@ -375,6 +421,8 @@ struct SnapshotHooks {
     after_open: Option<Box<dyn FnOnce() + Send>>,
     before_vacuum: Option<Box<dyn FnOnce() + Send>>,
     on_exit: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    trusted_anchor: Option<PathBuf>,
 }
 
 /// Takes an atomic, integrity-checked, mode-0600 snapshot of `source` into `destination`.
@@ -434,6 +482,8 @@ async fn run_snapshot_worker(
     let _exit_notify = ExitNotify(on_exit);
 
     let after_open = hooks.after_open.take();
+    #[cfg(test)]
+    let trusted_anchor = hooks.trusted_anchor.take();
     let source_for_stage = source_path.clone();
     let (dest_file_name, staging) = tokio::task::spawn_blocking(move || -> Result<_> {
         ensure!(
@@ -450,6 +500,14 @@ async fn run_snapshot_worker(
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
         };
+        #[cfg(test)]
+        let dest_parent_fd = match trusted_anchor {
+            Some(ref anchor) => {
+                open_or_create_verified_trusted_dir_from_anchor(anchor, &staging_parent)?
+            }
+            None => open_or_create_verified_trusted_dir(&staging_parent)?,
+        };
+        #[cfg(not(test))]
         let dest_parent_fd = open_or_create_verified_trusted_dir(&staging_parent)?;
         if let Some(f) = after_open {
             f();
@@ -599,7 +657,40 @@ async fn run_snapshot_worker(
 mod tests {
     use super::*;
     use sqlx::sqlite::SqliteConnectOptions;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// Production `snapshot()` always walks from `/` and fails closed when `/` is
+    /// not owned by `euid` or UID 0. Inside Linux user-namespace build sandboxes
+    /// (such as Nix builds), host root maps to unmapped `overflowuid` (65534) on `/`.
+    /// When `/` is untrusted in the test environment, anchor tests at the test's own
+    /// private `TempDir` (which is still verified by `ensure_trusted_dir` and walked
+    /// with `O_NOFOLLOW`); on ordinary hosts, exercise the full `/` walk unchanged.
+    fn test_hooks_for_tempdir(tempdir: &Path) -> SnapshotHooks {
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        let euid = unsafe { libc::geteuid() };
+        let root_trusted = std::fs::metadata("/").is_ok_and(|meta| {
+            let mode = meta.mode();
+            let sticky = (mode & libc::S_ISVTX) != 0;
+            (meta.uid() == euid || meta.uid() == 0) && ((mode & 0o022) == 0 || sticky)
+        });
+        if root_trusted {
+            SnapshotHooks::default()
+        } else {
+            SnapshotHooks {
+                trusted_anchor: Some(tempdir.to_path_buf()),
+                ..Default::default()
+            }
+        }
+    }
+
+    async fn snapshot_in_test_dir(tempdir: &Path, src: &Path, dst: &Path) -> Result<()> {
+        let hooks = test_hooks_for_tempdir(tempdir);
+        if hooks.trusted_anchor.is_none() {
+            snapshot(src, dst).await
+        } else {
+            snapshot_with_hooks(src, dst, hooks).await
+        }
+    }
 
     #[tokio::test]
     async fn snapshot_produces_valid_mode_600_sqlite_copy() {
@@ -625,7 +716,7 @@ mod tests {
             .unwrap();
         conn.close().await.unwrap();
 
-        snapshot(&src, &dst).await.unwrap();
+        snapshot_in_test_dir(dir.path(), &src, &dst).await.unwrap();
         assert_eq!(
             std::fs::metadata(dir.path().join("backups"))
                 .unwrap()
@@ -676,7 +767,10 @@ mod tests {
             .unwrap();
         conn.close().await.unwrap();
 
-        let (a, b) = tokio::join!(snapshot(&src, &dst), snapshot(&src, &dst));
+        let (a, b) = tokio::join!(
+            snapshot_in_test_dir(dir.path(), &src, &dst),
+            snapshot_in_test_dir(dir.path(), &src, &dst)
+        );
         a.unwrap();
         b.unwrap();
 
@@ -744,11 +838,14 @@ mod tests {
             .unwrap();
         conn.close().await.unwrap();
 
-        let err = snapshot(&src, &shared_parent.join("runs.sqlite3"))
+        let err = snapshot_in_test_dir(dir.path(), &src, &shared_parent.join("runs.sqlite3"))
             .await
             .expect_err("group-writable non-sticky parent must be rejected");
         assert!(
-            err.to_string().contains("untrusted destination directory"),
+            err.to_string().contains("untrusted destination directory")
+                && err
+                    .to_string()
+                    .contains(&shared_parent.display().to_string()),
             "unexpected error: {err:#}"
         );
     }
@@ -780,11 +877,14 @@ mod tests {
             .unwrap();
         conn.close().await.unwrap();
 
-        let err = snapshot(&src, &private_child.join("runs.sqlite3"))
+        let err = snapshot_in_test_dir(dir.path(), &src, &private_child.join("runs.sqlite3"))
             .await
             .expect_err("group-writable non-sticky ancestor must be rejected");
         assert!(
-            err.to_string().contains("untrusted destination directory"),
+            err.to_string().contains("untrusted destination directory")
+                && err
+                    .to_string()
+                    .contains(&untrusted_ancestor.display().to_string()),
             "unexpected error: {err:#}"
         );
     }
@@ -831,7 +931,7 @@ mod tests {
                         .create(&decoy_backups)
                         .unwrap();
                 })),
-                ..Default::default()
+                ..test_hooks_for_tempdir(dir.path())
             },
         )
         .await
@@ -897,7 +997,7 @@ mod tests {
         conn.close().await.unwrap();
 
         // Direct symlinked parent must be rejected without touching the sentinel file.
-        let err = snapshot(&src, &symlink_parent.join("runs.sqlite3"))
+        let err = snapshot_in_test_dir(dir.path(), &src, &symlink_parent.join("runs.sqlite3"))
             .await
             .expect_err("symlinked destination parent must be rejected");
         assert!(
@@ -907,9 +1007,13 @@ mod tests {
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"do-not-overwrite");
 
         // Intermediate symlinked ancestor with missing tail must be rejected without creating dirs.
-        let err = snapshot(&src, &symlink_parent.join("nested/runs.sqlite3"))
-            .await
-            .expect_err("symlinked destination ancestor must be rejected");
+        let err = snapshot_in_test_dir(
+            dir.path(),
+            &src,
+            &symlink_parent.join("nested/runs.sqlite3"),
+        )
+        .await
+        .expect_err("symlinked destination ancestor must be rejected");
         assert!(
             err.to_string().contains("symlink"),
             "unexpected error: {err:#}"
@@ -969,7 +1073,7 @@ mod tests {
                     on_exit: Some(Box::new(move || {
                         let _ = done_tx.send(());
                     })),
-                    ..Default::default()
+                    ..test_hooks_for_tempdir(dir.path())
                 },
             ));
             // Wait until the worker is right at `VACUUM INTO`, then give SQLx's
@@ -1023,6 +1127,29 @@ mod tests {
             std::fs::read_dir(&backups).unwrap().count(),
             0,
             "cancelled snapshot must leave zero staging entries after SQLite worker exits"
+        );
+    }
+
+    #[test]
+    fn anchored_helper_rejects_untrusted_anchor_and_paths_outside_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let err = open_or_create_verified_trusted_dir_from_anchor(dir.path(), outside.path())
+            .expect_err("destination outside anchor must be rejected");
+        assert!(err.to_string().contains("not a prefix"), "{err:#}");
+
+        let shared_anchor = dir.path().join("shared-anchor");
+        std::fs::create_dir(&shared_anchor).unwrap();
+        std::fs::set_permissions(&shared_anchor, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let err = open_or_create_verified_trusted_dir_from_anchor(
+            &shared_anchor,
+            &shared_anchor.join("child"),
+        )
+        .expect_err("group-writable non-sticky anchor must be rejected");
+        assert!(
+            err.to_string().contains("untrusted destination directory"),
+            "{err:#}"
         );
     }
 }
