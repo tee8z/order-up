@@ -1658,6 +1658,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "order-up-code-intel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "order-up-controller"
 version = "0.1.0"
 dependencies = [
@@ -1805,6 +1822,7 @@ dependencies = [
  "libc",
  "maud",
  "order-up-board",
+ "order-up-code-intel",
  "order-up-controller",
  "order-up-core",
  "order-up-db",
