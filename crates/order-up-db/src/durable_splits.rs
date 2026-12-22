@@ -9,7 +9,7 @@
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use sole_writer::durable::{Commands, Operation, Outcome, Replayed, MAX_PAYLOAD};
+use sole_writer::durable::{MessageCodec, Operation, Outcome, Replayed, MAX_PAYLOAD};
 use sole_writer::WriteError;
 use sqlx::SqliteConnection;
 use time::OffsetDateTime;
@@ -106,7 +106,7 @@ pub struct OrderUpDurableCommands {
     controller: ControllerStore,
 }
 
-impl Commands for OrderUpDurableCommands {
+impl MessageCodec for OrderUpDurableCommands {
     fn queue(&self) -> &'static str {
         ORDER_SPLITS_QUEUE
     }
