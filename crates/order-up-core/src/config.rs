@@ -10,6 +10,7 @@ pub use crate::dreams::TargetDreamsConfig;
 pub use crate::git_queue::{
     AutoMergeBounds, LandStrategy, MergeMode, MergePolicy, DEFAULT_AUTO_MERGE_EXCLUDE_PATHS,
 };
+pub use crate::scorers::TargetScorersConfig;
 use crate::{OrderUpError, Result};
 
 /// Runtime execution substrate for `order-up-server` and `order-up-controller`.
@@ -387,7 +388,7 @@ const fn default_auto_open_pr() -> bool {
 }
 
 /// One enrolled repository entry in `projects.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetProfile {
     pub name: String,
@@ -432,6 +433,10 @@ pub struct TargetProfile {
     /// Enabled by default (24h cadence, min 3 unconsolidated lessons, limit 100).
     #[serde(default)]
     pub dreams: TargetDreamsConfig,
+    /// Optional non-blocking sampled post-run quality scorer policy (`LAB-114`).
+    /// Disabled by default so targets opt in explicitly for shadow scoring.
+    #[serde(default)]
+    pub scorers: TargetScorersConfig,
 }
 
 impl TargetProfile {
@@ -445,6 +450,24 @@ impl TargetProfile {
             .remote
             .clone()
             .unwrap_or_else(|| format!("https://github.com/{}.git", self.repository))
+    }
+
+    /// Trusted lowercase forge authority (`host[:port]`) for PR/MR URL provenance.
+    /// Defaults to `github.com` when `merge.remote` is unset (matching `git_remote()`),
+    /// extracts the configured forge host when `merge.remote` names an HTTP(S)/SSH forge,
+    /// and returns `None` when no trusted forge authority can be established (e.g. local
+    /// filesystem remotes), forcing callers to require durable run provenance.
+    pub fn trusted_forge_authority(&self) -> Option<String> {
+        match self
+            .merge
+            .remote
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(remote) => crate::scorers::extract_remote_forge_authority(remote),
+            None => Some("github.com".to_owned()),
+        }
     }
 
     pub fn effective_status_context(&self) -> Option<&str> {
@@ -522,6 +545,7 @@ impl TargetProfile {
             checks.validate()?;
         }
         self.dreams.validate()?;
+        self.scorers.validate()?;
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
                 "Invalid project target ID: {key}"
@@ -568,7 +592,7 @@ impl TargetProfile {
 }
 
 /// Validated `projects.toml` version 2 registry.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectRegistry {
     pub targets: BTreeMap<String, TargetProfile>,
 }
@@ -1250,6 +1274,80 @@ deployment = "Manual."
             );
             assert!(
                 ProjectRegistry::from_toml_str(&toml).is_err(),
+                "unexpectedly accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_per_target_scorers_config_and_preserves_verification_digest() {
+        let toml = r#"
+version = 2
+
+[targets.default]
+name = "Default"
+project = "DEF"
+repository = "acme/default"
+branch = "main"
+deployment = "Manual."
+
+[targets.opted-in]
+name = "Opted In"
+project = "OPT"
+repository = "acme/opted-in"
+branch = "main"
+deployment = "Manual."
+
+[targets.opted-in.scorers]
+enabled = true
+sampling_rate = 35
+judge_provider = "codex"
+judge_model = "gpt-5.4-mini"
+judge_mode = "read-only"
+max_spend_usd_per_day = 1.5
+max_runs_per_day = 15
+timeout_secs = 45
+"#;
+        let reg = ProjectRegistry::from_toml_str(toml).expect("parse registry");
+        let def = &reg.targets["default"];
+        assert!(!def.scorers.enabled);
+        let opt = &reg.targets["opted-in"];
+        assert!(opt.scorers.enabled);
+        assert_eq!(opt.scorers.sampling_rate, 35);
+        assert_eq!(opt.scorers.judge_provider.as_deref(), Some("codex"));
+        assert_eq!(opt.scorers.judge_model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(opt.scorers.max_runs_per_day, 15);
+
+        // Changing scorers config never alters TargetProfile::digest().
+        let mut altered = def.clone();
+        altered.scorers.enabled = true;
+        altered.scorers.sampling_rate = 100;
+        assert_eq!(def.digest(), altered.digest());
+
+        for bad in [
+            "sampling_rate = 101",
+            "judge_mode = \"bypassPermissions\"",
+            "max_spend_usd_per_day = -1.0",
+            "allow_uncapped_spend = true\nmax_spend_usd_per_day = 1.0",
+            "max_runs_per_day = 0",
+            "timeout_secs = 1",
+            "unknown_field = true",
+        ] {
+            let bad_toml = format!(
+                r#"
+version = 2
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+[targets.bad.scorers]
+{bad}
+"#
+            );
+            assert!(
+                ProjectRegistry::from_toml_str(&bad_toml).is_err(),
                 "unexpectedly accepted {bad}"
             );
         }

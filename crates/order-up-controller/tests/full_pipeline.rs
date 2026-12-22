@@ -2210,6 +2210,7 @@ apps = ["demo"]
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
         dreams_scheduler_enabled: true,
+        quality_scorers_enabled: false,
         job_events: None,
     };
     customize(&mut config);
@@ -6258,6 +6259,7 @@ deployment = "Manual."
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
         dreams_scheduler_enabled: true,
+        quality_scorers_enabled: false,
         job_events: None,
     };
 
@@ -6559,6 +6561,7 @@ deployment = "Manual."
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: order_up_core::nightly::DEFAULT_NIGHTLY_INTERVAL_SECS,
         dreams_scheduler_enabled: true,
+        quality_scorers_enabled: false,
         job_events: None,
     };
 
@@ -7016,6 +7019,7 @@ deployment = "Manual."
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: 0,
         dreams_scheduler_enabled: false,
+        quality_scorers_enabled: false,
         job_events: None,
     };
 
@@ -7309,6 +7313,7 @@ deployment = "Manual."
         worktree_hygiene: order_up_controller::WorktreeHygieneConfig::default(),
         nightly_interval_secs: 0,
         dreams_scheduler_enabled: false,
+        quality_scorers_enabled: false,
         job_events: None,
     };
 

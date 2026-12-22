@@ -521,6 +521,7 @@ pub async fn run_research_shards(
                     ("order-up.persona".to_owned(), persona),
                 ],
                 workspace_id: exec.workspace_id.clone(),
+                max_cost_usd: None,
             };
             let expected_key = unit.key.clone();
 

@@ -412,8 +412,17 @@ impl OrderUpWriteDb {
         &self,
         intent: crate::buzz_intents::BuzzIntent,
         req: InsertRunRequest,
+        forge_authority: Option<String>,
     ) -> std::result::Result<String, OrderWriteError> {
-        intent.admit(&self.controller, conn, &req, now).await
+        intent
+            .admit(
+                &self.controller,
+                conn,
+                &req,
+                forge_authority.as_deref(),
+                now,
+            )
+            .await
     }
 
     pub async fn lookup_buzz_intent(
@@ -430,6 +439,30 @@ impl OrderUpWriteDb {
         req: InsertRunRequest,
     ) -> std::result::Result<InsertRunOutcome, OrderWriteError> {
         self.controller.insert_run(conn, &req, now).await
+    }
+
+    /// Atomically inserts a new run row and persists its creation-time repository
+    /// provenance in `run_provenance` inside one sole-writer transaction (`LAB-114`).
+    #[sole_writer::write(conn, now)]
+    pub async fn insert_run_with_repository(
+        &self,
+        req: InsertRunRequest,
+        repository: String,
+        forge_authority: Option<String>,
+    ) -> std::result::Result<InsertRunOutcome, OrderWriteError> {
+        let target_id = req.target_id.clone();
+        let outcome = self.controller.insert_run(conn, &req, now).await?;
+        crate::scorers::record_run_repository_sql(
+            conn,
+            &outcome.run_id,
+            &target_id,
+            &repository,
+            forge_authority.as_deref(),
+            now,
+        )
+        .await
+        .map_err(OrderWriteError::from)?;
+        Ok(outcome)
     }
 
     #[sole_writer::write(conn, now)]
@@ -1475,6 +1508,148 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn record_quality_score(
+        &self,
+        req: order_up_core::scorers::RecordQualityScoreRequest,
+    ) -> std::result::Result<crate::scorers::RecordQualityScoreOutcome, OrderWriteError> {
+        crate::scorers::record_quality_score_sql(conn, &req, now)
+            .await
+            .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn claim_quality_score_dispatch(
+        &self,
+        claim: crate::scorers::ClaimQualityScoreDispatchRequest,
+    ) -> std::result::Result<crate::scorers::ClaimQualityScoreOutcome, OrderWriteError> {
+        crate::scorers::claim_quality_score_dispatch_sql(conn, &claim, now)
+            .await
+            .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn finalize_quality_score_dispatch(
+        &self,
+        req: crate::scorers::FinalizeQualityScoreDispatchRequest,
+    ) -> std::result::Result<crate::scorers::FinalizeQualityScoreOutcome, OrderWriteError> {
+        crate::scorers::finalize_quality_score_dispatch_sql(conn, &req, now)
+            .await
+            .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn claim_next_pending_scorer_cleanup(
+        &self,
+        reconciler_owner: String,
+        claim_ttl_secs: i64,
+    ) -> std::result::Result<Option<crate::scorers::PendingScorerCleanup>, OrderWriteError> {
+        crate::scorers::claim_next_pending_scorer_cleanup_sql(
+            conn,
+            &reconciler_owner,
+            now,
+            claim_ttl_secs,
+        )
+        .await
+        .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_scorer_cleanup_complete(
+        &self,
+        id: String,
+        lease_owner: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        crate::scorers::mark_scorer_cleanup_complete_sql(conn, &id, &lease_owner)
+            .await
+            .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_empty_scorer_cleanup_lookup(
+        &self,
+        id: String,
+        lease_owner: String,
+        retry_delay_secs: i64,
+        max_empty_attempts: u32,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        crate::scorers::record_empty_scorer_cleanup_lookup_sql(
+            conn,
+            &id,
+            &lease_owner,
+            now,
+            retry_delay_secs,
+            max_empty_attempts,
+        )
+        .await
+        .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn defer_failed_scorer_cleanup(
+        &self,
+        id: String,
+        lease_owner: String,
+        backoff_secs: i64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::scorers::defer_failed_scorer_cleanup_sql(conn, &id, &lease_owner, now, backoff_secs)
+            .await
+            .map_err(OrderWriteError::from)
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn release_scorer_cleanup_claim(
+        &self,
+        id: String,
+        lease_owner: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::scorers::release_scorer_cleanup_claim_sql(conn, &id, &lease_owner)
+            .await
+            .map_err(OrderWriteError::from)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn, _now)]
+    pub async fn drop_quality_scores_table_for_test(
+        &self,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query("DROP TABLE IF EXISTS post_run_quality_scores")
+            .execute(&mut *conn)
+            .await
+            .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn, _now)]
+    pub async fn clear_scorer_cleanup_schedule_for_test(
+        &self,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query(
+            "UPDATE post_run_quality_scores SET next_cleanup_at = NULL WHERE cleanup_pending = 1",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn, _now)]
+    pub async fn set_run_pr_url_for_test(
+        &self,
+        run_id: String,
+        pr_url: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query("UPDATE runs SET pr_url = ? WHERE id = ?")
+            .bind(&pr_url)
+            .bind(&run_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn append_attempt_events(
         &self,
         run_id: String,
@@ -1635,6 +1810,113 @@ impl OrderUpWriteDb {
 
     pub async fn setting_value(&self, key: &str) -> order_up_core::Result<Option<Value>> {
         self.controller.setting_value(self.db.readers(), key).await
+    }
+
+    pub async fn daily_quality_scorer_usage(
+        &self,
+        target_id: &str,
+        utc_day_prefix: &str,
+    ) -> order_up_core::Result<crate::scorers::DailyScorerUsage> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::scorers::daily_quality_scorer_usage_sql(&mut conn, target_id, utc_day_prefix).await
+    }
+
+    pub async fn list_quality_scorer_candidates(
+        &self,
+        target_id: &str,
+        expected_repository: &str,
+        expected_forge_authority: Option<&str>,
+        since_iso: &str,
+        rubric_keys: &[(String, String)],
+        limit: i64,
+    ) -> order_up_core::Result<Vec<crate::scorers::QualityScorerCandidate>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::scorers::list_quality_scorer_candidates_sql(
+            &mut conn,
+            target_id,
+            expected_repository,
+            expected_forge_authority,
+            since_iso,
+            rubric_keys,
+            limit,
+        )
+        .await
+    }
+
+    pub async fn list_pending_scorer_cleanups(
+        &self,
+        limit: i64,
+    ) -> order_up_core::Result<Vec<crate::scorers::PendingScorerCleanup>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::scorers::list_pending_scorer_cleanups_sql(&mut conn, self.now(), limit).await
+    }
+
+    pub async fn list_active_scorer_schema_paths(
+        &self,
+        limit: i64,
+    ) -> order_up_core::Result<(std::collections::BTreeSet<String>, bool)> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::scorers::list_active_scorer_schema_paths_sql(&mut conn, limit).await
+    }
+
+    pub async fn count_all_pending_scorer_cleanups(&self) -> order_up_core::Result<usize> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::scorers::count_all_pending_scorer_cleanups_sql(&mut conn).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn scorer_cleanup_attempts_for_test(&self, id: &str) -> order_up_core::Result<u32> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        let val: i64 =
+            sqlx::query_scalar("SELECT cleanup_attempts FROM post_run_quality_scores WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        Ok(val.max(0) as u32)
+    }
+
+    pub async fn list_quality_scores(
+        &self,
+        filter: &crate::scorers::ListQualityScoresFilter,
+    ) -> order_up_core::Result<Vec<order_up_core::scorers::QualityScoreRecord>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::scorers::list_quality_scores_sql(&mut conn, filter).await
     }
 
     pub async fn setting_typed<T: serde::de::DeserializeOwned>(
@@ -2429,6 +2711,40 @@ impl OrderUpWriteDb {
         .await?)
     }
 
+    /// Atomically inserts a Paseo-bound run and records its creation-time repository
+    /// provenance in `run_provenance` when newly created (`!outcome.deduplicated`).
+    #[sole_writer::write(conn, now)]
+    pub async fn insert_run_with_paseo_binding_and_repository(
+        &self,
+        run_req: InsertRunRequest,
+        binding_req: crate::paseo_threads::CreatePaseoBindingRequest,
+        repository: String,
+        forge_authority: Option<String>,
+    ) -> std::result::Result<crate::paseo_threads::InsertBoundRunOutcome, OrderWriteError> {
+        let target_id = run_req.target_id.clone();
+        let outcome = crate::paseo_threads::insert_run_with_paseo_binding(
+            &self.controller,
+            conn,
+            &run_req,
+            &binding_req,
+            now,
+        )
+        .await?;
+        if !outcome.deduplicated {
+            crate::scorers::record_run_repository_sql(
+                conn,
+                &outcome.run_id,
+                &target_id,
+                &repository,
+                forge_authority.as_deref(),
+                now,
+            )
+            .await
+            .map_err(OrderWriteError::from)?;
+        }
+        Ok(outcome)
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn save_run_background_workspace(
         &self,
@@ -2616,6 +2932,7 @@ mod tests {
                 policy_review: None,
                 required_actions_checks: None,
                 dreams: Default::default(),
+                scorers: Default::default(),
             },
         );
         let meta = FleetInstanceMeta::from_registry(

@@ -189,7 +189,7 @@ pub async fn reconcile(
         .await
         .ok_or_else(|| anyhow::anyhow!("missing delivery"))?;
     let auth = Authority(&host, original.delivery_id, None);
-    let (intent, _, _) = BuzzIntake::resolve_for(config, &auth, id, Access::Lookup).await?;
+    let (intent, _, _, _) = BuzzIntake::resolve_for(config, &auth, id, Access::Lookup).await?;
     let db = order_up_db::OrderUpReadDb::open(&config.state.join("runs.sqlite3")).await?;
     let found = db.lookup_buzz_intent(&intent).await?;
     db.close().await;
@@ -232,7 +232,7 @@ impl PipelineContext {
         } else {
             None
         };
-        let Ok((intent, task, profile)) = intake
+        let Ok((intent, task, profile, _)) = intake
             .resolve(
                 &Authority(&host, original.delivery_id, approval.as_ref()),
                 &id,

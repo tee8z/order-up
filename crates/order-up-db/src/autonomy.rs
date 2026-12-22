@@ -284,6 +284,8 @@ fn merged_interval_seconds(mut spans: Vec<(i64, i64)>) -> f64 {
 #[derive(Default)]
 struct RunAccum {
     target_id: String,
+    resolved_repository: Option<String>,
+    resolved_forge_authority: Option<String>,
     stage: String,
     attempt: i64,
     merged: bool,
@@ -311,12 +313,128 @@ struct RunAccum {
     intervals_ns: Vec<(i64, i64)>,
 }
 
+impl RunAccum {
+    /// Returns `true` iff `url` agrees with BOTH an established repository AND a verified
+    /// non-empty forge authority on this run.
+    fn pr_url_matches_verified_forge_identity(&self, url: &str) -> bool {
+        let Some(ref expected_repo) = self.resolved_repository else {
+            return false;
+        };
+        let expected_repo = expected_repo.trim();
+        let Some(ref expected_auth) = self.resolved_forge_authority else {
+            return false;
+        };
+        let expected_auth = expected_auth.trim();
+        if expected_repo.is_empty() || expected_auth.is_empty() {
+            return false;
+        }
+        let Some((ident, _)) = order_up_core::scorers::extract_pr_url_canonical(url) else {
+            return false;
+        };
+        ident.authority.eq_ignore_ascii_case(expected_auth)
+            && ident.repository.eq_ignore_ascii_case(expected_repo)
+    }
+
+    /// Legacy fallback ONLY for already-merged/done pre-0031 runs that lack `run_provenance`
+    /// and a primary `runs.pr_url`: allows retaining the historical GitHub PR URL for the
+    /// mapped repository without ever changing merge status (`merged` must already be `true`).
+    fn pr_url_matches_legacy_github_repo(&self, url: &str) -> bool {
+        let Some(ref expected_repo) = self.resolved_repository else {
+            return false;
+        };
+        let expected_repo = expected_repo.trim();
+        if expected_repo.is_empty() {
+            return false;
+        }
+        let Some((ident, _)) = order_up_core::scorers::extract_pr_url_canonical(url) else {
+            return false;
+        };
+        ident.authority.eq_ignore_ascii_case("github.com")
+            && ident.repository.eq_ignore_ascii_case(expected_repo)
+    }
+
+    /// Appends merge-evidence PR/MR URL only when it agrees with this run's verified
+    /// `(repository, forge_authority)` identity (preventing secondary `delivery_events`
+    /// or `land_queue` rows from smuggling a same-slug URL from another forge).
+    fn push_merged_pr_url(&mut self, raw: Option<String>) {
+        let Some(url) = raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.pr_url_matches_verified_forge_identity(&url) {
+            self.merged_pr_urls.push(url);
+        }
+    }
+
+    /// Validates URL-bearing secondary merge evidence (`delivery_events` or `land_queue`)
+    /// against this run's verified `(repository, forge_authority)` identity BEFORE updating
+    /// either `merged` or `merged_pr_urls`.
+    ///
+    /// - URL-bearing evidence can only change merge status (`merged = true`) when BOTH
+    ///   repository and forge authority are verified and match the URL.
+    /// - An already-merged/done legacy pre-0031 run without forge provenance may still
+    ///   retain a matching legacy `github.com` PR URL for distinct-PR counting.
+    fn record_secondary_merge_evidence(&mut self, raw: Option<String>) {
+        let Some(url) = raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+            self.merged = true;
+            return;
+        };
+        if self.pr_url_matches_verified_forge_identity(&url) {
+            self.merged = true;
+            self.merged_pr_urls.push(url);
+        } else if matches!(self.stage.as_str(), "merged" | "done")
+            && self.resolved_forge_authority.is_none()
+            && self.pr_url_matches_legacy_github_repo(&url)
+        {
+            self.merged_pr_urls.push(url);
+        }
+    }
+}
+
 /// Computes the Verified Autonomy report for terminal runs updated within `window_days`.
 pub async fn verified_autonomy_from_db(
     conn: &mut SqliteConnection,
     target_repos: &BTreeMap<String, String>,
     window_days: i64,
     target_filter: Option<&str>,
+    now: OffsetDateTime,
+) -> Result<VerifiedAutonomyReport> {
+    verified_autonomy_from_db_filtered(conn, target_repos, window_days, target_filter, None, now)
+        .await
+}
+
+/// Computes the Verified Autonomy report for terminal runs updated within `window_days`,
+/// applying fail-closed `allowed_repos` grants before accumulating totals, breakdowns,
+/// and quality scores.
+pub async fn verified_autonomy_from_db_filtered(
+    conn: &mut SqliteConnection,
+    target_repos: &BTreeMap<String, String>,
+    window_days: i64,
+    target_filter: Option<&str>,
+    allowed_repos: Option<&std::collections::BTreeSet<String>>,
+    now: OffsetDateTime,
+) -> Result<VerifiedAutonomyReport> {
+    verified_autonomy_from_db_scoped(
+        conn,
+        target_repos,
+        window_days,
+        target_filter,
+        allowed_repos,
+        None,
+        now,
+    )
+    .await
+}
+
+/// Computes the Verified Autonomy report with forge-qualified quality-score grants
+/// (`allowed_score_identities`), preventing scores persisted under a previous forge
+/// from leaking under a same-slug remapped target.
+pub async fn verified_autonomy_from_db_scoped(
+    conn: &mut SqliteConnection,
+    target_repos: &BTreeMap<String, String>,
+    window_days: i64,
+    target_filter: Option<&str>,
+    allowed_repos: Option<&std::collections::BTreeSet<String>>,
+    allowed_score_identities: Option<&std::collections::BTreeSet<(String, String)>>,
     now: OffsetDateTime,
 ) -> Result<VerifiedAutonomyReport> {
     let days = window_days.clamp(1, 365);
@@ -326,35 +444,96 @@ pub async fn verified_autonomy_from_db(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let repository_filter = target_filter_clean
+    let mapped_repo = target_filter_clean
         .as_deref()
         .and_then(|t| target_repos.get(t).cloned());
-
-    if !has_table(conn, "runs").await? {
+    if let Some(granted) = allowed_score_identities {
+        if granted.is_empty() {
+            return Ok(build_verified_autonomy_report(
+                &[],
+                observed_at,
+                days,
+                target_filter_clean,
+                None,
+            ));
+        }
+        // Do NOT early-return when `target_filter_clean` is absent from the *current*
+        // target map: after a same-slug forge reassignment (e.g. GitHub -> GitLab), an
+        // explicit historical grant (`repos=github.com/acme/beta&target=beta`) must still
+        // inspect and authorize matching historical runs and scores individually.
+    } else if target_filter_clean.is_some()
+        && !order_up_core::digest::repo_allowed(mapped_repo.as_deref(), allowed_repos)
+    {
         return Ok(build_verified_autonomy_report(
             &[],
             observed_at,
             days,
             target_filter_clean,
-            repository_filter,
+            None,
         ));
+    }
+    let repository_filter = mapped_repo;
+
+    if !has_table(conn, "runs").await? {
+        let mut report = build_verified_autonomy_report(
+            &[],
+            observed_at,
+            days,
+            target_filter_clean.clone(),
+            repository_filter,
+        );
+        report.quality_scores = crate::scorers::quality_score_summary_scoped_sql(
+            conn,
+            Some(&cutoff),
+            target_filter_clean.as_deref(),
+            allowed_repos,
+            allowed_score_identities,
+        )
+        .await?;
+        return Ok(report);
     }
 
     let has_order_id = has_column(conn, "runs", "order_id").await?;
-    let runs_sql = if has_order_id {
-        "SELECT id, target_id, stage, attempt, pr_url, order_id
-         FROM runs
-         WHERE updated >= ?
-           AND stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
-           AND (? IS NULL OR target_id = ?)
-         ORDER BY updated DESC"
-    } else {
-        "SELECT id, target_id, stage, attempt, pr_url, NULL AS order_id
-         FROM runs
-         WHERE updated >= ?
-           AND stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
-           AND (? IS NULL OR target_id = ?)
-         ORDER BY updated DESC"
+    let join_provenance = has_table(conn, "run_provenance").await?;
+    let runs_sql = match (has_order_id, join_provenance) {
+        (true, true) => {
+            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, r.order_id,
+                    rp.repository AS prov_repository, rp.forge_authority AS prov_forge_authority
+             FROM runs r
+             LEFT JOIN run_provenance rp ON rp.run_id = r.id
+             WHERE r.updated >= ?
+               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
+               AND (? IS NULL OR r.target_id = ?)
+             ORDER BY r.updated DESC"
+        }
+        (false, true) => {
+            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, NULL AS order_id,
+                    rp.repository AS prov_repository, rp.forge_authority AS prov_forge_authority
+             FROM runs r
+             LEFT JOIN run_provenance rp ON rp.run_id = r.id
+             WHERE r.updated >= ?
+               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
+               AND (? IS NULL OR r.target_id = ?)
+             ORDER BY r.updated DESC"
+        }
+        (true, false) => {
+            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, r.order_id,
+                    NULL AS prov_repository, NULL AS prov_forge_authority
+             FROM runs r
+             WHERE r.updated >= ?
+               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
+               AND (? IS NULL OR r.target_id = ?)
+             ORDER BY r.updated DESC"
+        }
+        (false, false) => {
+            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, NULL AS order_id,
+                    NULL AS prov_repository, NULL AS prov_forge_authority
+             FROM runs r
+             WHERE r.updated >= ?
+               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
+               AND (? IS NULL OR r.target_id = ?)
+             ORDER BY r.updated DESC"
+        }
     };
     let run_rows = sqlx::query(runs_sql)
         .bind(&cutoff)
@@ -369,11 +548,57 @@ pub async fn verified_autonomy_from_db(
     for row in run_rows {
         let id: String = row.try_get("id").map_err(db_err)?;
         let target_id: String = row.try_get("target_id").map_err(db_err)?;
+        let pr_url: Option<String> = row.try_get("pr_url").map_err(db_err)?;
+        let prov_pair = if join_provenance {
+            let prov_repo: Option<String> = row.try_get("prov_repository").map_err(db_err)?;
+            let prov_auth: Option<String> = row.try_get("prov_forge_authority").map_err(db_err)?;
+            prov_repo.and_then(|r| {
+                let clean = r.trim().to_ascii_lowercase();
+                (!clean.is_empty()).then(|| {
+                    (
+                        clean,
+                        prov_auth.unwrap_or_default().trim().to_ascii_lowercase(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        let (resolved_repository, resolved_forge_authority) =
+            if let Some(granted) = allowed_score_identities {
+                let Some((repo_lc, auth_lc)) = order_up_core::scorers::resolve_run_scoped_identity(
+                    prov_pair.as_ref(),
+                    pr_url.as_deref(),
+                ) else {
+                    continue;
+                };
+                if !granted.contains(&(repo_lc.clone(), auth_lc.clone())) {
+                    continue;
+                }
+                (Some(repo_lc), Some(auth_lc))
+            } else {
+                let repo = target_repos.get(&target_id).map(String::as_str);
+                if !order_up_core::digest::repo_allowed(repo, allowed_repos) {
+                    continue;
+                }
+                if let Some((repo_lc, auth_lc)) = prov_pair {
+                    (Some(repo_lc), Some(auth_lc))
+                } else if let Some(ident) = pr_url
+                    .as_deref()
+                    .and_then(order_up_core::scorers::extract_pr_url_identity)
+                    .filter(|ident| repo.is_none_or(|r| ident.repository.eq_ignore_ascii_case(r)))
+                {
+                    (Some(ident.repository), Some(ident.authority))
+                } else {
+                    let mapped_repo = repo
+                        .map(|r| r.trim().to_ascii_lowercase())
+                        .filter(|r| !r.is_empty());
+                    (mapped_repo, None)
+                }
+            };
         let stage: String = row.try_get("stage").map_err(db_err)?;
         let attempt: i64 = row.try_get("attempt").map_err(db_err)?;
         let order_id: Option<String> = row.try_get("order_id").map_err(db_err)?;
-        let pr_url: Option<String> = row.try_get("pr_url").map_err(db_err)?;
-        let merged_pr_urls = pr_url.filter(|_| stage == "merged").into_iter().collect();
         let merged = matches!(stage.as_str(), "merged" | "done");
         if let Some(oid) = order_id.as_deref().filter(|s| !s.is_empty()) {
             order_to_runs
@@ -381,27 +606,38 @@ pub async fn verified_autonomy_from_db(
                 .or_default()
                 .push(id.clone());
         }
-        runs_by_id.insert(
-            id,
-            RunAccum {
-                target_id,
-                stage,
-                attempt: attempt.max(1),
-                merged,
-                merged_pr_urls,
-                ..Default::default()
-            },
-        );
+        let mut acc = RunAccum {
+            target_id,
+            resolved_repository,
+            resolved_forge_authority,
+            stage: stage.clone(),
+            attempt: attempt.max(1),
+            merged,
+            ..Default::default()
+        };
+        if stage == "merged" {
+            acc.push_merged_pr_url(pr_url);
+        }
+        runs_by_id.insert(id, acc);
     }
 
     if runs_by_id.is_empty() {
-        return Ok(build_verified_autonomy_report(
+        let mut report = build_verified_autonomy_report(
             &[],
             observed_at,
             days,
-            target_filter_clean,
+            target_filter_clean.clone(),
             repository_filter,
-        ));
+        );
+        report.quality_scores = crate::scorers::quality_score_summary_scoped_sql(
+            conn,
+            Some(&cutoff),
+            target_filter_clean.as_deref(),
+            allowed_repos,
+            allowed_score_identities,
+        )
+        .await?;
+        return Ok(report);
     }
 
     // 1. Historical stage transitions (`run_transitions` + `delivery_events`):
@@ -456,9 +692,9 @@ pub async fn verified_autonomy_from_db(
             let stage: String = row.try_get("stage").map_err(db_err)?;
             if let Some(acc) = runs_by_id.get_mut(&run_id) {
                 if stage == "merged" {
-                    acc.merged = true;
-                    acc.merged_pr_urls
-                        .extend(row.try_get::<Option<String>, _>("pr_url").map_err(db_err)?);
+                    acc.record_secondary_merge_evidence(
+                        row.try_get::<Option<String>, _>("pr_url").map_err(db_err)?,
+                    );
                 }
                 if matches!(
                     stage.as_str(),
@@ -489,9 +725,9 @@ pub async fn verified_autonomy_from_db(
         for row in rows {
             if let Ok(Some(run_id)) = row.try_get::<Option<String>, _>("run_id") {
                 if let Some(acc) = runs_by_id.get_mut(&run_id) {
-                    acc.merged = true;
-                    acc.merged_pr_urls
-                        .extend(row.try_get::<Option<String>, _>("pr_url").map_err(db_err)?);
+                    acc.record_secondary_merge_evidence(
+                        row.try_get::<Option<String>, _>("pr_url").map_err(db_err)?,
+                    );
                 }
             }
         }
@@ -857,9 +1093,9 @@ pub async fn verified_autonomy_from_db(
     // 9. Build final `RunAutonomyInput` list and delegate to pure `order-up-core` builder.
     let mut inputs: Vec<RunAutonomyInput> = Vec::with_capacity(runs_by_id.len());
     for acc in runs_by_id.into_values() {
-        let repository = target_repos
-            .get(&acc.target_id)
-            .cloned()
+        let repository = acc
+            .resolved_repository
+            .or_else(|| target_repos.get(&acc.target_id).cloned())
             .unwrap_or_else(|| acc.target_id.clone());
         let retry_count = (acc.attempt.max(1) as u64).max(
             1u64.saturating_add(acc.failed_expeditor_rounds)
@@ -877,6 +1113,7 @@ pub async fn verified_autonomy_from_db(
         inputs.push(RunAutonomyInput {
             target_id: acc.target_id,
             repository,
+            forge_authority: acc.resolved_forge_authority,
             stage: acc.stage,
             merged: acc.merged,
             merged_pr_urls: acc.merged_pr_urls,
@@ -900,13 +1137,22 @@ pub async fn verified_autonomy_from_db(
         });
     }
 
-    Ok(build_verified_autonomy_report(
+    let mut report = build_verified_autonomy_report(
         &inputs,
         observed_at,
         days,
-        target_filter_clean,
+        target_filter_clean.clone(),
         repository_filter,
-    ))
+    );
+    report.quality_scores = crate::scorers::quality_score_summary_scoped_sql(
+        conn,
+        Some(&cutoff),
+        target_filter_clean.as_deref(),
+        allowed_repos,
+        allowed_score_identities,
+    )
+    .await?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -954,6 +1200,147 @@ mod tests {
             .unwrap();
         assert_eq!(report.overall.merged_prs, 1);
         assert_eq!(report.overall.reported_cost_per_merged_pr_usd, None);
+    }
+
+    #[tokio::test]
+    async fn unscoped_legacy_run_rejects_unrelated_secondary_pr_merge_evidence() {
+        let now = OffsetDateTime::from_unix_timestamp(1_797_500_000).unwrap();
+        let stamp = format_utc_seconds(now - time::Duration::hours(1));
+
+        // Exercise `delivery_events` and `land_queue` independently, for both a different
+        // repository slug AND a same-slug (`org/alpha`) URL from another forge.
+        for (source, url, lq_repo) in [
+            (
+                "delivery_events_diff_repo",
+                "https://github.com/other/repo/pull/99",
+                "other/repo",
+            ),
+            (
+                "delivery_events_same_slug_other_forge",
+                "https://gitlab.example.com/org/alpha/-/merge_requests/99",
+                "org/alpha",
+            ),
+            (
+                "land_queue_diff_repo",
+                "https://github.com/other/repo/pull/100",
+                "other/repo",
+            ),
+            (
+                "land_queue_same_slug_other_forge",
+                "https://gitlab.example.com/org/alpha/-/merge_requests/100",
+                "org/alpha",
+            ),
+        ] {
+            let mut conn = setup_db().await;
+            // Failed, verification-passing legacy run with NO run_provenance and NO primary pr_url.
+            sqlx::query(
+                "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id, pr_url)
+                 VALUES ('r_legacy', 21, 'LEG-21', 'Legacy failed', '', 'fp-leg', 'failed', 1, ?, ?, 'alpha', NULL)",
+            )
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO rounds (run_id, attempt, round, kind, outcome)
+                 VALUES ('r_legacy', 1, 1, 'full', 'pass'), ('r_legacy', 1, 2, 'review', 'pass')",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+            if source.starts_with("delivery_events") {
+                sqlx::query(
+                    "INSERT INTO delivery_events (run_id, attempt, stage, stamp, pr_url)
+                     VALUES ('r_legacy', 1, 'merged', ?, ?)",
+                )
+                .bind(&stamp)
+                .bind(url)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query(
+                    "INSERT INTO land_queue (
+                        repository, target_id, pr_number, pr_url, branch, base_branch, queued_head,
+                        run_id, state, queued_at, updated_at
+                     ) VALUES (
+                        ?, 'alpha', 100, ?, 'b', 'main',
+                        'deadbeef', 'r_legacy', 'merged', ?, ?
+                     )",
+                )
+                .bind(lq_repo)
+                .bind(url)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
+
+            // Both when target maps to `org/alpha` and when target is unmapped, URL-bearing
+            // secondary evidence without verified repository+forge provenance must NEVER mark
+            // the legacy run merged or contribute to `merged_prs`.
+            for repos in [
+                BTreeMap::from([("alpha".to_owned(), "org/alpha".to_owned())]),
+                BTreeMap::new(),
+            ] {
+                let report = verified_autonomy_from_db(&mut conn, &repos, 30, None, now)
+                    .await
+                    .unwrap();
+                assert_eq!(report.overall.terminal_runs, 1, "case={source}");
+                assert_eq!(
+                    report.overall.verified_merged_runs, 0,
+                    "unverified secondary PR URL must not mark legacy run merged (case={source})"
+                );
+                assert_eq!(report.overall.merged_prs, 0, "case={source}");
+            }
+        }
+
+        // Order-independence: for a legacy run without forge provenance, combining a
+        // URL-less merge event and a same-slug GitHub URL event in EITHER order must:
+        // - contribute `merged_prs == 0` when the run's original stage is `failed`;
+        // - retain `merged_prs == 1` when the run's original stage is `merged`.
+        let repos = BTreeMap::from([("alpha".to_owned(), "org/alpha".to_owned())]);
+        for (stage, expected_merged_prs) in [("failed", 0_u64), ("merged", 1_u64)] {
+            for url_first in [false, true] {
+                let mut conn = setup_db().await;
+                sqlx::query(
+                    "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id, pr_url)
+                     VALUES ('r_ord', 22, 'ORD-22', 'Order check', '', 'fp-ord', ?, 1, ?, ?, 'alpha', NULL)",
+                )
+                .bind(stage)
+                .bind(&stamp)
+                .bind(&stamp)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                let events: [Option<&str>; 2] = if url_first {
+                    [Some("https://github.com/org/alpha/pull/55"), None]
+                } else {
+                    [None, Some("https://github.com/org/alpha/pull/55")]
+                };
+                for ev_url in events {
+                    sqlx::query(
+                        "INSERT INTO delivery_events (run_id, attempt, stage, stamp, pr_url)
+                         VALUES ('r_ord', 1, 'merged', ?, ?)",
+                    )
+                    .bind(&stamp)
+                    .bind(ev_url)
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                }
+                let report = verified_autonomy_from_db(&mut conn, &repos, 30, None, now)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    report.overall.merged_prs, expected_merged_prs,
+                    "stage={stage} url_first={url_first}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -75,6 +75,7 @@ impl BuzzIntent {
         store: &ControllerStore,
         conn: &mut SqliteConnection,
         req: &InsertRunRequest,
+        forge_authority: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<String> {
         if self
@@ -105,6 +106,15 @@ impl BuzzIntent {
             self.request_hash.clone()
         };
         let run = store.insert_run(conn, req, now).await?;
+        crate::scorers::record_run_repository_sql(
+            conn,
+            &run.run_id,
+            &self.target_id,
+            &self.repository,
+            forge_authority,
+            now,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO buzz_intents
             (handoff_id,channel,root,author,owner,repository,target_id,request_hash,run_id,planning_scope,lific_issue)

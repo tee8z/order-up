@@ -479,6 +479,7 @@ async fn execute_discovery_shards(
                         ("order-up.discovery_pr".into(), shard.pr.to_string()),
                     ],
                     workspace_id: None,
+                    max_cost_usd: None,
                 };
 
                 let turn = tokio::select! {

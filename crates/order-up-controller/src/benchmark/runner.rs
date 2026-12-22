@@ -2290,6 +2290,7 @@ async fn run_recon_turn(
             wait_timeout: "5m".to_owned(),
             extra_labels: vec![("order-up.benchmark-task".into(), task.slug.clone())],
             workspace_id: None,
+            max_cost_usd: None,
         })
         .await;
 
@@ -2421,6 +2422,7 @@ async fn run_advisor_turn(
                 ),
             ],
             workspace_id: None,
+            max_cost_usd: None,
         })
         .await;
 
@@ -2727,6 +2729,7 @@ async fn run_rubric_judge_turn(
             wait_timeout: format!("{}s", suite.spec.defaults.review_timeout_secs),
             extra_labels: vec![("order-up.benchmark-task".into(), task.slug.clone())],
             workspace_id: None,
+            max_cost_usd: None,
         })
         .await?;
     let elapsed_ms = start.elapsed().as_millis();
@@ -4718,7 +4721,7 @@ hours = 1
         NeedsOwner,
         FixOnAttempt2,
         HangRunning,
-        StallLogsOnCancel,
+        StallLogsOnCancel(Arc<std::sync::OnceLock<tokio::time::Instant>>),
         AdvanceClockOnArchive(Arc<std::sync::atomic::AtomicU64>),
     }
 
@@ -4754,7 +4757,7 @@ hours = 1
         async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
             let status = if matches!(
                 self.behavior,
-                CoderBehavior::HangRunning | CoderBehavior::StallLogsOnCancel
+                CoderBehavior::HangRunning | CoderBehavior::StallLogsOnCancel(_)
             ) {
                 "running"
             } else {
@@ -4819,7 +4822,8 @@ hours = 1
         }
 
         async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
-            if matches!(self.behavior, CoderBehavior::StallLogsOnCancel) {
+            if let CoderBehavior::StallLogsOnCancel(start) = &self.behavior {
+                start.get_or_init(tokio::time::Instant::now);
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             let text = match self.behavior {
@@ -4889,9 +4893,12 @@ hours = 1
                     std::fs::write(req.cwd.join("lib.rs"), "pub fn value() -> i32 { 42 }\n")
                         .map_err(AdapterError::Io)?;
                 }
-                CoderBehavior::NeedsOwner
-                | CoderBehavior::HangRunning
-                | CoderBehavior::StallLogsOnCancel => {}
+                CoderBehavior::NeedsOwner => {}
+                // Real git subprocesses need a running clock during checkout.
+                // Once the mock is live, advance timers on runtime idle.
+                CoderBehavior::HangRunning | CoderBehavior::StallLogsOnCancel(_) => {
+                    tokio::time::pause();
+                }
                 CoderBehavior::FixOnAttempt2 => {
                     let body = if req.attempt == 1 {
                         "pub fn value() -> i32 { 0 }\n"
@@ -6277,6 +6284,14 @@ success_criteria:
 
         // 6. Wall timeout cancels the active trial cooperatively while keeping it alive so
         // launched coder agents are archived instead of leaked.
+        // Allow real checkout time, then exercise the actual deadline,
+        // telemetry cap and cleanup grace with Tokio's virtual clock.
+        let wall_budget = RunBudget {
+            max_wall: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let mut hanging_opts = one_trial_opts.clone();
+        hanging_opts.poll_interval = Duration::from_secs(1);
         let slow_archived = Arc::new(Mutex::new(Vec::new()));
         let slow_paseo = Arc::new(MockPaseo {
             behavior: CoderBehavior::HangRunning,
@@ -6287,11 +6302,8 @@ success_criteria:
         });
         let out_wall = run_suite_budgeted(
             &suite,
-            &one_trial_opts,
-            &RunBudget {
-                max_wall: Some(Duration::from_millis(400)),
-                ..Default::default()
-            },
+            &hanging_opts,
+            &wall_budget,
             &policy,
             slow_paseo,
             make_verifier(),
@@ -6299,6 +6311,7 @@ success_criteria:
         )
         .await
         .unwrap();
+        tokio::time::resume();
         assert_eq!(out_wall.stop_reason, Some(BudgetStopReason::WallTime));
         assert_eq!(
             out_wall.report.trials.len(),
@@ -6377,22 +6390,19 @@ success_criteria:
 
         // 8. Stalled `agent_logs` after cancellation must NOT blow the 5s cleanup grace window
         // or lose agent archival / trial recording.
+        let stall_start = Arc::new(std::sync::OnceLock::new());
         let stall_archived = Arc::new(Mutex::new(Vec::new()));
         let stall_paseo = Arc::new(MockPaseo {
-            behavior: CoderBehavior::StallLogsOnCancel,
+            behavior: CoderBehavior::StallLogsOnCancel(Arc::clone(&stall_start)),
             advisor_prompts: Arc::new(Mutex::new(vec![])),
             recon_calls: Arc::new(Mutex::new(0)),
             review_verdict: "pass".into(),
             archived_agents: Arc::clone(&stall_archived),
         });
-        let stall_start = Instant::now();
         let out_stall = run_suite_budgeted(
             &suite,
-            &one_trial_opts,
-            &RunBudget {
-                max_wall: Some(Duration::from_millis(400)),
-                ..Default::default()
-            },
+            &hanging_opts,
+            &wall_budget,
             &policy,
             stall_paseo,
             make_verifier(),
@@ -6400,11 +6410,13 @@ success_criteria:
         )
         .await
         .unwrap();
+        let stall_start = stall_start.get().expect("cancelled coder must query logs");
         assert!(
             stall_start.elapsed() < Duration::from_secs(3),
             "stalled post-cancel agent_logs should be bounded well below grace timeout, took {:?}",
             stall_start.elapsed()
         );
+        tokio::time::resume();
         assert_eq!(out_stall.stop_reason, Some(BudgetStopReason::WallTime));
         assert_eq!(out_stall.report.trials.len(), 1);
         assert_eq!(
@@ -6419,7 +6431,7 @@ success_criteria:
         // advisor + review + judge) identical to a normal TrialRecord.
         let grace_archived = Arc::new(Mutex::new(Vec::new()));
         let grace_paseo = Arc::new(MockPaseo {
-            behavior: CoderBehavior::StallLogsOnCancel,
+            behavior: CoderBehavior::StallLogsOnCancel(Arc::default()),
             advisor_prompts: Arc::new(Mutex::new(vec![])),
             recon_calls: Arc::new(Mutex::new(0)),
             review_verdict: "pass".into(),
@@ -6429,11 +6441,8 @@ success_criteria:
         // is dropped mid-stall by `tokio::time::timeout`, exercising the caller-side cleanup path.
         let out_grace_drop = run_suite_budgeted_with_grace(
             &suite,
-            &one_trial_opts,
-            &RunBudget {
-                max_wall: Some(Duration::from_millis(400)),
-                ..Default::default()
-            },
+            &hanging_opts,
+            &wall_budget,
             &policy,
             grace_paseo,
             make_verifier(),
@@ -6442,6 +6451,7 @@ success_criteria:
         )
         .await
         .unwrap();
+        tokio::time::resume();
         assert_eq!(out_grace_drop.stop_reason, Some(BudgetStopReason::WallTime));
         assert_eq!(out_grace_drop.report.trials.len(), 1);
         assert!(
@@ -6578,8 +6588,9 @@ success_criteria:
                 _limits: VerifierLimits,
                 _cancel: CancellationToken,
             ) -> AdapterResult<VerificationOutcome> {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                unreachable!()
+                // Start virtual time only after the coder's usage is recorded.
+                tokio::time::pause();
+                std::future::pending().await
             }
         }
         let verif_hang_archived = Arc::new(Mutex::new(Vec::new()));
@@ -6593,10 +6604,7 @@ success_criteria:
         let out_verif_grace = run_suite_budgeted_with_grace(
             &suite,
             &one_trial_opts,
-            &RunBudget {
-                max_wall: Some(Duration::from_millis(500)),
-                ..Default::default()
-            },
+            &wall_budget,
             &policy,
             verif_hang_paseo,
             Arc::new(HangingVerifier),
@@ -6605,6 +6613,7 @@ success_criteria:
         )
         .await
         .unwrap();
+        tokio::time::resume();
         assert_eq!(
             out_verif_grace.stop_reason,
             Some(BudgetStopReason::WallTime)

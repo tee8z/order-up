@@ -229,6 +229,7 @@ proptest! {
                 needs_you_count: 0,
                 stage_counts: BTreeMap::new(),
                 window_summary: DigestWindowSummary::default(),
+                quality_scores: None,
                 items,
             }],
             land_queue,

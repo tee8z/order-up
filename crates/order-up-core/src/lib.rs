@@ -28,6 +28,7 @@ pub mod offers;
 pub mod order_desk;
 pub mod rounds;
 pub mod sandbox;
+pub mod scorers;
 pub mod settings;
 pub mod stations;
 pub mod test_health;

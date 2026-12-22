@@ -1646,6 +1646,9 @@ pub struct LaunchStructuredTurnRequest {
     pub extra_labels: Vec<(String, String)>,
     /// Explicit controller-owned background workspace ID (`paseo run --workspace`).
     pub workspace_id: Option<String>,
+    /// Optional hard per-turn USD spend ceiling enforced at the execution boundary.
+    /// Backends that cannot enforce a hard per-turn USD ceiling refuse capped launches fail-closed.
+    pub max_cost_usd: Option<f64>,
 }
 
 /// Outcome of a structured auxiliary Paseo turn.
@@ -1751,6 +1754,13 @@ pub trait Paseo: Send + Sync {
             None,
             "Structured auxiliary turns are not supported by this Paseo adapter",
         ))
+    }
+
+    /// Whether this adapter enforces an explicit per-turn USD ceiling
+    /// (`LaunchStructuredTurnRequest::max_cost_usd`) at the execution boundary.
+    /// Defaults to `false` (fail-closed) unless the backend guarantees enforcement.
+    fn supports_structured_turn_cost_limit(&self, _provider: &str) -> bool {
+        false
     }
 
     async fn archive_agent(&self, _agent_id: Uuid) -> AdapterResult<()> {
@@ -3155,6 +3165,41 @@ impl Paseo for PaseoCliClient {
                 None,
                 "Invalid structured turn role label",
             ));
+        }
+        if role == "quality-scorer" {
+            if !order_up_core::scorers::is_allowed_read_only_judge_mode(req.mode.as_str()) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!(
+                        "quality-scorer requires an allowlisted read-only mode ({:?}), got `{}`",
+                        order_up_core::scorers::ALLOWED_READ_ONLY_JUDGE_MODES,
+                        req.mode
+                    ),
+                ));
+            }
+            if self.config.remote_mode {
+                return Err(AdapterError::refused(
+                    None,
+                    "quality-scorer refuses remote_mode where remote_cwd would replace the isolated scratch directory",
+                ));
+            }
+        }
+        if let Some(limit) = req.max_cost_usd {
+            if !limit.is_finite() || limit <= 0.0 {
+                return Err(AdapterError::refused(
+                    None,
+                    "structured turn max_cost_usd must be finite and > 0.0",
+                ));
+            }
+            if !self.supports_structured_turn_cost_limit(&req.provider) {
+                return Err(AdapterError::refused(
+                    None,
+                    format!(
+                        "capped structured turn refused: Paseo CLI does not enforce max_cost_usd ({limit:.4} USD) for provider `{}`",
+                        req.provider
+                    ),
+                ));
+            }
         }
         let effective_cwd = if self.config.remote_mode {
             self.config

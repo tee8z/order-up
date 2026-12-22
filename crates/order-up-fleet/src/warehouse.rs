@@ -1179,6 +1179,7 @@ impl FleetWarehouse {
                 RunAutonomyInput {
                     target_id: acc.target_id,
                     repository: acc.repository,
+                    forge_authority: None,
                     stage: acc.stage,
                     merged: acc.merged,
                     merged_pr_urls: acc.merged_pr_urls,
