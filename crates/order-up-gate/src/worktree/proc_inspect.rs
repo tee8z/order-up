@@ -90,32 +90,24 @@ pub fn inspect_worktree_processes(
         }
         let self_pid = std::process::id();
         let ancestors = caller_ancestors(self_pid);
-        let sockets = read_listening_sockets();
+        let mut sockets: Option<HashMap<u64, PortBinding>> = None;
+        let mut socket_inodes: Vec<u64> = Vec::new();
 
         let Ok(proc_entries) = fs::read_dir("/proc") else {
             return out;
         };
 
         for entry in proc_entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-                continue;
-            };
-            let Ok(pid) = name.parse::<u32>() else {
+            let file_name = entry.file_name();
+            let Some(pid) = file_name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
             if pid == self_pid || pid <= 1 {
                 continue;
             }
             let proc_dir = entry.path();
-            let Some(stat) = read_proc_stat(&proc_dir) else {
-                continue;
-            };
-            let cmdline = read_proc_cmdline(&proc_dir);
-            if cmdline.is_empty() {
-                // Skip kernel threads.
-                continue;
-            }
 
+            // Match cwd and non-socket fd paths before reading stat/cmdline or resolving sockets.
             let cwd = fs::read_link(proc_dir.join("cwd"))
                 .ok()
                 .map(strip_deleted_suffix);
@@ -127,7 +119,7 @@ pub fn inspect_worktree_processes(
                 matched_roots.insert(wt.clone(), "cwd");
             }
 
-            let mut pid_ports: BTreeSet<PortBinding> = BTreeSet::new();
+            socket_inodes.clear();
             if let Ok(fds) = fs::read_dir(proc_dir.join("fd")) {
                 for fd_entry in fds.flatten() {
                     let Ok(target) = fs::read_link(fd_entry.path()) else {
@@ -136,9 +128,7 @@ pub fn inspect_worktree_processes(
                     if let Some(target_str) = target.to_str()
                         && let Some(inode) = parse_socket_inode(target_str)
                     {
-                        if let Some(binding) = sockets.get(&inode) {
-                            pid_ports.insert(binding.clone());
-                        }
+                        socket_inodes.push(inode);
                         continue;
                     }
                     let clean_target = strip_deleted_suffix(target);
@@ -152,6 +142,25 @@ pub fn inspect_worktree_processes(
 
             if matched_roots.is_empty() {
                 continue;
+            }
+
+            let cmdline = read_proc_cmdline(&proc_dir);
+            if cmdline.is_empty() {
+                // Skip kernel threads.
+                continue;
+            }
+            let Some(stat) = read_proc_stat(&proc_dir) else {
+                continue;
+            };
+
+            let mut pid_ports: BTreeSet<PortBinding> = BTreeSet::new();
+            if !socket_inodes.is_empty() {
+                let table = sockets.get_or_insert_with(read_listening_sockets);
+                for &inode in &socket_inodes {
+                    if let Some(binding) = table.get(&inode) {
+                        pid_ports.insert(binding.clone());
+                    }
+                }
             }
 
             let is_caller_ancestor = ancestors.contains(&pid);

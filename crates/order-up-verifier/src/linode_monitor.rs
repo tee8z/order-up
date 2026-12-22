@@ -1,12 +1,13 @@
 //! Fixed, aggregate-only monitoring snapshot collector & private HTTP server.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Result};
+use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
@@ -17,7 +18,10 @@ use order_up_core::format_utc_seconds;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
+
+const MAX_MONITOR_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_GRAFANA_TOKEN_BYTES: usize = 4096;
 
 const QUERIES: &[(&str, &str, &str)] = &[
     ("readiness", "prometheus", "sample_ready"),
@@ -53,23 +57,61 @@ const LABELS: &[&str] = &[
 ];
 
 fn sanitize_label(value: &Value) -> String {
+    let owned;
     let raw = match value {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => s.as_str(),
+        other => {
+            owned = other.to_string();
+            owned.as_str()
+        }
     };
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(120).collect()
+    let mut out = String::new();
+    let mut chars_written = 0usize;
+    for word in raw.split_whitespace() {
+        if chars_written >= 120 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            chars_written += 1;
+            if chars_written >= 120 {
+                break;
+            }
+        }
+        for ch in word.chars() {
+            if chars_written >= 120 {
+                break;
+            }
+            out.push(ch);
+            chars_written += 1;
+        }
+    }
+    out
 }
 
 fn filter_labels(obj: &Map<String, Value>) -> Map<String, Value> {
-    let allowed: BTreeSet<&str> = LABELS.iter().copied().collect();
     let mut out = Map::new();
     for (k, v) in obj {
-        if allowed.contains(k.as_str()) {
+        if LABELS.contains(&k.as_str()) {
             out.insert(k.clone(), Value::String(sanitize_label(v)));
         }
     }
     out
+}
+
+async fn read_bounded_response(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        ensure!(len <= max_bytes as u64, "Oversized response");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(
+            bytes.len().saturating_add(chunk.len()) <= max_bytes,
+            "Oversized response"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn query_vector(client: &reqwest::Client, service: &str, expression: &str) -> Value {
@@ -85,8 +127,7 @@ async fn query_vector(client: &reqwest::Client, service: &str, expression: &str)
 
     let res = async {
         let resp = client.get(url).send().await?.error_for_status()?;
-        let bytes = resp.bytes().await?;
-        ensure!(bytes.len() <= 512 * 1024, "Oversized response");
+        let bytes = read_bounded_response(resp, MAX_MONITOR_RESPONSE_BYTES).await?;
         let parsed: Value = serde_json::from_slice(&bytes)?;
         ensure!(
             parsed.get("status").and_then(Value::as_str) == Some("success")
@@ -141,19 +182,27 @@ fn parse_f64(v: &Value) -> Result<f64> {
 }
 
 async fn grafana_alerts(client: &reqwest::Client) -> Value {
+    use tokio::io::AsyncReadExt;
+
     let res = async {
         let cred_dir = std::env::var("CREDENTIALS_DIRECTORY")?;
-        let token = std::fs::read_to_string(PathBuf::from(cred_dir).join("grafana-token"))?
-            .trim()
-            .to_owned();
+        let file = tokio::fs::File::open(PathBuf::from(cred_dir).join("grafana-token")).await?;
+        let mut raw_token = Vec::new();
+        file.take((MAX_GRAFANA_TOKEN_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut raw_token)
+            .await?;
+        ensure!(
+            raw_token.len() <= MAX_GRAFANA_TOKEN_BYTES,
+            "Oversized grafana token"
+        );
+        let token = String::from_utf8(raw_token)?.trim().to_owned();
         let resp = client
             .get("http://127.0.0.1:3000/api/prometheus/grafana/api/v1/alerts")
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
             .send()
             .await?
             .error_for_status()?;
-        let bytes = resp.bytes().await?;
-        ensure!(bytes.len() <= 512 * 1024, "Oversized response");
+        let bytes = read_bounded_response(resp, MAX_MONITOR_RESPONSE_BYTES).await?;
         let parsed: Value = serde_json::from_slice(&bytes)?;
         ensure!(
             parsed.get("status").and_then(Value::as_str) == Some("success"),
@@ -190,17 +239,24 @@ async fn grafana_alerts(client: &reqwest::Client) -> Value {
     res.unwrap_or_else(|_| serde_json::json!({"error": "Grafana alert states are unavailable."}))
 }
 
-pub async fn collect_snapshot() -> Result<Vec<u8>> {
-    let client = reqwest::Client::builder()
+fn monitor_http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .build()?)
+}
 
+pub async fn collect_snapshot() -> Result<Vec<u8>> {
+    let client = monitor_http_client()?;
+    collect_snapshot_with_client(&client).await
+}
+
+async fn collect_snapshot_with_client(client: &reqwest::Client) -> Result<Vec<u8>> {
     let mut readings = BTreeMap::new();
     for &(name, service, expr) in QUERIES {
-        readings.insert(name.to_owned(), query_vector(&client, service, expr).await);
+        readings.insert(name.to_owned(), query_vector(client, service, expr).await);
     }
-    let gf = grafana_alerts(&client).await;
+    let gf = grafana_alerts(client).await;
     let gf_ok = gf.get("error").is_none();
     readings.insert("grafana_alerts".to_owned(), gf);
 
@@ -224,12 +280,14 @@ pub async fn collect_snapshot() -> Result<Vec<u8>> {
 
 #[derive(Default)]
 struct CacheEntry {
-    body: Vec<u8>,
+    body: Bytes,
     expires: Option<Instant>,
 }
 
 struct ServeState {
-    cache: Mutex<CacheEntry>,
+    client: reqwest::Client,
+    cache: watch::Sender<Arc<CacheEntry>>,
+    refresh_lock: Mutex<()>,
     allowed_hosts: Vec<String>,
     token_sha256: [u8; 32],
 }
@@ -350,26 +408,44 @@ async fn guard_snapshot_request(
     next.run(request).await
 }
 
+fn fresh_cached_body(cache: &watch::Sender<Arc<CacheEntry>>, now: Instant) -> Option<Bytes> {
+    let cached = cache.borrow();
+    if cached.expires.is_some_and(|exp| now < exp) {
+        Some(cached.body.clone())
+    } else {
+        None
+    }
+}
+
 async fn handle_snapshot(State(state): State<Arc<ServeState>>) -> Response {
-    let mut guard = state.cache.lock().await;
-    let expired = guard.expires.is_none_or(|exp| Instant::now() >= exp);
-    if expired {
-        match collect_snapshot().await {
-            Ok(bytes) => {
-                guard.body = bytes;
-                guard.expires = Some(Instant::now() + Duration::from_secs(30));
-            }
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("snapshot failed: {err}\n"),
-                )
-                    .into_response();
+    // Lock-free zero-copy fast path when the cached snapshot is still fresh.
+    let body = if let Some(body) = fresh_cached_body(&state.cache, Instant::now()) {
+        body
+    } else {
+        // Serialize refreshes on the expired slow path (matching PolicyFileCache).
+        let _refresh_guard = state.refresh_lock.lock().await;
+        if let Some(body) = fresh_cached_body(&state.cache, Instant::now()) {
+            body
+        } else {
+            match collect_snapshot_with_client(&state.client).await {
+                Ok(bytes) => {
+                    let body = Bytes::from(bytes);
+                    state.cache.send_replace(Arc::new(CacheEntry {
+                        body: body.clone(),
+                        expires: Some(Instant::now() + Duration::from_secs(30)),
+                    }));
+                    body
+                }
+                Err(err) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("snapshot failed: {err}\n"),
+                    )
+                        .into_response();
+                }
             }
         }
-    }
-    let body = guard.body.clone();
-    drop(guard);
+    };
     (
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -397,8 +473,12 @@ pub async fn serve_snapshot(listen: SocketAddr, allowed_hosts: Vec<String>) -> R
     );
     let creds_dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
     let token_sha256 = load_snapshot_token_from(creds_dir.as_deref())?;
+    let client = monitor_http_client()?;
+    let (cache, _) = watch::channel(Arc::new(CacheEntry::default()));
     let state = Arc::new(ServeState {
-        cache: Mutex::new(CacheEntry::default()),
+        client,
+        cache,
+        refresh_lock: Mutex::new(()),
         allowed_hosts,
         token_sha256,
     });
@@ -441,11 +521,14 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_router_enforces_host_allowlist_and_bearer_auth() {
+        let (cache, _) = watch::channel(Arc::new(CacheEntry {
+            body: Bytes::from_static(br#"{"ok":true}"#),
+            expires: Some(Instant::now() + Duration::from_secs(60)),
+        }));
         let state = Arc::new(ServeState {
-            cache: Mutex::new(CacheEntry {
-                body: br#"{"ok":true}"#.to_vec(),
-                expires: Some(Instant::now() + Duration::from_secs(60)),
-            }),
+            client: monitor_http_client().unwrap(),
+            cache,
+            refresh_lock: Mutex::new(()),
             allowed_hosts: vec!["monitor.example.test".to_owned()],
             token_sha256: token_digest("secret-snapshot-token"),
         });
@@ -528,5 +611,61 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_hit_is_lock_free_and_stream_limit_enforced() {
+        let (cache, _) = watch::channel(Arc::new(CacheEntry {
+            body: Bytes::from_static(br#"{"cached":true}"#),
+            expires: Some(Instant::now() + Duration::from_secs(60)),
+        }));
+        let state = Arc::new(ServeState {
+            client: monitor_http_client().unwrap(),
+            cache,
+            refresh_lock: Mutex::new(()),
+            allowed_hosts: Vec::new(),
+            token_sha256: token_digest("tok"),
+        });
+        let router_state = Arc::clone(&state);
+        // Hold refresh_lock across the entire HTTP cache hit to prove hits do not wait on it.
+        let _refresh_guard = state.refresh_lock.lock().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, snapshot_router(router_state))
+                .await
+                .unwrap();
+        });
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_raw(
+                addr,
+                "GET /snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n",
+            ),
+        )
+        .await
+        .expect("lock-free cache hit should not wait on refresh_lock");
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        assert!(resp.ends_with(r#"{"cached":true}"#), "{resp}");
+        server.abort();
+
+        // Verify read_bounded_response rejects oversized bodies while streaming.
+        let big_app = Router::new().route("/big", get(|| async { "x".repeat(4096) }));
+        let big_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_server = tokio::spawn(async move {
+            axum::serve(big_listener, big_app).await.unwrap();
+        });
+        let client = monitor_http_client().unwrap();
+        let resp = client
+            .get(format!("http://{big_addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_bounded_response(resp, 1024).await.unwrap_err();
+        assert!(err.to_string().contains("Oversized response"), "{err}");
+        big_server.abort();
     }
 }

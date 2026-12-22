@@ -383,6 +383,39 @@ fn walk_glob_matches(
     Ok(())
 }
 
+fn read_full_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn files_equal_streaming(a: &Path, b: &Path) -> Result<bool> {
+    let mut fa = std::fs::File::open(a)?;
+    let mut fb = std::fs::File::open(b)?;
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let n_a = read_full_or_eof(&mut fa, &mut buf_a)?;
+        let n_b = read_full_or_eof(&mut fb, &mut buf_b)?;
+        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+            return Ok(false);
+        }
+        if n_a == 0 {
+            return Ok(true);
+        }
+    }
+}
+
 pub fn collect_results(check: &Value, trees: &[PathBuf], primary: &Path) -> Result<()> {
     let Some(pattern) = check
         .get("results_glob")
@@ -403,9 +436,7 @@ pub fn collect_results(check: &Value, trees: &[PathBuf], primary: &Path) -> Resu
             let rel = source.strip_prefix(&source_root)?;
             let destination = contained(&root, &primary.join(cwd).join(rel))?;
             if destination.exists() {
-                let a = std::fs::read(&source)?;
-                let b = std::fs::read(&destination)?;
-                if a == b {
+                if files_equal_streaming(&source, &destination)? {
                     continue;
                 }
                 bail!("Conflicting shard result: {}", destination.display());
@@ -1940,9 +1971,14 @@ impl TrustedBundleRepo {
             };
             let snap_kind = match kind {
                 TrackedEntryKind::Symlink => {
-                    let size_usize = usize::try_from(size)
-                        .map_err(|_| anyhow!("tracked symlink too large at `{rel}`"))?;
-                    let mut target = vec![0u8; size_usize];
+                    const MAX_TRACKED_SYMLINK_BYTES: u64 = 64 * 1024;
+                    if size > MAX_TRACKED_SYMLINK_BYTES {
+                        snap_err = Some(anyhow!(
+                            "tracked symlink too large at `{rel}` ({size} bytes)"
+                        ));
+                        break;
+                    }
+                    let mut target = vec![0u8; size as usize];
                     reader.read_exact(&mut target)?;
                     TrackedSnapshotKind::Symlink(target)
                 }
@@ -4887,5 +4923,27 @@ mod tests {
         multi_bad["stage"] = serde_json::json!("unit");
         let err = VerifierCommand::parse(&multi_bad, inputs.path()).unwrap_err();
         assert_eq!(err.to_string(), "Unknown verification tier `bogus`");
+    }
+
+    #[test]
+    fn files_equal_streaming_compares_multi_chunk_files_accurately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.bin");
+        let b = tmp.path().join("b.bin");
+        let c = tmp.path().join("c.bin");
+        let d = tmp.path().join("d.bin");
+
+        let mut data: Vec<u8> = (0..(140 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&a, &data).unwrap();
+        std::fs::write(&b, &data).unwrap();
+        assert!(files_equal_streaming(&a, &b).unwrap());
+
+        *data.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&c, &data).unwrap();
+        assert!(!files_equal_streaming(&a, &c).unwrap());
+
+        data.pop();
+        std::fs::write(&d, &data).unwrap();
+        assert!(!files_equal_streaming(&a, &d).unwrap());
     }
 }

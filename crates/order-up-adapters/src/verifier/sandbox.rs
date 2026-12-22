@@ -8,8 +8,8 @@
 //! dispatch number, so a restarted controller adopts the same claim or replays
 //! the same receipt instead of dispatching again.
 use super::{
-    parse_control_record, RemoteCiVerifier, VerificationEvidence, VerificationOutcome, Verifier,
-    VerifierLimits, VerifierRequest, MAX_CONTROL_RECORD_BYTES,
+    parse_control_record_without_log, RemoteCiVerifier, VerificationEvidence, VerificationOutcome,
+    Verifier, VerifierLimits, VerifierRequest, MAX_CONTROL_RECORD_BYTES,
 };
 use crate::cluster::{validate_k8s_dns_label, RemoteExecutionBackend, WorkerTaskHandle};
 use crate::{AdapterError, AdapterResult};
@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -394,10 +395,9 @@ impl SandboxTask {
                 ));
             }
         }
-        let mut input = request.clone();
-        input.result_format = None;
-        input.payload.retain(|key, _| {
-            matches!(
+        let mut payload = serde_json::Map::new();
+        for (key, value) in &request.payload {
+            if matches!(
                 key.as_str(),
                 "repository"
                     | "enrolled_git_source"
@@ -415,16 +415,36 @@ impl SandboxTask {
                     | "task_kind"
                     | "regression_test"
                     | "regression_workspace"
-            )
-        });
+            ) {
+                payload.insert(key.clone(), value.clone());
+            }
+        }
+        let mut input = VerifierRequest {
+            head: request.head.clone(),
+            phase: request.phase,
+            target_id: request.target_id.clone(),
+            expected_stages: request.expected_stages.clone(),
+            part: request.part,
+            browser: request.browser.clone(),
+            attempt: request.attempt,
+            round: request.round,
+            generation: request.generation,
+            result_format: None,
+            payload,
+        };
         // The identity covers run, attempt, gate, stage, template, input artifact digest,
         // revision and policy. Ephemeral signed artifact URLs (which carry expiry timestamps)
         // are excluded from the task_id hash so a restarted controller derives the exact same
         // claim name and adopts/replays cleanly.
-        let mut identity_input = input.clone();
-        identity_input.payload.remove("artifact_put_url");
-        identity_input.payload.remove("artifact_get_url");
-        let digest = Sha256::digest(json!(identity_input).to_string().as_bytes());
+        let put_url = input.payload.remove("artifact_put_url");
+        let get_url = input.payload.remove("artifact_get_url");
+        let digest = Sha256::digest(json!(&input).to_string().as_bytes());
+        if let Some(value) = put_url {
+            input.payload.insert("artifact_put_url".to_owned(), value);
+        }
+        if let Some(value) = get_url {
+            input.payload.insert("artifact_get_url".to_owned(), value);
+        }
         Ok(Self {
             task_id: format!("verify-{}-0", hex::encode(&digest[..12])),
             repository_url,
@@ -450,10 +470,15 @@ impl SandboxTask {
         task_prefix(&self.task_id)
     }
 
-    fn dispatch(&self, n: u32) -> Self {
+    fn with_task_id(&self, task_id: String) -> Self {
         let mut task = self.clone();
-        task.task_id = format!("{}-{n}", self.prefix());
+        task.task_id = task_id;
         task
+    }
+
+    #[cfg(test)]
+    fn dispatch(&self, n: u32) -> Self {
+        self.with_task_id(format!("{}-{n}", self.prefix()))
     }
 
     /// Ownership labels for the claim. Recovery adopts a claim only when every
@@ -506,20 +531,41 @@ impl SandboxTask {
         }
         let receipt: Value = serde_json::from_str(&result.message)
             .map_err(|_| AdapterError::malformed("missing or malformed sandbox result"))?;
-        let control = &receipt["control"];
-        if receipt != self.receipt(control.clone()) {
+        let Some(obj) = receipt.as_object() else {
+            return Err(AdapterError::malformed(
+                "sandbox result belongs to another claim or policy",
+            ));
+        };
+        let expected_base = self.request.payload.get("base").unwrap_or(&Value::Null);
+        let expected_stage_hash = self
+            .request
+            .payload
+            .get("stage_hash")
+            .unwrap_or(&Value::Null);
+        let expected_profile_hash = self
+            .request
+            .payload
+            .get("profile_hash")
+            .unwrap_or(&Value::Null);
+        let Some(control) = obj.get("control") else {
+            return Err(AdapterError::malformed(
+                "sandbox result belongs to another claim or policy",
+            ));
+        };
+        if obj.len() != 5
+            || obj.get("task_id").and_then(Value::as_str) != Some(self.task_id.as_str())
+            || obj.get("base") != Some(expected_base)
+            || obj.get("stage_hash") != Some(expected_stage_hash)
+            || obj.get("profile_hash") != Some(expected_profile_hash)
+        {
             return Err(AdapterError::malformed(
                 "sandbox result belongs to another claim or policy",
             ));
         }
         // A worker cannot reference bytes in a controller log. Validate
-        // against an empty file both live and during recovery.
-        let mut log = tempfile::tempfile()?;
-        let mut evidence = parse_control_record(
+        // against an empty cursor both live and during recovery.
+        let mut evidence = parse_control_record_without_log(
             control.to_string().as_bytes(),
-            &mut log,
-            0,
-            0,
             &self.request,
             result.exit_code,
         )?;
@@ -585,7 +631,7 @@ pub struct RemoteSandboxVerifier {
     allowed_templates: BTreeSet<String>,
     journal: Arc<dyn SandboxJournal>,
     active: Mutex<BTreeMap<String, Weak<Operation>>>,
-    cursor: Mutex<PendingSandboxCursor>,
+    cursor: AtomicI64,
 }
 
 /// Serialize decisions for one verification identity, across all dispatches.
@@ -682,7 +728,7 @@ impl RemoteSandboxVerifier {
             allowed_templates: BTreeSet::new(),
             journal,
             active: Mutex::default(),
-            cursor: Mutex::default(),
+            cursor: AtomicI64::new(PendingSandboxCursor::start().0),
         })
     }
 
@@ -727,7 +773,7 @@ impl RemoteSandboxVerifier {
     }
 
     fn operation(&self, prefix: &str) -> Arc<Operation> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
         active.retain(|_, op| op.strong_count() != 0);
         if let Some(op) = active.get(prefix).and_then(Weak::upgrade) {
             return op;
@@ -741,16 +787,13 @@ impl RemoteSandboxVerifier {
     /// Returns the plan and the number of consecutive capacity deferrals.
     async fn plan(&self, base: &SandboxTask) -> AdapterResult<(Plan, u32)> {
         let expected_template = self.resolve_template(base)?;
-        let prior = self
-            .journal
-            .dispatches(&format!("{}-", base.prefix()))
-            .await?;
+        let prefix = base.prefix();
+        let prior = self.journal.dispatches(&format!("{prefix}-")).await?;
         let (mut losses, mut deferrals) = (0, 0);
         for n in 0..MAX_DISPATCHES {
-            let task = base.dispatch(n);
-            let Some((attempt, result)) = prior.iter().find(|(a, _)| a.task_id == task.task_id)
-            else {
-                return Ok((Plan::Fresh(task), deferrals));
+            let task_id = format!("{prefix}-{n}");
+            let Some((attempt, result)) = prior.iter().find(|(a, _)| a.task_id == task_id) else {
+                return Ok((Plan::Fresh(base.with_task_id(task_id)), deferrals));
             };
             // A historical result under a different pool or namespace cannot
             // authorize this configuration. Leave live old claims to recovery
@@ -768,7 +811,12 @@ impl RemoteSandboxVerifier {
                 continue;
             }
             match result.as_ref().map(|r| r.outcome) {
-                None => return Ok((Plan::Adopt(task, Box::new(attempt.clone())), deferrals)),
+                None => {
+                    return Ok((
+                        Plan::Adopt(base.with_task_id(task_id), Box::new(attempt.clone())),
+                        deferrals,
+                    ));
+                }
                 Some(SandboxDisposition::Passed | SandboxDisposition::StageFailed) => {
                     let completion = result.clone().expect("conclusive receipt");
                     return Ok((Plan::Replay(completion), deferrals));
@@ -1106,13 +1154,14 @@ impl Verifier for RemoteSandboxVerifier {
     async fn reconcile(&self) -> AdapterResult<()> {
         // One bounded page per sweep. Never create a claim, post status or
         // promote an interrupted run during replay.
-        let after = *self.cursor.lock().unwrap();
+        let after = PendingSandboxCursor(self.cursor.load(Ordering::Acquire));
         let pending = self.journal.pending(after).await?;
         if pending.is_empty() {
-            *self.cursor.lock().unwrap() = PendingSandboxCursor::start();
+            self.cursor
+                .store(PendingSandboxCursor::start().0, Ordering::Release);
         }
         for item in pending {
-            *self.cursor.lock().unwrap() = item.cursor();
+            self.cursor.store(item.cursor().0, Ordering::Release);
             let (mut attempt, committed) = match item {
                 PendingSandboxClaimItem::Valid(claim) => (claim.attempt, claim.committed),
                 PendingSandboxClaimItem::Invalid(invalid) => {
@@ -1954,7 +2003,10 @@ mod tests {
             *same_page.released.lock().unwrap(),
             vec!["verify-a-001", "verify-c-001"]
         );
-        assert_eq!(*verifier.cursor.lock().unwrap(), PendingSandboxCursor(3));
+        assert_eq!(
+            PendingSandboxCursor(verifier.cursor.load(Ordering::Acquire)),
+            PendingSandboxCursor(3)
+        );
 
         // Case 2: Page ends on the invalid receipt; next sweep cursor advances past it to sibling C.
         let across_pages = Arc::new(SandwichBackend {
@@ -1974,7 +2026,7 @@ mod tests {
         paged_verifier.reconcile().await.unwrap();
         assert_eq!(*across_pages.released.lock().unwrap(), vec!["verify-a-001"]);
         assert_eq!(
-            *paged_verifier.cursor.lock().unwrap(),
+            PendingSandboxCursor(paged_verifier.cursor.load(Ordering::Acquire)),
             PendingSandboxCursor(2)
         );
 
@@ -1984,7 +2036,7 @@ mod tests {
             vec!["verify-a-001", "verify-c-001"]
         );
         assert_eq!(
-            *paged_verifier.cursor.lock().unwrap(),
+            PendingSandboxCursor(paged_verifier.cursor.load(Ordering::Acquire)),
             PendingSandboxCursor(3)
         );
         assert_eq!(

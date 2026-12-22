@@ -11,7 +11,10 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
+
+const MAX_LINEAR_KEY_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +31,11 @@ pub struct LinearClient {
     config: LinearConfig,
     endpoint: String,
 }
-const FIELDS: &str = "id number identifier title description updatedAt team { id key } state { type } assignee { displayName } labels(first:100) { nodes { name } pageInfo { hasNextPage } }";
+const ISSUES_QUERY: &str = concat!(
+    "query($filter:IssueFilter!,$after:String,$first:Int!){issues(filter:$filter,after:$after,first:$first){nodes{",
+    "id number identifier title description updatedAt team { id key } state { type } assignee { displayName } labels(first:100) { nodes { name } pageInfo { hasNextPage } }",
+    "} pageInfo{hasNextPage endCursor}}}"
+);
 const COMMENTS: &str =
     "query($id:String!,$n:Int!){issue(id:$id){team{id} comments(first:$n){nodes{id body createdAt user{displayName}}}}}";
 const ADD_COMMENT: &str =
@@ -155,7 +162,16 @@ impl LinearClient {
     }
 
     async fn query(&self, query: &str, variables: Value) -> Result<Value> {
-        let key = tokio::fs::read_to_string(&self.config.key_file).await?;
+        let file = tokio::fs::File::open(&self.config.key_file).await?;
+        let mut raw_key = Vec::new();
+        file.take((MAX_LINEAR_KEY_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut raw_key)
+            .await?;
+        if raw_key.len() > MAX_LINEAR_KEY_BYTES {
+            return Err(Error::refused(None, "Oversized Linear key file"));
+        }
+        let key = String::from_utf8(raw_key)
+            .map_err(|_| Error::refused(None, "Invalid Linear key file"))?;
         if key.trim().is_empty() {
             return Err(Error::refused(None, "Missing Linear key"));
         }
@@ -199,17 +215,19 @@ impl LinearClient {
             .ok_or_else(outside)
     }
 
-    async fn page(&self, filter: Value, after: Option<&str>, first: usize) -> Result<Value> {
-        let q = format!("query($filter:IssueFilter!,$after:String,$first:Int!){{issues(filter:$filter,after:$after,first:$first){{nodes{{{FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}");
+    async fn page(&self, filter: &Value, after: Option<&str>, first: usize) -> Result<Value> {
         let mut data = self
-            .query(&q, json!({"filter":filter,"after":after,"first":first}))
+            .query(
+                ISSUES_QUERY,
+                json!({"filter":filter,"after":after,"first":first}),
+            )
             .await?;
         Ok(data["issues"].take())
     }
     // 21 slot bits plus 32 number bits round-trip exactly through JavaScript.
     async fn get(&self, id: i64) -> Result<Issue> {
         let filter = json!({"team":{"id":{"eq":self.team(id)?}},"number":{"eq":id as u32}});
-        let page = self.page(filter, None, 1).await?;
+        let page = self.page(&filter, None, 1).await?;
         let row = complete(&page)?
             .first()
             .ok_or_else(|| Error::refused(Some(404), "Linear issue missing"))?;
@@ -309,12 +327,12 @@ impl LinearClient {
     }
 
     async fn mutation(&self, query: &str, vars: Value) -> Result<Value> {
-        let data = self.query(query, vars).await?;
-        let result = &data["result"];
+        let mut data = self.query(query, vars).await?;
+        let result = data["result"].take();
         if result["success"] != true {
             return Err(Error::refused(None, "Linear write unsuccessful"));
         }
-        Ok(result.clone())
+        Ok(result)
     }
 
     async fn post(&self, uuid: &str, text: &str) -> Result<Value> {
@@ -366,7 +384,7 @@ impl Tracker for LinearClient {
         let mut cursor = None;
         let mut rows = vec![];
         for _ in 0..100 {
-            let page = self.page(filter.clone(), cursor.as_deref(), 100).await?;
+            let page = self.page(&filter, cursor.as_deref(), 100).await?;
             for row in nodes(&page)? {
                 rows.push(self.record(row).await?)
             }
