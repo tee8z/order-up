@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -92,9 +92,11 @@ pub struct PlannedTrial {
     pub repeat: usize,
 }
 
-/// Verify that every pinned 40-char SHA in the suite exists as a commit in `repo_path`.
-pub fn verify_suite_commits(suite: &LoadedSuite, repo_path: &Path) -> Result<()> {
-    for task in &suite.tasks {
+fn verify_task_commits<'a>(
+    tasks: impl IntoIterator<Item = &'a TaskSpec>,
+    repo_path: &Path,
+) -> Result<()> {
+    for task in tasks {
         for (ref_name, sha) in &task.starting_refs {
             let resolved = git_sync(
                 repo_path,
@@ -115,6 +117,11 @@ pub fn verify_suite_commits(suite: &LoadedSuite, repo_path: &Path) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Verify that every pinned 40-char SHA in `tasks` exists as a commit in `repo_path`.
+pub fn verify_suite_commits(tasks: &[TaskSpec], repo_path: &Path) -> Result<()> {
+    verify_task_commits(tasks.iter(), repo_path)
 }
 
 /// Validate stage manifests for every task in `suite` at its pinned `starting_refs` commit.
@@ -148,11 +155,11 @@ pub async fn verify_suite_stage_manifests(
 }
 
 /// Filter suite tasks/profiles, validate prompt templates & pinned commits, and build a plan.
-pub fn build_plan(
-    suite: &LoadedSuite,
+pub fn build_plan<'a>(
+    suite: &'a LoadedSuite,
     opts: &BenchmarkRunOptions,
     verify_commits: bool,
-) -> Result<(BenchmarkPlan, Vec<TaskSpec>, Vec<RoutingProfile>)> {
+) -> Result<(BenchmarkPlan, Vec<&'a TaskSpec>, Vec<&'a RoutingProfile>)> {
     let tasks = select_tasks(suite, &opts.task_filter)?;
     let profiles = select_profiles(suite, &opts.profile_filter)?;
 
@@ -160,13 +167,7 @@ pub fn build_plan(
         let _ = load_prompt_template(&opts.prompts_dir, &profile.prompt_version)?;
     }
     if verify_commits {
-        let filtered_suite = LoadedSuite {
-            suite_path: suite.suite_path.clone(),
-            suite_dir: suite.suite_dir.clone(),
-            spec: suite.spec.clone(),
-            tasks: tasks.clone(),
-        };
-        verify_suite_commits(&filtered_suite, &opts.repo_path)?;
+        verify_task_commits(tasks.iter().copied(), &opts.repo_path)?;
     }
 
     let repeats = opts.repeats_override.unwrap_or(suite.spec.defaults.repeats);
@@ -244,8 +245,8 @@ pub async fn run_suite(
     let registry = load_project_registry(opts.projects_file.as_deref())?;
     let mut trials = Vec::with_capacity(plan.entries.len());
 
-    for task in &tasks {
-        for profile in &profiles {
+    for &task in &tasks {
+        for &profile in &profiles {
             for repeat in 1..=plan.repeats {
                 if cancel.is_cancelled() {
                     bail!("Benchmark run cancelled");
@@ -270,6 +271,7 @@ pub async fn run_suite(
         }
     }
 
+    let report_profiles: Vec<RoutingProfile> = profiles.iter().copied().cloned().collect();
     Ok(BenchmarkReport::build(
         suite.spec.slug.clone(),
         suite.spec.name.clone(),
@@ -277,7 +279,7 @@ pub async fn run_suite(
         plan.run_review,
         plan.max_attempts,
         plan.repeats,
-        &profiles,
+        &report_profiles,
         trials,
     ))
 }
@@ -2436,16 +2438,113 @@ fn prepare_session_checkout(
     })
 }
 
+/// Streams a UTF-8 byte stream into at most `max_bytes` of trimmed prefix while
+/// validating UTF-8 across the full stream and draining to EOF so the child
+/// exits cleanly and its exit status can be checked. Matches
+/// `String::from_utf8(all)?.trim()` followed by char-boundary truncation at
+/// `max_bytes` with `"\n...[diff truncated]"`.
+fn read_clipped_utf8_stream<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Option<String> {
+    let mut kept = String::with_capacity(max_bytes.min(8 * 1024));
+    let mut pending_utf8 = Vec::with_capacity(4);
+    let mut buf = Vec::with_capacity(8 * 1024 + 4);
+    let mut chunk = [0u8; 8 * 1024];
+    let mut started = false;
+    let mut overflow_ws = false;
+    let mut exceeded = false;
+
+    loop {
+        let n = reader.read(&mut chunk).ok()?;
+        if n == 0 {
+            if !pending_utf8.is_empty() {
+                return None;
+            }
+            break;
+        }
+        buf.clear();
+        buf.extend_from_slice(&pending_utf8);
+        pending_utf8.clear();
+        buf.extend_from_slice(&chunk[..n]);
+
+        let valid_str = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(err) if err.error_len().is_none() => {
+                let valid_up_to = err.valid_up_to();
+                pending_utf8.extend_from_slice(&buf[valid_up_to..]);
+                std::str::from_utf8(&buf[..valid_up_to]).ok()?
+            }
+            Err(_) => return None,
+        };
+
+        if exceeded {
+            continue;
+        }
+        let slice = if !started {
+            let trimmed = valid_str.trim_start();
+            if trimmed.is_empty() {
+                continue;
+            }
+            started = true;
+            trimmed
+        } else {
+            valid_str
+        };
+        for ch in slice.chars() {
+            if !overflow_ws && kept.len() + ch.len_utf8() <= max_bytes {
+                kept.push(ch);
+            } else if ch.is_whitespace() {
+                overflow_ws = true;
+            } else {
+                exceeded = true;
+                break;
+            }
+        }
+    }
+
+    if exceeded {
+        kept.push_str("\n...[diff truncated]");
+    } else {
+        let trimmed_end = kept.trim_end().len();
+        kept.truncate(trimmed_end);
+    }
+    Some(kept)
+}
+
 fn clipped_git_diff(repo: &Path, base_sha: &str, head_sha: &str) -> String {
-    let diff = git_sync(repo, &["diff", "--no-color", base_sha, head_sha]).unwrap_or_default();
-    if diff.len() <= MAX_ADVISOR_PATCH_BYTES {
-        return diff;
+    let Ok(mut child) = Command::new("git")
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.autocrlf=false",
+            "diff",
+            "--no-color",
+            base_sha,
+            head_sha,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    let clipped = child
+        .stdout
+        .take()
+        .and_then(|stdout| read_clipped_utf8_stream(stdout, MAX_ADVISOR_PATCH_BYTES));
+    let Some(diff) = clipped else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return String::new();
+    };
+    match child.wait() {
+        Ok(status) if status.success() => diff,
+        _ => String::new(),
     }
-    let mut end = MAX_ADVISOR_PATCH_BYTES;
-    while end > 0 && !diff.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n...[diff truncated]", &diff[..end])
 }
 
 fn git_sync(repo: &Path, args: &[&str]) -> Result<String> {
@@ -2481,27 +2580,30 @@ fn git_sync(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-fn select_tasks(suite: &LoadedSuite, filter: &[String]) -> Result<Vec<TaskSpec>> {
+fn select_tasks<'a>(suite: &'a LoadedSuite, filter: &[String]) -> Result<Vec<&'a TaskSpec>> {
     if filter.is_empty() {
-        return Ok(suite.tasks.clone());
+        return Ok(suite.tasks.iter().collect());
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(filter.len());
     for slug in filter {
         let task = suite
             .tasks
             .iter()
             .find(|t| t.slug == *slug)
             .ok_or_else(|| anyhow!("Unknown task slug `{slug}` in suite `{}`", suite.spec.slug))?;
-        out.push(task.clone());
+        out.push(task);
     }
     Ok(out)
 }
 
-fn select_profiles(suite: &LoadedSuite, filter: &[String]) -> Result<Vec<RoutingProfile>> {
+fn select_profiles<'a>(
+    suite: &'a LoadedSuite,
+    filter: &[String],
+) -> Result<Vec<&'a RoutingProfile>> {
     if filter.is_empty() {
-        return Ok(suite.spec.profiles.clone());
+        return Ok(suite.spec.profiles.iter().collect());
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(filter.len());
     for id in filter {
         let profile = suite
             .spec
@@ -2509,7 +2611,7 @@ fn select_profiles(suite: &LoadedSuite, filter: &[String]) -> Result<Vec<Routing
             .iter()
             .find(|p| p.id == *id)
             .ok_or_else(|| anyhow!("Unknown profile id `{id}` in suite `{}`", suite.spec.slug))?;
-        out.push(profile.clone());
+        out.push(profile);
     }
     Ok(out)
 }
@@ -3385,5 +3487,31 @@ rubric:
         assert!(md.contains("self_introspection"));
         assert!(md.contains("$0.1500"));
         assert!(md.contains("62%") || md.contains("63%"));
+    }
+
+    #[test]
+    fn read_clipped_utf8_stream_preserves_trim_before_limit_and_unicode_boundaries() {
+        // Exact limit + trailing newline must NOT be marked truncated.
+        assert_eq!(
+            read_clipped_utf8_stream(&b"  abcd\n"[..], 4).as_deref(),
+            Some("abcd")
+        );
+        // Trailing whitespace after content within limit trims cleanly.
+        assert_eq!(
+            read_clipped_utf8_stream(&b"ab \n"[..], 4).as_deref(),
+            Some("ab")
+        );
+        // Non-whitespace past limit truncates on char boundary with marker.
+        assert_eq!(
+            read_clipped_utf8_stream(&b"abcd \n x\n"[..], 4).as_deref(),
+            Some("abcd\n...[diff truncated]")
+        );
+        // Multi-byte whitespace overflow does not admit a later non-whitespace char.
+        assert_eq!(
+            read_clipped_utf8_stream("abc\u{2003}x".as_bytes(), 4).as_deref(),
+            Some("abc\n...[diff truncated]")
+        );
+        // Invalid UTF-8 anywhere in stream fails closed to None.
+        assert_eq!(read_clipped_utf8_stream(&[b'a', 0xff, b'b'][..], 4), None);
     }
 }

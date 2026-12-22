@@ -1,5 +1,7 @@
 //! Review quality measurements. The selected policy is never modified here.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::Result;
@@ -10,9 +12,24 @@ use order_up_core::rounds::{
     ReviewActorRef, ReviewDecision, ReviewOverlap, ReviewRole, ReviewRoundDetail,
 };
 use order_up_db::{review_escapes, MetricsRoundRow, OrderUpWriteDb};
+use serde::Deserialize as _;
 use serde_json::Value;
 
 use crate::config::{AgentActor, ReviewAssignment, ReviewIndependence};
+
+fn actor_model_labels<'a>(
+    actor: Option<&ReviewActorRef>,
+    providers: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+) -> Option<(&'a str, &'a str)> {
+    let (provider, model) = actor?.as_pair()?;
+    match providers.get_key_value(provider) {
+        None => Some(("other", "other")),
+        Some((&known_provider, models)) => Some((
+            known_provider,
+            models.get(model).copied().unwrap_or("other"),
+        )),
+    }
+}
 
 // Match the database reader's bound on nested, string-encoded carries.
 pub(crate) fn original_assignment(raw: &str) -> Option<Value> {
@@ -20,22 +37,20 @@ pub(crate) fn original_assignment(raw: &str) -> Option<Value> {
         .and_then(|(record, _)| serde_json::to_value(record).ok())
 }
 
-fn actor_model_labels(
-    actor: Option<&ReviewActorRef>,
-    providers: &BTreeMap<String, BTreeSet<String>>,
-) -> Option<(String, String)> {
-    let (provider, model) = actor?.as_pair()?;
-    match providers.get(provider) {
-        None => Some(("other".to_owned(), "other".to_owned())),
-        Some(models) => Some((
-            provider.to_owned(),
-            if models.contains(model) {
-                model.to_owned()
-            } else {
-                "other".to_owned()
-            },
-        )),
+pub(crate) fn original_assignment_from_value(top: &Value) -> Option<Cow<'_, Value>> {
+    decode_assignment_from_value(top, 8).map(|(record, _)| record)
+}
+
+fn decode_assignment_from_value(top: &Value, limit: usize) -> Option<(Cow<'_, Value>, bool)> {
+    let mut record = Cow::Borrowed(top);
+    for depth in 0..limit {
+        let Some(prior) = record.get("prior_review_detail") else {
+            return Some((record, depth > 0));
+        };
+        let next: Value = serde_json::from_str(prior.as_str()?).ok()?;
+        record = Cow::Owned(next);
     }
+    None
 }
 
 pub(crate) fn matches_review_plan(
@@ -78,11 +93,12 @@ pub(crate) fn matches_review_plan(
 /// One-to-one matching on the same path, ascending line order. A greedy
 /// traversal gives a maximum cardinality match for this fixed tolerance.
 pub(crate) fn overlap(first: &[ReviewFinding], second: &[ReviewFinding]) -> ReviewOverlap {
-    let locations = |items: &[ReviewFinding]| {
-        let mut locations: Vec<_> = items.iter().map(|f| (f.file.clone(), f.line)).collect();
+    fn locations(items: &[ReviewFinding]) -> Vec<(&str, u64)> {
+        let mut locations: Vec<(&str, u64)> =
+            items.iter().map(|f| (f.file.as_str(), f.line)).collect();
         locations.sort_unstable();
         locations
-    };
+    }
     let a = locations(first);
     let b = locations(second);
     let (mut i, mut j, mut both) = (0, 0, 0usize);
@@ -104,45 +120,98 @@ pub(crate) fn overlap(first: &[ReviewFinding], second: &[ReviewFinding]) -> Revi
     }
 }
 
-type Counts = BTreeMap<Vec<String>, u64>;
+pub(crate) type PairingKey<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'static str,
+    &'static str,
+);
+
+pub(crate) type PairingLabeledKey<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'static str,
+    &'static str,
+    &'a str,
+);
+
+type Counts<'a> = BTreeMap<PairingLabeledKey<'a>, u64>;
 
 #[derive(Default)]
-pub(crate) struct Pairings {
-    pub verdicts: Counts,
-    pub findings: Counts,
-    pub overlap: Counts,
-    pub escapes: Counts,
-    pub secondary: Counts,
-    samples: BTreeMap<Vec<String>, BTreeMap<String, bool>>,
+pub(crate) struct Pairings<'a> {
+    pub verdicts: Counts<'a>,
+    pub findings: Counts<'a>,
+    pub overlap: Counts<'a>,
+    pub escapes: Counts<'a>,
+    pub secondary: BTreeMap<PairingKey<'a>, u64>,
+    samples: BTreeMap<PairingKey<'a>, BTreeMap<&'a str, bool>>,
 }
 
-fn increment(counts: &mut Counts, labels: &[String], name: &str, n: u64) {
-    let mut key = labels.to_vec();
-    key.push(name.to_owned());
+fn increment<'a>(counts: &mut Counts<'a>, labels: PairingKey<'a>, name: &'a str, n: u64) {
+    let key = (
+        labels.0, labels.1, labels.2, labels.3, labels.4, labels.5, labels.6, name,
+    );
     *counts.entry(key).or_default() += n;
 }
 
-impl Pairings {
+fn write_table_cell(out: &mut String, s: &str) {
+    if !s.contains(['|', '\n', '\r']) {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        match ch {
+            '|' | '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+}
+
+impl<'a> Pairings<'a> {
+    #[cfg(test)]
     pub fn observe(
         &mut self,
-        row: &MetricsRoundRow,
-        target: &str,
-        providers: &BTreeMap<String, BTreeSet<String>>,
+        row: &'a MetricsRoundRow,
+        target: &'a str,
+        providers: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    ) {
+        let parsed = row
+            .detail
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        self.observe_parsed(row, parsed.as_ref(), target, providers);
+    }
+
+    pub fn observe_parsed(
+        &mut self,
+        row: &'a MetricsRoundRow,
+        parsed_detail: Option<&Value>,
+        target: &'a str,
+        providers: &BTreeMap<&'a str, BTreeSet<&'a str>>,
     ) {
         if row.kind != "review" {
             return;
         }
-        let Some(raw) = row.detail.as_deref() else {
+        let Some(top) = parsed_detail else {
             return;
         };
-        let Some((record, carried)) = ReviewRoundDetail::decode_assignment(raw, 8) else {
+        let Some((record_val, carried)) = decode_assignment_from_value(top, 8) else {
+            return;
+        };
+        let Ok(record) = ReviewRoundDetail::deserialize(record_val.as_ref()) else {
             return;
         };
         // A carried review is a publication sample, never a new verdict.
-        let items: Vec<&ReviewRoundDetail> = std::iter::once(&record)
-            .chain(record.second_review.as_deref())
-            .collect();
-        for item in items {
+        for item in [Some(&record), record.second_review.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             if item.assignment_version != Some(1) {
                 continue;
             }
@@ -158,24 +227,16 @@ impl Pairings {
             let Some(level) = item.parsed_independence() else {
                 continue;
             };
-            let labels = vec![
-                target.to_owned(),
-                cp,
-                cm,
-                rp,
-                rm,
-                role.as_str().to_owned(),
-                level.as_str().to_owned(),
-            ];
+            let labels: PairingKey<'a> = (target, cp, cm, rp, rm, role.as_str(), level.as_str());
             if row.published {
                 self.samples
-                    .entry(labels.clone())
+                    .entry(labels)
                     .or_default()
-                    .entry(row.run_id.clone())
+                    .entry(row.run_id.as_str())
                     .and_modify(|escaped| *escaped |= row.signals.is_some())
                     .or_insert(row.signals.is_some());
                 for signal in row.signals.iter().flat_map(|s| s.split(',')) {
-                    increment(&mut self.escapes, &labels, signal, 1);
+                    increment(&mut self.escapes, labels, signal, 1);
                 }
             }
             if carried {
@@ -184,19 +245,19 @@ impl Pairings {
             let Some(decision) = item.effective_decision(row.outcome.as_deref()) else {
                 continue;
             };
-            increment(&mut self.verdicts, &labels, decision.as_str(), 1);
+            increment(&mut self.verdicts, labels, decision.as_str(), 1);
             if role == ReviewRole::SecondReview && record.parsed_role() == Some(ReviewRole::Review)
             {
-                *self.secondary.entry(labels.clone()).or_default() += 1;
+                *self.secondary.entry(labels).or_default() += 1;
                 if let Some(ov) = item.overlap {
-                    increment(&mut self.overlap, &labels, "first_only", ov.first_only);
-                    increment(&mut self.overlap, &labels, "second_only", ov.second_only);
-                    increment(&mut self.overlap, &labels, "both", ov.both);
+                    increment(&mut self.overlap, labels, "first_only", ov.first_only);
+                    increment(&mut self.overlap, labels, "second_only", ov.second_only);
+                    increment(&mut self.overlap, labels, "both", ov.both);
                 }
             }
             for finding in item.effective_findings() {
                 if let Some(severity) = finding.parsed_severity() {
-                    increment(&mut self.findings, &labels, severity.as_str(), 1);
+                    increment(&mut self.findings, labels, severity.as_str(), 1);
                 }
             }
         }
@@ -206,41 +267,43 @@ impl Pairings {
         if self.samples.is_empty() {
             return String::new();
         }
-        let mut report=format!("\n\nReview pairings (rank requires at least {} published runs)\n\n| Target | Coder | Reviewer | Role | Independence | Runs | Runs with signals | Rank |\n|---|---|---|---|---|---:|---:|---:|",minimum_runs);
+        let mut report = String::with_capacity(256 + self.samples.len() * 96);
+        let _ = write!(
+            report,
+            "\n\nReview pairings (rank requires at least {minimum_runs} published runs)\n\n| Target | Coder | Reviewer | Role | Independence | Runs | Runs with signals | Rank |\n|---|---|---|---|---|---:|---:|---:|"
+        );
         let rows: Vec<_> = self
             .samples
             .iter()
             .map(|(key, runs)| (key, runs.len(), runs.values().filter(|v| **v).count()))
             .collect();
         for &(key, n, escaped) in &rows {
-            let rank = if n < minimum_runs as usize {
-                "—".to_owned()
+            report.push_str("\n| ");
+            write_table_cell(&mut report, key.0);
+            report.push_str(" | ");
+            write_table_cell(&mut report, key.1);
+            report.push_str(" / ");
+            write_table_cell(&mut report, key.2);
+            report.push_str(" | ");
+            write_table_cell(&mut report, key.3);
+            report.push_str(" / ");
+            write_table_cell(&mut report, key.4);
+            report.push_str(" | ");
+            write_table_cell(&mut report, key.5);
+            report.push_str(" | ");
+            write_table_cell(&mut report, key.6);
+            if n < minimum_runs as usize {
+                let _ = write!(report, " | {n} | {escaped} | — |");
             } else {
                 let better = rows
                     .iter()
                     .filter(|(other, m, e)| {
-                        *m >= minimum_runs as usize && other[0] == key[0] && *e * n < escaped * *m
+                        *m >= minimum_runs as usize && other.0 == key.0 && *e * n < escaped * *m
                     })
                     .count();
-                (1 + better).to_string()
-            };
-            let display: Vec<_> = key
-                .iter()
-                .map(|s| s.replace(['|', '\n', '\r'], " "))
-                .collect();
-            report.push_str(&format!(
-                "\n| {} | {} / {} | {} / {} | {} | {} | {} | {} | {} |",
-                display[0],
-                display[1],
-                display[2],
-                display[3],
-                display[4],
-                display[5],
-                display[6],
-                n,
-                escaped,
-                rank
-            ));
+                let rank = 1 + better;
+                let _ = write!(report, " | {n} | {escaped} | {rank} |");
+            }
         }
         report
     }
@@ -386,11 +449,7 @@ mod tests {
 
     #[test]
     fn review_pairing_nested_carries_attribute_both_without_recounting_verdicts() {
-        let mut pairing = Pairings::default();
-        let providers = BTreeMap::from([(
-            "codex".to_owned(),
-            BTreeSet::from(["a".to_owned(), "b".to_owned()]),
-        )]);
+        let providers = BTreeMap::from([("codex", BTreeSet::from(["a", "b"]))]);
         let mut record = json!({
             "assignment_version":1,"role":"review","independence":"other-model",
             "coder":{"provider":"codex","model":"a"},"reviewer":{"provider":"codex","model":"b"},
@@ -411,6 +470,7 @@ mod tests {
             reviewer_provider: None,
             detail: Some(record.to_string()),
         };
+        let mut pairing = Pairings::default();
         pairing.observe(&row, "demo", &providers);
         assert_eq!(pairing.samples.len(), 2);
         assert_eq!(pairing.escapes.len(), 2);
@@ -420,11 +480,7 @@ mod tests {
 
     #[test]
     fn review_pairing_reports_observed_escapes_and_withholds_small_sample_rank() {
-        let mut pairing = Pairings::default();
-        let providers = BTreeMap::from([(
-            "codex".to_owned(),
-            BTreeSet::from(["a".to_owned(), "b".to_owned()]),
-        )]);
+        let providers = BTreeMap::from([("codex", BTreeSet::from(["a", "b"]))]);
         let row=MetricsRoundRow {
             published:true,signals:Some("ci,stage".into()),run_id:"r".into(),attempt:1,round:1,
             kind:"review".into(),outcome:Some("pass".into()),reviewer_provider:Some("codex".into()),
@@ -434,10 +490,53 @@ mod tests {
                 "verdict":{"findings":[{"severity":"minor"}]}
             }).to_string())
         };
+        let mut pairing = Pairings::default();
         pairing.observe(&row, "demo", &providers);
         assert_eq!(pairing.escapes.len(), 2);
         assert_eq!(pairing.findings.values().sum::<u64>(), 1);
         assert!(pairing.table(2).ends_with("| 1 | 1 | — |"));
         assert!(pairing.table(1).ends_with("| 1 | 1 | 1 |"));
+    }
+
+    #[test]
+    fn review_pairing_ignores_partial_second_review_overlap_object() {
+        let providers = BTreeMap::from([("codex", BTreeSet::from(["a", "b"]))]);
+        let row = MetricsRoundRow {
+            published: false,
+            signals: None,
+            run_id: "r".into(),
+            attempt: 1,
+            round: 1,
+            kind: "review".into(),
+            outcome: Some("pass".into()),
+            reviewer_provider: Some("codex".into()),
+            detail: Some(
+                json!({
+                    "assignment_version": 1,
+                    "role": "review",
+                    "independence": "other-model",
+                    "coder": {"provider": "codex", "model": "a"},
+                    "reviewer": {"provider": "codex", "model": "b"},
+                    "decision": "pass",
+                    "second_review": {
+                        "assignment_version": 1,
+                        "role": "second-review",
+                        "independence": "fresh-session",
+                        "coder": {"provider": "codex", "model": "a"},
+                        "reviewer": {"provider": "codex", "model": "a"},
+                        "decision": "pass",
+                        "overlap": {"both": 3}
+                    }
+                })
+                .to_string(),
+            ),
+        };
+        let mut pairing = Pairings::default();
+        pairing.observe(&row, "demo", &providers);
+        assert_eq!(pairing.secondary.values().sum::<u64>(), 1);
+        assert!(
+            pairing.overlap.is_empty(),
+            "partial overlap object must not emit overlap metrics"
+        );
     }
 }

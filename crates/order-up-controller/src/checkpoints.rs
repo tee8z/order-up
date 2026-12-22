@@ -7,6 +7,7 @@
 //! `metadata_only` whenever policy, task identity, patch applicability,
 //! protected paths, secret scans, or `tree_sha` integrity fail.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,9 +74,12 @@ fn clip_chars(raw: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
-fn push_unique_bounded(vec: &mut Vec<String>, item: String, max_items: usize, max_chars: usize) {
-    let clipped = clip_chars(&item, max_chars);
-    if clipped.is_empty() || vec.len() >= max_items || vec.iter().any(|v| v == &clipped) {
+fn push_unique_bounded(vec: &mut Vec<String>, item: &str, max_items: usize, max_chars: usize) {
+    if vec.len() >= max_items {
+        return;
+    }
+    let clipped = clip_chars(item, max_chars);
+    if clipped.is_empty() || vec.iter().any(|v| v == &clipped) {
         return;
     }
     vec.push(clipped);
@@ -97,12 +101,12 @@ pub fn derive_progress_from_events(
             {
                 if let Some(steps) = val.get("completed_steps").and_then(Value::as_array) {
                     for s in steps.iter().filter_map(Value::as_str) {
-                        push_unique_bounded(&mut progress.completed_steps, s.to_owned(), 12, 200);
+                        push_unique_bounded(&mut progress.completed_steps, s, 12, 200);
                     }
                 }
                 if let Some(checks) = val.get("verified_checks").and_then(Value::as_array) {
                     for c in checks.iter().filter_map(Value::as_str) {
-                        push_unique_bounded(&mut progress.verified_checks, c.to_owned(), 12, 200);
+                        push_unique_bounded(&mut progress.verified_checks, c, 12, 200);
                     }
                 }
                 if let Some(next) = val
@@ -115,12 +119,14 @@ pub fn derive_progress_from_events(
                 }
             }
         } else if ev.kind == "stage_pass" {
-            let label = match (&ev.tool_name, &ev.target) {
-                (Some(phase), Some(target)) => format!("{phase}:{target}"),
-                (_, Some(target)) => target.clone(),
-                _ => ev.summary.clone(),
-            };
-            push_unique_bounded(&mut progress.verified_checks, label, 12, 200);
+            if progress.verified_checks.len() < 12 {
+                let label: Cow<'_, str> = match (&ev.tool_name, &ev.target) {
+                    (Some(phase), Some(target)) => Cow::Owned(format!("{phase}:{target}")),
+                    (_, Some(target)) => Cow::Borrowed(target.as_str()),
+                    _ => Cow::Borrowed(ev.summary.as_str()),
+                };
+                push_unique_bounded(&mut progress.verified_checks, &label, 12, 200);
+            }
         } else if ev.kind == "stage_fail" || ev.kind == "error" {
             latest_event_error = Some(clip_chars(&ev.summary, 400));
         } else if ev.kind == "tool_call" && ev.status.as_deref() == Some("ok") {
@@ -140,7 +146,7 @@ pub fn derive_progress_from_events(
             });
             if is_check_cmd {
                 if let Some(ref target) = ev.target {
-                    push_unique_bounded(&mut progress.verified_checks, target.clone(), 12, 200);
+                    push_unique_bounded(&mut progress.verified_checks, target, 12, 200);
                 }
             }
         }
@@ -384,85 +390,141 @@ pub async fn capture_local_worktree_checkpoint(
         }
     }
 
-    let (storage_kind, patch_path, invalidation_reason) = if patch_bytes.is_empty() {
-        ("metadata_only".to_owned(), None, None)
-    } else if patch_bytes.len() > MAX_CHECKPOINT_PATCH_BYTES {
-        (
-            "metadata_only".to_owned(),
-            None,
-            Some(format!(
-                "worktree patch exceeded {} byte cap ({} bytes); saved metadata only",
-                MAX_CHECKPOINT_PATCH_BYTES,
-                patch_bytes.len()
-            )),
-        )
-    } else {
-        std::fs::create_dir_all(params.inputs_dir).with_context(|| {
-            format!(
-                "create checkpoint inputs directory {}",
-                params.inputs_dir.display()
+    let changed_paths_len = changed_paths.len();
+    let (storage_kind, invalidation_reason, pending_patch) = {
+        let patch_bytes = patch_bytes;
+        if patch_bytes.is_empty() {
+            ("metadata_only", None, None)
+        } else if patch_bytes.len() > MAX_CHECKPOINT_PATCH_BYTES {
+            (
+                "metadata_only",
+                Some(format!(
+                    "worktree patch exceeded {} byte cap ({} bytes); saved metadata only",
+                    MAX_CHECKPOINT_PATCH_BYTES,
+                    patch_bytes.len()
+                )),
+                None,
             )
-        })?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let filename = format!("{}-{}-cp-{nanos}.patch", run.id, run.attempt);
-        let final_path = params.inputs_dir.join(&filename);
-        let tmp_path = params.inputs_dir.join(format!(".{filename}.tmp"));
-        std::fs::write(&tmp_path, &patch_bytes)
-            .with_context(|| format!("write temporary checkpoint patch {}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        } else {
+            let inputs_dir = params.inputs_dir.to_path_buf();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let filename = format!("{}-{}-cp-{nanos}.patch", run.id, run.attempt);
+            let final_path = inputs_dir.join(&filename);
+            (
+                "local_patch",
+                None,
+                Some((inputs_dir, final_path, patch_bytes)),
+            )
         }
-        std::fs::rename(&tmp_path, &final_path).with_context(|| {
-            format!(
-                "atomically rename checkpoint patch {} -> {}",
-                tmp_path.display(),
-                final_path.display()
-            )
-        })?;
-        (
-            "local_patch".to_owned(),
-            Some(final_path.to_string_lossy().into_owned()),
-            None,
-        )
     };
 
-    let cp_id = db
-        .record_run_checkpoint(RecordRunCheckpointRequest {
-            id: None,
-            run_id: run.id.clone(),
-            attempt: run.attempt,
-            created_at: None,
-            trigger: params.trigger.to_owned(),
-            storage_kind: storage_kind.clone(),
-            base_sha: params.base_sha.to_owned(),
-            head_sha,
-            tree_sha: tree_sha.clone(),
-            patch_path,
-            remote_branch: None,
-            buzz_channel_id: None,
-            buzz_thread_root: None,
-            buzz_agent_pubkey: None,
-            buzz_sandbox_name: None,
-            buzz_checkpoint_key: None,
-            buzz_checkpoint_src: None,
-            provider: params.provider.map(ToOwned::to_owned),
-            model: params.model.map(ToOwned::to_owned),
-            profile_hash: run.profile_hash.clone(),
-            stage_hash: run.stage_hash.clone(),
-            fingerprint: run.fingerprint.clone(),
-            changed_paths: changed_paths.clone(),
-            diffstat,
-            progress_json,
-            verification_status: "pending".to_owned(),
-            invalidation_reason,
-            verified_at: None,
-        })
-        .await?;
+    let patch_path_str = pending_patch
+        .as_ref()
+        .map(|(_, path, _)| path.to_string_lossy().into_owned());
+    let req = RecordRunCheckpointRequest {
+        id: None,
+        run_id: run.id.clone(),
+        attempt: run.attempt,
+        created_at: None,
+        trigger: params.trigger.to_owned(),
+        storage_kind: storage_kind.to_owned(),
+        base_sha: params.base_sha.to_owned(),
+        head_sha,
+        tree_sha: tree_sha.clone(),
+        patch_path: patch_path_str,
+        remote_branch: None,
+        buzz_channel_id: None,
+        buzz_thread_root: None,
+        buzz_agent_pubkey: None,
+        buzz_sandbox_name: None,
+        buzz_checkpoint_key: None,
+        buzz_checkpoint_src: None,
+        provider: params.provider.map(ToOwned::to_owned),
+        model: params.model.map(ToOwned::to_owned),
+        profile_hash: run.profile_hash.clone(),
+        stage_hash: run.stage_hash.clone(),
+        fingerprint: run.fingerprint.clone(),
+        changed_paths,
+        diffstat,
+        progress_json,
+        verification_status: "pending".to_owned(),
+        invalidation_reason,
+        verified_at: None,
+    };
+
+    // Give a single spawned commit task ownership of both patch persistence and
+    // SQLite registration so caller cancellation cannot strand an untracked
+    // patch file on disk, `patch_bytes` is dropped inside `spawn_blocking`
+    // before DB I/O, and confirmed insertion failures clean up the file.
+    let db_for_commit = db.clone();
+    let cp_id = tokio::spawn(async move {
+        let persisted_path = if let Some((inputs_dir, final_path, patch_bytes)) = pending_patch {
+            let path_for_write = final_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                use std::io::Write as _;
+                std::fs::create_dir_all(&inputs_dir).with_context(|| {
+                    format!(
+                        "create checkpoint inputs directory {}",
+                        inputs_dir.display()
+                    )
+                })?;
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".order-up-cp-")
+                    .suffix(".tmp")
+                    .tempfile_in(&inputs_dir)
+                    .with_context(|| {
+                        format!(
+                            "create temporary checkpoint patch in {}",
+                            inputs_dir.display()
+                        )
+                    })?;
+                tmp.as_file_mut().write_all(&patch_bytes).with_context(|| {
+                    format!("write temporary checkpoint patch {}", tmp.path().display())
+                })?;
+                tmp.persist(&path_for_write).map_err(|err| {
+                    anyhow::anyhow!(
+                        "atomically rename checkpoint patch {} -> {}: {}",
+                        err.file.path().display(),
+                        path_for_write.display(),
+                        err.error
+                    )
+                })?;
+                Ok(())
+            })
+            .await
+            .context("checkpoint patch writer task panicked")??;
+            Some(final_path)
+        } else {
+            None
+        };
+
+        match db_for_commit.record_run_checkpoint(req).await {
+            Ok(Some(id)) => Ok(Some(id)),
+            Ok(None) => {
+                if let Some(path) = persisted_path {
+                    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                if !matches!(
+                    err,
+                    order_up_db::OrderWriteError::Write(sole_writer::WriteError::OutcomeUnknown)
+                ) {
+                    if let Some(path) = persisted_path {
+                        let _ =
+                            tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
+                    }
+                }
+                Err(anyhow::Error::from(err))
+            }
+        }
+    })
+    .await
+    .context("checkpoint commit task panicked")??;
 
     if let Some(ref id) = cp_id {
         let _ = db
@@ -474,12 +536,12 @@ pub async fn capture_local_worktree_checkpoint(
                     source: "controller".to_owned(),
                     kind: "checkpoint".to_owned(),
                     tool_name: Some(params.trigger.to_owned()),
-                    target: Some(storage_kind.clone()),
+                    target: Some(storage_kind.to_owned()),
                     status: Some("ok".to_owned()),
                     summary: format!(
                         "Captured `{storage_kind}` checkpoint `{}` ({} file(s), trigger={}).",
                         &id[..id.len().min(8)],
-                        changed_paths.len(),
+                        changed_paths_len,
                         params.trigger
                     ),
                     digest: tree_sha,

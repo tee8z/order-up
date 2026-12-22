@@ -383,7 +383,7 @@ fn parse_shard_report(payload: Value) -> Result<ResearchShardReport> {
         .unwrap_or(&payload);
     let report: ResearchShardReport = match raw {
         Value::String(s) => serde_json::from_str(s).context("parse stringified shard JSON")?,
-        other => serde_json::from_value(other.clone()).context("deserialize shard JSON")?,
+        other => ResearchShardReport::deserialize(other).context("deserialize shard JSON")?,
     };
     validate_shard_report(&report)?;
     Ok(report)

@@ -131,7 +131,7 @@ struct FreshReviewPlan {
     owner_decisions: Vec<String>,
     coding: order_up_db::CodingSessionRow,
     author: AgentActor,
-    policy: AgentPolicy,
+    policy: Arc<AgentPolicy>,
     reviewer: AgentActor,
     independence: crate::config::ReviewIndependence,
     second: Option<(AgentActor, crate::config::ReviewIndependence)>,
@@ -1272,6 +1272,19 @@ impl CoderPollTrackers {
     }
 }
 
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl std::io::Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Deterministic SHA-256 digest binding a verifier stage receipt to its exact
 /// inputs (`base`, `head`, `tree`, `stage_hash`, `phase`, `stage_name`,
 /// `stage_spec`, and optional phase-specific extra inputs).
@@ -1286,19 +1299,33 @@ pub(crate) fn verifier_stage_inputs_digest(
     stage_spec: Option<&Value>,
     extra: &str,
 ) -> String {
-    let payload = json!({
-        "v": 1,
-        "base": base,
-        "head": head,
-        "tree": tree,
-        "stage_hash": stage_hash,
-        "phase": phase,
-        "stage_name": stage_name,
-        "stage_spec": stage_spec,
-        "extra": extra,
-    });
+    // Field order MUST stay strictly alphabetical to match `serde_json::Value`'s
+    // BTreeMap serialization (`json!({...}).to_string()`), preserving receipt digests.
+    #[derive(Serialize)]
+    struct DigestPayload<'a> {
+        base: &'a str,
+        extra: &'a str,
+        head: &'a str,
+        phase: &'a str,
+        stage_hash: &'a str,
+        stage_name: &'a str,
+        stage_spec: Option<&'a Value>,
+        tree: &'a str,
+        v: u8,
+    }
+    let payload = DigestPayload {
+        base,
+        extra,
+        head,
+        phase,
+        stage_hash,
+        stage_name,
+        stage_spec,
+        tree,
+        v: 1,
+    };
     let mut hasher = Sha256::new();
-    hasher.update(payload.to_string().as_bytes());
+    let _ = serde_json::to_writer(Sha256Writer(&mut hasher), &payload);
     hex::encode(hasher.finalize())
 }
 
@@ -1336,7 +1363,7 @@ pub struct PipelineContext {
     pub(crate) coder_poll_trackers: Arc<Mutex<CoderPollTrackers>>,
     pub(crate) review_authority:
         Option<Arc<dyn crate::controller::buzz_intake::hosted::review::ReviewAuthority>>,
-    pub config: ControllerConfig,
+    pub config: Arc<ControllerConfig>,
     pub db: Arc<OrderUpWriteDb>,
     pub tracker: Arc<dyn Tracker>,
     pub github: Arc<dyn GitHub>,
@@ -1347,7 +1374,7 @@ pub struct PipelineContext {
     pub runner: Arc<dyn CommandRunner>,
     /// Override inputs directory (defaults to `/var/lib/paseo-kitchen/inputs` in production,
     /// or `state/inputs` when overridden for isolated tests).
-    pub inputs_dir: PathBuf,
+    pub inputs_dir: Arc<Path>,
     /// Skip SSH commit signing & Gitleaks in hermetic unit tests when false.
     pub enforce_signing: bool,
     pub enforce_secret_scan: bool,
@@ -1387,13 +1414,16 @@ pub(crate) async fn sandbox_status(
     }
 }
 
+pub(crate) fn run_work_dir(state_dir: &Path, run_id: &str, attempt: i64) -> PathBuf {
+    state_dir
+        .join("work")
+        .join(run_id)
+        .join(attempt.to_string())
+}
+
 impl PipelineContext {
     pub fn run_work_dir(&self, run_id: &str, attempt: i64) -> PathBuf {
-        self.config
-            .state
-            .join("work")
-            .join(run_id)
-            .join(attempt.to_string())
+        run_work_dir(&self.config.state, run_id, attempt)
     }
 
     pub fn run_log_path(&self, run_id: &str) -> PathBuf {
@@ -2843,9 +2873,9 @@ impl PipelineContext {
             return Ok(false);
         }
         let outcome = match run.stage.as_str() {
-            "queued" => self.step_queued_to_coding(run, cancel.clone()).await,
+            "queued" => Box::pin(self.step_queued_to_coding(run, cancel.clone())).await,
             "coding" => {
-                let res = self.step_observe_coder(run, cancel.clone()).await;
+                let res = Box::pin(self.step_observe_coder(run, cancel.clone())).await;
                 let still_coding = self
                     .db
                     .read_handle()
@@ -2862,10 +2892,10 @@ impl PipelineContext {
                 }
                 res
             }
-            "verification_queued" => self.step_verify(run, cancel.clone()).await,
-            "review_queued" => self.step_review(run, cancel.clone()).await,
+            "verification_queued" => Box::pin(self.step_verify(run, cancel.clone())).await,
+            "review_queued" => Box::pin(self.step_review(run, cancel.clone())).await,
             "publish_queued" | "publication_retry" | "publication_attention" | "publishing" => {
-                self.step_publish(run).await
+                Box::pin(self.step_publish(run)).await
             }
             _ => Ok(()),
         };
@@ -6450,7 +6480,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     self.config.verifier_limits(&stages_to_run),
                                     &verify_cancel,
                                 );
-                                let review_fut = self.execute_fresh_review(
+                                let mut review_fut = Box::pin(self.execute_fresh_review(
                                     run,
                                     base,
                                     head,
@@ -6459,9 +6489,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     Some(&mut active_review_sessions),
                                     Some(&mut review_workspace_slot),
                                     review_cancel.clone(),
-                                );
+                                ));
                                 tokio::pin!(verify_fut);
-                                tokio::pin!(review_fut);
 
                                 let mut verify_res: Option<Result<VerificationOutcome>> = None;
                                 let mut review_res: Option<Result<FreshReviewOutcome>> = None;
@@ -7056,7 +7085,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 None,
                             )
                             .await;
-                            let detail_val = serde_json::to_value(&rp)?;
+                            let detail_json = serde_json::to_string(&rp)?;
                             let _ = self
                                 .db
                                 .record_round(RecordRoundRequest {
@@ -7068,7 +7097,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     started: rp_started,
                                     finished: Some(rp_finished),
                                     outcome: Some("pass".to_owned()),
-                                    detail: Some(serde_json::to_string(&detail_val)?),
+                                    detail: Some(detail_json),
                                     reviewer_provider: None,
                                 })
                                 .await;
@@ -7160,7 +7189,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                  (this verifier backend does not support static bootstrap validation)."
                             );
                         };
-                        let Some(bv) = ev.bootstrap_verify.clone() else {
+                        let Some(ref bv) = ev.bootstrap_verify else {
                             bail!(
                                 "Verifier did not return validated bootstrap-verify evidence \
                                  (this verifier backend does not support static bootstrap validation)."
@@ -7181,7 +7210,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         if verifier_result.is_none() {
                             verifier_result = Some((generation, serde_json::to_string(&ev)?));
                         }
-                        let detail_val = serde_json::to_value(&bv)?;
+                        let detail_json = serde_json::to_string(bv)?;
                         let _ = self
                             .db
                             .record_round(RecordRoundRequest {
@@ -7193,7 +7222,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 started: bv_started,
                                 finished: Some(bv_finished),
                                 outcome: Some("pass".to_owned()),
-                                detail: Some(serde_json::to_string(&detail_val)?),
+                                detail: Some(detail_json),
                                 reviewer_provider: None,
                             })
                             .await;
@@ -7436,7 +7465,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .await
             .ok()
             .flatten();
-        let target = self.config.load_registry().targets.remove(&run.target_id);
+        let target = self
+            .config
+            .load_registry()
+            .targets
+            .get(&run.target_id)
+            .cloned();
         let exact_review = target.as_ref().is_some_and(|profile| {
             profile.uses_git_queue()
                 || (profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
@@ -7624,12 +7658,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .policy
             .mode_for_role(&plan.reviewer.provider, "review")?;
         let remote_ref_note = if let Some(ref branch) = run.published_branch {
-            let repo_name = self
-                .config
-                .load_registry()
-                .targets
-                .get(&run.target_id)
-                .map(|p| p.repository.clone())
+            let repo_name = plan
+                .target
+                .as_ref()
+                .map(|p| p.repository.as_str())
                 .unwrap_or_default();
             let pr_note = run
                 .pr_url
@@ -7752,17 +7784,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             provider: plan.reviewer.provider.clone(),
             model: plan.reviewer.model.clone(),
         }];
-        units.push(crate::fanout::FanoutUnit::new(
-            0,
-            "review",
-            ReviewFanoutUnitInput::Primary {
-                request: request.clone(),
-                repo: repo.to_path_buf(),
-                head: head.to_owned(),
-            },
-        ));
-
-        if let Some((ref actor, level)) = plan.second {
+        let second_unit = if let Some((ref actor, level)) = plan.second {
             self.db
                 .remember_models(vec![(actor.provider.clone(), actor.model.clone())])
                 .await?;
@@ -7779,6 +7801,21 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 model: actor.model.clone(),
                 ..request.clone()
             };
+            Some((second_request, second_session, actor.clone(), level))
+        } else {
+            None
+        };
+        units.push(crate::fanout::FanoutUnit::new(
+            0,
+            "review",
+            ReviewFanoutUnitInput::Primary {
+                request,
+                repo: repo.to_path_buf(),
+                head: head.to_owned(),
+            },
+        ));
+
+        if let Some((second_request, second_session, actor, level)) = second_unit {
             let second_active = ActiveReviewSession {
                 session: second_session,
                 role: "second-review".to_owned(),
@@ -7795,7 +7832,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 "second-review",
                 ReviewFanoutUnitInput::Second {
                     request: second_request,
-                    actor: actor.clone(),
+                    actor,
                     level,
                 },
             ));
@@ -8420,18 +8457,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .ok(),
                 None => None,
             };
-            let eff_rating = parsed
-                .efficiency
-                .as_ref()
-                .map(|e| e.rating.as_str().to_owned());
-            let eff_suggestions_count = parsed
-                .efficiency
-                .as_ref()
-                .map_or(0, |e| e.suggestions.len() as u64);
-            let reviewer_usage_req = {
+            if telemetry.is_some() || parsed.efficiency.is_some() {
+                let eff_rating = parsed
+                    .efficiency
+                    .as_ref()
+                    .map(|e| e.rating.as_str().to_owned());
+                let eff_suggestions_count = parsed
+                    .efficiency
+                    .as_ref()
+                    .map_or(0, |e| e.suggestions.len() as u64);
                 let u = telemetry.as_ref().and_then(|(u, _)| u.as_ref());
                 let churn = telemetry.as_ref().map(|(_, c)| c);
-                RecordSessionUsageRequest {
+                let reviewer_usage_req = RecordSessionUsageRequest {
                     id: Some(format!(
                         "{}:{}:review:{review_session}",
                         run.id, run.attempt
@@ -8458,14 +8495,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     efficiency_rating: eff_rating,
                     efficiency_suggestions: eff_suggestions_count,
                     created_at: Some(finished_stamp.clone()),
-                }
-            };
-            if telemetry.is_some() || parsed.efficiency.is_some() {
-                if let Err(err) = self
-                    .db
-                    .record_session_usage(reviewer_usage_req.clone())
-                    .await
-                {
+                };
+                if let Err(err) = self.db.record_session_usage(reviewer_usage_req).await {
                     tracing::warn!(
                         run_id = %run.id,
                         %err,
@@ -10234,8 +10265,10 @@ pub fn format_review_pr_comment(head: &str, detail_json: Option<&str>) -> String
     let parsed: Option<Value> = detail_json.and_then(|s| serde_json::from_str(s).ok());
     let detail_obj = parsed.as_ref().and_then(Value::as_object);
 
-    let original = detail_json.and_then(crate::pairing::original_assignment);
-    let effective = original.as_ref().and_then(Value::as_object);
+    let original = parsed
+        .as_ref()
+        .and_then(crate::pairing::original_assignment_from_value);
+    let effective = original.as_deref().and_then(Value::as_object);
 
     let reviewer_provider = effective
         .and_then(|m| m.get("reviewer"))
@@ -11400,5 +11433,41 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(prompt.contains("derive the required behavior and edge cases independently"));
         assert!(prompt.contains("before adopting the diff's framing"));
         assert!(prompt.contains("Handle empty input safely."));
+    }
+
+    #[test]
+    fn verifier_stage_inputs_digest_matches_canonical_json_value_hash() {
+        let spec = json!({
+            "z_key": 1,
+            "a_key": ["x", "y"],
+            "nested": { "b": true, "a": null }
+        });
+        for stage_spec in [None, Some(&spec)] {
+            let expected_payload = json!({
+                "v": 1,
+                "base": "1111",
+                "head": "2222",
+                "tree": "3333",
+                "stage_hash": "4444",
+                "phase": "verification",
+                "stage_name": "test",
+                "stage_spec": stage_spec,
+                "extra": "sandbox_template=rust@sha256:abc",
+            });
+            let mut hasher = Sha256::new();
+            hasher.update(expected_payload.to_string().as_bytes());
+            let expected = hex::encode(hasher.finalize());
+            let actual = verifier_stage_inputs_digest(
+                "1111",
+                "2222",
+                "3333",
+                "4444",
+                "verification",
+                "test",
+                stage_spec,
+                "sandbox_template=rust@sha256:abc",
+            );
+            assert_eq!(actual, expected);
+        }
     }
 }

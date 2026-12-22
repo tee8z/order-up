@@ -79,7 +79,7 @@ struct FreshReviewDetail {
 fn valid_review(detail: &Value, coder: &str, allow_carried: bool) -> Result<()> {
     if detail.get("carried_review_from_head").is_some() {
         let carried: CarriedReviewDetail =
-            serde_json::from_value(detail.clone()).context("Invalid carried review detail")?;
+            CarriedReviewDetail::deserialize(detail).context("Invalid carried review detail")?;
         let _ = carried.carried_review_from_head;
         ensure!(
             allow_carried,
@@ -93,7 +93,7 @@ fn valid_review(detail: &Value, coder: &str, allow_carried: bool) -> Result<()> 
         return valid_review(&prior, coder, false);
     }
     let fresh: FreshReviewDetail =
-        serde_json::from_value(detail.clone()).context("Missing review_session")?;
+        FreshReviewDetail::deserialize(detail).context("Missing review_session")?;
     let session = Uuid::parse_str(&fresh.review_session)?;
     ensure!(
         fresh.role.as_deref() == Some("review")
@@ -475,7 +475,12 @@ async fn enroll_pr_with_bounds(
 
 impl Controller {
     pub(super) fn git_target(&self, target: &str) -> Option<TargetProfile> {
-        self.deps.config.load_registry().targets.remove(target)
+        self.deps
+            .config
+            .load_registry()
+            .targets
+            .get(target)
+            .cloned()
     }
 
     async fn exact_proof(
@@ -563,7 +568,7 @@ impl Controller {
             .context("Missing agent approver")?;
         let policy = self.deps.config.load_agent_policy();
         ensure!(
-            policy.enrolled_providers().contains(&definition.provider)
+            policy.is_enrolled(&definition.provider)
                 && policy.is_valid_model_choice(&definition.provider, &definition.model)
                 && policy
                     .providers
@@ -577,7 +582,7 @@ impl Controller {
             .context("Missing agent policy directory")?
             .join(&definition.schema);
         ensure!(schema_path.is_file(), "Missing approval schema");
-        let repo = self.pipeline_context().run_work_dir(&run.id, run.attempt);
+        let repo = crate::pipeline::run_work_dir(&self.deps.config.state, &run.id, run.attempt);
         ensure!(
             self.deps.git.rev_parse(&repo, "HEAD").await? == head
                 && self.deps.git.status_porcelain(&repo).await?.is_empty(),
@@ -700,7 +705,7 @@ impl Controller {
         if !profile.uses_git_queue() {
             return self.enroll_pr(run, &profile, request).await;
         }
-        let repo = self.pipeline_context().run_work_dir(&run.id, run.attempt);
+        let repo = crate::pipeline::run_work_dir(&self.deps.config.state, &run.id, run.attempt);
         let key = format!("git-publication:{}:{}:{head}", run.id, run.attempt);
         let publication: Option<GitPublicationState> = self
             .deps

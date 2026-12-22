@@ -15,9 +15,10 @@
 //!   (`prefer_provider`, `disable_provider`, `release_coder_slot`, `retry_run`)
 //!   under strict safety invariants, cooldowns, and hourly caps.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -286,7 +287,9 @@ impl BuilderWatcherState {
         // Keep last 100 filed fingerprints to bound setting size.
         if self.filed_fingerprints.len() > 100 {
             let mut entries: Vec<(String, FiledIssueRecord)> =
-                self.filed_fingerprints.clone().into_iter().collect();
+                std::mem::take(&mut self.filed_fingerprints)
+                    .into_iter()
+                    .collect();
             entries.sort_by(|a, b| b.1.filed_at.cmp(&a.1.filed_at));
             entries.truncate(100);
             self.filed_fingerprints = entries.into_iter().collect();
@@ -617,6 +620,40 @@ pub fn collect_diagnostic_snapshot(
     pool_dir: Option<&Path>,
     history_dir: Option<&Path>,
 ) -> BuilderDiagnosticSnapshot {
+    let gate_history = read_gate_history_diag(history_dir, now.unix_timestamp() as f64);
+    collect_diagnostic_snapshot_with_history(
+        now,
+        state_dir,
+        min_free_disk_bytes,
+        execution_hold,
+        runs,
+        pending_slots,
+        land_entries,
+        policy,
+        prefs,
+        live_providers,
+        provider_cooldowns,
+        pool_dir,
+        gate_history,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_diagnostic_snapshot_with_history(
+    now: OffsetDateTime,
+    state_dir: &Path,
+    min_free_disk_bytes: u64,
+    execution_hold: bool,
+    runs: &[RunRow],
+    pending_slots: &[PendingCoderCleanupRow],
+    land_entries: &[LandQueueEntry],
+    policy: &AgentPolicy,
+    prefs: &AgentPreferences,
+    live_providers: &[ProviderInfo],
+    provider_cooldowns: &BTreeMap<String, String>,
+    pool_dir: Option<&Path>,
+    gate_history: GateHistoryDiag,
+) -> BuilderDiagnosticSnapshot {
     let now_unix = now.unix_timestamp() as f64;
     let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut recent_completions_45m = 0usize;
@@ -625,7 +662,11 @@ pub fn collect_diagnostic_snapshot(
     let mut recent_attention_runs = Vec::new();
 
     for run in runs {
-        *stage_counts.entry(run.stage.clone()).or_insert(0) += 1;
+        if let Some(count) = stage_counts.get_mut(&run.stage) {
+            *count += 1;
+        } else {
+            stage_counts.insert(run.stage.clone(), 1);
+        }
         let updated_age_mins = parse_rfc3339(&run.updated)
             .map(|t| ((now - t).as_seconds_f64() / 60.0).max(0.0))
             .unwrap_or(0.0);
@@ -742,24 +783,17 @@ pub fn collect_diagnostic_snapshot(
             cooldown_reason,
         });
     }
-    let active_coder_provider = policy
+    let selected_coder = policy
         .select_coder(prefs, &available_set, &cooldown_set)
-        .ok()
-        .map(|a| a.provider);
-    let active_reviewer_provider = active_coder_provider
-        .as_deref()
-        .and_then(|_| {
-            policy
-                .select_coder(prefs, &available_set, &cooldown_set)
-                .ok()
-        })
-        .and_then(|coder| {
-            let fam = policy.model_family_for(&coder.provider, &coder.model);
-            policy
-                .select_reviewer(prefs, &available_set, &cooldown_set, &coder, fam.as_deref())
-                .ok()
-                .map(|(rev, _)| rev.provider)
-        });
+        .ok();
+    let active_reviewer_provider = selected_coder.as_ref().and_then(|coder| {
+        let fam = policy.model_family_for(&coder.provider, &coder.model);
+        policy
+            .select_reviewer(prefs, &available_set, &cooldown_set, coder, fam.as_deref())
+            .ok()
+            .map(|(rev, _)| rev.provider)
+    });
+    let active_coder_provider = selected_coder.map(|a| a.provider);
 
     // Land queue summary: `land_queue_issues` tracks only active items stuck >= 45m
     // (driving the `land_queue_stalled` tripwire). Completed `Dequeued` entries are
@@ -810,7 +844,6 @@ pub fn collect_diagnostic_snapshot(
     recent_land_queue_dequeues.truncate(6);
 
     let gate_pool = read_gate_pool_diag(pool_dir, now_unix);
-    let gate_history = read_gate_history_diag(history_dir, now_unix);
     let disk_free_gb =
         free_disk_bytes(state_dir).map(|b| round1(b as f64 / (1024.0 * 1024.0 * 1024.0)));
     let (mem_available_gb, mem_total_gb) = read_linux_meminfo_gb();
@@ -1278,30 +1311,34 @@ pub fn build_watcher_prompt(
 }
 
 pub fn parse_watcher_verdict(raw: &Value) -> Result<WatcherVerdict> {
-    let candidate = if raw.get("status").is_some() && raw.get("summary").is_some() {
-        raw.clone()
+    let mut verdict: WatcherVerdict = if raw.get("status").is_some() && raw.get("summary").is_some()
+    {
+        WatcherVerdict::deserialize(raw)
+            .map_err(|e| anyhow!("invalid watcher verdict schema: {e}"))?
     } else if let Some(inner) = raw
         .get("structuredOutput")
         .or_else(|| raw.get("output"))
         .or_else(|| raw.get("result"))
     {
         if let Some(s) = inner.as_str() {
-            serde_json::from_str::<Value>(s.trim())
-                .map_err(|e| anyhow!("invalid wrapped watcher JSON string: {e}"))?
+            let parsed = serde_json::from_str::<Value>(s.trim())
+                .map_err(|e| anyhow!("invalid wrapped watcher JSON string: {e}"))?;
+            serde_json::from_value(parsed)
+                .map_err(|e| anyhow!("invalid watcher verdict schema: {e}"))?
         } else {
-            inner.clone()
+            WatcherVerdict::deserialize(inner)
+                .map_err(|e| anyhow!("invalid watcher verdict schema: {e}"))?
         }
     } else if let Some(s) = raw.as_str() {
-        serde_json::from_str::<Value>(s.trim())
-            .map_err(|e| anyhow!("invalid watcher JSON string: {e}"))?
+        let parsed = serde_json::from_str::<Value>(s.trim())
+            .map_err(|e| anyhow!("invalid watcher JSON string: {e}"))?;
+        serde_json::from_value(parsed)
+            .map_err(|e| anyhow!("invalid watcher verdict schema: {e}"))?
     } else {
         return Err(anyhow!(
             "watcher response missing structured verdict fields"
         ));
     };
-
-    let mut verdict: WatcherVerdict = serde_json::from_value(candidate)
-        .map_err(|e| anyhow!("invalid watcher verdict schema: {e}"))?;
     if !matches!(verdict.status.as_str(), "healthy" | "degraded" | "blocked") {
         return Err(anyhow!("unexpected watcher status: {}", verdict.status));
     }
@@ -1766,33 +1803,29 @@ pub async fn record_escalations(
 
     let now_stamp = format_rfc3339(now);
     let mut raised = Vec::new();
+    let day_ago = now - Duration::hours(24);
+    let mut existing_fingerprints: BTreeSet<String> = BTreeSet::new();
+    let mut existing_pr_keys: BTreeSet<(String, u64)> = BTreeSet::new();
+    for e in &state.active_escalations {
+        let is_active_or_recent = !e.dismissed
+            || e.dismissed_at
+                .as_deref()
+                .and_then(parse_rfc3339)
+                .is_some_and(|t| t >= day_ago);
+        if is_active_or_recent {
+            existing_fingerprints.insert(e.fingerprint.clone());
+            existing_pr_keys.extend(extract_pr_keys(&e.fingerprint, &e.title, &e.reason));
+        }
+    }
 
     for item in escalations {
         let fp = normalize_fingerprint(&item.fingerprint);
         let candidate_pr_keys = extract_pr_keys(&fp, &item.title, &item.reason);
         // Deduplicate against already open escalation OR one dismissed within the last 24h
         // (matching exact fingerprint OR overlapping `(repo, pr_number)` reference).
-        let day_ago = now - Duration::hours(24);
-        if state.active_escalations.iter().any(|e| {
-            let is_active_or_recent = !e.dismissed
-                || e.dismissed_at
-                    .as_deref()
-                    .and_then(parse_rfc3339)
-                    .is_some_and(|t| t >= day_ago);
-            if !is_active_or_recent {
-                return false;
-            }
-            if e.fingerprint == fp {
-                return true;
-            }
-            if !candidate_pr_keys.is_empty() {
-                let existing_keys = extract_pr_keys(&e.fingerprint, &e.title, &e.reason);
-                if !existing_keys.is_disjoint(&candidate_pr_keys) {
-                    return true;
-                }
-            }
-            false
-        }) {
+        if existing_fingerprints.contains(&fp)
+            || (!candidate_pr_keys.is_empty() && !existing_pr_keys.is_disjoint(&candidate_pr_keys))
+        {
             continue;
         }
 
@@ -1850,6 +1883,10 @@ pub async fn record_escalations(
         }
 
         let esc_id = format!("esc:{fp}");
+        let stored_reason = format!("{reason} — Next: {recommended}");
+        existing_fingerprints.insert(fp.clone());
+        existing_pr_keys.extend(candidate_pr_keys);
+        existing_pr_keys.extend(extract_pr_keys(&fp, &title, &stored_reason));
         // Replace any previously dismissed entry with the same fingerprint.
         state.active_escalations.retain(|e| e.fingerprint != fp);
         state.active_escalations.insert(
@@ -1858,7 +1895,7 @@ pub async fn record_escalations(
                 id: esc_id.clone(),
                 fingerprint: fp.clone(),
                 title: title.clone(),
-                reason: format!("{reason} — Next: {recommended}"),
+                reason: stored_reason,
                 recommended_action: recommended,
                 severity: item.severity.clone(),
                 issue_ref: issue_ref.clone(),
@@ -2298,7 +2335,134 @@ fn read_gate_pool_diag(pool_dir: Option<&Path>, now_unix: f64) -> GatePoolDiag {
     diag
 }
 
-fn read_gate_history_diag(history_dir: Option<&Path>, now_unix: f64) -> GateHistoryDiag {
+const MAX_GATE_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GATE_HISTORY_LINE_BYTES: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+struct GateHistoryEvent<'a> {
+    at: f64,
+    #[serde(borrow)]
+    event: Cow<'a, str>,
+    #[serde(borrow)]
+    owner: Cow<'a, str>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    paseo_agent: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
+    #[serde(default)]
+    exit: Option<i64>,
+}
+
+/// Fast zero-DOM JSON line decoder with tolerant `Value` fallback so lines with
+/// duplicate JSON keys or non-integer `exit` values retain exact base-branch
+/// last-key and partial-field semantics.
+fn parse_gate_history_event(line: &str) -> Option<GateHistoryEvent<'_>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    if let Ok(ev) = serde_json::from_str::<GateHistoryEvent<'_>>(trimmed) {
+        return Some(ev);
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let at = val.get("at").and_then(Value::as_f64)?;
+    let event = val.get("event").and_then(Value::as_str)?.to_owned();
+    let owner = val.get("owner").and_then(Value::as_str)?.to_owned();
+    Some(GateHistoryEvent {
+        at,
+        event: Cow::Owned(event),
+        owner: Cow::Owned(owner),
+        project: val
+            .get("project")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        paseo_agent: val
+            .get("paseo_agent")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        lane: val
+            .get("lane")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        exit: val.get("exit").and_then(Value::as_i64),
+    })
+}
+
+/// Opens a regular history file without following symlinks or blocking on FIFOs
+/// and verifies on the opened descriptor that it is within `max_bytes`.
+fn open_bounded_gate_history_file(path: &Path, max_bytes: u64) -> Option<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    Some(file)
+}
+
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_bounded_history_line(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    max_line_bytes: usize,
+    total_bytes: &mut u64,
+    max_file_bytes: u64,
+) -> std::io::Result<BoundedLine> {
+    out.clear();
+    let mut exceeded = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(if out.is_empty() && !exceeded {
+                BoundedLine::Eof
+            } else if exceeded {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let (take_len, found_nl) = match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (buf.len(), false),
+        };
+        *total_bytes = total_bytes.saturating_add(take_len as u64);
+        if *total_bytes > max_file_bytes {
+            reader.consume(take_len);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "gate history file exceeded byte budget",
+            ));
+        }
+        if !exceeded {
+            if out.len() + take_len > max_line_bytes {
+                exceeded = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(&buf[..take_len]);
+            }
+        }
+        reader.consume(take_len);
+        if found_nl {
+            return Ok(if exceeded {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line
+            });
+        }
+    }
+}
+
+pub(crate) fn read_gate_history_diag(history_dir: Option<&Path>, now_unix: f64) -> GateHistoryDiag {
     let mut diag = GateHistoryDiag {
         window_hours: 4,
         ..Default::default()
@@ -2328,48 +2492,47 @@ fn read_gate_history_diag(history_dir: Option<&Path>, now_unix: f64) -> GateHist
     let cutoff = now_unix - HISTORY_LOOKBACK_SECS;
     let mut owners: BTreeMap<String, OwnerMeta> = BTreeMap::new();
     let mut agent_outcomes: BTreeMap<String, Vec<(f64, bool, Option<String>)>> = BTreeMap::new();
+    let mut line_buf: Vec<u8> = Vec::new();
 
     for path in recent_files.into_iter().rev() {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(file) = open_bounded_gate_history_file(&path, MAX_GATE_HISTORY_FILE_BYTES) else {
             continue;
         };
-        for line in content.lines() {
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
+        let mut reader = BufReader::new(file.take(MAX_GATE_HISTORY_FILE_BYTES + 1));
+        let mut total_bytes: u64 = 0;
+        loop {
+            match read_bounded_history_line(
+                &mut reader,
+                &mut line_buf,
+                MAX_GATE_HISTORY_LINE_BYTES,
+                &mut total_bytes,
+                MAX_GATE_HISTORY_FILE_BYTES,
+            ) {
+                Ok(BoundedLine::Eof) | Err(_) => break,
+                Ok(BoundedLine::TooLong) => continue,
+                Ok(BoundedLine::Line) => {}
+            }
+            let Ok(line) = std::str::from_utf8(&line_buf) else {
                 continue;
             };
-            let Some(at) = val.get("at").and_then(Value::as_f64) else {
+            let Some(ev) = parse_gate_history_event(line) else {
                 continue;
             };
-            let Some(event) = val.get("event").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(owner) = val.get("owner").and_then(Value::as_str) else {
-                continue;
-            };
-            match event {
+            match ev.event.as_ref() {
                 "queued" => {
                     owners.insert(
-                        owner.to_owned(),
+                        ev.owner.into_owned(),
                         OwnerMeta {
-                            project: val
-                                .get("project")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            agent: val
-                                .get("paseo_agent")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            queued_at: at,
-                            lane: val
-                                .get("lane")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
+                            project: ev.project,
+                            agent: ev.paseo_agent,
+                            queued_at: ev.at,
+                            lane: ev.lane,
                         },
                     );
                 }
-                "admitted" if at >= cutoff => {
-                    if let Some(meta) = owners.get(owner) {
-                        let wait_mins = ((at - meta.queued_at) / 60.0).max(0.0);
+                "admitted" if ev.at >= cutoff => {
+                    if let Some(meta) = owners.get(ev.owner.as_ref()) {
+                        let wait_mins = ((ev.at - meta.queued_at) / 60.0).max(0.0);
                         if meta.lane.as_deref() == Some("background") {
                             if wait_mins > diag.background_max_wait_minutes {
                                 diag.background_max_wait_minutes = round1(wait_mins);
@@ -2382,32 +2545,43 @@ fn read_gate_history_diag(history_dir: Option<&Path>, now_unix: f64) -> GateHist
                         }
                     }
                 }
-                "finished" | "error" if at >= cutoff => {
-                    let exit = val.get("exit").and_then(Value::as_i64);
-                    let is_error = event == "error";
-                    let is_fail = is_error || exit.is_some_and(|c| c != 0);
-                    let meta = owners.get(owner);
+                "finished" | "error" if ev.at < cutoff => {
+                    owners.remove(ev.owner.as_ref());
+                }
+                "finished" | "error" => {
+                    let is_error = ev.event.as_ref() == "error";
+                    let is_fail = is_error || ev.exit.is_some_and(|c| c != 0);
+                    let meta = owners.remove(ev.owner.as_ref());
                     if is_fail {
                         diag.failed += 1;
                         if is_error {
                             diag.errors += 1;
                         }
-                        if exit == Some(124) {
+                        if ev.exit == Some(124) {
                             diag.timeout_124 += 1;
                         }
                         let proj = meta
-                            .and_then(|m| m.project.clone())
-                            .unwrap_or_else(|| "unknown".to_owned());
-                        *diag.failures_by_project.entry(proj).or_insert(0) += 1;
+                            .as_ref()
+                            .and_then(|m| m.project.as_deref())
+                            .unwrap_or("unknown");
+                        if let Some(count) = diag.failures_by_project.get_mut(proj) {
+                            *count += 1;
+                        } else {
+                            diag.failures_by_project.insert(proj.to_owned(), 1);
+                        }
                     } else {
                         diag.completed += 1;
                     }
-                    if let Some(agent) = meta.and_then(|m| m.agent.as_deref()) {
-                        agent_outcomes.entry(agent.to_owned()).or_default().push((
-                            at,
-                            is_fail,
-                            meta.and_then(|m| m.project.clone()),
-                        ));
+                    if let Some(OwnerMeta {
+                        agent: Some(agent),
+                        project,
+                        ..
+                    }) = meta
+                    {
+                        agent_outcomes
+                            .entry(agent)
+                            .or_default()
+                            .push((ev.at, is_fail, project));
                     }
                 }
                 _ => {}
@@ -3739,5 +3913,56 @@ mod tests {
         assert_eq!(provider, "kitchen-claude");
         assert_eq!(model, "claude-haiku-5");
         assert_eq!(mode, "plan");
+    }
+
+    #[test]
+    fn gate_history_reader_tolerates_string_exit_duplicate_keys_and_skips_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_750_000_000.0;
+        let jsonl = format!(
+            concat!(
+                r#"{{"at":{t0},"event":"queued","owner":"u1","project":"acme/one","lane":"normal"}}"#,
+                "\n",
+                r#"{{"at":{t1},"event":"error","owner":"u1","exit":"not-an-int"}}"#,
+                "\n",
+                r#"{{"at":{t0},"event":"queued","owner":"u2","project":"acme/old","project":"acme/two"}}"#,
+                "\n",
+                r#"{{"at":{t1},"event":"finished","owner":"u2","exit":0,"exit":124}}"#,
+                "\n"
+            ),
+            t0 = now - 60.0,
+            t1 = now - 10.0,
+        );
+        std::fs::write(dir.path().join("2026-12-21.jsonl"), jsonl).unwrap();
+
+        // Symlink and FIFO as older/newer entries must be skipped without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = dir.path().join("2026-12-22.jsonl");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        }
+
+        let diag = read_gate_history_diag(Some(dir.path()), now);
+        assert_eq!(diag.errors, 1);
+        assert_eq!(diag.failed, 2);
+        assert_eq!(diag.timeout_124, 1);
+        assert_eq!(diag.failures_by_project.get("acme/one"), Some(&1));
+        assert_eq!(diag.failures_by_project.get("acme/two"), Some(&1));
+
+        // Replacing the FIFO with a symlink to the real file must also be skipped
+        // via O_NOFOLLOW (preventing double-counting).
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("2026-12-22.jsonl");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("2026-12-21.jsonl"), &link).unwrap();
+            let diag_with_link = read_gate_history_diag(Some(dir.path()), now);
+            assert_eq!(diag_with_link.errors, 1);
+            assert_eq!(diag_with_link.failed, 2);
+            assert_eq!(diag_with_link.timeout_124, 1);
+        }
     }
 }

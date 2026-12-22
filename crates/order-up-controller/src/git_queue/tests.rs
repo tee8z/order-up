@@ -197,13 +197,13 @@ impl Fixture {
             ..Default::default()
         });
         let deps = LandQueueDeps {
-            config,
+            config: Arc::new(config),
             db: Arc::new(db),
             github: Arc::new(GhCliClient::new(runner.clone()).with_binary("no-forge")),
             verifier: verifier.clone(),
             git: GitOps::new(runner.clone()).without_gh_credential_helper(),
             runner,
-            inputs_dir: root.join("inputs"),
+            inputs_dir: Arc::from(root.join("inputs")),
             enforce_signing: true,
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
         };
@@ -281,11 +281,12 @@ async fn reservation_before_verification_and_hold_before_push_preserve_intent() 
 
     // The outer controller already admitted the tick. A missing configured
     // helper must still close admission when this target's turn arrives.
-    f.deps.config.builder_slot_helper = Some(f.deps.config.state.join("missing-builder-slot"));
+    let missing_helper = f.deps.config.state.join("missing-builder-slot");
+    Arc::make_mut(&mut f.deps.config).builder_slot_helper = Some(missing_helper);
     assert_eq!(f.advance(State::Verifying).await, verifying);
     assert!(f.verifier.calls.lock().unwrap().is_empty());
 
-    f.deps.config.builder_slot_helper = None;
+    Arc::make_mut(&mut f.deps.config).builder_slot_helper = None;
     let landing = f.advance(State::Landing).await;
     f.deps
         .db
@@ -385,7 +386,7 @@ async fn revoking_the_last_target_prevents_resuming_a_verified_push() {
     f.advance(State::Building).await;
     f.advance(State::Verifying).await;
     f.advance(State::Landing).await;
-    let mut registry = f.deps.config.load_registry();
+    let mut registry = (*f.deps.config.load_registry()).clone();
     registry.targets.remove("demo");
     revoke_disabled(&f.deps, &registry).await.unwrap();
     // The next tick reads the original enabled policy from disk.
@@ -467,7 +468,7 @@ async fn signing_conflicts_verification_and_cancellation_stop_before_push() {
         let entry = f.advance(State::Building).await;
         match failure {
             "key" => {
-                f.deps.config.signing_key = None;
+                Arc::make_mut(&mut f.deps.config).signing_key = None;
                 assert!(f
                     .advance(State::NeedsYou)
                     .await
@@ -584,9 +585,13 @@ impl CommandRunner for Session {
 async fn remote_session_signs_and_pushes_only_verified_sha_and_controller_checks_result() {
     for mismatch in [false, true] {
         let mut f = Fixture::new(false).await;
-        let key = f.deps.config.signing_key.take().unwrap();
-        f.deps.config.signing_key = Some(key.with_extension("pub"));
-        f.deps.config.runtime = RuntimeMode::Remote;
+        let key = {
+            let cfg = Arc::make_mut(&mut f.deps.config);
+            let key = cfg.signing_key.take().unwrap();
+            cfg.signing_key = Some(key.with_extension("pub"));
+            cfg.runtime = RuntimeMode::Remote;
+            key
+        };
         let session = Arc::new(Session {
             key,
             mismatch,
@@ -799,8 +804,7 @@ async fn fast_forward_pr() -> (Fixture, i64, Arc<ReadOnlyForge>) {
     let mut f = Fixture::new(false).await;
     std::fs::write(f.deps.config.projects_file.as_ref().unwrap(),
         "version=2\n[targets.demo]\nname='Demo'\nproject='DEMO'\nrepository='example/demo'\nbranch='main'\ndeployment='none'\nland='fast-forward'\n").unwrap();
-    f.deps
-        .config
+    Arc::make_mut(&mut f.deps.config)
         .repositories
         .insert("demo".into(), f.bare.to_str().unwrap().into());
     let forge = Arc::new(ReadOnlyForge {
@@ -1003,7 +1007,7 @@ impl Fixture {
 #[tokio::test]
 async fn git_queue_batches_multiple_signed_branches_in_one_verification_pass() {
     let mut f = Fixture::new(false).await;
-    f.deps.config.land_batch_size = 4;
+    Arc::make_mut(&mut f.deps.config).land_batch_size = 4;
     let (_id2, _) = f.enqueue_branch("topic-2", "file2.txt", "two", 44).await;
     let (_id3, _) = f.enqueue_branch("topic-3", "file3.txt", "three", 45).await;
 
@@ -1079,7 +1083,7 @@ impl Verifier for FailOnFileVerifier {
 #[tokio::test]
 async fn git_queue_bisects_failing_batch_isolates_culprit_and_lands_good_branches() {
     let mut f = Fixture::new(false).await;
-    f.deps.config.land_batch_size = 4;
+    Arc::make_mut(&mut f.deps.config).land_batch_size = 4;
     let (bad_id, _) = f.enqueue_branch("topic-bad", "bad.txt", "broken", 44).await;
     let (good_id, _) = f.enqueue_branch("topic-good", "good.txt", "ok", 45).await;
 

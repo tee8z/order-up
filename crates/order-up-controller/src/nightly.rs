@@ -6,7 +6,7 @@
 //! and pass/fail state atomically in SQLite `settings["nightly_sweep_state"]`,
 //! and records per-phase duration telemetry (`0014_compatible_phase_telemetry`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,12 +36,12 @@ use crate::stages::plan_from_repo_with_fallback;
 /// Dependencies needed to execute scheduled / pre-release branch-head stages.
 #[derive(Clone)]
 pub struct NightlyRunnerDeps {
-    pub config: ControllerConfig,
+    pub config: Arc<ControllerConfig>,
     pub db: Arc<OrderUpWriteDb>,
     pub verifier: Arc<dyn Verifier>,
     pub git: GitOps,
     pub runner: Arc<dyn CommandRunner>,
-    pub inputs_dir: PathBuf,
+    pub inputs_dir: Arc<Path>,
 }
 
 struct WorkDirGuard(PathBuf);
@@ -801,12 +801,12 @@ only_tiers = ["scheduled"]
 
         let verifier = Arc::new(StubVerifier::new(StubMode::Error));
         let deps = NightlyRunnerDeps {
-            config: cfg,
+            config: Arc::new(cfg),
             db: Arc::new(db),
             verifier: verifier.clone(),
             git: GitOps::new(Arc::new(TokioCommandRunner)),
             runner: Arc::new(TokioCommandRunner),
-            inputs_dir: inputs_dir.clone(),
+            inputs_dir: Arc::from(inputs_dir.as_path()),
         };
         let registry = ProjectRegistry::from_toml_str(
             r#"version = 2

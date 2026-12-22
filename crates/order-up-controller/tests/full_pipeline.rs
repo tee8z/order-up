@@ -2243,7 +2243,7 @@ apps = ["demo"]
     let channel = Arc::new(CapturingChannel::new());
 
     let deps = ControllerDeps {
-        config,
+        config: Arc::new(config),
         db: db.clone(),
         tracker: tracker.clone(),
         github: github.clone(),
@@ -2256,7 +2256,7 @@ apps = ["demo"]
         git,
         runner,
         channels: vec![channel.clone()],
-        inputs_dir,
+        inputs_dir: Arc::from(inputs_dir),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -6297,7 +6297,7 @@ deployment = "Manual."
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let git = GitOps::new(runner.clone());
     let controller = Arc::new(Controller::new(ControllerDeps {
-        config,
+        config: Arc::new(config),
         db: db.clone(),
         tracker: Arc::new(MockTracker::new(issue)),
         github: github.clone(),
@@ -6306,7 +6306,7 @@ deployment = "Manual."
         git,
         runner,
         channels: vec![Arc::new(CapturingChannel::new())],
-        inputs_dir,
+        inputs_dir: Arc::from(inputs_dir),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -6598,7 +6598,7 @@ deployment = "Manual."
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let git = GitOps::new(runner.clone());
     let controller = Arc::new(Controller::new(ControllerDeps {
-        config,
+        config: Arc::new(config),
         db: db.clone(),
         tracker: Arc::new(MockTracker::new(issue)),
         github: github.clone(),
@@ -6607,7 +6607,7 @@ deployment = "Manual."
         git,
         runner,
         channels: vec![Arc::new(CapturingChannel::new())],
-        inputs_dir,
+        inputs_dir: Arc::from(inputs_dir),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -7055,7 +7055,7 @@ deployment = "Manual."
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let git = GitOps::new(runner.clone());
     let controller = Arc::new(Controller::new(ControllerDeps {
-        config,
+        config: Arc::new(config),
         db: db.clone(),
         tracker: Arc::new(MockTracker::new(issue)),
         github: github.clone(),
@@ -7064,7 +7064,7 @@ deployment = "Manual."
         git,
         runner,
         channels: vec![Arc::new(CapturingChannel::new())],
-        inputs_dir,
+        inputs_dir: Arc::from(inputs_dir),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -7359,7 +7359,7 @@ deployment = "Manual."
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let git = GitOps::new(runner.clone());
     let controller = Arc::new(Controller::new(ControllerDeps {
-        config,
+        config: Arc::new(config),
         db: db.clone(),
         tracker: Arc::new(MockTracker::new(issue)),
         github: github.clone(),
@@ -7368,7 +7368,7 @@ deployment = "Manual."
         git,
         runner,
         channels: vec![Arc::new(CapturingChannel::new())],
-        inputs_dir,
+        inputs_dir: Arc::from(inputs_dir),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -8356,13 +8356,13 @@ async fn land_queue_exec_error_retry_accounting_fails_closed_when_settings_write
     h.db.mutations().fail_commit_after(2).await;
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let land_deps = order_up_controller::land_queue::LandQueueDeps {
-        config: h.controller.config().clone(),
+        config: Arc::new(h.controller.config().clone()),
         db: h.db.clone(),
         github: h.github.clone(),
         verifier: h.verifier.clone(),
         git: GitOps::new(runner.clone()),
         runner,
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
     };
@@ -8787,13 +8787,13 @@ async fn land_queue_merge_persistence_failure_does_not_dequeue_merged_pr() {
 
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let land_deps = order_up_controller::land_queue::LandQueueDeps {
-        config: h.controller.config().clone(),
+        config: Arc::new(h.controller.config().clone()),
         db: h.db.clone(),
         github: h.github.clone(),
         verifier: h.verifier.clone(),
         git: GitOps::new(runner.clone()),
         runner,
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
     };
@@ -8910,7 +8910,7 @@ review_model = "openrouter/kimi-k3-fireworks-us"
     let mut cfg = h.controller.config().clone();
     cfg.agents_policy_file = Some(agents_toml);
     let controller = Controller::new(ControllerDeps {
-        config: cfg,
+        config: Arc::new(cfg),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -8919,7 +8919,7 @@ review_model = "openrouter/kimi-k3-fireworks-us"
         git: GitOps::new(Arc::new(TokioCommandRunner::new())),
         runner: Arc::new(TokioCommandRunner::new()),
         channels: vec![h._channel.clone()],
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -9379,7 +9379,7 @@ async fn remote_runtime_initializes_without_lific_or_sudo_verifier() {
     assert!(cfg.key_file.is_none());
 
     let deps = ControllerDeps::production(cfg, db.clone()).unwrap();
-    assert_eq!(deps.inputs_dir, state_dir.join("inputs"));
+    assert_eq!(deps.inputs_dir.as_ref(), state_dir.join("inputs").as_path());
     let controller = Controller::new(deps);
     assert!(
         controller.verifier_ready().await,
@@ -10173,12 +10173,12 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_when_preflight_enforced(
 
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let controller = Controller::new(ControllerDeps {
-        config: {
+        config: Arc::new({
             let mut cfg = h.controller.config().clone();
             cfg.cluster =
                 Some(serde_json::from_value(json!({ "enforce_preflight_quota": true })).unwrap());
             cfg
-        },
+        }),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -10187,7 +10187,7 @@ async fn k8s_cluster_quota_saturation_holds_queued_runs_when_preflight_enforced(
         git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
         runner: Arc::new(TokioCommandRunner::new()),
         channels: vec![h._channel.clone()],
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -10306,7 +10306,7 @@ async fn controller_tick_persists_periodic_cluster_metrics_when_idle() {
 
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let controller = Controller::new(ControllerDeps {
-        config: h.controller.config().clone(),
+        config: Arc::new(h.controller.config().clone()),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -10315,7 +10315,7 @@ async fn controller_tick_persists_periodic_cluster_metrics_when_idle() {
         git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
         runner: Arc::new(TokioCommandRunner::new()),
         channels: vec![h._channel.clone()],
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -10359,12 +10359,12 @@ async fn k8s_cluster_snapshot_error_fails_closed_when_preflight_enforced() {
 
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let controller = Controller::new(ControllerDeps {
-        config: {
+        config: Arc::new({
             let mut cfg = h.controller.config().clone();
             cfg.cluster =
                 Some(serde_json::from_value(json!({ "enforce_preflight_quota": true })).unwrap());
             cfg
-        },
+        }),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -10373,7 +10373,7 @@ async fn k8s_cluster_snapshot_error_fails_closed_when_preflight_enforced() {
         git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
         runner: Arc::new(TokioCommandRunner::new()),
         channels: vec![h._channel.clone()],
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -10463,7 +10463,7 @@ async fn k8s_cluster_preflight_is_advisory_by_default_so_autoscaler_sees_pending
         let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
         assert!(h.controller.config().cluster.is_none());
         let controller = Controller::new(ControllerDeps {
-            config: h.controller.config().clone(),
+            config: Arc::new(h.controller.config().clone()),
             db: h.db.clone(),
             tracker: h.tracker.clone(),
             github: h.github.clone(),
@@ -10472,7 +10472,7 @@ async fn k8s_cluster_preflight_is_advisory_by_default_so_autoscaler_sees_pending
             git: GitOps::new(Arc::new(TokioCommandRunner::new())).without_gh_credential_helper(),
             runner: Arc::new(TokioCommandRunner::new()),
             channels: vec![h._channel.clone()],
-            inputs_dir: h.state_dir.join("inputs"),
+            inputs_dir: Arc::from(h.state_dir.join("inputs")),
             enforce_signing: false,
             enforce_secret_scan: false,
             rollout_owner_uid: None,
@@ -11037,7 +11037,7 @@ async fn discovery_recovers_a_committed_create_after_lost_response_lookup_failur
     assert!(discovery_proposals(&h)[0].waits.is_empty());
     // Rebuild with the same durable store and tracker, losing in-memory state.
     let controller = Controller::new(ControllerDeps {
-        config: h.controller.config().clone(),
+        config: Arc::new(h.controller.config().clone()),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -11046,7 +11046,7 @@ async fn discovery_recovers_a_committed_create_after_lost_response_lookup_failur
         git: GitOps::new(Arc::new(TokioCommandRunner::new())),
         runner: Arc::new(TokioCommandRunner::new()),
         channels: vec![h._channel.clone()],
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -14862,7 +14862,7 @@ async fn land_queue_post_merge_prune_and_periodic_sweep_integrate_with_controlle
 
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let controller = Controller::new(ControllerDeps {
-        config: cfg,
+        config: Arc::new(cfg),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -14871,7 +14871,7 @@ async fn land_queue_post_merge_prune_and_periodic_sweep_integrate_with_controlle
         git: GitOps::new(runner.clone()),
         runner,
         channels: Vec::new(),
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -15065,7 +15065,7 @@ async fn worktree_hygiene_disabled_skips_post_merge_and_sweep() {
 
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let controller = Controller::new(ControllerDeps {
-        config: cfg,
+        config: Arc::new(cfg),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -15074,7 +15074,7 @@ async fn worktree_hygiene_disabled_skips_post_merge_and_sweep() {
         git: GitOps::new(runner.clone()),
         runner,
         channels: Vec::new(),
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -15173,7 +15173,7 @@ async fn non_inline_tick_schedules_periodic_sweep_and_serve_with_lock_drains_coo
 
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let controller = Controller::new(ControllerDeps {
-        config: cfg.clone(),
+        config: Arc::new(cfg.clone()),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -15182,7 +15182,7 @@ async fn non_inline_tick_schedules_periodic_sweep_and_serve_with_lock_drains_coo
         git: GitOps::new(runner.clone()),
         runner,
         channels: Vec::new(),
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -15318,7 +15318,7 @@ async fn non_inline_tick_schedules_periodic_sweep_and_serve_with_lock_drains_coo
 
     let runner2: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let serve_controller = Controller::new(ControllerDeps {
-        config: serve_cfg,
+        config: Arc::new(serve_cfg),
         db: h.db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -15327,7 +15327,7 @@ async fn non_inline_tick_schedules_periodic_sweep_and_serve_with_lock_drains_coo
         git: GitOps::new(runner2.clone()),
         runner: runner2,
         channels: Vec::new(),
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,
@@ -17135,7 +17135,8 @@ async fn git_queue_launches_named_approver_and_binds_decision_to_head() {
         .lock()
         .unwrap()
         .contains_key(&Uuid::parse_str(proof["session"].as_str().unwrap()).unwrap()));
-    let profile = &h.controller.config().load_registry().targets["demo"];
+    let reg = h.controller.config().load_registry();
+    let profile = &reg.targets["demo"];
     assert!(request.permits(profile));
     let mut moved = request.clone();
     moved.source_head = "b".repeat(40);
@@ -20011,7 +20012,7 @@ async fn restart(h: TestHarness) -> TestHarness {
     let db = Arc::new(wdb);
     let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
     let deps = ControllerDeps {
-        config: h.controller.config().clone(),
+        config: Arc::new(h.controller.config().clone()),
         db: db.clone(),
         tracker: h.tracker.clone(),
         github: h.github.clone(),
@@ -20020,7 +20021,7 @@ async fn restart(h: TestHarness) -> TestHarness {
         git: GitOps::new(runner.clone()),
         runner,
         channels: vec![h._channel.clone()],
-        inputs_dir: h.state_dir.join("inputs"),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         enforce_secret_scan: false,
         rollout_owner_uid: None,

@@ -249,9 +249,10 @@ async fn remote_sandbox_git_source_skips_forge_status_and_refuses_forge_ci() {
         assert_eq!(stage, "verification_queued", "{summary}");
         let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
         let mut context = h.controller.pipeline_context();
-        context.config.runtime = RuntimeMode::Remote;
-        context.config.remote_verifier = backend;
-        context.config.github_write_enabled = true;
+        let cfg = Arc::make_mut(&mut context.config);
+        cfg.runtime = RuntimeMode::Remote;
+        cfg.remote_verifier = backend;
+        cfg.github_write_enabled = true;
         let worker = Arc::new(Worker {
             mode: "git",
             ..Default::default()
@@ -312,11 +313,13 @@ argv = ["true"]
         inputs_dir: ctx.inputs_dir,
     };
     // A stale override must never take precedence over the enrolled source.
-    deps.config
-        .repositories
-        .insert("demo".into(), "/missing/old-checkout".into());
-    deps.config.runtime = RuntimeMode::Remote;
-    deps.config.remote_verifier = RemoteVerifier::ForgeCi;
+    {
+        let cfg = Arc::make_mut(&mut deps.config);
+        cfg.repositories
+            .insert("demo".into(), "/missing/old-checkout".into());
+        cfg.runtime = RuntimeMode::Remote;
+        cfg.remote_verifier = RemoteVerifier::ForgeCi;
+    }
     let outcome = run_target_trigger_stages(
         &deps,
         "demo",
@@ -331,7 +334,7 @@ argv = ["true"]
         "{outcome:?}"
     );
     assert!(!worker.deleted.load(Ordering::SeqCst));
-    deps.config.remote_verifier = RemoteVerifier::Sandbox;
+    Arc::make_mut(&mut deps.config).remote_verifier = RemoteVerifier::Sandbox;
     for trigger in ["scheduled", "pre-release"] {
         let outcome =
             run_target_trigger_stages(&deps, "demo", &profile, trigger, CancellationToken::new())
@@ -524,9 +527,10 @@ argv = ["true"]
         let read = h.db.read_handle();
         let run = read.run_by_id(id).await.unwrap().unwrap();
         let mut context = h.controller.pipeline_context();
-        context.config.runtime = RuntimeMode::Remote;
-        context.config.remote_verifier = RemoteVerifier::Sandbox;
-        context.config.github_write_enabled = true;
+        let cfg = Arc::make_mut(&mut context.config);
+        cfg.runtime = RuntimeMode::Remote;
+        cfg.remote_verifier = RemoteVerifier::Sandbox;
+        cfg.github_write_enabled = true;
         let worker = Worker::with(mode);
         let journal = Arc::new(ObservingJournal {
             owner: OwnerJournal(h.db.clone()),
