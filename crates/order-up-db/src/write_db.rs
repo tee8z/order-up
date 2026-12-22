@@ -1507,6 +1507,42 @@ impl OrderUpWriteDb {
         self.controller.record_session_usage(conn, &req, now).await
     }
 
+    #[sole_writer::write(conn)]
+    pub async fn claim_exit_interview(
+        &self,
+        candidate: crate::exit_interviews::Candidate,
+        sampled: bool,
+    ) -> std::result::Result<Option<String>, OrderWriteError> {
+        let Some(authority) = crate::exit_interviews::Authority::current().await else {
+            return Ok(None);
+        };
+        if authority.repository != candidate.repository
+            || authority.forge_authority != candidate.forge_authority
+            || !authority.permits(&candidate.target_id, &candidate.run_id)
+        {
+            return Ok(None);
+        }
+        Ok(crate::exit_interviews::claim(conn, &candidate, sampled).await?)
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn finish_exit_interview(
+        &self,
+        evidence: String,
+        candidate: crate::exit_interviews::Candidate,
+        report: crate::exit_interviews::Report,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::exit_interviews::finish(conn, &evidence, &candidate, report).await?)
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn forget_exit_interviews(
+        &self,
+        authority: crate::exit_interviews::Authority,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::exit_interviews::forget(conn, &authority).await?)
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn record_quality_score(
         &self,

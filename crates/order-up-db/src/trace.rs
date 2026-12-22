@@ -33,7 +33,7 @@ pub struct ExecutionTrace {
     sessions_truncated: bool,
     turn_refs: Vec<TurnReference>,
     turn_refs_truncated: bool,
-    friction: [(); 0],
+    friction: Vec<crate::exit_interviews::FrictionItem>,
 }
 
 #[derive(Debug, Serialize)]
@@ -111,9 +111,6 @@ pub(crate) async fn read_trace_sql(
         return Ok(None);
     }
 
-    // LAB-375: read exit_interviews::trace_friction_sql(conn, scope.target_id,
-    // scope.run_id) here, after authorization and inside the same snapshot.
-    let friction = [];
     let (turn_refs, turn_refs_truncated) =
         read_turn_refs(conn, scope, grade.attempt, &grade.role).await?;
     let mut timeline = read_events(conn, scope.run_id, grade.attempt).await?;
@@ -124,6 +121,15 @@ pub(crate) async fn read_trace_sql(
     let sessions_truncated = sessions.len() > SESSION_LIMIT;
     sessions.truncate(SESSION_LIMIT);
     sessions.reverse();
+    // Read friction last, on the same authorized snapshot and grade.
+    let friction = crate::exit_interviews::trace_friction_sql(
+        conn,
+        scope.target_id,
+        scope.run_id,
+        grade.attempt,
+        &grade.role,
+    )
+    .await?;
     Ok(Some(ExecutionTrace {
         trace_id: scope.run_id.to_owned(),
         attempt: grade.attempt,

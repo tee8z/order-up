@@ -42,8 +42,10 @@ of `buzz-turn-v1:<trace_id>:<attempt>:implement:<turn_ref>` with a decimal
 attempt. A reference grants no transcript access and cannot establish whether
 replay data still exists.
 
-The trace excludes prompts, arguments, paths, summaries and raw errors.
-The reserved `friction` list is empty until exit interviews are connected.
+The trace excludes prompts, arguments, paths, free-form notes and raw errors.
+The `friction` list renders fixed phrases for authorized interview codes
+matching the graded attempt and role. Local evidence UUIDs are separate
+from hosted turn digests.
 Advisor history search and citation access retain their existing restrictions.
 
 ## Check reported cost per merged PR
@@ -150,3 +152,137 @@ Open **Health** and inspect **Builder watcher** for the latest summary, errors a
 
 If one run stalls repeatedly, inspect its history before changing a builder-wide setting.
 If a pattern spans runs, review the [lessons and proposed checks](self-correction.md).
+
+## Optional exit interviews
+
+Exit interviews are off by default. A background sweep considers one run
+per minute from the past hour. Eligible stages are `done`, `merged`, `closed`
+and `failed` with a finished implementation session. A stable hash of the
+run ID selects 26 of 256 buckets. Failures, retries and runs with recorded
+tool errors qualify in 128 buckets. A durable claim limits each run to one
+dispatch across retries, restarts and concurrent replicas.
+
+### Local prerequisites
+
+The controller skips local interviews unless an operator sets
+`ORDER_UP_EXIT_LAUNCHER` to a trusted billing launcher. This is an external
+prerequisite. Order Up ships the client and a synthetic test fixture.
+A stock Claude CLI cannot serve as the launcher. Its budget option can
+overshoot on the first request.
+
+Use a local Paseo daemon with Claude session persistence. Keep the daemon
+store, launcher, its parent directories and configuration outside worker
+control. Use a canonical absolute executable path without symlinks or
+group or world write permission. The launcher must use the inspected
+worker’s Claude account, configuration directory and working directory.
+The controller verifies the local Paseo 0.21 agent record, native session
+handle, canonical attempt directory, run, role and session labels. Hosted
+endpoints, Buzz and other providers are ineligible for this path.
+
+### Billing launcher protocol v1
+
+The controller starts the executable directly with no arguments, an empty
+environment, working directory `/`, private stdin and stdout pipes and
+discarded stderr. Exchange UTF-8 lines terminated by LF. Keep all data in
+memory except the minimum durable reservation ledger. Never log payloads,
+native handles or credentials.
+
+1. Read one compact JSON line of at most 8,192 bytes. Expect `action`
+   equal to `reserve`, `version` 1, `provider` claude, `fork_only` true,
+   empty `tools`, `max_turns` 1, `max_output_tokens` 1024,
+   `max_cost_microusd` 500000 and `expires_at` in Unix seconds within
+   60 seconds. Bind the exact `scope` fields `target_id`, `repository`,
+   `forge_authority`, `trace_id`, `attempt`, `role` (implement),
+   `session_uuid`, `agent_id`, `native_session`, `cwd` and `evidence_id`.
+2. Before any model call, atomically reserve up to USD 0.50 for that
+   scope and reject replay across restarts. The launcher must exclusively
+   mediate provider access through a billing gateway. Require a known model,
+   a conservative preflight bound for all input, cache, output, overhead
+   and retries, and an enforceable cumulative ceiling. Refuse unknown prices,
+   unbounded token counts, excess charges or unavailable budget. Respond
+   `denied` on refusal. Otherwise write `reserved <uuid> <original line>`
+   using a fresh canonical lowercase v4 UUID and the byte-exact request.
+   Flush stdout. The controller trusts this external billing boundary.
+3. Wait for one JSON line on the same pipe. The controller rechecks
+   the registry mapping, live worker status, native session handle,
+   authorization, terminal assignment and expiry before sending `action`
+   equal to `fork`, the matching `reservation_id` and `argv`. Validate the
+   exact fork arguments in `order-up-adapters/src/command/interview.rs`.
+   Consume the reservation once before starting the pinned Claude binary
+   directly in the verified directory. Require print, bare and safe modes,
+   UUID resume with session fork, no persistence, no tools, strict MCP,
+   disabled slash commands, one turn and JSON output. Enforce
+   `CLAUDE_CODE_MAX_OUTPUT_TOKENS=1024`. Bare mode skips OAuth and keychain
+   discovery. Supply only gateway credentials from protected launcher
+   configuration. Disable managed hooks and plugins independently because
+   safe mode can retain them. Never allow direct provider fallback.
+4. Return a single Claude JSON result of at most 65,536 bytes and exit.
+   Include actual input, cache and output usage. A missing or null
+   `total_cost_usd` means unknown spend. Zero means a confirmed free call.
+   Report actual charges even on failure. Keep the original session intact.
+   Abort on EOF before dispatch, revocation, expiry or parent termination.
+   Release unused funds without reopening the reservation. Keep descendants
+   in the launcher process group. The controller kills the group on task
+   cancellation or a 30-second timeout. The gateway must also enforce
+   expiry independently if the controller or launcher crashes.
+
+Leave the setting unset whenever any prerequisite is unavailable. Removing
+it stops new interviews while withdrawal reconciliation continues.
+
+### Authorize and withdraw evidence
+
+Apply migration 0033 through the normal database upgrade. Downgrade is
+allowed only while the table is empty. Removing receipts after use would
+allow a second dispatch. Set
+`ORDER_UP_EXIT_AUTHORITY` on the controller and trace readers to an absolute
+path to the same trusted, read-only local JSON file. Keep it outside the
+runs database backup and worker workspaces. The file must be at most
+256 KiB. Replace the expired example timestamp with a Unix expiry up to
+24 hours ahead.
+
+```json
+{
+  "target_id": "demo",
+  "repository": "acme/app",
+  "forge_authority": "github.com",
+  "valid_until_unix": 1700000000,
+  "withdrawn_runs": ["example-run-id"]
+}
+```
+
+Only the trusted withdrawal authority should replace this file. Publish all
+withdrawn run IDs atomically before acknowledging withdrawal and retain them
+across renewals. A withdrawal covers every item from the run within its
+creation-time target, repository and forge. A conflicting PR URL prevents
+dispatch, publication and recall. It cannot prevent withdrawal. Every trace
+read consults the authority even on a stale SQLite snapshot. Missing, invalid,
+expired or out-of-scope authority suppresses recall. The controller checks
+the current registry and immutable run provenance, rechecks authority
+before inference and publication and clears withdrawn notes on its next
+sweep. Keep the authority unavailable during restore until the latest
+withdrawal state is verified. Never restore an old authority alongside a
+snapshot.
+
+### Interpret results
+
+A smooth run may return `{"friction":[]}`. Each of up to four items
+contains a distinct category and an impact code. Any extra field,
+including a summary or suggested fix, invalidates the answer. Only
+codes are persisted. The authorized trace reader renders fixed summary
+and fix phrases shared with hosted interviews. It matches the grade's
+target, run, attempt and implementation role in one database snapshot.
+Withdrawal suppresses every attempt of the run.
+
+Inspect `exit_interviews` for status, USD and separate input and output
+tokens. Input includes cache reads and writes. Unknown usage stays null.
+Withdrawal keeps the first completion’s numeric usage even if the reply
+arrives after revocation. Duplicate reports cannot change it.
+A crash can leave a pending claim, preventing duplicate spending. Skips,
+invalid responses, timeouts and outages have no effect on the PR, run
+result or coding spend.
+
+Treat friction as a hypothesis. Each opaque evidence ID points to a worker
+session on the run trace. Before proposing changes, corroborate recurring
+claims with independent runs and their authorized trace evidence. Recheck
+all source permissions at use time and discard or recompute derived summaries
+when a source is withdrawn. Do not cache interview text in recall indexes.

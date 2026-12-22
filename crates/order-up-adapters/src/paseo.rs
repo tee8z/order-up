@@ -1661,6 +1661,11 @@ pub struct StructuredTurnResult {
 /// Paseo agent daemon adapter trait.
 #[async_trait]
 pub trait Paseo: Send + Sync {
+    /// Only a directly attached local daemon can attest native session handles.
+    fn local_agent_home(&self) -> Option<&Path> {
+        None
+    }
+
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>>;
 
     async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>>;
@@ -2233,6 +2238,11 @@ fn model_name_valid(name: &str) -> bool {
 
 #[async_trait]
 impl Paseo for PaseoCliClient {
+    fn local_agent_home(&self) -> Option<&Path> {
+        (!self.config.remote_mode && self.config.host.is_none())
+            .then_some(self.config.home_dir.as_path())
+    }
+
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
         let raw = self
             .invoke(vec!["provider".into(), "ls".into()], self.config.timeout)

@@ -406,6 +406,8 @@ struct TickState {
     eval_run_cancel: Option<CancellationToken>,
     eval_run_tasks: tokio::task::JoinSet<()>,
     next_dreams_check_unix: Option<i64>,
+    next_interview_unix: Option<i64>,
+    interview_task: Option<tokio::task::JoinHandle<()>>,
     next_quality_scorers_unix: Option<i64>,
     quality_scorers_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
     capacity_ledger: ReservationLedger,
@@ -887,6 +889,8 @@ impl Controller {
                 eval_run_cancel: None,
                 eval_run_tasks: tokio::task::JoinSet::new(),
                 next_dreams_check_unix: None,
+                next_interview_unix: None,
+                interview_task: None,
                 next_quality_scorers_unix: None,
                 quality_scorers_task: None,
                 capacity_ledger: ReservationLedger::default(),
@@ -1456,6 +1460,11 @@ impl Controller {
         let worktree_hygiene_task = self.lock_tick_state().worktree_hygiene_task.take();
         if let Some((sweep_cancel, handle)) = worktree_hygiene_task {
             sweep_cancel.cancel();
+            let _ = handle.await;
+        }
+        let interview = self.lock_tick_state().interview_task.take();
+        if let Some(handle) = interview {
+            handle.abort();
             let _ = handle.await;
         }
         let quality_scorers_task = self.lock_tick_state().quality_scorers_task.take();
@@ -2812,6 +2821,32 @@ impl Controller {
                 }
             };
             let _ = maybe_spawn;
+        }
+
+        // A separate single-flight task keeps model availability off the PR path.
+        if !inline_steps && std::env::var_os("ORDER_UP_EXIT_AUTHORITY").is_some() {
+            let mut st = self.lock_tick_state();
+            let at = now.unix_timestamp();
+            if !self.is_shutting_down()
+                && st.next_interview_unix.is_none_or(|next| at >= next)
+                && st
+                    .interview_task
+                    .as_ref()
+                    .is_none_or(|task| task.is_finished())
+            {
+                st.next_interview_unix = Some(at.saturating_add(60));
+                let db = self.deps.db.clone();
+                let paseo = self.deps.paseo.clone();
+                let config = self.deps.config.clone();
+                st.interview_task = Some(tokio::spawn(async move {
+                    if crate::exit_interviews::sweep(&db, paseo.as_ref(), config)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("exit interview sweep unavailable");
+                    }
+                }));
+            }
         }
 
         // 11. Dispatch waiting runs.
