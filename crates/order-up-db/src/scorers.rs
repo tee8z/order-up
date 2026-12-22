@@ -17,7 +17,7 @@ fn db_err(err: sqlx::Error) -> OrderUpError {
     OrderUpError::Database(err.to_string())
 }
 
-async fn has_table(conn: &mut SqliteConnection, table: &str) -> Result<bool> {
+pub(crate) async fn has_table(conn: &mut SqliteConnection, table: &str) -> Result<bool> {
     let row = sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
         .bind(table)
         .fetch_optional(&mut *conn)

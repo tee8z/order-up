@@ -384,6 +384,20 @@ deployment = "Manual."
     assert_eq!(parsed["summary"]["scored_count"], 1);
     assert_eq!(parsed["summary"]["unavailable_count"], 0);
 
+    let trace_url = parsed["scores"][0]["trace_url"].as_str().unwrap();
+    let (status, trace) = get(&state, trace_url).await;
+    assert_eq!(status, StatusCode::OK);
+    let trace: serde_json::Value = serde_json::from_str(&trace).unwrap();
+    assert_eq!(trace["trace_id"], "run-alpha");
+    assert_eq!(trace["timeline"], serde_json::json!([]));
+    assert_eq!(trace["sessions"], serde_json::json!([]));
+    for denied in [
+        trace_url.replace("target=alpha", "target=beta"),
+        trace_url.replace("qs%2D1", "qs%2D2"),
+    ] {
+        assert_eq!(get(&state, &denied).await.0, StatusCode::NOT_FOUND);
+    }
+
     let (bad_status, _) = get(&state, "/api/v1/quality-scores?status=bogus").await;
     assert_eq!(bad_status, StatusCode::BAD_REQUEST);
 }
@@ -1435,4 +1449,301 @@ remote = "https://gitlab.example.com/acme/beta.git"
         unscoped_rep_after.overall.merged_prs, rep_after.overall.merged_prs,
         "unscoped and scoped autonomy must agree on distinct merged_prs for GitLab MRs"
     );
+}
+
+#[tokio::test]
+async fn scored_trace_is_scoped_bounded_and_redacted_across_retries() {
+    let (tmp, state) = setup_server().await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE runs SET attempt=3, stage='failed', pr_url=NULL WHERE id='run-a';
+         INSERT INTO run_provenance (run_id,target_id,repository,forge_authority,created_at)
+         VALUES ('run-a','order-up','tee8z/order-up','github.com','2026-12-17T09:00:00Z');
+         INSERT INTO post_run_quality_scores (
+            id,target_id,repository,forge_authority,run_id,attempt,role,source_event,
+            scorer_id,scorer_version,status,passing_score,passed,evidence_state,run_stage,created_at)
+         VALUES ('grade&1','order-up','tee8z/order-up','github.com','run-a',2,'implement',
+             'terminal:failed','efficiency','v1','scored',0.7,0,'partial','failed','2026-12-17T12:00:00Z');
+         INSERT INTO attempt_events
+            (run_id,attempt,seq,ts,source,kind,tool_name,target,status,summary,source_event_id)
+         VALUES ('run-a',1,1,'secret','paseo_tool','tool_call','secret','secret','secret','secret','secret'),
+                ('run-a',2,1,'2026-12-17T10:00:00Z','verifier','stage_fail','full','secret','fail','secret','secret'),
+                ('run-a',2,2,'2026-12-17T10:02:00Z','paseo_tool','tool_call','Bash','secret','completed','secret','secret-2'),
+                ('run-a',3,1,'secret','controller','error',NULL,NULL,NULL,'secret','secret');")
+        .execute(&mut conn).await.unwrap();
+    let (status, body) = get(&state, "/api/v1/quality-scores?repos=tee8z/order-up").await;
+    assert_eq!(status, StatusCode::OK);
+    let scores: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let url = scores["scores"][0]["trace_url"].as_str().unwrap();
+    let (status, body) = get(&state, url).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("secret"));
+    let trace: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(trace["trace_id"], "run-a");
+    assert_eq!(trace["attempt"], 2);
+    assert_eq!(trace["role"], "implement");
+    assert_eq!(trace["retries"], 1);
+    assert_eq!(trace["friction"], serde_json::json!([]));
+    assert_eq!(trace["sessions"][0]["duration_secs"], 180);
+    let events = trace["timeline"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["tool"], "other");
+    assert_eq!(events[0]["status"], "unknown");
+    assert!(events[0]["at"].is_null());
+    assert_eq!(events[1]["error_class"], "verification");
+    assert_eq!(events[2]["tool"], "bash");
+    assert_eq!(events[2]["status"], "success");
+    assert_ne!(events[0]["evidence_id"], events[1]["evidence_id"]);
+    assert_eq!(get(&state, url).await.1, body);
+
+    for denied in [
+        url.replace("target=order%2Dup", "target=unknown"),
+        url.replace("github%2Ecom", "gitlab%2Ecom"),
+        url.replace("run%2Da", "run-b"),
+        url.replace("grade%261", "missing"),
+        "/api/v1/runs/run-a/trace?target=order-up&repos=&score_id=grade%261".to_owned(),
+    ] {
+        assert_eq!(
+            get(&state, &denied).await.0,
+            StatusCode::NOT_FOUND,
+            "{denied}"
+        );
+    }
+
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<132)
+         INSERT INTO attempt_events (run_id,attempt,seq,ts,source,kind,status,summary,source_event_id)
+         SELECT 'run-a',2,i,'2026-12-17T10:03:00Z','controller','error','timeout','secret',i FROM n")
+        .execute(&mut conn).await.unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<34)
+         INSERT INTO session_usage (id,target_id,run_id,attempt,role,provider,model,duration_secs,created_at)
+         SELECT 'usage-'||i,'order-up','run-a',2,CASE WHEN i=34 THEN 'advisor' ELSE 'review' END,
+                'secret','secret',i,printf('2026-12-17T10:03:%02dZ',i) FROM n")
+        .execute(&mut conn).await.unwrap();
+    let bounded: serde_json::Value = serde_json::from_str(&get(&state, url).await.1).unwrap();
+    assert_eq!(bounded["sessions_truncated"], true);
+    assert_eq!(bounded["sessions"].as_array().unwrap().len(), 32);
+    assert_eq!(bounded["sessions"][0]["duration_secs"], 3);
+    assert_eq!(bounded["sessions"][31]["duration_secs"], 34);
+    assert_eq!(bounded["timeline_truncated"], true);
+    assert_eq!(bounded["timeline"].as_array().unwrap().len(), 128);
+    assert_eq!(bounded["timeline"][127]["error_class"], "timeout");
+
+    sqlx::query("DELETE FROM attempt_events")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let expired: serde_json::Value = serde_json::from_str(&get(&state, url).await.1).unwrap();
+    assert_eq!(expired["timeline"], serde_json::json!([]));
+    assert_eq!(expired["timeline_truncated"], false);
+    sqlx::query("UPDATE runs SET pr_url='https://gitlab.com/tee8z/order-up/pull/42'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(get(&state, url).await.0, StatusCode::NOT_FOUND);
+    sqlx::raw_sql(
+        "UPDATE runs SET pr_url=NULL;
+                   UPDATE run_provenance SET target_id='other';",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(get(&state, url).await.0, StatusCode::NOT_FOUND);
+    sqlx::query("DELETE FROM run_provenance")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(get(&state, url).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn trace_turn_refs_match_ghost_kitchen_only_with_verified_assignment() {
+    let (tmp, state) = setup_server().await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+    // Shared Ghost Kitchen transcript_replay_tests fixture.
+    const SESSION: &str = "22000000-0000-4000-8000-000000000002";
+    const TURN: &str = "11000000-0000-4000-8000-000000000001";
+    const DIGEST: &str = "8b491da3669fc0d4cbd518a4a590f2a7a344d992391d4c14d73919aab9646a52";
+    const URL: &str = "/api/v1/runs/run/trace?target=order-up&repos=tee8z/order-up&score_id=grade";
+    sqlx::raw_sql(
+        "INSERT INTO runs (id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated,target_id,pr_url)
+         VALUES ('run',102,'LAB-102','private','','fp','merged','2026-12-17','2026-12-17','order-up',
+                 'https://github.com/tee8z/order-up/pull/43');
+         INSERT INTO post_run_quality_scores (id,target_id,repository,forge_authority,run_id,attempt,role,
+            source_event,scorer_id,scorer_version,status,passing_score,passed,evidence_state,run_stage,created_at)
+         VALUES ('grade','order-up','tee8z/order-up','github.com','run',1,'implement',
+             'terminal:merged','efficiency','v1','scored',0.7,1,'complete','merged','2026-12-17T12:00:00Z');")
+        .execute(&mut conn).await.unwrap();
+    sqlx::query("INSERT INTO coding_sessions (run_id,attempt,session,base,bundle,provider,model,preferences,deadline)
+                 VALUES ('run',1,?,'','','provider','model','{}',0)")
+        .bind(SESSION).execute(&mut conn).await.unwrap();
+    let detail = serde_json::json!({"assignment_version":1,
+        "coder":{"provider":"provider","model":"model"},
+        "session":SESSION,"role":"implement","job_usage":{
+        "target_id":"order-up","project":"order-up","repository":"tee8z/order-up"}});
+    sqlx::query("INSERT INTO rounds (run_id,attempt,round,kind,detail) VALUES ('run',1,0,'coder_assignment',?)")
+        .bind(detail.to_string()).execute(&mut conn).await.unwrap();
+    let usage = format!("run:1:implement:{SESSION}");
+    sqlx::query(
+        "INSERT INTO session_usage (id,target_id,run_id,attempt,role,provider,model,created_at)
+                 VALUES (?,'order-up','run',1,'implement','provider','model','2026-12-17')",
+    )
+    .bind(&usage)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for (id, initial) in [
+        (TURN, 0),
+        (TURN, 1),
+        ("private", 0),
+        ("11000000-0000-1000-8000-000000000002", 0),
+        ("11000000-0000-4000-8000-00000000000A", 0),
+    ] {
+        sqlx::query("INSERT INTO job_turn_usage (session_usage_id,turn_id,initial) VALUES (?,?,?)")
+            .bind(&usage)
+            .bind(id)
+            .bind(initial)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let (status, body) = get(&state, URL).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(SESSION) && !body.contains("private"));
+    let trace: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        trace["turn_refs"],
+        serde_json::json!([{
+            "trace_id":"run","attempt":"1","role":"implement","turn_ref":TURN,"evidence_id":DIGEST
+        }])
+    );
+    assert_eq!(trace["turn_refs_truncated"], false);
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<128)
+         INSERT INTO job_turn_usage (session_usage_id,turn_id,initial)
+         SELECT ?, printf('33000000-0000-4000-8000-%012d',i),0 FROM n",
+    )
+    .bind(&usage)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let bounded: serde_json::Value = serde_json::from_str(&get(&state, URL).await.1).unwrap();
+    assert_eq!(bounded["turn_refs"].as_array().unwrap().len(), 128);
+    assert_eq!(bounded["turn_refs_truncated"], true);
+
+    for change in [
+        "UPDATE session_usage SET target_id='other'",
+        "UPDATE session_usage SET provider='other'",
+        "UPDATE session_usage SET model='other'",
+        "UPDATE session_usage SET role='review'",
+        "UPDATE session_usage SET attempt=2",
+        "UPDATE session_usage SET run_id='run-a'",
+        "UPDATE post_run_quality_scores SET role='review'",
+        "UPDATE rounds SET detail=json_set(detail,'$.assignment_version',2)",
+        "UPDATE rounds SET detail=json_remove(detail,'$.assignment_version')",
+        "UPDATE rounds SET detail=json_set(detail,'$.coder.provider','other')",
+        "UPDATE rounds SET detail=json_set(detail,'$.coder.model','other')",
+        "UPDATE rounds SET detail=json_set(detail,'$.role','review')",
+        "UPDATE rounds SET detail=json_set(detail,'$.job_usage.target_id','other')",
+        "UPDATE rounds SET detail=json_set(detail,'$.job_usage.repository','other/repo')",
+        "UPDATE rounds SET detail=json_set(detail,'$.job_usage.project','other')",
+        "UPDATE rounds SET detail=json_set(detail,'$.session','other')",
+        "UPDATE rounds SET detail='malformed'",
+        "DROP TABLE job_turn_usage",
+    ] {
+        sqlx::query(change).execute(&mut conn).await.unwrap();
+        let (status, body) = get(&state, URL).await;
+        assert_eq!(status, StatusCode::OK, "{change}");
+        let denied: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(denied["turn_refs"], serde_json::json!([]), "{change}");
+        sqlx::query("UPDATE session_usage SET target_id='order-up',role='implement',attempt=1,run_id='run',provider='provider',model='model' WHERE id=?")
+            .bind(&usage).execute(&mut conn).await.unwrap();
+        sqlx::query("UPDATE post_run_quality_scores SET role='implement'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE rounds SET detail=? WHERE run_id='run'")
+            .bind(detail.to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_grade_trace_requires_unambiguous_slug_and_durable_local_provenance() {
+    let (tmp, state) = setup_server().await;
+    let path = tmp.path().join("projects.toml");
+    let local = format!(
+        "{}\nland = \"fast-forward\"\nremote = \"/local/repo.git\"\n",
+        std::fs::read_to_string(&path).unwrap()
+    );
+    std::fs::write(&path, &local).unwrap();
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO post_run_quality_scores (id,target_id,repository,forge_authority,run_id,attempt,role,
+            source_event,scorer_id,scorer_version,status,passing_score,passed,evidence_state,run_stage,created_at)
+         VALUES ('local','order-up','tee8z/order-up','','run-a',1,'implement',
+            'terminal:merged','efficiency','v1','scored',0.7,1,'complete','merged','2026-12-17T12:00:00Z')")
+        .execute(&mut conn).await.unwrap();
+    let (status, body) = get(&state, "/api/v1/quality-scores?repos=tee8z/order-up").await;
+    assert_eq!(status, StatusCode::OK);
+    let scores: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let url = scores["scores"][0]["trace_url"].as_str().unwrap();
+    assert!(url.contains("repos=tee8z%2Forder%2Dup&"), "{url}");
+
+    // Even a matching GitHub URL cannot establish identity for a local target.
+    assert_eq!(get(&state, url).await.0, StatusCode::NOT_FOUND);
+    sqlx::query(
+        "INSERT INTO run_provenance (run_id,target_id,repository,forge_authority,created_at)
+                 VALUES ('run-a','order-up','tee8z/order-up','','2026-12-17')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let (status, body) = get(&state, url).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("github.com"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["trace_id"],
+        "run-a"
+    );
+    let forged = url.replace("repos=", "repos=github.com/");
+    assert_eq!(get(&state, &forged).await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE run_provenance SET forge_authority='github.com'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(get(&state, url).await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE run_provenance SET forge_authority=''")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    std::fs::write(
+        path,
+        local
+            + r#"
+[targets.web]
+name = "Web"
+project = "WEB"
+repository = "tee8z/order-up"
+branch = "main"
+deployment = "Manual."
+"#,
+    )
+    .unwrap();
+    assert_eq!(get(&state, url).await.0, StatusCode::NOT_FOUND);
 }

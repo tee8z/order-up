@@ -10,6 +10,42 @@ Start with the ticket identifier. A run waiting for a decision, a run waiting fo
 | A check fails across runs | **Health** and event history | Compare the stage, commit and failure details. |
 | Several hosts appear idle | [Fleet](fleet.md) | Check replica freshness before interpreting activity. |
 
+## Inspect a sampled grade
+
+Open `GET /api/v1/quality-scores?repos=owner/repo&status=scored` as the owner.
+Follow a passing or failing grade’s `trace_url` to
+`GET /api/v1/runs/{id}/trace?target=TARGET&repos=FORGE/OWNER/REPO&score_id=SCORE`.
+The server checks the current target, repository and forge against the grade and
+the run’s recorded provenance or PR identity. Missing grades, conflicts and
+out-of-scope requests return 404. Local remotes use an unambiguous bare
+`owner/repo` slug and require matching creation-time provenance with an empty
+forge authority. Their PR URLs are ignored. A saved link grants no access by itself.
+
+The stable `trace_id` is the run ID. Compare the grade’s attempt and role with
+the latest 128 retained events through that attempt, in attempt and sequence
+order. `retries` counts earlier attempts. Events carry opaque evidence IDs,
+source-derived roles, normalized tool names, status and coarse error classes.
+A reused verifier pass carries status `replayed` for the `quick`, `verification`
+and `regression-proof` phases.
+The latest 32 session records show measured duration in seconds by attempt and
+role. Individual tool durations are unavailable. Each list reports truncation
+separately. Empty lists can mean evidence expired or was never recorded.
+
+For remote implementation grades, `turn_refs` lists up to 128 distinct turns in
+UUID order. The reader verifies the coding session, launch project, repository,
+target, attempt, role, assignment version, provider and model before matching usage. Initial and final measurements
+share one canonical v4 UUID. Older databases and unmatched assignments return
+an empty list. Check `turn_refs_truncated` for additional matches.
+
+Match Ghost Kitchen’s authorized replay using the lowercase SHA-256 hex digest
+of `buzz-turn-v1:<trace_id>:<attempt>:implement:<turn_ref>` with a decimal
+attempt. A reference grants no transcript access and cannot establish whether
+replay data still exists.
+
+The trace excludes prompts, arguments, paths, summaries and raw errors.
+The reserved `friction` list is empty until exit interviews are connected.
+Advisor history search and citation access retain their existing restrictions.
+
 ## Check reported cost per merged PR
 
 Orders shows 30 days of reported session spend per merged PR when both spend and merge evidence are available.

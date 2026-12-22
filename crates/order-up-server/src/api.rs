@@ -2829,7 +2829,93 @@ pub struct QualityScoresResponse {
     pub window_days: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<order_up_core::scorers::QualityScoreSummary>,
-    pub scores: Vec<order_up_core::scorers::QualityScoreRecord>,
+    pub scores: Vec<LinkedQualityScore>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LinkedQualityScore {
+    #[serde(flatten)]
+    score: order_up_core::scorers::QualityScoreRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_url: Option<String>,
+}
+
+impl From<order_up_core::scorers::QualityScoreRecord> for LinkedQualityScore {
+    fn from(score: order_up_core::scorers::QualityScoreRecord) -> Self {
+        use crate::pages::encode_segment;
+        let trace_url =
+            (score.status == order_up_core::scorers::QualityScoreStatus::Scored).then(|| {
+                let repo = if score.forge_authority.is_empty() {
+                    score.repository.clone()
+                } else {
+                    format!("{}/{}", score.forge_authority, score.repository)
+                };
+                format!(
+                    "/api/v1/runs/{}/trace?target={}&repos={}&score_id={}",
+                    encode_segment(&score.run_id),
+                    encode_segment(&score.target_id),
+                    encode_segment(&repo),
+                    encode_segment(&score.id)
+                )
+            });
+        Self { score, trace_url }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceQuery {
+    target: String,
+    repos: String,
+    score_id: String,
+}
+
+/// Owner-only drill-down. A link identifies a grade but grants no access.
+pub async fn execution_trace(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<TraceQuery>,
+) -> Response {
+    let missing = || api_error(&state, OrderUpError::NotFound("execution trace".to_owned()));
+    let registry = state.load_registry();
+    let Some(profile) = registry.targets.get(&query.target) else {
+        return missing();
+    };
+    // Non-web targets have no forge authority. Only an unambiguous bare
+    // slug can resolve to that identity, and the DB requires durable provenance.
+    let forge = profile.trusted_forge_authority().unwrap_or_default();
+    let identity = (
+        profile.repository.trim().to_ascii_lowercase(),
+        forge.to_ascii_lowercase(),
+    );
+    let repos = query
+        .repos
+        .split(',')
+        .map(str::trim)
+        .map(str::to_owned)
+        .collect();
+    if !order_up_core::scorers::resolve_scoped_repository_identities(&registry, Some(&repos))
+        .is_some_and(|allowed| allowed.contains(&identity))
+    {
+        return missing();
+    }
+    let scope = order_up_db::trace::TraceScope {
+        target_id: &query.target,
+        // Keep the launch spelling for the receiver's exact assignment check.
+        repository: &profile.repository,
+        forge_authority: &identity.1,
+        run_id: &id,
+        score_id: &query.score_id,
+    };
+    match state.db.execution_trace(&scope).await {
+        Ok(Some(trace)) => json_ok(trace),
+        Ok(None) => missing(),
+        Err(_) => api_error(
+            &state,
+            OrderUpError::Database("trace unavailable".to_owned()),
+        ),
+    }
 }
 
 /// `GET /api/v1/quality-scores` — read-only inspection of sampled post-run quality
@@ -2910,7 +2996,7 @@ pub async fn quality_scores(
         observed_at: order_up_core::format_utc_seconds(now),
         window_days,
         summary,
-        scores,
+        scores: scores.into_iter().map(LinkedQualityScore::from).collect(),
     })
 }
 

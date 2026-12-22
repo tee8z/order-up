@@ -150,6 +150,7 @@ pub fn router(state: AppState) -> Router {
             post(api::record_browser_review_check),
         )
         .route("/api/v1/runs/{id}", get(api::run_detail))
+        .route("/api/v1/runs/{id}/trace", get(api::execution_trace))
         .route("/api/v1/runs/{id}/checkpoints", get(api::run_checkpoints))
         .route("/api/v1/runs/{id}/reply", post(api::reply_run_question))
         .route("/api/v1/paseo/threads/runs", get(api::paseo_thread_runs))

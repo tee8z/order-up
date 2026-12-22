@@ -57,6 +57,22 @@ pub(super) async fn assignment(
     session: &str,
     project: &str,
 ) -> Result<Option<(String, String, String)>> {
+    let (Some(run), Some(attempt)) = (event.run_id.as_deref(), event.attempt) else {
+        return Ok(None);
+    };
+    verified_assignment(conn, run, attempt, session, &event.repo, project).await
+}
+
+/// Shared by usage ingestion and the read-only trace projection. Both must
+/// match the recorded launch scope and the assigned coder.
+pub(crate) async fn verified_assignment(
+    conn: &mut SqliteConnection,
+    run: &str,
+    attempt: i64,
+    session: &str,
+    repository: &str,
+    project: &str,
+) -> Result<Option<(String, String, String)>> {
     // The bearer authorizes the event scope. Only a matching remote assignment
     // may contribute to accounting. Never take target, provider or model from it.
     sqlx::query_as(
@@ -75,10 +91,10 @@ pub(super) async fn assignment(
              AND json_extract(a.detail, '$.job_usage.project') = ?
            ELSE 0 END LIMIT 1",
     )
-    .bind(&event.run_id)
-    .bind(event.attempt)
+    .bind(run)
+    .bind(attempt)
     .bind(session)
-    .bind(&event.repo)
+    .bind(repository)
     .bind(project)
     .fetch_optional(&mut *conn)
     .await
