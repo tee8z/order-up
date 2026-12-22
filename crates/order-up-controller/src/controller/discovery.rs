@@ -88,7 +88,7 @@ fn parse(payload: Value) -> Result<Option<Finding>> {
         .unwrap_or(&payload);
     let mut verdict: Verdict = match raw {
         Value::String(s) => serde_json::from_str(s)?,
-        other => serde_json::from_value(other.clone())?,
+        other => Verdict::deserialize(other)?,
     };
     ensure!(verdict.findings.len() <= 1, "too many findings");
     Ok(verdict.findings.pop())

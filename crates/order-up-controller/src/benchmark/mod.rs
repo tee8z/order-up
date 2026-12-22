@@ -87,7 +87,7 @@ fn clip_summary(raw: &str, max_chars: usize) -> String {
 /// self-explaining catalog metadata for `GET /api/v1/evals/catalog`.
 pub fn discover_catalog(
     search_dirs: &[PathBuf],
-    policy: Option<&AgentPolicy>,
+    policy: Option<&Arc<AgentPolicy>>,
 ) -> Vec<BenchmarkSuiteCatalogEntry> {
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     for root in search_dirs {
@@ -121,8 +121,9 @@ pub fn discover_catalog(
 
     let mut seen_slugs = BTreeSet::new();
     let mut out = Vec::new();
+    let policy_ref = policy.map(std::ops::Deref::deref);
     for dir in candidate_dirs {
-        let Ok(loaded) = LoadedSuite::load(&dir, policy) else {
+        let Ok(loaded) = LoadedSuite::load(&dir, policy_ref) else {
             continue;
         };
         if !seen_slugs.insert(loaded.spec.slug.clone()) {
@@ -611,7 +612,7 @@ async fn run_validate_cli(args: Vec<String>) -> Result<()> {
         let _ = spec::load_prompt_template(&prompts_dir, &profile.prompt_version)?;
     }
     if let Some(ref repo) = repo_path {
-        verify_suite_commits(&suite, repo)?;
+        verify_suite_commits(&suite.tasks, repo)?;
         verify_suite_stage_manifests(&suite, repo, types_dir.as_deref(), projects_file.as_deref())
             .await?;
     }

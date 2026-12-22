@@ -2,7 +2,10 @@
 //! coder/reviewer selection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -1065,26 +1068,19 @@ impl ControllerConfig {
         }
     }
 
-    pub fn load_registry(&self) -> ProjectRegistry {
+    pub fn load_registry(&self) -> Arc<ProjectRegistry> {
         let Some(ref path) = self.projects_file else {
-            return ProjectRegistry::default();
+            return empty_registry();
         };
-        match self.try_load_registry() {
-            Ok(registry) => {
-                let mut cache = registry_cache()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let entry = cache.entry(path.clone()).or_default();
-                entry.last_good = Some(registry.clone());
-                entry.last_error = None;
-                registry
-            }
+        match load_registry_inner(path, true) {
+            Ok(registry) => registry,
             Err(error) => {
                 let message = format!("{error:#}");
                 let mut cache = registry_cache()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let entry = cache.entry(path.clone()).or_default();
+                entry.cached_ok = None;
                 // Report each distinct failure once rather than on every tick.
                 if entry.last_error.as_deref() != Some(message.as_str()) {
                     tracing::error!(
@@ -1095,21 +1091,29 @@ impl ControllerConfig {
                     );
                     entry.last_error = Some(message);
                 }
-                entry.last_good.clone().unwrap_or_default()
+                entry.last_good.clone().unwrap_or_else(empty_registry)
             }
         }
     }
 
     /// Read and strictly validate `projects.toml`, surfacing read and parse errors.
     /// Returns an empty registry only when no `projects_file` is configured.
-    pub fn try_load_registry(&self) -> Result<ProjectRegistry> {
+    pub fn try_load_registry(&self) -> Result<Arc<ProjectRegistry>> {
         let Some(ref path) = self.projects_file else {
-            return Ok(ProjectRegistry::default());
+            return Ok(empty_registry());
         };
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| anyhow!("cannot read projects.toml {}: {e}", path.display()))?;
-        ProjectRegistry::from_toml_str(&raw)
-            .map_err(|e| anyhow!("invalid projects.toml {}: {e}", path.display()))
+        match load_registry_inner(path, false) {
+            Ok(registry) => Ok(registry),
+            Err(error) => {
+                let mut cache = registry_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = cache.get_mut(path.as_path()) {
+                    entry.cached_ok = None;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Resolve a target profile's optional out-of-tree stage manifest relative to
@@ -1126,61 +1130,280 @@ impl ControllerConfig {
         Some((rel.to_owned(), base_dir.join(rel)))
     }
 
-    pub fn load_buzz_paseo_agents_policy(&self) -> Option<AgentPolicy> {
-        let file_path = self.buzz_agents_file.clone().or_else(|| {
+    pub fn load_buzz_paseo_agents_policy(&self) -> Option<Arc<AgentPolicy>> {
+        let env_path = if self.buzz_agents_file.is_none() {
             std::env::var("BUZZ_PASEO_AGENTS_FILE")
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-        });
+        } else {
+            None
+        };
+        let file_path = self.buzz_agents_file.as_deref().or(env_path.as_deref());
         if let Some(path) = file_path {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Some(policy) = parse_buzz_paseo_agents_policy(&raw, &self.provider_families)
-                {
-                    return Some(policy);
-                }
+            if let Some(policy) = load_buzz_paseo_agents_file_cached(path, &self.provider_families)
+            {
+                return Some(policy);
             }
         }
         if let Ok(raw) = std::env::var("BUZZ_PASEO_AGENTS") {
             if !raw.trim().is_empty() {
                 if let Some(policy) = parse_buzz_paseo_agents_policy(&raw, &self.provider_families)
                 {
-                    return Some(policy);
+                    return Some(Arc::new(policy));
                 }
             }
         }
         None
     }
 
-    pub fn load_agent_policy(&self) -> AgentPolicy {
+    pub fn load_agent_policy(&self) -> Arc<AgentPolicy> {
         if let Some(ref path) = self.agents_policy_file {
-            if let Some(policy) = AgentPolicy::load_from_path(path) {
+            if let Some(policy) = AgentPolicy::load_from_path_cached(path) {
                 return policy;
             }
         }
         if let Some(ref buzz) = self.buzz {
             if let Some(policy) = buzz.to_agent_policy() {
-                return policy;
+                return Arc::new(policy);
             }
         }
         if let Some(policy) = self.load_buzz_paseo_agents_policy() {
             return policy;
         }
-        AgentPolicy::default()
+        default_agent_policy()
     }
+}
+
+/// Margin strictly exceeding 1-second POSIX filesystem timestamp granularity so
+/// a same-length in-place rewrite within the same timestamp tick (common in
+/// fast tests) never serves stale cached bytes.
+const FILE_CACHE_SETTLE_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    fn is_settled(&self, now: SystemTime, settle_window: Duration) -> bool {
+        let modified_settled = self
+            .modified
+            .and_then(|ts| now.duration_since(ts).ok())
+            .is_some_and(|age| age >= settle_window);
+        #[cfg(unix)]
+        {
+            let ctime = if self.ctime_sec >= 0 && self.ctime_nsec >= 0 {
+                std::time::UNIX_EPOCH
+                    .checked_add(Duration::new(self.ctime_sec as u64, self.ctime_nsec as u32))
+            } else {
+                None
+            };
+            let ctime_settled = ctime
+                .and_then(|ts| now.duration_since(ts).ok())
+                .is_some_and(|age| age >= settle_window);
+            modified_settled && ctime_settled
+        }
+        #[cfg(not(unix))]
+        {
+            modified_settled
+        }
+    }
+}
+
+/// Open `path`, bind its content to the exact opened file descriptor's metadata,
+/// check whether the file was already settled before reading, and revalidate the
+/// path's metadata afterward without holding any mutex.
+fn read_file_with_stamp(path: &Path) -> std::io::Result<(String, FileStamp, bool, bool)> {
+    let mut file = std::fs::File::open(path)?;
+    let open_meta = file.metadata()?;
+    let open_stamp = FileStamp::from_metadata(&open_meta);
+    let settled = open_stamp.is_settled(SystemTime::now(), FILE_CACHE_SETTLE_WINDOW);
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    let stable = std::fs::metadata(path)
+        .ok()
+        .is_some_and(|after| FileStamp::from_metadata(&after) == open_stamp);
+    Ok((raw, open_stamp, settled, stable))
+}
+
+fn empty_registry() -> Arc<ProjectRegistry> {
+    static EMPTY: OnceLock<Arc<ProjectRegistry>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(ProjectRegistry::default())))
+}
+
+fn default_agent_policy() -> Arc<AgentPolicy> {
+    static DEFAULT: OnceLock<Arc<AgentPolicy>> = OnceLock::new();
+    Arc::clone(DEFAULT.get_or_init(|| Arc::new(AgentPolicy::default())))
 }
 
 #[derive(Default)]
 struct CachedRegistryEntry {
-    last_good: Option<ProjectRegistry>,
+    cached_ok: Option<(FileStamp, bool, Arc<ProjectRegistry>)>,
+    last_good: Option<Arc<ProjectRegistry>>,
     last_error: Option<String>,
 }
 
-fn registry_cache() -> &'static std::sync::Mutex<BTreeMap<PathBuf, CachedRegistryEntry>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, CachedRegistryEntry>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+fn registry_cache() -> &'static Mutex<BTreeMap<PathBuf, CachedRegistryEntry>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, CachedRegistryEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn load_registry_inner(path: &Path, update_last_good: bool) -> Result<Arc<ProjectRegistry>> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let stamp = FileStamp::from_metadata(&meta);
+        let mut cache = registry_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get_mut(path) {
+            if let Some((ref cached_stamp, true, ref reg)) = entry.cached_ok {
+                if *cached_stamp == stamp {
+                    let hit = Arc::clone(reg);
+                    if update_last_good {
+                        if entry
+                            .last_good
+                            .as_ref()
+                            .is_none_or(|prev| !Arc::ptr_eq(prev, &hit))
+                        {
+                            entry.last_good = Some(Arc::clone(&hit));
+                        }
+                        entry.last_error = None;
+                    }
+                    return Ok(hit);
+                }
+            }
+        }
+    }
+
+    let (raw, open_stamp, settled, stable) = read_file_with_stamp(path)
+        .map_err(|e| anyhow!("cannot read projects.toml {}: {e}", path.display()))?;
+    let parsed = ProjectRegistry::from_toml_str(&raw)
+        .map_err(|e| anyhow!("invalid projects.toml {}: {e}", path.display()))?;
+    let registry = Arc::new(parsed);
+
+    let mut cache = registry_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = cache.entry(path.to_path_buf()).or_default();
+    entry.cached_ok = stable.then(|| (open_stamp, settled, Arc::clone(&registry)));
+    if update_last_good {
+        entry.last_good = Some(Arc::clone(&registry));
+        entry.last_error = None;
+    }
+    Ok(registry)
+}
+
+struct CachedAgentPolicyEntry {
+    primary_stamp: FileStamp,
+    primary_settled: bool,
+    builder_stamp: Option<(FileStamp, bool)>,
+    policy: Arc<AgentPolicy>,
+}
+
+fn agent_policy_cache() -> &'static Mutex<BTreeMap<PathBuf, CachedAgentPolicyEntry>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, CachedAgentPolicyEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+struct CachedBuzzAgentsPolicyEntry {
+    stamp: FileStamp,
+    settled: bool,
+    family_overrides: BTreeMap<String, String>,
+    policy: Arc<AgentPolicy>,
+}
+
+fn buzz_agents_policy_cache() -> &'static Mutex<BTreeMap<PathBuf, CachedBuzzAgentsPolicyEntry>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, CachedBuzzAgentsPolicyEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn load_buzz_paseo_agents_file_cached(
+    path: &Path,
+    family_overrides: &BTreeMap<String, String>,
+) -> Option<Arc<AgentPolicy>> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let stamp = FileStamp::from_metadata(&meta);
+        let cache = buzz_agents_policy_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(path) {
+            if entry.settled && entry.stamp == stamp && entry.family_overrides == *family_overrides
+            {
+                return Some(Arc::clone(&entry.policy));
+            }
+        }
+    }
+
+    let Ok((raw, open_stamp, settled, stable)) = read_file_with_stamp(path) else {
+        let mut cache = buzz_agents_policy_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.remove(path);
+        return None;
+    };
+    let Some(parsed) = parse_buzz_paseo_agents_policy(&raw, family_overrides) else {
+        let mut cache = buzz_agents_policy_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.remove(path);
+        return None;
+    };
+    let policy = Arc::new(parsed);
+    let mut cache = buzz_agents_policy_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if stable {
+        cache.insert(
+            path.to_path_buf(),
+            CachedBuzzAgentsPolicyEntry {
+                stamp: open_stamp,
+                settled,
+                family_overrides: family_overrides.clone(),
+                policy: Arc::clone(&policy),
+            },
+        );
+    } else {
+        cache.remove(path);
+    }
+    Some(policy)
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
@@ -1546,61 +1769,153 @@ pub struct AgentPolicy {
 }
 
 impl AgentPolicy {
+    fn merge_builder_policy(local: Self, mut builder: Self) -> Self {
+        if !local.floors.is_empty() {
+            builder.floors = local.floors;
+        }
+        if local.pairing.is_some() {
+            builder.pairing = local.pairing;
+        }
+        if !local.enrolled.is_empty() {
+            builder.enrolled = local.enrolled;
+        }
+        if !local.default_order.is_empty() {
+            builder.default_order = local.default_order;
+        }
+        if let Some(local_defs) = local.defaults {
+            let merged = builder.defaults.get_or_insert_with(Default::default);
+            if !local_defs.coder.is_empty() {
+                merged.coder = local_defs.coder;
+            }
+            if !local_defs.advisor.is_empty() {
+                merged.advisor = local_defs.advisor;
+            }
+            if !local_defs.recon.is_empty() {
+                merged.recon = local_defs.recon;
+            }
+        }
+        if local.advisor_policy.is_some() {
+            builder.advisor_policy = local.advisor_policy;
+        }
+        if local.recon_policy.is_some() {
+            builder.recon_policy = local.recon_policy;
+        }
+        builder
+    }
+
+    fn finalize_loaded(mut self) -> Option<Self> {
+        if self.default_order.is_empty() {
+            if let Some(ref defaults) = self.defaults {
+                if !defaults.coder.is_empty() {
+                    self.default_order = defaults.coder.clone();
+                }
+            }
+        }
+        if self.providers.is_empty() {
+            return None;
+        }
+        Some(self)
+    }
+
     pub fn load_from_path(path: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
         let mut policy: Self = toml::from_str(&raw).ok()?;
         if policy.use_builder_policy && policy.providers.is_empty() {
-            let local_floors = policy.floors;
-            let local_pairing = policy.pairing;
-            let local_enrolled = policy.enrolled;
-            let local_default_order = policy.default_order;
-            let local_defaults = policy.defaults;
-            let local_advisor_policy = policy.advisor_policy;
-            let local_recon_policy = policy.recon_policy;
             let builder_raw = std::fs::read_to_string(BUILDER_AGENT_POLICY_PATH).ok()?;
-            policy = toml::from_str(&builder_raw).ok()?;
-            if !local_floors.is_empty() {
-                policy.floors = local_floors;
-            }
-            if local_pairing.is_some() {
-                policy.pairing = local_pairing;
-            }
-            if !local_enrolled.is_empty() {
-                policy.enrolled = local_enrolled;
-            }
-            if !local_default_order.is_empty() {
-                policy.default_order = local_default_order;
-            }
-            if let Some(local_defs) = local_defaults {
-                let merged = policy.defaults.get_or_insert_with(Default::default);
-                if !local_defs.coder.is_empty() {
-                    merged.coder = local_defs.coder;
+            let builder: Self = toml::from_str(&builder_raw).ok()?;
+            policy = Self::merge_builder_policy(policy, builder);
+        }
+        policy.finalize_loaded()
+    }
+
+    fn load_from_path_cached(path: &Path) -> Option<Arc<Self>> {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let stamp = FileStamp::from_metadata(&meta);
+            let builder_check = {
+                let cache = agent_policy_cache()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = cache.get(path) {
+                    if entry.primary_settled && entry.primary_stamp == stamp {
+                        match &entry.builder_stamp {
+                            None => return Some(Arc::clone(&entry.policy)),
+                            Some((b_stamp, true)) => {
+                                Some((b_stamp.clone(), Arc::clone(&entry.policy)))
+                            }
+                            Some((_, false)) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-                if !local_defs.advisor.is_empty() {
-                    merged.advisor = local_defs.advisor;
+            };
+            if let Some((expected_builder_stamp, candidate)) = builder_check {
+                if std::fs::metadata(BUILDER_AGENT_POLICY_PATH)
+                    .ok()
+                    .is_some_and(|m| FileStamp::from_metadata(&m) == expected_builder_stamp)
+                {
+                    return Some(candidate);
                 }
-                if !local_defs.recon.is_empty() {
-                    merged.recon = local_defs.recon;
-                }
-            }
-            if local_advisor_policy.is_some() {
-                policy.advisor_policy = local_advisor_policy;
-            }
-            if local_recon_policy.is_some() {
-                policy.recon_policy = local_recon_policy;
             }
         }
-        if policy.default_order.is_empty() {
-            if let Some(ref defaults) = policy.defaults {
-                if !defaults.coder.is_empty() {
-                    policy.default_order = defaults.coder.clone();
-                }
-            }
-        }
-        if policy.providers.is_empty() {
+
+        let invalidate = || {
+            let mut cache = agent_policy_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.remove(path);
+        };
+
+        let Ok((raw, primary_stamp, primary_settled, primary_stable)) = read_file_with_stamp(path)
+        else {
+            invalidate();
             return None;
+        };
+        let Ok(mut policy) = toml::from_str::<Self>(&raw) else {
+            invalidate();
+            return None;
+        };
+        let mut builder_stamp = None;
+        let mut all_stable = primary_stable;
+        if policy.use_builder_policy && policy.providers.is_empty() {
+            let Ok((builder_raw, b_stamp, b_settled, b_stable)) =
+                read_file_with_stamp(Path::new(BUILDER_AGENT_POLICY_PATH))
+            else {
+                invalidate();
+                return None;
+            };
+            let Ok(builder) = toml::from_str::<Self>(&builder_raw) else {
+                invalidate();
+                return None;
+            };
+            policy = Self::merge_builder_policy(policy, builder);
+            builder_stamp = Some((b_stamp, b_settled));
+            all_stable &= b_stable;
         }
-        Some(policy)
+        let Some(finalized) = policy.finalize_loaded() else {
+            invalidate();
+            return None;
+        };
+        let arc = Arc::new(finalized);
+        let mut cache = agent_policy_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if all_stable {
+            cache.insert(
+                path.to_path_buf(),
+                CachedAgentPolicyEntry {
+                    primary_stamp,
+                    primary_settled,
+                    builder_stamp,
+                    policy: Arc::clone(&arc),
+                },
+            );
+        } else {
+            cache.remove(path);
+        }
+        Some(arc)
     }
 }
 
@@ -1703,7 +2018,21 @@ impl ReviewIndependence {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReviewModelMode<'a> {
+    Prefs,
+    OtherThanAuthor,
+    ForceAuthor(&'a AgentActor),
+}
+
 impl AgentPolicy {
+    pub(crate) fn is_enrolled(&self, provider: &str) -> bool {
+        if !self.providers.contains_key(provider) {
+            return false;
+        }
+        self.enrolled.is_empty() || self.enrolled.iter().any(|name| name == provider)
+    }
+
     pub fn enrolled_providers(&self) -> BTreeSet<String> {
         if self.enrolled.is_empty() {
             self.providers.keys().cloned().collect()
@@ -1719,38 +2048,42 @@ impl AgentPolicy {
     /// Canonical policy provider order: `default_order` entries first, then any remaining
     /// declared providers in deterministic key order.
     pub fn ordered_providers(&self) -> Vec<String> {
-        let mut order = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut order = Vec::with_capacity(self.providers.len());
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for name in &self.default_order {
-            if self.providers.contains_key(name) && seen.insert(name.clone()) {
+            if self.providers.contains_key(name.as_str()) && seen.insert(name.as_str()) {
                 order.push(name.clone());
             }
         }
         for name in self.providers.keys() {
-            if seen.insert(name.clone()) {
+            if seen.insert(name.as_str()) {
                 order.push(name.clone());
             }
         }
         order
     }
 
-    /// Map a stored or client-supplied provider name onto the current policy's provider key,
-    /// handling legacy bare names (`claude` -> `kitchen-claude`) and vice versa.
-    pub fn resolve_provider_name(&self, name: &str) -> Option<String> {
-        if self.providers.contains_key(name) {
-            return Some(name.to_owned());
+    fn resolve_provider_key(&self, name: &str) -> Option<&str> {
+        if let Some((key, _)) = self.providers.get_key_value(name) {
+            return Some(key.as_str());
         }
         if !name.starts_with(ISOLATED_PREFIX) {
             let isolated = format!("{ISOLATED_PREFIX}{name}");
-            if self.providers.contains_key(&isolated) {
-                return Some(isolated);
+            if let Some((key, _)) = self.providers.get_key_value(&isolated) {
+                return Some(key.as_str());
             }
         } else if let Some(bare) = name.strip_prefix(ISOLATED_PREFIX) {
-            if self.providers.contains_key(bare) {
-                return Some(bare.to_owned());
+            if let Some((key, _)) = self.providers.get_key_value(bare) {
+                return Some(key.as_str());
             }
         }
         None
+    }
+
+    /// Map a stored or client-supplied provider name onto the current policy's provider key,
+    /// handling legacy bare names (`claude` -> `kitchen-claude`) and vice versa.
+    pub fn resolve_provider_name(&self, name: &str) -> Option<String> {
+        self.resolve_provider_key(name).map(str::to_owned)
     }
 
     /// Validate a model override choice for `provider`: either one of its pinned models, or
@@ -1770,7 +2103,7 @@ impl AgentPolicy {
     /// enrolled providers (`kitchen-antigravity`, `kitchen-openrouter`, `kitchen-gemini`, ...).
     pub fn effective_preferences(&self, stored: Option<&Value>) -> AgentPreferences {
         let raw: order_up_core::settings::StoredAgentPreferences = stored
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| order_up_core::settings::StoredAgentPreferences::deserialize(v).ok())
             .unwrap_or_default();
         self.effective_preferences_typed(Some(&raw))
     }
@@ -1782,57 +2115,62 @@ impl AgentPolicy {
     ) -> AgentPreferences {
         let default_stored = order_up_core::settings::StoredAgentPreferences::default();
         let raw = stored.unwrap_or(&default_stored);
-        let policy_order = self.ordered_providers();
-        let enrolled = self.enrolled_providers();
 
-        let mut order = Vec::with_capacity(policy_order.len());
-        let mut seen = BTreeSet::new();
+        let mut order = Vec::with_capacity(self.providers.len());
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for name in &raw.order {
-            if let Some(mapped) = self.resolve_provider_name(name) {
-                if seen.insert(mapped.clone()) {
-                    order.push(mapped);
+            if let Some(mapped) = self.resolve_provider_key(name) {
+                if seen.insert(mapped) {
+                    order.push(mapped.to_owned());
                 }
             }
         }
-        for name in &policy_order {
-            if seen.insert(name.clone()) {
+        for name in &self.default_order {
+            if let Some((key, _)) = self.providers.get_key_value(name.as_str()) {
+                if seen.insert(key.as_str()) {
+                    order.push(key.clone());
+                }
+            }
+        }
+        for name in self.providers.keys() {
+            if seen.insert(name.as_str()) {
                 order.push(name.clone());
             }
         }
 
-        let disabled_set: BTreeSet<String> = raw
+        let disabled_set: BTreeSet<&str> = raw
             .disabled
             .iter()
-            .filter_map(|name| self.resolve_provider_name(name))
+            .filter_map(|name| self.resolve_provider_key(name))
             .collect();
         let disabled: Vec<String> = order
             .iter()
-            .filter(|name| disabled_set.contains(*name))
+            .filter(|name| disabled_set.contains(name.as_str()))
             .cloned()
             .collect();
 
         let mut models = BTreeMap::new();
         for (name, model) in &raw.models {
-            if let Some(mapped) = self.resolve_provider_name(name) {
-                if self.is_valid_model_choice(&mapped, model) {
-                    models.insert(mapped, model.clone());
+            if let Some(mapped) = self.resolve_provider_key(name) {
+                if self.is_valid_model_choice(mapped, model) {
+                    models.insert(mapped.to_owned(), model.clone());
                 }
             }
         }
 
         let mut review_models = BTreeMap::new();
         for (name, model) in &raw.review_models {
-            if let Some(mapped) = self.resolve_provider_name(name) {
-                if self.is_valid_model_choice(&mapped, model) {
-                    review_models.insert(mapped, model.clone());
+            if let Some(mapped) = self.resolve_provider_key(name) {
+                if self.is_valid_model_choice(mapped, model) {
+                    review_models.insert(mapped.to_owned(), model.clone());
                 }
             }
         }
 
         let normalize_role = |candidate: Option<&str>| -> Option<String> {
-            let mapped = candidate.and_then(|name| self.resolve_provider_name(name))?;
-            if enrolled.contains(&mapped) && !disabled_set.contains(&mapped) {
-                Some(mapped)
+            let mapped = candidate.and_then(|name| self.resolve_provider_key(name))?;
+            if self.is_enrolled(mapped) && !disabled_set.contains(mapped) {
+                Some(mapped.to_owned())
             } else {
                 None
             }
@@ -1906,18 +2244,33 @@ impl AgentPolicy {
         }
     }
 
-    fn same_model(&self, actor: &AgentActor, author: &AgentActor, recorded: Option<&str>) -> bool {
-        if model_identity(&actor.model) != model_identity(&author.model) {
+    fn same_model_parts(
+        &self,
+        provider: &str,
+        model: &str,
+        author: &AgentActor,
+        recorded: Option<&str>,
+    ) -> bool {
+        if model_identity(model) != model_identity(&author.model) {
             return false;
         }
-        let actor_fam = self.model_family_for(&actor.provider, &actor.model);
-        let author_fam = recorded
-            .map(ToOwned::to_owned)
-            .or_else(|| self.model_family_for(&author.provider, &author.model));
-        match (actor_fam, author_fam) {
+        let actor_fam = self.model_family_for(provider, model);
+        let author_fam_owned;
+        let author_fam = match recorded {
+            Some(r) => Some(r),
+            None => {
+                author_fam_owned = self.model_family_for(&author.provider, &author.model);
+                author_fam_owned.as_deref()
+            }
+        };
+        match (actor_fam.as_deref(), author_fam) {
             (Some(a), Some(b)) => a == b,
             _ => true,
         }
+    }
+
+    fn same_model(&self, actor: &AgentActor, author: &AgentActor, recorded: Option<&str>) -> bool {
+        self.same_model_parts(&actor.provider, &actor.model, author, recorded)
     }
 
     /// Return the Paseo mode for a role. An empty string selects a modeless
@@ -2007,14 +2360,13 @@ impl AgentPolicy {
         available_providers: &BTreeSet<String>,
         cooldowns: &BTreeSet<String>,
     ) -> Result<AgentActor> {
-        let enrolled = self.enrolled_providers();
         let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
         let candidates: Vec<&str> = match prefs.coder.as_deref() {
             Some(pin) => vec![pin],
             None => prefs.order.iter().map(String::as_str).collect(),
         };
         for provider in candidates {
-            if !enrolled.contains(provider)
+            if !self.is_enrolled(provider)
                 || !self.providers[provider].allows(AgentRole::Coder)
                 || disabled.contains(provider)
                 || cooldowns.contains(provider)
@@ -2045,20 +2397,46 @@ impl AgentPolicy {
         author: &AgentActor,
         author_family: Option<&str>,
     ) -> Result<(AgentActor, ReviewIndependence)> {
-        let enrolled = self.enrolled_providers();
-        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
-        let written_by: Option<String> = author_family
-            .map(ToOwned::to_owned)
-            .or_else(|| self.model_family_for(&author.provider, &author.model));
+        self.select_reviewer_inner(
+            prefs,
+            prefs.reviewer.as_deref(),
+            ReviewModelMode::Prefs,
+            available_providers,
+            cooldowns,
+            author,
+            author_family,
+        )
+    }
 
-        let candidate_providers: Vec<&str> = match prefs.reviewer.as_deref() {
+    #[allow(clippy::too_many_arguments)]
+    fn select_reviewer_inner(
+        &self,
+        prefs: &AgentPreferences,
+        reviewer_pin: Option<&str>,
+        model_mode: ReviewModelMode<'_>,
+        available_providers: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+        author: &AgentActor,
+        author_family: Option<&str>,
+    ) -> Result<(AgentActor, ReviewIndependence)> {
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let written_by_owned;
+        let written_by = match author_family {
+            Some(fam) => Some(fam),
+            None => {
+                written_by_owned = self.model_family_for(&author.provider, &author.model);
+                written_by_owned.as_deref()
+            }
+        };
+
+        let candidate_providers: Vec<&str> = match reviewer_pin {
             Some(pin) => vec![pin],
             None => prefs.order.iter().map(String::as_str).collect(),
         };
 
         let mut candidates = Vec::new();
         for provider in candidate_providers {
-            if !enrolled.contains(provider)
+            if !self.is_enrolled(provider)
                 || disabled.contains(provider)
                 || cooldowns.contains(provider)
                 || !available_providers.contains(provider)
@@ -2068,7 +2446,28 @@ impl AgentPolicy {
             if !self.providers[provider].allows(AgentRole::Reviewer) {
                 continue;
             }
-            if let Some(model) = self.preferred_review_model(provider, prefs) {
+            let model = match model_mode {
+                ReviewModelMode::Prefs => self.preferred_review_model(provider, prefs),
+                ReviewModelMode::OtherThanAuthor => {
+                    let spec = &self.providers[provider];
+                    spec.models
+                        .iter()
+                        .find(|m| !self.same_model_parts(provider, m, author, author_family))
+                        .cloned()
+                        .or_else(|| self.preferred_review_model_without_override(provider, prefs))
+                }
+                ReviewModelMode::ForceAuthor(forced) => {
+                    let spec = &self.providers[provider];
+                    if provider == forced.provider
+                        && (spec.models.contains(&forced.model) || spec.catalog)
+                    {
+                        Some(forced.model.clone())
+                    } else {
+                        self.preferred_review_model_without_override(provider, prefs)
+                    }
+                }
+            };
+            if let Some(model) = model {
                 candidates.push(AgentActor {
                     provider: provider.to_owned(),
                     model,
@@ -2076,7 +2475,7 @@ impl AgentPolicy {
             }
         }
 
-        if let Some(written_fam) = written_by.as_deref() {
+        if let Some(written_fam) = written_by {
             for actor in &candidates {
                 if let Some(fam) = self.model_family_for(&actor.provider, &actor.model) {
                     if fam != written_fam {
@@ -2086,7 +2485,7 @@ impl AgentPolicy {
             }
         }
         for actor in &candidates {
-            if !self.same_model(actor, author, written_by.as_deref()) {
+            if !self.same_model(actor, author, written_by) {
                 return Ok((actor.clone(), ReviewIndependence::OtherModel));
             }
         }
@@ -2122,42 +2521,26 @@ impl AgentPolicy {
             let second = (primary.1 != ReviewIndependence::OtherProvider).then(|| primary.clone());
             return Ok((primary, second));
         }
-        let mut second = primary.clone();
-        let mut alternate = prefs.clone();
-        if primary.1 == ReviewIndependence::FreshSession {
+        let (alt_pin, alt_mode) = if primary.1 == ReviewIndependence::FreshSession {
             // Explicit primary pins still apply. Try other enrolled providers,
             // then another model on the same subscription.
-            alternate.reviewer = None;
-            alternate.review_models.clear();
-            for (name, spec) in &self.providers {
-                if let Some(model) = spec.models.iter().find(|model| {
-                    !self.same_model(
-                        &AgentActor {
-                            provider: name.clone(),
-                            model: (*model).clone(),
-                        },
-                        author,
-                        family,
-                    )
-                }) {
-                    alternate.review_models.insert(name.clone(), model.clone());
-                }
-            }
+            (None, ReviewModelMode::OtherThanAuthor)
         } else {
-            alternate.reviewer = Some(author.provider.clone());
-            alternate
-                .review_models
-                .insert(author.provider.clone(), author.model.clone());
-        }
-        if let Ok(candidate) =
-            self.select_reviewer(&alternate, available, cooldowns, author, family)
-        {
-            if (candidate.1 == ReviewIndependence::FreshSession)
-                != (primary.1 == ReviewIndependence::FreshSession)
-            {
-                second = candidate;
-            }
-        }
+            (
+                Some(author.provider.as_str()),
+                ReviewModelMode::ForceAuthor(author),
+            )
+        };
+        let second = self
+            .select_reviewer_inner(
+                prefs, alt_pin, alt_mode, available, cooldowns, author, family,
+            )
+            .ok()
+            .filter(|candidate| {
+                (candidate.1 == ReviewIndependence::FreshSession)
+                    != (primary.1 == ReviewIndependence::FreshSession)
+            })
+            .unwrap_or_else(|| primary.clone());
         Ok((primary, Some(second)))
     }
 
@@ -2171,17 +2554,12 @@ impl AgentPolicy {
         spec.models.first().cloned()
     }
 
-    pub fn preferred_review_model(
+    fn preferred_review_model_without_override(
         &self,
         provider: &str,
         prefs: &AgentPreferences,
     ) -> Option<String> {
         let spec = self.providers.get(provider)?;
-        if let Some(chosen) = prefs.review_models.get(provider) {
-            if spec.models.contains(chosen) || spec.catalog {
-                return Some(chosen.clone());
-            }
-        }
         if let Some(chosen) = prefs.models.get(provider) {
             if spec.models.contains(chosen) || spec.catalog {
                 return Some(chosen.clone());
@@ -2198,6 +2576,20 @@ impl AgentPolicy {
             }
         }
         spec.models.first().cloned()
+    }
+
+    pub fn preferred_review_model(
+        &self,
+        provider: &str,
+        prefs: &AgentPreferences,
+    ) -> Option<String> {
+        let spec = self.providers.get(provider)?;
+        if let Some(chosen) = prefs.review_models.get(provider) {
+            if spec.models.contains(chosen) || spec.catalog {
+                return Some(chosen.clone());
+            }
+        }
+        self.preferred_review_model_without_override(provider, prefs)
     }
 
     /// Resolve opt-in advisor routing policy for `(target_id, task_kind)`.
@@ -2294,38 +2686,42 @@ impl AgentPolicy {
         author_family: Option<&str>,
         require_other_family: bool,
     ) -> Result<(AgentActor, ReviewIndependence)> {
-        let enrolled = self.enrolled_providers();
         let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
-        let written_by: Option<String> = author_family
-            .map(ToOwned::to_owned)
-            .or_else(|| self.model_family_for(&author.provider, &author.model));
+        let written_by_owned;
+        let written_by = match author_family {
+            Some(fam) => Some(fam),
+            None => {
+                written_by_owned = self.model_family_for(&author.provider, &author.model);
+                written_by_owned.as_deref()
+            }
+        };
 
-        let candidate_providers: Vec<String> = if let Some(pin) = prefs.advisor.as_deref() {
-            vec![pin.to_owned()]
+        let candidate_providers: Vec<&str> = if let Some(pin) = prefs.advisor.as_deref() {
+            vec![pin]
         } else {
             let mut ordered = Vec::new();
-            let mut seen = BTreeSet::new();
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
             if let Some(ref defs) = self.defaults {
                 for p in &defs.advisor {
-                    if let Some(mapped) = self.resolve_provider_name(p) {
-                        if seen.insert(mapped.clone()) {
+                    if let Some(mapped) = self.resolve_provider_key(p) {
+                        if seen.insert(mapped) {
                             ordered.push(mapped);
                         }
                     }
                 }
             }
             for p in &prefs.order {
-                if seen.insert(p.clone()) {
-                    ordered.push(p.clone());
+                if seen.insert(p.as_str()) {
+                    ordered.push(p.as_str());
                 }
             }
             ordered
         };
 
         let mut candidates = Vec::new();
-        for provider in &candidate_providers {
-            if !enrolled.contains(provider)
-                || disabled.contains(provider.as_str())
+        for provider in candidate_providers {
+            if !self.is_enrolled(provider)
+                || disabled.contains(provider)
                 || cooldowns.contains(provider)
                 || !available_providers.contains(provider)
             {
@@ -2336,13 +2732,13 @@ impl AgentPolicy {
             }
             if let Some(model) = self.preferred_advisor_model(provider, prefs) {
                 candidates.push(AgentActor {
-                    provider: provider.clone(),
+                    provider: provider.to_owned(),
                     model,
                 });
             }
         }
 
-        if let Some(written_fam) = written_by.as_deref() {
+        if let Some(written_fam) = written_by {
             for actor in &candidates {
                 if let Some(fam) = self.model_family_for(&actor.provider, &actor.model) {
                     if fam != written_fam {
@@ -2356,11 +2752,11 @@ impl AgentPolicy {
                 "No cross-family advisor provider is available (coder={}/{}, family={})",
                 author.provider,
                 author.model,
-                written_by.as_deref().unwrap_or("unknown")
+                written_by.unwrap_or("unknown")
             );
         }
         for actor in &candidates {
-            if !self.same_model(actor, author, written_by.as_deref()) {
+            if !self.same_model(actor, author, written_by) {
                 return Ok((actor.clone(), ReviewIndependence::OtherModel));
             }
         }
@@ -2380,33 +2776,32 @@ impl AgentPolicy {
         available_providers: &BTreeSet<String>,
         cooldowns: &BTreeSet<String>,
     ) -> Result<AgentActor> {
-        let enrolled = self.enrolled_providers();
         let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
-        let candidate_providers: Vec<String> = if let Some(pin) = prefs.recon.as_deref() {
-            vec![pin.to_owned()]
+        let candidate_providers: Vec<&str> = if let Some(pin) = prefs.recon.as_deref() {
+            vec![pin]
         } else {
             let mut ordered = Vec::new();
-            let mut seen = BTreeSet::new();
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
             if let Some(ref defs) = self.defaults {
                 for p in &defs.recon {
-                    if let Some(mapped) = self.resolve_provider_name(p) {
-                        if seen.insert(mapped.clone()) {
+                    if let Some(mapped) = self.resolve_provider_key(p) {
+                        if seen.insert(mapped) {
                             ordered.push(mapped);
                         }
                     }
                 }
             }
             for p in &prefs.order {
-                if seen.insert(p.clone()) {
-                    ordered.push(p.clone());
+                if seen.insert(p.as_str()) {
+                    ordered.push(p.as_str());
                 }
             }
             ordered
         };
 
-        for provider in &candidate_providers {
-            if !enrolled.contains(provider)
-                || disabled.contains(provider.as_str())
+        for provider in candidate_providers {
+            if !self.is_enrolled(provider)
+                || disabled.contains(provider)
                 || cooldowns.contains(provider)
                 || !available_providers.contains(provider)
             {
@@ -2417,7 +2812,7 @@ impl AgentPolicy {
             }
             if let Some(model) = self.preferred_recon_model(provider, prefs) {
                 return Ok(AgentActor {
-                    provider: provider.clone(),
+                    provider: provider.to_owned(),
                     model,
                 });
             }
@@ -3514,6 +3909,75 @@ rogue_key = "boom"
         )
         .unwrap();
         assert!(ControllerConfig::from_json_file(&rel_cfg_path).is_err());
+    }
+
+    #[test]
+    fn file_stamp_settle_window_and_fast_rewrite_visibility() {
+        assert!(FILE_CACHE_SETTLE_WINDOW >= Duration::from_secs(2));
+        let base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp = FileStamp {
+            len: 64,
+            modified: Some(base),
+            #[cfg(unix)]
+            dev: 1,
+            #[cfg(unix)]
+            ino: 2,
+            #[cfg(unix)]
+            mtime_sec: 1_700_000_000,
+            #[cfg(unix)]
+            mtime_nsec: 0,
+            #[cfg(unix)]
+            ctime_sec: 1_700_000_000,
+            #[cfg(unix)]
+            ctime_nsec: 0,
+        };
+        assert!(!stamp.is_settled(base + Duration::from_millis(500), FILE_CACHE_SETTLE_WINDOW));
+        assert!(!stamp.is_settled(base + Duration::from_secs(1), FILE_CACHE_SETTLE_WINDOW));
+        assert!(stamp.is_settled(base + Duration::from_secs(2), FILE_CACHE_SETTLE_WINDOW));
+
+        // Rapid same-second rewrites of both projects.toml and agents.toml must be observed immediately.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let projects_path = dir.path().join("projects.toml");
+        let agents_path = dir.path().join("agents.toml");
+        std::fs::write(
+            &projects_path,
+            "version = 2\n[targets.alpha]\nname = \"Alpha\"\nproject = \"ALP\"\nrepository = \"org/alpha\"\nbranch = \"main\"\ndeployment = \"Manual.\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &agents_path,
+            "enrolled = [\"codex\"]\n[providers.codex]\nadapter = \"codex\"\nmodels = [\"gpt-5.4\"]\n",
+        )
+        .unwrap();
+        let mut cfg: ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": dir.path(),
+            "owner": "alice",
+            "projects_file": projects_path,
+            "agents_policy_file": agents_path,
+        }))
+        .unwrap();
+        assert!(cfg.load_registry().targets.contains_key("alpha"));
+        assert_eq!(cfg.load_agent_policy().enrolled, vec!["codex"]);
+
+        // Same-length in-place overwrite within milliseconds must still be observed.
+        std::fs::write(
+            &projects_path,
+            "version = 2\n[targets.bravo]\nname = \"Bravo\"\nproject = \"BRV\"\nrepository = \"org/bravo\"\nbranch = \"main\"\ndeployment = \"Manual.\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &agents_path,
+            "enrolled = [\"claud\"]\n[providers.claud]\nadapter = \"claude\"\nmodels = [\"sonnet\"]\n",
+        )
+        .unwrap();
+        assert!(cfg.load_registry().targets.contains_key("bravo"));
+        assert_eq!(cfg.load_agent_policy().enrolled, vec!["claud"]);
+
+        // Removing agents_policy_file falls back cleanly to the shared default policy.
+        cfg.agents_policy_file = None;
+        let def1 = cfg.load_agent_policy();
+        let def2 = cfg.load_agent_policy();
+        assert!(Arc::ptr_eq(&def1, &def2));
     }
 }
 

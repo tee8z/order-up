@@ -373,7 +373,7 @@ pub struct SpecialistVerdictPayload {
 
 /// Validates and parses a raw JSON payload returned by a domain specialist turn.
 pub fn parse_specialist_verdict(raw: &Value) -> anyhow::Result<SpecialistVerdictPayload> {
-    let mut parsed: SpecialistVerdictPayload = serde_json::from_value(raw.clone())
+    let mut parsed: SpecialistVerdictPayload = SpecialistVerdictPayload::deserialize(raw)
         .map_err(|e| anyhow::anyhow!("Invalid specialist review payload: {e}"))?;
     if !matches!(parsed.verdict.as_str(), "pass" | "changes" | "escalate") {
         anyhow::bail!("Invalid specialist review verdict `{}`", parsed.verdict);

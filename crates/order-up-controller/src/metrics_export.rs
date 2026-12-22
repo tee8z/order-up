@@ -5,6 +5,7 @@
 //! a partial file.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -41,31 +42,48 @@ const SPANS: &[(&str, &str, &str)] = &[
     ("pr_open", "merged", "pr_to_merge"),
 ];
 
-fn escape_label(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('"', "\\\"")
-}
-
-fn format_samples(
-    lines: &mut Vec<String>,
-    name: &str,
-    labels: &[&str],
-    values: &BTreeMap<Vec<String>, String>,
-) {
-    for (key, val) in values {
-        if labels.is_empty() {
-            lines.push(format!("{name} {val}"));
-        } else {
-            let pairs: Vec<String> = labels
-                .iter()
-                .zip(key.iter())
-                .map(|(l, v)| format!("{l}=\"{}\"", escape_label(v)))
-                .collect();
-            lines.push(format!("{name}{{{}}} {val}", pairs.join(",")));
+fn write_escaped_label(out: &mut String, value: &str) {
+    if !value.contains(['\\', '\n', '"']) {
+        out.push_str(value);
+        return;
+    }
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
         }
     }
+}
+
+fn write_metric_header(out: &mut String, name: &str, help: &str, metric_type: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {metric_type}");
+}
+
+fn write_sample(
+    out: &mut String,
+    name: &str,
+    labels: &[&str],
+    values: &[&str],
+    val: impl std::fmt::Display,
+) {
+    out.push_str(name);
+    if !labels.is_empty() {
+        out.push('{');
+        for (idx, (label, value)) in labels.iter().zip(values.iter()).enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(label);
+            out.push_str("=\"");
+            write_escaped_label(out, value);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    let _ = writeln!(out, " {val}");
 }
 
 /// Build the complete Prometheus textfile snapshot from a single consistent read-only
@@ -82,75 +100,76 @@ pub(crate) async fn render_monitoring_snapshot(
     minimum_runs: u32,
 ) -> Result<(String, String)> {
     let snap = read_db.metrics_snapshot_data().await?;
-    let mut pairing = crate::pairing::Pairings::default();
 
-    let mut providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (provider, model) in snap.assignment_models {
-        providers.entry(provider).or_default().insert(model);
+    let mut providers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (provider, model) in &snap.assignment_models {
+        providers
+            .entry(provider.as_str())
+            .or_default()
+            .insert(model.as_str());
     }
 
-    let mut targets: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
-    let mut reached: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut open_prs: BTreeMap<String, u64> = BTreeMap::new();
-    let mut queue: BTreeMap<String, u64> = QUEUES.iter().map(|s| ((*s).to_owned(), 0)).collect();
+    let mut targets: BTreeMap<&str, (&str, &'static str)> = BTreeMap::new();
+    let mut reached: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut open_prs: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut queue: BTreeMap<&str, u64> = QUEUES.iter().map(|&s| (s, 0)).collect();
 
-    for row in snap.runs {
+    for row in &snap.runs {
         let kind = if row.stage_id.is_empty() {
             "implement"
         } else {
             "stage"
         };
-        targets.insert(row.id.clone(), (row.target_id.clone(), kind));
-        reached.insert((row.id, row.stage.clone()));
-        if row.stage == "pr_open" {
-            *open_prs.entry(row.target_id).or_default() += 1;
+        let target_id = row.target_id.as_str();
+        let stage = row.stage.as_str();
+        targets.insert(row.id.as_str(), (target_id, kind));
+        reached.insert((row.id.as_str(), stage));
+        if stage == "pr_open" {
+            *open_prs.entry(target_id).or_default() += 1;
         }
-        if QUEUES.contains(&row.stage.as_str()) && row.cancel == 0 {
-            *queue.entry(row.stage).or_default() += 1;
+        if QUEUES.contains(&stage) && row.cancel == 0 {
+            *queue.entry(stage).or_default() += 1;
         }
     }
 
-    let mut times: BTreeMap<(String, i64), BTreeMap<String, OffsetDateTime>> = BTreeMap::new();
-    for row in snap.transitions {
-        reached.insert((row.run_id.clone(), row.stage.clone()));
-        if let Some(raw) = row.stamp {
-            if let Ok(ts) = OffsetDateTime::parse(&raw, &Rfc3339) {
+    let mut times: BTreeMap<(&str, i64), BTreeMap<&str, OffsetDateTime>> = BTreeMap::new();
+    for row in &snap.transitions {
+        reached.insert((row.run_id.as_str(), row.stage.as_str()));
+        if let Some(ref raw) = row.stamp {
+            if let Ok(ts) = OffsetDateTime::parse(raw, &Rfc3339) {
                 times
-                    .entry((row.run_id, row.attempt))
+                    .entry((row.run_id.as_str(), row.attempt))
                     .or_default()
-                    .insert(row.stage, ts);
+                    .insert(row.stage.as_str(), ts);
             }
         }
     }
 
-    let mut github_created: BTreeMap<(String, i64), OffsetDateTime> = BTreeMap::new();
-    for row in snap.published_pr_times {
+    let mut github_created: BTreeMap<(&str, i64), OffsetDateTime> = BTreeMap::new();
+    for row in &snap.published_pr_times {
         if let Ok(ts) = OffsetDateTime::parse(&row.created_at, &Rfc3339) {
-            github_created.insert((row.run_id, row.attempt), ts);
+            github_created.insert((row.run_id.as_str(), row.attempt), ts);
         }
     }
 
-    let mut outcomes: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    for (run_id, stage) in &reached {
-        if OUTCOMES.contains(&stage.as_str()) {
-            if let Some((target, kind)) = targets.get(run_id) {
-                *outcomes
-                    .entry(vec![target.clone(), (*kind).to_owned(), stage.clone()])
-                    .or_default() += 1;
+    let mut outcomes: BTreeMap<(&str, &'static str, &str), u64> = BTreeMap::new();
+    for &(run_id, stage) in &reached {
+        if OUTCOMES.contains(&stage) {
+            if let Some(&(target, kind)) = targets.get(run_id) {
+                *outcomes.entry((target, kind, stage)).or_default() += 1;
             }
         }
     }
 
-    let mut duration_sum: BTreeMap<Vec<String>, f64> = BTreeMap::new();
-    let mut duration_count: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    for ((run_id, attempt), stamps) in &times {
-        let Some((target, _)) = targets.get(run_id) else {
+    let mut durations: BTreeMap<(&str, &'static str), (f64, u64)> = BTreeMap::new();
+    for (&(run_id, attempt), stamps) in &times {
+        let Some(&(target, _)) = targets.get(run_id) else {
             continue;
         };
         for &(start, finish, span) in SPANS {
             let since = if span == "pr_to_merge" {
                 github_created
-                    .get(&(run_id.clone(), *attempt))
+                    .get(&(run_id, attempt))
                     .or_else(|| stamps.get(start))
             } else {
                 stamps.get(start)
@@ -158,63 +177,59 @@ pub(crate) async fn render_monitoring_snapshot(
             if let (Some(s), Some(f)) = (since, stamps.get(finish)) {
                 let secs = (*f - *s).as_seconds_f64();
                 if secs >= 0.0 {
-                    let key = vec![target.clone(), span.to_owned()];
-                    *duration_sum.entry(key.clone()).or_default() += secs;
-                    *duration_count.entry(key).or_default() += 1;
+                    let entry = durations.entry((target, span)).or_default();
+                    entry.0 += secs;
+                    entry.1 += 1;
                 }
             }
         }
     }
 
-    let mut round_counts: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut verdicts: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut first_pass: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut coders: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut reviewers: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut explicit_attempts: BTreeSet<(String, i64)> = BTreeSet::new();
-    let mut legacy_authors: BTreeMap<(String, i64), Vec<String>> = BTreeMap::new();
+    let mut pairing = crate::pairing::Pairings::default();
+    let mut round_counts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    let mut verdicts: BTreeMap<(&str, &str, &str), u64> = BTreeMap::new();
+    let mut first_pass: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut coders: BTreeMap<(&str, &str, &str), u64> = BTreeMap::new();
+    let mut reviewers: BTreeMap<crate::pairing::PairingKey<'_>, u64> = BTreeMap::new();
+    let mut explicit_attempts: BTreeSet<(&str, i64)> = BTreeSet::new();
+    let mut legacy_authors: BTreeMap<(&str, i64), (&str, &str, &str)> = BTreeMap::new();
 
-    for row in snap.rounds {
-        if let Some((target, _)) = targets.get(&row.run_id) {
-            pairing.observe(&row, target, &providers);
-        }
-        let run_id = row.run_id;
-        let Some((target, _)) = targets.get(&run_id) else {
+    for row in &snap.rounds {
+        let run_id = row.run_id.as_str();
+        let Some(&(target, _)) = targets.get(run_id) else {
             continue;
         };
         let attempt = row.attempt;
         let round = row.round;
-        let kind = row.kind;
-        let outcome = row.outcome;
-        let rev_provider = row.reviewer_provider;
-        let detail = row.detail;
+        let kind = row.kind.as_str();
+        let outcome = row.outcome.as_deref();
+        let rev_provider = row.reviewer_provider.as_deref();
 
         if kind != "coder_assignment" && kind != "provider_failure" {
-            *round_counts
-                .entry(vec![target.clone(), kind.clone()])
-                .or_default() += 1;
+            *round_counts.entry((target, kind)).or_default() += 1;
         }
-        if kind == "full" && attempt == 1 && round == 1 && outcome.as_deref() == Some("pass") {
-            *first_pass.entry(vec![target.clone()]).or_default() += 1;
+        if kind == "full" && attempt == 1 && round == 1 && outcome == Some("pass") {
+            *first_pass.entry(target).or_default() += 1;
         }
         if kind == "review" {
-            if let (Some(rp), Some(oc)) = (&rev_provider, &outcome) {
-                if matches!(oc.as_str(), "pass" | "changes" | "escalate") {
-                    *verdicts
-                        .entry(vec![target.clone(), rp.clone(), oc.clone()])
-                        .or_default() += 1;
+            if let (Some(rp), Some(oc)) = (rev_provider, outcome) {
+                if matches!(oc, "pass" | "changes" | "escalate") {
+                    *verdicts.entry((target, rp, oc)).or_default() += 1;
                 }
             }
         }
-        if !matches!(
-            kind.as_str(),
-            "coder_assignment" | "review" | "provider_failure"
-        ) {
+        if !matches!(kind, "coder_assignment" | "review" | "provider_failure") {
             continue;
         }
-        let Some(record) = detail
+        let parsed_detail = row
+            .detail
             .as_deref()
-            .and_then(|d| serde_json::from_str::<Value>(d).ok())
+            .and_then(|d| serde_json::from_str::<Value>(d).ok());
+        if kind == "review" {
+            pairing.observe_parsed(row, parsed_detail.as_ref(), target, &providers);
+        }
+        let Some(record) = parsed_detail
+            .as_ref()
             .filter(|v| v.get("assignment_version").and_then(Value::as_i64) == Some(1))
         else {
             continue;
@@ -222,38 +237,34 @@ pub(crate) async fn render_monitoring_snapshot(
         let Some((cp, cm)) = model_labels(record.get("coder"), &providers) else {
             continue;
         };
-        let role = record
+        let role_raw = record
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if kind == "coder_assignment" && role == "implement" {
-            *coders.entry(vec![target.clone(), cp, cm]).or_default() += 1;
+        if kind == "coder_assignment" && role_raw == "implement" {
+            *coders.entry((target, cp, cm)).or_default() += 1;
             explicit_attempts.insert((run_id, attempt));
-        } else if matches!(kind.as_str(), "review" | "provider_failure")
-            && matches!(role, "review" | "second-review")
-        {
-            let independence = record
+        } else if matches!(kind, "review" | "provider_failure") {
+            let role: &'static str = match role_raw {
+                "review" => "review",
+                "second-review" => "second-review",
+                _ => continue,
+            };
+            let independence: &'static str = match record
                 .get("independence")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
+                .unwrap_or_default()
+            {
+                "other-provider" => "other-provider",
+                "other-model" => "other-model",
+                "fresh-session" => "fresh-session",
+                _ => continue,
+            };
             if let Some((rp, rm)) = model_labels(record.get("reviewer"), &providers) {
-                if matches!(
-                    independence,
-                    "other-provider" | "other-model" | "fresh-session"
-                ) {
-                    *reviewers
-                        .entry(vec![
-                            target.clone(),
-                            cp.clone(),
-                            cm.clone(),
-                            rp,
-                            rm,
-                            role.to_owned(),
-                            independence.to_owned(),
-                        ])
-                        .or_default() += 1;
-                    legacy_authors.insert((run_id, attempt), vec![target.clone(), cp, cm]);
-                }
+                *reviewers
+                    .entry((target, cp, cm, rp, rm, role, independence))
+                    .or_default() += 1;
+                legacy_authors.insert((run_id, attempt), (target, cp, cm));
             }
         }
     }
@@ -265,64 +276,90 @@ pub(crate) async fn render_monitoring_snapshot(
 
     let hold_enabled: bool = snap.execution_hold.as_ref().is_some_and(|h| h.enabled);
 
-    let mut lines = Vec::new();
-    let emit_u64 = |lines: &mut Vec<String>,
-                    name: &str,
-                    help: &str,
-                    metric_type: &str,
-                    labels: &[&str],
-                    map: &BTreeMap<Vec<String>, u64>| {
-        lines.push(format!("# HELP {name} {help}"));
-        lines.push(format!("# TYPE {name} {metric_type}"));
-        let formatted: BTreeMap<Vec<String>, String> = map
-            .iter()
-            .map(|(k, v)| (k.clone(), v.to_string()))
-            .collect();
-        format_samples(lines, name, labels, &formatted);
-    };
+    let mut out = String::with_capacity(8192);
 
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_runs_total",
         "Runs that reached each outcome.",
         "counter",
-        &["target", "kind", "outcome"],
-        &outcomes,
     );
-    emit_u64(
-        &mut lines,
+    for (&(target, kind, outcome), &val) in &outcomes {
+        write_sample(
+            &mut out,
+            "kitchen_runs_total",
+            &["target", "kind", "outcome"],
+            &[target, kind, outcome],
+            val,
+        );
+    }
+
+    write_metric_header(
+        &mut out,
         "kitchen_verification_first_pass_total",
         "Runs passing their first full verification.",
         "counter",
-        &["target"],
-        &first_pass,
     );
-    emit_u64(
-        &mut lines,
+    for (&target, &val) in &first_pass {
+        write_sample(
+            &mut out,
+            "kitchen_verification_first_pass_total",
+            &["target"],
+            &[target],
+            val,
+        );
+    }
+
+    write_metric_header(
+        &mut out,
         "kitchen_rounds_total",
         "Recorded rounds.",
         "counter",
-        &["target", "kind"],
-        &round_counts,
     );
-    emit_u64(
-        &mut lines,
+    for (&(target, kind), &val) in &round_counts {
+        write_sample(
+            &mut out,
+            "kitchen_rounds_total",
+            &["target", "kind"],
+            &[target, kind],
+            val,
+        );
+    }
+
+    write_metric_header(
+        &mut out,
         "kitchen_review_verdicts_total",
         "Completed reviews by provider and verdict.",
         "counter",
-        &["target", "reviewer_provider", "verdict"],
-        &verdicts,
     );
-    emit_u64(
-        &mut lines,
+    for (&(target, rp, oc), &val) in &verdicts {
+        write_sample(
+            &mut out,
+            "kitchen_review_verdicts_total",
+            &["target", "reviewer_provider", "verdict"],
+            &[target, rp, oc],
+            val,
+        );
+    }
+
+    write_metric_header(
+        &mut out,
         "kitchen_coding_assignments_total",
         "Coding assignments by selected provider and model.",
         "counter",
-        &["target", "coder_provider", "coder_model"],
-        &coders,
     );
-    for (labels, count) in &pairing.secondary {
-        *reviewers.entry(labels.clone()).or_default() += count;
+    for (&(target, cp, cm), &val) in &coders {
+        write_sample(
+            &mut out,
+            "kitchen_coding_assignments_total",
+            &["target", "coder_provider", "coder_model"],
+            &[target, cp, cm],
+            val,
+        );
+    }
+
+    for (&labels, &count) in &pairing.secondary {
+        *reviewers.entry(labels).or_default() += count;
     }
     for (name, help, label, data) in [
         (
@@ -356,11 +393,38 @@ pub(crate) async fn render_monitoring_snapshot(
             &pairing.escapes,
         ),
     ] {
-        emit_u64(
-            &mut lines,
-            name,
-            help,
-            "counter",
+        write_metric_header(&mut out, name, help, "counter");
+        let label_names = [
+            "target",
+            "coder_provider",
+            "coder_model",
+            "reviewer_provider",
+            "reviewer_model",
+            "role",
+            "independence",
+            label,
+        ];
+        for (&(t, cp, cm, rp, rm, role, ind, extra), &val) in data {
+            write_sample(
+                &mut out,
+                name,
+                &label_names,
+                &[t, cp, cm, rp, rm, role, ind, extra],
+                val,
+            );
+        }
+    }
+
+    write_metric_header(
+        &mut out,
+        "kitchen_review_assignments_total",
+        "Review assignments by coder, reviewer and independence level.",
+        "counter",
+    );
+    for (&(t, cp, cm, rp, rm, role, ind), &val) in &reviewers {
+        write_sample(
+            &mut out,
+            "kitchen_review_assignments_total",
             &[
                 "target",
                 "coder_provider",
@@ -369,106 +433,90 @@ pub(crate) async fn render_monitoring_snapshot(
                 "reviewer_model",
                 "role",
                 "independence",
-                label,
             ],
-            data,
+            &[t, cp, cm, rp, rm, role, ind],
+            val,
         );
     }
-    emit_u64(
-        &mut lines,
-        "kitchen_review_assignments_total",
-        "Review assignments by coder, reviewer and independence level.",
-        "counter",
-        &[
-            "target",
-            "coder_provider",
-            "coder_model",
-            "reviewer_provider",
-            "reviewer_model",
-            "role",
-            "independence",
-        ],
-        &reviewers,
-    );
 
-    let open_prs_map: BTreeMap<Vec<String>, u64> =
-        open_prs.into_iter().map(|(k, v)| (vec![k], v)).collect();
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_prs_open",
         "Runs awaiting PR disposition.",
         "gauge",
-        &["target"],
-        &open_prs_map,
     );
+    for (&target, &val) in &open_prs {
+        write_sample(&mut out, "kitchen_prs_open", &["target"], &[target], val);
+    }
 
-    let queue_map: BTreeMap<Vec<String>, u64> =
-        queue.into_iter().map(|(k, v)| (vec![k], v)).collect();
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_queue_depth",
         "Pending runs by queue.",
         "gauge",
-        &["stage"],
-        &queue_map,
     );
+    for (&stage, &val) in &queue {
+        write_sample(&mut out, "kitchen_queue_depth", &["stage"], &[stage], val);
+    }
 
-    lines.push("# HELP kitchen_hold_enabled Whether dispatch is on hold.".to_owned());
-    lines.push("# TYPE kitchen_hold_enabled gauge".to_owned());
-    lines.push(format!(
-        "kitchen_hold_enabled {}",
-        usize::from(hold_enabled)
-    ));
-
-    lines.push(
-        "# HELP kitchen_controller_heartbeat_timestamp_seconds Unix time of the latest controller heartbeat."
-            .to_owned(),
+    write_metric_header(
+        &mut out,
+        "kitchen_hold_enabled",
+        "Whether dispatch is on hold.",
+        "gauge",
     );
-    lines.push("# TYPE kitchen_controller_heartbeat_timestamp_seconds gauge".to_owned());
-    lines.push(format!(
+    let _ = writeln!(out, "kitchen_hold_enabled {}", usize::from(hold_enabled));
+
+    write_metric_header(
+        &mut out,
+        "kitchen_controller_heartbeat_timestamp_seconds",
+        "Unix time of the latest controller heartbeat.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
         "kitchen_controller_heartbeat_timestamp_seconds {heartbeat_unix}"
-    ));
+    );
 
-    lines.push(
-        "# HELP kitchen_cycle_seconds Elapsed time between recorded stages of an attempt."
-            .to_owned(),
+    write_metric_header(
+        &mut out,
+        "kitchen_cycle_seconds",
+        "Elapsed time between recorded stages of an attempt.",
+        "summary",
     );
-    lines.push("# TYPE kitchen_cycle_seconds summary".to_owned());
-    let sum_fmt: BTreeMap<Vec<String>, String> = duration_sum
-        .into_iter()
-        .map(|(k, v)| (k, format!("{v:.3}")))
-        .collect();
-    format_samples(
-        &mut lines,
-        "kitchen_cycle_seconds_sum",
-        &["target", "span"],
-        &sum_fmt,
-    );
-    let cnt_fmt: BTreeMap<Vec<String>, String> = duration_count
-        .into_iter()
-        .map(|(k, v)| (k, v.to_string()))
-        .collect();
-    format_samples(
-        &mut lines,
-        "kitchen_cycle_seconds_count",
-        &["target", "span"],
-        &cnt_fmt,
-    );
+    for (&(target, span), &(sum, _)) in &durations {
+        write_sample(
+            &mut out,
+            "kitchen_cycle_seconds_sum",
+            &["target", "span"],
+            &[target, span],
+            format_args!("{sum:.3}"),
+        );
+    }
+    for (&(target, span), &(_, count)) in &durations {
+        write_sample(
+            &mut out,
+            "kitchen_cycle_seconds_count",
+            &["target", "span"],
+            &[target, span],
+            count,
+        );
+    }
 
     // Median start-to-first-quick per target.
-    let mut quick_durations: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for (target, secs) in snap.first_quick_seconds {
+    let mut quick_durations: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for (target, secs) in &snap.first_quick_seconds {
         quick_durations
-            .entry(target)
+            .entry(target.as_str())
             .or_default()
             .push((secs * 1000.0).round() / 1000.0);
     }
-    lines.push(
-        "# HELP kitchen_start_to_first_quick_seconds Median time from preparation to the first completed quick phase per attempt."
-            .to_owned(),
+    write_metric_header(
+        &mut out,
+        "kitchen_start_to_first_quick_seconds",
+        "Median time from preparation to the first completed quick phase per attempt.",
+        "gauge",
     );
-    lines.push("# TYPE kitchen_start_to_first_quick_seconds gauge".to_owned());
-    let mut medians = BTreeMap::new();
     for (target, mut vals) in quick_durations {
         vals.sort_by(|a, b| a.total_cmp(b));
         let mid = vals.len() / 2;
@@ -477,150 +525,163 @@ pub(crate) async fn render_monitoring_snapshot(
         } else {
             (vals[mid - 1] + vals[mid]) / 2.0
         };
-        medians.insert(vec![target], format!("{med:.3}"));
+        write_sample(
+            &mut out,
+            "kitchen_start_to_first_quick_seconds",
+            &["target"],
+            &[target],
+            format_args!("{med:.3}"),
+        );
     }
-    format_samples(
-        &mut lines,
-        "kitchen_start_to_first_quick_seconds",
-        &["target"],
-        &medians,
-    );
 
     // Paseo release gauges from stored setting.
-    let paseo_state = snap.paseo_release;
-    let running = paseo_state
-        .as_ref()
-        .map_or("unknown", |p| p.running_or_unknown());
-    let verified = paseo_state
-        .as_ref()
-        .map_or("0.17.4", |p| p.verified_or_default());
-    let verified_match = paseo_state.as_ref().is_some_and(|p| p.verified_match);
-    let refused_clients = paseo_state.as_ref().map_or(0, |p| p.refused_clients.len());
+    let paseo_state = snap.paseo_release.as_ref();
+    let running = paseo_state.map_or("unknown", |p| p.running_or_unknown());
+    let verified = paseo_state.map_or("0.17.4", |p| p.verified_or_default());
+    let verified_match = paseo_state.is_some_and(|p| p.verified_match);
+    let refused_clients = paseo_state.map_or(0, |p| p.refused_clients.len());
 
-    lines.push(
-        "# HELP kitchen_paseo_version_info Running Paseo release and the release order up was verified against."
-            .to_owned(),
+    write_metric_header(
+        &mut out,
+        "kitchen_paseo_version_info",
+        "Running Paseo release and the release order up was verified against.",
+        "gauge",
     );
-    lines.push("# TYPE kitchen_paseo_version_info gauge".to_owned());
-    lines.push(format!(
-        "kitchen_paseo_version_info{{running=\"{}\",verified=\"{}\"}} 1",
-        escape_label(running),
-        escape_label(verified)
-    ));
-    lines.push(
-        "# HELP kitchen_paseo_verified Whether the running Paseo matches the verified release."
-            .to_owned(),
+    write_sample(
+        &mut out,
+        "kitchen_paseo_version_info",
+        &["running", "verified"],
+        &[running, verified],
+        1,
     );
-    lines.push("# TYPE kitchen_paseo_verified gauge".to_owned());
-    lines.push(format!(
+    write_metric_header(
+        &mut out,
+        "kitchen_paseo_verified",
+        "Whether the running Paseo matches the verified release.",
+        "gauge",
+    );
+    let _ = writeln!(
+        out,
         "kitchen_paseo_verified {}",
         usize::from(verified_match)
-    ));
-    lines.push(
-        "# HELP kitchen_paseo_clients_refused Connected apps the inbox plugin range excludes, which are shown no screens."
-            .to_owned(),
     );
-    lines.push("# TYPE kitchen_paseo_clients_refused gauge".to_owned());
-    lines.push(format!("kitchen_paseo_clients_refused {refused_clients}"));
+    write_metric_header(
+        &mut out,
+        "kitchen_paseo_clients_refused",
+        "Connected apps the inbox plugin range excludes, which are shown no screens.",
+        "gauge",
+    );
+    let _ = writeln!(out, "kitchen_paseo_clients_refused {refused_clients}");
 
     // Work-lesson and repeat-violation metrics (LAB-119).
-    let mut lessons_by_target_kind: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut repeat_violations_by_target: BTreeMap<String, u64> = BTreeMap::new();
-    let mut review_findings_by_target: BTreeMap<String, u64> = BTreeMap::new();
-    let mut review_repeats_by_target: BTreeMap<String, u64> = BTreeMap::new();
-    let mut total_by_target: BTreeMap<String, u64> = BTreeMap::new();
-    let mut deterministic_by_target: BTreeMap<String, u64> = BTreeMap::new();
+    let mut lessons_by_target_kind: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    let mut repeat_violations_by_target: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut review_findings_by_target: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut review_repeats_by_target: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut total_by_target: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut deterministic_by_target: BTreeMap<&str, u64> = BTreeMap::new();
 
     for row in &snap.work_lessons {
+        let target_id = row.target_id.as_str();
+        let source_kind = row.source_kind.as_str();
         *lessons_by_target_kind
-            .entry(vec![row.target_id.clone(), row.source_kind.clone()])
+            .entry((target_id, source_kind))
             .or_default() += row.total;
-        *total_by_target.entry(row.target_id.clone()).or_default() += row.total;
-        *repeat_violations_by_target
-            .entry(row.target_id.clone())
-            .or_default() += row.repeat_violations;
-        *deterministic_by_target
-            .entry(row.target_id.clone())
-            .or_default() += row.deterministic_check_candidates;
-        if row.source_kind == "review_finding" {
-            *review_findings_by_target
-                .entry(row.target_id.clone())
-                .or_default() += row.total;
-            *review_repeats_by_target
-                .entry(row.target_id.clone())
-                .or_default() += row.repeat_violations;
+        *total_by_target.entry(target_id).or_default() += row.total;
+        *repeat_violations_by_target.entry(target_id).or_default() += row.repeat_violations;
+        *deterministic_by_target.entry(target_id).or_default() +=
+            row.deterministic_check_candidates;
+        if source_kind == "review_finding" {
+            *review_findings_by_target.entry(target_id).or_default() += row.total;
+            *review_repeats_by_target.entry(target_id).or_default() += row.repeat_violations;
         }
     }
 
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_work_lessons_total",
         "Structured Orderup work lessons recorded by target and source kind.",
         "counter",
-        &["target", "source_kind"],
-        &lessons_by_target_kind,
     );
+    for (&(target, source_kind), &val) in &lessons_by_target_kind {
+        write_sample(
+            &mut out,
+            "kitchen_work_lessons_total",
+            &["target", "source_kind"],
+            &[target, source_kind],
+            val,
+        );
+    }
 
-    let repeat_map: BTreeMap<Vec<String>, u64> = repeat_violations_by_target
-        .iter()
-        .map(|(k, v)| (vec![k.clone()], *v))
-        .collect();
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_review_repeat_violations_total",
         "Recorded work lessons tagged as repeat violations by target.",
         "counter",
-        &["target"],
-        &repeat_map,
     );
+    for (&target, &val) in &repeat_violations_by_target {
+        write_sample(
+            &mut out,
+            "kitchen_review_repeat_violations_total",
+            &["target"],
+            &[target],
+            val,
+        );
+    }
 
-    lines.push(
-        "# HELP kitchen_review_repeat_violation_rate Fraction of review findings (or recorded lessons) tagged as repeat violations by target."
-            .to_owned(),
+    write_metric_header(
+        &mut out,
+        "kitchen_review_repeat_violation_rate",
+        "Fraction of review findings (or recorded lessons) tagged as repeat violations by target.",
+        "gauge",
     );
-    lines.push("# TYPE kitchen_review_repeat_violation_rate gauge".to_owned());
-    let mut rate_map: BTreeMap<Vec<String>, String> = BTreeMap::new();
-    for (target, total) in &total_by_target {
+    for (&target, &total) in &total_by_target {
         let review_findings = review_findings_by_target.get(target).copied().unwrap_or(0);
         let rate = if review_findings > 0 {
             let review_repeats = review_repeats_by_target.get(target).copied().unwrap_or(0);
             review_repeats as f64 / review_findings as f64
-        } else if *total > 0 {
+        } else if total > 0 {
             let repeats = repeat_violations_by_target
                 .get(target)
                 .copied()
                 .unwrap_or(0);
-            repeats as f64 / *total as f64
+            repeats as f64 / total as f64
         } else {
             0.0
         };
-        rate_map.insert(vec![target.clone()], format!("{rate:.4}"));
+        write_sample(
+            &mut out,
+            "kitchen_review_repeat_violation_rate",
+            &["target"],
+            &[target],
+            format_args!("{rate:.4}"),
+        );
     }
-    format_samples(
-        &mut lines,
-        "kitchen_review_repeat_violation_rate",
-        &["target"],
-        &rate_map,
-    );
 
-    let det_map: BTreeMap<Vec<String>, u64> = deterministic_by_target
-        .into_iter()
-        .map(|(k, v)| (vec![k], v))
-        .collect();
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_deterministic_check_candidates_total",
         "Work lessons flagged as candidates for deterministic verification checks by target.",
         "counter",
-        &["target"],
-        &det_map,
     );
+    for (&target, &val) in &deterministic_by_target {
+        write_sample(
+            &mut out,
+            "kitchen_deterministic_check_candidates_total",
+            &["target"],
+            &[target],
+            val,
+        );
+    }
 
     // Per-session token usage, cost, and advisory efficiency metrics (LAB-126).
-    let mut session_tokens: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut session_cost_usd: BTreeMap<Vec<String>, f64> = BTreeMap::new();
-    let mut efficiency_suggestions_by_target: BTreeMap<String, u64> = BTreeMap::new();
+    let mut session_tokens: BTreeMap<(&str, &str, &str, &'static str), u64> = BTreeMap::new();
+    let mut session_cost_usd: BTreeMap<(&str, &str, &str), f64> = BTreeMap::new();
+    let mut efficiency_suggestions_by_target: BTreeMap<&str, u64> = BTreeMap::new();
     for row in &snap.session_usage {
+        let target_id = row.target_id.as_str();
+        let role = row.role.as_str();
+        let provider = row.provider.as_str();
         for (kind, val) in [
             ("input", row.input_tokens),
             ("output", row.output_tokens),
@@ -629,187 +690,228 @@ pub(crate) async fn render_monitoring_snapshot(
         ] {
             if val > 0 {
                 *session_tokens
-                    .entry(vec![
-                        row.target_id.clone(),
-                        row.role.clone(),
-                        row.provider.clone(),
-                        kind.to_owned(),
-                    ])
+                    .entry((target_id, role, provider, kind))
                     .or_default() += val;
             }
         }
         if row.cost_usd.is_finite() && row.cost_usd > 0.0 {
             *session_cost_usd
-                .entry(vec![
-                    row.target_id.clone(),
-                    row.role.clone(),
-                    row.provider.clone(),
-                ])
+                .entry((target_id, role, provider))
                 .or_default() += row.cost_usd;
         }
         if row.efficiency_suggestions > 0 {
             *efficiency_suggestions_by_target
-                .entry(row.target_id.clone())
+                .entry(target_id)
                 .or_default() += row.efficiency_suggestions;
         }
     }
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_session_tokens_total",
         "Recorded agent session tokens by target, role, provider, and token kind.",
         "counter",
-        &["target", "role", "provider", "kind"],
-        &session_tokens,
     );
-    lines.push(
-        "# HELP kitchen_session_cost_usd_total Recorded agent session USD cost by target, role, and provider."
-            .to_owned(),
-    );
-    lines.push("# TYPE kitchen_session_cost_usd_total counter".to_owned());
-    let cost_samples: BTreeMap<Vec<String>, String> = session_cost_usd
-        .into_iter()
-        .map(|(k, v)| (k, format!("{v:.6}")))
-        .collect();
-    format_samples(
-        &mut lines,
-        "kitchen_session_cost_usd_total",
-        &["target", "role", "provider"],
-        &cost_samples,
-    );
+    for (&(target, role, provider, kind), &val) in &session_tokens {
+        write_sample(
+            &mut out,
+            "kitchen_session_tokens_total",
+            &["target", "role", "provider", "kind"],
+            &[target, role, provider, kind],
+            val,
+        );
+    }
 
-    let mut eff_ratings_map: BTreeMap<Vec<String>, u64> = BTreeMap::new();
+    write_metric_header(
+        &mut out,
+        "kitchen_session_cost_usd_total",
+        "Recorded agent session USD cost by target, role, and provider.",
+        "counter",
+    );
+    for (&(target, role, provider), &val) in &session_cost_usd {
+        write_sample(
+            &mut out,
+            "kitchen_session_cost_usd_total",
+            &["target", "role", "provider"],
+            &[target, role, provider],
+            format_args!("{val:.6}"),
+        );
+    }
+
+    let mut eff_ratings_map: BTreeMap<(&str, &str), u64> = BTreeMap::new();
     for row in &snap.efficiency_ratings {
         *eff_ratings_map
-            .entry(vec![row.target_id.clone(), row.rating.clone()])
+            .entry((row.target_id.as_str(), row.rating.as_str()))
             .or_default() += row.count;
     }
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_efficiency_reviews_total",
         "Independent reviews by target and advisory token-efficiency rating.",
         "counter",
-        &["target", "rating"],
-        &eff_ratings_map,
     );
-    let eff_sug_map: BTreeMap<Vec<String>, u64> = efficiency_suggestions_by_target
-        .into_iter()
-        .map(|(k, v)| (vec![k], v))
-        .collect();
-    emit_u64(
-        &mut lines,
+    for (&(target, rating), &val) in &eff_ratings_map {
+        write_sample(
+            &mut out,
+            "kitchen_efficiency_reviews_total",
+            &["target", "rating"],
+            &[target, rating],
+            val,
+        );
+    }
+
+    write_metric_header(
+        &mut out,
         "kitchen_efficiency_suggestions_total",
         "Advisory token-efficiency and agent-setup suggestions emitted by reviewers by target.",
         "counter",
-        &["target"],
-        &eff_sug_map,
     );
+    for (&target, &val) in &efficiency_suggestions_by_target {
+        write_sample(
+            &mut out,
+            "kitchen_efficiency_suggestions_total",
+            &["target"],
+            &[target],
+            val,
+        );
+    }
 
     // Fleet-wide scheduled nightly runner metrics (LAB-167).
     let nightly_state = order_up_core::nightly::NightlySweepState::from_setting(snap.nightly_sweep);
-    let mut nightly_last_status: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut nightly_last_run: BTreeMap<Vec<String>, String> = BTreeMap::new();
-    let mut nightly_failures_total: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    let mut nightly_consecutive_failures: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    for (target_id, entry) in &nightly_state.targets {
-        let key = vec![target_id.clone()];
-        nightly_last_status.insert(key.clone(), u64::from(entry.status.is_healthy()));
-        nightly_last_run.insert(key.clone(), entry.last_run_unix.to_string());
-        nightly_failures_total.insert(key.clone(), entry.total_failures);
-        nightly_consecutive_failures.insert(key, u64::from(entry.consecutive_failures));
-    }
-    emit_u64(
-        &mut lines,
+    write_metric_header(
+        &mut out,
         "kitchen_nightly_last_status",
         "Latest scheduled nightly check status per target (1 = passed, 0 = failed/error).",
         "gauge",
-        &["target"],
-        &nightly_last_status,
     );
-    lines.push(
-        "# HELP kitchen_nightly_last_run_timestamp_seconds Unix timestamp of the latest scheduled nightly check per target."
-            .to_owned(),
-    );
-    lines.push("# TYPE kitchen_nightly_last_run_timestamp_seconds gauge".to_owned());
-    format_samples(
-        &mut lines,
+    for (target_id, entry) in &nightly_state.targets {
+        write_sample(
+            &mut out,
+            "kitchen_nightly_last_status",
+            &["target"],
+            &[target_id.as_str()],
+            u64::from(entry.status.is_healthy()),
+        );
+    }
+    write_metric_header(
+        &mut out,
         "kitchen_nightly_last_run_timestamp_seconds",
-        &["target"],
-        &nightly_last_run,
+        "Unix timestamp of the latest scheduled nightly check per target.",
+        "gauge",
     );
-    emit_u64(
-        &mut lines,
+    for (target_id, entry) in &nightly_state.targets {
+        write_sample(
+            &mut out,
+            "kitchen_nightly_last_run_timestamp_seconds",
+            &["target"],
+            &[target_id.as_str()],
+            entry.last_run_unix,
+        );
+    }
+    write_metric_header(
+        &mut out,
         "kitchen_nightly_failures_total",
         "Cumulative failed or errored scheduled nightly runs per target.",
         "counter",
-        &["target"],
-        &nightly_failures_total,
     );
-    emit_u64(
-        &mut lines,
+    for (target_id, entry) in &nightly_state.targets {
+        write_sample(
+            &mut out,
+            "kitchen_nightly_failures_total",
+            &["target"],
+            &[target_id.as_str()],
+            entry.total_failures,
+        );
+    }
+    write_metric_header(
+        &mut out,
         "kitchen_nightly_consecutive_failures",
         "Consecutive failing scheduled nightly runs per target.",
         "gauge",
-        &["target"],
-        &nightly_consecutive_failures,
     );
+    for (target_id, entry) in &nightly_state.targets {
+        write_sample(
+            &mut out,
+            "kitchen_nightly_consecutive_failures",
+            &["target"],
+            &[target_id.as_str()],
+            u64::from(entry.consecutive_failures),
+        );
+    }
 
     // Per-phase verification duration & skipped-phase telemetry (LAB-167).
-    let mut phase_dur_sum: BTreeMap<Vec<String>, String> = BTreeMap::new();
-    let mut phase_dur_count: BTreeMap<Vec<String>, String> = BTreeMap::new();
-    let mut phase_skipped: BTreeMap<Vec<String>, u64> = BTreeMap::new();
+    let mut phase_dur: BTreeMap<(&str, &str, &str), (f64, u64)> = BTreeMap::new();
+    let mut phase_skipped: BTreeMap<(&str, &str, &str), u64> = BTreeMap::new();
     for row in &snap.phase_telemetry {
-        let key = vec![
-            row.target_id.clone(),
-            row.stage_key.clone(),
-            row.phase_name.clone(),
-        ];
+        let key = (
+            row.target_id.as_str(),
+            row.stage_key.as_str(),
+            row.phase_name.as_str(),
+        );
         if row.executed_count > 0 {
             let secs = (row.duration_ms_sum as f64) / 1000.0;
-            phase_dur_sum.insert(key.clone(), format!("{secs:.3}"));
-            phase_dur_count.insert(key.clone(), row.executed_count.to_string());
+            phase_dur.insert(key, (secs, row.executed_count));
         }
         if row.skipped_count > 0 {
             phase_skipped.insert(key, row.skipped_count);
         }
     }
-    lines.push(
-        "# HELP kitchen_verification_phase_duration_seconds Elapsed duration of executed verification phases by target, stage, and phase."
-            .to_owned(),
+    write_metric_header(
+        &mut out,
+        "kitchen_verification_phase_duration_seconds",
+        "Elapsed duration of executed verification phases by target, stage, and phase.",
+        "summary",
     );
-    lines.push("# TYPE kitchen_verification_phase_duration_seconds summary".to_owned());
-    format_samples(
-        &mut lines,
-        "kitchen_verification_phase_duration_seconds_sum",
-        &["target", "stage", "phase"],
-        &phase_dur_sum,
-    );
-    format_samples(
-        &mut lines,
-        "kitchen_verification_phase_duration_seconds_count",
-        &["target", "stage", "phase"],
-        &phase_dur_count,
-    );
-    emit_u64(
-        &mut lines,
+    for (&(target, stage, phase), &(secs, _)) in &phase_dur {
+        write_sample(
+            &mut out,
+            "kitchen_verification_phase_duration_seconds_sum",
+            &["target", "stage", "phase"],
+            &[target, stage, phase],
+            format_args!("{secs:.3}"),
+        );
+    }
+    for (&(target, stage, phase), &(_, count)) in &phase_dur {
+        write_sample(
+            &mut out,
+            "kitchen_verification_phase_duration_seconds_count",
+            &["target", "stage", "phase"],
+            &[target, stage, phase],
+            count,
+        );
+    }
+    write_metric_header(
+        &mut out,
         "kitchen_verification_phases_skipped_total",
         "Verification phases skipped by scope planning per target, stage, and phase.",
         "counter",
-        &["target", "stage", "phase"],
-        &phase_skipped,
     );
+    for (&(target, stage, phase), &val) in &phase_skipped {
+        write_sample(
+            &mut out,
+            "kitchen_verification_phases_skipped_total",
+            &["target", "stage", "phase"],
+            &[target, stage, phase],
+            val,
+        );
+    }
 
     let pool_dir = gate_pool_dir();
-    append_gate_pool_metrics(&mut lines, pool_dir.as_deref(), heartbeat_unix);
+    write_gate_pool_metrics(&mut out, pool_dir.as_deref(), heartbeat_unix);
 
     let wt_state =
         crate::worktree_hygiene::WorktreeHygieneState::from_setting(snap.worktree_hygiene);
+    let mut wt_lines = Vec::with_capacity(18);
     crate::worktree_hygiene::append_prometheus_metrics_with_prefix(
-        &mut lines,
+        &mut wt_lines,
         "kitchen_worktree",
         &wt_state,
     );
+    for line in wt_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
 
-    Ok((lines.join("\n") + "\n", pairing.table(minimum_runs)))
+    Ok((out, pairing.table(minimum_runs)))
 }
 
 const GATE_LANES: &[&str] = &["background", "exclusive", "ordinary"];
@@ -849,8 +951,7 @@ fn is_exclusively_locked(file: &File) -> bool {
     }
 }
 
-/// Append read-only `lab-gate` pool metrics for Prometheus alerting on stuck gates or queue backlogs.
-pub fn append_gate_pool_metrics(lines: &mut Vec<String>, pool_dir: Option<&Path>, now_unix: f64) {
+fn write_gate_pool_metrics(out: &mut String, pool_dir: Option<&Path>, now_unix: f64) {
     let mut running_count: BTreeMap<&str, u64> = GATE_LANES.iter().map(|&l| (l, 0)).collect();
     let mut oldest_running: BTreeMap<&str, f64> = GATE_LANES.iter().map(|&l| (l, 0.0)).collect();
     let mut waiting_count: u64 = 0;
@@ -919,56 +1020,65 @@ pub fn append_gate_pool_metrics(lines: &mut Vec<String>, pool_dir: Option<&Path>
         }
     }
 
-    lines.push("# HELP lab_gate_running_count Active running lab-gate claims by lane.".to_owned());
-    lines.push("# TYPE lab_gate_running_count gauge".to_owned());
-    for (lane, count) in &running_count {
-        lines.push(format!("lab_gate_running_count{{lane=\"{lane}\"}} {count}"));
+    write_metric_header(
+        out,
+        "lab_gate_running_count",
+        "Active running lab-gate claims by lane.",
+        "gauge",
+    );
+    for (&lane, &count) in &running_count {
+        let _ = writeln!(out, "lab_gate_running_count{{lane=\"{lane}\"}} {count}");
     }
 
-    lines.push(
-        "# HELP lab_gate_oldest_running_seconds Age in seconds of the oldest active lab-gate claim by lane."
-            .to_owned(),
+    write_metric_header(
+        out,
+        "lab_gate_oldest_running_seconds",
+        "Age in seconds of the oldest active lab-gate claim by lane.",
+        "gauge",
     );
-    lines.push("# TYPE lab_gate_oldest_running_seconds gauge".to_owned());
-    for (lane, age) in &oldest_running {
-        lines.push(format!(
+    for (&lane, &age) in &oldest_running {
+        let _ = writeln!(
+            out,
             "lab_gate_oldest_running_seconds{{lane=\"{lane}\"}} {age:.1}"
-        ));
+        );
     }
 
-    lines.push(
-        "# HELP lab_gate_waiting_count Live waiting tickets in the lab-gate queue.".to_owned(),
+    write_metric_header(
+        out,
+        "lab_gate_waiting_count",
+        "Live waiting tickets in the lab-gate queue.",
+        "gauge",
     );
-    lines.push("# TYPE lab_gate_waiting_count gauge".to_owned());
-    lines.push(format!("lab_gate_waiting_count {waiting_count}"));
+    let _ = writeln!(out, "lab_gate_waiting_count {waiting_count}");
 
-    lines.push(
-        "# HELP lab_gate_oldest_waiting_seconds Age in seconds of the oldest waiting lab-gate ticket."
-            .to_owned(),
+    write_metric_header(
+        out,
+        "lab_gate_oldest_waiting_seconds",
+        "Age in seconds of the oldest waiting lab-gate ticket.",
+        "gauge",
     );
-    lines.push("# TYPE lab_gate_oldest_waiting_seconds gauge".to_owned());
-    lines.push(format!(
-        "lab_gate_oldest_waiting_seconds {oldest_waiting:.1}"
-    ));
+    let _ = writeln!(out, "lab_gate_oldest_waiting_seconds {oldest_waiting:.1}");
 }
 
-pub(crate) fn model_labels(
+/// Append read-only `lab-gate` pool metrics for Prometheus alerting on stuck gates or queue backlogs.
+pub fn append_gate_pool_metrics(lines: &mut Vec<String>, pool_dir: Option<&Path>, now_unix: f64) {
+    let mut buf = String::with_capacity(512);
+    write_gate_pool_metrics(&mut buf, pool_dir, now_unix);
+    lines.extend(buf.lines().map(str::to_owned));
+}
+
+pub(crate) fn model_labels<'a>(
     actor: Option<&Value>,
-    providers: &BTreeMap<String, BTreeSet<String>>,
-) -> Option<(String, String)> {
+    providers: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+) -> Option<(&'a str, &'a str)> {
     let obj = actor?.as_object()?;
     let provider = obj.get("provider")?.as_str()?;
     let model = obj.get("model")?.as_str()?;
-    match providers.get(provider) {
-        None => Some(("other".to_owned(), "other".to_owned())),
-        Some(models) => Some((
-            provider.to_owned(),
-            if models.contains(model) {
-                model.to_owned()
-            } else {
-                "other".to_owned()
-            },
-        )),
+    match providers.get_key_value(provider) {
+        None => Some(("other", "other")),
+        Some((&prov_key, models)) => {
+            Some((prov_key, models.get(model).copied().unwrap_or("other")))
+        }
     }
 }
 

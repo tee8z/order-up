@@ -681,7 +681,7 @@ pub(crate) async fn execute_controller_review_eval(
         "api",
         cancel,
         Suite::Standard,
-        Some(&policy),
+        Some(policy.as_ref()),
     )
     .await
 }

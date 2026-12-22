@@ -80,13 +80,13 @@ fn to_pr_merge_method(method: MergeMethod) -> PrMergeMethod {
 /// Dependencies required by the Land Queue processor.
 #[derive(Clone)]
 pub struct LandQueueDeps {
-    pub config: ControllerConfig,
+    pub config: Arc<ControllerConfig>,
     pub db: Arc<OrderUpWriteDb>,
     pub github: Arc<dyn GitHub>,
     pub verifier: Arc<dyn Verifier>,
     pub git: GitOps,
     pub runner: Arc<dyn CommandRunner>,
-    pub inputs_dir: PathBuf,
+    pub inputs_dir: Arc<Path>,
     pub enforce_signing: bool,
     pub worktree_hygiene: Arc<WorktreeHygieneRuntime>,
 }
@@ -442,10 +442,10 @@ pub async fn run_repository_land_work(
         .iter()
         .any(|(_, _, entries)| entries.iter().any(|e| e.state == LandQueueState::Blocked));
     let target_work = if has_blocked && !cancel.is_cancelled() {
-        let repo_entries: Vec<LandQueueEntry> = work
+        let repo_entries: Vec<&LandQueueEntry> = work
             .target_work
             .iter()
-            .flat_map(|(_, _, entries)| entries.iter().cloned())
+            .flat_map(|(_, _, entries)| entries.iter())
             .collect();
         let changed =
             reconcile_blocked_children(deps, registry, &repo_entries, &mut repo_report).await;
@@ -516,7 +516,7 @@ pub async fn run_repository_land_work(
 #[doc(hidden)]
 pub async fn process_land_queue_tick(
     deps: &LandQueueDeps,
-    registry: &ProjectRegistry,
+    registry: &Arc<ProjectRegistry>,
     cancel: CancellationToken,
 ) -> Result<LandQueueTickReport> {
     let mut throttle = DequeuedReconcileThrottle::default();
@@ -527,7 +527,7 @@ pub async fn process_land_queue_tick(
 /// Passing `None` skips dequeued reconciliation when a background reconcile task is already active.
 pub(crate) async fn process_land_queue_tick_with_throttle(
     deps: &LandQueueDeps,
-    registry: &ProjectRegistry,
+    registry: &Arc<ProjectRegistry>,
     cancel: CancellationToken,
     throttle: Option<&mut DequeuedReconcileThrottle>,
 ) -> Result<LandQueueTickReport> {
@@ -548,7 +548,7 @@ pub(crate) async fn process_land_queue_tick_with_throttle(
             break;
         }
         let deps_c = deps.clone();
-        let registry_c = registry.clone();
+        let registry_c = Arc::clone(registry);
         let cancel_c = cancel.clone();
         join_set.spawn(async move {
             if cancel_c.is_cancelled() {
@@ -806,15 +806,14 @@ async fn process_target_land_queue(
 
     // 3. If the leading queued entry already has a `passed` speculative lane receipt,
     //    promote consecutive ready entries in order before launching a new wave.
-    let queued_entries: Vec<LandQueueEntry> = entries
+    let queued_entries: Vec<&LandQueueEntry> = entries
         .iter()
         .filter(|e| e.state == LandQueueState::Queued)
-        .cloned()
         .collect();
     // Fast-forward needs a single, exactly verified SHA. A controller-owned
     // head rewrite must also stay tied to one reviewed entry in automatic modes.
     if profile.merge.land == LandStrategy::FastForward || profile.merge.mode != MergeMode::Manual {
-        if let Some(first) = queued_entries.first() {
+        if let Some(&first) = queued_entries.first() {
             run_single_entry_with_retry(
                 deps,
                 profile,
@@ -827,7 +826,7 @@ async fn process_target_land_queue(
         }
         return report;
     }
-    if let Some(first_queued) = queued_entries.first() {
+    if let Some(&first_queued) = queued_entries.first() {
         if deps
             .db
             .latest_passed_speculative_lane(first_queued.id)
@@ -836,7 +835,7 @@ async fn process_target_land_queue(
             .flatten()
             .is_some()
         {
-            for candidate in &queued_entries {
+            for &candidate in &queued_entries {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -873,9 +872,9 @@ async fn process_target_land_queue(
     // 3b. If any queued entry has an unreconciled `land_pending_push:{id}` from an earlier
     //     ambiguous `force_push_lease`, route the leading entry serially before batch or
     //     speculative-train planning so it is reconciled rather than falsely dequeued.
-    if let Some(first_queued) = queued_entries.first() {
+    if let Some(&first_queued) = queued_entries.first() {
         let mut has_pending_push = false;
-        for candidate in &queued_entries {
+        for &candidate in &queued_entries {
             if load_pending_push_head(deps, candidate.id).await.is_some() {
                 has_pending_push = true;
                 break;
@@ -894,12 +893,13 @@ async fn process_target_land_queue(
             return report;
         }
     }
+    drop(queued_entries);
 
     // 4. Optional speculative parallel landing lanes (`land_speculative_lanes` >= 2, no upper
     //    ceiling; defaults to 4 in remote mode and 1 on single-host builders).
     //    Resumed stack children (`stack_base`) never join batches or trains: they land
     //    serially so their stack boundary is handled by the single-entry path.
-    let plannable = plannable_entries(&entries);
+    let plannable = into_plannable_entries(entries);
     // A speculative or combined tip cannot supply an Actions check for each published SHA.
     let named_check = deps.config.required_actions_checks(profile).is_some();
     let spec_lanes = if named_check {
@@ -910,9 +910,10 @@ async fn process_target_land_queue(
     if spec_lanes >= 2 {
         let train_indices = plan_speculative_train(&plannable, spec_lanes);
         if train_indices.len() >= 2 {
+            let mut slots: Vec<Option<LandQueueEntry>> = plannable.into_iter().map(Some).collect();
             let train: Vec<LandQueueEntry> = train_indices
                 .into_iter()
-                .map(|idx| plannable[idx].clone())
+                .filter_map(|idx| slots[idx].take())
                 .collect();
             match process_speculative_train(deps, profile, &train, cancel.clone()).await {
                 Ok(sub) => {
@@ -940,9 +941,10 @@ async fn process_target_land_queue(
                             format!("Speculative train errored: {err}"),
                         )
                         .await;
+                    let train_ids: Vec<i64> = train.iter().map(|e| e.id).collect();
                     reset_non_settled_entries(
                         deps,
-                        &train,
+                        &train_ids,
                         "Speculative train errored; returned to queue.",
                     )
                     .await;
@@ -976,13 +978,15 @@ async fn process_target_land_queue(
         );
         return report;
     }
+    let mut slots: Vec<Option<LandQueueEntry>> = plannable.into_iter().map(Some).collect();
     let batch: Vec<LandQueueEntry> = batch_indices
         .into_iter()
-        .map(|idx| plannable[idx].clone())
+        .filter_map(|idx| slots[idx].take())
         .collect();
 
     if batch.len() >= 2 {
-        match process_batch(deps, profile, &batch, cancel.clone()).await {
+        let batch_ids: Vec<i64> = batch.iter().map(|e| e.id).collect();
+        match process_batch(deps, profile, batch, cancel.clone()).await {
             Ok(sub) => {
                 report.merged += sub.merged;
                 report.dequeued += sub.dequeued;
@@ -1003,7 +1007,7 @@ async fn process_target_land_queue(
                 );
                 reset_non_settled_entries(
                     deps,
-                    &batch,
+                    &batch_ids,
                     "Batch check errored; split into individual landing runs.",
                 )
                 .await;
@@ -1890,7 +1894,7 @@ async fn validate_waiting_pr_info(
     profile: &TargetProfile,
     entry: &LandQueueEntry,
     expected_head: &str,
-    info: order_up_adapters::github::LandingPrInfo,
+    info: &order_up_adapters::github::LandingPrInfo,
 ) -> Result<WaitingPrStatus> {
     if info.state == PullRequestState::Merged {
         if !info.base_ref_name.is_empty()
@@ -1926,7 +1930,7 @@ async fn validate_waiting_pr_info(
             .update_land_queue_state(UpdateLandQueueStateRequest {
                 id: entry.id,
                 state: LandQueueState::Merged,
-                rebased_head: Some(info.head_ref_oid),
+                rebased_head: Some(info.head_ref_oid.clone()),
                 patch_id: None,
                 reason: Some("Merged on GitHub.".to_owned()),
                 failing_checks: None,
@@ -2016,7 +2020,7 @@ async fn validate_waiting_pr_info(
             entry,
             FailureKind::ChecksFailed,
             "CHECKS_FAILED: required checks failed on rebased commit.".to_owned(),
-            info.checks.failed,
+            info.checks.failed.clone(),
             true,
         )
         .await;
@@ -2038,8 +2042,8 @@ async fn validate_waiting_pr_info(
         return Ok(WaitingPrStatus::PendingChecks);
     }
     Ok(WaitingPrStatus::ReadyToMerge(ReadyPrEvidence {
-        head_ref_oid: info.head_ref_oid,
-        base_ref_name: info.base_ref_name,
+        head_ref_oid: info.head_ref_oid.clone(),
+        base_ref_name: info.base_ref_name.clone(),
     }))
 }
 
@@ -2125,9 +2129,9 @@ async fn advance_waiting_checks(
             ),
         }
     }
-    let mut live_info = info.clone();
+    let mut live_info = info;
     let mut ready_evidence =
-        match validate_waiting_pr_info(deps, profile, entry, expected_head, info).await? {
+        match validate_waiting_pr_info(deps, profile, entry, expected_head, &live_info).await? {
             WaitingPrStatus::Settled(outcome) => return Ok(outcome),
             WaitingPrStatus::PendingChecks => {
                 clear_exec_error_count(deps, entry.id).await;
@@ -2171,8 +2175,10 @@ async fn advance_waiting_checks(
                     .github
                     .inspect_pr_for_landing(&entry.repository, entry.pr_number)
                     .await?;
-                live_info = fresh.clone();
-                match validate_waiting_pr_info(deps, profile, entry, expected_head, fresh).await? {
+                live_info = fresh;
+                match validate_waiting_pr_info(deps, profile, entry, expected_head, &live_info)
+                    .await?
+                {
                     WaitingPrStatus::Settled(outcome) => return Ok(outcome),
                     WaitingPrStatus::PendingChecks => {
                         clear_exec_error_count(deps, entry.id).await;
@@ -2622,7 +2628,7 @@ async fn handle_merge_refusal_with_live(
         let behind = info.merge_state_status.eq_ignore_ascii_case("BEHIND");
         let mut settled = info;
         settled.mergeable = "UNKNOWN".to_owned();
-        match validate_waiting_pr_info(deps, profile, entry, expected_head, settled).await {
+        match validate_waiting_pr_info(deps, profile, entry, expected_head, &settled).await {
             Ok(WaitingPrStatus::Settled(outcome)) => return outcome,
             Ok(WaitingPrStatus::PendingChecks) if failure == MergeFailure::Ambiguous => {
                 failure = MergeFailure::PendingChecks;
@@ -3492,16 +3498,14 @@ async fn process_single_entry(
                     ),
                 )
                 .await;
-            let mut updated = entry.clone();
-            updated.rebased_head = Some(active_head);
-            updated.patch_id =
-                (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
-            updated.state = LandQueueState::WaitingChecks;
-            updated.batch_id = None;
+            current_entry.rebased_head = Some(active_head);
+            current_entry.patch_id = (!effective_patch_id.is_empty()).then_some(effective_patch_id);
+            current_entry.state = LandQueueState::WaitingChecks;
+            current_entry.batch_id = None;
             return initial_waiting_checks_poll(
                 deps,
                 profile,
-                &updated,
+                &current_entry,
                 &cancel,
                 "speculative promotion",
             )
@@ -3610,16 +3614,15 @@ async fn process_single_entry(
                     return Ok(AdvanceOutcome::Waiting);
                 }
                 clear_exec_error_count(deps, entry.id).await;
-                let mut updated = entry.clone();
-                updated.rebased_head = Some(active_head);
-                updated.patch_id =
-                    (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
-                updated.state = LandQueueState::WaitingChecks;
-                updated.batch_id = None;
+                current_entry.rebased_head = Some(active_head);
+                current_entry.patch_id =
+                    (!effective_patch_id.is_empty()).then_some(effective_patch_id);
+                current_entry.state = LandQueueState::WaitingChecks;
+                current_entry.batch_id = None;
                 return initial_waiting_checks_poll(
                     deps,
                     profile,
-                    &updated,
+                    &current_entry,
                     &cancel,
                     "receipt promotion",
                 )
@@ -3757,16 +3760,15 @@ async fn process_single_entry(
                     return Ok(AdvanceOutcome::Waiting);
                 }
                 clear_exec_error_count(deps, entry.id).await;
-                let mut updated = entry.clone();
-                updated.rebased_head = Some(active_head);
-                updated.patch_id =
-                    (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
-                updated.state = LandQueueState::WaitingChecks;
-                updated.batch_id = None;
+                current_entry.rebased_head = Some(active_head);
+                current_entry.patch_id =
+                    (!effective_patch_id.is_empty()).then_some(effective_patch_id);
+                current_entry.state = LandQueueState::WaitingChecks;
+                current_entry.batch_id = None;
                 return initial_waiting_checks_poll(
                     deps,
                     profile,
-                    &updated,
+                    &current_entry,
                     &cancel,
                     "receipt delta-carry promotion",
                 )
@@ -3901,13 +3903,12 @@ async fn process_single_entry(
             clear_exec_error_count(deps, entry.id).await;
 
             // Immediately check if GitHub checks are already green so merge completes promptly.
-            let mut updated = entry.clone();
-            updated.rebased_head = Some(active_head);
-            updated.patch_id =
-                (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone());
-            updated.state = LandQueueState::WaitingChecks;
-            updated.batch_id = None;
-            initial_waiting_checks_poll(deps, profile, &updated, &cancel, "post-verification").await
+            current_entry.rebased_head = Some(active_head);
+            current_entry.patch_id = (!effective_patch_id.is_empty()).then_some(effective_patch_id);
+            current_entry.state = LandQueueState::WaitingChecks;
+            current_entry.batch_id = None;
+            initial_waiting_checks_poll(deps, profile, &current_entry, &cancel, "post-verification")
+                .await
         }
         LandVerifyResult::Cancelled => {
             tracing::info!(
@@ -4015,11 +4016,10 @@ async fn return_batch_remainder_to_queued(
 async fn process_batch(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
-    initial_batch: &[LandQueueEntry],
+    mut current_batch: Vec<LandQueueEntry>,
     cancel: CancellationToken,
 ) -> Result<LandQueueTickReport> {
     let mut report = LandQueueTickReport::default();
-    let mut current_batch: Vec<LandQueueEntry> = initial_batch.to_vec();
 
     while current_batch.len() >= 2 {
         let batch_id = Uuid::new_v4().hyphenated().to_string();
@@ -6174,15 +6174,17 @@ fn stage_retry_command(
 
 /// Entries eligible for batch/train planning. Resumed stack children (`stack_base`) land
 /// serially: if one heads the queue it is planned alone, otherwise they are excluded.
-fn plannable_entries(entries: &[LandQueueEntry]) -> Vec<LandQueueEntry> {
-    match entries.iter().find(|e| e.state == LandQueueState::Queued) {
-        Some(first) if first.stack_base.is_some() => vec![first.clone()],
-        _ => entries
-            .iter()
-            .filter(|e| e.stack_base.is_none())
-            .cloned()
-            .collect(),
+fn into_plannable_entries(mut entries: Vec<LandQueueEntry>) -> Vec<LandQueueEntry> {
+    if let Some(pos) = entries
+        .iter()
+        .position(|e| e.state == LandQueueState::Queued)
+    {
+        if entries[pos].stack_base.is_some() {
+            return vec![entries.swap_remove(pos)];
+        }
     }
+    entries.retain(|e| e.stack_base.is_none());
+    entries
 }
 
 /// Rebase upstream for `entry`: the parent head it was stacked on when it is a resumed
@@ -6223,11 +6225,11 @@ async fn stack_aware_old_base(
 async fn reconcile_blocked_children(
     deps: &LandQueueDeps,
     registry: &ProjectRegistry,
-    active: &[LandQueueEntry],
+    active: &[&LandQueueEntry],
     report: &mut LandQueueTickReport,
 ) -> bool {
     let mut changed = false;
-    for child in active.iter().filter(|e| e.state == LandQueueState::Blocked) {
+    for &child in active.iter().filter(|e| e.state == LandQueueState::Blocked) {
         let Some(profile) = registry.targets.get(&child.target_id) else {
             continue;
         };
@@ -6269,8 +6271,8 @@ async fn reconcile_blocked_children(
                     .await
                 {
                     Ok(info) => {
-                        parent_head = Some(info.head_ref_oid.clone());
-                        parent_base = Some(info.base_ref_name.clone());
+                        parent_head = Some(info.head_ref_oid);
+                        parent_base = Some(info.base_ref_name);
                         match info.state {
                             PullRequestState::Open => ParentPrState::Open,
                             PullRequestState::Merged => ParentPrState::Merged,
@@ -6989,7 +6991,7 @@ async fn try_queue_land_conflict_recovery(
     }
 }
 
-async fn reset_non_settled_entries(deps: &LandQueueDeps, entries: &[LandQueueEntry], reason: &str) {
+async fn reset_non_settled_entries(deps: &LandQueueDeps, entry_ids: &[i64], reason: &str) {
     let resettable: std::collections::BTreeSet<i64> = deps
         .db
         .active_land_queue()
@@ -7004,14 +7006,14 @@ async fn reset_non_settled_entries(deps: &LandQueueDeps, entries: &[LandQueueEnt
         })
         .map(|e| e.id)
         .collect();
-    for entry in entries {
-        if !resettable.contains(&entry.id) {
+    for &entry_id in entry_ids {
+        if !resettable.contains(&entry_id) {
             continue;
         }
         if deps
             .db
             .update_land_queue_state(UpdateLandQueueStateRequest {
-                id: entry.id,
+                id: entry_id,
                 state: LandQueueState::Queued,
                 rebased_head: None,
                 patch_id: None,
@@ -7023,7 +7025,7 @@ async fn reset_non_settled_entries(deps: &LandQueueDeps, entries: &[LandQueueEnt
             .await
             .unwrap_or(false)
         {
-            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_batch_waiting_receipt(deps, entry_id).await;
         }
     }
 }
@@ -8356,7 +8358,7 @@ mod stack_plan_tests {
 
     #[test]
     fn stack_child_is_excluded_from_planning_when_not_first() {
-        let v = plannable_entries(&[entry(1, None), entry(2, Some("a")), entry(3, None)]);
+        let v = into_plannable_entries(vec![entry(1, None), entry(2, Some("a")), entry(3, None)]);
         assert_eq!(
             v.iter().map(|e| e.pr_number).collect::<Vec<_>>(),
             vec![1, 3]
@@ -8365,13 +8367,13 @@ mod stack_plan_tests {
 
     #[test]
     fn stack_child_at_head_is_planned_alone() {
-        let v = plannable_entries(&[entry(2, Some("a")), entry(1, None), entry(3, None)]);
+        let v = into_plannable_entries(vec![entry(2, Some("a")), entry(1, None), entry(3, None)]);
         assert_eq!(v.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
     fn plain_queue_is_unchanged() {
-        let v = plannable_entries(&[entry(1, None), entry(3, None)]);
+        let v = into_plannable_entries(vec![entry(1, None), entry(3, None)]);
         assert_eq!(v.len(), 2);
     }
 

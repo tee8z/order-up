@@ -5,6 +5,7 @@
 //! Non-qualifying PRs fail closed and remain Open (Ready for review) for human merge
 //! with a crisp structured reason naming the exact bound that triggered.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use order_up_adapters::git::{DiffFileStat, GitOps};
@@ -292,16 +293,16 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
     AutoMergeDecision::Allowed
 }
 
-fn effective_review_json(review_detail: &Value) -> Value {
+fn effective_review_json(review_detail: &Value) -> Cow<'_, Value> {
     if let Some(raw_prior) = review_detail
         .get("prior_review_detail")
         .and_then(Value::as_str)
     {
         if let Ok(parsed) = serde_json::from_str::<Value>(raw_prior) {
-            return parsed;
+            return Cow::Owned(parsed);
         }
     }
-    review_detail.clone()
+    Cow::Borrowed(review_detail)
 }
 
 pub(crate) fn routed_setting_key(run_id: &str, head: &str) -> String {

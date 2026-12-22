@@ -264,7 +264,7 @@ pub(super) async fn land(
             && fresh.merge_state_status == "CLEAN"
             && matches!(fresh.review_decision.as_deref(), None | Some("APPROVED"));
         let ready_evidence =
-            match validate_waiting_pr_info(deps, profile, entry, head, fresh).await? {
+            match validate_waiting_pr_info(deps, profile, entry, head, &fresh).await? {
                 WaitingPrStatus::Settled(outcome) => return Ok(outcome),
                 WaitingPrStatus::PendingChecks => return Ok(AdvanceOutcome::Waiting),
                 WaitingPrStatus::ReadyToMerge(_) if !ready => return Ok(AdvanceOutcome::Waiting),

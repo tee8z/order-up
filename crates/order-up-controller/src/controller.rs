@@ -2,9 +2,9 @@
 //! recovery, 10-second tick scheduler, background worker supervision, and full
 //! RPC command dispatcher for the order up controller.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -57,12 +57,13 @@ use order_up_db::{
 
 use crate::builder_watcher::{
     apply_planned_remediation_to_snapshot, apply_resolved_escalations, build_watcher_prompt,
-    collect_diagnostic_snapshot, compute_alert_signature, decide_ai_wakeup,
+    collect_diagnostic_snapshot_with_history, compute_alert_signature, decide_ai_wakeup,
     default_gate_history_dir, default_gate_pool_dir, escalation_needs_you_items, evaluate_tripwire,
     file_proposed_issues, format_rfc3339, is_builder_reserved, parse_watcher_verdict,
-    reconcile_escalations_with_tracker, record_escalations, select_watcher_actor,
-    validate_remediation, watcher_verdict_schema, BuilderWatcherState, RemediationCheck,
-    WakeupTrigger, WatcherActionRecord, WatcherMode, WatcherRunRecord, BUILDER_WATCHER_SETTING_KEY,
+    read_gate_history_diag, reconcile_escalations_with_tracker, record_escalations,
+    select_watcher_actor, validate_remediation, watcher_verdict_schema, BuilderWatcherState,
+    GateHistoryDiag, RemediationCheck, WakeupTrigger, WatcherActionRecord, WatcherMode,
+    WatcherRunRecord, BUILDER_WATCHER_SETTING_KEY,
 };
 use crate::config::{AgentRole, ControllerConfig, RemoteVerifier};
 use crate::land_queue::{
@@ -102,7 +103,7 @@ pub(crate) use git_enrollment::{
 
 /// Injectable dependencies for constructing a [`Controller`] (production or test doubles).
 pub struct ControllerDeps {
-    pub config: ControllerConfig,
+    pub config: Arc<ControllerConfig>,
     pub db: Arc<OrderUpWriteDb>,
     pub tracker: Arc<dyn Tracker>,
     pub github: Arc<dyn GitHub>,
@@ -111,7 +112,7 @@ pub struct ControllerDeps {
     pub git: GitOps,
     pub runner: Arc<dyn CommandRunner>,
     pub channels: Vec<Arc<dyn NotifyChannel>>,
-    pub inputs_dir: PathBuf,
+    pub inputs_dir: Arc<Path>,
     pub enforce_signing: bool,
     pub enforce_secret_scan: bool,
     pub rollout_owner_uid: Option<u32>,
@@ -314,7 +315,7 @@ impl ControllerDeps {
                 ),
             };
         Ok(Self {
-            config,
+            config: Arc::new(config),
             db,
             tracker,
             github,
@@ -323,7 +324,7 @@ impl ControllerDeps {
             git,
             runner,
             channels,
-            inputs_dir,
+            inputs_dir: Arc::from(inputs_dir),
             enforce_signing: is_local,
             enforce_secret_scan: is_local,
             rollout_owner_uid,
@@ -1139,13 +1140,13 @@ impl Controller {
             None => self.deps.github.clone(),
         };
         LandQueueDeps {
-            config: self.deps.config.clone(),
+            config: Arc::clone(&self.deps.config),
             db: self.deps.db.clone(),
             github,
             verifier: self.deps.verifier.clone(),
             git: self.deps.git.clone(),
             runner: self.deps.runner.clone(),
-            inputs_dir: self.deps.inputs_dir.clone(),
+            inputs_dir: Arc::clone(&self.deps.inputs_dir),
             enforce_signing: self.deps.enforce_signing,
             worktree_hygiene: Arc::clone(&self.worktree_hygiene),
         }
@@ -1185,7 +1186,7 @@ impl Controller {
             draft_edit_locks: Arc::clone(&self.draft_edit_locks),
             coder_poll_trackers: Arc::clone(&self.coder_poll_trackers),
             review_authority: self.review_authority.clone(),
-            config: self.deps.config.clone(),
+            config: Arc::clone(&self.deps.config),
             db: self.deps.db.clone(),
             tracker: self.deps.tracker.clone(),
             github: self.deps.github.clone(),
@@ -1194,7 +1195,7 @@ impl Controller {
             sandbox_control: self.deps.sandbox_control.clone(),
             git: self.deps.git.clone(),
             runner: self.deps.runner.clone(),
-            inputs_dir: self.deps.inputs_dir.clone(),
+            inputs_dir: Arc::clone(&self.deps.inputs_dir),
             enforce_signing: self.deps.enforce_signing,
             enforce_secret_scan: self.deps.enforce_secret_scan,
             job_binds: Arc::clone(&self.job_binds),
@@ -1239,7 +1240,7 @@ impl Controller {
         if coding_runs.is_empty() {
             return;
         }
-        let ctx = self.pipeline_context();
+        let mut ctx: Option<PipelineContext> = None;
         for run in coding_runs {
             if owned.contains(&run.id) || run.is_cancelled() {
                 continue;
@@ -1250,13 +1251,14 @@ impl Controller {
             if now_unix < session.deadline {
                 continue;
             }
+            let ctx = ctx.get_or_insert_with(|| self.pipeline_context());
             if let Some(ref aid_raw) = session.agent_id {
                 if let Ok(agent_uuid) = Uuid::parse_str(aid_raw) {
                     ctx.ingest_coder_attempt_events(&run, agent_uuid, true)
                         .await;
                 }
             }
-            let repo = ctx.run_work_dir(&run.id, run.attempt);
+            let repo = crate::pipeline::run_work_dir(&self.deps.config.state, &run.id, run.attempt);
             ctx.capture_checkpoint_best_effort(
                 &run,
                 &repo,
@@ -1707,7 +1709,7 @@ impl Controller {
         }
 
         if needs_prune || !recorded_checks.is_empty() {
-            let reg_arc = Arc::new(registry.clone());
+            let reg_arc = Arc::clone(&registry);
             let checks_arc = Arc::new(recorded_checks);
             state = crate::retry_idempotent_write(|| {
                 let reg_inner = Arc::clone(&reg_arc);
@@ -1951,7 +1953,7 @@ impl Controller {
         };
         self.capture_expiring_coder_checkpoints(&owned, now_unix)
             .await;
-        let _ = self.deps.db.settle_stops(owned.clone()).await?;
+        let _ = self.deps.db.settle_stops(owned).await?;
 
         // 2. Heartbeat.
         self.deps.db.record_heartbeat(now_unix).await?;
@@ -2021,6 +2023,7 @@ impl Controller {
                 .config
                 .load_agent_policy()
                 .pairing
+                .clone()
                 .unwrap_or_default();
             if let Err(err) = self
                 .deps
@@ -2261,7 +2264,7 @@ impl Controller {
             }
         } else {
             self.reclaim_finished_land_reconcile_throttle().await;
-            let (in_flight, reconcile_due, next_by_repo, last_dispatched) = {
+            let (in_flight, reconcile_due) = {
                 let mut st = self.lock_tick_state();
                 st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
                 let mut filter = InFlightLandFilter::default();
@@ -2276,21 +2279,13 @@ impl Controller {
                 if rec_due {
                     st.next_land_queue = Some(mono + Duration::from_secs(15));
                 }
-                (
-                    filter,
-                    rec_due,
-                    st.next_land_queue_by_repo.clone(),
-                    st.last_land_queue_dispatched.clone(),
-                )
+                (filter, rec_due)
             };
             let reg = self.deps.config.load_registry();
             let land_deps = self.land_queue_deps();
-            let mut due_work =
+            let planned_work =
                 match plan_idle_repository_land_work(&land_deps, &reg, &in_flight).await {
-                    Ok(items) => items
-                        .into_iter()
-                        .filter(|w| next_by_repo.get(&w.repo_key).is_none_or(|t| mono >= *t))
-                        .collect(),
+                    Ok(items) => items,
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
@@ -2299,6 +2294,41 @@ impl Controller {
                         Vec::new()
                     }
                 };
+            let mut due_work = {
+                let mut guard = self.lock_tick_state();
+                let st = &mut *guard;
+                if !st.next_land_queue_by_repo.is_empty()
+                    || !st.last_land_queue_dispatched.is_empty()
+                {
+                    let active_tasks = &st.land_queue_tasks;
+                    st.next_land_queue_by_repo.retain(|repo_key, _| {
+                        active_tasks.contains_key(repo_key)
+                            || reg
+                                .targets
+                                .values()
+                                .any(|p| p.repository.eq_ignore_ascii_case(repo_key))
+                    });
+                    st.last_land_queue_dispatched.retain(|repo_key, _| {
+                        active_tasks.contains_key(repo_key)
+                            || reg
+                                .targets
+                                .values()
+                                .any(|p| p.repository.eq_ignore_ascii_case(repo_key))
+                    });
+                }
+                if planned_work.is_empty() {
+                    Vec::new()
+                } else {
+                    planned_work
+                        .into_iter()
+                        .filter(|w| {
+                            st.next_land_queue_by_repo
+                                .get(&w.repo_key)
+                                .is_none_or(|t| mono >= *t)
+                        })
+                        .collect()
+                }
+            };
             if !due_work.is_empty() || reconcile_due {
                 let hold_enabled = self
                     .deps
@@ -2316,7 +2346,7 @@ impl Controller {
                         if st.land_dequeued_reconcile_task.is_none() {
                             if let Some(mut throttle) = st.land_dequeued_reconcile_throttle.take() {
                                 let deps_c = land_deps.clone();
-                                let reg_c = reg.clone();
+                                let reg_c = Arc::clone(&reg);
                                 let rec_cancel = cancel.clone();
                                 let handle = tokio::spawn(async move {
                                     let _ = reconcile_dequeued_entries_with_throttle(
@@ -2333,8 +2363,8 @@ impl Controller {
                         }
                     }
                     if !due_work.is_empty() && self.verifier_ready().await {
-                        order_repositories_fairly(&mut due_work, &last_dispatched);
                         let mut st = self.lock_tick_state();
+                        order_repositories_fairly(&mut due_work, &st.last_land_queue_dispatched);
                         st.land_queue_tasks.retain(|_, t| !t.handle.is_finished());
                         for work in due_work {
                             let overlaps_in_flight =
@@ -2364,7 +2394,7 @@ impl Controller {
                             let target_ids = work.target_ids.clone();
                             let entry_ids = work.entry_ids.clone();
                             let deps_c = land_deps.clone();
-                            let reg_c = reg.clone();
+                            let reg_c = Arc::clone(&reg);
                             let land_cancel = cancel.clone();
                             let handle = tokio::spawn(async move {
                                 let _ =
@@ -3203,6 +3233,14 @@ impl Controller {
         );
         let now_unix = now.unix_timestamp() as f64;
         let deferrals = self.deps.db.verifier_deferrals().await?;
+        let deferrals_by_key: HashMap<(&str, i64), f64> = if deferrals.is_empty() {
+            HashMap::new()
+        } else {
+            deferrals
+                .iter()
+                .map(|((id, att), &until)| ((id.as_str(), *att), until))
+                .collect()
+        };
         let coding_cap = self.deps.config.limits.coding_session_cap();
         let enforce_preflight_quota = self
             .deps
@@ -3220,8 +3258,9 @@ impl Controller {
             let is_coder_start = kind == DispatchKind::CoderStart;
 
             if kind.is_heavy()
-                && deferrals
-                    .get(&(run.id.clone(), run.attempt))
+                && !deferrals_by_key.is_empty()
+                && deferrals_by_key
+                    .get(&(run.id.as_str(), run.attempt))
                     .is_some_and(|&until| until > now_unix)
             {
                 continue;
@@ -3346,14 +3385,15 @@ impl Controller {
                     .supervisor
                     .spawn_coder(run, ctx.clone(), cancel.clone());
             } else if let Some(l) = lane {
+                let run_id = run.id.clone();
                 let started = self.lock_tick_state().supervisor.spawn_lane(
                     l,
-                    run.clone(),
+                    run,
                     ctx.clone(),
                     cancel.clone(),
                 );
                 if started {
-                    dispatched.push(run.id);
+                    dispatched.push(run_id);
                 }
             }
         }
@@ -4779,7 +4819,7 @@ impl Controller {
                         ))
                     })?;
                 let suite =
-                    crate::benchmark::spec::LoadedSuite::load(&suite_path, Some(&policy))
+                    crate::benchmark::spec::LoadedSuite::load(&suite_path, Some(policy.as_ref()))
                         .map_err(|e| order_up_core::OrderUpError::InvalidInput(format!("{e:#}")))?;
 
                 // Resolve benchmark repository exclusively through controller's configured
@@ -4869,7 +4909,7 @@ impl Controller {
                     prompts_dir,
                     types_dir: self.deps.config.types_dir.clone(),
                     projects_file: self.deps.config.projects_file.clone(),
-                    inputs_dir: Some(self.deps.inputs_dir.clone()),
+                    inputs_dir: Some(self.deps.inputs_dir.to_path_buf()),
                     work_root: None,
                     profile_filter: req.profile_filter,
                     task_filter: req.task_filter,
@@ -4964,18 +5004,31 @@ impl Controller {
     }
 
     async fn enrich_runs_json(&self, runs: &[order_up_core::model::RunRow]) -> Vec<Value> {
+        if runs.is_empty() {
+            return Vec::new();
+        }
         let assignments = self
             .deps
             .db
             .run_provider_assignments()
             .await
             .unwrap_or_default();
+        let assignments_by_key: HashMap<(&str, i64), _> = if assignments.is_empty() {
+            HashMap::new()
+        } else {
+            assignments
+                .iter()
+                .map(|((id, att), assign)| ((id.as_str(), *att), assign))
+                .collect()
+        };
         runs.iter()
             .map(|run| {
                 let mut v = serde_json::to_value(run).unwrap_or(Value::Null);
                 if let (Some(obj), Some(assign)) = (
                     v.as_object_mut(),
-                    assignments.get(&(run.id.clone(), run.attempt)),
+                    assignments_by_key
+                        .get(&(run.id.as_str(), run.attempt))
+                        .copied(),
                 ) {
                     if let Some(ref p) = assign.coder_provider {
                         obj.insert("coder_provider".into(), json!(p));
@@ -5204,11 +5257,9 @@ impl Controller {
             .map(|ps| ps.into_iter().map(|p| p.identifier).collect())
             .unwrap_or_else(|_| vec![self.deps.config.report_project.clone()]);
 
-        let mut run_by_ident: BTreeMap<String, _> = BTreeMap::new();
+        let mut run_by_ident: BTreeMap<&str, _> = BTreeMap::new();
         for run in &overview.runs {
-            run_by_ident
-                .entry(run.identifier.clone())
-                .or_insert_with(|| run.clone());
+            run_by_ident.entry(run.identifier.as_str()).or_insert(run);
         }
 
         let mut nodes: Vec<Value> = Vec::new();
@@ -5219,7 +5270,7 @@ impl Controller {
         let chats = self.deps.db.read_handle().paseo_decision_chats().await?;
 
         for issue in &issues {
-            let run = run_by_ident.get(&issue.identifier);
+            let run = run_by_ident.get(issue.identifier.as_str()).copied();
             let is_report = crate::monitoring::TRIAGE_TITLES
                 .iter()
                 .any(|prefix| issue.title.starts_with(prefix));
@@ -7899,7 +7950,15 @@ impl Controller {
 
         let pool_dir = default_gate_pool_dir();
         let history_dir = default_gate_history_dir();
-        let mut snap = collect_diagnostic_snapshot(
+        let gate_history = tokio::task::spawn_blocking(move || {
+            read_gate_history_diag(history_dir.as_deref(), now_unix)
+        })
+        .await
+        .unwrap_or_else(|_| GateHistoryDiag {
+            window_hours: 4,
+            ..Default::default()
+        });
+        let mut snap = collect_diagnostic_snapshot_with_history(
             now,
             &self.deps.config.state,
             self.deps.config.min_free_disk_bytes,
@@ -7912,7 +7971,7 @@ impl Controller {
             &live_providers,
             &provider_cooldowns,
             pool_dir.as_deref(),
-            history_dir.as_deref(),
+            gate_history,
         );
         let alerts = evaluate_tripwire(&snap);
         if allow_hygiene_trigger && alerts.iter().any(|a| a.code == "disk_pressure") {
@@ -8926,12 +8985,13 @@ impl Controller {
             .or(run.base.as_deref())
             .unwrap_or_default()
             .to_owned();
-        let ctx = self.pipeline_context();
-        let repo = ctx.run_work_dir(&run.id, run.attempt);
+        let repo = crate::pipeline::run_work_dir(&self.deps.config.state, &run.id, run.attempt);
 
-        let cp_id = if ctx.is_remote_runtime() {
+        let cp_id = if self.deps.config.buzz.is_some()
+            || self.deps.config.runtime == order_up_core::config::RuntimeMode::Remote
+        {
             let sandbox = match (
-                ctx.sandbox_control.as_ref(),
+                self.deps.sandbox_control.as_ref(),
                 session.as_ref().map(|s| s.session.as_str()),
             ) {
                 (Some(sc), Some(sid)) => sc.checkpoint_status(sid).await.ok().flatten(),
