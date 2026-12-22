@@ -60,7 +60,7 @@ pub(super) async fn stop(
     AdvanceOutcome::Dequeued
 }
 
-async fn authorize(
+pub(super) async fn authorize(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
     entry: &LandQueueEntry,
@@ -210,10 +210,9 @@ pub(super) async fn prepare(
 
 pub(super) async fn land(
     deps: &LandQueueDeps,
-    profile: &TargetProfile,
-    entry: &LandQueueEntry,
-    head: &str,
+    checks: admission::FastForwardChecks<'_>,
 ) -> Result<AdvanceOutcome> {
+    let (profile, entry, head) = checks.candidate();
     let proof = deps
         .db
         .setting_value(&proof_key(entry.id))
@@ -270,7 +269,7 @@ pub(super) async fn land(
                 WaitingPrStatus::ReadyToMerge(_) if !ready => return Ok(AdvanceOutcome::Waiting),
                 WaitingPrStatus::ReadyToMerge(evidence) => evidence,
             };
-        authorize(deps, profile, entry).await?;
+        let admission = checks.authorize(deps, &ready_evidence).await?;
         let verified_proof_head = proof["head"]
             .as_str()
             .context("Missing verified fast-forward head")?;
@@ -289,8 +288,8 @@ pub(super) async fn land(
         };
         let verified_candidate = typestate::PendingCandidate::from_entry(entry, &profile.branch)
             .bind_rebased(typestate::RebasedHeadProof {
-                live_head: ready_evidence.head_ref_oid.clone(),
-                base_branch: ready_evidence.base_ref_name.clone(),
+                live_head: ready_evidence.head_ref_oid,
+                base_branch: ready_evidence.base_ref_name,
                 patch_binding,
             })
             .and_then(|rebased| {
@@ -302,10 +301,7 @@ pub(super) async fn land(
                         verified_profile_digest: verified_profile_digest.to_owned(),
                         live_profile_digest: profile.digest(),
                     },
-                    required_checks: typestate::RequiredChecksProof::Verified {
-                        head: ready_evidence.head_ref_oid,
-                    },
-                    review_policy: typestate::ReviewPolicyProof::Verified,
+                    admission,
                 })
             })
             .map_err(|err| anyhow::anyhow!("fast-forward typestate violation: {err}"))?;

@@ -1,0 +1,354 @@
+//! The only production issuer of landing admission. Both strategies pass the
+//! live PR and named check gates before their respective policy checks.
+use super::*;
+
+#[derive(Debug)]
+enum ForgePolicy {
+    Verified,
+    ManualModeExempt,
+}
+
+#[derive(Debug)]
+enum Route {
+    Forge(ForgePolicy),
+    FastForward,
+}
+
+/// Single-use authorization for one queue entry, head and landing strategy.
+/// Its fields and constructor are private to the validators in this module.
+#[derive(Debug)]
+pub struct Admission {
+    entry_id: i64,
+    repository: String,
+    pr_number: u64,
+    branch: String,
+    head: String,
+    route: Route,
+}
+
+impl Admission {
+    fn new(entry: &LandQueueEntry, head: String, route: Route) -> Self {
+        Self {
+            entry_id: entry.id,
+            repository: entry.repository.clone(),
+            pr_number: entry.pr_number,
+            branch: entry.base_branch.clone(),
+            head,
+            route,
+        }
+    }
+
+    pub(super) fn permits(
+        self,
+        entry_id: i64,
+        repository: &str,
+        pr_number: u64,
+        branch: &str,
+        head: &str,
+        base: &typestate::BaseAndPolicyProof,
+    ) -> bool {
+        use typestate::BaseAndPolicyProof::{
+            BatchReceipt, FastForwardProof, SingleEntryLiveBranch,
+        };
+        self.entry_id == entry_id
+            && self.repository == repository
+            && self.pr_number == pr_number
+            && self.branch == branch
+            && self.head == head
+            && matches!(
+                (self.route, base),
+                (
+                    Route::Forge(ForgePolicy::Verified | ForgePolicy::ManualModeExempt),
+                    BatchReceipt { .. } | SingleEntryLiveBranch { .. }
+                ) | (Route::FastForward, FastForwardProof { .. })
+            )
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self {
+            entry_id: 7,
+            repository: "owner/repo".into(),
+            pr_number: 42,
+            branch: "main".into(),
+            head: "rebased-sha".into(),
+            route: Route::Forge(ForgePolicy::Verified),
+        }
+    }
+}
+
+/// Carry named checks through the final remote refresh, even when the
+/// fast-forward path needs to rebuild or reconcile an earlier push.
+pub(super) struct FastForwardChecks<'a> {
+    profile: &'a TargetProfile,
+    entry: &'a LandQueueEntry,
+    expected_head: &'a str,
+}
+
+impl<'a> FastForwardChecks<'a> {
+    pub(super) fn candidate(&self) -> (&'a TargetProfile, &'a LandQueueEntry, &'a str) {
+        (self.profile, self.entry, self.expected_head)
+    }
+
+    pub(super) async fn authorize(
+        self,
+        deps: &LandQueueDeps,
+        fresh: &ReadyPrEvidence,
+    ) -> Result<Admission> {
+        anyhow::ensure!(
+            fresh.head_ref_oid == self.expected_head && fresh.base_ref_name == self.profile.branch,
+            "Fast-forward candidate changed after required checks"
+        );
+        fast_forward::authorize(deps, self.profile, self.entry).await?;
+        Ok(Admission::new(
+            self.entry,
+            fresh.head_ref_oid.clone(),
+            Route::FastForward,
+        ))
+    }
+}
+
+pub(super) async fn advance_waiting_checks(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+) -> Result<AdvanceOutcome> {
+    let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
+    // A refused merge backs off durably, so a restart or a fast tick cannot hammer GitHub.
+    if let Ok(recovery) = merge_recovery::load(deps, entry.id).await {
+        if recovery.next_at > deps.db.now().unix_timestamp() {
+            return Ok(AdvanceOutcome::Waiting);
+        }
+    }
+    let info = deps
+        .github
+        .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+        .await?;
+    // Side effect only: durable observed-CI timing. It cannot change the
+    // decisions below and swallows every failure. The report is fetched once
+    // here and handed to the named-gate check below, so recording adds no
+    // second `commit_checks` request to a poll that already makes one.
+    let mut checks_report = None;
+    if info.state == PullRequestState::Open && info.head_ref_oid == expected_head {
+        let fetched_at = std::time::Instant::now();
+        match deps
+            .github
+            .commit_checks(&entry.repository, expected_head)
+            .await
+        {
+            Ok(report) => {
+                let required = deps
+                    .config
+                    .required_actions_checks(profile)
+                    .map(|r| r.checks)
+                    .unwrap_or_default();
+                crate::observed_ci::record_waiting_pr(
+                    &deps.db,
+                    &entry.repository,
+                    entry.pr_number,
+                    expected_head,
+                    &report,
+                    &required,
+                )
+                .await;
+                checks_report = Some((report, fetched_at));
+            }
+            // The gate below re-fetches and propagates; only the recording is
+            // lost, which is what best-effort means.
+            Err(error) => tracing::warn!(
+                repo = entry.repository,
+                pr = entry.pr_number,
+                error = %error,
+                "order-up observed CI: checks fetch failed, timing history has a gap"
+            ),
+        }
+    }
+    let mut live_info = info;
+    let mut ready_evidence =
+        match validate_waiting_pr_info(deps, profile, entry, expected_head, &live_info).await? {
+            WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+            WaitingPrStatus::PendingChecks => {
+                clear_exec_error_count(deps, entry.id).await;
+                // Revalidate batch receipt even while required checks are pending so a stale
+                // candidate whose base or policy already drifted requeues immediately rather
+                // than blocking subsequent PRs behind pending checks.
+                if let WaitingReceiptCheck::Requeue {
+                    batch_id: drifted_batch_id,
+                } = revalidate_batch_waiting_receipt(deps, profile, entry).await?
+                {
+                    return requeue_drifted_waiting_batch_entry(
+                        deps,
+                        entry,
+                        expected_head,
+                        drifted_batch_id,
+                    )
+                    .await;
+                }
+                return Ok(AdvanceOutcome::Waiting);
+            }
+            WaitingPrStatus::ReadyToMerge(evidence) => evidence,
+        };
+
+    // Revalidate persisted batch base tree + policy hash right before merging so a
+    // `WaitingChecks` PR can never merge against a base or policy that drifted while waiting.
+    let (verified_head, base_and_policy) =
+        match revalidate_batch_waiting_receipt(deps, profile, entry).await? {
+            WaitingReceiptCheck::NotBatch => (
+                expected_head.to_owned(),
+                typestate::BaseAndPolicyProof::SingleEntryLiveBranch {
+                    base_branch: ready_evidence.base_ref_name.clone(),
+                },
+            ),
+            WaitingReceiptCheck::Valid {
+                verified_head: receipt_head,
+                proof: batch_proof,
+            } => {
+                // Re-check live PR metadata after git fetch / policy evaluation so a retarget,
+                // draft toggle, close, or new push during revalidation is caught before merging.
+                let fresh = deps
+                    .github
+                    .inspect_pr_for_landing(&entry.repository, entry.pr_number)
+                    .await?;
+                live_info = fresh;
+                match validate_waiting_pr_info(deps, profile, entry, expected_head, &live_info)
+                    .await?
+                {
+                    WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+                    WaitingPrStatus::PendingChecks => {
+                        clear_exec_error_count(deps, entry.id).await;
+                        return Ok(AdvanceOutcome::Waiting);
+                    }
+                    WaitingPrStatus::ReadyToMerge(fresh_evidence) => {
+                        ready_evidence = fresh_evidence;
+                    }
+                }
+                (receipt_head, batch_proof)
+            }
+            WaitingReceiptCheck::Requeue {
+                batch_id: drifted_batch_id,
+            } => {
+                return requeue_drifted_waiting_batch_entry(
+                    deps,
+                    entry,
+                    expected_head,
+                    drifted_batch_id,
+                )
+                .await;
+            }
+        };
+
+    // A waiting entry may predate the named gate or a newer Actions rerun.
+    if let Some(required) = deps.config.required_actions_checks(profile) {
+        // Reuse the report the recorder fetched for this exact head, but only
+        // while it is still fresh. Everything between that fetch and here --
+        // receipt revalidation with its git fetch, policy evaluation, a second
+        // PR inspection -- can take long enough for a required job to fail, to
+        // be re-run, or to appear where the report says it is missing. Acting
+        // on the stale answer could dequeue a PR with CHECKS_FAILED that would
+        // have passed, which branch protection does not catch. A slow poll pays
+        // for a second request; a fast one, the common case, still makes one.
+        let report = match checks_report {
+            Some((report, fetched_at)) if fetched_at.elapsed() <= MAX_SHARED_REPORT_AGE => report,
+            _ => {
+                deps.github
+                    .commit_checks(&entry.repository, expected_head)
+                    .await?
+            }
+        };
+        let gate = report.required_actions_gate(expected_head, &required);
+        if (!report.pending.is_empty() || !gate.pending.is_empty())
+            && report.failed.is_empty()
+            && gate.failed.is_empty()
+        {
+            clear_exec_error_count(deps, entry.id).await;
+            return Ok(AdvanceOutcome::Waiting);
+        }
+        let mut failed: Vec<_> = report.failed.into_iter().map(|f| f.name).collect();
+        for (name, _) in &gate.failed {
+            if !failed.contains(name) {
+                failed.push(name.clone());
+            }
+        }
+        for name in &gate.missing {
+            if !failed.contains(name) {
+                failed.push(name.clone());
+            }
+        }
+        if !failed.is_empty() {
+            let expected = required.checks.join(", ");
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::ChecksFailed,
+                format!("CHECKS_FAILED: expected passing checks including Actions jobs [{expected}] on {expected_head}."),
+                failed,
+                true,
+            )
+            .await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
+    }
+
+    if profile.merge.land == LandStrategy::FastForward {
+        let checks = FastForwardChecks {
+            profile,
+            entry,
+            expected_head,
+        };
+        return match fast_forward::land(deps, checks).await {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Ok(fast_forward::stop(deps, entry, error).await),
+        };
+    }
+    let policy = if profile.merge.mode != MergeMode::Manual
+        || profile.merge.active_auto_bounds().is_some()
+    {
+        if let Err(err) = crate::controller::verify_land_policy_for_merge(
+            &deps.config,
+            &deps.db,
+            deps.github.as_ref(),
+            &deps.git,
+            profile,
+            entry,
+            &live_info,
+        )
+        .await
+        {
+            let transient = err.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<AdapterError>(),
+                    Some(AdapterError::Unavailable { .. } | AdapterError::Timeout { .. })
+                )
+            });
+            if transient {
+                return Ok(handle_merge_refusal(deps, profile, entry, expected_head, err).await);
+            }
+            let reason = err.to_string();
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                reason.clone(),
+                Vec::new(),
+                false,
+            )
+            .await;
+            merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
+        ForgePolicy::Verified
+    } else {
+        ForgePolicy::ManualModeExempt
+    };
+
+    let proof = typestate::VerificationBindingProof {
+        verified_head,
+        base_and_policy,
+        admission: Admission::new(
+            entry,
+            ready_evidence.head_ref_oid.clone(),
+            Route::Forge(policy),
+        ),
+    };
+    land_on_forge(deps, profile, entry, ready_evidence, proof).await
+}
