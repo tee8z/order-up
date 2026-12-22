@@ -147,6 +147,16 @@ By default, the watcher checks for anomalies every five minutes without a model 
 An anomaly can trigger a read-only analysis session. A separate throughput audit runs every four hours by default.
 Open **Health** and inspect **Builder watcher** for the latest summary, errors and escalations.
 
+Periodic and manual audits sample up to 64 successful runs updated in seven days.
+The watcher skips histories over 96 transitions and runs with recorded owner questions or pauses.
+It ranks delays seen on at least two runs. Parallel waits count once. Overlaps between causes stay unassigned.
+Repeated preparation and coding after a recorded review revision are candidates for investigation. Timings cannot establish avoidable savings.
+
+The comparison pairs newer and older runs by target, profile, stage, attempt count and measured phases per attempt.
+It compares per-run means and peak concurrent coding in the sample. Two or more pairs must agree before reporting an association.
+Check the referenced tickets and authorized grade traces for interview evidence before proposing a change.
+The summary omits unchanged findings. Findings cannot trigger remediation, issues or owner alerts.
+
 - **Shadow** records proposed actions. It can still file issues and escalate blockers to the owner.
 - **Remediate** also allows bounded actions such as retrying a run or releasing a coder slot, subject to checks and cooldowns.
 
