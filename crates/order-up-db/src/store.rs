@@ -138,6 +138,19 @@ impl OrderUpReadStore {
         Ok(Some(val))
     }
 
+    pub async fn setting_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        conn: &mut SqliteConnection,
+        key: &order_up_core::settings::SettingKey<T>,
+    ) -> Result<Option<T>> {
+        let Some(raw) = self.setting_raw(conn, key.as_str()).await? else {
+            return Ok(None);
+        };
+        let val = serde_json::from_str(&raw)
+            .map_err(|e| data_err(&format!("settings[{}]", key.as_str()), e))?;
+        Ok(Some(val))
+    }
+
     // --- Work orders ---
 
     pub async fn list_orders(
@@ -1770,13 +1783,17 @@ impl OrderUpReadStore {
         .collect();
 
         let execution_hold = self
-            .setting_raw(conn, "execution_hold")
+            .setting_raw(conn, order_up_core::settings::EXECUTION_HOLD.as_str())
             .await?
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            .and_then(|raw| {
+                serde_json::from_str::<order_up_core::settings::ExecutionHoldSetting>(&raw).ok()
+            });
         let paseo_release = self
-            .setting_raw(conn, "paseo_release")
+            .setting_raw(conn, order_up_core::settings::PASEO_RELEASE.as_str())
             .await?
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            .and_then(|raw| {
+                serde_json::from_str::<order_up_core::settings::PaseoReleaseSetting>(&raw).ok()
+            });
         let worktree_hygiene = self
             .setting_raw(conn, "worktree_hygiene_state")
             .await?
@@ -3130,8 +3147,8 @@ pub struct MetricsSnapshotData {
     pub published_pr_times: Vec<MetricsPublishedPrRow>,
     pub rounds: Vec<MetricsRoundRow>,
     pub first_quick_seconds: Vec<(String, f64)>,
-    pub execution_hold: Option<Value>,
-    pub paseo_release: Option<Value>,
+    pub execution_hold: Option<order_up_core::settings::ExecutionHoldSetting>,
+    pub paseo_release: Option<order_up_core::settings::PaseoReleaseSetting>,
     pub worktree_hygiene: Option<Value>,
     pub nightly_sweep: Option<Value>,
     pub work_lessons: Vec<MetricsWorkLessonRow>,

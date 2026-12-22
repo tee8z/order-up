@@ -770,10 +770,17 @@ impl Controller {
         {
             return Ok(false);
         }
-        Ok(match self.deps.db.setting_value("execution_hold").await? {
-            None => true,
-            Some(v) => v.get("enabled").and_then(Value::as_bool) == Some(false),
-        })
+        Ok(
+            match self
+                .deps
+                .db
+                .setting_typed(&order_up_core::settings::EXECUTION_HOLD)
+                .await?
+            {
+                None => true,
+                Some(hold) => !hold.enabled,
+            },
+        )
     }
 
     async fn discover(&self, inputs: DiscoveryInputs, cancel: CancellationToken) -> Result<()> {
@@ -990,7 +997,11 @@ impl Controller {
         let cfg = &self.deps.config;
         let db = &self.deps.db;
         let policy = cfg.load_agent_policy();
-        let prefs = policy.effective_preferences(db.setting_value("agents").await?.as_ref());
+        let prefs = policy.effective_preferences_typed(
+            db.setting_typed(&order_up_core::settings::AGENTS)
+                .await?
+                .as_ref(),
+        );
         let (_, providers) = self.live_paseo_providers(false).await;
         let cooldowns = self
             .provider_cooldowns(&policy, db.now().unix_timestamp() as f64)

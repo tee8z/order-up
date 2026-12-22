@@ -1353,19 +1353,13 @@ impl OrderUpReadDb {
             .await?;
         let open_prs = self.store.count_open_prs(conn).await?;
         let starts_today = self.store.count_starts_on_day(conn, &today).await?;
-        let hold_val = self.store.setting_json(conn, "execution_hold").await?;
-        let hold = hold_val.as_ref().and_then(|v| {
-            if v.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) {
-                let reason = v
-                    .get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("The builder is reserved.");
-                Some(reason.to_owned())
-            } else {
-                None
-            }
-        });
+        let hold_val = self
+            .store
+            .setting_typed(conn, &order_up_core::settings::EXECUTION_HOLD)
+            .await?;
+        let hold = hold_val
+            .as_ref()
+            .and_then(|h| h.active_reason().map(str::to_owned));
 
         let shared = SharedCapacity {
             coding: CodingCapacity {

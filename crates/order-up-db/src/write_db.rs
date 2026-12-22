@@ -1637,6 +1637,13 @@ impl OrderUpWriteDb {
         self.controller.setting_value(self.db.readers(), key).await
     }
 
+    pub async fn setting_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &order_up_core::settings::SettingKey<T>,
+    ) -> order_up_core::Result<Option<T>> {
+        self.controller.setting_typed(self.db.readers(), key).await
+    }
+
     pub async fn verifier_deferrals(&self) -> order_up_core::Result<BTreeMap<(String, i64), f64>> {
         self.controller.verifier_deferrals(self.db.readers()).await
     }

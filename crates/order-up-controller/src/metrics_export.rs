@@ -263,11 +263,7 @@ pub(crate) async fn render_monitoring_snapshot(
         }
     }
 
-    let hold_enabled: bool = snap
-        .execution_hold
-        .as_ref()
-        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
-        .unwrap_or(false);
+    let hold_enabled: bool = snap.execution_hold.as_ref().is_some_and(|h| h.enabled);
 
     let mut lines = Vec::new();
     let emit_u64 = |lines: &mut Vec<String>,
@@ -494,20 +490,12 @@ pub(crate) async fn render_monitoring_snapshot(
     let paseo_state = snap.paseo_release;
     let running = paseo_state
         .as_ref()
-        .and_then(|v| v.get("running").and_then(Value::as_str))
-        .unwrap_or("unknown");
+        .map_or("unknown", |p| p.running_or_unknown());
     let verified = paseo_state
         .as_ref()
-        .and_then(|v| v.get("verified").and_then(Value::as_str))
-        .unwrap_or("0.17.4");
-    let verified_match = paseo_state
-        .as_ref()
-        .and_then(|v| v.get("verified_match").and_then(Value::as_bool))
-        .unwrap_or(false);
-    let refused_clients = paseo_state
-        .as_ref()
-        .and_then(|v| v.get("refused_clients").and_then(Value::as_array))
-        .map_or(0, Vec::len);
+        .map_or("0.17.4", |p| p.verified_or_default());
+    let verified_match = paseo_state.as_ref().is_some_and(|p| p.verified_match);
+    let refused_clients = paseo_state.as_ref().map_or(0, |p| p.refused_clients.len());
 
     lines.push(
         "# HELP kitchen_paseo_version_info Running Paseo release and the release order up was verified against."

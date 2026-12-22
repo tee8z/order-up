@@ -873,10 +873,13 @@ pub async fn consult_advisor_for_run(
 
     let coding = db.coding_session(&run.id, run.attempt).await?;
     let stored_prefs = match coding.as_ref() {
-        Some(cs) => serde_json::from_str::<Value>(&cs.preferences).ok(),
-        None => db.setting_value("agents").await?,
+        Some(cs) => {
+            serde_json::from_str::<order_up_core::settings::StoredAgentPreferences>(&cs.preferences)
+                .ok()
+        }
+        None => db.setting_typed(&order_up_core::settings::AGENTS).await?,
     };
-    let prefs = agent_policy.effective_preferences(stored_prefs.as_ref());
+    let prefs = agent_policy.effective_preferences_typed(stored_prefs.as_ref());
 
     let author = coding
         .as_ref()
@@ -1250,8 +1253,12 @@ pub async fn run_pre_coding_recon(
     if !checkout_cwd.is_dir() || !checkout_cwd.join(".git").exists() {
         return None;
     }
-    let stored_prefs = db.setting_value("agents").await.ok().flatten();
-    let prefs = agent_policy.effective_preferences(stored_prefs.as_ref());
+    let stored_prefs = db
+        .setting_typed(&order_up_core::settings::AGENTS)
+        .await
+        .ok()
+        .flatten();
+    let prefs = agent_policy.effective_preferences_typed(stored_prefs.as_ref());
     let recon_actor = agent_policy
         .select_recon(&prefs, available_providers, cooldowns)
         .ok()?;

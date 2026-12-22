@@ -2584,13 +2584,9 @@ impl PipelineContext {
     async fn active_cooldowns(&self, policy: &AgentPolicy, now_unix: f64) -> BTreeSet<String> {
         let mut down = BTreeSet::new();
         for provider in policy.providers.keys() {
-            let key = format!("provider_cooldown:{provider}");
-            if let Ok(Some(val)) = self.db.setting_value(&key).await {
-                if val
-                    .get("until")
-                    .and_then(Value::as_f64)
-                    .is_some_and(|u| u > now_unix)
-                {
+            let key = order_up_core::settings::provider_cooldown_key(provider);
+            if let Ok(Some(cd)) = self.db.setting_typed(&key).await {
+                if cd.is_active_at(now_unix) {
                     down.insert(provider.clone());
                 }
             }
@@ -2615,8 +2611,13 @@ impl PipelineContext {
     async fn fail_over_subscription_busy(&self, run: &RunRow, provider: &str) -> bool {
         let policy = self.config.load_agent_policy();
         let now_unix = self.db.now().unix_timestamp() as f64;
-        let stored_prefs = self.db.setting_value("agents").await.ok().flatten();
-        let prefs = policy.effective_preferences(stored_prefs.as_ref());
+        let stored_prefs = self
+            .db
+            .setting_typed(&order_up_core::settings::AGENTS)
+            .await
+            .ok()
+            .flatten();
+        let prefs = policy.effective_preferences_typed(stored_prefs.as_ref());
         let Ok(available) = self.available_providers().await else {
             return false;
         };
@@ -3278,8 +3279,11 @@ impl PipelineContext {
             .await?;
 
         let agent_policy = self.config.load_agent_policy();
-        let stored_prefs = self.db.setting_value("agents").await?;
-        let prefs = agent_policy.effective_preferences(stored_prefs.as_ref());
+        let stored_prefs = self
+            .db
+            .setting_typed(&order_up_core::settings::AGENTS)
+            .await?;
+        let prefs = agent_policy.effective_preferences_typed(stored_prefs.as_ref());
         let now = self.db.now();
         let now_unix = now.unix_timestamp() as f64;
         let available = self.available_providers().await?;
@@ -4187,9 +4191,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             || self.db.now().unix_timestamp() as f64 >= session.deadline
             || self
                 .db
-                .setting_value("execution_hold")
+                .setting_typed(&order_up_core::settings::EXECUTION_HOLD)
                 .await?
-                .is_some_and(|v| v["enabled"] == true)
+                .is_some_and(|hold| hold.enabled)
             || !self.buzz_execution_allowed(run).await?
         {
             return Ok(false);
@@ -7380,7 +7384,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let coding = match self.db.coding_session(&run.id, run.attempt).await? {
             Some(row) => row,
             None if is_pr_review => {
-                let stored_prefs = self.db.setting_value("agents").await?;
+                let stored_prefs = self
+                    .db
+                    .setting_typed(&order_up_core::settings::AGENTS)
+                    .await?;
                 order_up_db::CodingSessionRow {
                     run_id: run.id.clone(),
                     attempt: run.attempt,
