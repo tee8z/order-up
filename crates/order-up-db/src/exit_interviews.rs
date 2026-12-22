@@ -8,6 +8,10 @@ use std::path::Path;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
+/// Presence reserves interview dispatch for the local launcher, even when
+/// its path is invalid. Never fall back to hosted dispatch on misconfiguration.
+pub const LOCAL_LAUNCHER_ENV: &str = "ORDER_UP_EXIT_LAUNCHER";
+
 // Serde's derived struct visitors also accept positional arrays. Forward only
 // maps, retaining the original entries so duplicate keys still fail.
 macro_rules! object_only {
@@ -44,7 +48,7 @@ pub struct Authority {
     pub repository: String,
     pub forge_authority: String,
     pub target_id: String,
-    valid_until_unix: i64,
+    pub(crate) valid_until_unix: i64,
     pub withdrawn_runs: Vec<String>,
 }
 
@@ -126,7 +130,7 @@ impl TryFrom<String> for Category {
 impl Category {
     /// Fixed v1 dictionary shared with hosted interviews. Only these phrases
     /// can reach the trace, even if an older database contains free text.
-    fn phrases(self) -> (&'static str, &'static str) {
+    pub(crate) fn phrases(self) -> (&'static str, &'static str) {
         match self {
             Self::Setup => (
                 "setup required extra work",
@@ -258,7 +262,7 @@ async fn stored(
     if !exists {
         return Ok(None);
     }
-    sqlx::query_as(
+    let row: Option<Stored> = sqlx::query_as(
         "SELECT e.attempt,e.evidence_id,e.notes,p.repository,p.forge_authority,r.pr_url FROM exit_interviews e
         JOIN run_provenance p ON p.run_id=e.run_id AND p.target_id=e.target_id
         JOIN runs r ON r.id=e.run_id AND r.target_id=e.target_id
@@ -268,10 +272,22 @@ async fn stored(
     .bind(run)
     .bind(target)
     .bind(attempt)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await
-    .map_err(db_err)
-    .map(|row: Option<Stored>|row.filter(|(_,_,_,repo,forge,url)|consistent(repo,forge,url.as_deref())))
+    .map_err(db_err)?;
+    let row = row.filter(|(_, _, _, repo, forge, url)| consistent(repo, forge, url.as_deref()));
+    if let Some((_, id, ..)) = &row {
+        if !local_evidence(id)
+            && !crate::hosted_interviews::verified_evidence(conn, target, run, attempt, id).await?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(row)
+}
+
+fn local_evidence(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == id)
 }
 
 fn project(
@@ -285,9 +301,7 @@ fn project(
     };
     if !authority.is_some_and(|a| {
         a.permits(target, run) && a.repository == repo && a.forge_authority == forge
-    }) || !Uuid::parse_str(&evidence_id)
-        .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == evidence_id)
-    {
+    }) {
         return vec![];
     }
     let Ok(answer) = serde_json::from_str::<Answer>(&notes) else {
@@ -325,7 +339,7 @@ pub struct Candidate {
     pub priority: bool,
 }
 
-fn consistent(repo: &str, forge: &str, url: Option<&str>) -> bool {
+pub(crate) fn consistent(repo: &str, forge: &str, url: Option<&str>) -> bool {
     let provenance = (repo.to_owned(), forge.to_owned());
     !forge.trim().is_empty()
         && resolve_run_scoped_identity(Some(&provenance), url)
@@ -420,6 +434,9 @@ pub async fn dispatch_expiry(
     evidence: &str,
     c: &Candidate,
 ) -> Result<Option<i64>> {
+    if !local_evidence(evidence) {
+        return Ok(None);
+    }
     let row: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT e.grant_expires_at,r.pr_url FROM exit_interviews e
          JOIN runs r ON r.id=e.run_id AND r.target_id=e.target_id AND r.attempt=e.attempt
@@ -471,6 +488,11 @@ async fn finish_local_report(
     c: &Candidate,
     report: Report,
 ) -> Result<()> {
+    if !local_evidence(evidence) {
+        return Err(OrderUpError::InvalidData(
+            "invalid local interview id".into(),
+        ));
+    }
     // LAB-367: acquire withdrawals::fence here before publication, holding
     // the guard through sole-writer commit. Suppress notes on denial.
     let current = dispatch_expiry(conn, evidence, c).await?.is_some();
@@ -518,7 +540,7 @@ pub(crate) async fn forget(conn: &mut SqliteConnection, authority: &Authority) -
     let ids = serde_json::to_string(&authority.withdrawn_runs)
         .map_err(|_| OrderUpError::InvalidData("withdrawal list".into()))?;
     sqlx::query(
-        "UPDATE exit_interviews SET awaiting_usage=(status='pending'),status='withdrawn',notes=NULL
+        "UPDATE exit_interviews SET awaiting_usage=(status='pending' AND length(evidence_id)=36),status='withdrawn',notes=NULL
         WHERE target_id=? AND run_id IN (SELECT value FROM json_each(?)) AND status!='withdrawn'
         AND EXISTS (SELECT 1 FROM run_provenance p WHERE p.run_id=exit_interviews.run_id
         AND p.target_id=exit_interviews.target_id AND p.repository=? AND p.forge_authority=?)",

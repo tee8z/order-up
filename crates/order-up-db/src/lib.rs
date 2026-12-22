@@ -28,6 +28,7 @@ mod git_queue;
 pub mod harness;
 pub mod health;
 pub mod history;
+pub mod hosted_interviews;
 pub mod migrations;
 pub mod paseo_threads;
 mod replacements;

@@ -2706,6 +2706,15 @@ impl OrderUpWriteDb {
         .await?)
     }
 
+    #[sole_writer::write(conn, now)]
+    pub async fn hosted_interview(
+        &self,
+        key: String,
+        op: crate::hosted_interviews::Operation,
+    ) -> std::result::Result<crate::hosted_interviews::Reply, OrderWriteError> {
+        Ok(crate::hosted_interviews::apply(conn, &key, op, now.unix_timestamp()).await?)
+    }
+
     /// Revokes all active observer bearer tokens bound to `run_id` (and optionally
     /// `attempt`). Called when a coding sandbox launch fails or an attempt ends.
     #[sole_writer::write(conn, now)]

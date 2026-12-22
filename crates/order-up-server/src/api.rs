@@ -3613,6 +3613,8 @@ pub async fn ingest_job_events(
         envelopes.push(serde_json::Value::Object(envelope));
         seqs.push(item.seq);
         scopes.push(order_up_db::controller_events::DirectJobScope {
+            seq: (scope.capability == order_up_db::controller_events::TokenCapability::JobEvents)
+                .then_some(item.seq),
             session: item.scope.session,
             project: item.scope.project,
         });

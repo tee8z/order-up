@@ -60,7 +60,7 @@ pub(super) async fn assignment(
     let (Some(run), Some(attempt)) = (event.run_id.as_deref(), event.attempt) else {
         return Ok(None);
     };
-    verified_assignment(conn, run, attempt, session, &event.repo, project).await
+    verified_assignment(conn, run, attempt, session, &event.repo, project, None).await
 }
 
 /// Shared by usage ingestion and the read-only trace projection. Both must
@@ -72,6 +72,7 @@ pub(crate) async fn verified_assignment(
     session: &str,
     repository: &str,
     project: &str,
+    round_id: Option<i64>,
 ) -> Result<Option<(String, String, String)>> {
     // The bearer authorizes the event scope. Only a matching remote assignment
     // may contribute to accounting. Never take target, provider or model from it.
@@ -80,7 +81,7 @@ pub(crate) async fn verified_assignment(
          FROM coding_sessions c JOIN runs r ON r.id = c.run_id
          JOIN rounds a ON a.run_id = c.run_id AND a.attempt = c.attempt
          WHERE c.run_id = ? AND c.attempt = ? AND c.session = ?
-           AND a.kind = 'coder_assignment' AND CASE WHEN json_valid(a.detail) THEN
+           AND a.kind = 'coder_assignment' AND (? IS NULL OR a.id=?) AND CASE WHEN json_valid(a.detail) THEN
              json_extract(a.detail, '$.assignment_version') = 1
              AND json_extract(a.detail, '$.coder.provider') = c.provider
              AND json_extract(a.detail, '$.coder.model') = c.model
@@ -93,7 +94,7 @@ pub(crate) async fn verified_assignment(
     )
     .bind(run)
     .bind(attempt)
-    .bind(session)
+    .bind(session).bind(round_id).bind(round_id)
     .bind(repository)
     .bind(project)
     .fetch_optional(&mut *conn)

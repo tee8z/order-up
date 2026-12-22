@@ -2295,3 +2295,845 @@ async fn merged_pr_cost_includes_failed_attempt_once_across_replays() {
     drop(db);
     close_writer(writer).await;
 }
+
+// Use a child process to exercise the real authority reader without mutating
+// process-wide environment in a multithreaded test runner.
+#[test]
+fn hosted_interview_production_path() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("authority.json");
+    let Ok(mode) = std::env::var("OU_SYNTHETIC_INTERVIEW_TEST") else {
+        for mode in ["hosted", "both"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "hosted_interview_production_path", "--nocapture"])
+                .env("OU_SYNTHETIC_INTERVIEW_TEST", mode)
+                .env_remove("ORDER_UP_EXIT_LAUNCHER")
+                .env("ORDER_UP_EXIT_AUTHORITY", &path);
+            if mode == "both" {
+                child.env(
+                    "ORDER_UP_EXIT_LAUNCHER",
+                    tmp.path().join("synthetic-launcher"),
+                );
+            }
+            assert!(child.status().unwrap().success(), "interview mode {mode}");
+        }
+        return;
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    if mode == "both" {
+        runtime.block_on(hosted_exchange(tmp.path(), Scenario::LocalLauncher));
+        return;
+    }
+    for scenario in [
+        Scenario::Failed,
+        Scenario::HighChurn,
+        Scenario::LateStop,
+        Scenario::LateShutdown,
+        Scenario::WorkerStopped,
+        Scenario::WorkerArchived,
+        Scenario::WorkerCancelled,
+        Scenario::WorkerLaunchFailed,
+        Scenario::WorkerReplaced,
+        Scenario::AuthorityLoss,
+        Scenario::WrongClaim,
+        Scenario::WrongCheck,
+        Scenario::WrongSubmit,
+        Scenario::WithdrawPending,
+        Scenario::RollbackPending,
+        Scenario::RollbackComplete,
+        Scenario::Turnover,
+        Scenario::Cancel,
+        Scenario::Stop,
+        Scenario::Retry,
+        Scenario::Expired,
+    ] {
+        let dir = TempDir::new().unwrap();
+        runtime.block_on(hosted_exchange(dir.path(), scenario));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    LocalLauncher,
+    Failed,
+    HighChurn,
+    LateStop,
+    LateShutdown,
+    WorkerStopped,
+    WorkerArchived,
+    WorkerCancelled,
+    WorkerLaunchFailed,
+    WorkerReplaced,
+    AuthorityLoss,
+    WrongClaim,
+    WrongCheck,
+    WrongSubmit,
+    WithdrawPending,
+    RollbackPending,
+    RollbackComplete,
+    Turnover,
+    Cancel,
+    Stop,
+    Retry,
+    Expired,
+}
+
+async fn hosted_exchange(dir: &Path, scenario: Scenario) {
+    use order_up_db::controller_events::{Observer, TokenCapability};
+    use order_up_db::hosted_interviews::{fingerprint, Binding, Operation, Reply};
+    use sqlx::ConnectOptions;
+    let path = dir.join("runs.sqlite3");
+    let (app, db, writer) = open_app(&path, dir).await;
+    let now = db.now().unix_timestamp();
+    let publish = |repository: &str, forge: &str, withdrawn: Vec<&str>| {
+        std::fs::write(std::env::var_os("ORDER_UP_EXIT_AUTHORITY").unwrap(),
+          json!({"target_id":"demo","repository":repository,"forge_authority":forge,
+                 "valid_until_unix":time::OffsetDateTime::now_utc().unix_timestamp()+3600,"withdrawn_runs":withdrawn}).to_string()).unwrap();
+    };
+    let authority = |withdrawn| publish("example/demo", "example.invalid", withdrawn);
+    authority(vec![]);
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let launch: Value = serde_json::from_str(include_str!(
+        "../../../test-fixtures/exit-interview-launch-v1.json"
+    ))
+    .unwrap();
+    let claim: Value = serde_json::from_str(include_str!(
+        "../../../test-fixtures/exit-interview-claim-v1.json"
+    ))
+    .unwrap();
+    let mut check: Value = serde_json::from_str(include_str!(
+        "../../../test-fixtures/exit-interview-check-v1.json"
+    ))
+    .unwrap();
+    let mut expected: Value = serde_json::from_str(include_str!(
+        "../../../test-fixtures/exit-interview-grant-v1.json"
+    ))
+    .unwrap();
+    let mut result: Value = serde_json::from_str(include_str!(
+        "../../../test-fixtures/exit-interview-result-v1.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        result["result"],
+        serde_json::from_str::<Value>(include_str!(
+            "../../../test-fixtures/exit-interview-v1.json"
+        ))
+        .unwrap()
+    );
+    let session = claim["scope"]["session"].as_str().unwrap();
+    sqlx::raw_sql("UPDATE kitchen_identity SET kitchen_id='kitchen-1';
+        INSERT INTO runs(id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated,target_id)
+        VALUES('run-1',1,'TEST-1','sample','','fp','preparing','2026-12-15','2026-12-15','demo');
+        INSERT INTO run_provenance(run_id,target_id,repository,forge_authority,created_at)
+        VALUES('run-1','demo','example/demo','example.invalid','2026-12-15');")
+        .execute(&mut conn).await.unwrap();
+    let model = "synthetic-model";
+    let provider = "remote";
+    let round_id=db.begin_coding_assignment((provider.into(),model.into()),
+        order_up_db::RecordCodingSessionRequest{run_id:"run-1".into(),attempt:1,session:session.into(),base:"base".into(),
+        bundle:String::new(),provider:provider.into(),model:model.into(),preferences_json:"{}".into(),deadline_unix:(now+3600) as f64,
+        agent_id:None,coder_family:None},
+        order_up_db::RecordRoundRequest{run_id:"run-1".into(),attempt:1,round:1,kind:"coder_assignment".into(),head:None,
+        started:String::new(),finished:None,outcome:Some("assigned".into()),reviewer_provider:None,
+        detail:Some(json!({"assignment_version":1,"role":"implement","session":session,
+          "coder":{"provider":provider,"model":model},"job_usage":{"target_id":"demo","project":"demo","repository":"example/demo"}}).to_string())}).await.unwrap();
+    let worker = |status: &str, agent: Option<&str>| order_up_db::RecordWorkerSessionRequest {
+        run_id: "run-1".into(),
+        attempt: 1,
+        role: "implement".into(),
+        session_uuid: session.into(),
+        agent_id: agent.map(str::to_owned),
+        workspace_id: None,
+        provider: provider.into(),
+        model: model.into(),
+        status: status.into(),
+        outcome: None,
+    };
+    db.record_worker_session(worker("starting", None))
+        .await
+        .unwrap();
+    let token = "a".repeat(64);
+    let hash = fingerprint(&token);
+    let stage = |price, round| {
+        Operation::Stage(Box::new(Binding {
+            scope: serde_json::from_value(launch["job_events"]["scope"].clone()).unwrap(),
+            channel_id: launch["channel_id"].as_str().unwrap().into(),
+            thread_root: launch["thread_root"].as_str().unwrap().into(),
+            agent_pubkey: launch["agent_pubkey"].as_str().unwrap().into(),
+            target: "demo".into(),
+            repository: "example/demo".into(),
+            forge: "example.invalid".into(),
+            model: model.into(),
+            round_id: round,
+            input_price: price,
+            output_price: 25,
+        }))
+    };
+    for invalid in [
+        stage(0, round_id),
+        stage(u64::MAX, round_id),
+        stage(12, round_id),
+        stage(5, round_id + 1),
+    ] {
+        assert!(matches!(
+            db.hosted_interview(hash.clone(), invalid).await.unwrap(),
+            Reply::Skip
+        ));
+    }
+    let post = |url: &str, credential: &str, body: &Value| {
+        post_bearer_json("order-up.lab.example", url, credential, body)
+    };
+    let url = "/api/v1/job-events/exit-interview";
+    let submit = "/api/v1/job-events/exit-interview/result";
+    if scenario == Scenario::LocalLauncher {
+        assert!(matches!(
+            db.hosted_interview(hash.clone(), stage(5, round_id))
+                .await
+                .unwrap(),
+            Reply::Skip
+        ));
+        // Simulate a writer restart with a local launcher and an existing
+        // provisional or already activated binding from the prior process.
+        let Operation::Stage(binding) = stage(5, round_id) else {
+            unreachable!()
+        };
+        for expires in [None, Some(now + 500)] {
+            sqlx::query(
+                "INSERT INTO hosted_interviews
+                (run_id,attempt,round_id,session,token_hash,binding,deadline,expires)
+                VALUES('run-1',1,?,?,?,?,?,?)",
+            )
+            .bind(round_id)
+            .bind(session)
+            .bind(&hash)
+            .bind(json!(binding).to_string())
+            .bind(now + 600)
+            .bind(expires)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            if expires.is_none() {
+                assert!(matches!(
+                    db.hosted_interview(hash.clone(), Operation::Confirm(Some(now + 500)))
+                        .await
+                        .unwrap(),
+                    Reply::Skip
+                ));
+            } else {
+                assert_eq!(
+                    send(&app, post(url, &token, &claim)).await.0,
+                    StatusCode::NO_CONTENT
+                );
+            }
+            assert_eq!(
+                send(&app, post(url, &token, &claim)).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    for op in [
+        Operation::Confirm(None),
+        Operation::Confirm(Some(now + 14401)),
+        Operation::Confirm(Some(now)),
+        Operation::Revoke(round_id),
+        Operation::Confirm(Some(now + 500)),
+    ] {
+        assert!(matches!(
+            db.hosted_interview(hash.clone(), stage(5, round_id))
+                .await
+                .unwrap(),
+            Reply::Accepted
+        ));
+        assert_eq!(
+            send(&app, post(url, &token, &claim)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        db.hosted_interview(hash.clone(), op).await.unwrap();
+    }
+    let coding = db
+        .mint_observer_token(
+            Observer::Gate,
+            "example/demo".into(),
+            Some("run-1".into()),
+            Some(1),
+            TokenCapability::JobEvents,
+            Some(3600),
+        )
+        .await
+        .unwrap()
+        .token;
+    assert_eq!(
+        send(&app, post(url, &coding, &claim)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, post("/api/v1/job-events", &token, &result))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, post("/api/v1/events", &token, &result)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let event = |stage: &str| order_up_db::RecordRunEventRequest {
+        run_id: "run-1".into(),
+        stage: stage.into(),
+        summary: String::new(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    };
+    db.record_worker_session(worker("running", Some("agent")))
+        .await
+        .unwrap();
+    db.mark_coding_started("run-1".into(), 1, "agent".into(), event("coding"))
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app, post(url, &token, &claim)).await.0,
+        StatusCode::ACCEPTED
+    );
+    let mut usage = direct_usage("kitchen-1");
+    usage["events"][0]["scope"] = claim["scope"].clone();
+    usage["events"][0]["payload"]["turn_id"] = claim["turn_ref"].clone();
+    for initial in [true, false] {
+        usage["events"][0]["seq"] = json!(if initial { 1 } else { 5 });
+        usage["events"][0]["payload"]["initial"] = json!(initial);
+        let (code, ack) = send(&app, post("/api/v1/job-events", &coding, &usage)).await;
+        assert_eq!(code, StatusCode::OK, "{ack}");
+        if initial {
+            let turn: Option<String> = sqlx::query_scalar("SELECT final_turn FROM hosted_current")
+                .fetch_one(db.readers())
+                .await
+                .unwrap();
+            assert!(turn.is_none());
+        }
+    }
+    // Late delivery and a replay under a new transport ID cannot displace seq 5.
+    usage["events"][0]["payload"]["turn_id"] = json!("11000000-0000-4000-8000-000000000003");
+    for seq in [3, 6] {
+        usage["events"][0]["seq"] = json!(seq);
+        assert_eq!(
+            send(&app, post("/api/v1/job-events", &coding, &usage))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    if matches!(
+        scenario,
+        Scenario::Cancel | Scenario::Stop | Scenario::Retry
+    ) {
+        match scenario {
+            Scenario::Cancel => db.request_cancel("run-1".into()).await.unwrap(),
+            Scenario::Stop => {
+                db.hosted_interview(session.into(), Operation::Stop)
+                    .await
+                    .unwrap();
+            }
+            Scenario::Retry => {
+                sqlx::query("UPDATE runs SET attempt=2")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            send(&app, post(url, &token, &claim)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    // Simulate a batch already authorized on the HTTP side before the
+    // coding -> verification transaction revokes the coding credential.
+    let pending = if matches!(
+        scenario,
+        Scenario::Turnover
+            | Scenario::LateStop
+            | Scenario::LateShutdown
+            | Scenario::WorkerStopped
+            | Scenario::WorkerArchived
+    ) {
+        use order_up_db::controller_events::{
+            decode_batch, resolve_observer_token, DirectJobScope,
+        };
+        let scope = resolve_observer_token(db.readers(), &coding, db.now())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut body = usage["events"][0]["payload"].clone();
+        body["session"] = json!(session);
+        body["project"] = json!("demo");
+        body["turn_id"] = json!("11000000-0000-4000-8000-000000000004");
+        let events = json!([{"schema_version":1,"observer":"gate","kind":"point",
+            "source_event_id":"job-event:run-1:1:7","kitchen_id":"kitchen-1","repo":"example/demo",
+            "run_id":"run-1","attempt":1,"source_time_ns":1_797_357_540_000_000_000_i64,
+            "payload":{"job_observation":body}}]);
+        Some(
+            decode_batch(events.to_string().as_bytes())
+                .unwrap()
+                .authorize(scope)
+                .unwrap()
+                .with_direct_scopes(vec![DirectJobScope {
+                    session: session.into(),
+                    project: "demo".into(),
+                    seq: Some(7),
+                }])
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    db.record_worker_session(worker("done", Some("agent")))
+        .await
+        .unwrap();
+    db.record_run_event(event("verification_queued"))
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app, post("/api/v1/job-events", &coding, &usage))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, post(url, &token, &claim)).await.0,
+        StatusCode::ACCEPTED
+    );
+    if scenario == Scenario::HighChurn {
+        db.record_run_event(event("done")).await.unwrap();
+        assert_eq!(
+            send(&app, post(url, &token, &claim)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        sqlx::query("UPDATE session_usage SET tool_errors=1 WHERE run_id='run-1'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    } else {
+        db.record_run_event(event("failed")).await.unwrap();
+    }
+    let mut wrong = claim.clone();
+    wrong["thread_root"] = json!("0".repeat(64));
+    assert_eq!(
+        send(&app, post(url, &token, &wrong)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let conflict = "UPDATE runs SET pr_url='https://other.invalid/example/demo/pull/1'";
+    if scenario == Scenario::WrongClaim {
+        sqlx::query(conflict).execute(&mut conn).await.unwrap();
+        assert_ne!(
+            send(&app, post(url, &token, &claim)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM exit_interviews")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    let (code, grant) = send(&app, post(url, &token, &claim)).await;
+    assert_eq!(code, StatusCode::OK, "{grant}");
+    expected["expires_at"] = json!(now + 50);
+    for body in [&mut expected, &mut check, &mut result["result"]] {
+        body["request_id"] = grant["request_id"].clone()
+    }
+    assert_eq!(grant, expected);
+    assert_eq!(
+        send(&app, post(submit, &token, &result)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    if scenario == Scenario::WrongCheck {
+        sqlx::query(conflict).execute(&mut conn).await.unwrap();
+        assert_ne!(
+            send(&app, post(url, &token, &check)).await.0,
+            StatusCode::OK
+        );
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    assert_eq!(send(&app, post(url, &token, &check)).await.1, grant);
+    if scenario == Scenario::WithdrawPending {
+        authority(vec!["run-1"]);
+        db.hosted_interview(String::new(), Operation::Sweep)
+            .await
+            .unwrap();
+        authority(vec![]);
+        assert_eq!(
+            send(&app, post(submit, &token, &result)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let withdrawn: bool = sqlx::query_scalar(
+            "SELECT status='withdrawn' AND awaiting_usage=0 AND notes IS NULL
+               AND input_tokens IS NULL AND output_tokens IS NULL AND cost_usd IS NULL
+             FROM exit_interviews WHERE run_id='run-1'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(withdrawn);
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    if scenario == Scenario::WrongSubmit {
+        sqlx::query("UPDATE runs SET pr_url='https://example.invalid/other/repo/pull/1'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_ne!(
+            send(&app, post(submit, &token, &result)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM exit_interviews WHERE notes IS NOT NULL"
+            )
+            .fetch_one(&mut conn)
+            .await
+            .unwrap(),
+            0
+        );
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    if matches!(
+        scenario,
+        Scenario::RollbackPending | Scenario::RollbackComplete
+    ) {
+        if scenario == Scenario::RollbackComplete {
+            assert_eq!(
+                send(&app, post(submit, &token, &result)).await.0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        // This fixture owns an isolated database. Close the writer before DDL.
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        order_up_db::MIGRATOR.undo(&mut conn, 33).await.unwrap();
+        order_up_db::MIGRATOR.run(&mut conn).await.unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT status FROM exit_interviews WHERE run_id='run-1'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(
+            state,
+            if scenario == Scenario::RollbackComplete {
+                "complete"
+            } else {
+                "pending"
+            }
+        );
+        // Even if restored to an otherwise eligible running session, the
+        // shared receipt forbids issuing a new capability for this run.
+        sqlx::raw_sql(
+            "UPDATE runs SET stage='coding'; UPDATE run_worker_sessions SET status='running';",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let (app, db, writer) = open_app(&path, dir).await;
+        assert_eq!(
+            send(&app, post(url, &token, &claim)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(matches!(
+            db.hosted_interview(hash, stage(5, round_id)).await.unwrap(),
+            Reply::Skip
+        ));
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    if matches!(scenario, Scenario::Turnover | Scenario::Expired) {
+        if let Some(batch) = pending {
+            assert_eq!(
+                db.ingest_controller_events(batch).await.unwrap().accepted,
+                1
+            );
+        } else {
+            db.mutations()
+                .clock()
+                .pin(Some(db.now() + time::Duration::seconds(50)));
+        }
+        assert_ne!(
+            send(&app, post(url, &token, &check)).await.0,
+            StatusCode::OK
+        );
+        assert_ne!(
+            send(&app, post(submit, &token, &result)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    let mut unsafe_report = result.clone();
+    unsafe_report["result"]["friction"][0]["summary"] = json!("untrusted free text");
+    assert_eq!(
+        send(&app, post(submit, &token, &unsafe_report)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            send(&app, post(submit, &token, &result)).await.0,
+            StatusCode::NO_CONTENT
+        )
+    }
+    let committed = result.clone();
+    result["result"]["friction"] = json!([]);
+    assert_eq!(
+        send(&app, post(submit, &token, &result)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM job_turn_usage),input_tokens,output_tokens,
+          (SELECT count(*) FROM hosted_interviews WHERE result_hash IS NOT NULL)
+          FROM exit_interviews WHERE status='complete' AND notes NOT LIKE '%summary%'",
+    )
+    .fetch_one(db.readers())
+    .await
+    .unwrap();
+    assert_eq!(counts, (3, 330, 32, 1));
+    sqlx::query(
+        "INSERT INTO post_run_quality_scores
+        (id,target_id,repository,forge_authority,run_id,attempt,role,source_event,
+         scorer_id,scorer_version,status,passing_score,passed,evidence_state,run_stage,created_at)
+        VALUES ('grade','demo','example/demo','example.invalid','run-1',1,'implement',
+        'terminal:done','efficiency','v1','scored',0.7,1,'partial','done','2026-12-15T18:00:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let scope = order_up_db::trace::TraceScope {
+        target_id: "demo",
+        repository: "example/demo",
+        forge_authority: "example.invalid",
+        run_id: "run-1",
+        score_id: "grade",
+    };
+    let read = async || json!(db.read_handle().execution_trace(&scope).await.unwrap());
+    let trace = read().await;
+    let note = &trace["friction"][0];
+    assert_eq!(note["attempt"], 1);
+    assert_eq!(note["role"], "implement");
+    assert_eq!(note["evidence_id"], claim["evidence_id"]);
+    assert_eq!(note["summary"], "a tool call failed");
+    assert!(trace["turn_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["evidence_id"] == note["evidence_id"]));
+    sqlx::query("UPDATE post_run_quality_scores SET role='review'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(read().await["friction"], json!([]));
+    sqlx::query("UPDATE post_run_quality_scores SET role='implement'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    if scenario == Scenario::HighChurn {
+        sqlx::query(
+            "WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i<128)
+            INSERT INTO job_turn_usage(session_usage_id,turn_id,initial,input_tokens)
+            SELECT ?,printf('00000000-0000-4000-8000-%012d',i),0,1 FROM nums",
+        )
+        .bind(format!("run-1:1:implement:{session}"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let long = read().await;
+        assert_eq!(long["turn_refs_truncated"], true);
+        let refs = long["turn_refs"].as_array().unwrap();
+        assert_eq!(refs.len(), 128);
+        assert!(refs
+            .iter()
+            .any(|r| r["evidence_id"] == claim["evidence_id"]));
+        assert_eq!(long["friction"], trace["friction"]);
+        authority(vec!["run-1"]);
+        let denied = read().await;
+        assert_eq!(denied["friction"], json!([]));
+        assert!(!denied["turn_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["evidence_id"] == claim["evidence_id"]));
+        authority(vec![]);
+    }
+    if let Some(batch) = pending {
+        if matches!(scenario, Scenario::WorkerStopped | Scenario::WorkerArchived) {
+            let status = if scenario == Scenario::WorkerStopped {
+                "stopped"
+            } else {
+                "archived"
+            };
+            db.update_worker_session_by_agent(
+                "run-1".into(),
+                1,
+                "implement".into(),
+                "agent".into(),
+                status.into(),
+                None,
+            )
+            .await
+            .unwrap();
+        } else {
+            let stop = if scenario == Scenario::LateStop {
+                Operation::Stop
+            } else {
+                Operation::Shutdown
+            };
+            db.hosted_interview(session.into(), stop).await.unwrap();
+        }
+        assert_eq!(
+            send(&app, post(submit, &token, &committed)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(read().await["friction"], trace["friction"]);
+        assert_eq!(
+            db.ingest_controller_events(batch).await.unwrap().accepted,
+            1
+        );
+        assert_eq!(read().await["friction"], json!([]));
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    if matches!(
+        scenario,
+        Scenario::WorkerCancelled | Scenario::WorkerLaunchFailed | Scenario::WorkerReplaced
+    ) {
+        if scenario == Scenario::WorkerReplaced {
+            db.record_worker_session(worker("running", Some("replacement")))
+                .await
+                .unwrap();
+        } else {
+            let (status, outcome) = if scenario == Scenario::WorkerCancelled {
+                ("cancelled", None)
+            } else {
+                ("stopped", Some("launch_failed".to_owned()))
+            };
+            db.update_worker_session_by_agent(
+                "run-1".into(),
+                1,
+                "implement".into(),
+                "agent".into(),
+                status.into(),
+                outcome,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(read().await["friction"], json!([]));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hosted_interviews")
+                .fetch_one(db.readers())
+                .await
+                .unwrap(),
+            0
+        );
+        drop(app);
+        drop(db);
+        close_writer(writer).await;
+        return;
+    }
+    if scenario == Scenario::AuthorityLoss {
+        std::fs::write(std::env::var_os("ORDER_UP_EXIT_AUTHORITY").unwrap(), b"{").unwrap();
+        assert_eq!(read().await["friction"], json!([]));
+        assert_ne!(
+            send(&app, post(submit, &token, &committed)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        authority(vec![]);
+        assert_eq!(
+            send(&app, post(submit, &token, &committed)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(read().await["friction"], trace["friction"]);
+    }
+    for (repository, forge) in [
+        ("other/repo", "example.invalid"),
+        ("example/demo", "other.invalid"),
+    ] {
+        publish(repository, forge, vec!["run-1"]);
+        db.hosted_interview(String::new(), Operation::Sweep)
+            .await
+            .unwrap();
+        authority(vec![]);
+        assert_eq!(read().await["friction"], trace["friction"]);
+    }
+    sqlx::query(conflict).execute(&mut conn).await.unwrap();
+    assert!(read().await.is_null());
+    assert!(order_up_db::exit_interviews::trace_friction_sql(
+        &mut conn,
+        "demo",
+        "run-1",
+        1,
+        "implement"
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    authority(vec!["run-1"]);
+    db.hosted_interview(String::new(), Operation::Sweep)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET pr_url=NULL")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    authority(vec![]);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM exit_interviews WHERE notes IS NULL")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap(),
+        "withdrawn"
+    );
+    assert_eq!(read().await["friction"], json!([]));
+    assert_ne!(
+        send(&app, post(submit, &token, &result)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hosted_interviews")
+            .fetch_one(db.readers())
+            .await
+            .unwrap(),
+        0
+    );
+    drop(app);
+    drop(db);
+    close_writer(writer).await;
+}

@@ -44,6 +44,27 @@ const MAX_SCOPE_ID_BYTES: usize = 128;
 const MAX_BUZZ_BINDINGS: usize = 4096;
 const MAX_MANAGER_RESPONSE_BYTES: usize = 256 * 1024;
 
+/// Explicit capability for a single approved model and its conservative prices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterviewPolicy {
+    pub model: String,
+    pub input_microusd_per_token: u64,
+    pub output_microusd_per_token: u64,
+}
+
+pub fn interview_https(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.has_host()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+            && u.as_str().trim_end_matches('/') == url.trim_end_matches('/')
+    })
+}
+
 /// Optional pre-launch job-event binding settings for scoped worker telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuzzJobEventsConfig {
@@ -86,6 +107,8 @@ pub struct BuzzJobEventsConfig {
     /// `POST /v1/jobs/start` on the real thread root instead of `buzz-job-receiver bind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_manager_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_interview: Option<InterviewPolicy>,
     /// Path to the rotating bearer token file for `sandbox_manager_url` (read per call).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_manager_token_file: Option<PathBuf>,
@@ -390,7 +413,7 @@ pub struct DirectJobScope {
 }
 
 /// Controller-trusted job-event payload for `POST /v1/jobs/start`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectJobEventsSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -403,14 +426,22 @@ pub struct DirectJobEventsSpec {
     pub ingest_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_interview_token: Option<String>,
     #[serde(default)]
     pub allow_open_revision: bool,
     #[serde(default = "default_job_event_isolated")]
     pub isolated: bool,
 }
+impl std::fmt::Debug for DirectJobEventsSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectJobEventsSpec")
+            .finish_non_exhaustive()
+    }
+}
 
 /// Request body for `POST /v1/jobs/start` on `buzz-sandbox-manager`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectJobStartRequest {
     pub developer: String,
     pub agent_pubkey: String,
@@ -426,6 +457,12 @@ pub struct DirectJobStartRequest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
+impl std::fmt::Debug for DirectJobStartRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectJobStartRequest")
+            .finish_non_exhaustive()
+    }
+}
 
 /// Response body from `POST /v1/jobs/start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +472,8 @@ pub struct DirectJobStartResponse {
     pub namespace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_interview_expires_at: Option<i64>,
 }
 
 /// Request body for `POST /v1/jobs/stop` on `buzz-sandbox-manager`.
@@ -499,6 +538,7 @@ impl HttpDirectSandboxManagerClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(timeout)
             .build()
             .map_err(|err| {
@@ -688,33 +728,20 @@ impl HttpDirectSandboxManagerClient {
             raw_bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            let raw_body = String::from_utf8_lossy(&raw_bytes);
-            let reason = serde_json::from_str::<Value>(&raw_body)
-                .ok()
-                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| {
-                    let trimmed = raw_body.trim();
-                    if trimmed.is_empty() {
-                        format!("HTTP {status_code}")
-                    } else {
-                        trimmed.chars().take(256).collect()
-                    }
-                });
             if status.is_server_error() || status_code == 408 || status_code == 429 {
                 return Err(AdapterError::unavailable_status(
                     status_code,
                     None,
-                    format!("{operation} failed with HTTP {status_code}: {reason}"),
+                    format!("{operation} failed with HTTP {status_code}"),
                 ));
             }
             return Err(AdapterError::refused(
                 Some(status_code),
-                format!("{operation} refused with HTTP {status_code}: {reason}"),
+                format!("{operation} refused with HTTP {status_code}"),
             ));
         }
-        serde_json::from_slice::<Resp>(&raw_bytes).map_err(|err| {
-            AdapterError::malformed(format!("invalid {operation} response JSON: {err}"))
-        })
+        serde_json::from_slice::<Resp>(&raw_bytes)
+            .map_err(|_| AdapterError::malformed(format!("invalid {operation} response JSON")))
     }
 }
 
@@ -780,6 +807,22 @@ impl DirectSandboxManagerClient for HttpDirectSandboxManagerClient {
         req: &DirectJobStartRequest,
     ) -> AdapterResult<DirectJobStartResponse> {
         Self::validate_start_request(req)?;
+        let job = &req.job_events;
+        if let Some(token) = &job.exit_interview_token {
+            if !interview_https(&self.base_url)
+                || !job.isolated
+                || job.owner.is_some()
+                || job.grant.is_some()
+                || !job.ingest_url.as_deref().is_some_and(interview_https)
+                || job.ingest_token.as_ref() == Some(token)
+                || !(32..=4096).contains(&token.len())
+                || !token
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return Err(AdapterError::refused(None, "unsafe interview launch"));
+            }
+        }
         let reply: DirectJobStartResponse = self
             .post_json("/v1/jobs/start", "direct sandbox manager start_job", req)
             .await?;
@@ -888,6 +931,11 @@ impl DirectSandboxManagerClient for MockDirectSandboxManagerClient {
             ok: true,
             sandbox_name: format!("sandbox-{idx}"),
             namespace: format!("buzz-agent-{}", req.developer),
+            exit_interview_expires_at: req
+                .job_events
+                .exit_interview_token
+                .as_ref()
+                .map(|_| time::OffsetDateTime::now_utc().unix_timestamp() + 300),
             pod_uid: Some(format!("pod-uid-{idx}")),
         })
     }
@@ -2719,6 +2767,33 @@ mod tests {
     }
 
     #[test]
+    fn hosted_interview_launch_is_private_and_https_only() {
+        let req: DirectJobStartRequest = serde_json::from_str(include_str!(
+            "../../../test-fixtures/exit-interview-launch-v1.json"
+        ))
+        .unwrap();
+        let debug = format!("{req:?} {:?}", req.job_events);
+        assert!(!debug.contains("synthetic"));
+        assert!(req.env.is_empty());
+        assert!(interview_https(
+            req.job_events.ingest_url.as_deref().unwrap()
+        ));
+        for url in [
+            "http://example.invalid",
+            "https://a@b/",
+            "https://example.invalid/?token",
+            "https://example.invalid/#fragment",
+        ] {
+            assert!(!interview_https(url));
+        }
+        let mut old = req;
+        old.job_events.exit_interview_token = None;
+        assert!(serde_json::to_value(old).unwrap()["job_events"]
+            .get("exit_interview_token")
+            .is_none());
+    }
+
+    #[test]
     fn buzz_job_events_config_validates_strictly() {
         let base = BuzzJobEventsConfig {
             receiver_cli_path: PathBuf::from(DEFAULT_JOB_RECEIVER_CLI),
@@ -2732,6 +2807,7 @@ mod tests {
             lifetime_secs: 14400,
             isolated: true,
             timeout_secs: 60,
+            exit_interview: None,
             sandbox_manager_url: None,
             sandbox_manager_token_file: None,
             ingest_url: None,
@@ -2833,6 +2909,7 @@ mod tests {
             lifetime_secs: 7200,
             isolated: true,
             timeout_secs: 60,
+            exit_interview: None,
             sandbox_manager_url: None,
             sandbox_manager_token_file: None,
             ingest_url: None,
@@ -3072,6 +3149,7 @@ mod tests {
                     "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events"
                         .to_owned(),
                 ),
+                exit_interview_token: None,
                 ingest_token: Some("oue_scoped_token_1".to_owned()),
                 allow_open_revision: false,
                 isolated: true,

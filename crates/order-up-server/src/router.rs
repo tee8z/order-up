@@ -190,6 +190,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/events", post(api::ingest_controller_events))
         .route("/api/v1/events/tokens", post(api::mint_observer_token))
         .route("/api/v1/job-events", post(api::ingest_job_events))
+        .route(
+            INTERVIEW,
+            post(interview).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            INTERVIEW_RESULT,
+            post(interview).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .route("/api/v1/job-events/bind-thread", post(api::bind_job_thread))
         .route("/api/v1/intervals", get(api::query_intervals))
         .route("/api/v1/tests", get(api::tests_health))
@@ -244,6 +252,14 @@ pub fn router(state: AppState) -> Router {
 pub fn job_events_router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/job-events", post(api::ingest_job_events))
+        .route(
+            INTERVIEW,
+            post(interview).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            INTERVIEW_RESULT,
+            post(interview).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             write_security_guard,
@@ -366,6 +382,35 @@ async fn write_security_guard(
     let path = request.uri().path();
     let headers = request.headers();
 
+    if matches!(path, INTERVIEW | INTERVIEW_RESULT) && *request.method() == Method::POST {
+        let Some(token) = extract_bearer_token(headers)
+            .filter(|t| t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit()))
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        if request.uri().query().is_some()
+            || headers.get_all(header::AUTHORIZATION).iter().count() != 1
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let hash = order_up_db::hosted_interviews::fingerprint(token);
+        if !order_up_db::hosted_interviews::known(
+            state.db.readers(),
+            &hash,
+            state.now().unix_timestamp(),
+        )
+        .await
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let credential = InterviewCredential {
+            hash,
+            submit: path == INTERVIEW_RESULT,
+        };
+        request.extensions_mut().insert(credential);
+        return next.run(request).await;
+    }
+
     if path == "/api/v1/events"
         && *request.method() == Method::POST
         && headers.contains_key(header::AUTHORIZATION)
@@ -483,6 +528,44 @@ async fn write_security_guard(
     }
 
     next.run(request).await
+}
+
+const INTERVIEW: &str = "/api/v1/job-events/exit-interview";
+const INTERVIEW_RESULT: &str = "/api/v1/job-events/exit-interview/result";
+
+#[derive(Clone)]
+struct InterviewCredential {
+    hash: String,
+    submit: bool,
+}
+
+async fn interview(
+    State(state): State<AppState>,
+    axum::Extension(key): axum::Extension<InterviewCredential>,
+    body: axum::body::Bytes,
+) -> Response {
+    use order_up_db::hosted_interviews::{Operation, Reply};
+    let Some(db) = state.writer.as_ref() else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let parsed = if key.submit {
+        serde_json::from_slice(&body).map(Operation::Submit)
+    } else {
+        serde_json::from_slice(&body).map(Operation::Ask)
+    };
+    let Ok(op) = parsed else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match db.hosted_interview(key.hash, op).await {
+        Ok(Reply::Pending) => StatusCode::ACCEPTED.into_response(),
+        Ok(Reply::Accepted) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Reply::Skip) if !key.submit => StatusCode::NO_CONTENT.into_response(),
+        Ok(Reply::Granted(g)) => {
+            ([(header::CACHE_CONTROL, "no-store")], axum::Json(g)).into_response()
+        }
+        Ok(_) => StatusCode::FORBIDDEN.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {

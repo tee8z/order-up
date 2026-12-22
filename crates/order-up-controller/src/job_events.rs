@@ -27,6 +27,7 @@ use order_up_adapters::buzz::{
     DirectJobStopRequest, DirectSandboxManagerClient, HttpDirectSandboxManagerClient, JobBindInput,
 };
 use order_up_adapters::command::CommandRunner;
+use order_up_db::hosted_interviews::{fingerprint, Binding, Operation, Reply, Scope};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,6 +55,7 @@ pub struct PendingJobBind {
     pub repository: String,
     pub project: String,
     direct: Option<DirectStart>,
+    interview: Option<InterviewLaunch>,
     registered_at: Instant,
 }
 
@@ -70,6 +72,75 @@ impl std::fmt::Debug for DirectStart {
             .field("agent_pubkey", &self.0.agent_pubkey)
             .field("channel_id", &self.0.channel_id)
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+struct InterviewLaunch {
+    db: Arc<order_up_db::OrderUpWriteDb>,
+    round_id: i64,
+    target: String,
+    forge: String,
+}
+impl std::fmt::Debug for InterviewLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InterviewLaunch")
+            .field("round_id", &self.round_id)
+            .finish_non_exhaustive()
+    }
+}
+impl InterviewLaunch {
+    async fn stage(
+        &self,
+        cfg: &BuzzJobEventsConfig,
+        start: &mut DirectJobStartRequest,
+    ) -> Option<String> {
+        use order_up_adapters::buzz::interview_https;
+        let policy = cfg.exit_interview.as_ref()?;
+        let j = &mut start.job_events;
+        if !j.isolated
+            || cfg.signs_direct_jobs()
+            || j.owner.is_some()
+            || j.grant.is_some()
+            || !interview_https(cfg.sandbox_manager_url.as_deref()?)
+            || !interview_https(j.ingest_url.as_deref()?)
+            || cfg.ingest_url != j.ingest_url
+        {
+            return None;
+        }
+        let s = &j.scope;
+        let b = Binding {
+            scope: Scope {
+                kitchen: s.kitchen.clone(),
+                run: s.run.clone(),
+                session: s.session.clone(),
+                attempt: s.attempt.clone(),
+                project: s.project.clone(),
+            },
+            target: self.target.clone(),
+            forge: self.forge.clone(),
+            round_id: self.round_id,
+            repository: j.repository.clone()?,
+            channel_id: start.channel_id.clone(),
+            thread_root: start.thread_root.clone(),
+            agent_pubkey: start.agent_pubkey.clone(),
+            model: policy.model.clone(),
+            input_price: policy.input_microusd_per_token,
+            output_price: policy.output_microusd_per_token,
+        };
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let hash = fingerprint(&token);
+        let staged = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.db
+                .hosted_interview(hash.clone(), Operation::Stage(Box::new(b))),
+        )
+        .await;
+        if !matches!(staged, Ok(Ok(Reply::Accepted))) {
+            return None;
+        }
+        j.exit_interview_token = Some(token);
+        Some(hash)
     }
 }
 
@@ -95,6 +166,7 @@ impl PendingJobBind {
             repository,
             project,
             direct: None,
+            interview: None,
             registered_at: Instant::now(),
         }
     }
@@ -104,6 +176,21 @@ impl PendingJobBind {
     pub fn with_direct_start(mut self, start: DirectJobStartRequest) -> Self {
         self.direct = Some(DirectStart(Box::new(start)));
         self
+    }
+
+    pub(crate) fn reserve_interview(
+        &mut self,
+        db: Arc<order_up_db::OrderUpWriteDb>,
+        round_id: i64,
+        target: String,
+        forge: String,
+    ) {
+        self.interview = Some(InterviewLaunch {
+            db,
+            round_id,
+            target,
+            forge,
+        });
     }
 
     /// Whether this reservation starts a direct sandbox-manager job on bind.
@@ -264,9 +351,33 @@ impl PendingJobBindStore {
         req: BindThreadRequest,
     ) -> Result<(), JobBindError> {
         let mut pending = self.take_verified(&req, Instant::now())?;
-        if let Some(DirectStart(start)) = pending.direct.take() {
-            let started = start_direct_job(runner, cfg, manager, *start, &req.thread_root).await;
-            return self.finish_direct(&req.nonce, manager, started).await;
+        if let Some(DirectStart(mut start)) = pending.direct.take() {
+            start.thread_root.clone_from(&req.thread_root);
+            start.job_events.exit_interview_token = None;
+            let staged = if let Some(launch) = pending.interview {
+                launch
+                    .stage(cfg, &mut start)
+                    .await
+                    .map(|hash| (launch, hash))
+            } else {
+                None
+            };
+            let mut expiry = None;
+            let started = start_direct_job(runner, cfg, manager, *start, &mut expiry).await;
+            let result = self.finish_direct(&req.nonce, manager, started).await;
+            if let Some((launch, hash)) = staged {
+                let op = if result.is_ok() {
+                    Operation::Confirm(expiry)
+                } else {
+                    Operation::Revoke(launch.round_id)
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    launch.db.hosted_interview(hash, op),
+                )
+                .await;
+            }
+            return result;
         }
         let attempt_str = pending.attempt.to_string();
         let expanded = expand_job_events_config(cfg);
@@ -338,14 +449,14 @@ async fn start_direct_job(
     cfg: &BuzzJobEventsConfig,
     manager: Option<&Arc<dyn DirectSandboxManagerClient>>,
     mut start: DirectJobStartRequest,
-    thread_root: &str,
+    expiry: &mut Option<i64>,
 ) -> Result<DirectJobStopRequest, JobBindError> {
     let Some(manager) = manager else {
         return Err(JobBindError::Failed(
             "direct sandbox manager client is unavailable".to_owned(),
         ));
     };
-    start.thread_root = thread_root.to_owned();
+
     let mut stop = DirectJobStopRequest {
         developer: start.developer.clone(),
         sandbox_name: None,
@@ -370,6 +481,7 @@ async fn start_direct_job(
     .await;
     match started {
         Ok(Ok(started)) => {
+            *expiry = started.exit_interview_expires_at;
             stop.sandbox_name = Some(started.sandbox_name);
             Ok(stop)
         }
@@ -590,6 +702,7 @@ mod tests {
             lifetime_secs: 3600,
             isolated: true,
             timeout_secs: 60,
+            exit_interview: None,
             sandbox_manager_url: None,
             sandbox_manager_token_file: None,
             ingest_url: None,
@@ -702,6 +815,7 @@ mod tests {
         BuzzJobEventsConfig {
             state_dir: PathBuf::new(),
             key_file: PathBuf::new(),
+            exit_interview: None,
             sandbox_manager_url: Some("http://manager:8081".to_owned()),
             sandbox_manager_token_file: Some(PathBuf::from("/run/token")),
             ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
@@ -731,6 +845,7 @@ mod tests {
                 },
                 repository: Some(pending.repository.clone()),
                 ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
+                exit_interview_token: None,
                 ingest_token: Some("scoped-token".to_owned()),
                 allow_open_revision: false,
                 isolated: true,
@@ -843,6 +958,7 @@ mod tests {
                 ok: true,
                 sandbox_name: "sandbox-gated".to_owned(),
                 namespace: "buzz-agent-alice".to_owned(),
+                exit_interview_expires_at: None,
                 pod_uid: None,
             })
         }

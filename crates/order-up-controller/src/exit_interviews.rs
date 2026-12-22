@@ -46,7 +46,7 @@ pub(crate) async fn sweep(
     {
         return Ok(());
     }
-    let Some(launcher) = std::env::var_os("ORDER_UP_EXIT_LAUNCHER")
+    let Some(launcher) = std::env::var_os(order_up_db::exit_interviews::LOCAL_LAUNCHER_ENV)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
     else {

@@ -2091,6 +2091,20 @@ impl PipelineContext {
             .unwrap_or_else(|e| e.into_inner())
             .remove_attempt(&run.id, run.attempt);
 
+        if self
+            .config
+            .job_events
+            .as_ref()
+            .is_some_and(|j| j.exit_interview.is_some())
+        {
+            let _ = self
+                .db
+                .hosted_interview(
+                    session.session.clone(),
+                    order_up_db::hosted_interviews::Operation::Stop,
+                )
+                .await;
+        }
         if let Err(err) = self.paseo.stop_agent(agent_id).await {
             tracing::warn!(
                 run_id = %run.id,
@@ -3366,7 +3380,7 @@ impl PipelineContext {
             detail
         };
 
-        let actor = if hosted && prefs.coder.is_none() {
+        let (assignment_round, actor) = if hosted && prefs.coder.is_none() {
             let agent_policy_c = agent_policy.clone();
             let prefs_c = prefs.clone();
             let available_c = available.clone();
@@ -3374,7 +3388,7 @@ impl PipelineContext {
             let base_c = base.clone();
             let run_id_c = run.id.clone();
             let attempt = run.attempt;
-            let (_, chosen) = self
+            let (round_id, chosen) = self
                 .db
                 .begin_coding_assignment_selecting(move |busy| {
                     let chosen = agent_policy_c.prefer_idle_coder(
@@ -3421,11 +3435,12 @@ impl PipelineContext {
                     })
                 })
                 .await?;
-            chosen
+            (round_id, chosen)
         } else {
             let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
             let assignment_detail = describe_assignment(&actor, coder_family.as_deref());
-            self.db
+            let round_id = self
+                .db
                 .begin_coding_assignment(
                     (actor.provider.clone(), actor.model.clone()),
                     RecordCodingSessionRequest {
@@ -3455,7 +3470,7 @@ impl PipelineContext {
                     },
                 )
                 .await?;
-            actor
+            (round_id, actor)
         };
 
         if cancel.is_cancelled() {
@@ -4010,6 +4025,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             },
                             repository: Some(profile.repository.clone()),
                             ingest_url: Some(ingest_url.to_owned()),
+                            exit_interview_token: None,
                             ingest_token: Some(minted.token),
                             allow_open_revision,
                             isolated: je.isolated,
@@ -4029,6 +4045,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             BTreeMap::new()
                         },
                     });
+                    if je.exit_interview.is_some()
+                        && std::env::var_os(order_up_db::exit_interviews::LOCAL_LAUNCHER_ENV)
+                            .is_none()
+                    {
+                        if let Some(forge) = profile.trusted_forge_authority() {
+                            bind.reserve_interview(
+                                self.db.clone(),
+                                assignment_round,
+                                run.target_id.clone(),
+                                forge,
+                            );
+                        }
+                    }
                 }
                 let nonce = match self.job_binds.register(bind) {
                     Ok(nonce) => nonce,
@@ -4116,8 +4145,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 match recovered {
                     Some(ObservedSession::Found { id, .. }) => id,
                     _ => {
-                        self.withdraw_job_bind(run, pending_job_bind_nonce.as_deref(), direct_job)
-                            .await;
+                        self.withdraw_job_bind(
+                            run,
+                            pending_job_bind_nonce.as_deref(),
+                            direct_job,
+                            assignment_round,
+                        )
+                        .await;
                         let _ = self
                             .db
                             .record_worker_session(order_up_db::RecordWorkerSessionRequest {
@@ -4174,8 +4208,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             )
             .await
         {
-            self.withdraw_job_bind(run, pending_job_bind_nonce.as_deref(), direct_job)
-                .await;
+            self.withdraw_job_bind(
+                run,
+                pending_job_bind_nonce.as_deref(),
+                direct_job,
+                assignment_round,
+            )
+            .await;
             return Err(err.into());
         }
         Ok(())
@@ -4185,13 +4224,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     /// bridge callback fails (and the mention is never published), stop a direct
     /// sandbox already started on the bound thread root, and revoke the
     /// attempt's scoped ingest token.
-    async fn withdraw_job_bind(&self, run: &RunRow, nonce: Option<&str>, direct: bool) {
+    async fn withdraw_job_bind(&self, run: &RunRow, nonce: Option<&str>, direct: bool, round: i64) {
         let Some(nonce) = nonce else {
             return;
         };
         let stop = self.job_binds.cancel(nonce);
         if !direct {
             return;
+        }
+        if self
+            .config
+            .job_events
+            .as_ref()
+            .is_some_and(|j| j.exit_interview.is_some())
+        {
+            let _ = self
+                .db
+                .hosted_interview(
+                    String::new(),
+                    order_up_db::hosted_interviews::Operation::Revoke(round),
+                )
+                .await;
         }
         if let (Some(stop), Some(manager)) = (stop, &self.direct_sandbox_manager) {
             let _ = manager.stop_job(&stop).await;
