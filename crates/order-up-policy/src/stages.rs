@@ -876,28 +876,72 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     if norm_pat.is_empty() || norm_path.is_empty() {
         return false;
     }
-    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
-    let m = pat_segs.len();
-    let n = path_segs.len();
 
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
-    for i in 1..=m {
-        if pat_segs[i - 1] == "**" {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
-    for i in 1..=m {
-        for j in 1..=n {
-            if pat_segs[i - 1] == "**" {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if dp[i - 1][j - 1] && segment_glob_match(pat_segs[i - 1], path_segs[j - 1]) {
-                dp[i][j] = true;
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while let Some((path_seg, next_si)) = next_segment(norm_path, si) {
+        if let Some((pat_seg, next_pi)) = next_segment(norm_pat, pi) {
+            if pat_seg == "**" {
+                pi = next_pi;
+                while let Some((peek_seg, peek_next)) = next_segment(norm_pat, pi) {
+                    if peek_seg == "**" {
+                        pi = peek_next;
+                    } else {
+                        break;
+                    }
+                }
+                if next_segment(norm_pat, pi).is_none() {
+                    return true;
+                }
+                star_pi = Some(pi);
+                star_si = si;
+                continue;
+            }
+            if segment_glob_match(pat_seg, path_seg) {
+                pi = next_pi;
+                si = next_si;
+                continue;
             }
         }
+        if let Some(sp) = star_pi {
+            let Some((_, next_star_si)) = next_segment(norm_path, star_si) else {
+                return false;
+            };
+            star_si = next_star_si;
+            si = star_si;
+            pi = sp;
+        } else {
+            return false;
+        }
     }
-    dp[m][n]
+
+    while let Some((pat_seg, next_pi)) = next_segment(norm_pat, pi) {
+        if pat_seg == "**" {
+            pi = next_pi;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn next_segment(s: &str, mut pos: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    while pos < bytes.len() && bytes[pos] == b'/' {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+    let start = pos;
+    while pos < bytes.len() && bytes[pos] != b'/' {
+        pos += 1;
+    }
+    Some((&s[start..pos], pos))
 }
 
 fn normalize_rel_path(raw: &str) -> &str {
@@ -909,25 +953,50 @@ fn normalize_rel_path(raw: &str) -> &str {
 }
 
 fn segment_glob_match(pat: &str, seg: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let s: Vec<char> = seg.chars().collect();
-    let m = p.len();
-    let n = s.len();
-    let mut prev = vec![false; n + 1];
-    let mut curr = vec![false; n + 1];
-    prev[0] = true;
-    for i in 1..=m {
-        curr[0] = p[i - 1] == '*' && prev[0];
-        for j in 1..=n {
-            curr[j] = match p[i - 1] {
-                '*' => prev[j] || curr[j - 1],
-                '?' => prev[j - 1],
-                ch => prev[j - 1] && ch == s[j - 1],
-            };
-        }
-        std::mem::swap(&mut prev, &mut curr);
+    if !pat.contains(['*', '?']) {
+        return pat == seg;
     }
-    prev[n]
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < seg.len() {
+        if let Some(pch) = pat[pi..].chars().next() {
+            if pch == '*' {
+                pi += 1;
+                while pat.as_bytes().get(pi) == Some(&b'*') {
+                    pi += 1;
+                }
+                star_pi = Some(pi);
+                star_si = si;
+                continue;
+            }
+            let Some(sch) = seg[si..].chars().next() else {
+                return false;
+            };
+            if pch == '?' || pch == sch {
+                pi += pch.len_utf8();
+                si += sch.len_utf8();
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            let Some(sch) = seg[star_si..].chars().next() else {
+                return false;
+            };
+            star_si += sch.len_utf8();
+            si = star_si;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+
+    while pat.as_bytes().get(pi) == Some(&b'*') {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 /// Returns true when a stage should run for the given changed file paths.
@@ -2444,6 +2513,117 @@ mod tests {
         assert!(glob_match("src/?.rs", "src/a.rs"));
         assert!(!glob_match("src/?.rs", "src/ab.rs"));
         assert!(glob_match("plugin/**", "./plugin/client/app.tsx"));
+    }
+
+    #[test]
+    fn glob_match_matches_dp_reference_on_wildcards_and_unicode() {
+        fn ref_segment_match(pat: &str, seg: &str) -> bool {
+            let p: Vec<char> = pat.chars().collect();
+            let s: Vec<char> = seg.chars().collect();
+            let m = p.len();
+            let n = s.len();
+            let mut prev = vec![false; n + 1];
+            let mut curr = vec![false; n + 1];
+            prev[0] = true;
+            for i in 1..=m {
+                curr[0] = p[i - 1] == '*' && prev[0];
+                for j in 1..=n {
+                    curr[j] = match p[i - 1] {
+                        '*' => prev[j] || curr[j - 1],
+                        '?' => prev[j - 1],
+                        ch => prev[j - 1] && ch == s[j - 1],
+                    };
+                }
+                std::mem::swap(&mut prev, &mut curr);
+            }
+            prev[n]
+        }
+
+        fn ref_glob_match(pattern: &str, path: &str) -> bool {
+            let norm_pat = normalize_rel_path(pattern);
+            let norm_path = normalize_rel_path(path);
+            if norm_pat.is_empty() || norm_path.is_empty() {
+                return false;
+            }
+            let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+            let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+            let m = pat_segs.len();
+            let n = path_segs.len();
+            let mut dp = vec![vec![false; n + 1]; m + 1];
+            dp[0][0] = true;
+            for i in 1..=m {
+                if pat_segs[i - 1] == "**" {
+                    dp[i][0] = dp[i - 1][0];
+                }
+            }
+            for i in 1..=m {
+                for j in 1..=n {
+                    if pat_segs[i - 1] == "**" {
+                        dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                    } else if dp[i - 1][j - 1]
+                        && ref_segment_match(pat_segs[i - 1], path_segs[j - 1])
+                    {
+                        dp[i][j] = true;
+                    }
+                }
+            }
+            dp[m][n]
+        }
+
+        let patterns = [
+            "",
+            "/",
+            "./",
+            "**",
+            "**/**",
+            "a/**",
+            "**/a",
+            "**/a/**/b/**",
+            "a/**/**/b",
+            "a/**/b",
+            "a/***",
+            "a/*b*c?",
+            "a/***b",
+            "a//b/",
+            "./a/b",
+            "src/α?γ/*.rs",
+            "src/α*β/🦀?.rs",
+            "src/?/🦀*",
+            "a*a*a*a*a*b",
+        ];
+        let paths = [
+            "",
+            "/",
+            "./",
+            "a",
+            "a/b",
+            "a/b/b",
+            "x/a/y/a/z/b",
+            "x/a/b/c",
+            "a/x/y/b",
+            "a/bc",
+            "a/xxbyyc!",
+            "a/b/",
+            "./a/b",
+            "src/αβγ/main.rs",
+            "src/αβδ/main.rs",
+            "src/αéβ/🦀x.rs",
+            "src/αéβ/🦀xy.rs",
+            "src/🦀/🦀🦀",
+            "src/ab/🦀",
+            "aaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaab",
+        ];
+
+        for pat in patterns {
+            for path in paths {
+                assert_eq!(
+                    glob_match(pat, path),
+                    ref_glob_match(pat, path),
+                    "mismatch for pat={pat:?} path={path:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -249,44 +249,44 @@ enum Outcome {
 }
 
 fn is_infra(label: &str) -> bool {
-    let l = label.trim().to_ascii_lowercase();
-    l.starts_with("infra") || l == "provision_failed" || is_worker_loss(&l)
+    let l = label.trim();
+    (l.len() >= 5 && l.as_bytes()[..5].eq_ignore_ascii_case(b"infra"))
+        || l.eq_ignore_ascii_case("provision_failed")
+        || is_worker_loss(l)
 }
 
 fn is_worker_loss(label: &str) -> bool {
-    matches!(
-        label,
-        "worker_lost"
-            | "lost"
-            | "sandbox_lost"
-            | "node_lost"
-            | "heartbeat_lost"
-            | "evicted"
-            | "preempted"
-            | "claim_expired"
-            | "lease_expired"
-    )
+    let l = label.trim();
+    l.eq_ignore_ascii_case("worker_lost")
+        || l.eq_ignore_ascii_case("lost")
+        || l.eq_ignore_ascii_case("sandbox_lost")
+        || l.eq_ignore_ascii_case("node_lost")
+        || l.eq_ignore_ascii_case("heartbeat_lost")
+        || l.eq_ignore_ascii_case("evicted")
+        || l.eq_ignore_ascii_case("preempted")
+        || l.eq_ignore_ascii_case("claim_expired")
+        || l.eq_ignore_ascii_case("lease_expired")
 }
 
 fn is_cancel(label: &str) -> bool {
-    matches!(
-        label.trim().to_ascii_lowercase().as_str(),
-        "cancelled" | "canceled" | "deferred" | "superseded" | "aborted"
-    )
+    let l = label.trim();
+    l.eq_ignore_ascii_case("cancelled")
+        || l.eq_ignore_ascii_case("canceled")
+        || l.eq_ignore_ascii_case("deferred")
+        || l.eq_ignore_ascii_case("superseded")
+        || l.eq_ignore_ascii_case("aborted")
 }
 
 fn is_failure_reason(label: &str) -> bool {
-    matches!(
-        label.trim().to_ascii_lowercase().as_str(),
-        "failed"
-            | "failure"
-            | "error"
-            | "stage_failed"
-            | "rejected"
-            | "changes_requested"
-            | "timeout"
-            | "timed_out"
-    )
+    let l = label.trim();
+    l.eq_ignore_ascii_case("failed")
+        || l.eq_ignore_ascii_case("failure")
+        || l.eq_ignore_ascii_case("error")
+        || l.eq_ignore_ascii_case("stage_failed")
+        || l.eq_ignore_ascii_case("rejected")
+        || l.eq_ignore_ascii_case("changes_requested")
+        || l.eq_ignore_ascii_case("timeout")
+        || l.eq_ignore_ascii_case("timed_out")
 }
 
 impl Interval {
@@ -311,10 +311,12 @@ impl Interval {
             Outcome::Failed
         } else if self.kind == "land"
             && !self.end_reason.as_deref().is_some_and(|reason| {
-                matches!(
-                    reason.trim().to_ascii_lowercase().as_str(),
-                    "passed" | "success" | "succeeded" | "merged" | "landed"
-                )
+                let r = reason.trim();
+                r.eq_ignore_ascii_case("passed")
+                    || r.eq_ignore_ascii_case("success")
+                    || r.eq_ignore_ascii_case("succeeded")
+                    || r.eq_ignore_ascii_case("merged")
+                    || r.eq_ignore_ascii_case("landed")
             })
         {
             // A terminal event only says that work stopped. It need not have landed.
@@ -334,31 +336,45 @@ impl Interval {
             Outcome::Lost => Some("lost_heartbeat".to_owned()),
             Outcome::Infra | Outcome::Failed => self
                 .failure_category
-                .clone()
-                .or_else(|| self.end_reason.clone())
+                .as_deref()
+                .or(self.end_reason.as_deref())
                 .map(|l| l.trim().to_ascii_lowercase()),
             _ => None,
         }
     }
 }
 
-fn attempt_outcome(outcomes: &[Outcome]) -> Outcome {
-    if outcomes
-        .iter()
-        .any(|o| matches!(o, Outcome::Lost | Outcome::Infra))
-    {
-        Outcome::Infra
-    } else if outcomes.contains(&Outcome::Open) {
+fn attempt_outcome_iter(outcomes: impl Iterator<Item = Outcome>) -> Outcome {
+    let mut has_open = false;
+    let mut has_failed = false;
+    let mut has_cancelled = false;
+    let mut has_unknown = false;
+    for o in outcomes {
+        match o {
+            Outcome::Lost | Outcome::Infra => return Outcome::Infra,
+            Outcome::Open => has_open = true,
+            Outcome::Failed => has_failed = true,
+            Outcome::Cancelled => has_cancelled = true,
+            Outcome::Unknown => has_unknown = true,
+            Outcome::Passed => {}
+        }
+    }
+    if has_open {
         Outcome::Open
-    } else if outcomes.contains(&Outcome::Failed) {
+    } else if has_failed {
         Outcome::Failed
-    } else if outcomes.contains(&Outcome::Cancelled) {
+    } else if has_cancelled {
         Outcome::Cancelled
-    } else if outcomes.contains(&Outcome::Unknown) {
+    } else if has_unknown {
         Outcome::Unknown
     } else {
         Outcome::Passed
     }
+}
+
+#[cfg(test)]
+fn attempt_outcome(outcomes: &[Outcome]) -> Outcome {
+    attempt_outcome_iter(outcomes.iter().copied())
 }
 
 /// Nearest-rank percentile over durations in nanoseconds, returned in milliseconds.
@@ -445,9 +461,9 @@ fn coverage_of(observed: Option<i64>, now: i64) -> Coverage {
     }
 }
 
-type AttemptKey = (String, String, i64);
+type AttemptKey<'a> = (&'a str, &'a str, i64);
 
-type Attempts = BTreeMap<AttemptKey, Vec<usize>>;
+type Attempts<'a> = BTreeMap<AttemptKey<'a>, Vec<usize>>;
 
 async fn read_intervals(
     conn: &mut SqliteConnection,
@@ -524,14 +540,14 @@ async fn read_intervals(
     Ok((intervals, truncated))
 }
 
-fn group_attempts(intervals: &[Interval]) -> Attempts {
+fn group_attempts(intervals: &[Interval]) -> Attempts<'_> {
     let mut attempts = Attempts::new();
     for (idx, i) in intervals.iter().enumerate() {
         if i.kind == "cleanup" || i.provider.as_deref() == Some("kubernetes") {
             continue;
         }
         attempts
-            .entry((i.repo.clone(), i.delivery.clone(), i.attempt))
+            .entry((i.repo.as_str(), i.delivery.as_str(), i.attempt))
             .or_default()
             .push(idx);
     }
@@ -539,39 +555,45 @@ fn group_attempts(intervals: &[Interval]) -> Attempts {
 }
 
 fn classify_attempts<'a>(
-    attempts: &'a Attempts,
+    attempts: &Attempts<'a>,
     outcomes: &[Outcome],
-) -> HashMap<&'a AttemptKey, Outcome> {
+) -> HashMap<AttemptKey<'a>, Outcome> {
     attempts
         .iter()
-        .map(|(key, members)| {
-            let outs: Vec<Outcome> = members.iter().map(|&m| outcomes[m]).collect();
-            (key, attempt_outcome(&outs))
+        .map(|(&key, members)| {
+            (
+                key,
+                attempt_outcome_iter(members.iter().map(|&m| outcomes[m])),
+            )
         })
         .collect()
 }
 
-fn model_quality(
+fn model_quality<'a>(
     intervals: &[Interval],
-    attempts: &Attempts,
-    attempt_outcomes: &HashMap<&AttemptKey, Outcome>,
+    attempts: &Attempts<'a>,
+    attempt_outcomes: &HashMap<AttemptKey<'a>, Outcome>,
 ) -> Vec<ModelQuality> {
     // Live model quality from coding intervals, infra loss excluded.
-    let mut models: BTreeMap<(Option<String>, String), ModelQuality> = BTreeMap::new();
+    let mut models: BTreeMap<(Option<&str>, &str), ModelQuality> = BTreeMap::new();
+    let mut pairs: HashSet<(Option<&str>, &str)> = HashSet::new();
     for (key, members) in attempts {
         let outcome = attempt_outcomes[key];
-        let pairs: HashSet<(Option<String>, String)> = members
-            .iter()
-            .map(|&m| &intervals[m])
-            .filter(|i| i.kind == "coding")
-            .filter_map(|i| i.model.clone().map(|m| (i.provider.clone(), m)))
-            .collect();
-        for (provider, model) in pairs {
+        pairs.clear();
+        for &m in members {
+            let i = &intervals[m];
+            if i.kind == "coding" {
+                if let Some(model) = i.model.as_deref() {
+                    pairs.insert((i.provider.as_deref(), model));
+                }
+            }
+        }
+        for &(provider, model) in &pairs {
             let row = models
-                .entry((provider.clone(), model.clone()))
+                .entry((provider, model))
                 .or_insert_with(|| ModelQuality {
-                    provider,
-                    model,
+                    provider: provider.map(str::to_owned),
+                    model: model.to_owned(),
                     attempts: 0,
                     passed: 0,
                     failed: 0,
@@ -674,29 +696,34 @@ pub async fn report(
     // Keep its occupied time for utilization, outside attempts and deliveries.
     let attempts = group_attempts(&intervals);
     let attempt_outcomes = classify_attempts(&attempts, &outcomes);
-    let mut deliveries: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
-    for ((repo, delivery, _), members) in &attempts {
+    let mut deliveries: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    for (&(repo, delivery, _), members) in &attempts {
         deliveries
-            .entry((repo.clone(), delivery.clone()))
+            .entry((repo, delivery))
             .or_default()
             .extend(members);
     }
     let count = |want: Outcome| attempt_outcomes.values().filter(|o| **o == want).count();
 
-    let mut retried_deliveries = 0;
-    let mut retries = 0;
-    let mut per_delivery_attempts: HashMap<(String, String), Vec<i64>> = HashMap::new();
-    for (repo, delivery, attempt) in attempts.keys() {
-        per_delivery_attempts
-            .entry((repo.clone(), delivery.clone()))
-            .or_default()
-            .push(*attempt);
-    }
-    for list in per_delivery_attempts.values() {
-        if list.len() > 1 {
-            retried_deliveries += 1;
-            retries += list.len() - 1;
+    let mut retried_deliveries = 0usize;
+    let mut retries = 0usize;
+    let mut prev_delivery: Option<(&str, &str)> = None;
+    let mut group_count = 0usize;
+    for &(repo, delivery, _) in attempts.keys() {
+        if prev_delivery == Some((repo, delivery)) {
+            group_count += 1;
+        } else {
+            if group_count > 1 {
+                retried_deliveries += 1;
+                retries += group_count - 1;
+            }
+            prev_delivery = Some((repo, delivery));
+            group_count = 1;
         }
+    }
+    if group_count > 1 {
+        retried_deliveries += 1;
+        retries += group_count - 1;
     }
 
     // Phase latencies over intervals that finished inside the window.
@@ -828,7 +855,7 @@ pub async fn report(
                 || [i.failure_category.as_deref(), i.end_reason.as_deref()]
                     .into_iter()
                     .flatten()
-                    .any(|label| is_worker_loss(&label.trim().to_ascii_lowercase()));
+                    .any(is_worker_loss);
             if lost {
                 lost_workers.insert(claim);
             }
@@ -850,54 +877,72 @@ pub async fn report(
     failure_categories.truncate(MAX_CATEGORIES);
 
     // Test quality: one verdict per (repo, run, suite, case) across non-infra attempts.
+    #[derive(Clone, Copy, Default)]
+    struct CaseAcc {
+        attempts: usize,
+        any_failed: bool,
+        any_passed: bool,
+        any_flaky: bool,
+        any_non_skipped: bool,
+    }
     let mut tests_q = TestQuality::default();
-    type CaseKey = (String, String, String, String);
-    let mut cases: BTreeMap<CaseKey, Vec<String>> = BTreeMap::new();
+    let mut cases: BTreeMap<(&str, &str, &str, &str), CaseAcc> = BTreeMap::new();
     for row in test_rows.iter().take(MAX_TEST_ROWS as usize) {
-        let repo: String = row.try_get("repo")?;
-        let run_id: String = row.try_get("run_id")?;
+        let repo: &str = row.try_get("repo")?;
+        let run_id: &str = row.try_get("run_id")?;
         let attempt: i64 = row.try_get("attempt")?;
-        let key = (repo.clone(), run_id.clone(), attempt);
-        if attempt_outcomes.get(&key) == Some(&Outcome::Infra) {
+        if attempt_outcomes.get(&(repo, run_id, attempt)) == Some(&Outcome::Infra) {
             tests_q.infra_excluded_rows += 1;
             continue;
         }
-        let outcome: String = row.try_get("outcome")?;
-        let entry = cases
-            .entry((
-                repo,
-                run_id,
-                row.try_get("suite")?,
-                row.try_get("case_name")?,
-            ))
-            .or_default();
+        let outcome: &str = row.try_get("outcome")?;
+        let suite: &str = row.try_get("suite")?;
+        let case_name: &str = row.try_get("case_name")?;
+        let entry = cases.entry((repo, run_id, suite, case_name)).or_default();
         // The projection enforces one row per case and attempt.
-        entry.push(outcome);
+        entry.attempts += 1;
+        match outcome {
+            "failed" | "error" => {
+                entry.any_failed = true;
+                entry.any_non_skipped = true;
+            }
+            "passed" => {
+                entry.any_passed = true;
+                entry.any_non_skipped = true;
+            }
+            "flaky" => {
+                entry.any_flaky = true;
+                entry.any_non_skipped = true;
+            }
+            "skipped" => {}
+            _ => {
+                entry.any_non_skipped = true;
+            }
+        }
     }
     let mut flaky_cases = Vec::new();
-    for ((repo, _run, suite, case_name), outs) in cases {
-        let failed = outs.iter().any(|o| o == "failed" || o == "error");
-        let passed = outs.iter().any(|o| o == "passed");
-        if outs.iter().all(|o| o == "skipped") {
+    for ((repo, _run, suite, case_name), acc) in cases {
+        if !acc.any_non_skipped {
             continue;
         }
         tests_q.cases += 1;
-        if outs.iter().any(|o| o == "flaky") || (failed && passed) {
+        if acc.any_flaky || (acc.any_failed && acc.any_passed) {
             tests_q.flaky += 1;
-            flaky_cases.push(FlakyCase {
-                repo,
-                suite,
-                case_name,
-                attempts: outs.len(),
-            });
-        } else if failed {
+            if flaky_cases.len() < MAX_FLAKY {
+                flaky_cases.push(FlakyCase {
+                    repo: repo.to_owned(),
+                    suite: suite.to_owned(),
+                    case_name: case_name.to_owned(),
+                    attempts: acc.attempts,
+                });
+            }
+        } else if acc.any_failed {
             tests_q.failed += 1;
         } else {
             tests_q.passed += 1;
         }
     }
-    let flaky_cases_total = flaky_cases.len();
-    flaky_cases.truncate(MAX_FLAKY);
+    let flaky_cases_total = tests_q.flaky;
     tests_q.flaky_cases = flaky_cases;
 
     // Utilization only against an observed slot capacity, never host `/proc`.

@@ -583,18 +583,36 @@ pub struct DbModelPerformance {
 }
 
 fn ensure_model_row<'a>(
-    map: &'a mut BTreeMap<(String, String), ModelPerformanceRow>,
+    map: &'a mut BTreeMap<String, BTreeMap<String, ModelPerformanceRow>>,
     provider: &str,
     model: &str,
 ) -> &'a mut ModelPerformanceRow {
-    let p = provider.trim().to_owned();
-    let m = model.trim().to_owned();
-    map.entry((p.clone(), m.clone()))
-        .or_insert_with(|| ModelPerformanceRow {
-            provider: p,
-            model: m,
-            ..Default::default()
-        })
+    let p = provider.trim();
+    let m = model.trim();
+    if !map.contains_key(p) {
+        map.insert(p.to_owned(), BTreeMap::new());
+    }
+    let inner = map.get_mut(p).expect("provider key inserted");
+    if !inner.contains_key(m) {
+        inner.insert(
+            m.to_owned(),
+            ModelPerformanceRow {
+                provider: p.to_owned(),
+                model: m.to_owned(),
+                ..Default::default()
+            },
+        );
+    }
+    inner.get_mut(m).expect("model key inserted")
+}
+
+fn actor_pair_refs<'a>(
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+) -> Option<(&'a str, &'a str)> {
+    let provider = provider.map(str::trim).filter(|s| !s.is_empty())?;
+    let model = model.map(str::trim).filter(|s| !s.is_empty())?;
+    Some((provider, model))
 }
 
 fn extract_actor(detail: &Value, key: &str) -> Option<(String, String)> {
@@ -631,7 +649,7 @@ pub async fn model_performance_from_db(
     let cutoff = format_utc_seconds(now - time::Duration::days(days));
     let eval_summary = summarize_eval_runs(conn).await?;
 
-    let mut models: BTreeMap<(String, String), ModelPerformanceRow> = BTreeMap::new();
+    let mut models: BTreeMap<String, BTreeMap<String, ModelPerformanceRow>> = BTreeMap::new();
 
     // 1. Live runs within window + their terminal/verified status.
     let run_rows = sqlx::query(
@@ -674,7 +692,7 @@ pub async fn model_performance_from_db(
     }
 
     let round_rows = sqlx::query(
-        "SELECT rd.run_id, rd.kind, rd.outcome, rd.reviewer_provider, rd.detail, r.stage
+        "SELECT rd.run_id, rd.kind, rd.outcome, rd.reviewer_provider, r.stage, rd.detail
          FROM rounds rd
          INNER JOIN runs r ON r.id = rd.run_id
          WHERE r.updated >= ?
@@ -696,39 +714,44 @@ pub async fn model_performance_from_db(
     let mut advisor_model_rescued: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
 
     for r in round_rows {
-        let run_id: String = r.try_get("run_id").map_err(db_err)?;
-        let kind: String = r.try_get("kind").map_err(db_err)?;
-        let outcome: Option<String> = r.try_get("outcome").map_err(db_err)?;
-        let rev_col: Option<String> = r.try_get("reviewer_provider").map_err(db_err)?;
-        let detail_str: Option<String> = r.try_get("detail").map_err(db_err)?;
-        let run_stage: String = r.try_get("stage").map_err(db_err)?;
-        let detail = detail_str
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let run_id: &str = r.try_get("run_id").map_err(db_err)?;
+        let kind: &str = r.try_get("kind").map_err(db_err)?;
+        let outcome: Option<&str> = r.try_get("outcome").map_err(db_err)?;
+        let rev_col: Option<&str> = r.try_get("reviewer_provider").map_err(db_err)?;
+        let run_stage: &str = r.try_get("stage").map_err(db_err)?;
+        let detail = r
+            .try_get::<Option<&str>, _>("detail")
+            .map_err(db_err)?
+            .map(crate::autonomy::parse_round_detail_actors)
+            .unwrap_or_default();
 
-        match kind.as_str() {
+        match kind {
             "coder_assignment" => {
-                if let Some(actor) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
-                    coded_runs.insert(run_id, actor);
+                let coder_provider = detail.coder.as_ref().and_then(|c| c.provider.as_deref());
+                let coder_model = detail.coder.as_ref().and_then(|c| c.model.as_deref());
+                if let Some((p, m)) = actor_pair_refs(coder_provider, coder_model) {
+                    coded_runs.insert(run_id.to_owned(), (p.to_owned(), m.to_owned()));
                 }
             }
             "review" | "second_review" => {
-                if let Some(actor) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
-                    coded_runs.entry(run_id.clone()).or_insert(actor);
+                let coder_provider = detail.coder.as_ref().and_then(|c| c.provider.as_deref());
+                let coder_model = detail.coder.as_ref().and_then(|c| c.model.as_deref());
+                if let Some((p, m)) = actor_pair_refs(coder_provider, coder_model) {
+                    if !coded_runs.contains_key(run_id) {
+                        coded_runs.insert(run_id.to_owned(), (p.to_owned(), m.to_owned()));
+                    }
                 }
-                let reviewer_actor = detail
-                    .as_ref()
-                    .and_then(|d| extract_actor(d, "reviewer"))
-                    .or_else(|| {
-                        rev_col
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|p| (p.to_owned(), "unknown".to_owned()))
-                    });
+                let rev_provider = detail.reviewer.as_ref().and_then(|a| a.provider.as_deref());
+                let rev_model = detail.reviewer.as_ref().and_then(|a| a.model.as_deref());
+                let reviewer_actor = actor_pair_refs(rev_provider, rev_model).or_else(|| {
+                    rev_col
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|p| (p, "unknown"))
+                });
                 if let Some((provider, model)) = reviewer_actor {
-                    let row = ensure_model_row(&mut models, &provider, &model);
-                    match outcome.as_deref() {
+                    let row = ensure_model_row(&mut models, provider, model);
+                    match outcome {
                         Some("pass") => {
                             row.review_rounds += 1;
                             row.review_passed += 1;
@@ -748,74 +771,72 @@ pub async fn model_performance_from_db(
                 }
             }
             "advisor" => {
-                let checkpoint = detail
-                    .as_ref()
-                    .and_then(|d| d.get("checkpoint"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unspecified")
-                    .to_owned();
-                let ok = matches!(outcome.as_deref(), Some("advised" | "ok"));
-                let is_err = matches!(outcome.as_deref(), Some("error" | "failed"));
+                let checkpoint: &str = detail.checkpoint.as_deref().unwrap_or("unspecified");
+                let ok = matches!(outcome, Some("advised" | "ok"));
+                let is_err = matches!(outcome, Some("error" | "failed"));
                 if ok || is_err {
                     advisor_total += 1;
-                    let cp = advisor_by_checkpoint.entry(checkpoint).or_insert((0, 0));
+                    if !advisor_by_checkpoint.contains_key(checkpoint) {
+                        advisor_by_checkpoint.insert(checkpoint.to_owned(), (0, 0));
+                    }
+                    let cp = advisor_by_checkpoint
+                        .get_mut(checkpoint)
+                        .expect("checkpoint key inserted");
                     cp.0 += 1;
                     if ok {
                         advisor_succeeded += 1;
                         cp.1 += 1;
-                        advisor_consulted_runs.insert(run_id.clone());
-                        if is_verified_stage(&run_stage) {
-                            advisor_rescued_runs.insert(run_id.clone());
+                        if !advisor_consulted_runs.contains(run_id) {
+                            advisor_consulted_runs.insert(run_id.to_owned());
+                        }
+                        if is_verified_stage(run_stage) && !advisor_rescued_runs.contains(run_id) {
+                            advisor_rescued_runs.insert(run_id.to_owned());
                         }
                     } else {
                         advisor_errors += 1;
                     }
                 }
-                let advisor_actor = detail
-                    .as_ref()
-                    .and_then(|d| extract_actor(d, "advisor"))
-                    .or_else(|| {
-                        rev_col
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|p| (p.to_owned(), "unknown".to_owned()))
-                    });
+                let adv_provider = detail.advisor.as_ref().and_then(|a| a.provider.as_deref());
+                let adv_model = detail.advisor.as_ref().and_then(|a| a.model.as_deref());
+                let advisor_actor = actor_pair_refs(adv_provider, adv_model).or_else(|| {
+                    rev_col
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|p| (p, "unknown"))
+                });
                 if let Some((provider, model)) = advisor_actor {
-                    let row = ensure_model_row(&mut models, &provider, &model);
+                    let row = ensure_model_row(&mut models, provider, model);
                     if ok || is_err {
                         row.advisor_rounds += 1;
                     }
                     if ok {
                         row.advisor_succeeded += 1;
                         advisor_model_consulted
-                            .entry((provider.clone(), model.clone()))
+                            .entry((provider.to_owned(), model.to_owned()))
                             .or_default()
-                            .insert(run_id.clone());
-                        if is_verified_stage(&run_stage) {
+                            .insert(run_id.to_owned());
+                        if is_verified_stage(run_stage) {
                             advisor_model_rescued
-                                .entry((provider, model))
+                                .entry((provider.to_owned(), model.to_owned()))
                                 .or_default()
-                                .insert(run_id);
+                                .insert(run_id.to_owned());
                         }
                     }
                 }
             }
             "recon" => {
-                let recon_actor = detail
-                    .as_ref()
-                    .and_then(|d| extract_actor(d, "recon"))
-                    .or_else(|| {
-                        rev_col
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|p| (p.to_owned(), "unknown".to_owned()))
-                    });
+                let recon_provider = detail.recon.as_ref().and_then(|a| a.provider.as_deref());
+                let recon_model = detail.recon.as_ref().and_then(|a| a.model.as_deref());
+                let recon_actor = actor_pair_refs(recon_provider, recon_model).or_else(|| {
+                    rev_col
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|p| (p, "unknown"))
+                });
                 if let Some((provider, model)) = recon_actor {
-                    let row = ensure_model_row(&mut models, &provider, &model);
+                    let row = ensure_model_row(&mut models, provider, model);
                     row.recon_rounds += 1;
-                    if matches!(outcome.as_deref(), Some("ok" | "completed")) {
+                    if matches!(outcome, Some("ok" | "completed")) {
                         row.recon_succeeded += 1;
                     }
                 }
@@ -841,7 +862,10 @@ pub async fn model_performance_from_db(
             .get(key)
             .map(|s| s.len() as i64)
             .unwrap_or(0);
-        if let Some(row) = models.get_mut(key) {
+        if let Some(row) = models
+            .get_mut(&key.0)
+            .and_then(|inner| inner.get_mut(&key.1))
+        {
             row.advisor_rescued_runs = rescued;
             row.advisor_rescue_rate_pct = pct(rescued, consulted.len() as i64);
         }
@@ -878,9 +902,9 @@ pub async fn model_performance_from_db(
         .map_err(db_err)?;
 
         for r in rev_eval_rows {
-            let provider: String = r.try_get("provider").map_err(db_err)?;
-            let model: String = r.try_get("model").map_err(db_err)?;
-            let row = ensure_model_row(&mut models, &provider, &model);
+            let provider: &str = r.try_get("provider").map_err(db_err)?;
+            let model: &str = r.try_get("model").map_err(db_err)?;
+            let row = ensure_model_row(&mut models, provider, model);
             if row.latest_review_eval.is_some() {
                 continue;
             }
@@ -936,11 +960,11 @@ pub async fn model_performance_from_db(
             .map_err(db_err)?;
 
         for r in bench_rows {
-            let provider: String = r.try_get("provider").map_err(db_err)?;
-            let model: String = r.try_get("model").map_err(db_err)?;
+            let provider: &str = r.try_get("provider").map_err(db_err)?;
+            let model: &str = r.try_get("model").map_err(db_err)?;
             let suite_slug: String = r.try_get("suite_slug").map_err(db_err)?;
             let profile_id: String = r.try_get("profile_id").map_err(db_err)?;
-            let row = ensure_model_row(&mut models, &provider, &model);
+            let row = ensure_model_row(&mut models, provider, model);
             if row.benchmark_profiles.iter().any(|existing| {
                 existing.suite_slug == suite_slug && existing.profile_id == profile_id
             }) {
@@ -977,11 +1001,15 @@ pub async fn model_performance_from_db(
         }
     }
 
-    for row in models.values_mut() {
-        let coding_decided = row.coding_verified + row.coding_failed;
-        row.coding_pass_rate_pct = pct(row.coding_verified, coding_decided);
-        let review_decided = row.review_passed + row.review_held;
-        row.review_pass_rate_pct = pct(row.review_passed, review_decided);
+    let mut flat_models: BTreeMap<(String, String), ModelPerformanceRow> = BTreeMap::new();
+    for (provider, inner) in models {
+        for (model, mut row) in inner {
+            let coding_decided = row.coding_verified + row.coding_failed;
+            row.coding_pass_rate_pct = pct(row.coding_verified, coding_decided);
+            let review_decided = row.review_passed + row.review_held;
+            row.review_pass_rate_pct = pct(row.review_passed, review_decided);
+            flat_models.insert((provider.clone(), model), row);
+        }
     }
 
     let consulted_runs = advisor_consulted_runs.len() as i64;
@@ -1006,7 +1034,7 @@ pub async fn model_performance_from_db(
     Ok(DbModelPerformance {
         eval_summary,
         advisor_summary,
-        models,
+        models: flat_models,
     })
 }
 

@@ -15,7 +15,9 @@ use crate::kinds::{owns_stages_lenient, station_type, KindDefinition};
 use crate::model::{AmendmentRow, OrderState, RunRow, VerifierVerdict};
 use crate::offers::DescribedOffer;
 use crate::stations::{OrderStatus, StationStatus};
-use crate::workstreams::{self, current_runs, is_implementation, truncate_chars, TransitionStep};
+use crate::workstreams::{
+    self, current_runs_iter, is_implementation, truncate_chars, TransitionStep,
+};
 
 pub const REFIT: &[(&str, &str, &str)] = &[
     ("queued", "Queued", "software.queue"),
@@ -609,13 +611,21 @@ pub struct FlowMapInput {
     pub shared: SharedCapacity,
 }
 
+struct FlowIndexes<'a> {
+    verdicts: HashMap<(&'a str, i64), &'a VerifierVerdict>,
+    extended_verdicts: HashMap<(&'a str, i64), &'a VerifierVerdict>,
+    latest_events: HashMap<(&'a str, i64), &'a LatestEvent>,
+    follow: HashMap<&'a str, &'a RunRow>,
+    cutoff: &'a str,
+}
+
 fn placement(
     run: &RunRow,
     steps: &[TransitionStep],
-    verdicts: &HashMap<(String, i64), VerifierVerdict>,
+    verdicts: &HashMap<(&str, i64), &VerifierVerdict>,
 ) -> (&'static str, Option<String>, bool) {
     let mut failed = None;
-    if let Some(verdict) = verdicts.get(&(run.id.clone(), run.effective_attempt())) {
+    if let Some(&verdict) = verdicts.get(&(run.id.as_str(), run.effective_attempt())) {
         if !verdict.passed && verdict.phase == "verification" {
             failed = verdict.failed_stage.clone();
         }
@@ -639,14 +649,16 @@ fn placement(
 fn build_ticket(
     run: &RunRow,
     steps: &[TransitionStep],
-    verdicts: &HashMap<(String, i64), VerifierVerdict>,
+    verdicts: &HashMap<(&str, i64), &VerifierVerdict>,
     max_attempts: u64,
-    entered: &HashMap<(String, i64), LatestEvent>,
+    entered: &HashMap<(&str, i64), &LatestEvent>,
     follow: Option<&RunRow>,
     order: Option<&OrderMarks>,
 ) -> (&'static str, FlowTicket) {
     let (station, failed, known) = placement(run, steps, verdicts);
-    let event = entered.get(&(run.id.clone(), run.effective_attempt()));
+    let event = entered
+        .get(&(run.id.as_str(), run.effective_attempt()))
+        .copied();
     let last = steps.last();
     let since = if let Some(ev) = event.filter(|e| e.stage == run.stage) {
         Some(ev.at.clone())
@@ -834,24 +846,19 @@ fn route_ticket(mut row: FlowTicket, at: Option<&crate::stations::DerivedStation
 fn routes_for(
     plan: Option<&StagePlan>,
     placed: Vec<(&'static str, FlowTicket, Option<&OrderMarks>)>,
-    deployed_run_ids: &HashSet<String>,
+    deployed_run_ids: &HashSet<&str>,
     names: &HashMap<String, KindDefinition>,
 ) -> Vec<KindRoute> {
-    let mut built: BTreeMap<Option<String>, KindRoute> = BTreeMap::new();
+    let mut built: BTreeMap<Option<&str>, KindRoute> = BTreeMap::new();
     for (legacy, row, marks) in placed {
-        let name: Option<String> = marks
-            .and_then(|m| m.kind.as_ref())
-            .filter(|k| names.contains_key(*k))
-            .cloned();
-        let route = built.entry(name.clone()).or_insert_with(|| {
-            empty_route(
-                name.as_deref(),
-                name.as_ref().and_then(|k| names.get(k)),
-                plan,
-            )
-        });
+        let name: Option<&str> = marks
+            .and_then(|m| m.kind.as_deref())
+            .filter(|&k| names.contains_key(k));
+        let route = built
+            .entry(name)
+            .or_insert_with(|| empty_route(name, name.and_then(|k| names.get(k)), plan));
         let has_deploy = route.stations.iter().any(|s| s.kind == "software.deploy");
-        if deployed_run_ids.contains(&row.run_id) && !has_deploy {
+        if deployed_run_ids.contains(row.run_id.as_str()) && !has_deploy {
             continue;
         }
         let (index, at, off) = route_place(&route.stations, marks, legacy);
@@ -863,7 +870,7 @@ fn routes_for(
     }
     if built.is_empty() {
         built.insert(
-            Some(DEFAULT_ROUTE.to_owned()),
+            Some(DEFAULT_ROUTE),
             empty_route(Some(DEFAULT_ROUTE), names.get(DEFAULT_ROUTE), plan),
         );
     }
@@ -886,12 +893,18 @@ fn build_target_map(
     key: &str,
     profile: &TargetProfile,
     input: &FlowMapInput,
+    mine: &[&RunRow],
     current: &[&RunRow],
-    follow: &HashMap<&str, &RunRow>,
-    cutoff: &str,
+    idx: &FlowIndexes<'_>,
 ) -> TargetFlowMap {
-    let default_cat = TargetCatalog::from_raw_json(None);
-    let cat = input.catalogs.get(key).unwrap_or(&default_cat);
+    let default_cat;
+    let cat = match input.catalogs.get(key) {
+        Some(c) => c,
+        None => {
+            default_cat = TargetCatalog::from_raw_json(None);
+            &default_cat
+        }
+    };
     let plan = cat.plan.as_ref();
 
     let mut stations: Vec<FlowStation> = REFIT
@@ -910,21 +923,15 @@ fn build_target_map(
         .map(|(idx, (k, _, _))| (*k, idx))
         .collect();
 
-    let mine: Vec<&RunRow> = input.runs.iter().filter(|r| r.target_id == key).collect();
-
     let mut deployed = Vec::new();
-    let mut deployed_ids = HashSet::new();
+    let mut deployed_ids: HashSet<&str> = HashSet::new();
     let mut side = Vec::new();
     let mut stopped_by_owner = 0usize;
     let mut placed: Vec<(&'static str, FlowTicket, Option<&OrderMarks>)> = Vec::new();
-    let mut kinds_used: HashSet<String> = HashSet::new();
 
     for &run in current {
-        if run.target_id != key {
-            continue;
-        }
         if workstreams::HISTORY.contains(&run.stage.as_str()) {
-            if run.stage == "cancelled" && run.updated.as_str() >= cutoff {
+            if run.stage == "cancelled" && run.updated.as_str() >= idx.cutoff {
                 stopped_by_owner += 1;
             }
             continue;
@@ -940,7 +947,9 @@ fn build_target_map(
             .is_some_and(|oid| input.open_order_ids.contains(oid))
             && waits_on_owner(marks);
 
-        if FINISHED_STAGES.contains(&run.stage.as_str()) && run.updated.as_str() < cutoff && !awaits
+        if FINISHED_STAGES.contains(&run.stage.as_str())
+            && run.updated.as_str() < idx.cutoff
+            && !awaits
         {
             continue;
         }
@@ -953,10 +962,10 @@ fn build_target_map(
         let (station, mut row) = build_ticket(
             run,
             steps,
-            &input.verdicts,
+            &idx.verdicts,
             input.limits.max_attempts,
-            &input.latest_events,
-            follow.get(run.id.as_str()).copied(),
+            &idx.latest_events,
+            idx.follow.get(run.id.as_str()).copied(),
             marks,
         );
         let envs = run
@@ -967,17 +976,14 @@ fn build_target_map(
             .unwrap_or_default();
         if !envs.is_empty() && station == "merged" {
             row.environments = Some(envs);
-            deployed_ids.insert(row.run_id.clone());
+            deployed_ids.insert(run.id.as_str());
             deployed.push(row.clone());
         } else {
             stations[station_idx[station]].tickets.push(row.clone());
         }
-        if let Some(ref k) = marks.and_then(|m| m.kind.clone()) {
-            kinds_used.insert(k.clone());
-        }
-        if let Some(ext) = input
+        if let Some(&ext) = idx
             .extended_verdicts
-            .get(&(run.id.clone(), run.effective_attempt()))
+            .get(&(run.id.as_str(), run.effective_attempt()))
         {
             let mut ext_ticket = row.clone();
             ext_ticket.failed_check = ext.failed_stage.clone();
@@ -996,14 +1002,6 @@ fn build_target_map(
                 .unwrap_or("")
                 .cmp(b.since.as_deref().unwrap_or(""))
         });
-    }
-
-    let mut names = HashMap::new();
-    kinds_used.insert(DEFAULT_ROUTE.to_owned());
-    for name in kinds_used {
-        if let Some(def) = input.newest_kinds.get(&name) {
-            names.insert(name, def.clone());
-        }
     }
 
     let mut line = Vec::new();
@@ -1034,9 +1032,9 @@ fn build_target_map(
                     state: state_of(r).to_owned(),
                     updated: r.updated.clone(),
                     summary: truncate_chars(&r.summary, 300),
-                    failed_check: input
+                    failed_check: idx
                         .verdicts
-                        .get(&(r.id.clone(), r.effective_attempt()))
+                        .get(&(r.id.as_str(), r.effective_attempt()))
                         .and_then(|v| v.failed_stage.clone()),
                 }),
             });
@@ -1056,7 +1054,7 @@ fn build_target_map(
         checks_error: cat.error.clone(),
         checks_read: cat.read.clone(),
         stations,
-        routes: routes_for(plan, placed, &deployed_ids, &names),
+        routes: routes_for(plan, placed, &deployed_ids, &input.newest_kinds),
         extended: ExtendedSection {
             checks: checks(plan, "extended"),
             tickets: side,
@@ -1073,13 +1071,22 @@ fn build_target_map(
 /// Exact port of `flow_map.py::flow`.
 pub fn build_flow_map(input: FlowMapInput) -> FlowMap {
     let cutoff = format_utc_seconds(input.now - Duration::days(input.recent_days));
-    let impl_runs: Vec<RunRow> = input
-        .runs
-        .iter()
-        .filter(|r| is_implementation(r))
-        .cloned()
-        .collect();
-    let current = current_runs(&impl_runs);
+    let current = current_runs_iter(input.runs.iter().filter(|r| is_implementation(r)));
+
+    let mut runs_by_target: HashMap<&str, Vec<&RunRow>> = HashMap::new();
+    for r in &input.runs {
+        runs_by_target
+            .entry(r.target_id.as_str())
+            .or_default()
+            .push(r);
+    }
+    let mut current_by_target: HashMap<&str, Vec<&RunRow>> = HashMap::new();
+    for &r in &current {
+        current_by_target
+            .entry(r.target_id.as_str())
+            .or_default()
+            .push(r);
+    }
 
     let mut follow_runs: Vec<&RunRow> = input
         .runs
@@ -1094,11 +1101,41 @@ pub fn build_flow_map(input: FlowMapInput) -> FlowMap {
         }
     }
 
+    let indexes = FlowIndexes {
+        verdicts: input
+            .verdicts
+            .iter()
+            .map(|((id, att), v)| ((id.as_str(), *att), v))
+            .collect(),
+        extended_verdicts: input
+            .extended_verdicts
+            .iter()
+            .map(|((id, att), v)| ((id.as_str(), *att), v))
+            .collect(),
+        latest_events: input
+            .latest_events
+            .iter()
+            .map(|((id, att), v)| ((id.as_str(), *att), v))
+            .collect(),
+        follow,
+        cutoff: &cutoff,
+    };
+
     let targets: Vec<TargetFlowMap> = input
         .targets
         .targets
         .iter()
-        .map(|(key, profile)| build_target_map(key, profile, &input, &current, &follow, &cutoff))
+        .map(|(key, profile)| {
+            let mine = runs_by_target
+                .get(key.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let current_for_target = current_by_target
+                .get(key.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            build_target_map(key, profile, &input, mine, current_for_target, &indexes)
+        })
         .collect();
 
     FlowMap {

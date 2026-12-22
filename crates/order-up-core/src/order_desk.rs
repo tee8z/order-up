@@ -158,6 +158,16 @@ pub fn amendment_summary(
     station_names: &HashMap<String, String>,
     kind_names: &HashMap<String, String>,
 ) -> String {
+    amendment_summary_with(row, station_names, |val| {
+        kind_names.get(val).map(String::as_str)
+    })
+}
+
+fn amendment_summary_with<'a>(
+    row: &AmendmentRow,
+    station_names: &HashMap<String, String>,
+    kind_lookup: impl Fn(&str) -> Option<&'a str>,
+) -> String {
     let detail = &row.detail;
     let name = |key: &str| -> String {
         station_names
@@ -165,12 +175,7 @@ pub fn amendment_summary(
             .cloned()
             .unwrap_or_else(|| key.to_owned())
     };
-    let kind = |val: &str| -> String {
-        kind_names
-            .get(val)
-            .cloned()
-            .unwrap_or_else(|| val.to_owned())
-    };
+    let kind = |val: &str| -> String { kind_lookup(val).unwrap_or(val).to_owned() };
     match row.action.as_str() {
         "add" => {
             let st_name = detail
@@ -414,9 +419,9 @@ pub fn build_order_detail(input: OrderDetailInput) -> OrderDetail {
         waiting_split,
     } = input;
 
-    let kind_names: HashMap<String, String> = kinds_now
+    let kind_names: HashMap<&str, &str> = kinds_now
         .iter()
-        .map(|k| (k.kind.clone(), k.name.clone()))
+        .map(|k| (k.kind.as_str(), k.name.as_str()))
         .collect();
 
     let stopped = status
@@ -447,43 +452,48 @@ pub fn build_order_detail(input: OrderDetailInput) -> OrderDetail {
         (order.kind.clone(), order.kind_version)
     };
     let planned_stations: Vec<PlannedStation> = first_route
-        .iter()
+        .into_iter()
         .map(|entry| PlannedStation {
-            key: entry.key.clone(),
-            name: entry.station.name.clone(),
-            kind: entry.station.kind.clone(),
+            key: entry.key,
+            name: entry.station.name,
+            kind: entry.station.kind,
         })
         .collect();
+    let planned_name = kind_names
+        .get(planned_kind.as_str())
+        .copied()
+        .unwrap_or(planned_kind.as_str())
+        .to_owned();
     let planned = PlannedRoute {
-        name: kind_names
-            .get(&planned_kind)
-            .cloned()
-            .unwrap_or_else(|| planned_kind.clone()),
+        name: planned_name,
         kind: planned_kind,
         version: planned_version,
         stations: planned_stations,
     };
-    let planned_keys: HashSet<&str> = planned.stations.iter().map(|s| s.key.as_str()).collect();
 
+    let rows = planned_actual_rows(&planned.stations, &status.stations);
+    let soft_rules = soft_rule_records(&status);
+
+    let planned_keys: HashSet<&str> = planned.stations.iter().map(|s| s.key.as_str()).collect();
     let mut shown = Vec::with_capacity(status.stations.len());
-    for (index, item) in status.stations.iter().enumerate() {
+    let mut first_unsettled_stageful_name: Option<String> = None;
+    for item in status.stations {
         let pipeline = is_stageful_type(&item.kind);
         let settled = item.status.is_settled();
-        let behind = status.stations[..index]
-            .iter()
-            .find(|earlier| is_stageful_type(&earlier.kind) && !earlier.status.is_settled());
         let record = if is_core_type(&item.kind) && !settled && is_open {
-            Some(if let Some(b) = behind {
-                ActionAllowance {
-                    allowed: false,
-                    why: Some(format!("Record it after the run passes {}.", b.name)),
-                }
-            } else {
-                ActionAllowance {
-                    allowed: true,
-                    why: None,
-                }
-            })
+            Some(
+                if let Some(ref behind_name) = first_unsettled_stageful_name {
+                    ActionAllowance {
+                        allowed: false,
+                        why: Some(format!("Record it after the run passes {behind_name}.")),
+                    }
+                } else {
+                    ActionAllowance {
+                        allowed: true,
+                        why: None,
+                    }
+                },
+            )
         } else {
             None
         };
@@ -505,10 +515,14 @@ pub fn build_order_detail(input: OrderDetailInput) -> OrderDetail {
         } else {
             None
         };
+        if first_unsettled_stageful_name.is_none() && pipeline && !settled {
+            first_unsettled_stageful_name = Some(item.name.clone());
+        }
+        let is_planned = planned_keys.contains(item.key.as_str());
         shown.push(DeskStation {
-            derived: item.clone(),
+            derived: item,
             pipeline,
-            planned: planned_keys.contains(item.key.as_str()),
+            planned: is_planned,
             record,
             skip,
         });
@@ -523,7 +537,7 @@ pub fn build_order_detail(input: OrderDetailInput) -> OrderDetail {
     });
 
     let splits: Vec<DeskSplit> = receipts
-        .iter()
+        .into_iter()
         .map(|row| {
             let title = row
                 .identity
@@ -536,42 +550,51 @@ pub fn build_order_detail(input: OrderDetailInput) -> OrderDetail {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let kind_name = kind
-                .as_ref()
-                .map(|k| kind_names.get(k).cloned().unwrap_or_else(|| k.clone()));
+                .as_deref()
+                .map(|k| kind_names.get(k).copied().unwrap_or(k).to_owned());
             let current =
                 is_open && row.rev == order.route_rev && SPLIT_OPEN.contains(&row.status.as_str());
+            let advice = current.then(|| split_advice(&row));
+            let waiting = waiting_split.as_ref().is_some_and(|w| w.rev == row.rev);
             DeskSplit {
                 rev: row.rev,
-                status: row.status.clone(),
+                status: row.status,
                 title,
                 kind,
                 kind_name,
-                issue: row.identifier.clone(),
-                child: row.child_id.clone(),
-                updated: row.updated.clone(),
-                waiting: waiting_split.as_ref().is_some_and(|w| w.rev == row.rev),
+                issue: row.identifier,
+                child: row.child_id,
+                updated: row.updated,
+                waiting,
                 retry: current,
                 abandon: current,
-                advice: current.then(|| split_advice(row)),
+                advice,
             }
         })
         .collect();
 
-    let rows = planned_actual_rows(&planned.stations, &status.stations);
-    let soft_rules = soft_rule_records(&status);
     let desk_amendments = amendments
-        .iter()
-        .map(|row| DeskAmendment {
-            id: row.id.clone(),
-            action: row.action.clone(),
-            from_rev: row.from_rev,
-            to_rev: row.to_rev,
-            actor: row.actor.clone(),
-            reason: row.reason.clone(),
-            at: row.at.clone(),
-            summary: amendment_summary(row, &station_names, &kind_names),
+        .into_iter()
+        .map(|row| {
+            let summary =
+                amendment_summary_with(&row, &station_names, |k| kind_names.get(k).copied());
+            DeskAmendment {
+                id: row.id,
+                action: row.action,
+                from_rev: row.from_rev,
+                to_rev: row.to_rev,
+                actor: row.actor,
+                reason: row.reason,
+                at: row.at,
+                summary,
+            }
         })
         .collect();
+    let order_kind_name = kind_names
+        .get(order.kind.as_str())
+        .copied()
+        .unwrap_or(order.kind.as_str())
+        .to_owned();
     let offers = offer_history
         .into_iter()
         .map(|row| OfferHistoryItem {
@@ -595,10 +618,7 @@ pub fn build_order_detail(input: OrderDetailInput) -> OrderDetail {
             id: status.order.id,
             kind: status.order.kind,
             kind_version: status.order.kind_version,
-            kind_name: kind_names
-                .get(&order.kind)
-                .cloned()
-                .unwrap_or_else(|| order.kind.clone()),
+            kind_name: order_kind_name,
             state: status.order.state,
             title: status.order.title,
             route_rev: status.order.route_rev,

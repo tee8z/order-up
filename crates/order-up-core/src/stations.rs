@@ -294,11 +294,24 @@ pub fn active_skips<'a>(
 
 /// Outputs produced by earlier implementation runs of an order (`stations.py::held`).
 pub fn held_outputs(earlier_facts: &[RunFacts], routes: &[RouteEntry]) -> HashSet<String> {
+    held_outputs_iter(earlier_facts, routes)
+}
+
+pub(crate) fn held_outputs_iter<'a>(
+    earlier_facts: &[RunFacts],
+    routes: impl IntoIterator<Item = &'a RouteEntry>,
+) -> HashSet<String> {
     let mut produced = HashSet::new();
-    for facts in earlier_facts {
-        for entry in routes {
-            if !is_core_type(&entry.station.kind) && facts.done(&entry.station.kind) {
-                for out in &entry.station.produces {
+    for entry in routes {
+        if is_core_type(&entry.station.kind) {
+            continue;
+        }
+        if earlier_facts
+            .iter()
+            .any(|facts| facts.done(&entry.station.kind))
+        {
+            for out in &entry.station.produces {
+                if !produced.contains(out.as_str()) {
                     produced.insert(out.clone());
                 }
             }
@@ -307,12 +320,12 @@ pub fn held_outputs(earlier_facts: &[RunFacts], routes: &[RouteEntry]) -> HashSe
     produced
 }
 
-fn compute_visits(
+fn compute_visits<'a>(
     runs: &[RunRow],
     all_events: &[DeliveryEventRow],
-    key_of: &HashMap<String, String>,
-) -> HashMap<String, Vec<StationVisit>> {
-    let mut visits: HashMap<String, Vec<StationVisit>> = HashMap::new();
+    key_of: &HashMap<&str, &'a str>,
+) -> HashMap<&'a str, Vec<StationVisit>> {
+    let mut visits: HashMap<&'a str, Vec<StationVisit>> = HashMap::new();
     if runs.is_empty() {
         return visits;
     }
@@ -327,7 +340,7 @@ fn compute_visits(
         .collect();
     rows.sort_by_key(|e| (run_order[e.run_id.as_str()], e.attempt, e.id));
 
-    let mut current: Option<(String, usize)> = None;
+    let mut current: Option<(&'a str, usize)> = None;
     let mut group: Option<(&str, i64)> = None;
     for row in rows {
         let row_group = (row.run_id.as_str(), row.attempt);
@@ -335,9 +348,9 @@ fn compute_visits(
             group = Some(row_group);
             current = None;
         }
-        let key = type_of_stage(&row.stage).and_then(|t| key_of.get(t));
-        if let Some((ref cur_key, idx)) = current {
-            if key.map(String::as_str) != Some(cur_key.as_str()) {
+        let key = type_of_stage(&row.stage).and_then(|t| key_of.get(t).copied());
+        if let Some((cur_key, idx)) = current {
+            if key != Some(cur_key) {
                 if let Some(list) = visits.get_mut(cur_key) {
                     list[idx].exited = Some(row.stamp.clone());
                 }
@@ -346,19 +359,19 @@ fn compute_visits(
         }
         if let Some(k) = key {
             if current.is_none() {
-                let list = visits.entry(k.clone()).or_default();
+                let list = visits.entry(k).or_default();
                 let idx = list.len();
                 list.push(StationVisit {
-                    key: k.clone(),
+                    key: k.to_owned(),
                     run: row.run_id.clone(),
                     attempt: row.attempt,
                     entered: row.stamp.clone(),
                     exited: None,
                 });
-                current = Some((k.clone(), idx));
+                current = Some((k, idx));
             }
         }
-        if let Some((ref cur_key, idx)) = current {
+        if let Some((cur_key, idx)) = current {
             if is_finished_stage(&row.stage) {
                 if let Some(list) = visits.get_mut(cur_key) {
                     list[idx].exited = Some(row.stamp.clone());
@@ -385,11 +398,11 @@ pub fn derive_order_status(input: &OrderDerivationInput) -> OrderStatus {
     let facts = input.latest_facts.as_ref();
     let stopped_run = run.is_some_and(|r| is_stopped_stage(&r.stage));
 
-    let mut key_of: HashMap<String, String> = HashMap::new();
+    let mut key_of: HashMap<&str, &str> = HashMap::new();
     for entry in route {
         key_of
-            .entry(entry.station.kind.clone())
-            .or_insert_with(|| entry.key.clone());
+            .entry(entry.station.kind.as_str())
+            .or_insert(entry.key.as_str());
     }
 
     let explicit: Vec<Vec<&EvidenceRow>> = route
@@ -558,7 +571,7 @@ pub fn derive_order_status(input: &OrderDerivationInput) -> OrderStatus {
     }
 
     let mut visits = compute_visits(&input.runs, &input.all_run_events, &key_of);
-    let mut available: HashSet<String> = order.inputs.iter().cloned().collect();
+    let mut available: HashSet<&str> = order.inputs.iter().map(String::as_str).collect();
     let mut previous_exit = order.created.clone();
 
     for (i, entry) in route.iter().enumerate() {
@@ -587,7 +600,7 @@ pub fn derive_order_status(input: &OrderDerivationInput) -> OrderStatus {
                 expects: Vec::new(),
             }
         };
-        let mine = visits.remove(&entry.key).unwrap_or_default();
+        let mine = visits.remove(entry.key.as_str()).unwrap_or_default();
         if let Some(latest) = mine.last() {
             item.entered = Some(latest.entered.clone());
             item.exited = latest.exited.clone();
@@ -609,7 +622,7 @@ pub fn derive_order_status(input: &OrderDerivationInput) -> OrderStatus {
 
         if item.status == StationStatus::Done {
             for out in &station.produces {
-                available.insert(out.clone());
+                available.insert(out.as_str());
             }
         }
         if item.status.is_settled() {
