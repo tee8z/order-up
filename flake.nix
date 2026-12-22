@@ -138,38 +138,62 @@
           builder-board = pkgs.writeShellScriptBin "builder-board" ''
             exec ${order-up-board}/bin/order-up-board "$@"
           '';
+          # Polyglot static code-intelligence indexers (`LAB-378`): bundles real
+          # nixpkgs `rust-analyzer` (avoiding rustup proxy recursion), `scip`,
+          # `scip-go`, and Python `griffe` without bloating the default devShell.
+          code-intel-tools = pkgs.symlinkJoin {
+            name = "order-up-code-intel-tools";
+            paths = [
+              pkgs.rust-analyzer
+              pkgs.scip
+              pkgs.scip-go
+              (pkgs.python3.withPackages (ps: [ ps.griffe ]))
+            ];
+          };
         };
 
       # Lightweight development shell used by `.order-up.toml` stages (`fmt`,
       # `clippy`, `test`) and local iteration. Contains no workspace packages so
       # editing source files never invalidates or rebuilds the shell.
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [
-          rustc
-          cargo
-          clippy
-          rustfmt
-          git
-          gitleaks
-          cargo-audit
-          cargo-deny
-          cargo-machete
-          gawk
-          ripgrep
-          just
-          jq
-          nodejs_22
-          duckdb
-        ];
-        DUCKDB_LIB_DIR = "${pkgs.duckdb.lib}/lib";
-        DUCKDB_INCLUDE_DIR = "${pkgs.duckdb.dev}/include";
-        shellHook = ''
-          # sccache rejects CARGO_INCREMENTAL=1; disable incremental builds when
-          # a rustc wrapper is active so sccache can cache compilations.
-          if [ -n "''${RUSTC_WRAPPER:-}" ]; then
-            export CARGO_INCREMENTAL=0
-          fi
-        '';
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            rustc
+            cargo
+            clippy
+            rustfmt
+            git
+            gitleaks
+            cargo-audit
+            cargo-deny
+            cargo-machete
+            gawk
+            ripgrep
+            just
+            jq
+            nodejs_22
+            duckdb
+          ];
+          DUCKDB_LIB_DIR = "${pkgs.duckdb.lib}/lib";
+          DUCKDB_INCLUDE_DIR = "${pkgs.duckdb.dev}/include";
+          shellHook = ''
+            # sccache rejects CARGO_INCREMENTAL=1; disable incremental builds when
+            # a rustc wrapper is active so sccache can cache compilations.
+            if [ -n "''${RUSTC_WRAPPER:-}" ]; then
+              export CARGO_INCREMENTAL=0
+            fi
+          '';
+        };
+
+        # Opt-in shell carrying polyglot code-intelligence indexers (`LAB-378`):
+        # `rust-analyzer scip`, `scip`, `scip-go`, `griffe`, `go`, and `nodejs_22`.
+        code-intel = pkgs.mkShell {
+          packages = [
+            self.packages.${system}.code-intel-tools
+            pkgs.go
+            pkgs.nodejs_22
+          ];
+        };
       };
 
       checks.${system} = {
