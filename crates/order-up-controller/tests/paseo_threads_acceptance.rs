@@ -547,6 +547,22 @@ async fn acceptance_all_six_paseo_thread_exercises() {
     .await
     .unwrap();
 
+    let inbox = order_up_db::paseo_threads::inbox_questions(db.readers(), "tee8z")
+        .await
+        .unwrap();
+    let bound = &inbox[&(run1.clone(), 1)];
+    assert_eq!(bound.question_id, q_a.question_id);
+    assert_eq!(bound.conversation_agent_id, chat_1.to_string());
+    assert_eq!(bound.worker_agent_id, q_a.worker_agent_id);
+    assert_eq!(bound.created, q_a.created);
+    assert_eq!(bound.server_id, "srv_lab_001");
+    assert!(
+        order_up_db::paseo_threads::inbox_questions(db.readers(), "other")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // Answer run1's question -> ONLY worker_a receives it.
     let ans_res = controller
         .handle_rpc(json!({
