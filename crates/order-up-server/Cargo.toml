@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 axum.workspace = true
 order-up-board = { path = "../order-up-board" }
+order-up-code-intel = { path = "../order-up-code-intel" }
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true

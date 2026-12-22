@@ -1,8 +1,9 @@
-//! Administration CLI for order up (`order-up migrate ...`, `order-up benchmark ...`, `order-up review-eval ...`, `order-up advisor-mcp ...`).
+//! Administration CLI for order up (`order-up migrate ...`, `order-up benchmark ...`, `order-up review-eval ...`, `order-up advisor-mcp ...`, `order-up code-intel ...`).
 //!
 //! Runs schema status, live `runs.sqlite3` baseline adoption, forward/rollback
-//! migrations, pinned-SHA benchmark suites, on-demand reviewer evals, and the
-//! stdio MCP advisor bridge without starting the HTTP server.
+//! migrations, pinned-SHA benchmark suites, on-demand reviewer evals, the
+//! stdio MCP advisor bridge, and local static code-intelligence indexing/serving
+//! without starting the HTTP server.
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -18,6 +19,9 @@ async fn main() -> ExitCode {
     } else if args.peek().is_some_and(|arg| arg == "advisor-mcp") {
         args.next();
         order_up_controller::advisor_mcp::run_stdio_bridge_cli(args.collect()).await
+    } else if args.peek().is_some_and(|arg| arg == "code-intel") {
+        args.next();
+        order_up_code_intel::cli::run_cli(args.collect()).await
     } else {
         order_up_db::migrations::run_cli(args.collect::<Vec<OsString>>()).await
     };

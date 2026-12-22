@@ -12,6 +12,7 @@ members = [
     "crates/order-up-autodeploy",
     "crates/order-up-gate",
     "crates/order-up-fleet",
+    "crates/order-up-code-intel",
 ]
 resolver = "2"
 
