@@ -1,5 +1,7 @@
 //! Evals, self-explaining Eval Catalog, and unified Model Scorecard (`/evals`).
 
+use std::borrow::Cow;
+
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -123,11 +125,17 @@ fn render_verified_autonomy_section(
     let autonomy_stats = [
         StatItem {
             label: "Verified autonomy",
-            value: fmt_unit_pct(m.verified_autonomy_score),
-            sub: Some(format!(
-                "{}/{} verified merged ({} unverified, {} cancelled)",
-                m.verified_merged_runs, m.terminal_runs, m.unverified_merged_runs, m.cancelled_runs
-            )),
+            value: fmt_unit_pct(m.verified_autonomy_score).into(),
+            sub: Some(
+                format!(
+                    "{}/{} verified merged ({} unverified, {} cancelled)",
+                    m.verified_merged_runs,
+                    m.terminal_runs,
+                    m.unverified_merged_runs,
+                    m.cancelled_runs
+                )
+                .into(),
+            ),
             class: match m.verified_autonomy_score {
                 Some(s) if s >= 0.70 => "ok",
                 Some(s) if s >= 0.40 => "warn",
@@ -137,33 +145,42 @@ fn render_verified_autonomy_section(
         },
         StatItem {
             label: "First-pass yield",
-            value: fmt_unit_pct(m.first_pass_yield),
-            sub: Some(format!(
-                "{} first-pass merges · mean 1/retries",
-                m.first_pass_merged_runs
-            )),
+            value: fmt_unit_pct(m.first_pass_yield).into(),
+            sub: Some(
+                format!(
+                    "{} first-pass merges · mean 1/retries",
+                    m.first_pass_merged_runs
+                )
+                .into(),
+            ),
             class: "",
         },
         StatItem {
             label: "Unassisted rate",
-            value: fmt_unit_pct(m.unassisted_rate),
-            sub: Some(format!(
-                "{} verified runs needed Calls / redirects",
-                m.assisted_verified_runs
-            )),
+            value: fmt_unit_pct(m.unassisted_rate).into(),
+            sub: Some(
+                format!(
+                    "{} verified runs needed Calls / redirects",
+                    m.assisted_verified_runs
+                )
+                .into(),
+            ),
             class: "",
         },
         StatItem {
             label: "Fleet efficiency",
             value: m
                 .verified_loc_per_sandbox_minute
-                .map(|v| format!("{v:.1} LOC/min"))
-                .unwrap_or_else(|| "—".to_owned()),
-            sub: Some(format!(
-                "{} verified LOC · {} LOC/1k tok",
-                m.verified_loc,
-                fmt_ratio2(m.verified_loc_per_1k_tokens)
-            )),
+                .map(|v| Cow::Owned(format!("{v:.1} LOC/min")))
+                .unwrap_or(Cow::Borrowed("—")),
+            sub: Some(
+                format!(
+                    "{} verified LOC · {} LOC/1k tok",
+                    m.verified_loc,
+                    fmt_ratio2(m.verified_loc_per_1k_tokens)
+                )
+                .into(),
+            ),
             class: "",
         },
     ];
@@ -345,11 +362,14 @@ fn render_evals_page(
     let stats = [
         StatItem {
             label: "Persisted eval runs",
-            value: summary.total_runs.to_string(),
-            sub: Some(format!(
-                "{} reviewer eval · {} benchmark",
-                summary.review_eval_runs, summary.benchmark_runs
-            )),
+            value: summary.total_runs.to_string().into(),
+            sub: Some(
+                format!(
+                    "{} reviewer eval · {} benchmark",
+                    summary.review_eval_runs, summary.benchmark_runs
+                )
+                .into(),
+            ),
             class: "",
         },
         StatItem {
@@ -358,24 +378,31 @@ fn render_evals_page(
                 "{} diffs · {} tasks",
                 catalog.reviewer_eval.cases.len(),
                 total_bench_tasks
+            )
+            .into(),
+            sub: Some(
+                format!(
+                    "{} clean + {} defect · {} suite(s)",
+                    catalog.reviewer_eval.clean_cases,
+                    catalog.reviewer_eval.defect_cases,
+                    catalog.benchmark_suites.len()
+                )
+                .into(),
             ),
-            sub: Some(format!(
-                "{} clean + {} defect · {} suite(s)",
-                catalog.reviewer_eval.clean_cases,
-                catalog.reviewer_eval.defect_cases,
-                catalog.benchmark_suites.len()
-            )),
             class: "",
         },
         StatItem {
             label: "Advisor rescues",
-            value: fmt_pct(report.advisor_summary.rescue_rate_pct),
-            sub: Some(format!(
-                "{}/{} consulted runs · {} calls",
-                report.advisor_summary.rescued_runs,
-                report.advisor_summary.consulted_runs,
-                report.advisor_summary.total_rounds
-            )),
+            value: fmt_pct(report.advisor_summary.rescue_rate_pct).into(),
+            sub: Some(
+                format!(
+                    "{}/{} consulted runs · {} calls",
+                    report.advisor_summary.rescued_runs,
+                    report.advisor_summary.consulted_runs,
+                    report.advisor_summary.total_rounds
+                )
+                .into(),
+            ),
             class: if report.advisor_summary.rescued_runs > 0 {
                 "ok"
             } else {
@@ -384,11 +411,11 @@ fn render_evals_page(
         },
         StatItem {
             label: "Running now",
-            value: summary.running_runs.to_string(),
+            value: summary.running_runs.to_string().into(),
             sub: summary
                 .last_run_at
                 .as_ref()
-                .map(|t| format!("last run {t}")),
+                .map(|t| Cow::Owned(format!("last run {t}"))),
             class: if summary.running_runs > 0 { "warn" } else { "" },
         },
     ];

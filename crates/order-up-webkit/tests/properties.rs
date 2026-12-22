@@ -40,7 +40,7 @@ proptest! {
     fn short_id_bounds_character_count(raw in "\\PC{0,200}", max in 1usize..=64usize) {
         let clipped = short_id(&raw, max);
         if raw.chars().count() <= max {
-            prop_assert_eq!(clipped, raw);
+            prop_assert_eq!(clipped.as_ref(), raw.as_str());
         } else {
             prop_assert!(clipped.ends_with('…'));
             prop_assert_eq!(clipped.chars().count(), max + 1);

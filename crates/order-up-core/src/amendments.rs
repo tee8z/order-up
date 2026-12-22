@@ -1,7 +1,7 @@
 //! Pure route-amendment planners, station evidence validation, and canonical
 //! JSON serialization.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -28,24 +28,41 @@ pub const KIND_CHANGED_REASON: &str = "kind changed after this point";
 /// Canonical JSON serializer matching Python's
 /// `json.dumps(val, sort_keys=True, separators=(',', ':'), ensure_ascii=False)`.
 pub fn canonical_json(value: &Value) -> String {
-    serde_json::to_string(&sort_value(value)).expect("Value serialization never fails")
+    serde_json::to_string(&CanonicalValue(value)).expect("Value serialization never fails")
 }
 
-fn sort_value(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(sort_value).collect()),
-        Value::Object(map) => {
-            let sorted: BTreeMap<String, Value> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), sort_value(v)))
-                .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k, v);
+struct CanonicalValue<'a>(&'a Value);
+
+impl Serialize for CanonicalValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0 {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Number(n) => n.serialize(serializer),
+            Value::String(s) => serializer.serialize_str(s),
+            Value::Array(items) => {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&CanonicalValue(item))?;
+                }
+                seq.end()
             }
-            Value::Object(out)
+            Value::Object(map) => {
+                use serde::ser::SerializeMap;
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(a, _)| *a);
+                let mut m = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    m.serialize_entry(k, &CanonicalValue(v))?;
+                }
+                m.end()
+            }
         }
-        other => other.clone(),
     }
 }
 
@@ -896,6 +913,16 @@ mod tests {
     fn canonical_json_sorts_nested_keys_without_whitespace() {
         let val = json!({"z": 1, "a": {"d": true, "b": [2, 1]}});
         assert_eq!(canonical_json(&val), r#"{"a":{"b":[2,1],"d":true},"z":1}"#);
+        let complex = json!({
+            "u": "quote\"slash\\line\n🦀",
+            "n": null,
+            "arr": [{"b": 2, "a": 1}, [], {}],
+            "f": -42,
+        });
+        assert_eq!(
+            canonical_json(&complex),
+            r#"{"arr":[{"a":1,"b":2},[],{}],"f":-42,"n":null,"u":"quote\"slash\\line\n🦀"}"#
+        );
     }
 
     #[test]

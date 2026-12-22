@@ -886,16 +886,17 @@ impl OrderUpWriteStore {
             .split_receipt(conn, &req.order_id, req.expected_rev)
             .await?;
 
-        if let Some(ref receipt) = existing {
-            if receipt.status == "done" && canonical_json(&receipt.identity) == identity_json {
+        if let Some(receipt) = existing {
+            let same_identity = canonical_json(&receipt.identity) == identity_json;
+            if receipt.status == "done" && same_identity {
                 return Ok(BeginSplitOutcome {
-                    receipt: receipt.clone(),
+                    receipt,
                     claimed_now: false,
                     already_done: true,
                 });
             }
             check_current_rev(&order, req.expected_rev)?;
-            if canonical_json(&receipt.identity) != identity_json {
+            if !same_identity {
                 return Err(OrderUpError::Conflict(format!(
                     "Another split of revision {} is recorded with other details. \
                      Retry it as it was, or refresh the order.",
@@ -903,7 +904,7 @@ impl OrderUpWriteStore {
                 )));
             }
             return Ok(BeginSplitOutcome {
-                receipt: receipt.clone(),
+                receipt,
                 claimed_now: false,
                 already_done: false,
             });
@@ -1649,8 +1650,6 @@ impl OrderUpWriteStore {
             ));
         }
 
-        let (fresh_status, _, _) =
-            derive_status_with(&self.read, conn, order_id, live_environments).await?;
         let message = format!(
             "Declined {} version {version}. The order stays on version {}, and its route stays at revision {expected_rev}.",
             order.kind, order.kind_version
@@ -1661,7 +1660,7 @@ impl OrderUpWriteStore {
             action: "decline_version".to_owned(),
             from_rev: expected_rev,
             to_rev: None,
-            order: fresh_status,
+            order: status,
         })
     }
 
@@ -1676,9 +1675,17 @@ impl OrderUpWriteStore {
         live_environments: &[String],
         stamp: &str,
     ) -> Result<AmendRouteOutcome> {
-        let (_status, order, route) =
-            derive_status_with(&self.read, conn, order_id, live_environments).await?;
+        let order = self
+            .read
+            .order(conn, order_id)
+            .await?
+            .ok_or_else(|| OrderUpError::NotFound("Order not found".to_owned()))?;
         check_current_rev(&order, expected_rev)?;
+        let route = self
+            .read
+            .order_route(conn, order_id, order.route_rev)
+            .await?
+            .unwrap_or_default();
 
         let receipt = self.split_receipt(conn, order_id, expected_rev).await?;
         let Some(receipt) = receipt.filter(|r| SPLIT_OPEN.contains(&r.status.as_str())) else {
@@ -1791,8 +1798,32 @@ impl OrderUpWriteStore {
         order_id: &str,
         rev: i64,
     ) -> Result<Option<SplitReceiptRow>> {
-        let receipts = self.read.order_splits(conn, order_id).await?;
-        Ok(receipts.into_iter().find(|r| r.rev == rev))
+        let row = sqlx::query(
+            "SELECT order_id, rev, identity, status, asks, issue_id, identifier, child_id, updated \
+             FROM order_splits WHERE order_id = ? AND rev = ?",
+        )
+        .bind(order_id)
+        .bind(rev)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        row.map(|r| {
+            let id_raw: &str = r.try_get("identity").map_err(db_err)?;
+            let identity: Value = serde_json::from_str(id_raw)
+                .map_err(|e| OrderUpError::InvalidData(format!("order_splits.identity: {e}")))?;
+            Ok(SplitReceiptRow {
+                order_id: r.try_get("order_id").map_err(db_err)?,
+                rev: r.try_get("rev").map_err(db_err)?,
+                identity,
+                status: r.try_get("status").map_err(db_err)?,
+                asks: r.try_get("asks").map_err(db_err)?,
+                issue_id: r.try_get("issue_id").map_err(db_err)?,
+                identifier: r.try_get("identifier").map_err(db_err)?,
+                child_id: r.try_get("child_id").map_err(db_err)?,
+                updated: r.try_get("updated").map_err(db_err)?,
+            })
+        })
+        .transpose()
     }
 }
 

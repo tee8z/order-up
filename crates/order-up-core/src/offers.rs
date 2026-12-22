@@ -300,12 +300,12 @@ pub fn propose_version(
     }
 }
 
-fn gaps(
-    route: &[RouteEntry],
+fn gaps<'a>(
+    route: &'a [RouteEntry],
     status: &HashMap<String, StationStatus>,
-    initial_available: &HashSet<String>,
-) -> Vec<(String, String, String)> {
-    let mut available = initial_available.clone();
+    initial_available: &HashSet<&'a str>,
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    let mut available: HashSet<&'a str> = initial_available.clone();
     let mut out = Vec::new();
     for entry in route {
         let state = status
@@ -315,18 +315,22 @@ fn gaps(
         match state {
             StationStatus::Done => {
                 for p in &entry.station.produces {
-                    available.insert(p.clone());
+                    available.insert(p.as_str());
                 }
             }
             StationStatus::Skipped => {}
             StationStatus::Pending | StationStatus::Active | StationStatus::Stopped => {
                 for need in &entry.station.needs {
-                    if !available.contains(need) {
-                        out.push((entry.key.clone(), entry.station.name.clone(), need.clone()));
+                    if !available.contains(need.as_str()) {
+                        out.push((
+                            entry.key.as_str(),
+                            entry.station.name.as_str(),
+                            need.as_str(),
+                        ));
                     }
                 }
                 for p in &entry.station.produces {
-                    available.insert(p.clone());
+                    available.insert(p.as_str());
                 }
             }
         }
@@ -344,17 +348,17 @@ pub fn check_flow(
     after_inputs: &[String],
     held: &HashSet<String>,
 ) -> Result<()> {
-    let mut avail_before = held.clone();
-    avail_before.extend(before_inputs.iter().cloned());
-    let known: HashSet<(String, String)> = gaps(before, before_status, &avail_before)
+    let mut avail_before: HashSet<&str> = held.iter().map(String::as_str).collect();
+    avail_before.extend(before_inputs.iter().map(String::as_str));
+    let known: HashSet<(&str, &str)> = gaps(before, before_status, &avail_before)
         .into_iter()
         .map(|(k, _, need)| (k, need))
         .collect();
 
-    let mut avail_after = held.clone();
-    avail_after.extend(after_inputs.iter().cloned());
+    let mut avail_after: HashSet<&str> = held.iter().map(String::as_str).collect();
+    avail_after.extend(after_inputs.iter().map(String::as_str));
     for (key, name, need) in gaps(after, after_status, &avail_after) {
-        if !known.contains(&(key, need.clone())) {
+        if !known.contains(&(key, need)) {
             return Err(OrderUpError::InvalidInput(format!(
                 "{name} needs {need}, which no station before it would produce after this change. \
                  Nothing was changed."
@@ -420,9 +424,7 @@ pub fn describe_open_offer(input: DescribeOfferInput<'_>) -> Option<DescribedOff
         after.insert(k.clone(), *v);
     }
 
-    let mut combined_route = route.to_vec();
-    combined_route.extend(plan.route.iter().cloned());
-    let held = crate::stations::held_outputs(earlier_facts, &combined_route);
+    let held = crate::stations::held_outputs_iter(earlier_facts, route.iter().chain(&plan.route));
     let blocked = check_flow(
         route,
         &plan.route,

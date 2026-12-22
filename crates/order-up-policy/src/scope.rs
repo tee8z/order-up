@@ -5,7 +5,8 @@
 //! and per-stage / per-phase `paths`, `always_on`, and `only_tiers` filters
 //! fail-closed without external scripts or executing untrusted repo code.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -140,49 +141,55 @@ impl CargoWorkspaceGraph {
 
     /// Computes `seeds` plus all transitive reverse dependents (cycle-safe BFS).
     pub fn transitive_rdeps(&self, seeds: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
         for seed in seeds {
-            if self.packages.contains_key(seed) && visited.insert(seed.clone()) {
-                queue.push_back(seed.clone());
+            if let Some(pkg) = self.packages.get(seed) {
+                let name = pkg.name.as_str();
+                if visited.insert(name) {
+                    queue.push_back(name);
+                }
             }
         }
         while let Some(curr) = queue.pop_front() {
-            if let Some(dependents) = self.reverse_deps.get(&curr) {
+            if let Some(dependents) = self.reverse_deps.get(curr) {
                 for dep in dependents {
-                    if visited.insert(dep.clone()) {
-                        queue.push_back(dep.clone());
+                    let name = dep.as_str();
+                    if visited.insert(name) {
+                        queue.push_back(name);
                     }
                 }
             }
         }
-        visited
+        visited.into_iter().map(str::to_owned).collect()
     }
 
     /// Computes all strict transitive non-dev workspace dependencies of `seeds`
     /// (excluding a seed itself unless another seed depends on it).
     pub fn transitive_normal_deps(&self, seeds: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut deps: BTreeSet<String> = BTreeSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut deps: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
         for seed in seeds {
             if let Some(pkg) = self.packages.get(seed) {
                 for dep in &pkg.normal_workspace_deps {
-                    if self.packages.contains_key(dep) && deps.insert(dep.clone()) {
-                        queue.push_back(dep.clone());
+                    let name = dep.as_str();
+                    if self.packages.contains_key(name) && deps.insert(name) {
+                        queue.push_back(name);
                     }
                 }
             }
         }
         while let Some(curr) = queue.pop_front() {
-            if let Some(pkg) = self.packages.get(&curr) {
+            if let Some(pkg) = self.packages.get(curr) {
                 for dep in &pkg.normal_workspace_deps {
-                    if self.packages.contains_key(dep) && deps.insert(dep.clone()) {
-                        queue.push_back(dep.clone());
+                    let name = dep.as_str();
+                    if self.packages.contains_key(name) && deps.insert(name) {
+                        queue.push_back(name);
                     }
                 }
             }
         }
-        deps
+        deps.into_iter().map(str::to_owned).collect()
     }
 
     /// Workspace library crates depended on ONLY via `[dev-dependencies]` (including transitive
@@ -255,7 +262,8 @@ struct WorkspaceDepRef {
 pub fn resolve_cargo_workspace(repo_root: &Path) -> Result<CargoWorkspaceGraph> {
     let canon_root = std::fs::canonicalize(repo_root)
         .map_err(|err| anyhow!("canonicalize repo root {}: {err}", repo_root.display()))?;
-    let root_manifest = read_contained_toml(&canon_root, Path::new("Cargo.toml"))?;
+    let root_canon = resolve_contained_manifest_path(&canon_root, Path::new("Cargo.toml"))?;
+    let root_manifest = read_contained_toml_at(&root_canon, Path::new("Cargo.toml"))?;
 
     let root_tbl = root_manifest
         .as_table()
@@ -356,6 +364,7 @@ pub fn resolve_cargo_workspace(repo_root: &Path) -> Result<CargoWorkspaceGraph> 
     // matching Cargo's workspace member discovery rules and failing closed on
     // symlink escapes, oversized manifests, or malformed TOML.
     let mut parsed_manifests: BTreeMap<String, toml::Value> = BTreeMap::new();
+    let mut manifest_cache: HashMap<PathBuf, toml::Value> = HashMap::new();
     let mut pending: VecDeque<String> = member_dirs.iter().cloned().collect();
     while let Some(rel_dir) = pending.pop_front() {
         if parsed_manifests.contains_key(&rel_dir) {
@@ -373,7 +382,14 @@ pub fn resolve_cargo_workspace(repo_root: &Path) -> Result<CargoWorkspaceGraph> 
         let doc = if rel_dir.is_empty() {
             root_manifest.clone()
         } else {
-            read_contained_toml(&canon_root, &manifest_rel)?
+            let canon_manifest = resolve_contained_manifest_path(&canon_root, &manifest_rel)?;
+            if canon_manifest == root_canon {
+                root_manifest.clone()
+            } else if let Some(cached) = manifest_cache.remove(&canon_manifest) {
+                cached
+            } else {
+                read_contained_toml_at(&canon_manifest, &manifest_rel)?
+            }
         };
         for (dep_key, dep_spec) in iter_manifest_dependencies(&doc) {
             let Some(tbl) = dep_spec.as_table() else {
@@ -414,7 +430,19 @@ pub fn resolve_cargo_workspace(repo_root: &Path) -> Result<CargoWorkspaceGraph> 
                 }
                 Ok(_) => {}
             }
-            let sub_doc = read_contained_toml(&canon_root, &candidate_manifest)?;
+            let candidate_canon =
+                resolve_contained_manifest_path(&canon_root, &candidate_manifest)?;
+            let sub_doc = if candidate_canon == root_canon {
+                &root_manifest
+            } else {
+                match manifest_cache.entry(candidate_canon) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let parsed = read_contained_toml_at(entry.key(), &candidate_manifest)?;
+                        entry.insert(parsed)
+                    }
+                }
+            };
             let has_pkg = sub_doc
                 .get("package")
                 .and_then(toml::Value::as_table)
@@ -627,7 +655,7 @@ fn collect_root_target_paths(root_manifest: &toml::Value) -> BTreeSet<String> {
     paths
 }
 
-fn read_contained_toml(canon_root: &Path, rel_file: &Path) -> Result<toml::Value> {
+fn resolve_contained_manifest_path(canon_root: &Path, rel_file: &Path) -> Result<PathBuf> {
     let joined = canon_root.join(rel_file);
     let canon = std::fs::canonicalize(&joined)
         .map_err(|err| anyhow!("cannot read {}: {err}", rel_file.display()))?;
@@ -636,13 +664,17 @@ fn read_contained_toml(canon_root: &Path, rel_file: &Path) -> Result<toml::Value
         "Cargo manifest `{}` escapes repository root",
         rel_file.display()
     );
-    let meta = std::fs::metadata(&canon)?;
+    Ok(canon)
+}
+
+fn read_contained_toml_at(canon: &Path, rel_file: &Path) -> Result<toml::Value> {
+    let meta = std::fs::metadata(canon)?;
     ensure!(
         meta.is_file() && meta.len() as usize <= MAX_WORKSPACE_MANIFEST_BYTES,
         "Cargo manifest `{}` must be a regular file under 1 MiB",
         rel_file.display()
     );
-    let raw = std::fs::read_to_string(&canon)?;
+    let raw = std::fs::read_to_string(canon)?;
     toml::from_str(&raw).map_err(|err| {
         anyhow!(
             "failed to parse Cargo manifest `{}`: {err}",
@@ -960,13 +992,8 @@ impl ResolvedScope {
         } else {
             self.crap_scope
         };
-        let scope_json = if crap_scope_opt != self.crap_scope {
-            let mut escalated_view = self.clone();
-            escalated_view.crap_scope = crap_scope_opt;
-            serialize_bounded_json(&escalated_view, MAX_ENV_SCOPE_JSON_BYTES)
-        } else {
-            serialize_bounded_json(self, MAX_ENV_SCOPE_JSON_BYTES)
-        };
+        let scope_json =
+            serialize_bounded_json_with_crap(self, crap_scope_opt, MAX_ENV_SCOPE_JSON_BYTES);
 
         let mut env = BTreeMap::new();
         env.insert(ENV_SCOPE_JSON.to_owned(), scope_json);
@@ -1002,61 +1029,118 @@ impl ResolvedScope {
     }
 }
 
-fn serialize_trimmed_with_truncated(scope: &ResolvedScope) -> Option<String> {
-    let mut val = serde_json::to_value(scope).ok()?;
-    val.as_object_mut()?
-        .insert("truncated".to_owned(), Value::Bool(true));
-    serde_json::to_string(&val).ok()
+fn is_empty_str_map(m: &&BTreeMap<String, String>) -> bool {
+    m.is_empty()
+}
+
+#[derive(Serialize)]
+struct TruncatedScope<'a> {
+    tier: &'a str,
+    escalated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escalation_reason: Option<&'a str>,
+    ignored_only: bool,
+    changed_files: &'a [String],
+    direct_packages: &'a [String],
+    rdep_packages: &'a [String],
+    affected_packages: &'a [String],
+    virtual_scopes: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nextest_filter: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crap_scope: Option<CrapScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dead_dependency_items: Option<DeadDependencyItemsMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dead_dependency_items_scheduled: Option<DeadDependencyItemsMode>,
+    selected_stages: &'a [String],
+    skipped_stages: &'a [String],
+    selected_phases: &'a [String],
+    skipped_phases: &'a [String],
+    #[serde(skip_serializing_if = "is_empty_str_map")]
+    skip_reasons: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 fn serialize_bounded_json(scope: &ResolvedScope, max_bytes: usize) -> String {
-    if let Ok(full) = serde_json::to_string(scope) {
+    serialize_bounded_json_with_crap(scope, scope.crap_scope, max_bytes)
+}
+
+fn serialize_bounded_json_with_crap(
+    scope: &ResolvedScope,
+    crap_scope: Option<CrapScope>,
+    max_bytes: usize,
+) -> String {
+    let empty_reasons = BTreeMap::new();
+    let mut view = TruncatedScope {
+        tier: &scope.tier,
+        escalated: scope.escalated,
+        escalation_reason: scope.escalation_reason.as_deref(),
+        ignored_only: scope.ignored_only,
+        changed_files: &scope.changed_files,
+        direct_packages: &scope.direct_packages,
+        rdep_packages: &scope.rdep_packages,
+        affected_packages: &scope.affected_packages,
+        virtual_scopes: &scope.virtual_scopes,
+        nextest_filter: scope.nextest_filter.as_deref(),
+        crap_scope,
+        dead_dependency_items: scope.dead_dependency_items,
+        dead_dependency_items_scheduled: scope.dead_dependency_items_scheduled,
+        selected_stages: &scope.selected_stages,
+        skipped_stages: &scope.skipped_stages,
+        selected_phases: &scope.selected_phases,
+        skipped_phases: &scope.skipped_phases,
+        skip_reasons: &scope.skip_reasons,
+        truncated: false,
+    };
+    if let Ok(full) = serde_json::to_string(&view) {
         if full.len() <= max_bytes {
             return full;
         }
     }
-    let mut trimmed = scope.clone();
+    view.truncated = true;
     // 1. Shrink changed_files first (largest dynamic field) while keeping deterministic prefix.
-    while !trimmed.changed_files.is_empty() {
-        let half = trimmed.changed_files.len() / 2;
-        trimmed.changed_files.truncate(half);
-        if let Some(s) = serialize_trimmed_with_truncated(&trimmed) {
+    while !view.changed_files.is_empty() {
+        let half = view.changed_files.len() / 2;
+        view.changed_files = &view.changed_files[..half];
+        if let Ok(s) = serde_json::to_string(&view) {
             if s.len() <= max_bytes {
                 return s;
             }
         }
     }
     // 2. Drop skip_reasons.
-    if !trimmed.skip_reasons.is_empty() {
-        trimmed.skip_reasons.clear();
-        if let Some(s) = serialize_trimmed_with_truncated(&trimmed) {
+    if !view.skip_reasons.is_empty() {
+        view.skip_reasons = &empty_reasons;
+        if let Ok(s) = serde_json::to_string(&view) {
             if s.len() <= max_bytes {
                 return s;
             }
         }
     }
     // 3. Drop nextest_filter.
-    if trimmed.nextest_filter.is_some() {
-        trimmed.nextest_filter = None;
-        if let Some(s) = serialize_trimmed_with_truncated(&trimmed) {
+    if view.nextest_filter.is_some() {
+        view.nextest_filter = None;
+        if let Ok(s) = serde_json::to_string(&view) {
             if s.len() <= max_bytes {
                 return s;
             }
         }
     }
     // 4. Drop package lists progressively (direct/rdep first, then affected_packages).
-    if !trimmed.direct_packages.is_empty() || !trimmed.rdep_packages.is_empty() {
-        trimmed.direct_packages.clear();
-        trimmed.rdep_packages.clear();
-        if let Some(s) = serialize_trimmed_with_truncated(&trimmed) {
+    if !view.direct_packages.is_empty() || !view.rdep_packages.is_empty() {
+        view.direct_packages = &[];
+        view.rdep_packages = &[];
+        if let Ok(s) = serde_json::to_string(&view) {
             if s.len() <= max_bytes {
                 return s;
             }
         }
     }
-    if !trimmed.affected_packages.is_empty() {
-        trimmed.affected_packages.clear();
-        if let Some(s) = serialize_trimmed_with_truncated(&trimmed) {
+    if !view.affected_packages.is_empty() {
+        view.affected_packages = &[];
+        if let Ok(s) = serde_json::to_string(&view) {
             if s.len() <= max_bytes {
                 return s;
             }
@@ -2133,18 +2217,26 @@ fn target_stage_and_phase_defs<'a>(
     }
 }
 
+fn value_str_iter<'a>(obj: &'a Value, field: &str) -> impl Iterator<Item = &'a str> {
+    obj.get(field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flat_map(|arr| arr.iter().filter_map(Value::as_str))
+}
+
 fn matches_stage_or_phase_globs(def: &Value, path: &str) -> bool {
-    let paths = value_string_list(def, "paths");
-    let always_on = value_string_list(def, "always_on");
-    if paths.is_empty() && always_on.is_empty() {
-        return true;
+    let mut any_rule = false;
+    for pat in value_str_iter(def, "paths").chain(value_str_iter(def, "always_on")) {
+        any_rule = true;
+        if glob_match(pat, path) {
+            return true;
+        }
     }
-    matches_any_glob(&paths, path) || matches_any_glob(&always_on, path)
+    !any_rule
 }
 
 fn matches_stage_or_phase_always_on(def: &Value, path: &str) -> bool {
-    let always_on = value_string_list(def, "always_on");
-    !always_on.is_empty() && matches_any_glob(&always_on, path)
+    value_str_iter(def, "always_on").any(|pat| glob_match(pat, path))
 }
 
 /// Checks whether two non-escalated `ResolvedScope`s are strictly disjoint for a single
@@ -3482,7 +3574,12 @@ argv = ["cargo", "test"]
             receipt.len(),
             MAX_RECEIPT_SCOPE_JSON_BYTES
         );
-        let _: Value = serde_json::from_str(&receipt).expect("valid receipt JSON");
+        let receipt_val: Value = serde_json::from_str(&receipt).expect("valid receipt JSON");
+        assert_eq!(receipt_val["truncated"], true);
+        assert_eq!(
+            serialize_bounded_json(&scope, usize::MAX),
+            serde_json::to_string(&scope).expect("serialize ResolvedScope")
+        );
 
         let env = scope.to_env_vars();
         let env_json = env.get(ENV_SCOPE_JSON).unwrap();

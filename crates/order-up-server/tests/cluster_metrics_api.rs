@@ -12,7 +12,7 @@ use order_up_db::controller_events::{
 };
 use order_up_db::OrderUpWriteDb;
 use order_up_server::router::metrics_router;
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use sole_writer::Writer;
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -41,7 +41,7 @@ async fn open_remote_metrics_app(
         paseo_cgroup: None,
     });
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db.clone()),
         controller: None,
@@ -61,7 +61,7 @@ async fn open_remote_metrics_app(
         fleet: None,
         fixed_now: Some(now),
         metrics,
-    };
+    });
 
     (metrics_router(state), write_db, writer)
 }

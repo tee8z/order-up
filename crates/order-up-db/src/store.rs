@@ -138,6 +138,19 @@ impl OrderUpReadStore {
         Ok(Some(val))
     }
 
+    pub async fn setting_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        conn: &mut SqliteConnection,
+        key: &order_up_core::settings::SettingKey<T>,
+    ) -> Result<Option<T>> {
+        let Some(raw) = self.setting_raw(conn, key.as_str()).await? else {
+            return Ok(None);
+        };
+        let val = serde_json::from_str(&raw)
+            .map_err(|e| data_err(&format!("settings[{}]", key.as_str()), e))?;
+        Ok(Some(val))
+    }
+
     // --- Work orders ---
 
     pub async fn list_orders(
@@ -564,34 +577,38 @@ impl OrderUpReadStore {
         conn: &mut SqliteConnection,
     ) -> Result<Vec<KindChoice>> {
         let rows = sqlx::query(
-            "SELECT kind, version, definition FROM kind_versions ORDER BY kind, version",
+            "SELECT kv.kind, kv.version, kv.definition \
+             FROM kind_versions kv \
+             INNER JOIN ( \
+                 SELECT kind, MAX(version) AS max_version \
+                 FROM kind_versions \
+                 GROUP BY kind \
+             ) latest ON latest.kind = kv.kind AND latest.max_version = kv.version \
+             ORDER BY kv.kind",
         )
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
-        let mut newest: BTreeMap<String, KindChoice> = BTreeMap::new();
+        let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let kind: String = r.try_get("kind").map_err(db_err)?;
             let version: i64 = r.try_get("version").map_err(db_err)?;
-            let raw: String = r.try_get("definition").map_err(db_err)?;
+            let raw: &str = r.try_get("definition").map_err(db_err)?;
             let parsed: Value =
-                serde_json::from_str(&raw).map_err(|e| data_err("kind_versions.definition", e))?;
+                serde_json::from_str(raw).map_err(|e| data_err("kind_versions.definition", e))?;
             let name = parsed
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&kind)
                 .to_owned();
-            newest.insert(
-                kind.clone(),
-                KindChoice {
-                    kind,
-                    name,
-                    version,
-                },
-            );
+            out.push(KindChoice {
+                kind,
+                name,
+                version,
+            });
         }
-        Ok(newest.into_values().collect())
+        Ok(out)
     }
 
     pub async fn all_newest_kinds(
@@ -599,18 +616,24 @@ impl OrderUpReadStore {
         conn: &mut SqliteConnection,
     ) -> Result<HashMap<String, KindDefinition>> {
         let rows = sqlx::query(
-            "SELECT kind, version, definition FROM kind_versions ORDER BY kind, version",
+            "SELECT kv.kind, kv.version, kv.definition \
+             FROM kind_versions kv \
+             INNER JOIN ( \
+                 SELECT kind, MAX(version) AS max_version \
+                 FROM kind_versions \
+                 GROUP BY kind \
+             ) latest ON latest.kind = kv.kind AND latest.max_version = kv.version",
         )
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
-        let mut out = HashMap::new();
+        let mut out = HashMap::with_capacity(rows.len());
         for r in rows {
             let kind: String = r.try_get("kind").map_err(db_err)?;
             let version: i64 = r.try_get("version").map_err(db_err)?;
-            let raw: String = r.try_get("definition").map_err(db_err)?;
+            let raw: &str = r.try_get("definition").map_err(db_err)?;
             let mut def: KindDefinition =
-                serde_json::from_str(&raw).map_err(|e| data_err("kind_versions.definition", e))?;
+                serde_json::from_str(raw).map_err(|e| data_err("kind_versions.definition", e))?;
             def.version = version;
             out.insert(kind, def);
         }
@@ -989,12 +1012,19 @@ impl OrderUpReadStore {
         &self,
         conn: &mut SqliteConnection,
     ) -> Result<HashMap<(String, i64), LatestEvent>> {
-        let rows =
-            sqlx::query("SELECT run_id, attempt, stage, stamp FROM delivery_events ORDER BY id")
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(db_err)?;
-        let mut out = HashMap::new();
+        let rows = sqlx::query(
+            "SELECT de.run_id, de.attempt, de.stage, de.stamp \
+             FROM delivery_events de \
+             INNER JOIN ( \
+                 SELECT run_id, attempt, MAX(id) AS max_id \
+                 FROM delivery_events \
+                 GROUP BY run_id, attempt \
+             ) latest ON latest.max_id = de.id",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let mut out = HashMap::with_capacity(rows.len());
         for r in rows {
             let run_id: String = r.try_get("run_id").map_err(db_err)?;
             let attempt: i64 = r.try_get("attempt").map_err(db_err)?;
@@ -1050,24 +1080,25 @@ impl OrderUpReadStore {
         run_id: &str,
         attempt: i64,
     ) -> Result<Option<VerifierVerdict>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+        let rows = sqlx::query(
             "SELECT result FROM verifier_results \
-             WHERE run_id = ? AND attempt = ? ORDER BY generation",
+             WHERE run_id = ? AND attempt = ? \
+               AND json_valid(result) \
+               AND json_extract(result, '$.phase') = 'verification' \
+             ORDER BY generation DESC",
         )
         .bind(run_id)
         .bind(attempt)
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
-        let mut latest = None;
-        for (raw,) in rows {
-            if let Ok(parsed) = serde_json::from_str::<VerifierVerdict>(&raw) {
-                if parsed.phase == "verification" {
-                    latest = Some(parsed);
-                }
+        for row in rows {
+            let raw: &str = row.try_get(0).map_err(db_err)?;
+            if let Ok(parsed) = serde_json::from_str::<VerifierVerdict>(raw) {
+                return Ok(Some(parsed));
             }
         }
-        Ok(latest)
+        Ok(None)
     }
 
     pub async fn all_verifier_verdicts(
@@ -1078,23 +1109,37 @@ impl OrderUpReadStore {
         HashMap<(String, i64), VerifierVerdict>,
     )> {
         let rows = sqlx::query(
-            "SELECT run_id, attempt, result FROM verifier_results \
-             ORDER BY run_id, attempt, generation",
+            "SELECT run_id, attempt, result, json_extract(result, '$.phase') AS phase \
+             FROM verifier_results \
+             WHERE json_valid(result) \
+               AND json_extract(result, '$.phase') IN ('verification', 'extended') \
+             ORDER BY run_id, attempt, generation DESC",
         )
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
         let mut latest = HashMap::new();
         let mut extended = HashMap::new();
-        for r in rows {
-            let run_id: String = r.try_get("run_id").map_err(db_err)?;
+        let mut seen_verif: HashSet<(&str, i64)> = HashSet::new();
+        let mut seen_ext: HashSet<(&str, i64)> = HashSet::new();
+        for r in &rows {
+            let run_id: &str = r.try_get("run_id").map_err(db_err)?;
             let attempt: i64 = r.try_get("attempt").map_err(db_err)?;
-            let raw: String = r.try_get("result").map_err(db_err)?;
-            if let Ok(parsed) = serde_json::from_str::<VerifierVerdict>(&raw) {
-                if parsed.phase == "extended" {
-                    extended.insert((run_id, attempt), parsed);
-                } else if parsed.phase == "verification" {
-                    latest.insert((run_id, attempt), parsed);
+            let phase: &str = r.try_get("phase").map_err(db_err)?;
+            // Skip older generations once the newest valid verdict for this phase
+            // has already been parsed, while still falling back if a newer row fails
+            // deserialization.
+            if (phase == "verification" && seen_verif.contains(&(run_id, attempt)))
+                || (phase == "extended" && seen_ext.contains(&(run_id, attempt)))
+            {
+                continue;
+            }
+            let raw: &str = r.try_get("result").map_err(db_err)?;
+            if let Ok(parsed) = serde_json::from_str::<VerifierVerdict>(raw) {
+                if parsed.phase == "extended" && seen_ext.insert((run_id, attempt)) {
+                    extended.insert((run_id.to_owned(), attempt), parsed);
+                } else if parsed.phase == "verification" && seen_verif.insert((run_id, attempt)) {
+                    latest.insert((run_id.to_owned(), attempt), parsed);
                 }
             }
         }
@@ -1772,13 +1817,17 @@ impl OrderUpReadStore {
         .collect();
 
         let execution_hold = self
-            .setting_raw(conn, "execution_hold")
+            .setting_raw(conn, order_up_core::settings::EXECUTION_HOLD.as_str())
             .await?
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            .and_then(|raw| {
+                serde_json::from_str::<order_up_core::settings::ExecutionHoldSetting>(&raw).ok()
+            });
         let paseo_release = self
-            .setting_raw(conn, "paseo_release")
+            .setting_raw(conn, order_up_core::settings::PASEO_RELEASE.as_str())
             .await?
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            .and_then(|raw| {
+                serde_json::from_str::<order_up_core::settings::PaseoReleaseSetting>(&raw).ok()
+            });
         let worktree_hygiene = self
             .setting_raw(conn, "worktree_hygiene_state")
             .await?
@@ -3132,8 +3181,8 @@ pub struct MetricsSnapshotData {
     pub published_pr_times: Vec<MetricsPublishedPrRow>,
     pub rounds: Vec<MetricsRoundRow>,
     pub first_quick_seconds: Vec<(String, f64)>,
-    pub execution_hold: Option<Value>,
-    pub paseo_release: Option<Value>,
+    pub execution_hold: Option<order_up_core::settings::ExecutionHoldSetting>,
+    pub paseo_release: Option<order_up_core::settings::PaseoReleaseSetting>,
     pub worktree_hygiene: Option<Value>,
     pub nightly_sweep: Option<Value>,
     pub work_lessons: Vec<MetricsWorkLessonRow>,

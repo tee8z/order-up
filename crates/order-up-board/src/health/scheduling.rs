@@ -1,5 +1,7 @@
 //! Queue estimates and recorded scheduling outcomes for the Health page.
-use super::{percentile, round1, Admission, GENERIC_OLDER_WAIT, MAX_GATES};
+use super::{
+    percentile_sorted, prepare_percentiles, round1, Admission, GENERIC_OLDER_WAIT, MAX_GATES,
+};
 use crate::board::{SHARED_MAX_GB, SHARED_MAX_JOBS};
 use crate::source::{Ledger, Record};
 use serde::Serialize;
@@ -180,19 +182,22 @@ pub(super) fn report(
             out.within_p90 += usize::from(run <= late as f64);
         }
     }
-    out.median_error_minutes = percentile(&errors, 0.5);
+    prepare_percentiles(&mut errors);
+    out.median_error_minutes = percentile_sorted(&errors, 0.5);
     out.head_wait_minutes = round1(out.head_wait_minutes);
-    for ((project, class), g) in groups {
+    for ((project, class), mut g) in groups {
         let n = g.peaks.len();
         if g.waits.is_empty() && g.advice.is_none() {
             continue;
         }
+        let gates = g.waits.len();
+        prepare_percentiles(&mut g.waits);
         out.groups.push(QueueGroup {
             project: project.into(),
             class: class.into(),
-            gates: g.waits.len(),
-            wait_p50: percentile(&g.waits, 0.5),
-            wait_p95: percentile(&g.waits, 0.95),
+            gates,
+            wait_p50: percentile_sorted(&g.waits, 0.5),
+            wait_p95: percentile_sorted(&g.waits, 0.95),
             mean_request_gib: (n > 0).then(|| g.peaks.iter().map(|v| v.0).sum::<f64>() / n as f64),
             mean_peak_gib: (n > 0).then(|| g.peaks.iter().map(|v| v.1).sum::<f64>() / n as f64),
             peak_samples: n,

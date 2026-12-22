@@ -532,7 +532,7 @@ pub fn is_protected_path(p: &str) -> bool {
             if let Some(dir) = rule.strip_suffix('/') {
                 p == dir || p.starts_with(rule)
             } else {
-                p == *rule || p.starts_with(&format!("{rule}/"))
+                p == *rule || p.strip_prefix(*rule).is_some_and(|r| r.starts_with('/'))
             }
         })
 }

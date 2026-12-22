@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use order_up_server::replication::{
-    check_once, ReplicationCell, ReplicationConfig, ReplicationState,
+    ReplicationCell, ReplicationConfig, ReplicationState, ReplicationTracker,
 };
 use sqlx::sqlite::SqliteJournalMode;
 
@@ -125,10 +125,14 @@ impl Source {
     }
 
     /// Polls until a flushed position is covered by the replica.
-    async fn confirm(&self, cell: &ReplicationCell) -> (i64, u64) {
+    async fn confirm(
+        &self,
+        tracker: &mut ReplicationTracker,
+        cell: &ReplicationCell,
+    ) -> (i64, u64) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            check_once(&self.config, cell).await;
+            tracker.check_once(&self.config, cell).await;
             let status = cell
                 .snapshot(time::OffsetDateTime::now_utc().unix_timestamp())
                 .unwrap();
@@ -215,11 +219,12 @@ async fn drill_restores_two_sources_from_distinct_prefixes() {
 
     for source in [&a, &b] {
         let cell = ReplicationCell::default();
-        let (first_success, txid) = source.confirm(&cell).await;
+        let mut tracker = ReplicationTracker::default();
+        let (first_success, txid) = source.confirm(&mut tracker, &cell).await;
         // Idle: nothing new to replicate, so the check stays healthy and its
         // success time advances instead of aging into "stale".
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        check_once(&source.config, &cell).await;
+        tracker.check_once(&source.config, &cell).await;
         let idle = cell
             .snapshot(time::OffsetDateTime::now_utc().unix_timestamp())
             .unwrap();
@@ -243,7 +248,8 @@ async fn drill_restores_two_sources_from_distinct_prefixes() {
     // racing the daemon's sync timer. The real prefix must still advance.
     let a_url = a.url();
     let cell = ReplicationCell::default();
-    let (last_success, before) = a.confirm(&cell).await;
+    let mut tracker = ReplicationTracker::default();
+    let (last_success, before) = a.confirm(&mut tracker, &cell).await;
     let frozen = root.path().join("frozen");
     for (path, bytes) in objects(&a.prefix) {
         let copy = frozen.join(path.strip_prefix(&a.prefix).unwrap());
@@ -262,13 +268,13 @@ async fn drill_restores_two_sources_from_distinct_prefixes() {
         .execute(&mut a.conn)
         .await
         .unwrap();
-    check_once(&stalled, &cell).await;
+    tracker.check_once(&stalled, &cell).await;
     let lag = cell.snapshot(last_success + 901).unwrap();
     assert_eq!(lag.state, ReplicationState::Lagging, "{lag:?}");
     assert_eq!(lag.last_success_at, Some(last_success));
     assert_eq!(lag.replicated_txid, Some(before));
     assert!(lag.observed_txid.is_some_and(|txid| txid > before));
-    assert!(a.confirm(&cell).await.1 > before);
+    assert!(a.confirm(&mut tracker, &cell).await.1 > before);
     // A final write goes through the shutdown sync without another health check.
     sqlx::query("INSERT INTO runs VALUES (?)")
         .bind("dev-a-run-7")

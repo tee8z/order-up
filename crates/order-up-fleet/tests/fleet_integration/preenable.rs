@@ -128,7 +128,7 @@ async fn unauthenticated_callers_reach_neither_the_warehouse_nor_a_stream_slot()
     let tmp = tempfile::tempdir().unwrap();
     let fx = fixture(tmp.path(), "work", None).await;
     let queries = warehouse_calls(&fx.engine);
-    let slots = fx.state.sse_permits.available_permits();
+    let slots = fx.state.available_sse_slots();
     let rejected = fx
         .engine
         .metrics
@@ -159,7 +159,7 @@ async fn unauthenticated_callers_reach_neither_the_warehouse_nor_a_stream_slot()
         assert_eq!(code, StatusCode::UNAUTHORIZED);
     }
     assert_eq!(warehouse_calls(&fx.engine), queries);
-    assert_eq!(fx.state.sse_permits.available_permits(), slots);
+    assert_eq!(fx.state.available_sse_slots(), slots);
     assert_eq!(
         fx.engine
             .metrics

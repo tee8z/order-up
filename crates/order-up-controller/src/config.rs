@@ -1673,6 +1673,8 @@ pub struct AgentPreferences {
     pub models: BTreeMap<String, String>,
     #[serde(default)]
     pub review_models: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// Selected coding or review actor.
@@ -1767,9 +1769,19 @@ impl AgentPolicy {
     /// migrating legacy bare names (`claude` -> `kitchen-claude`) and appending newly
     /// enrolled providers (`kitchen-antigravity`, `kitchen-openrouter`, `kitchen-gemini`, ...).
     pub fn effective_preferences(&self, stored: Option<&Value>) -> AgentPreferences {
-        let raw: AgentPreferences = stored
+        let raw: order_up_core::settings::StoredAgentPreferences = stored
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        self.effective_preferences_typed(Some(&raw))
+    }
+
+    /// Project typed stored agent preferences onto the current reviewed provider policy.
+    pub fn effective_preferences_typed(
+        &self,
+        stored: Option<&order_up_core::settings::StoredAgentPreferences>,
+    ) -> AgentPreferences {
+        let default_stored = order_up_core::settings::StoredAgentPreferences::default();
+        let raw = stored.unwrap_or(&default_stored);
         let policy_order = self.ordered_providers();
         let enrolled = self.enrolled_providers();
 
@@ -1836,6 +1848,7 @@ impl AgentPolicy {
             disabled,
             models,
             review_models,
+            extra: raw.extra.clone(),
         }
     }
 
@@ -3567,5 +3580,63 @@ mod review_pairing_tests {
         let (first, second) = plan(&policy, &only);
         assert_eq!(first.1, ReviewIndependence::FreshSession);
         assert_eq!(Some(first), second);
+    }
+
+    #[test]
+    fn effective_preferences_handles_legacy_null_fields_and_preserves_unknown_extra_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agents.toml");
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+enrolled = ["kitchen-codex", "kitchen-claude"]
+[defaults]
+coder = ["kitchen-codex", "kitchen-claude"]
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.2-sol"]
+[providers.kitchen-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-sonnet-5"]
+"#,
+        )
+        .unwrap();
+        let policy = AgentPolicy::load_from_path(&path).expect("policy");
+
+        // Legacy malformed `{"order": null}` falls back to policy defaults without failing.
+        let legacy_val = serde_json::json!({
+            "revision": 4,
+            "order": null,
+            "disabled": null,
+            "future_ext": {"flag": true}
+        });
+        let stored: order_up_core::settings::StoredAgentPreferences =
+            serde_json::from_value(legacy_val.clone()).expect("resilient decode");
+        let mut prefs = policy.effective_preferences_typed(Some(&stored));
+        assert_eq!(prefs.revision, 4);
+        assert_eq!(
+            prefs.order,
+            vec!["kitchen-codex".to_owned(), "kitchen-claude".to_owned()]
+        );
+        assert_eq!(
+            prefs.extra.get("future_ext"),
+            Some(&serde_json::json!({"flag": true}))
+        );
+
+        // Read-modify-write round-trip (as in controller.rs) preserves unknown `extra` fields.
+        prefs.order.reverse();
+        prefs = policy
+            .effective_preferences(Some(&serde_json::to_value(&prefs).unwrap_or(Value::Null)));
+        prefs.revision += 1;
+        let persisted = serde_json::to_value(&prefs).expect("serialize");
+        assert_eq!(persisted["revision"], 5);
+        assert_eq!(
+            persisted["order"],
+            serde_json::json!(["kitchen-claude", "kitchen-codex"])
+        );
+        assert_eq!(persisted["future_ext"], serde_json::json!({"flag": true}));
     }
 }

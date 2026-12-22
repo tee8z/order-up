@@ -7,6 +7,7 @@ pub mod components;
 
 use axum::http::HeaderMap;
 use maud::{html, Markup, DOCTYPE};
+use sha2::{Digest, Sha256};
 
 /// Pinned htmx 4.0.0 release (identical SHA-256 to `order-up-board` and Demo).
 pub const HTMX_JS: &[u8] = include_bytes!("../assets/htmx/htmx-4.0.0.min.js");
@@ -351,11 +352,64 @@ pub fn page_shell(opts: &ShellOptions<'_>, content: Markup) -> Markup {
     }
 }
 
+/// Computes a 32-byte SHA-256 digest of arbitrary bytes for SSE diff-gating.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Stream-hashes an HTML fragment plus its out-of-band topbar update into a
+/// 32-byte SHA-256 digest while masking `HH:MM:SS` clock digits in-place
+/// (matching `00:00:00` substitution with zero intermediate allocations).
+pub fn hash_clock_masked_fragment(html: &str, oob: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    update_clock_masked(&mut hasher, html.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(oob.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Combines a precomputed 32-byte fragment fingerprint with its out-of-band
+/// topbar HTML into a single 32-byte SHA-256 digest without allocating.
+pub fn combine_fragment_digest(fragment_fp: &[u8; 32], oob: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(fragment_fp);
+    hasher.update(b"\x1f");
+    hasher.update(oob.as_bytes());
+    hasher.finalize().into()
+}
+
+fn update_clock_masked(hasher: &mut Sha256, bytes: &[u8]) {
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2] == b':'
+            && bytes[i + 3].is_ascii_digit()
+            && bytes[i + 4].is_ascii_digit()
+            && bytes[i + 5] == b':'
+            && bytes[i + 6].is_ascii_digit()
+            && bytes[i + 7].is_ascii_digit()
+        {
+            if i > chunk_start {
+                hasher.update(&bytes[chunk_start..i]);
+            }
+            hasher.update(b"00:00:00");
+            i += 8;
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk_start < bytes.len() {
+        hasher.update(&bytes[chunk_start..]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
-    use sha2::{Digest, Sha256};
 
     #[test]
     fn htmx_asset_matches_pinned_sha256() {
@@ -510,5 +564,71 @@ mod tests {
         assert!(workstreams_html.contains(r#"href="/flow" class="active""#));
         assert!(workstreams_html.contains(r#"id="sub-nav""#));
         assert!(workstreams_html.contains(r#"href="/workstreams" class="active""#));
+    }
+
+    #[test]
+    fn clock_masked_fragment_hash_matches_reference_clock_stripping() {
+        fn strip_clock_digits_ref(html: &str) -> String {
+            let mut out = String::with_capacity(html.len());
+            let bytes = html.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if i + 8 <= bytes.len()
+                    && bytes[i].is_ascii_digit()
+                    && bytes[i + 1].is_ascii_digit()
+                    && bytes[i + 2] == b':'
+                    && bytes[i + 3].is_ascii_digit()
+                    && bytes[i + 4].is_ascii_digit()
+                    && bytes[i + 5] == b':'
+                    && bytes[i + 6].is_ascii_digit()
+                    && bytes[i + 7].is_ascii_digit()
+                {
+                    out.push_str("00:00:00");
+                    i += 8;
+                } else {
+                    let ch = html[i..].chars().next().unwrap_or(' ');
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            out
+        }
+
+        let cases = [
+            ("short", ""),
+            ("Updated 12:34:56 UTC · ok", "<nav>1</nav>"),
+            ("12:34:56", "<nav>a</nav>"),
+            ("é123:45:67·99:88:77!", "<nav>b</nav>"),
+            ("no clocks here · ✓ ↗", "<nav>c</nav>"),
+        ];
+        for (html, oob) in cases {
+            let expected: [u8; 32] =
+                Sha256::digest(format!("{}\x1f{oob}", strip_clock_digits_ref(html)).as_bytes())
+                    .into();
+            assert_eq!(hash_clock_masked_fragment(html, oob), expected, "{html}");
+        }
+        // Only clock digits changing produces identical digest; real HTML or OOB change differs.
+        assert_eq!(
+            hash_clock_masked_fragment("Updated 01:02:03 UTC · 3 active", "<nav>3</nav>"),
+            hash_clock_masked_fragment("Updated 23:59:59 UTC · 3 active", "<nav>3</nav>"),
+        );
+        assert_ne!(
+            hash_clock_masked_fragment("Updated 01:02:03 UTC · 3 active", "<nav>3</nav>"),
+            hash_clock_masked_fragment("Updated 01:02:03 UTC · 4 active", "<nav>3</nav>"),
+        );
+        assert_ne!(
+            hash_clock_masked_fragment("Updated 01:02:03 UTC · 3 active", "<nav>3</nav>"),
+            hash_clock_masked_fragment("Updated 01:02:03 UTC · 3 active", "<nav>4</nav>"),
+        );
+        // combine_fragment_digest & sha256_bytes match direct SHA-256.
+        let fp = sha256_bytes(b"board-state");
+        assert_eq!(fp, <[u8; 32]>::from(Sha256::digest(b"board-state")));
+        let mut h = Sha256::new();
+        h.update(fp);
+        h.update(b"\x1f<nav>oob</nav>");
+        assert_eq!(
+            combine_fragment_digest(&fp, "<nav>oob</nav>"),
+            <[u8; 32]>::from(h.finalize())
+        );
     }
 }

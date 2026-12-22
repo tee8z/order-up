@@ -12,7 +12,7 @@ use tokio_stream::StreamExt;
 
 use crate::auth::CallerIdentity;
 use crate::config::{is_valid_repo, SourceBinding};
-use crate::replica::{col_expr, table_columns, ReplicaExtract};
+use crate::replica::{col_expr, table_columns, LiveReplicaSlice};
 
 const NS_PER_MS: i64 = 1_000_000;
 const STALE_MS: i64 = 300_000;
@@ -83,7 +83,7 @@ pub(crate) struct Source {
 
 #[derive(Default)]
 pub(crate) struct Snapshots {
-    pub extracts: Vec<Arc<ReplicaExtract>>,
+    pub extracts: Vec<Arc<LiveReplicaSlice>>,
     pub sources: Vec<Source>,
 }
 

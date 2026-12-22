@@ -16,7 +16,7 @@ use order_up_db::{ForecastReadDb, OrderUpReadDb, OrderUpWriteDb};
 use order_up_webkit::NavCounts;
 use sole_writer::{WriteOutcome, WriterObserver};
 use time::OffsetDateTime;
-use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, watch, OwnedSemaphorePermit, Semaphore};
 
 const MAX_SSE_CLIENTS: usize = 32;
 
@@ -131,9 +131,9 @@ impl WriterObserver for ServerMetrics {
     }
 }
 
-/// Shared state cloned across Axum handlers.
+/// Shared immutable configuration and handles owned behind an `Arc` by [`AppState`].
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppStateInner {
     pub db: OrderUpReadDb,
     /// Present only when `--read-write` is enabled; `None` enforces strict Phase 1 read-only mode.
     pub writer: Option<OrderUpWriteDb>,
@@ -163,7 +163,55 @@ pub struct AppState {
     pub metrics: Arc<ServerMetrics>,
 }
 
+#[derive(Clone)]
+struct SharedAppState {
+    inner: AppStateInner,
+    /// Lock-free published registry snapshot updated by `project_watch` in both RO and RW modes.
+    /// `None` means no valid registry has loaded yet (e.g. missing/invalid file at startup).
+    registry_watch: Option<watch::Receiver<Option<Arc<ProjectRegistry>>>>,
+}
+
+/// Shared state cloned across Axum handlers and SSE ticks via a single atomic refcount bump.
+#[derive(Clone)]
+pub struct AppState(Arc<SharedAppState>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.inner
+    }
+}
+
 impl AppState {
+    /// Wraps [`AppStateInner`] in a shared `Arc` without a background registry watcher
+    /// (for tests and builders; `load_registry` still supports on-demand reads when
+    /// `projects_file` is configured).
+    pub fn new(inner: AppStateInner) -> Self {
+        Self(Arc::new(SharedAppState {
+            inner,
+            registry_watch: None,
+        }))
+    }
+
+    /// Wraps [`AppStateInner`] with a lock-free `watch::Receiver<Option<Arc<ProjectRegistry>>>`
+    /// updated by the `project_watch` background task.
+    pub fn with_registry_watch(
+        inner: AppStateInner,
+        registry_watch: watch::Receiver<Option<Arc<ProjectRegistry>>>,
+    ) -> Self {
+        Self(Arc::new(SharedAppState {
+            inner,
+            registry_watch: Some(registry_watch),
+        }))
+    }
+
+    /// Returns mutable access to [`AppStateInner`] via copy-on-write (`Arc::make_mut`),
+    /// intended for test fixtures adjusting configuration before mounting a router.
+    pub fn make_mut(&mut self) -> &mut AppStateInner {
+        &mut Arc::make_mut(&mut self.0).inner
+    }
+
     /// Subscribes to instant live-SSE wakeups emitted on every committed SQLite write.
     pub fn subscribe_live(&self) -> broadcast::Receiver<()> {
         self.metrics.live_notify.subscribe()
@@ -188,18 +236,36 @@ impl AppState {
         })
     }
 
-    /// Reads `projects.toml` fresh when configured so enrolled repositories appear without restart.
-    pub fn load_registry(&self) -> ProjectRegistry {
-        let Some(ref path) = self.projects_file else {
-            return self.fallback_registry.clone();
-        };
-        match std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| ProjectRegistry::from_toml_str(&raw).ok())
-        {
-            Some(reg) => reg,
-            None => self.fallback_registry.clone(),
+    /// Returns the latest valid parsed [`ProjectRegistry`] when one has loaded (or when
+    /// a non-empty `fallback_registry` is configured), and `None` while the configured
+    /// registry file is missing or invalid with an empty fallback so callers can preserve
+    /// persisted database state.
+    pub fn loaded_registry(&self) -> Option<Arc<ProjectRegistry>> {
+        if let Some(ref rx) = self.0.registry_watch {
+            if let Some(reg) = rx.borrow().clone() {
+                return Some(reg);
+            }
+            return (!self.fallback_registry.targets.is_empty())
+                .then(|| Arc::new(self.fallback_registry.clone()));
         }
+        if let Some(ref path) = self.projects_file {
+            if let Some(reg) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| ProjectRegistry::from_toml_str(&raw).ok())
+            {
+                return Some(Arc::new(reg));
+            }
+        }
+        (!self.fallback_registry.targets.is_empty())
+            .then(|| Arc::new(self.fallback_registry.clone()))
+    }
+
+    /// Returns the current parsed [`ProjectRegistry`] in O(1) lock-free when backed by
+    /// `project_watch` (zero blocking filesystem I/O or TOML re-parsing on Tokio workers),
+    /// falling back to `fallback_registry` when no valid registry has loaded yet.
+    pub fn load_registry(&self) -> Arc<ProjectRegistry> {
+        self.loaded_registry()
+            .unwrap_or_else(|| Arc::new(self.fallback_registry.clone()))
     }
 
     /// Reads a live snapshot of `builder-board`.
@@ -425,16 +491,34 @@ impl AppState {
 
     /// Computes canonical live badge counts for the top navigation bar matching `/signals` and `/api/v1/summary`.
     pub async fn nav_counts(&self) -> NavCounts {
+        self.nav_counts_inner(None).await
+    }
+
+    /// Computes canonical live badge counts reusing an already-fetched [`Board`]
+    /// snapshot so `/builder/events` never polls `order_up_board()` twice per tick.
+    pub(crate) async fn nav_counts_with_board(&self, board: &Board) -> NavCounts {
+        self.nav_counts_inner(Some(board)).await
+    }
+
+    async fn nav_counts_inner(&self, existing_board: Option<&Board>) -> NavCounts {
         let now = self.now();
         let now_unix = now.unix_timestamp() as f64;
         let registry = self.load_registry();
-        let (runs_res, flow_res, board, nightly_res) = tokio::join!(
+        let (runs_res, flow_res, fetched_board, nightly_res) = tokio::join!(
             self.db.runs_overview(now_unix),
             self.db
                 .flow_map(&registry, &self.limits, now, 7, &self.live_environments),
-            self.order_up_board(),
+            async {
+                match existing_board {
+                    Some(_) => None,
+                    None => Some(self.order_up_board().await),
+                }
+            },
             self.db.nightly_sweep_state(),
         );
+        let board = existing_board
+            .or(fetched_board.as_ref())
+            .expect("board provided or fetched");
         let nightly_failures = nightly_res.ok().map_or(0, |n| n.failing_targets().len());
         let (needs_call_runs, active_runs) = match runs_res {
             Ok(overview) => (overview.needs_call_count, overview.active_count),
@@ -493,4 +577,108 @@ fn strip_ansi_and_controls(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn app_state_clones_by_arc_and_reads_watched_registry_lock_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (writer, writer_task) =
+            OrderUpWriteDb::open(&db_path, order_up_db::DEFAULT_WRITE_CAPACITY, None)
+                .await
+                .unwrap();
+        let db = writer.read_handle();
+        drop(writer);
+        drop(writer_task);
+
+        let initial = ProjectRegistry::from_toml_str(
+            r#"
+version = 2
+
+[targets.alpha]
+name = "Alpha"
+project = "ALP"
+repository = "acme/alpha"
+branch = "main"
+deployment = "Manual."
+"#,
+        )
+        .unwrap();
+        let (tx, rx) = watch::channel(None);
+        let state = AppState::with_registry_watch(
+            AppStateInner {
+                db,
+                writer: None,
+                controller: None,
+                api_write_token: None,
+                forecasts: None,
+                builder: Arc::new(BuilderConfig {
+                    home: tmp.path().to_path_buf(),
+                    policy: tmp.path().join("missing-policy.toml"),
+                    units: Units::Fixed {
+                        states: HashMap::new(),
+                        memory: HashMap::new(),
+                    },
+                    host: Some(Host {
+                        cores: 4,
+                        mem_total_gb: 16,
+                    }),
+                    now: Some(1_700_000_000.0),
+                    allowed_hosts: vec![],
+                    paseo_url: None,
+                    paseo_cgroup: None,
+                }),
+                logs_dir: None,
+                projects_file: Some(tmp.path().join("nonexistent-projects.toml")),
+                bundled_benchmarks: None,
+                fallback_registry: ProjectRegistry::default(),
+                limits: Limits::default(),
+                live_environments: vec![],
+                allowed_hosts: vec![],
+                paseo_url: None,
+                host_alias: None,
+                public_url: None,
+                fleet: None,
+                fixed_now: None,
+                metrics: Arc::new(ServerMetrics::default()),
+            },
+            rx,
+        );
+
+        let cloned = state.clone();
+        assert!(Arc::ptr_eq(&state.0, &cloned.0));
+        // Before a valid registry loads, loaded_registry() stays None while load_registry() falls back.
+        assert!(state.loaded_registry().is_none());
+        assert!(state.load_registry().targets.is_empty());
+
+        tx.send_replace(Some(Arc::new(initial)));
+        let reg1 = state.load_registry();
+        let reg2 = cloned.load_registry();
+        assert!(Arc::ptr_eq(&reg1, &reg2));
+        assert!(reg1.targets.contains_key("alpha"));
+        assert!(state.loaded_registry().is_some());
+
+        let updated = ProjectRegistry::from_toml_str(
+            r#"
+version = 2
+
+[targets.beta]
+name = "Beta"
+project = "BET"
+repository = "acme/beta"
+branch = "main"
+deployment = "Manual."
+"#,
+        )
+        .unwrap();
+        tx.send_replace(Some(Arc::new(updated)));
+        let reg3 = cloned.load_registry();
+        assert!(!reg3.targets.contains_key("alpha"));
+        assert!(reg3.targets.contains_key("beta"));
+    }
 }

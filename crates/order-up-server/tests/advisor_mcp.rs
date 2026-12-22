@@ -12,7 +12,7 @@ use order_up_board::web::Config as BuilderConfig;
 use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_db::OrderUpWriteDb;
 use order_up_server::router::{router, LOCAL_API_HEADER};
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use time::macros::datetime;
@@ -85,7 +85,7 @@ async fn advisor_mcp_endpoint_enforces_local_csrf_guard_and_reports_controller_u
         paseo_cgroup: None,
     });
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db.clone()),
         controller: None,
@@ -105,7 +105,7 @@ async fn advisor_mcp_endpoint_enforces_local_csrf_guard_and_reports_controller_u
         fleet: None,
         fixed_now: Some(datetime!(2026-12-12 20:00:00 UTC)),
         metrics,
-    };
+    });
 
     let app = router(state);
     let body = serde_json::to_vec(&json!({
@@ -301,7 +301,7 @@ async fn advisor_mcp_endpoint_enforces_local_csrf_guard_and_reports_controller_u
         .await
         .unwrap();
 
-    let app2 = router(AppState {
+    let app2 = router(AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db.clone()),
         controller: None,
@@ -333,7 +333,7 @@ async fn advisor_mcp_endpoint_enforces_local_csrf_guard_and_reports_controller_u
         fleet: None,
         fixed_now: Some(datetime!(2026-12-12 20:00:00 UTC)),
         metrics: Arc::new(ServerMetrics::default()),
-    });
+    }));
 
     let cp_resp = app2
         .clone()

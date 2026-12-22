@@ -1,5 +1,6 @@
 //! Orders home board (`/` and polled `/fragments/orders`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use axum::extract::State;
@@ -28,16 +29,16 @@ pub(crate) fn autonomy_stat_item(
     let Some(report) = autonomy else {
         return StatItem {
             label: "Verified autonomy (30d)",
-            value: "—".to_owned(),
-            sub: Some("no terminal runs yet".to_owned()),
+            value: Cow::Borrowed("—"),
+            sub: Some(Cow::Borrowed("no terminal runs yet")),
             class: "",
         };
     };
     let m = &report.overall;
     let value = m
         .verified_autonomy_score
-        .map(|s| format!("{:.0}%", s * 100.0))
-        .unwrap_or_else(|| "—".to_owned());
+        .map(|s| Cow::Owned(format!("{:.0}%", s * 100.0)))
+        .unwrap_or(Cow::Borrowed("—"));
     let mut sub = if m.verified_merged_runs > 0 {
         let fpy = m
             .first_pass_yield
@@ -75,7 +76,7 @@ pub(crate) fn autonomy_stat_item(
     StatItem {
         label: "Verified autonomy (30d)",
         value,
-        sub: Some(sub),
+        sub: Some(Cow::Owned(sub)),
         class,
     }
 }
@@ -221,25 +222,25 @@ fn render_orders_board(
         .as_ref()
         .is_some_and(|remote| remote.coverage != order_up_core::builder::Coverage::Fresh);
     let builder_value = if unknown {
-        "Unknown".to_owned()
+        Cow::Borrowed("Unknown")
     } else if board.waiting_count > 0 {
-        format!("{}+{}", board.running_count, board.waiting_count)
+        Cow::Owned(format!("{}+{}", board.running_count, board.waiting_count))
     } else if board.running_count > 0 {
-        format!("{} running", board.running_count)
+        Cow::Owned(format!("{} running", board.running_count))
     } else if board.coding_count > 0 {
-        format!("{} coding", board.coding_count)
+        Cow::Owned(format!("{} coding", board.coding_count))
     } else {
-        "Open".to_owned()
+        Cow::Borrowed("Open")
     };
 
     let stats = [
         StatItem {
             label: "Needs your call",
-            value: needs_call.len().to_string(),
+            value: needs_call.len().to_string().into(),
             sub: Some(if any_stopped_call {
-                "stopped or failed run".to_owned()
+                Cow::Borrowed("stopped or failed run")
             } else {
-                "ready or paused runs".to_owned()
+                Cow::Borrowed("ready or paused runs")
             }),
             class: if any_stopped_call {
                 "bad"
@@ -251,34 +252,37 @@ fn render_orders_board(
         },
         StatItem {
             label: "Active order runs",
-            value: active.len().to_string(),
-            sub: Some("controller-managed runs".to_owned()),
+            value: active.len().to_string().into(),
+            sub: Some(Cow::Borrowed("controller-managed runs")),
             class: "",
         },
         StatItem {
             label: "Open work orders",
-            value: active_open_orders.len().to_string(),
-            sub: Some("non-cancelled orders".to_owned()),
+            value: active_open_orders.len().to_string().into(),
+            sub: Some(Cow::Borrowed("non-cancelled orders")),
             class: "",
         },
         StatItem {
             label: "Builder floor",
             value: builder_value,
-            sub: Some(if unknown {
-                "Waiting for a fresh worker observation".to_owned()
-            } else if !board.stale.is_empty() {
-                format!(
-                    "{} verifying · {} queued · {} stale",
-                    board.running_count,
-                    board.waiting_count,
-                    board.stale.len()
-                )
-            } else {
-                format!(
-                    "{} verifying · {} queued · {} coding",
-                    board.running_count, board.waiting_count, board.coding_count
-                )
-            }),
+            sub: Some(
+                if unknown {
+                    "Waiting for a fresh worker observation".to_owned()
+                } else if !board.stale.is_empty() {
+                    format!(
+                        "{} verifying · {} queued · {} stale",
+                        board.running_count,
+                        board.waiting_count,
+                        board.stale.len()
+                    )
+                } else {
+                    format!(
+                        "{} verifying · {} queued · {} coding",
+                        board.running_count, board.waiting_count, board.coding_count
+                    )
+                }
+                .into(),
+            ),
             class: if board.error_count > 0 || !board.stale.is_empty() {
                 "bad"
             } else if board.gate_blocked || board.gate_full {

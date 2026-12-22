@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime, UtcOffset};
 
 use crate::auth::CallerIdentity;
-use crate::replica::{ReplicaExtract, SanitizedRollout, SanitizedRun};
+use crate::replica::{LiveReplicaSlice, SanitizedRollout, SanitizedRun};
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -211,7 +211,7 @@ fn attention(run: &SanitizedRun, now: OffsetDateTime) -> Option<&'static str> {
     }
 }
 
-fn unique_target<'a>(source: &'a ReplicaExtract, repo: &str) -> Option<&'a str> {
+fn unique_target<'a>(source: &'a LiveReplicaSlice, repo: &str) -> Option<&'a str> {
     let mut targets = source
         .target_repositories
         .iter()
@@ -221,7 +221,7 @@ fn unique_target<'a>(source: &'a ReplicaExtract, repo: &str) -> Option<&'a str> 
 }
 
 fn collect<'a>(
-    data: &'a ReplicaExtract,
+    data: &'a LiveReplicaSlice,
     team: Option<&'a str>,
     caller: &CallerIdentity,
     now: OffsetDateTime,
@@ -358,7 +358,7 @@ impl Selection {
     pub fn report(
         self,
         caller: CallerIdentity,
-        sources: Vec<(Arc<ReplicaExtract>, Option<String>)>,
+        sources: Vec<(Arc<LiveReplicaSlice>, Option<String>)>,
         now: OffsetDateTime,
         partial: bool,
     ) -> Report {

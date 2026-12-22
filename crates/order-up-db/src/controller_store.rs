@@ -815,6 +815,18 @@ impl ControllerStore {
         self.set_setting(conn, "heartbeat", &json!(unix_ts)).await
     }
 
+    pub async fn set_setting_typed<T: serde::Serialize>(
+        &self,
+        conn: &mut SqliteConnection,
+        key: &order_up_core::settings::SettingKey<T>,
+        value: &T,
+    ) -> Result<()> {
+        let encoded = serde_json::to_value(value).map_err(|e| {
+            OrderUpError::InvalidData(format!("setting `{}` encode: {e}", key.as_str()))
+        })?;
+        self.set_setting(conn, key.as_str(), &encoded).await
+    }
+
     pub async fn set_provider_cooldown(
         &self,
         conn: &mut SqliteConnection,
@@ -822,13 +834,9 @@ impl ControllerStore {
         reason: &str,
         until_unix: f64,
     ) -> Result<()> {
-        let key = format!("provider_cooldown:{provider}");
-        self.set_setting(
-            conn,
-            &key,
-            &json!({ "reason": reason, "until": until_unix }),
-        )
-        .await
+        let key = order_up_core::settings::provider_cooldown_key(provider);
+        let payload = order_up_core::settings::ProviderCooldownSetting::new(reason, until_unix);
+        self.set_setting_typed(conn, &key, &payload).await
     }
 
     pub async fn remember_models(
@@ -3902,6 +3910,24 @@ impl ControllerStore {
             Some(text) => serde_json::from_str(&text)
                 .map(Some)
                 .map_err(|e| OrderUpError::InvalidData(format!("setting `{key}` JSON: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn setting_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        pool: &sqlx::SqlitePool,
+        key: &order_up_core::settings::SettingKey<T>,
+    ) -> Result<Option<T>> {
+        let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+            .bind(key.as_str())
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+        match raw {
+            Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+                OrderUpError::InvalidData(format!("setting `{}` JSON: {e}", key.as_str()))
+            }),
             None => Ok(None),
         }
     }

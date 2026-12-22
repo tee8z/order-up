@@ -597,14 +597,15 @@ pub fn build_activity_digest(
     window_hours: u32,
     allowed_repos: Option<&BTreeSet<String>>,
 ) -> ActivityDigest {
-    let target_repositories: BTreeMap<String, String> = registry
-        .targets
-        .iter()
-        .map(|(id, profile)| (id.clone(), profile.repository.clone()))
-        .collect();
-    build_activity_digest_from_map(
+    let target_repo = |target_id: &str| {
+        registry
+            .targets
+            .get(target_id)
+            .map(|p| p.repository.as_str())
+    };
+    build_activity_digest_with(
         runs,
-        &target_repositories,
+        target_repo,
         host_alias,
         public_url,
         now,
@@ -624,6 +625,26 @@ pub fn build_activity_digest_from_map(
     window_hours: u32,
     allowed_repos: Option<&BTreeSet<String>>,
 ) -> ActivityDigest {
+    build_activity_digest_with(
+        runs,
+        |target_id| target_repositories.get(target_id).map(String::as_str),
+        host_alias,
+        public_url,
+        now,
+        window_hours,
+        allowed_repos,
+    )
+}
+
+fn build_activity_digest_with<'a>(
+    runs: &[RunRow],
+    target_repo: impl Fn(&str) -> Option<&'a str>,
+    host_alias: Option<&str>,
+    public_url: Option<&str>,
+    now: OffsetDateTime,
+    window_hours: u32,
+    allowed_repos: Option<&BTreeSet<String>>,
+) -> ActivityDigest {
     let window_hours = window_hours.clamp(1, MAX_DIGEST_WINDOW_HOURS);
     let cutoff = now - Duration::hours(i64::from(window_hours));
     let source = host_alias
@@ -634,9 +655,8 @@ pub fn build_activity_digest_from_map(
 
     let mut items = Vec::new();
     for run in runs {
-        let repository = target_repositories
-            .get(&run.target_id)
-            .map(|r| r.trim())
+        let repository = target_repo(&run.target_id)
+            .map(str::trim)
             .filter(|r| !r.is_empty())
             .map(ToOwned::to_owned);
         if !repo_allowed(repository.as_deref(), allowed_repos) {
@@ -721,12 +741,8 @@ impl FleetSnapshotRows {
             test_window_days,
             200,
         );
-        let mut digest = merge_digests(
-            &self.digests,
-            observed_at,
-            window_hours,
-            Some(allowed_repos),
-        );
+        let mut digest =
+            merge_digests(self.digests, observed_at, window_hours, Some(allowed_repos));
         let visible: BTreeSet<_> = self
             .replicas
             .iter()
@@ -749,7 +765,7 @@ impl FleetSnapshotRows {
 /// Merge digests from multiple OrderUp replicas (e.g. Litestream-replicated SQLite
 /// snapshots in a read-only centralizer) while enforcing fail-closed repository ACLs.
 fn merge_digests(
-    digests: &[ActivityDigest],
+    digests: Vec<ActivityDigest>,
     observed_at: OffsetDateTime,
     window_hours: u32,
     allowed_repos: Option<&BTreeSet<String>>,
@@ -758,13 +774,13 @@ fn merge_digests(
     let cutoff = observed_at - Duration::hours(i64::from(window_hours));
 
     let mut sources: BTreeSet<String> = BTreeSet::new();
-    let mut dedup: BTreeMap<(String, String), DigestItem> = BTreeMap::new();
+    let mut dedup: BTreeMap<String, BTreeMap<String, DigestItem>> = BTreeMap::new();
 
     for digest in digests {
-        for s in &digest.sources {
-            sources.insert(s.clone());
+        for s in digest.sources {
+            sources.insert(s);
         }
-        for item in &digest.items {
+        for item in digest.items {
             if !repo_allowed(item.repository.as_deref(), allowed_repos) {
                 continue;
             }
@@ -773,19 +789,33 @@ fn merge_digests(
             if !item.active && !item.needs_you && !in_window {
                 continue;
             }
-            sources.insert(item.source.clone());
-            let key = (item.source.clone(), item.run_id.clone());
-            match dedup.get(&key) {
-                Some(existing) if existing.updated >= item.updated => {}
-                _ => {
-                    dedup.insert(key, item.clone());
+            if !sources.contains(item.source.as_str()) {
+                sources.insert(item.source.clone());
+            }
+            let should_replace = dedup
+                .get(item.source.as_str())
+                .and_then(|by_run| by_run.get(item.run_id.as_str()))
+                .is_none_or(|existing| existing.updated < item.updated);
+            if should_replace {
+                if !dedup.contains_key(item.source.as_str()) {
+                    dedup.insert(item.source.clone(), BTreeMap::new());
                 }
+                let by_run = dedup
+                    .get_mut(item.source.as_str())
+                    .expect("source key inserted");
+                let run_id = item.run_id.clone();
+                by_run.insert(run_id, item);
             }
         }
     }
 
+    let merged_items: Vec<DigestItem> = dedup
+        .into_values()
+        .flat_map(BTreeMap::into_values)
+        .collect();
+
     finalize_digest(
-        dedup.into_values().collect(),
+        merged_items,
         None,
         None,
         sources.into_iter().collect(),
@@ -812,7 +842,7 @@ fn finalize_digest(
 
     let mut active_count = 0;
     let mut needs_you_count = 0;
-    let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stage_counts_ref: BTreeMap<&str, usize> = BTreeMap::new();
     let mut window_summary = DigestWindowSummary::default();
 
     for item in &items {
@@ -822,7 +852,7 @@ fn finalize_digest(
         if item.needs_you {
             needs_you_count += 1;
         }
-        *stage_counts.entry(item.stage.clone()).or_insert(0) += 1;
+        *stage_counts_ref.entry(item.stage.as_str()).or_insert(0) += 1;
 
         let started_in_window = parse_timestamp(&item.created).is_some_and(|ts| ts >= cutoff);
         let updated_in_window = parse_timestamp(&item.updated).is_some_and(|ts| ts >= cutoff);
@@ -848,6 +878,11 @@ fn finalize_digest(
             }
         }
     }
+
+    let stage_counts: BTreeMap<String, usize> = stage_counts_ref
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
 
     ActivityDigest {
         schema_version: DIGEST_SCHEMA_VERSION,
@@ -996,7 +1031,7 @@ mod tests {
         let d_bob = build_activity_digest(&runs_bob, &reg, Some("bob"), None, now, 24, None);
 
         let allowed: BTreeSet<String> = ["org/alpha".to_owned()].into_iter().collect();
-        let merged = merge_digests(&[d_alice, d_bob], now, 24, Some(&allowed));
+        let merged = merge_digests(vec![d_alice, d_bob], now, 24, Some(&allowed));
 
         assert_eq!(merged.sources, vec!["alice", "bob"]);
         assert_eq!(merged.active_count, 1);

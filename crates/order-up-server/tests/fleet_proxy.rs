@@ -13,7 +13,7 @@ use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_db::OrderUpWriteDb;
 use order_up_server::fleet::FleetProxyConfig;
 use order_up_server::router::router;
-use order_up_server::state::{AppState, ServerMetrics};
+use order_up_server::state::{AppState, AppStateInner, ServerMetrics};
 use serde_json::{json, Value};
 use time::macros::datetime;
 use tokio_util::sync::CancellationToken;
@@ -47,7 +47,7 @@ async fn build_state(
         paseo_cgroup: None,
     });
 
-    let state = AppState {
+    let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db),
         controller: None,
@@ -67,7 +67,7 @@ async fn build_state(
         fleet,
         fixed_now: Some(datetime!(2026-12-12 12:00:00 UTC)),
         metrics: Arc::new(ServerMetrics::default()),
-    };
+    });
     (tmp, state, shutdown, handle)
 }
 

@@ -91,7 +91,7 @@ pub async fn approve(
         )
             .into_response();
     }
-    let Some(controller) = state.controller else {
+    let Some(controller) = state.controller.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match controller
