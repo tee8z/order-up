@@ -59,6 +59,17 @@ conversation. A worker session stays separate from the owner conversation.
 If the controller cannot verify a wait's recipient, use the original decision
 chat. Unavailable requester and request time fields are labeled explicitly.
 
+## Review optional shares
+
+Open **Inbox → Needs you → Optional shares** below the decisions. Select **Review share** to read the exact revision.
+A new revision replaces the previous summary and starts unread. Reading a share leaves every decision open.
+**Snooze 24h** hides the revision for a day. **Archive** hides it until you restore it.
+To bring either back early, open **Snoozed & archived** and choose **Restore**.
+Select **Load older shares** to retrieve earlier pages, including archived results.
+A separate paged request keeps large share histories out of the decision list.
+These choices follow the owner across devices after refresh. They leave the chat read position unchanged.
+Weekday triage points to the private digest and keeps previews out of tracker reports.
+
 ## Share an optional result
 
 In the conversation that started a run, use `order_up_share_result` with the run ID, attempt, stable `item_id`, positive integer `revision` and summary. Add a question, recommendation and labeled options when feedback would help. Keep routine updates in the team thread. Use the existing decision flow when work must stop for an answer.

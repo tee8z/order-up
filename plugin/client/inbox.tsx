@@ -1,10 +1,12 @@
+import { InboxFeedback, ShareFeedback } from "./feedback";
+import { combinePages, currentShareChat, previewKey, shareControls, shareGroups, type Preview } from "./share-digest";
 import { DeliveryPanel } from "./delivery";
 import { useAgents, useRpc, type AgentRef, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { ExternalLink, Markdown } from "@getpaseo/plugin/client/ui";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { kitchenRpc, type Issue, type Run } from "../shared/contracts";
+import { kitchenRpc, type Digest, type Issue, type Run } from "../shared/contracts";
 import { orderUpSnapshot } from "../shared/decisions";
 import { MaintenanceForm } from "./maintenance";
 import { AgentChip } from "./agent-chip";
@@ -449,6 +451,35 @@ function HostInbox({
   const { current, earlier } = currentRuns(runs);
   const inbox = ownerInbox(issues, current);
   const complete = !!(data?.inbox && data.issues && data.runs) && !snapshot.error && !snapshot.isPaused;
+  const [questionKey, setQuestionKey] = useState<string>();
+  const [preview, setPreview] = useState<string>();
+  const [showHidden, setShowHidden] = useState(false);
+  const digestKey = [...key, "shares"];
+  const shares = useInfiniteQuery({
+    queryKey: digestKey,
+    enabled: complete && tab === "Needs you" && selected === null,
+    initialPageParam: null as Digest["next"],
+    queryFn: async ({ pageParam }) => {
+      const { digest } = await rpc({ action: "share_digest", before: pageParam });
+      if (!digest || digest.server_id !== host.id) throw new Error("Share digest unavailable.");
+      return digest;
+    },
+    getNextPageParam: page => page.next,
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const pages = complete && !shares.error && !shares.isPaused ? shares.data?.pages : undefined;
+  const digest = shareGroups(combinePages(pages, host.id), current, host.id, now);
+  const markShare = useMutation({
+    mutationFn: ({ item, mark }: { item: Preview; mark: "read" | "archive" | "snooze" | "restore" }) =>
+      rpc({ action: "mark_share", event_id: item.event_id, expected: item.marker, mark }),
+    onError: () => setNotice("Could not update this share. Check the refreshed digest."),
+    onSuccess: (_, { mark }) => {
+      if (mark === "restore") setShowHidden(false);
+      if (mark !== "read") setPreview(undefined);
+    },
+    onSettled: () => cache.invalidateQueries({ queryKey: digestKey, exact: true }),
+  });
   async function navigateToDecision(agentId?: string) {
     if (!agentId) {
       void snapshot.refetch();
@@ -467,11 +498,27 @@ function HostInbox({
     },
     onError: decisionError,
   });
+  const openShare = useMutation({
+    mutationFn: async (item: Preview) => {
+      const [fresh, refreshed] = await Promise.all([
+        rpc({ action: "snapshot" }), shares.refetch({ throwOnError: true }),
+      ]);
+      const live = refreshed.isPaused ? undefined : combinePages(refreshed.data?.pages, host.id);
+      const agent = currentShareChat(item, live, currentRuns(fresh.runs ?? []).current, host.id);
+      if (!fresh.inbox || !fresh.issues || !agent) {
+        void snapshot.refetch();
+        setNotice("This share changed or the discussion is unavailable. Check the refreshed digest.");
+        return;
+      }
+      await navigateToDecision(agent);
+    },
+    onError: () => setNotice("Could not verify or open this discussion. Refresh and try again."),
+  });
   const openRunDecision = useMutation({
     mutationFn: async (run: Run) => {
       const fresh = await rpc({ action: "snapshot" });
       const latest = currentRuns(fresh.runs ?? []).current.find(row => row.id === run.id);
-      await navigateToDecision(currentRunChat(run, latest, host.id));
+      await navigateToDecision(fresh.inbox && fresh.issues ? currentRunChat(run, latest, host.id) : undefined);
     },
     onError: decisionError,
   });
@@ -653,6 +700,7 @@ function HostInbox({
           <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 8 }}>
             {run.inbox_question.worker_agent_id ? `Worker ${run.inbox_question.worker_agent_id.slice(0, 8)}` : "Requester unavailable"}
             {" · "}{ago(run.inbox_question.created, now) || "Request time unavailable"}
+            {run.inbox_question.parent_unavailable && " · Original chat unavailable"}
           </Text>
         )}
         {!!run.summary && (
@@ -842,7 +890,7 @@ function HostInbox({
             <ActionBtn
               label={openRunDecision.isPending && openRunDecision.variables.id === run.id ? "Checking…" : "Open question"}
               a11y={`Open question for ${run.identifier} in the originating conversation`}
-              disabled={!complete || openRunDecision.isPending || run.inbox_question.server_id !== host.id}
+              disabled={!complete || openRunDecision.isPending || run.inbox_question.parent_unavailable || run.inbox_question.server_id !== host.id}
               tone="attention"
               onPress={() => openRunDecision.mutate(run)}
             />
@@ -1479,10 +1527,33 @@ function HostInbox({
                 }
                 c={c}
               />
-              {inbox.cards.map((item) => (
+              {inbox.cards.filter(item => item.wait).map((item) => (
                 <IssueCard key={`${item.issue.id}/${item.wait?.id ?? "task"}`} issue={item.issue} item={item} />
               ))}
-              {inbox.runs.map((run) => (
+              {inbox.runs.filter(run => run.stage === "needs_you").map(run => {
+                const q = run.inbox_question;
+                const id = JSON.stringify([run.id, run.attempt, q]);
+                const reviewing = questionKey === id;
+                return (
+                  <View key={id}>
+                    <RunCard run={run} />
+                    {complete && q && !q.parent_unavailable && q.server_id === host.id && (
+                      <View style={{ marginBottom: 12 }}>
+                        <PillButton c={c} label={reviewing ? "Close question" : "Review question"}
+                          a11y={`${reviewing ? "Close" : "Review"} question for ${run.identifier || run.id}`}
+                          onPress={() => setQuestionKey(reviewing ? undefined : id)} />
+                        {reviewing && <InboxFeedback run={run} colors={c} openDiscussion={agent => {
+                          if (agent === q.conversation_agent_id) openRunDecision.mutate(run);
+                        }} />}
+                      </View>
+                    )}
+                  </View>
+                );
+              })}
+              {inbox.cards.filter(item => !item.wait).map((item) => (
+                <IssueCard key={item.issue.id} issue={item.issue} item={item} />
+              ))}
+              {inbox.runs.filter(run => run.stage !== "needs_you").map((run) => (
                 <RunCard key={run.id} run={run} />
               ))}
               {data && !data.inbox && (
@@ -1506,6 +1577,76 @@ function HostInbox({
                     </Text>
                   </View>
                 )}
+              {complete && shares.error && (
+                <PillButton c={c} label="Retry optional shares" onPress={() => void shares.refetch()} />
+              )}
+              {(digest.active.size > 0 || digest.hidden.size > 0 || (pages && shares.hasNextPage)) && (
+                <View style={card}>
+                  <Text style={{ color: c.foreground, fontWeight: "700", fontSize: 16 }}>Optional shares</Text>
+                  <Text style={{ color: c.foregroundMuted }}>Work continues while you review.</Text>
+                  {(digest.hidden.size > 0 || showHidden) && (
+                    <PillButton c={c} selected={showHidden} label={showHidden ? "Back to digest" : "Snoozed & archived"}
+                      onPress={() => setShowHidden(!showHidden)} />
+                  )}
+                  {Array.from(showHidden ? digest.hidden : digest.active, ([label, items]) => (
+                    <View key={label} style={{ marginTop: 12 }}>
+                      <Text style={{ color: c.foregroundMuted, fontWeight: "600" }}>{label}</Text>
+                      {items.map(item => {
+                        const { share, marker } = item;
+                        const id = previewKey(item);
+                        const open = preview === id;
+                        const controls = shareControls(item, compact, open);
+                        const state = showHidden ? (marker?.archived ? "Archived" : "Snoozed") :
+                          marker?.read ? "Read" : "Unread";
+                        return (
+                          <View key={id} style={{ paddingVertical: 8 }}>
+                            <Text style={{ color: c.foregroundMuted }}>
+                              {state} · {share.item_id} · revision {share.revision}
+                            </Text>
+                            {open && !item.parent_unavailable ? (
+                              <ShareFeedback run={item.run} share={share} colors={c} openDiscussion={agent => {
+                                if (agent === share.conversation_agent_id) openShare.mutate(item);
+                              }} />
+                            ) : (
+                              <Text style={{ color: c.foreground }} numberOfLines={open ? undefined : 2}>{share.summary}</Text>
+                            )}
+                            {open && share.artifact_ref && <Text selectable style={{ color: c.foregroundMuted }}>{share.artifact_ref}</Text>}
+                            {item.parent_unavailable && (
+                              <View>
+                                <Text style={{ color: c.foregroundMuted }}>Original chat unavailable · Read only</Text>
+                                {open && share.question && <Text style={{ color: c.foreground }}>{share.question}</Text>}
+                                {open && share.answer && <Text style={{ color: c.foreground }}>{share.answer}</Text>}
+                              </View>
+                            )}
+                            <View style={controls.style}>
+                              <PillButton c={c} label={open ? "Close" : "Review share"} a11y={controls.review}
+                                disabled={markShare.isPending} onPress={() => {
+                                  setPreview(open ? undefined : id);
+                                  if (!open && !marker?.read) markShare.mutate({ item, mark: "read" });
+                                }} />
+                              {showHidden ? (
+                                <PillButton c={c} label="Restore" a11y={controls.restore} disabled={markShare.isPending}
+                                  onPress={() => markShare.mutate({ item, mark: "restore" })} />
+                              ) : (
+                                <>
+                                  <PillButton c={c} label="Snooze 24h" a11y={controls.snooze} disabled={markShare.isPending}
+                                    onPress={() => markShare.mutate({ item, mark: "snooze" })} />
+                                  <PillButton c={c} label="Archive" a11y={controls.archive} disabled={markShare.isPending}
+                                    onPress={() => markShare.mutate({ item, mark: "archive" })} />
+                                </>
+                              )}
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ))}
+                  {shares.hasNextPage && (
+                    <PillButton c={c} label={shares.isFetchingNextPage ? "Loading…" : "Load older shares"}
+                      disabled={shares.isFetching} onPress={() => void shares.fetchNextPage()} />
+                  )}
+                </View>
+              )}
             </>
           )}
 

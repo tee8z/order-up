@@ -517,6 +517,20 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
         assert_eq!(status, StatusCode::OK, "{share}");
         assert_eq!(share["conversation_agent_id"], live_parent.to_string());
     }
+    let mut marker = json!({"action":"mark_share","event_id":format!("{run_id}:share:preview:1"),
+        "expected":null,"mark":"archive"});
+    let (status, receipt) = send_req(&app, loopback_post("/api/v1/rpc", &marker, &[])).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let digest = || async {
+        write_db
+            .read_handle()
+            .share_digest("tee8z", "srv_test_paseo_123", None)
+            .await
+            .unwrap()
+            .items
+    };
+    let archived = digest().await;
+    assert!(archived[0].marker.as_ref().unwrap().archived);
     post["revision"] = json!(2);
     post["author_agent_id"] = json!(run_worker);
     assert!(!send_req(&app, loopback_post(&path, &post, &headers))
@@ -532,6 +546,19 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
     post["author_agent_id"] = json!(run_worker);
     let (status, share) = send_req(&app, loopback_post(&path, &post, &headers)).await;
     assert_eq!(status, StatusCode::OK, "{share}");
+    // Even a device holding the correct old marker cannot hide a new visual.
+    marker["expected"] = json!(archived[0].marker);
+    assert!(!send_req(&app, loopback_post("/api/v1/rpc", &marker, &[]))
+        .await
+        .0
+        .is_success());
+    let current = digest().await;
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        current[0].share.post.artifact_ref.as_deref(),
+        Some("preview-v2")
+    );
+    assert!(current[0].marker.is_none());
     let reply_path = format!("/api/v1/runs/{run_id}/reply");
     let reply = json!({"item_id":"preview","revision":2,"attempt":1,"recipient":"tee8z",
         "conversation_agent_id":live_parent,"answer":"Compact"});
@@ -639,6 +666,15 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
         let (status, body) = send_req(&app, loopback_post(&reply_path, &feedback, &[])).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
+    // Share the visual results while the run can still publish, before it blocks.
+    for n in 0..35 {
+        let mut visual = post.clone();
+        visual["item_id"] = json!(format!("visual-{n:02}"));
+        visual["summary"] = json!("🌍".repeat(600));
+        visual["revision"] = json!(1);
+        let (status, body) = send_req(&app, loopback_post(&path, &visual, &headers)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     let question = write_db
         .create_run_question(CreateRunQuestionRequest {
             question_id: None,
@@ -669,7 +705,7 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
             .len()
     };
     assert!(batch_size(&full) > 2 * 1024 * 1024);
-    assert_eq!(full["runs"][0]["shares"].as_array().unwrap().len(), 3);
+    assert_eq!(full["runs"][0]["shares"].as_array().unwrap().len(), 38);
     let page = full["runs"][0]["events"].as_array().unwrap();
     assert_eq!(page.len(), 200);
     assert!(page.last().unwrap()["seq"].as_i64().unwrap() <= 200);
@@ -719,6 +755,51 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
             .await
             .unwrap();
     }
+
+    // The pending decision survives a marker change beyond the first page.
+    // Publications share a timestamp, so event IDs must break ties.
+    let page = |before: Value| {
+        send_req(
+            &app,
+            loopback_post(
+                "/api/v1/rpc",
+                &json!({"action":"share_digest","before":before}),
+                &[],
+            ),
+        )
+    };
+    let (status, first) = page(Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = &first["digest"];
+    assert_eq!(first["server_id"], "srv_test_paseo_123");
+    assert_eq!(first["items"].as_array().unwrap().len(), 32);
+    let (status, rest) = page(first["next"].clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(rest["digest"]["next"].is_null());
+    let items = rest["digest"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 6);
+    let event = &items[0]["event_id"];
+    assert!(!first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["event_id"] == *event));
+    let archive = json!({"action":"mark_share","event_id":event,"expected":null,"mark":"archive"});
+    let (status, body) = send_req(&app, loopback_post("/api/v1/rpc", &archive, &[])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, refreshed) = page(first["next"].clone()).await;
+    assert_eq!(refreshed["digest"]["items"][0]["event_id"], *event);
+    assert_eq!(refreshed["digest"]["items"][0]["marker"]["archived"], true);
+
+    let pending = write_db
+        .read_handle()
+        .run_thread_snapshot(&run_id, i64::MAX)
+        .await
+        .unwrap()
+        .unwrap()
+        .pending_question
+        .unwrap();
+    assert_eq!(pending.question_id, question.question_id);
 
     // Wrong owner rejected with 409.
     let (st, bad_owner_body) = send_req(

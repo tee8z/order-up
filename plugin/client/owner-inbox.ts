@@ -4,7 +4,7 @@ type Wait = Issue["waits"][number];
 export type OwnerCard = { issue: Issue; wait?: Wait; run?: Run };
 
 const attentionStages = new Set([
-  "needs_you", "failed", "interrupted", "ready", "publication_attention", "pr_open",
+  "needs_you", "failed", "interrupted", "ready", "publication_attention",
 ]);
 
 // Call after currentRuns so superseded attempts remain in history only.
@@ -70,7 +70,8 @@ export function currentRunChat(previous: Run, fresh: Run | undefined, host: stri
   const live = fresh?.inbox_question;
   if (!expected || !live || !fresh || previous.stage !== "needs_you" || fresh.stage !== "needs_you" ||
       previous.id !== fresh.id || previous.attempt !== fresh.attempt || previous.target_id !== fresh.target_id ||
-      expected.server_id !== host || live.server_id !== host ||
+      expected.parent_unavailable || live.parent_unavailable || !expected.conversation_agent_id ||
+      expected.created !== live.created || expected.server_id !== host || live.server_id !== host ||
       expected.conversation_agent_id !== live.conversation_agent_id ||
       expected.question_id !== live.question_id || expected.worker_agent_id !== live.worker_agent_id) return;
   return live.conversation_agent_id;

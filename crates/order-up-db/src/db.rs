@@ -1042,6 +1042,18 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn share_digest(
+        &self,
+        owner: &str,
+        server: &str,
+        before: Option<&(String, String)>,
+    ) -> Result<crate::share_digest::DigestPage> {
+        let mut snap = self.acquire_snapshot().await?;
+        let result = crate::share_digest::load(snap.conn(), owner, server, None, before).await;
+        snap.rollback().await;
+        result
+    }
+
     pub async fn paseo_decision_chats(&self) -> Result<Vec<PaseoDecisionChat>> {
         let mut snap = self.acquire_snapshot().await?;
         let saved = self

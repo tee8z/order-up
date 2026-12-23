@@ -1198,6 +1198,7 @@ pub async fn questions_for_run(
 /// Only the owner of the originating conversation can follow this question.
 #[derive(Debug, Serialize)]
 pub struct InboxQuestion {
+    pub parent_unavailable: bool,
     pub question_id: String,
     pub server_id: String,
     pub conversation_agent_id: String,
@@ -1212,11 +1213,11 @@ pub async fn inbox_questions(
 ) -> Result<std::collections::HashMap<(String, i64), InboxQuestion>> {
     let rows = sqlx::query(
         "SELECT q.run_id, q.attempt, q.question_id, q.worker_agent_id, q.created,
-                b.paseo_server_id, b.conversation_agent_id
+                b.paseo_server_id, b.conversation_agent_id, b.parent_unavailable
          FROM run_questions q
          JOIN run_paseo_bindings b ON b.run_id = q.run_id
          JOIN runs r ON r.id = q.run_id AND r.attempt = q.attempt
-         WHERE b.owner = ? AND b.owner <> '' AND b.parent_unavailable = 0
+         WHERE b.owner = ? AND b.owner <> ''
            AND q.status = 'pending' AND r.stage = 'needs_you'",
     )
     .bind(owner)
@@ -1230,6 +1231,7 @@ pub async fn inbox_questions(
                 row.try_get("attempt").map_err(db_err)?,
             );
             let question = InboxQuestion {
+                parent_unavailable: row.try_get("parent_unavailable").map_err(db_err)?,
                 question_id: row.try_get("question_id").map_err(db_err)?,
                 server_id: row.try_get("paseo_server_id").map_err(db_err)?,
                 conversation_agent_id: row.try_get("conversation_agent_id").map_err(db_err)?,

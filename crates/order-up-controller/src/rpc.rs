@@ -420,6 +420,17 @@ pub struct BuilderWatcherRpcRequest {
 pub enum ControllerRpcRequest {
     LificStatus(LificStatusRpcRequest),
     Snapshot,
+    ShareDigest {
+        #[serde(skip)]
+        server: String,
+        before: Option<(String, String)>,
+    },
+    MarkShare {
+        #[serde(skip)]
+        server: String,
+        #[serde(flatten)]
+        request: order_up_db::share_digest::MarkShare,
+    },
     Detail(DetailRpcRequest),
     Create(CreateIssueRpcRequest),
     Reply(ReplyIssueRpcRequest),
@@ -502,6 +513,8 @@ impl ControllerRpcRequest {
             action,
             "lific_status"
                 | "snapshot"
+                | "share_digest"
+                | "mark_share"
                 | "detail"
                 | "create"
                 | "reply"

@@ -140,10 +140,10 @@ pub fn issue_needs_owner(issue: &Issue, owner: &str) -> bool {
             .any(|a| a.get("username").and_then(Value::as_str) == Some(owner)),
     };
     let wait_match = !owner.is_empty()
-        && issue
-            .waits
-            .iter()
-            .any(|w| w.username.as_deref() == Some(owner));
+        && issue.waits.iter().any(|w| {
+            w.username.as_deref() == Some(owner)
+                && w.state.as_deref().is_none_or(|state| state == "holding")
+        });
     (needs_human && assigned_match) || wait_match
 }
 
@@ -443,7 +443,13 @@ pub(crate) async fn triage_with_discovery(
         };
         let attention: Vec<&Issue> = issues
             .iter()
-            .filter(|i| issue_needs_owner(i, owner) && !is_triage_issue(i))
+            .filter(|i| {
+                !matches!(
+                    i.status.as_str(),
+                    "done" | "cancelled" | "closed" | "merged" | "completed"
+                ) && issue_needs_owner(i, owner)
+                    && !is_triage_issue(i)
+            })
             .collect();
         let blockers = if attention.is_empty() {
             "No outstanding owner blockers.".to_owned()
@@ -455,7 +461,7 @@ pub(crate) async fn triage_with_discovery(
                 .join("\n")
         };
         let description = format!(
-            "{observations}\n\nOwner blockers\n{blockers}\n\n{health_message}\nProduction requires a separate, fresh approval."
+            "Owner blockers\n{blockers}\n\nOptional shares\nReview the private workstream digest under Inbox → Needs you. Work continues without an answer.\n\n{observations}\n\n{health_message}\nProduction requires a separate, fresh approval."
         );
         tracker
             .create_issue(&CreateIssueRequest {

@@ -2889,6 +2889,19 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn mark_share(
+        &self,
+        owner: String,
+        server: String,
+        request: crate::share_digest::MarkShare,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(
+            crate::share_digest::mark(&self.controller, conn, &owner, &server, request, now)
+                .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn change_share(
         &self,
         change: crate::run_shares::Change,
