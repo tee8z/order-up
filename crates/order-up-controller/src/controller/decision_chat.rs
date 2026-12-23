@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{clip_lesson_summary, Controller};
+use crate::rpc::ReplyRunQuestionRpcRequest;
 
 const NOTE_MARKER: &str = "Paseo decision";
 
@@ -68,11 +69,13 @@ pub struct ResolveDecisionChatRequest {
     pub amend: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolveDecisionChatResponse {
     pub resolved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amended: Option<bool>,
+    #[serde(flatten)]
+    delivery: Option<serde_json::Value>,
 }
 
 impl ResolveDecisionChatResponse {
@@ -80,6 +83,7 @@ impl ResolveDecisionChatResponse {
         Self {
             resolved,
             amended: None,
+            delivery: None,
         }
     }
 
@@ -87,6 +91,7 @@ impl ResolveDecisionChatResponse {
         Self {
             resolved,
             amended: Some(amended),
+            delivery: None,
         }
     }
 }
@@ -327,6 +332,44 @@ impl Controller {
         Ok(LinkDecisionChatResponse { linked: true })
     }
 
+    // Pin the exact question before clearing the blocker. A later attempt must
+    // never inherit delivery intended for a previous worker.
+    async fn decision_reply(
+        &self,
+        issue: &Issue,
+        wait_id: i64,
+        question: &str,
+        answer: &str,
+    ) -> Result<Option<ReplyRunQuestionRpcRequest>> {
+        let Some(pending) = self
+            .deps
+            .db
+            .read_handle()
+            .pending_decision_question(issue.id, &issue.identifier)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Review interruptions and other stops also use needs_you. Only
+        // answer a worker question when the blocker actually asks it.
+        let prompt = question
+            .strip_prefix("Question:")
+            .or_else(|| question.rsplit_once("\nQuestion:").map(|(_, text)| text))
+            .unwrap_or(question)
+            .trim();
+        if pending.prompt.trim() != question && pending.prompt.trim() != prompt {
+            return Ok(None);
+        }
+        Ok(Some(ReplyRunQuestionRpcRequest {
+            run_id: pending.run_id,
+            attempt: pending.attempt,
+            question_id: pending.question_id,
+            answer: answer.to_owned(),
+            reply_id: Some(format!("decision:{}:{wait_id}", issue.id)),
+            owner: None,
+        }))
+    }
+
     pub(super) async fn resolve_decision_chat(
         &self,
         request: ResolveDecisionChatRequest,
@@ -473,13 +516,16 @@ impl Controller {
             self.remove_decision_chat(issue_id, wait_id).await?;
             return Ok(ResolveDecisionChatResponse::resolved_only(false));
         }
-        if !self
+        let call = self
             .decision_calls(&current, &[])
-            .iter()
-            .any(|call| call.wait_id == wait_id && call.request_hash == hash)
-        {
-            bail!("The Paseo decision question changed before it could be cleared.");
-        }
+            .into_iter()
+            .find(|call| call.wait_id == wait_id && call.request_hash == hash)
+            .ok_or_else(|| {
+                anyhow::anyhow!("The Paseo decision question changed before it could be cleared.")
+            })?;
+        let reply = self
+            .decision_reply(&current, wait_id, &call.question, answer)
+            .await?;
         // Lific 2.11.1 exposes create and delete for waits. A replacement gets a new ID
         // because issue_waits uses AUTOINCREMENT. DELETE checks both issue and wait IDs.
         // https://github.com/VoidNullable/lific/blob/v2.11.1/migrations/054_issue_waits.sql#L34
@@ -502,7 +548,29 @@ impl Controller {
         )
         .await?;
         self.remove_decision_chat(issue_id, wait_id).await?;
-        Ok(ResolveDecisionChatResponse::resolved_only(true))
+        // The tracker has committed the decision. Report delivery separately
+        // so a rejected reply cannot make a client retry the tracker mutation.
+        let delivery = match reply {
+            Some(request) => match self.rpc_reply_run_question(&request, Some(issue_id)).await {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::warn!(issue_id, wait_id, run_id = %request.run_id, %error,
+                        "decision recorded but worker reply failed");
+                    serde_json::json!({
+                        "delivery_mode": "recorded", "delivered": false, "release_approval": false,
+                        "message": "Decision recorded. Check the current run before replying again."
+                    })
+                }
+            },
+            None => serde_json::json!({
+                "delivery_mode": "no_waiting_run", "delivered": false, "release_approval": false,
+                "message": "Decision recorded. No current run was waiting for this question."
+            }),
+        };
+        Ok(ResolveDecisionChatResponse {
+            delivery: Some(delivery),
+            ..ResolveDecisionChatResponse::resolved_only(true)
+        })
     }
 }
 

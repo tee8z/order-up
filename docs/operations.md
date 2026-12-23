@@ -370,6 +370,18 @@ This opt-in command reads local agent logs. Review its output for sensitive deta
 | Which model ran? | **Providers** shows assignments. **Evals** compares model results. |
 | Why did a check fail? | Read the attempt log, then check **Health** for previous failures. |
 
+## Answer a worker question in a Paseo decision chat
+
+Use the worker's exact question after the `Paseo decision` marker or in a final `Question:` section after the evidence and recommendation.
+When the owner resolves the blocker, Order Up checks the newest run for that issue.
+Only a matching pending question on the current attempt can resume work.
+
+The `resolve_decision_chat` response reports tracker resolution separately from worker delivery.
+A live session receives the answer directly.
+If the session is unavailable, Order Up tries to queue another attempt of the same run with the answer.
+If no question matches, the response reports `no_waiting_run` and the decision stays on the issue.
+Replays and amendments do not restart work. A decision never authorizes a merge or a release.
+
 ## Discover related integration failures
 
 On a local controller, enable weekday triage and configure a Lific owner with Paseo decision chats.
