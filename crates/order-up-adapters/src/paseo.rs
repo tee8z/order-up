@@ -1212,6 +1212,120 @@ fn extract_error_snippet(item: &Value) -> Option<String> {
     None
 }
 
+/// Keys whose values describe a tool call's result, not its request. They
+/// stay out of the repetition digest: shell output carries per-run timestamps,
+/// so including it would hide genuinely repeated commands.
+const TOOL_RESULT_KEYS: &[&str] = &[
+    "output",
+    "stdout",
+    "stderr",
+    "result",
+    "exitCode",
+    "exit_code",
+    "error",
+    "duration",
+    "durationMs",
+    "duration_ms",
+];
+
+/// Keys that only name a file. A read that exposes nothing beyond these keys
+/// gives no evidence of which range it read.
+const TOOL_PATH_KEYS: &[&str] = &[
+    "type",
+    "file_path",
+    "path",
+    "Path",
+    "AbsolutePath",
+    "filePath",
+];
+
+/// What the adapter can prove about a tool call's arguments for the loop
+/// guard's identical-call detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolCallArguments {
+    /// The provider exposed the request arguments. Equal canonical arguments
+    /// mean the same call was repeated.
+    Observed(ObservedToolArguments),
+    /// The provider exposed only a file path for a read (no range, no
+    /// content), so two reads of the same file cannot be shown to repeat.
+    Unobservable(UnobservableToolArguments),
+}
+
+/// Request arguments with result fields removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedToolArguments {
+    request: serde_json::Map<String, Value>,
+}
+
+/// The provider's call id, used to keep each opaque call distinct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnobservableToolArguments {
+    call_id: String,
+}
+
+impl ObservedToolArguments {
+    fn from_item(item: &Value) -> Self {
+        let request = ["detail", "input", "args"]
+            .into_iter()
+            .find_map(|key| item.get(key).and_then(Value::as_object))
+            .map(|obj| {
+                obj.iter()
+                    .filter(|(key, _)| !TOOL_RESULT_KEYS.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { request }
+    }
+
+    /// serde_json maps are key-sorted in this workspace (no preserve_order),
+    /// so this serialization is canonical.
+    fn canonical(&self) -> String {
+        serde_json::to_string(&self.request).unwrap_or_default()
+    }
+
+    fn names_only_a_path(&self) -> bool {
+        self.request
+            .keys()
+            .all(|key| TOOL_PATH_KEYS.contains(&key.as_str()))
+    }
+}
+
+fn is_read_tool_call(item: &Value, name: &str) -> bool {
+    name.eq_ignore_ascii_case("read")
+        || ["detail", "input", "args"].into_iter().any(|key| {
+            item.get(key)
+                .and_then(|obj| obj.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("read"))
+        })
+}
+
+impl ToolCallArguments {
+    /// Classifies a Paseo `tool_call` item. A path-only read becomes
+    /// [`ToolCallArguments::Unobservable`] only when the provider supplied a
+    /// call id; without one the legacy path-level identity is kept.
+    fn from_item(item: &Value, name: &str, call_id: Option<&str>) -> Self {
+        let observed = ObservedToolArguments::from_item(item);
+        match call_id {
+            Some(call_id) if observed.names_only_a_path() && is_read_tool_call(item, name) => {
+                Self::Unobservable(UnobservableToolArguments {
+                    call_id: call_id.to_owned(),
+                })
+            }
+            _ => Self::Observed(observed),
+        }
+    }
+
+    /// The component mixed into the event digest.
+    fn digest_component(&self) -> String {
+        match self {
+            Self::Observed(args) => format!("args:{}", args.canonical()),
+            Self::Unobservable(args) => format!("call:{}", args.call_id),
+        }
+    }
+}
+
 /// Extracts bounded, deduplicable [`NormalizedAttemptEvent`] items from either
 /// local/remote Paseo `agent_logs` items or Buzz relay thread items.
 pub fn extract_attempt_events(items: &[Value]) -> Vec<NormalizedAttemptEvent> {
@@ -1324,16 +1438,27 @@ pub fn extract_attempt_events(items: &[Value]) -> Vec<NormalizedAttemptEvent> {
                     status.as_deref().unwrap_or(""),
                     err_snippet.as_deref().unwrap_or("")
                 );
-                let digest = sha256_hex_str(&canonical_for_digest);
+                // Dedup ids keep the argument-free identity so already persisted
+                // events keep their source_event_id across this change.
+                let identity_digest = sha256_hex_str(&canonical_for_digest);
+                let arguments = ToolCallArguments::from_item(item, name, explicit_id.as_deref());
+                let digest = sha256_hex_str(&format!(
+                    "{canonical_for_digest}|{}",
+                    arguments.digest_component()
+                ));
                 let source_event_id = if let Some(eid) = explicit_id {
                     format!("paseo:tool:{}", clip_event_text(&eid, 200))
                 } else if let Some(ref t) = ts {
-                    format!("paseo:tool:{}:{}", clip_event_text(t, 64), &digest[..24])
+                    format!(
+                        "paseo:tool:{}:{}",
+                        clip_event_text(t, 64),
+                        &identity_digest[..24]
+                    )
                 } else {
-                    let count = dup_counts.entry(digest.clone()).or_insert(0);
+                    let count = dup_counts.entry(identity_digest.clone()).or_insert(0);
                     let ord = *count;
                     *count = count.saturating_add(1);
-                    format!("paseo:tool:h:{}:{ord}", &digest[..24])
+                    format!("paseo:tool:h:{}:{ord}", &identity_digest[..24])
                 };
 
                 out.push(NormalizedAttemptEvent {
@@ -3617,6 +3742,129 @@ mod remote_paseo_tests {
         })];
         let verdict = parse_remote_review_from_logs(&review_items).expect("verdict");
         assert_eq!(verdict.get("verdict").and_then(Value::as_str), Some("pass"));
+    }
+
+    fn tool_call(call_id: &str, name: &str, detail: Value) -> Value {
+        json!({
+            "type": "tool_call",
+            "callId": call_id,
+            "name": name,
+            "status": "completed",
+            "detail": detail,
+            "error": null
+        })
+    }
+
+    fn digests(items: &[Value]) -> Vec<String> {
+        extract_attempt_events(items)
+            .into_iter()
+            .map(|event| event.digest.expect("tool calls carry a digest"))
+            .collect()
+    }
+
+    #[test]
+    fn distinct_edits_to_one_file_get_distinct_digests() {
+        let path = "/work/crates/order-up-core/src/workstreams.rs";
+        let items: Vec<Value> = (0..3)
+            .map(|i| {
+                tool_call(
+                    &format!("call-{i}"),
+                    "edit",
+                    json!({
+                        "type": "edit",
+                        "filePath": path,
+                        "oldString": format!("old {i}"),
+                        "newString": format!("new {i}")
+                    }),
+                )
+            })
+            .collect();
+        let digests = digests(&items);
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+    }
+
+    #[test]
+    fn identical_edits_keep_one_digest_so_real_loops_are_still_caught() {
+        let detail = json!({
+            "type": "edit",
+            "filePath": "/work/src/lib.rs",
+            "oldString": "a",
+            "newString": "b"
+        });
+        let items = [
+            tool_call("call-1", "edit", detail.clone()),
+            tool_call("call-2", "edit", detail),
+        ];
+        let digests = digests(&items);
+        assert_eq!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn path_only_reads_with_call_ids_are_not_claimed_identical() {
+        let detail = json!({ "type": "read", "filePath": "/work/src/land_queue.rs" });
+        let items = [
+            tool_call("call-1", "read", detail.clone()),
+            tool_call("call-2", "read", detail),
+        ];
+        let digests = digests(&items);
+        assert_ne!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn ranged_reads_compare_by_range() {
+        let read = |id: &str, offset: u64| {
+            tool_call(
+                id,
+                "read",
+                json!({
+                    "type": "read",
+                    "filePath": "/work/src/land_queue.rs",
+                    "offset": offset,
+                    "limit": 200
+                }),
+            )
+        };
+        let digests = digests(&[read("call-1", 1), read("call-2", 1), read("call-3", 400)]);
+        assert_eq!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+    }
+
+    #[test]
+    fn repeated_commands_ignore_timestamped_output() {
+        let run = |id: &str, at: &str| {
+            tool_call(
+                id,
+                "execute",
+                json!({
+                    "type": "shell",
+                    "command": "cargo test -p order-up-core",
+                    "output": format!("Created At: {at}\nCommand exited with code 101.")
+                }),
+            )
+        };
+        let digests = digests(&[
+            run("call-1", "2026-12-23T15:08:04Z"),
+            run("call-2", "2026-12-23T15:09:11Z"),
+        ]);
+        assert_eq!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn fallback_dedup_ids_do_not_depend_on_arguments() {
+        let edit = |old: &str| {
+            json!({
+                "type": "tool_call",
+                "name": "edit",
+                "status": "completed",
+                "timestamp": "2026-12-23T15:00:00Z",
+                "detail": { "type": "edit", "filePath": "/work/src/lib.rs", "oldString": old, "newString": "x" }
+            })
+        };
+        let first = extract_attempt_events(&[edit("a")]);
+        let second = extract_attempt_events(&[edit("b")]);
+        assert_eq!(first[0].source_event_id, second[0].source_event_id);
+        assert_ne!(first[0].digest, second[0].digest);
     }
 
     #[test]

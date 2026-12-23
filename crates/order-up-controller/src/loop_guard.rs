@@ -476,9 +476,11 @@ fn detect_identical_tool_loop(
             .as_deref()
             .map(normalize_loop_text)
             .unwrap_or_default();
-        // The Paseo adapter hashes the name, target, status and error.
-        // Without a target, unrelated successful calls collapse to the
-        // same digest (for example, "other -> ok"). Errors are checked above.
+        // The Paseo adapter hashes the name, target, status, error and the
+        // request arguments (result fields excluded). A read that exposes
+        // only a path hashes its call id instead, because its range is
+        // unknown. Without a target, unrelated successful calls can still
+        // collapse to one digest, so they are skipped. Errors are checked above.
         if ev.source == "paseo_tool" && norm_target.is_empty() {
             continue;
         }
