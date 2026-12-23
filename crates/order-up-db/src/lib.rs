@@ -35,6 +35,7 @@ pub mod review_escapes;
 pub mod run_shares;
 pub mod sandbox_receipts;
 pub mod scorers;
+pub mod share_digest;
 pub mod store;
 pub mod throughput;
 pub mod timeline;

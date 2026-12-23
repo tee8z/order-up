@@ -83,8 +83,57 @@ test("a hosted question opens only its current bound conversation on this host",
   for (const patch of [{ id: "new" }, { attempt: 2 }, { stage: "done" }, { inbox_question: undefined }]) {
     assert.equal(currentRunChat(hosted, { ...hosted, ...patch }, "host"), undefined);
   }
-  for (const patch of [{ question_id: "q2" }, { conversation_agent_id: "unrelated" },
+  for (const patch of [{ parent_unavailable: true }, { created: "changed" }, { question_id: "q2" }, { conversation_agent_id: "unrelated" },
     { worker_agent_id: "replacement" }, { server_id: "other" }]) {
     assert.equal(currentRunChat(hosted, { ...hosted, inbox_question: { ...question, ...patch } }, "host"), undefined);
   }
+});
+
+import { currentShareChat, previewKey, shareControls, shareGroups } from "../client/share-digest.ts";
+
+test("a replacement visual stays optional and recoverable without touching a blocker", () => {
+  const lead = { ...run, target_id: "app" };
+  const share = { run_id: lead.id, attempt: 1, item_id: "layout", revision: 2, recipient: "owner",
+    conversation_agent_id: "lead", author_agent_id: "visual", artifact_ref: "image-v2", summary: "Updated preview" };
+  const latest = { event_id: "second", parent_unavailable: false, share, marker: null };
+  const previous = { event_id: "first", share: { ...share, revision: 1, summary: "Old" } };
+  const view = (marker, now = 1000, host = "local") => shareGroups({ server_id: "local",
+    items: [latest, previous, { ...latest, marker }, { share: { ...share, attempt: 0, revision: 3 } }]
+  }, [lead], host, now);
+  assert.equal(view(null, 1000, "other").active.size, 0);
+  const [item] = view(null).active.get("app · APP-18");
+  assert.equal(item.share.artifact_ref, "image-v2");
+  const narrow = shareControls(item, true, false);
+  assert.equal(narrow.style.flexDirection, "column");
+  assert.equal(narrow.review, "Review share, APP-18, layout, revision 2");
+  assert.equal(narrow.snooze, "Snooze for 24 hours, APP-18, layout, revision 2");
+  assert.match(narrow.restore, /Restore share, APP-18, layout, revision 2/);
+  assert.match(narrow.archive, /Archive share, APP-18, layout, revision 2/);
+  const wide = shareControls(item, false, true);
+  assert.equal(wide.style.flexWrap, "wrap");
+  assert.equal(wide.review, "Close share, APP-18, layout, revision 2");
+  const live = { server_id: "local", items: [latest] };
+  assert.equal(currentShareChat(item, live, [lead], "local"), "lead");
+  assert.equal(currentShareChat(item, live, [lead], "other"), undefined);
+  assert.equal(currentShareChat(item, live, [{ ...lead, attempt: 2 }], "local"), undefined);
+  assert.equal(currentShareChat(item, undefined, [lead], "local"), undefined);
+  for (const items of [[], [{ ...latest, parent_unavailable: true }], [previous],
+    [latest, { ...latest, share: { ...share, revision: 3 } }]]) {
+    assert.equal(currentShareChat(item, { ...live, items }, [lead], "local"), undefined);
+  }
+  for (const patch of [{ item_id: "other" }, { revision: 3 }, { attempt: 2 }, { recipient: "other" },
+    { conversation_agent_id: "other" }]) {
+    assert.equal(currentShareChat(item, { ...live, items: [{ ...latest, share: { ...share, ...patch } }] },
+      [lead], "local"), undefined);
+    assert.notEqual(previewKey(item), previewKey({ ...item, share: { ...share, ...patch } }));
+  }
+  for (const marker of [{ archived: true }, { until: 2 }]) {
+    const groups = shareGroups({ server_id: "local", items: [{ ...latest, marker }, previous] }, [lead], "local", 1000);
+    assert.equal(groups.active.size, 0);
+    assert.equal(groups.hidden.get("app · APP-18").length, 1);
+    assert.equal(ownerInbox([issue], [lead, { ...lead, id: "pr", stage: "pr_open" }]).count, 1);
+  }
+  const recovered = shareGroups({ server_id: "local", items: [{ ...latest, marker: { until: 2, read: true } }] },
+    [lead], "local", 2000);
+  assert.equal(recovered.active.get("app · APP-18")[0].marker.read, true);
 });

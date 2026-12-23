@@ -385,19 +385,15 @@ export async function reconcileBoundRunSnapshot(
       state.ids.add(ev.event_id);
       continue;
     }
+    // A skipped question was never delivered. Never retry a receipt for it.
+    if (ev.kind === "question" && ev.attempt !== snapshot.attempt) continue;
     if (state.ids.has(ev.event_id)) {
-      if (ev.kind === "share_reply") retryReceipts.push(ev.event_id);
+      if (ev.kind === "share_reply" || ev.kind === "question") retryReceipts.push(ev.event_id);
       continue;
     }
     // Feedback is paged by receipt. A later decision can arrive before the
     // next feedback page, so use the stable event ID for these notices.
     if (ev.kind !== "share_reply" && ev.seq <= state.maxSeq) continue;
-    // Ignore stale events from earlier attempts if a newer attempt is already active,
-    // except final outcome records for the current attempt.
-    if (ev.attempt < snapshot.attempt && ev.kind === "question") {
-      state.ids.add(ev.event_id);
-      continue;
-    }
     pendingNotices.push(ev);
   }
   if (retryReceipts.length) await adapter.ack(snapshot.run_id, { delivered_event_ids: retryReceipts });

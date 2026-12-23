@@ -332,3 +332,56 @@ test("bridge.ts accepts sparse issue waits and formats schema mismatches concise
     await mock.close();
   }
 });
+
+test("a near-limit decision snapshot stays usable across large archived UTF-8 share pages", async () => {
+  const { MAX_RESPONSE_BYTES } = await import("../server/order-up-http.ts");
+  const { combinePages, shareGroups } = await import("../client/share-digest.ts");
+  const { ownerInbox } = await import("../client/owner-inbox.ts");
+  const issue = { id: 1, identifier: "APP-1", project_id: 1, title: "Choose layout",
+    seq: 1, status: "active", needs_owner: true, waits: [{ id: 1, owner_wait: true, note: "Choose layout" }],
+    description: "x".repeat(MAX_RESPONSE_BYTES - 1024) };
+  const snapshot = JSON.stringify({ inbox: { default_project_id: 1 }, issues: [issue], runs: [] });
+  const items = Array.from({ length: 896 }, (_, i) => ({
+    event_id: "r:share:item" + i + ":1", parent_unavailable: false,
+    share: { run_id: "r", attempt: 1, item_id: "item" + i, revision: 1, recipient: "owner",
+      conversation_agent_id: "lead", author_agent_id: "lead", created: "2026-12-22T00:00:00Z",
+      summary: "🌍".repeat(600), question: "Which layout?", options: [], answer: "界".repeat(1600) },
+    marker: { read: true, archived: true, until: null },
+  }));
+  assert.ok(Buffer.byteLength(snapshot) < MAX_RESPONSE_BYTES);
+  assert.ok(Buffer.byteLength(JSON.stringify(items)) > MAX_RESPONSE_BYTES);
+  const mock = await startMockServer((_req, raw, res) => {
+    const { action, before } = JSON.parse(raw);
+    if (action === "snapshot") return res.end(snapshot);
+    const start = Number(before?.[1] ?? 0);
+    const next = start + 32 < items.length ? ["time", String(start + 32)] : null;
+    res.end(JSON.stringify({ digest: { server_id: "host", items: items.slice(start, start + 32), next } }));
+  });
+  const previous = process.env.ORDER_UP_SERVER_API;
+  process.env.ORDER_UP_SERVER_API = mock.url;
+  try {
+    const decision = async () => {
+      const result = await rpcRequest({ action: "snapshot" });
+      assert.equal(ownerInbox(result.issues, result.runs).count, 1);
+    };
+    await decision();
+    const pages = [];
+    let before = null;
+    do {
+      const { digest } = await rpcRequest({ action: "share_digest", before });
+      pages.push(digest);
+      before = digest.next;
+    } while (before);
+    const combined = combinePages(pages, "host");
+    assert.equal(combined.items.length, items.length);
+    assert.equal(combinePages(pages, "other"), undefined);
+    const groups = shareGroups(combined, [{ id: "r", attempt: 1, target_id: "demo", identifier: "APP-1" }], "host", 0);
+    assert.equal(groups.active.size, 0);
+    assert.equal(groups.hidden.get("demo · APP-1").at(-1).marker.read, true);
+    await decision();
+  } finally {
+    if (previous === undefined) delete process.env.ORDER_UP_SERVER_API;
+    else process.env.ORDER_UP_SERVER_API = previous;
+    await mock.close();
+  }
+});

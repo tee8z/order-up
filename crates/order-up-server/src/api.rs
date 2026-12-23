@@ -969,6 +969,16 @@ pub async fn controller_rpc(
                 .into_response();
         }
     };
+    use order_up_controller::rpc::ControllerRpcRequest;
+    let mut rpc_req = rpc_req;
+    if let ControllerRpcRequest::ShareDigest { server, .. }
+    | ControllerRpcRequest::MarkShare { server, .. } = &mut rpc_req
+    {
+        let Some(host) = state.paseo_server_id() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        *server = host;
+    }
     let mut origin = order_up_controller::rpc::TrustedRpcOrigin::default();
     if let order_up_controller::rpc::ControllerRpcRequest::ResolveDecisionChat(ref req) = rpc_req {
         let server_id = state.paseo_server_id();

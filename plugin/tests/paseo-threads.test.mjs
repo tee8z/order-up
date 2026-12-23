@@ -1090,11 +1090,15 @@ test("restarting before a feedback receipt reuses the same timeline ID and rende
 });
 
 test("a later decision does not suppress a deferred feedback page", async () => {
-  const ids = [];
+  const ids = [], wakes = [], receipts = [];
   const adapter = {
     async inspectParent() { return { exists: true, archived: false }; },
     async appendTimeline(_agent, item) { ids.push(item.id); },
-    async ack() {},
+    async wakeParent(_, prompt) { wakes.push(prompt); },
+    async ack(_, body) {
+      receipts.push(body.delivered_event_ids);
+      if (receipts.length === 1 || receipts.length === 3) throw new Error("lost receipt");
+    },
   };
   const seen = new Map();
   const notice = (seq, kind) => ({
@@ -1103,10 +1107,19 @@ test("a later decision does not suppress a deferred feedback page", async () => 
   });
   const first = notice(1, "share_reply");
   const second = notice(2, "share_reply");
-  for (const events of [[first, notice(3, "question")], [second], [second]]) {
-    const snap = makeSnapshot({ binding: { card_message_id: "card" }, events, latest_seq: 3 });
-    await reconcileBoundRunSnapshot(snap, snap.binding.paseo_server_id, adapter, seen);
+  const decision = notice(3, "question");
+  const stale = { ...notice(4, "question"), attempt: 1 };
+  decision.attempt = 2;
+  const deliver = events => {
+    const snap = makeSnapshot({ attempt: 2, binding: { card_message_id: "card" }, events, latest_seq: 4 });
+    return reconcileBoundRunSnapshot(snap, snap.binding.paseo_server_id, adapter, seen);
+  };
+  for (const page of [[first, decision, stale], [second]]) {
+    await assert.rejects(deliver(page), /lost receipt/);
+    await deliver(page);
   }
+  assert.equal(wakes.length, 1);
+  assert.deepEqual(receipts, [["1", "3"], ["1", "3"], ["2"], ["2"]]);
   assert.deepEqual(ids, ["order-up-notice:1", "order-up-notice:3", "order-up-notice:2"]);
 });
 
@@ -1241,4 +1254,41 @@ test("scope, revision, current question, protected workflow and recipient are re
   kitchen.owner = "other";
   assert.equal((await send(question)).status, "stale");
   assert.deepEqual(posts, []);
+});
+
+test("ten workers, a visual replacement and a lost blocker receipt produce one hosted interruption", async () => {
+  const snapshot = makeSnapshot({ attempt: 2, binding: { card_message_id: "lead-card" }, stage: "needs_you" });
+  const append = (kind, payload, history = false, attempt = snapshot.attempt) => {
+    const seq = snapshot.events.length + 1;
+    snapshot.events.push({ run_id: snapshot.run_id, seq, event_id: kind + seq, attempt, kind,
+      stage: snapshot.stage, summary: kind, payload_json: JSON.stringify(payload),
+      record_in_history: history, delivered_to_chat: false, created: snapshot.updated });
+  };
+  for (let i = 0; i < 10; i++) append("progress", { worker_agent_id: "worker-" + i });
+  append("question", { question_id: "superseded" }, true, 1);
+  append("retry", {});
+  for (const revision of [1, 2]) append("share", { item_id: "layout", revision, artifact_ref: "visual-" + revision });
+  append("question", { question_id: "blocker" }, true);
+  const seen = new Map();
+  const notices = [], wakes = [];
+  let receipts = 0;
+  const adapter = {
+    async inspectParent() { return { exists: true, archived: false }; },
+    async appendTimeline(_, item) { notices.push(item.data.questionId); },
+    async wakeParent(_, prompt) { wakes.push(prompt); },
+    async ack(_, body) {
+      assert.deepEqual(body.delivered_event_ids, ["question15"]);
+      if (++receipts === 1) throw new Error("lost receipt");
+    },
+  };
+  const replay = state => reconcileBoundRunSnapshot(snapshot, snapshot.binding.paseo_server_id, adapter, state,
+    { hostedChatReplies: true });
+  await assert.rejects(replay(seen), /lost receipt/);
+  await replay(seen);
+  snapshot.events.at(-1).delivered_to_chat = true;
+  await replay(new Map());
+  assert.equal(receipts, 2);
+  assert.deepEqual(notices, ["blocker"]);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0], /order_up_write reply_question/);
 });

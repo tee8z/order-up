@@ -1,5 +1,16 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { runShareSchema } from "./paseo-threads";
+const marker = z.object({ read: z.boolean(), archived: z.boolean(), until: z.number().int().nullable() });
+const cursor = z.tuple([z.string(), z.string()]).nullable();
+const digest = z.object({
+  next: cursor,
+  server_id: z.string().min(1),
+  items: z.array(z.object({ event_id: z.string(), parent_unavailable: z.boolean(), share: runShareSchema, marker: marker.nullable() })),
+});
+export type Digest = z.infer<typeof digest>;
+export type DigestItem = Digest["items"][number];
+
 export const issue = z.object({
   id: z.number(), identifier: z.string(), project_id: z.number(), title: z.string(),
   description: z.string().nullish().transform(value => value ?? ""), status: z.string(), seq: z.number(),
@@ -31,6 +42,7 @@ export const run = z.object({
   head: z.string().nullable(), tree: z.string().nullable(), agent_id: z.string().nullable(),
   target_id: z.string(), stage_id: z.string().default(""),
   inbox_question: z.object({
+    parent_unavailable: z.boolean().optional(),
     question_id: z.string(), server_id: z.string(), conversation_agent_id: z.string(),
     worker_agent_id: z.string().nullable(), created: z.string(),
   }).optional(),
@@ -193,6 +205,9 @@ const maintenanceTask = z.discriminatedUnion("kind",[
 export type MaintenanceTask = z.infer<typeof maintenanceTask>;
 const action = z.discriminatedUnion("action", [
   z.object({action: z.literal("snapshot")}),
+  z.object({ action: z.literal("share_digest"), before: cursor }),
+  z.object({ action: z.literal("mark_share"), event_id: z.string().min(1),
+    expected: marker.nullable(), mark: z.enum(["read", "archive", "snooze", "restore"]) }),
   z.object({action:z.literal("queue_status")}),
   z.object({action:z.literal("enqueue"),run_id:z.string().uuid(),head:z.string().regex(/^[a-f0-9]{40}$/)}),
   z.object({action:z.literal("dequeue"),id:z.number().int().positive()}),
@@ -246,6 +261,7 @@ export const result = z.object({
     source_ref:z.string(), source_head:z.string(), candidate:z.string().nullish(), state:z.string(),
     position:z.number().int().nullish(), can_approve:z.boolean().optional(), can_enqueue:z.boolean().optional(), message:z.string().nullish(),
   })).optional(),
+  digest: digest.optional(),
   inbox: z.object({default_project_id:z.number().int().positive().nullable()}).optional(),
   identifier: z.string().optional(),
   message: z.string().optional(), issues: z.array(issue).optional(), runs: z.array(run).optional(),

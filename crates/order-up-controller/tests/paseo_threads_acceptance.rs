@@ -596,6 +596,19 @@ async fn acceptance_all_six_paseo_thread_exercises() {
         .await
         .is_err());
 
+    // An unavailable parent leaves this blocker visible, with its original context.
+    db.mark_thread_parent_unavailable(run2.clone(), "Archived".into())
+        .await
+        .unwrap();
+    let unavailable = order_up_db::paseo_threads::inbox_questions(db.readers(), "tee8z")
+        .await
+        .unwrap();
+    let retained = &unavailable[&(run2.clone(), 1)];
+    assert!(retained.parent_unavailable);
+    assert_eq!(retained.question_id, q_b.question_id);
+    assert_eq!(retained.worker_agent_id, q_b.worker_agent_id);
+    assert_eq!(retained.created, q_b.created);
+
     // Retry run2 (attempt 1 -> 2, supersedes q_b), then submit stale q_b answer -> rejected, zero side effects.
     controller
         .handle_rpc(json!({ "action": "retry", "run_id": run2 }))
@@ -1367,6 +1380,61 @@ async fn optional_share_allows_verification_and_retains_late_feedback_without_re
         .handle_rpc_with_origin(post, origin)
         .await
         .unwrap();
+    let digest = || async {
+        let items = db
+            .read_handle()
+            .share_digest("tee8z", "srv_lab_001", None)
+            .await
+            .unwrap()
+            .items;
+        serde_json::to_value(items).unwrap()
+    };
+    let phone = digest().await;
+    let desktop = digest().await;
+    assert_eq!(phone.as_array().unwrap().len(), 1);
+    assert_eq!(phone, desktop);
+    for (owner, host) in [("other", "srv_lab_001"), ("tee8z", "other")] {
+        assert!(db
+            .read_handle()
+            .share_digest(owner, host, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+    }
+    let change = |expected: serde_json::Value, mark: &str| {
+        let wire = json!({"action":"mark_share", "event_id":phone[0]["event_id"], "expected":expected, "mark":mark});
+        let ControllerRpcRequest::MarkShare { request, .. } =
+            ControllerRpcRequest::from_value(wire).unwrap()
+        else {
+            panic!()
+        };
+        controller.handle_rpc_with_origin(
+            ControllerRpcRequest::MarkShare {
+                server: "srv_lab_001".into(),
+                request,
+            },
+            TrustedRpcOrigin::default(),
+        )
+    };
+    change(phone[0]["marker"].clone(), "read").await.unwrap();
+    assert!(change(desktop[0]["marker"].clone(), "archive")
+        .await
+        .is_err());
+    let read = digest().await;
+    assert_eq!(read[0]["marker"]["read"], true);
+    change(read[0]["marker"].clone(), "snooze").await.unwrap();
+    let snoozed = digest().await;
+    assert!(snoozed[0]["marker"]["until"].is_number());
+    change(snoozed[0]["marker"].clone(), "restore")
+        .await
+        .unwrap();
+    let restored = digest().await;
+    assert_eq!(restored, read);
+    change(restored[0]["marker"].clone(), "archive")
+        .await
+        .unwrap();
+    assert_eq!(digest().await[0]["marker"]["archived"], true);
     let active = db
         .read_handle()
         .run_thread_snapshot(id, 0)
@@ -1393,6 +1461,9 @@ async fn optional_share_allows_verification_and_retains_late_feedback_without_re
     for _ in 0..2 {
         controller.handle_rpc(reply.clone()).await.unwrap();
     }
+    let answered = digest().await;
+    assert_eq!(answered[0]["share"]["answer"], "Looks good.");
+    assert_eq!(answered[0]["marker"]["archived"], true);
     let done = db
         .read_handle()
         .run_thread_snapshot(id, i64::MAX)
@@ -1423,6 +1494,27 @@ async fn optional_share_allows_verification_and_retains_late_feedback_without_re
         .any(|e| e.kind == "share_reply" && !e.delivered_to_chat));
     assert_eq!(done.stage, "done");
     assert_eq!(done.shares[0].answer.as_deref(), Some("Looks good."));
+    assert_eq!(answered[0]["parent_unavailable"], false);
+    db.mark_thread_parent_unavailable(id.into(), "Archived".into())
+        .await
+        .unwrap();
+    assert_eq!(digest().await[0]["parent_unavailable"], true);
+    db.append_run_thread_event(order_up_db::AppendRunThreadEventRequest {
+        run_id: id.into(),
+        attempt: 1,
+        event_id: format!("{id}:superseded"),
+        kind: "superseded".into(),
+        stage: "closed".into(),
+        summary: "Replaced".into(),
+        payload_json: json!({"replacement_run_id":"new"}).to_string(),
+        record_in_history: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(digest().await, json!([]));
+    assert!(change(answered[0]["marker"].clone(), "restore")
+        .await
+        .is_err());
     assert!(paseo.sent_messages.lock().unwrap().is_empty());
     assert!(paseo.launched_coders.lock().unwrap().is_empty());
 }

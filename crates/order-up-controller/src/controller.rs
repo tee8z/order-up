@@ -3636,6 +3636,26 @@ impl Controller {
                     .ok_or_else(|| anyhow!("Lific status unavailable"))
             }
             ControllerRpcRequest::Snapshot => self.rpc_snapshot().await,
+            ControllerRpcRequest::ShareDigest { server, before } => {
+                ensure!(!server.is_empty(), "Missing inbox server");
+                // Keep the decision response independent of the size and
+                // availability of optional share history.
+                let page = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .share_digest(self.owner(), &server, before.as_ref())
+                    .await?;
+                Ok(json!({"digest": {"server_id": server, "items": page.items, "next": page.next}}))
+            }
+            ControllerRpcRequest::MarkShare { server, request } => {
+                ensure!(!server.is_empty(), "Missing inbox server");
+                self.deps
+                    .db
+                    .mark_share(self.owner().to_owned(), server, request)
+                    .await?;
+                Ok(json!({"message":"Share updated."}))
+            }
             ControllerRpcRequest::Detail(req) => self.rpc_detail(&req).await,
             ControllerRpcRequest::Create(req) => self.rpc_create(&req).await,
             ControllerRpcRequest::Reply(req) => self.rpc_reply(&req).await,
