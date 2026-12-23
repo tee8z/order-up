@@ -15,6 +15,7 @@
 //!   (`prefer_provider`, `disable_provider`, `release_coder_slot`, `retry_run`)
 //!   under strict safety invariants, cooldowns, and hourly caps.
 
+pub(crate) mod throughput;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -229,6 +230,8 @@ pub struct BuilderWatcherState {
     pub last_ai_run_at: Option<String>,
     #[serde(default)]
     pub last_audit_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_throughput_report: Option<String>,
     #[serde(default)]
     pub last_trigger: Option<String>,
     #[serde(default)]
@@ -2737,7 +2740,7 @@ mod tests {
         OffsetDateTime::parse("2026-12-12T16:00:00Z", &Rfc3339).unwrap()
     }
 
-    fn sample_run(id: &str, stage: &str, attempt: i64) -> RunRow {
+    pub(super) fn sample_run(id: &str, stage: &str, attempt: i64) -> RunRow {
         RunRow {
             id: id.to_owned(),
             issue_id: 42,

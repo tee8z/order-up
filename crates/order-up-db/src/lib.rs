@@ -35,6 +35,7 @@ pub mod review_escapes;
 pub mod sandbox_receipts;
 pub mod scorers;
 pub mod store;
+pub mod throughput;
 pub mod timeline;
 pub mod trace;
 pub mod write_db;

@@ -8434,6 +8434,24 @@ impl Controller {
             trigger,
             WakeupTrigger::PeriodicAudit | WakeupTrigger::Manual
         );
+        // Keep advisory evidence outside the model prompt and all action paths.
+        let mut summary_copy = verdict.summary;
+        let throughput = if is_audit_run {
+            let db = self.deps.db.read_handle();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::builder_watcher::throughput::collect(&db, &runs, now, &working_state),
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        if let Some(report) = &throughput {
+            summary_copy.push('\n');
+            summary_copy.push_str(report);
+        }
         let run_record = WatcherRunRecord {
             run_id: watcher_run_id,
             at: now_stamp.clone(),
@@ -8442,14 +8460,13 @@ impl Controller {
             status: run_status.clone(),
             provider: Some(provider),
             model: Some(model),
-            summary: verdict.summary.clone(),
+            summary: summary_copy.clone(),
             tripwire_codes: alerts.into_iter().map(|a| a.code).collect(),
             actions: action_records,
             issues_filed,
             escalations_raised: escalations_raised.clone(),
             paseo_agent_id,
         };
-        let summary_copy = verdict.summary;
         let resolved_for_merge = resolved_fp_set.clone();
         let sig_for_merge = alert_signature.clone();
 
@@ -8461,6 +8478,9 @@ impl Controller {
                 cur.last_ai_run_at = Some(now_stamp.clone());
                 if is_audit_run {
                     cur.last_audit_at = Some(now_stamp.clone());
+                    if throughput.is_some() {
+                        cur.last_throughput_report.clone_from(&throughput);
+                    }
                 }
                 cur.last_trigger = Some(trigger_label.clone());
                 cur.last_status = Some(run_status.clone());
