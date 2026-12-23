@@ -477,6 +477,7 @@ impl Drop for InFlightGuard<'_> {
 
 struct MockPaseo {
     lose_launch_reply: AtomicBool,
+    fail_send_agent: AtomicBool,
     launcher: Mutex<Option<order_up_adapters::paseo::CookLauncher>>,
     requested_reports: Mutex<Vec<Uuid>>,
     replies: Mutex<Vec<(Uuid, String)>>,
@@ -541,6 +542,7 @@ git diff --cached --binary HEAD
         Self {
             behavior,
             lose_launch_reply: AtomicBool::new(false),
+            fail_send_agent: AtomicBool::new(false),
             launcher: Mutex::new(None),
             requested_reports: Mutex::new(Vec::new()),
             replies: Mutex::new(Vec::new()),
@@ -719,6 +721,9 @@ impl Paseo for MockPaseo {
     }
 
     async fn send_agent(&self, id: Uuid, prompt: &str) -> AdapterResult<()> {
+        if self.fail_send_agent.load(Ordering::SeqCst) {
+            return Err(AdapterError::refused(Some(404), "agent session is gone"));
+        }
         self.replies.lock().unwrap().push((id, prompt.to_owned()));
         Ok(())
     }
@@ -9870,6 +9875,109 @@ async fn hosted_idle_progress_requests_one_report_then_verifies_the_original_bra
     assert_eq!(row.attempt, 1);
     assert_eq!(row.head.as_deref(), Some(head.as_str()));
     assert_eq!(*h.paseo.requested_reports.lock().unwrap(), [agent_id]);
+    close_writer(h.writer).await;
+}
+
+/// Raise an owner question on a fresh remote run and return the run id, the
+/// attempt and the pending question id.
+async fn raise_owner_question(h: &TestHarness) -> (String, i64, String) {
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action":"enqueue_run","target_id":"demo","title":"Ask the owner",
+            "instructions":"Ask for the expected output format before making changes."
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(h, &id, "coding", 3).await;
+    assert_eq!(stage, "coding", "{summary}");
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type":"assistant_message","text":"NEEDS_OWNER: Which format should I use?"
+    })];
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    h.controller
+        .pipeline_context()
+        .step_run(&row, CancellationToken::new())
+        .await
+        .unwrap();
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(row.stage, "needs_you", "{}", row.summary);
+    let questions = h.db.read_handle().run_questions(&id).await.unwrap();
+    assert_eq!(questions.len(), 1);
+    (id, row.attempt, questions[0].question_id.clone())
+}
+
+#[tokio::test]
+async fn owner_reply_requeues_with_answer_when_worker_session_is_gone() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+    )
+    .await;
+    let (id, attempt, question_id) = raise_owner_question(&h).await;
+    h.paseo.fail_send_agent.store(true, Ordering::SeqCst);
+
+    let reply = h
+        .controller
+        .handle_rpc(json!({
+            "action":"reply_run_question","run_id":id,"attempt":attempt,
+            "question_id":question_id,"answer":"Use CSV."
+        }))
+        .await
+        .unwrap();
+    assert_eq!(reply["delivery_mode"], "requeued_with_answer");
+    assert_eq!(reply["delivered"], true);
+    assert_eq!(reply["release_approval"], false);
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains("agent session is gone"), "{message}");
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(row.stage, "queued");
+    assert_eq!(row.attempt, attempt + 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn owner_reply_reports_recorded_only_when_retry_is_refused() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.limits.max_attempts = 1;
+        },
+    )
+    .await;
+    let (id, attempt, question_id) = raise_owner_question(&h).await;
+    h.paseo.fail_send_agent.store(true, Ordering::SeqCst);
+
+    let reply = h
+        .controller
+        .handle_rpc(json!({
+            "action":"reply_run_question","run_id":id,"attempt":attempt,
+            "question_id":question_id,"answer":"Use CSV."
+        }))
+        .await
+        .unwrap();
+    assert_eq!(reply["delivery_mode"], "recorded");
+    assert_eq!(reply["delivered"], false);
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains("Attempts are limited to 1"), "{message}");
+    assert!(!message.contains("delivered to"), "{message}");
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(row.stage, "needs_you");
+    assert_eq!(row.attempt, attempt);
+    let questions = h.db.read_handle().run_questions(&id).await.unwrap();
+    assert_eq!(questions[0].status, "answered");
     close_writer(h.writer).await;
 }
 

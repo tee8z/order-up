@@ -98,6 +98,7 @@ pub mod decision_chat;
 mod discovery;
 mod draft_actions;
 mod git_enrollment;
+mod reply_delivery;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
 };
@@ -7488,83 +7489,16 @@ impl Controller {
             outcome.question.prompt.chars().take(400).collect::<String>(),
             answer
         );
-        let mut delivery_mode = "recorded";
-        if outcome.run_stage == "needs_you" {
-            let resumed = if let Some(worker_uuid) = outcome
-                .worker_agent_id
-                .as_deref()
-                .and_then(|id| Uuid::parse_str(id).ok())
-            {
-                if self
-                    .deps
-                    .paseo
-                    .send_agent(worker_uuid, &worker_prompt)
-                    .await
-                    .is_ok()
-                {
-                    let _ = self
-                        .deps
-                        .db
-                        .update_worker_session_by_agent(
-                            run_id.clone(),
-                            attempt,
-                            "implement".to_owned(),
-                            worker_uuid.to_string(),
-                            "running".to_owned(),
-                            Some("answered".to_owned()),
-                        )
-                        .await;
-                    let _ = self
-                        .deps
-                        .db
-                        .record_run_event(order_up_db::RecordRunEventRequest {
-                            run_id: run_id.clone(),
-                            stage: "coding".to_owned(),
-                            summary: "Owner answered question; worker resumed.".to_owned(),
-                            stamp: None,
-                            notice: None,
-                            emit_outbox: false,
-                        })
-                        .await;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if resumed {
-                delivery_mode = "resumed_worker";
-            } else if let Some(run) = self.deps.db.read_handle().run_by_id(&run_id).await? {
-                let registry = self.deps.config.load_registry();
-                if let Some(profile) = registry.targets.get(&run.target_id) {
-                    if self
-                        .deps
-                        .db
-                        .queue_retry(
-                            run.id.clone(),
-                            self.deps.config.limits.max_attempts as i64,
-                            profile.digest(),
-                            run.fingerprint.clone(),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        delivery_mode = "requeued_with_answer";
-                    }
-                }
-            }
-        }
-
-        Ok(json!({
-            "run_id": run_id,
-            "attempt": attempt,
-            "question_id": question_id,
-            "delivered": true,
-            "delivery_mode": delivery_mode,
-            "release_approval": false,
-            "message": "Reply delivered to the active worker. Replies never enqueue a second task or approve releases.",
-        }))
+        let delivery = self
+            .deliver_owner_answer(reply_delivery::OwnerAnswer {
+                run_id: &run_id,
+                attempt,
+                run_stage: &outcome.run_stage,
+                worker_agent_id: outcome.worker_agent_id.as_deref(),
+                worker_prompt: &worker_prompt,
+            })
+            .await;
+        Ok(delivery.to_response(&run_id, attempt, &question_id))
     }
 
     async fn rpc_land_queue_add(
