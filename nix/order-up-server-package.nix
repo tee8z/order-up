@@ -1,4 +1,4 @@
-{ lib, rustPlatform, git }:
+{ lib, rustPlatform, git, which }:
 
 # The unified order up web UI, loopback JSON API, and Rust controller
 # (crates/order-up-server), composing crates/order-up-board alongside the Orders,
@@ -14,6 +14,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../.order-up.toml
+      ../benchmarks/code-intel-ab
       ../benchmarks/order-up-core
       ../crates
       ../kitchen/agents.toml
@@ -28,7 +29,9 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
   cargoBuildFlags = [ "-p" "order-up-server" ];
   cargoTestFlags = [ "-p" "order-up-server" ];
-  nativeCheckInputs = [ git ];
+  # Evaluation tests load the shipped code-intel-ab suite and locate Git with
+  # which before installing their stalling shims.
+  nativeCheckInputs = [ git which ];
 
   meta = {
     description = "Unified order up web UI, loopback JSON API, and Rust controller";
