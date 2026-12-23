@@ -373,6 +373,7 @@ export async function reconcileBoundRunSnapshot(
 
   const needsCard = !binding.card_message_id && !state.cardPlaced;
   const pendingNotices: RunThreadEvent[] = [];
+  const retryReceipts: string[] = [];
   for (const ev of snapshot.events) {
     if (!ev.record_in_history || ev.delivered_to_chat) {
       // A later progress event must not advance past a deferred history notice.
@@ -380,7 +381,13 @@ export async function reconcileBoundRunSnapshot(
       state.ids.add(ev.event_id);
       continue;
     }
-    if (state.ids.has(ev.event_id) || ev.seq <= state.maxSeq) continue;
+    if (state.ids.has(ev.event_id)) {
+      if (ev.kind === "share_reply") retryReceipts.push(ev.event_id);
+      continue;
+    }
+    // Feedback is paged by receipt. A later decision can arrive before the
+    // next feedback page, so use the stable event ID for these notices.
+    if (ev.kind !== "share_reply" && ev.seq <= state.maxSeq) continue;
     // Ignore stale events from earlier attempts if a newer attempt is already active,
     // except final outcome records for the current attempt.
     if (ev.attempt < snapshot.attempt && ev.kind === "question") {
@@ -389,6 +396,7 @@ export async function reconcileBoundRunSnapshot(
     }
     pendingNotices.push(ev);
   }
+  if (retryReceipts.length) await adapter.ack(snapshot.run_id, { delivered_event_ids: retryReceipts });
   if (!needsCard && pendingNotices.length === 0) return;
 
   const parent = await adapter.inspectParent(binding.conversation_agent_id);
@@ -596,7 +604,7 @@ function createThreadReconciler(
     if (!paseo || stop.signal.aborted) return;
     try {
       const serverId = await readLocalServerId(paseo, env);
-      const qs = serverId ? `?server_id=${encodeURIComponent(serverId)}` : "";
+      const qs = serverId ? `?delivery=true&server_id=${encodeURIComponent(serverId)}` : "?delivery=true";
       const reply = await orderUpGet(`/api/v1/paseo/threads/runs${qs}`, {
         timeoutMs: 10_000,
         maxBytes: 2 * 1024 * 1024,
@@ -621,7 +629,7 @@ function createThreadReconciler(
       try {
         const base = resolveServerApi(env);
         const serverId = paseo ? await readLocalServerId(paseo, env) : null;
-        const qs = serverId ? `?server_id=${encodeURIComponent(serverId)}` : "";
+        const qs = serverId ? `?delivery=true&server_id=${encodeURIComponent(serverId)}` : "?delivery=true";
         const sseHeaders: Record<string, string> = { accept: "text/event-stream" };
         const token = env.ORDER_UP_API_TOKEN?.trim() || env.ORDERUP_API_TOKEN?.trim();
         if (token) sseHeaders[LOCAL_API_TOKEN_HEADER] = token;
@@ -798,6 +806,51 @@ function buildOrderUpAgentTools(
     },
   });
 
+  const shareTool = defineAgentTool({
+    name: "order_up_share_result",
+    description: "Share a concise result or optional feedback question from this conversation's bound run. Continue work. Keep routine progress private and use the decision flow for blockers. Reuse item_id and revision on retry, increase revision for replacements. Credit a worker only for an explicit artifact.",
+    input: z.object({
+      run_id: z.string().uuid(),
+      attempt: z.number().int().positive(),
+      item_id: z.string().regex(/^[A-Za-z0-9_-]{1,96}$/),
+      revision: z.number().int().positive(),
+      summary: z.string().trim().min(1).max(600),
+      question: z.string().trim().min(1).max(400).optional(),
+      recommendation: z.string().trim().min(1).max(400).optional(),
+      options: z.array(z.string().trim().min(1).max(120)).max(8).optional(),
+      artifact_ref: z.string().trim().min(1).max(512).optional(),
+      author_agent_id: z.string().uuid().optional(),
+    }).strict(),
+    async execute(input, { agent, paseo }) {
+      reconciler.attach(paseo);
+      const secret = await readOriginSecret(env);
+      const identity = await readKitchenIdentity(env);
+      const serverId = (await readLocalServerId(paseo, env)) ?? identity.serverId;
+      if (!secret || !identity.owner || !serverId) {
+        return { isError: true, text: "A verified Order Up conversation is required." };
+      }
+      const { context, proof } = signOriginPayload({
+        owner: identity.owner, server_id: serverId, agent_id: agent.id,
+        workspace_id: agent.workspaceId ?? null,
+      }, secret);
+      const { run_id, ...post } = input;
+      const reply = await orderUpPostWithHeaders(
+        `/api/v1/runs/${encodeURIComponent(run_id)}/shares`,
+        { ...post, recipient: identity.owner, author_agent_id: post.author_agent_id ?? agent.id },
+        {
+          [ORIGIN_CONTEXT_HEADER]: context,
+          [ORIGIN_PROOF_HEADER]: proof,
+          [SUBMISSION_ID_HEADER]: randomUUID(),
+        }, env,
+      );
+      if (reply.status !== 200) {
+        return { isError: true, text: extractErrorMessage(reply.body, `Order Up HTTP ${reply.status}`) };
+      }
+      await reconciler.reconcileNow();
+      return { text: reply.body };
+    },
+  });
+
   const replyTool = defineAgentTool({
     name: "order_up_reply_question",
     description:
@@ -829,7 +882,7 @@ function buildOrderUpAgentTools(
     },
   });
 
-  return hostedChatReplies ? [enqueueTool] : [enqueueTool, replyTool];
+  return hostedChatReplies ? [enqueueTool, shareTool] : [enqueueTool, shareTool, replyTool];
 }
 
 export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.ProcessEnv = process.env) {

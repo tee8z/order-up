@@ -1321,3 +1321,182 @@ async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
         "running"
     );
 }
+
+#[tokio::test]
+async fn optional_share_allows_verification_and_retains_late_feedback_without_relaunch() {
+    use order_up_controller::rpc::{ControllerRpcRequest, TrustedRpcOrigin};
+    let tmp = TempDir::new().unwrap();
+    let paseo = Arc::new(RecordingPaseo::default());
+    let (controller, db, _writer) = setup_controller(&tmp, paseo.clone()).await;
+    let chat = Uuid::new_v4();
+    paseo.register_chat(chat, "ws", false);
+    let lead = VerifiedPaseoOrigin {
+        owner: "tee8z".into(),
+        server_id: "srv_lab_001".into(),
+        conversation_agent_id: chat.to_string(),
+        workspace_id: Some("ws".into()),
+        submission_id: "sub-preview-0001".into(),
+    };
+    let task = enqueue_bound(
+        &controller,
+        "Update preview",
+        "Verify the preview on a narrow screen.",
+        &lead,
+    )
+    .await;
+    let id = task["run_id"].as_str().unwrap();
+    let stage = |stage: &str| RecordRunEventRequest {
+        run_id: id.into(),
+        stage: stage.into(),
+        summary: stage.into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    };
+    db.record_run_event(stage("coding")).await.unwrap();
+    let post = ControllerRpcRequest::from_value(json!({
+        "action":"post_run_share","run_id":id,"attempt":1,"item_id":"layout","revision":1,
+        "recipient":"tee8z","author_agent_id":chat,"summary":"The preview fits.","question":"Any feedback?"
+    })).unwrap();
+    assert!(!post.wakes_controller());
+    let origin = TrustedRpcOrigin {
+        verified_paseo_origin: Some(lead),
+        paseo_thread: None,
+    };
+    controller
+        .handle_rpc_with_origin(post, origin)
+        .await
+        .unwrap();
+    let active = db
+        .read_handle()
+        .run_thread_snapshot(id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.stage, "coding");
+    assert!(active.pending_question.is_none());
+    db.record_run_event(stage("verification_queued"))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.read_handle()
+            .run_thread_snapshot(id, 0)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "verification_queued"
+    );
+    db.record_run_event(stage("done")).await.unwrap();
+    let reply = json!({"action":"reply_run_share","run_id":id,"attempt":1,"item_id":"layout","revision":1,
+        "recipient":"tee8z","conversation_agent_id":chat,"answer":"Looks good."});
+    for _ in 0..2 {
+        controller.handle_rpc(reply.clone()).await.unwrap();
+    }
+    let done = db
+        .read_handle()
+        .run_thread_snapshot(id, i64::MAX)
+        .await
+        .unwrap()
+        .unwrap();
+    let cards = db
+        .read_handle()
+        .run_thread_delivery_for_server(Some("srv_lab_001"), None, 10)
+        .await
+        .unwrap();
+    let feedback = cards[0]
+        .events
+        .iter()
+        .find(|e| e.kind == "share_reply")
+        .unwrap();
+    db.mark_thread_events_delivered(id.into(), vec![feedback.event_id.clone()])
+        .await
+        .unwrap();
+    let replay = db
+        .read_handle()
+        .run_thread_delivery_for_server(Some("srv_lab_001"), None, 10)
+        .await
+        .unwrap();
+    assert!(!replay[0]
+        .events
+        .iter()
+        .any(|e| e.kind == "share_reply" && !e.delivered_to_chat));
+    assert_eq!(done.stage, "done");
+    assert_eq!(done.shares[0].answer.as_deref(), Some("Looks good."));
+    assert!(paseo.sent_messages.lock().unwrap().is_empty());
+    assert!(paseo.launched_coders.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unavailable_parent_rejects_stale_share_writes_but_keeps_receipts_readable() {
+    use order_up_controller::rpc::{ControllerRpcRequest, TrustedRpcOrigin};
+
+    let tmp = TempDir::new().unwrap();
+    let paseo = Arc::new(RecordingPaseo::default());
+    let (controller, db, _writer) = setup_controller(&tmp, paseo.clone()).await;
+    let chat = Uuid::new_v4();
+    paseo.register_chat(chat, "ws", false);
+    let lead = VerifiedPaseoOrigin {
+        owner: "tee8z".into(),
+        server_id: "srv_lab_001".into(),
+        conversation_agent_id: chat.to_string(),
+        workspace_id: Some("ws".into()),
+        submission_id: "sub-feedback-0001".into(),
+    };
+    let task = enqueue_bound(
+        &controller,
+        "Review preview",
+        "Check the draft on a narrow screen.",
+        &lead,
+    )
+    .await;
+    let id = task["run_id"].as_str().unwrap();
+    let origin = TrustedRpcOrigin {
+        verified_paseo_origin: Some(lead),
+        paseo_thread: None,
+    };
+    let publish = |item: &str, revision: i64| {
+        let req = ControllerRpcRequest::from_value(json!({
+            "action":"post_run_share","run_id":id,"attempt":1,"item_id":item,"revision":revision,
+            "recipient":"tee8z","author_agent_id":chat,"summary":"Preview ready","question":"Any feedback?"
+        })).unwrap();
+        controller.handle_rpc_with_origin(req, origin.clone())
+    };
+    let answer = |item: &str, text: &str| {
+        controller.handle_rpc(json!({
+            "action":"reply_run_share","run_id":id,"attempt":1,"item_id":item,"revision":1,
+            "recipient":"tee8z","conversation_agent_id":chat,"answer":text
+        }))
+    };
+    let pending = publish("pending", 1).await.unwrap();
+    publish("answered", 1).await.unwrap();
+    let receipt = answer("answered", "Keep it").await.unwrap();
+    let read = db.read_handle();
+    let before = read.run_thread_snapshot(id, 0).await.unwrap().unwrap();
+    assert!(!before.binding.parent_unavailable);
+    db.mark_thread_parent_unavailable(id.into(), "Parent archived".into())
+        .await
+        .unwrap();
+
+    for result in [
+        publish("new", 1).await,
+        publish("pending", 2).await,
+        answer("pending", "Too late").await,
+    ] {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("originating conversation is unavailable"));
+    }
+    assert!(answer("answered", "Changed").await.is_err());
+    assert_eq!(publish("pending", 1).await.unwrap(), pending);
+    assert_eq!(answer("answered", "Keep it").await.unwrap(), receipt);
+    let after = read.run_thread_snapshot(id, 0).await.unwrap().unwrap();
+    assert!(after.binding.parent_unavailable);
+    assert_eq!(after.shares, before.shares);
+    assert_eq!(after.events, before.events);
+    assert_eq!(after.latest_seq, before.latest_seq);
+    assert_eq!(after.stage, before.stage);
+    assert!(paseo.sent_messages.lock().unwrap().is_empty());
+    assert!(paseo.launched_coders.lock().unwrap().is_empty());
+}

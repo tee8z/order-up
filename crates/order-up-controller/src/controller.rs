@@ -3669,6 +3669,35 @@ impl Controller {
                 self.rpc_attach_session(&req, origin.verified_paseo_origin)
                     .await
             }
+            ControllerRpcRequest::PostRunShare(req) => {
+                let lead = origin
+                    .verified_paseo_origin
+                    .ok_or_else(|| anyhow!("A verified Paseo conversation is required."))?;
+                ensure!(lead.owner == self.owner(), "Unexpected share owner.");
+                let observer = order_up_db::paseo_threads::ResumeObserver {
+                    owner: lead.owner,
+                    server_id: lead.server_id,
+                    agent_id: lead.conversation_agent_id,
+                };
+                let share = self
+                    .deps
+                    .db
+                    .change_share(order_up_db::run_shares::Change::Publish(*req, observer))
+                    .await?;
+                Ok(serde_json::to_value(share)?)
+            }
+            ControllerRpcRequest::ReplyRunShare(req) => {
+                ensure!(
+                    req.recipient == self.owner(),
+                    "Only the configured owner can answer."
+                );
+                let share = self
+                    .deps
+                    .db
+                    .change_share(order_up_db::run_shares::Change::Answer(*req))
+                    .await?;
+                Ok(serde_json::to_value(share)?)
+            }
             ControllerRpcRequest::ReplyRunQuestion(req) => self.rpc_reply_run_question(&req).await,
             ControllerRpcRequest::Cancel(req) => {
                 ensure!(!req.run_id.is_empty(), "Missing required field `run_id`");

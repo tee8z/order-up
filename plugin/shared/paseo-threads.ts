@@ -98,6 +98,24 @@ export const runThreadEventSchema = z.object({
   created: z.string(),
 });
 
+export const runShareSchema = z.object({
+  run_id: z.string(),
+  item_id: z.string(),
+  revision: z.number().int().positive(),
+  attempt: z.number().int(),
+  recipient: z.string(),
+  conversation_agent_id: z.string(),
+  author_agent_id: z.string(),
+  summary: z.string(),
+  question: z.string().optional(),
+  recommendation: z.string().optional(),
+  options: z.array(z.string()),
+  artifact_ref: z.string().optional(),
+  answer: z.string().optional(),
+  created: z.string(),
+});
+export type RunShare = z.infer<typeof runShareSchema>;
+
 export const runThreadSnapshotSchema = z.object({
   binding: runPaseoBindingSchema,
   run_id: z.string(),
@@ -115,6 +133,7 @@ export const runThreadSnapshotSchema = z.object({
   review_status: z.string().nullable(),
   next_actions: z.array(z.string()),
   pending_question: runQuestionSchema.nullable(),
+  shares: z.array(runShareSchema).default([]),
   attempts: z.array(runWorkerSessionSchema),
   events: z.array(runThreadEventSchema),
   latest_seq: z.number().int(),

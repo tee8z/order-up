@@ -1645,6 +1645,37 @@ impl OrderUpReadDb {
         conversation_agent_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<crate::paseo_threads::RunThreadSnapshot>> {
+        self.thread_snapshots(
+            paseo_server_id,
+            conversation_agent_id,
+            limit,
+            crate::paseo_threads::ThreadView::Detail(0),
+        )
+        .await
+    }
+
+    pub async fn run_thread_delivery_for_server(
+        &self,
+        paseo_server_id: Option<&str>,
+        conversation_agent_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::paseo_threads::RunThreadSnapshot>> {
+        self.thread_snapshots(
+            paseo_server_id,
+            conversation_agent_id,
+            limit.min(100),
+            crate::paseo_threads::ThreadView::Delivery,
+        )
+        .await
+    }
+
+    async fn thread_snapshots(
+        &self,
+        paseo_server_id: Option<&str>,
+        conversation_agent_id: Option<&str>,
+        limit: i64,
+        view: crate::paseo_threads::ThreadView,
+    ) -> Result<Vec<crate::paseo_threads::RunThreadSnapshot>> {
         let mut snap = self.acquire_snapshot().await?;
         let res = async {
             let bindings = crate::paseo_threads::bindings_for_server(
@@ -1657,7 +1688,7 @@ impl OrderUpReadDb {
             let mut out = Vec::with_capacity(bindings.len());
             for b in bindings {
                 if let Some(item) =
-                    crate::paseo_threads::run_thread_snapshot(snap.conn(), &b.run_id, 0).await?
+                    crate::paseo_threads::snapshot_for_view(snap.conn(), &b.run_id, view).await?
                 {
                     out.push(item);
                 }

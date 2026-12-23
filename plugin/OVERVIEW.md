@@ -58,3 +58,13 @@ current attempt, question, host and originating conversation. It opens that
 conversation. A worker session stays separate from the owner conversation.
 If the controller cannot verify a wait's recipient, use the original decision
 chat. Unavailable requester and request time fields are labeled explicitly.
+
+## Share an optional result
+
+In the conversation that started a run, use `order_up_share_result` with the run ID, attempt, stable `item_id`, positive integer `revision` and summary. Add a question, recommendation and labeled options when feedback would help. Keep routine updates in the team thread. Use the existing decision flow when work must stop for an answer.
+
+The lead can credit an implementation or visual worker from this attempt by supplying its `author_agent_id` and an immutable `artifact_ref`. The reference grants no access to the artifact.
+
+- The tool posts to `/api/v1/runs/{id}/shares` with the signed conversation headers. The daemon supplies the owner as `recipient`. Retry the same content with the same revision. Increment the revision to replace an item and request fresh feedback.
+- Read the latest item and answer at `GET /api/v1/runs/{id}/shares/{item_id}` or in the bound run snapshot’s `shares` list.
+- The owner bridge posts `item_id`, `revision`, `attempt`, `recipient`, `conversation_agent_id` and `answer` to `/api/v1/runs/{id}/reply`. Retry the same answer after a lost acknowledgement. Refresh on conflict. Feedback appears in the original conversation without starting a turn or approving a merge or release.
