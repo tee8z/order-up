@@ -499,6 +499,33 @@ test("encode/decode group helpers omit ticking lastActivityAt for running agents
   assert.equal(decodedWs.title, "Fix bug");
 });
 
+test("a workspace without a project adds no tile and its agents fall back to their folder", () => {
+  const [loose] = decodeWorkspaces([
+    { key: encodeWorkspaceGroup(workspace("scratch", null, null, { directory: "/home/operator/scratch" })) },
+  ]);
+  assert.equal(loose.projectId, null);
+  assert.equal(loose.projectDisplayName, null);
+
+  const board = (agents) => buildAndonBoard({
+    projects: [project("p-demo", "demo")],
+    workspaces: [workspace("ws-demo", "p-demo", "demo"), loose],
+    agents,
+    board: null,
+    builder: builder(),
+    nowMs: NOW,
+  });
+  assert.deepEqual(board([]).projects.map((tile) => tile.label), ["demo"]);
+
+  const waiting = agent("a-loose", "scratch", {
+    cwd: "/home/operator/demo",
+    requiresAttention: true,
+    attentionReason: "permission",
+  });
+  const model = board([waiting]);
+  assert.deepEqual(model.projects.map((tile) => tile.label), ["demo"]);
+  assert.ok(JSON.stringify(model).includes("a-loose"), "the agent must still be on the board");
+});
+
 test("age and minute formatters stay concise and handle edge cases", () => {
   assert.equal(formatMinutes(0.2), "<1m");
   assert.equal(formatMinutes(7.4), "7m");

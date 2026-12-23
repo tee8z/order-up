@@ -1,7 +1,7 @@
 # Paseo plugin
 
 Install `plugin/` in Paseo. The plugin ID is `lific-inbox`.
-The daemon range is `>=0.17.3 <0.22.0`. Apps can update independently from `>=0.17.3`.
+The daemon range is `>=0.17.3 <0.23.0`. Apps can update independently from `>=0.17.3`.
 Paseo 0.19 and later use `requirements.app` for the client bundle.
 Earlier apps use the daemon range.
 
