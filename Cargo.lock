@@ -1838,6 +1838,7 @@ name = "order-up-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1853,12 +1854,14 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "reqwest",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
  "sole-writer",
  "spanshot",
  "sqlx",
+ "subtle",
  "tempfile",
  "time",
  "tokio",
