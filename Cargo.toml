@@ -14,6 +14,7 @@ members = [
     "crates/order-up-fleet",
     "crates/order-up-code-intel",
     "crates/order-up-diagnostics",
+    "crates/order-up-trace",
 ]
 resolver = "2"
 
@@ -52,5 +53,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = { version = "0.9", features = ["preserve_order"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 url = "2.5"
 uuid = { version = "1", features = ["v4", "v5"] }
