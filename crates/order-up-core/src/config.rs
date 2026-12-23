@@ -447,6 +447,9 @@ pub struct TargetProfile {
     /// overriding the controller's `remote_ci_required_actions_check` for its repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_actions_checks: Option<RequiredActionsChecks>,
+    /// Advisory lesson areas, keyed by name in deterministic match order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub areas: LessonAreas,
     /// Scheduled automatic skill consolidation ("dreams") policy for this target.
     /// Enabled by default (24h cadence, min 3 unconsolidated lessons, limit 100).
     #[serde(default)]
@@ -565,6 +568,7 @@ impl TargetProfile {
         if let Some(checks) = &self.required_actions_checks {
             checks.validate()?;
         }
+        validate_lesson_areas(&self.areas)?;
         self.dreams.validate()?;
         self.nightly.validate()?;
         self.scorers.validate()?;
@@ -653,6 +657,31 @@ impl ProjectRegistry {
         })?;
         Self::from_toml_str(&raw)
     }
+}
+
+/// Repository-relative globs for each named lesson area.
+pub type LessonAreas = BTreeMap<String, Vec<String>>;
+
+/// Shared by the controller and verifier registry readers.
+pub fn validate_lesson_areas(areas: &LessonAreas) -> Result<()> {
+    for (name, patterns) in areas {
+        if !is_valid_target_id(name) || patterns.is_empty() {
+            return Err(OrderUpError::Config(format!("Invalid lesson area `{name}`: expected a target-style name and at least one path glob")));
+        }
+        for pattern in patterns {
+            if pattern.trim() != pattern
+                || pattern.contains(['\\', ':'])
+                || pattern
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(OrderUpError::Config(format!(
+                    "Invalid repository-relative glob `{pattern}` for area `{name}`"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `[a-z][a-z0-9-]{0,47}`

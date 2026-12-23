@@ -31,6 +31,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "auto_open_pr",
     "policy_review",
     "required_actions_checks",
+    "areas",
     "dreams",
     "nightly",
 ];
@@ -203,6 +204,14 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
                 "required_actions_checks".to_owned(),
                 serde_json::to_value(checks)?,
             );
+        }
+        if let Some(raw) = profile.get("areas") {
+            let areas: order_up_core::config::LessonAreas = raw
+                .clone()
+                .try_into()
+                .map_err(|e| anyhow!("Target {key} field areas: {e}"))?;
+            order_up_core::config::validate_lesson_areas(&areas)
+                .map_err(|e| anyhow!("Target {key} field areas: {e}"))?;
         }
         if let Some(raw_dreams) = profile.get("dreams") {
             let dreams: order_up_core::dreams::TargetDreamsConfig =
@@ -762,6 +771,49 @@ policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", he
                 order_up_core::config::ProjectRegistry::from_file(&path).is_err(),
                 "core accepted {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn lesson_areas_validate_in_both_readers_without_changing_verification_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let base = r#"version = 2
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "acme/demo"
+branch = "main"
+deployment = "Manual."
+"#;
+        let plain = order_up_core::config::ProjectRegistry::from_toml_str(base).unwrap();
+        let with_areas = format!("{base}[targets.demo.areas]\n");
+        std::fs::write(
+            &path,
+            format!(r#"{with_areas}billing = ["src/pay/**", "tests/invoice*.rs"]"#),
+        )
+        .unwrap();
+        let core = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+        let verifier = load_registry(&path).unwrap();
+        assert_eq!(core.targets["demo"].areas["billing"].len(), 2);
+        assert_eq!(
+            plain.targets["demo"].digest(),
+            core.targets["demo"].digest()
+        );
+        assert_eq!(core.targets["demo"].digest(), digest(&verifier["demo"]));
+        for bad in [
+            r#""bad name" = ["src/**"]"#,
+            "billing = []",
+            r#"billing = [""]"#,
+            r#"billing = ["src/../foo"]"#,
+            r#"billing = ["/etc/**"]"#,
+        ] {
+            std::fs::write(&path, format!("{with_areas}{bad}")).unwrap();
+            assert!(
+                order_up_core::config::ProjectRegistry::from_file(&path).is_err(),
+                "{bad}"
+            );
+            assert!(load_registry(&path).is_err(), "{bad}");
         }
     }
 

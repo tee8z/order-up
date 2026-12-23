@@ -18,6 +18,29 @@ flowchart TD
     G -->|Merge| H["Future runs use the updated repository"]
 ```
 
+## Group lessons by area
+
+To share lessons across directories, add named areas to a target in `projects.toml`.
+
+```toml
+[targets.example.areas]
+billing = ["src/payments/**", "tests/invoice_*.rs"]
+storage = ["src/storage/**", "migrations/**"]
+```
+
+Use target-style names and repository-relative globs. If patterns overlap, the first area name in alphabetical order wins.
+Order Up saves that name with each matching review finding or inline comment.
+A coder sees recent lessons for names and paths in the task or reconnaissance notes, along with repository-wide guidance.
+Unmatched subdirectories do not contribute repository-wide guidance.
+
+Without configured areas, Order Up uses the first two path components, such as `crates/example`.
+Existing rows keep their original assignments. Older rows without an area still support path matching in coder prompts.
+
+To preview one stored area, use `GET /api/v1/lessons/consolidation-brief?target=example&area=billing`.
+Pass `"area": "billing"` with `"target_id": "example"` to the `consolidate_skills` action to select the same lessons.
+This filter applies before counting and limiting lessons. Omit it for all areas, including older rows without assignments.
+Scheduled consolidation continues to cover the whole target.
+
 ## Dreams and skill consolidation
 
 “Dreams” is a nickname for consolidating lessons. The controller calls this task `skill-consolidate`.

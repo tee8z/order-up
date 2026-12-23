@@ -440,7 +440,7 @@ impl OrderUpReadDb {
         let mut snap = self.acquire_snapshot().await?;
         let result = self
             .store
-            .reusable_work_lessons(snap.conn(), target_id, 500, now, false)
+            .reusable_work_lessons(snap.conn(), target_id, 500, now, false, None)
             .await;
         snap.rollback().await;
         result
@@ -644,10 +644,29 @@ impl OrderUpReadDb {
         limit: i64,
         now: OffsetDateTime,
     ) -> Result<ConsolidationBrief> {
+        self.area_consolidation_brief_at(target_id, None, limit, now)
+            .await
+    }
+
+    /// Apply the same optional area to the candidate pool, totals and repeated rules.
+    pub async fn area_consolidation_brief_at(
+        &self,
+        target_id: Option<&str>,
+        area: Option<&str>,
+        limit: i64,
+        now: OffsetDateTime,
+    ) -> Result<ConsolidationBrief> {
+        if area
+            .is_some_and(|a| a.trim().is_empty() || target_id.is_none_or(|t| t.trim().is_empty()))
+        {
+            return Err(order_up_core::OrderUpError::InvalidInput(
+                "An area filter requires a target and a nonempty area.".to_owned(),
+            ));
+        }
         let mut snap = self.acquire_snapshot().await?;
         let res = self
             .store
-            .consolidation_brief_at(snap.conn(), target_id, limit, now)
+            .consolidation_brief_at(snap.conn(), target_id, limit, now, area)
             .await;
         snap.rollback().await;
         res

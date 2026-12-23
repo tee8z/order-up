@@ -2993,6 +2993,7 @@ mod tests {
                 policy_review: None,
                 required_actions_checks: None,
                 dreams: Default::default(),
+                areas: Default::default(),
                 nightly: Default::default(),
                 scorers: Default::default(),
             },

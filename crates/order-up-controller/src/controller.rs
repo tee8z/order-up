@@ -508,6 +508,7 @@ pub struct DreamsTargetSweepOutcome {
 }
 
 struct SkillConsolidateQueueRequest<'a> {
+    area: Option<&'a str>,
     profile: &'a order_up_core::config::TargetProfile,
     target_id: &'a str,
     limit: i64,
@@ -1833,6 +1834,7 @@ impl Controller {
         for (target_id, dreams_cfg) in due_targets {
             match self
                 .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                    area: None,
                     profile: &registry.targets[&target_id],
                     target_id: &target_id,
                     limit: dreams_cfg.limit,
@@ -3983,6 +3985,7 @@ impl Controller {
                                 "Attempt {} retried after stopping in `{}`: {prior_summary}",
                                 run.attempt, run.stage
                             ),
+                            area: None,
                             file_path: None,
                             created_at: None,
                         })
@@ -6221,6 +6224,7 @@ impl Controller {
                 repeat_violation: false,
                 deterministic_check_candidate: false,
                 summary,
+                area: None,
                 file_path: None,
                 created_at: None,
             })
@@ -6845,6 +6849,14 @@ impl Controller {
         let limit = req.limit.clamp(1, MAX_DREAMS_LESSON_LIMIT);
         let min_lessons = req.min_lessons.max(1);
 
+        if let Some(area) = req.area {
+            ensure!(
+                !area.is_empty()
+                    && (req.profile.areas.is_empty() || req.profile.areas.contains_key(area)),
+                "Unknown lesson area `{area}` for target `{}`",
+                req.target_id
+            );
+        }
         // Refresh even below the lesson threshold. Search is an accelerator,
         // so a failed refresh must not suppress a consolidation run.
         if !req.dry_run {
@@ -6870,7 +6882,8 @@ impl Controller {
         let brief = self
             .deps
             .db
-            .build_consolidation_brief(Some(req.target_id), limit)
+            .read_handle()
+            .area_consolidation_brief_at(Some(req.target_id), req.area, limit, self.deps.db.now())
             .await?;
 
         if brief.total_unconsolidated < min_lessons || brief.lesson_ids.is_empty() {
@@ -6973,6 +6986,7 @@ impl Controller {
 
         match self
             .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                area: request.area.as_deref().map(str::trim),
                 profile: &registry.targets[&target_id],
                 target_id: &target_id,
                 limit,

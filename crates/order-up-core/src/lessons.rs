@@ -221,6 +221,9 @@ pub struct WorkLesson {
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// Area assigned when this lesson was recorded. Older rows have no area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consolidated_at: Option<String>,
@@ -944,6 +947,7 @@ mod tests {
             repeat_violation,
             deterministic_check_candidate,
             summary: summary.to_owned(),
+            area: None,
             file_path: Some("crates/order-up-core/src/lessons.rs".to_owned()),
             created_at: created_at.to_owned(),
             consolidated_at: None,

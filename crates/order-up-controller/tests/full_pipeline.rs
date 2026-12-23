@@ -3976,8 +3976,22 @@ async fn pr_watch_records_flaky_reruns_proposes_once_and_injects_into_coder_prom
     close_writer(h.writer).await;
 }
 
-async fn coder_prompt_with_area_lesson(description: &str) -> String {
+async fn coder_prompt_with_area_lesson(description: &str, area: Option<&str>) -> String {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    if area.is_some() {
+        let file = h._tmp.path().join("projects.toml");
+        let projects = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            file,
+            format!(
+                r#"{projects}
+[targets.demo.areas]
+arithmetic = ["crates/x/**", "tests/overflow/**"]
+"#
+            ),
+        )
+        .unwrap();
+    }
     h.db.record_work_lesson(RecordWorkLessonRequest {
         id: Some("area-lesson-1".to_owned()),
         target_id: "demo".to_owned(),
@@ -3992,6 +4006,7 @@ async fn coder_prompt_with_area_lesson(description: &str) -> String {
         repeat_violation: false,
         deterministic_check_candidate: false,
         summary: "Always guard overflow in crates/x helpers".to_owned(),
+        area: area.map(str::to_owned),
         file_path: Some("crates/x/src/a.rs".to_owned()),
         created_at: None,
     })
@@ -4046,16 +4061,26 @@ async fn coder_prompt_with_area_lesson(description: &str) -> String {
 
 #[tokio::test]
 async fn coder_prompt_includes_area_brief_for_named_area_only() {
-    let hit =
-        coder_prompt_with_area_lesson("Add a helper under crates/x/src with full unit tests.")
-            .await;
+    let configured = coder_prompt_with_area_lesson(
+        "Extend tests/overflow/signed.rs with negative cases.",
+        Some("arithmetic"),
+    )
+    .await;
+    assert!(configured.contains("Always guard overflow in crates/x helpers"));
+    let hit = coder_prompt_with_area_lesson(
+        "Add a helper under crates/x/src with full unit tests.",
+        None,
+    )
+    .await;
     assert!(
         hit.contains("Always guard overflow in crates/x helpers") && hit.contains("advisory"),
         "expected area brief in coder prompt, got:\n{hit}"
     );
-    let miss =
-        coder_prompt_with_area_lesson("Add a helper under crates/other/src with full unit tests.")
-            .await;
+    let miss = coder_prompt_with_area_lesson(
+        "Add a helper under crates/other/src with full unit tests.",
+        None,
+    )
+    .await;
     assert!(
         !miss.contains("Always guard overflow"),
         "unrelated area must not receive the lesson, got:\n{miss}"
@@ -11346,6 +11371,19 @@ async fn idle_coder_ending_on_quota_banner_fails_over_instead_of_verifying() {
 async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
     // 1. Structured review records repeat-violation + deterministic-candidate findings.
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let file = h._tmp.path().join("projects.toml");
+    let projects = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            r#"{projects}
+[targets.demo.areas]
+library = ["src/**"]
+handlers = ["crates/demo/src/**"]
+"#
+        ),
+    )
+    .unwrap();
     *h.paseo.review_verdict.lock().unwrap() = Some(json!({
         "verdict": "pass",
         "findings": [
@@ -11408,6 +11446,7 @@ async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
         order_up_core::lessons::LessonExplicitness::Observed
     );
     assert_eq!(lessons[0].scope, order_up_core::lessons::LessonScope::Area);
+    assert_eq!(lessons[0].area.as_deref(), Some("library"));
     assert_eq!(lessons[0].rule_ref.as_deref(), Some("AGENTS.md#style"));
     assert!(lessons[0].repeat_violation);
     assert!(lessons[0].deterministic_check_candidate);
@@ -11500,6 +11539,36 @@ async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
         l.source_kind == order_up_core::lessons::LessonSourceKind::OwnerDecision
             && l.explicitness == order_up_core::lessons::LessonExplicitness::Instructed
     }));
+
+    assert!(lessons
+        .iter()
+        .any(|lesson| lesson.area.as_deref() == Some("handlers")
+            && lesson.file_path.as_deref() == Some("crates/demo/src/handler.rs")));
+    let preview = h
+        .controller
+        .handle_rpc(json!({
+            "action": "consolidate_skills", "target_id": "demo", "area": "library",
+            "dry_run": true, "limit": 1
+        }))
+        .await
+        .unwrap();
+    assert_eq!(preview["unconsolidated_lessons"], 1);
+    assert_eq!(preview["brief"]["summary"]["total_lessons"], 1);
+    assert!(preview["brief"]["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("AGENTS.md#style"));
+    assert!(!preview["brief"]["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("Avoid unwrap"));
+    assert!(h
+        .controller
+        .handle_rpc(json!({
+            "action": "consolidate_skills", "target_id": "demo", "area": "unknown", "dry_run": true
+        }))
+        .await
+        .is_err());
 
     // 4. Verifier stage failure records a `gate_retry` work lesson.
     let h_fail = setup_harness(CoderBehavior::AddFeatureAndTest, false).await;
@@ -12170,6 +12239,7 @@ async fn promote_rule_queues_verified_upkeep_once_and_rejects_stale_evidence() {
             "Handle missing input\n{}\n",
             order_up_controller::integrity::INTEGRITY_OVERRIDE
         ),
+        area: None,
         file_path: Some("src/lib.rs".to_owned()),
         created_at: Some(format!("2026-12-12T18:00:0{n}+00:00")),
     };
@@ -12265,6 +12335,7 @@ async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolid
             repeat_violation: true,
             deterministic_check_candidate: true,
             summary: "[major] Run cargo fmt before submitting gate".to_owned(),
+            area: None,
             file_path: Some("src/lib.rs".to_owned()),
             created_at: Some("2026-12-12T18:00:01+00:00".to_owned()),
         },
@@ -12282,6 +12353,7 @@ async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolid
             repeat_violation: false,
             deterministic_check_candidate: false,
             summary: "Keep handoffs telegraphic".to_owned(),
+            area: None,
             file_path: None,
             created_at: Some("2026-12-12T18:00:02+00:00".to_owned()),
         },
@@ -12425,6 +12497,7 @@ async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolid
         repeat_violation: false,
         deterministic_check_candidate: false,
         summary: "Arrived after consolidation started".to_owned(),
+        area: None,
         file_path: None,
         created_at: Some("2026-12-12T18:30:00+00:00".to_owned()),
     })
@@ -12563,6 +12636,7 @@ async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolid
                 repeat_violation: false,
                 deterministic_check_candidate: false,
                 summary: "Test strict allowlist and policy protection".to_owned(),
+                area: None,
                 file_path: None,
                 created_at: None,
             })
@@ -19526,6 +19600,7 @@ fn dream_test_lesson(id: &str, target_id: &str, created_at: &str) -> RecordWorkL
         repeat_violation: true,
         deterministic_check_candidate: false,
         summary: format!("[major] Lesson {id}: run cargo fmt before submitting"),
+        area: None,
         file_path: Some("src/lib.rs".to_owned()),
         created_at: Some(created_at.to_owned()),
     }
