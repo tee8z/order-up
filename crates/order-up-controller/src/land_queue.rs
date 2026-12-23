@@ -57,8 +57,7 @@ use order_up_core::land_queue::{
 };
 use order_up_core::lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK};
 use order_up_core::test_health::{
-    decide_flaky_retry, extract_failing_tests_from_log, summarize_test_health, FlakyRetryDecision,
-    TestHealthStatus,
+    decide_flaky_retry, extract_failing_tests_from_log, FlakyRetryDecision, TestHealthStatus,
 };
 use order_up_db::{
     OrderUpWriteDb, QueueLandConflictOutcome, QueueLandConflictRecoveryRequest,
@@ -5271,35 +5270,6 @@ fn flaky_retry_note(retries: u32) -> String {
     }
 }
 
-/// Current health verdict per test for `repository` over the 14-day window.
-async fn flaky_health_map(
-    deps: &LandQueueDeps,
-    repository: &str,
-) -> BTreeMap<String, TestHealthStatus> {
-    let since = format_utc_seconds(deps.db.now() - time::Duration::days(14));
-    let Ok((observations, proposals)) = deps
-        .db
-        .read_handle()
-        .test_health_inputs(Some(repository), &since, 2000)
-        .await
-    else {
-        return BTreeMap::new();
-    };
-    summarize_test_health(
-        &observations,
-        &proposals,
-        Some(repository),
-        None,
-        None,
-        14,
-        usize::MAX,
-    )
-    .tests
-    .into_iter()
-    .map(|t| (t.test_name, t.health_status))
-    .collect()
-}
-
 // The sandbox task also hashes the request's target, phase, revisions and policy.
 // Batch and train UUIDs are ephemeral, so use the ordered queue entries instead.
 fn sandbox_land_run_id(
@@ -5426,7 +5396,9 @@ async fn verify_land_commit(
             && !failed_tests.is_empty()
             && retries < max_retries
             && {
-                let health = flaky_health_map(deps, &profile.repository).await;
+                let health = crate::test_health::health_by_test(&deps.db, &profile.repository)
+                    .await
+                    .unwrap_or_default();
                 decide_flaky_retry(
                     &failed_tests,
                     |t| health.get(t).copied().unwrap_or(TestHealthStatus::Unknown),

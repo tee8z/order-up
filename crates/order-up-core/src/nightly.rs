@@ -30,6 +30,53 @@ pub fn nightly_error_backoff_secs(consecutive_errors: u32, interval_secs: i64) -
     NIGHTLY_ERROR_BACKOFF_SECS[idx].min(interval_secs.max(1))
 }
 
+/// Default cap on regression-fix runs auto-queued by one nightly sweep per target.
+pub const DEFAULT_NIGHTLY_AUTO_FIX_MAX_PER_SWEEP: u32 = 2;
+
+/// Upper bound accepted for `auto_regression_fix_max_per_sweep`.
+pub const MAX_NIGHTLY_AUTO_FIX_MAX_PER_SWEEP: u32 = 10;
+
+const fn default_auto_fix_max_per_sweep() -> u32 {
+    DEFAULT_NIGHTLY_AUTO_FIX_MAX_PER_SWEEP
+}
+
+/// Per-target nightly sweep policy in `projects.toml` (`[targets.<id>.nightly]`).
+///
+/// `auto_regression_fix` is opt-in (default off). When on, a nightly sweep that finds a
+/// new failing exact test on the default branch queues a `regression-fix` run, at most
+/// `auto_regression_fix_max_per_sweep` per sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetNightlyConfig {
+    #[serde(default)]
+    pub auto_regression_fix: bool,
+    #[serde(default = "default_auto_fix_max_per_sweep")]
+    pub auto_regression_fix_max_per_sweep: u32,
+}
+
+impl Default for TargetNightlyConfig {
+    fn default() -> Self {
+        Self {
+            auto_regression_fix: false,
+            auto_regression_fix_max_per_sweep: DEFAULT_NIGHTLY_AUTO_FIX_MAX_PER_SWEEP,
+        }
+    }
+}
+
+impl TargetNightlyConfig {
+    /// Validates the per-sweep auto-queue cap.
+    pub fn validate(&self) -> crate::Result<()> {
+        if !(1..=MAX_NIGHTLY_AUTO_FIX_MAX_PER_SWEEP)
+            .contains(&self.auto_regression_fix_max_per_sweep)
+        {
+            return Err(crate::OrderUpError::Config(format!(
+                "nightly.auto_regression_fix_max_per_sweep must be between 1 and {MAX_NIGHTLY_AUTO_FIX_MAX_PER_SWEEP}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }

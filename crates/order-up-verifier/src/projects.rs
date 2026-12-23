@@ -32,6 +32,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "policy_review",
     "required_actions_checks",
     "dreams",
+    "nightly",
 ];
 
 fn project_id_re() -> &'static Regex {
@@ -212,6 +213,15 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
             dreams
                 .validate()
                 .map_err(|e| anyhow!("Target {key} field dreams: {e}"))?;
+        }
+        if let Some(raw_nightly) = profile.get("nightly") {
+            let nightly: order_up_core::nightly::TargetNightlyConfig = raw_nightly
+                .clone()
+                .try_into()
+                .map_err(|e| anyhow!("Target {key} field nightly: {e}"))?;
+            nightly
+                .validate()
+                .map_err(|e| anyhow!("Target {key} field nightly: {e}"))?;
         }
         if let Some(raw_scorers) = profile.get("scorers") {
             let scorers: order_up_core::scorers::TargetScorersConfig = raw_scorers
@@ -740,6 +750,40 @@ policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", he
                 "core accepted {bad}"
             );
         }
+    }
+
+    #[test]
+    fn nightly_config_validates_and_preserves_digest_parity_in_core_and_verifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let head = r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "acme/demo"
+branch = "main"
+deployment = "Manual."
+
+[targets.demo.nightly]
+"#;
+        std::fs::write(
+            &path,
+            format!("{head}auto_regression_fix = true\nauto_regression_fix_max_per_sweep = 3\n"),
+        )
+        .unwrap();
+        let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+        let ver_reg = load_registry(&path).unwrap();
+        assert_eq!(core_reg.targets["demo"].digest(), digest(&ver_reg["demo"]));
+
+        std::fs::write(
+            &path,
+            format!("{head}auto_regression_fix_max_per_sweep = 0\n"),
+        )
+        .unwrap();
+        assert!(load_registry(&path).is_err());
+        assert!(order_up_core::config::ProjectRegistry::from_file(&path).is_err());
     }
 
     #[test]

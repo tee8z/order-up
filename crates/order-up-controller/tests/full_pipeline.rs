@@ -14634,6 +14634,136 @@ async fn land_queue_delta_carry_fails_closed_on_rdep_escalation_truncation_polic
     }
 }
 
+const NIGHTLY_AUTO_FIX_MANIFEST: &str = r#"version = 2
+
+[stages.flake-check]
+name = "Full suite"
+trigger = ["scheduled"]
+argv = ["true"]
+"#;
+
+async fn nightly_auto_fix_harness(opt_in: bool) -> TestHarness {
+    let h = setup_harness_custom(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(false),
+        Some(NIGHTLY_AUTO_FIX_MANIFEST),
+    )
+    .await;
+    if opt_in {
+        let file = h._tmp.path().join("projects.toml");
+        let projects = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            file,
+            format!("{projects}\n[targets.demo.nightly]\nauto_regression_fix = true\n"),
+        )
+        .unwrap();
+    }
+    h
+}
+
+async fn nightly_fix_runs(h: &TestHarness) -> Vec<order_up_core::model::RunRow> {
+    h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| order_up_core::lessons::regression_fix_inputs(r.task_spec.as_deref()).is_some())
+        .collect()
+}
+
+async fn reset_nightly_cadence(h: &TestHarness) {
+    h.db.update_setting_atomic(
+        order_up_core::nightly::NIGHTLY_SWEEP_SETTING_KEY.to_owned(),
+        |_| Ok((json!({}), ())),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn nightly_sweep_queues_one_regression_fix_and_dedupes_next_sweep() {
+    let h = nightly_auto_fix_harness(true).await;
+    h.controller
+        .run_nightly_sweep_now(CancellationToken::new())
+        .await
+        .unwrap();
+    let runs = nightly_fix_runs(&h).await;
+    assert_eq!(runs.len(), 1);
+    let inputs =
+        order_up_core::lessons::regression_fix_inputs(runs[0].task_spec.as_deref()).unwrap();
+    assert_eq!(inputs.test, "billing::test_rounding");
+    assert_eq!(inputs.workspace, ".");
+
+    // Next sweep on the same main SHA must not queue a duplicate.
+    reset_nightly_cadence(&h).await;
+    h.controller
+        .run_nightly_sweep_now(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(nightly_fix_runs(&h).await.len(), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn nightly_sweep_skips_regression_fix_for_flaky_test() {
+    let h = nightly_auto_fix_harness(true).await;
+    seed_test_outcome(&h, "billing::test_rounding", "flaky").await;
+    h.controller
+        .run_nightly_sweep_now(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(nightly_fix_runs(&h).await.is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn nightly_sweep_respects_older_nextest_flake_when_libtest_fails() {
+    let h = nightly_auto_fix_harness(true).await;
+    let flake = order_up_db::RecordTestOutcomeRequest {
+        repository: "example/demo".to_owned(),
+        test_name: "demo-bin billing::test_rounding".to_owned(),
+        source: "test".to_owned(),
+        outcome: "flaky".to_owned(),
+        head: None,
+        branch: None,
+        run_id: None,
+        detail_url: None,
+        observed_at: order_up_core::format_utc_seconds(h.db.now() - time::Duration::days(1)),
+    };
+    h.db.record_test_outcomes(vec![flake.clone()])
+        .await
+        .unwrap();
+    // Place the flake outside the most recent 500 observations, but inside
+    // the window used to decide whether the Land Queue should retry.
+    let later = order_up_db::RecordTestOutcomeRequest {
+        test_name: "other::test".to_owned(),
+        outcome: "pass".to_owned(),
+        observed_at: order_up_core::format_utc_seconds(h.db.now()),
+        ..flake
+    };
+    for _ in 0..8 {
+        h.db.record_test_outcomes(vec![later.clone(); 64])
+            .await
+            .unwrap();
+    }
+    h.controller
+        .run_nightly_sweep_now(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(nightly_fix_runs(&h).await.is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn nightly_sweep_does_not_queue_regression_fix_by_default() {
+    let h = nightly_auto_fix_harness(false).await;
+    h.controller
+        .run_nightly_sweep_now(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(nightly_fix_runs(&h).await.is_empty());
+    close_writer(h.writer).await;
+}
+
 #[tokio::test]
 async fn scheduled_nightly_runner_dispatches_full_tier_persists_state_exports_metrics_and_skips_inline(
 ) {

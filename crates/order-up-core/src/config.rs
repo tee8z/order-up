@@ -10,6 +10,7 @@ pub use crate::dreams::TargetDreamsConfig;
 pub use crate::git_queue::{
     AutoMergeBounds, LandStrategy, MergeMode, MergePolicy, DEFAULT_AUTO_MERGE_EXCLUDE_PATHS,
 };
+pub use crate::nightly::TargetNightlyConfig;
 pub use crate::scorers::TargetScorersConfig;
 use crate::{OrderUpError, Result};
 
@@ -433,6 +434,9 @@ pub struct TargetProfile {
     /// Enabled by default (24h cadence, min 3 unconsolidated lessons, limit 100).
     #[serde(default)]
     pub dreams: TargetDreamsConfig,
+    /// Nightly sweep policy for this target (opt-in `auto_regression_fix`, default off).
+    #[serde(default)]
+    pub nightly: TargetNightlyConfig,
     /// Optional non-blocking sampled post-run quality scorer policy (`LAB-114`).
     /// Disabled by default so targets opt in explicitly for shadow scoring.
     #[serde(default)]
@@ -545,6 +549,7 @@ impl TargetProfile {
             checks.validate()?;
         }
         self.dreams.validate()?;
+        self.nightly.validate()?;
         self.scorers.validate()?;
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
@@ -1185,6 +1190,53 @@ enabled = true
                 ProjectRegistry::from_toml_str(&toml).is_err(),
                 "unexpectedly accepted {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_per_target_nightly_config_default_off_with_cap_validation() {
+        let base = r#"
+version = 2
+
+[targets.plain]
+name = "Plain"
+project = "PLN"
+repository = "acme/plain"
+branch = "main"
+deployment = "Manual."
+
+[targets.on]
+name = "On"
+project = "ON"
+repository = "acme/on"
+branch = "main"
+deployment = "Manual."
+
+[targets.on.nightly]
+auto_regression_fix = true
+auto_regression_fix_max_per_sweep = 5
+"#;
+        let reg = ProjectRegistry::from_toml_str(base).unwrap();
+        assert!(!reg.targets["plain"].nightly.auto_regression_fix);
+        assert_eq!(
+            reg.targets["plain"]
+                .nightly
+                .auto_regression_fix_max_per_sweep,
+            2
+        );
+        assert!(reg.targets["on"].nightly.auto_regression_fix);
+        assert_eq!(
+            reg.targets["on"].nightly.auto_regression_fix_max_per_sweep,
+            5
+        );
+        assert_eq!(reg.targets["plain"].digest(), {
+            let mut p = reg.targets["plain"].clone();
+            p.nightly.auto_regression_fix = true;
+            p.digest()
+        });
+        for bad in ["0", "11"] {
+            let toml = base.replace("= 5", &format!("= {bad}"));
+            assert!(ProjectRegistry::from_toml_str(&toml).is_err(), "{bad}");
         }
     }
 

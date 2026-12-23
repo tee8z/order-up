@@ -1571,6 +1571,10 @@ impl Controller {
                     return Err(err);
                 }
             };
+        if !cancel.is_cancelled() {
+            self.queue_nightly_regression_fixes(&registry, &outcomes)
+                .await;
+        }
         let now_secs = self.deps.db.now().unix_timestamp();
         let next_due = state.next_due_unix(
             registry.targets.keys().map(String::as_str),
@@ -1580,6 +1584,185 @@ impl Controller {
         self.lock_tick_state().next_nightly_check_unix =
             next_due.or_else(|| Some(now_secs.saturating_add(interval)));
         Ok(outcomes)
+    }
+
+    /// Queue `regression-fix` runs for new failing tests found by a nightly sweep, for
+    /// targets that opted in with `[targets.<id>.nightly] auto_regression_fix = true`.
+    ///
+    /// Dedupe key is `(target, test, main SHA)`, enforced by a deterministic run id; a test
+    /// that already has an open `regression-fix` run is also skipped. Best effort: errors are
+    /// logged and never fail the sweep.
+    async fn queue_nightly_regression_fixes(
+        &self,
+        registry: &order_up_core::config::ProjectRegistry,
+        outcomes: &[crate::nightly::NightlyTargetRunOutcome],
+    ) {
+        for outcome in outcomes {
+            let crate::nightly::NightlyTargetRunOutcome::Failed {
+                target_id,
+                head,
+                failed_stage,
+                failed_tests,
+                ..
+            } = outcome
+            else {
+                continue;
+            };
+            let Some(profile) = registry.targets.get(target_id) else {
+                continue;
+            };
+            if !profile.nightly.auto_regression_fix || failed_tests.is_empty() {
+                continue;
+            }
+            if let Err(err) = self
+                .queue_target_regression_fixes(target_id, profile, head, failed_stage, failed_tests)
+                .await
+            {
+                tracing::warn!(
+                    target_id = %target_id,
+                    error = %err,
+                    "order-up nightly runner: auto regression-fix queueing failed"
+                );
+            }
+        }
+    }
+
+    async fn queue_target_regression_fixes(
+        &self,
+        target_id: &str,
+        profile: &order_up_core::config::TargetProfile,
+        head: &str,
+        failed_stage: &str,
+        failed_tests: &[String],
+    ) -> Result<()> {
+        use crate::nightly::{decide_auto_fix, exact_test_name, AutoFixDecision, AutoFixFacts};
+        use order_up_core::test_health::TestHealthStatus;
+
+        // The task runs by exact path, so a nextest binary prefix must not hide
+        // a known flake when a later run reports the path via libtest.
+        let health = crate::test_health::health_by_test(&self.deps.db, &profile.repository).await?;
+        let flaky: std::collections::BTreeSet<&str> = health
+            .iter()
+            .filter(|(_, status)| **status == TestHealthStatus::Flaky)
+            .filter_map(|(name, _)| exact_test_name(name))
+            .collect();
+        let open_tests: std::collections::BTreeSet<String> = self
+            .deps
+            .db
+            .runs_in_stages(ACTIVE_STAGES)
+            .await?
+            .into_iter()
+            .filter(|r| r.target_id == target_id)
+            .filter_map(|r| order_up_core::lessons::regression_fix_inputs(r.task_spec.as_deref()))
+            .map(|i| i.test)
+            .collect();
+
+        let cap = profile.nightly.auto_regression_fix_max_per_sweep;
+        let mut queued = 0u32;
+        for raw in failed_tests {
+            let Some(test) = exact_test_name(raw) else {
+                tracing::info!(
+                    target_id = %target_id,
+                    test = %raw,
+                    "order-up nightly runner: failing test is not an exact Rust test name; not auto-queued"
+                );
+                continue;
+            };
+            let run_uuid = Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("order-up/nightly-regression-fix\0{target_id}\0{test}\0{head}").as_bytes(),
+            );
+            let already_queued_for_sha = self
+                .deps
+                .db
+                .read_handle()
+                .run_by_id(&run_uuid.to_string())
+                .await?
+                .is_some();
+            let decision = decide_auto_fix(AutoFixFacts {
+                enabled: profile.nightly.auto_regression_fix,
+                flaky: flaky.contains(test),
+                duplicate: already_queued_for_sha || open_tests.contains(test),
+                queued_this_sweep: queued,
+                cap,
+            });
+            match decision {
+                AutoFixDecision::Disabled => return Ok(()),
+                AutoFixDecision::SkipFlaky => {
+                    tracing::warn!(
+                        target_id = %target_id,
+                        test = %test,
+                        "order-up nightly runner: failing test is flaky; regression-fix not queued"
+                    );
+                }
+                AutoFixDecision::SkipDuplicate => {
+                    tracing::info!(
+                        target_id = %target_id,
+                        test = %test,
+                        "order-up nightly runner: regression-fix already queued or open for test"
+                    );
+                }
+                AutoFixDecision::SkipCap => {
+                    tracing::info!(
+                        target_id = %target_id,
+                        test = %test,
+                        cap,
+                        "order-up nightly runner: per-sweep regression-fix cap reached"
+                    );
+                    break;
+                }
+                AutoFixDecision::Queue => {
+                    let short_sha: String = head.chars().take(12).collect();
+                    let report = format!(
+                        "Nightly sweep stage `{failed_stage}` failed on `{}` at {short_sha}.",
+                        profile.branch
+                    );
+                    let task_spec = parse_regression_fix_task_spec(&json!({
+                        "kind": REGRESSION_FIX_TASK,
+                        "test": test,
+                        "workspace": ".",
+                        "report": report,
+                    }))?;
+                    let title: String = format!("Fix nightly regression: {test}")
+                        .chars()
+                        .take(240)
+                        .collect();
+                    let instructions = format!(
+                        "The scheduled nightly sweep found `{test}` failing on `{}` at {short_sha} \
+                         (stage `{failed_stage}`). Reproduce the failure, fix the root cause, and \
+                         keep or add a regression test so it stays green.",
+                        profile.branch
+                    );
+                    let ids = TrackerlessIds {
+                        prefix: "NFIX",
+                        run: run_uuid,
+                        issue: run_uuid,
+                    };
+                    match self
+                        .enqueue_trackerless_run(
+                            target_id,
+                            title,
+                            instructions,
+                            None,
+                            ids,
+                            Some("repair".to_owned()),
+                            Some(task_spec),
+                            format!("Queued by the nightly sweep for failing test `{test}`."),
+                        )
+                        .await
+                    {
+                        Ok(_) => queued += 1,
+                        Err(err)
+                            if matches!(
+                                err.downcast_ref::<OrderWriteError>(),
+                                Some(OrderWriteError::Domain(OrderUpError::Conflict(_)))
+                            ) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns the currently cached next scheduled dreams check timestamp (for tests).
@@ -8932,15 +9115,7 @@ fn parse_regression_fix_task_spec(task_val: &Value) -> Result<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or_else(|| anyhow!("regression-fix task requires an exact Rust test name (`test`)."))?;
-    let valid_test = test.split("::").all(|seg| {
-        !seg.is_empty()
-            && seg
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    });
-    if !valid_test {
+    if !crate::nightly::is_exact_rust_test_name(test) {
         bail!("Invalid exact Rust test name `{test}` for regression-fix task.");
     }
     let workspace = obj

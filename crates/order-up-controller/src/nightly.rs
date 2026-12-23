@@ -25,6 +25,7 @@ use order_up_core::land_queue::PhaseTelemetrySource;
 use order_up_core::nightly::{
     NightlyStatus, NightlySweepState, NightlyTargetRunUpdate, NIGHTLY_SWEEP_SETTING_KEY,
 };
+use order_up_core::test_health::extract_failing_tests_from_log;
 use order_up_db::OrderUpWriteDb;
 
 use crate::config::ControllerConfig;
@@ -80,6 +81,8 @@ pub enum NightlyTargetRunOutcome {
         stages: Vec<String>,
         failed_stage: String,
         summary: String,
+        /// Exact failing test names extracted from the verifier log tail (may be empty).
+        failed_tests: Vec<String>,
         duration_ms: u64,
     },
     Error {
@@ -90,6 +93,72 @@ pub enum NightlyTargetRunOutcome {
     Cancelled {
         target_id: String,
     },
+}
+
+/// Returns whether `name` is an exact Rust test path (`a::b::c`) that a `regression-fix`
+/// task accepts.
+pub(crate) fn is_exact_rust_test_name(name: &str) -> bool {
+    name.split("::").all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Reduces an extracted log test name to the exact Rust test path. `cargo-nextest` lines
+/// carry a leading `<binary-id> ` token, so the last whitespace-separated token is used.
+/// Returns `None` when the result is not a valid exact name (pytest ids, odd formats).
+pub fn exact_test_name(raw: &str) -> Option<&str> {
+    let token = raw.split_whitespace().next_back()?;
+    (token.len() <= 256 && is_exact_rust_test_name(token)).then_some(token)
+}
+
+/// Facts about one failing test needed to decide whether to queue a fix run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoFixFacts {
+    /// Target opted in via `[targets.<id>.nightly] auto_regression_fix`.
+    pub enabled: bool,
+    /// Test health reports the test as `flaky`.
+    pub flaky: bool,
+    /// A run for (target, test, main SHA) exists, or a run for the test is still open.
+    pub duplicate: bool,
+    /// Fix runs already queued for this target in this sweep.
+    pub queued_this_sweep: u32,
+    /// Per-sweep cap for the target.
+    pub cap: u32,
+}
+
+/// Per-failure decision for nightly regression-fix auto-queueing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoFixDecision {
+    /// Queue one `regression-fix` run.
+    Queue,
+    /// Known flaky: report, do not queue.
+    SkipFlaky,
+    /// Already queued for this SHA, or a run for the test is open.
+    SkipDuplicate,
+    /// Per-sweep cap reached.
+    SkipCap,
+    /// Target did not opt in.
+    Disabled,
+}
+
+/// Pure decision, in precedence order: opt-in, flaky, duplicate, cap.
+pub fn decide_auto_fix(facts: AutoFixFacts) -> AutoFixDecision {
+    if !facts.enabled {
+        AutoFixDecision::Disabled
+    } else if facts.flaky {
+        AutoFixDecision::SkipFlaky
+    } else if facts.duplicate {
+        AutoFixDecision::SkipDuplicate
+    } else if facts.queued_this_sweep >= facts.cap {
+        AutoFixDecision::SkipCap
+    } else {
+        AutoFixDecision::Queue
+    }
 }
 
 pub async fn load_nightly_sweep_state(db: &OrderUpWriteDb) -> NightlySweepState {
@@ -442,12 +511,14 @@ pub async fn run_target_trigger_stages(
                 .find(|l| !l.trim().is_empty())
                 .map(|l| l.trim().to_owned())
                 .unwrap_or_else(|| format!("scheduled stage `{failed_stage}` failed"));
+            let failed_tests = extract_failing_tests_from_log(&ev.tail);
             Ok(NightlyTargetRunOutcome::Failed {
                 target_id: target_id.to_owned(),
                 head,
                 stages: stage_keys,
                 failed_stage,
                 summary,
+                failed_tests,
                 duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             })
         }
@@ -622,6 +693,65 @@ pub async fn run_nightly_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn facts() -> AutoFixFacts {
+        AutoFixFacts {
+            enabled: true,
+            flaky: false,
+            duplicate: false,
+            queued_this_sweep: 0,
+            cap: 2,
+        }
+    }
+
+    #[test]
+    fn auto_fix_decision_precedence_and_cap() {
+        assert_eq!(decide_auto_fix(facts()), AutoFixDecision::Queue);
+        let off = AutoFixFacts {
+            enabled: false,
+            flaky: true,
+            duplicate: true,
+            queued_this_sweep: 9,
+            ..facts()
+        };
+        assert_eq!(decide_auto_fix(off), AutoFixDecision::Disabled);
+        let flaky = AutoFixFacts {
+            flaky: true,
+            duplicate: true,
+            ..facts()
+        };
+        assert_eq!(decide_auto_fix(flaky), AutoFixDecision::SkipFlaky);
+        let dup = AutoFixFacts {
+            duplicate: true,
+            queued_this_sweep: 2,
+            ..facts()
+        };
+        assert_eq!(decide_auto_fix(dup), AutoFixDecision::SkipDuplicate);
+        let one_left = AutoFixFacts {
+            queued_this_sweep: 1,
+            ..facts()
+        };
+        assert_eq!(decide_auto_fix(one_left), AutoFixDecision::Queue);
+        let capped = AutoFixFacts {
+            queued_this_sweep: 2,
+            ..facts()
+        };
+        assert_eq!(decide_auto_fix(capped), AutoFixDecision::SkipCap);
+    }
+
+    #[test]
+    fn exact_test_name_accepts_rust_paths_and_strips_nextest_binary_id() {
+        assert_eq!(
+            exact_test_name("billing::test_rounding"),
+            Some("billing::test_rounding")
+        );
+        assert_eq!(
+            exact_test_name("order-up-controller nightly::tests::it_works"),
+            Some("nightly::tests::it_works")
+        );
+        assert_eq!(exact_test_name("tests/test_x.py::test_y"), None);
+        assert_eq!(exact_test_name(""), None);
+    }
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Mutex;

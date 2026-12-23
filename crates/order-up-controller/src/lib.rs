@@ -45,6 +45,7 @@ pub mod rpc;
 pub mod sandbox;
 pub mod scope;
 pub mod scorers;
+mod test_health;
 pub mod worktree_hygiene;
 
 pub use order_up_policy::{dead_dep_items, integrity, stages};
