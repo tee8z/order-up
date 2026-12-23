@@ -4504,7 +4504,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // banner and go idle instead of failing the turn. Route that turn
         // through the same cooldown and failover as an errored one, so a
         // half-edited checkout never reaches verification.
-        let idle_limit = if status == "idle" {
+        // A remote coder that already reported a finished candidate keeps it.
+        let idle_limit = if status == "idle" && remote_candidate.is_none() {
             self.idle_provider_limit(run, agent_id).await
         } else {
             None

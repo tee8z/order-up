@@ -111,7 +111,7 @@ fn names_quota_limit(lower: &str) -> bool {
     QUOTA_RE
         .get_or_init(|| {
             Regex::new(
-                r"\b(insufficient_quota|usage_limit_reached|rate_limit_error|rate_limit_exceeded|usage limit reached|rate limit exceeded|exceeded your current quota|hit your usage limit|credit balance is too low|out of credits|you['’]ve hit your (?:session|usage) limit|429 too many requests|(?:individual |daily |usage )?quota reached)\b",
+                r"\b(insufficient_quota|usage_limit_reached|rate_limit_error|rate_limit_exceeded|usage limit reached|rate limit exceeded|exceeded your current quota|hit your usage limit|credit balance is too low|out of credits|you['’]ve hit your (?:session|usage) limit|429 too many requests|(?:individual|daily|usage) quota reached)\b",
             )
             .expect("valid quota failure regex")
         })
@@ -131,10 +131,12 @@ const PROVIDER_NOTICE_MAX_CHARS: usize = 400;
 /// after it, qualifies. A coder that quotes or discusses quota text in prose
 /// never does.
 pub fn provider_limit_notice(items: &[Value]) -> Option<ProviderFailure> {
+    // A later user message means the agent was prompted again after the
+    // banner, so the banner no longer describes the current turn.
     let last = items.iter().rev().find(|item| {
         matches!(
             item.get("type").and_then(Value::as_str),
-            Some("assistant_message" | "tool_call")
+            Some("assistant_message" | "tool_call" | "user_message")
         )
     })?;
     if last.get("type").and_then(Value::as_str) != Some("assistant_message") {
@@ -3775,6 +3777,14 @@ mod remote_paseo_tests {
         );
         // The coder kept working after the banner: not a terminal notice.
         assert_eq!(provider_limit_notice(&[notice.clone(), read.clone()]), None);
+        // The agent was prompted again after the banner: a stale notice.
+        assert_eq!(
+            provider_limit_notice(&[
+                notice.clone(),
+                json!({"type":"user_message","text":"continue"})
+            ]),
+            None
+        );
     }
 
     #[test]
@@ -3792,8 +3802,13 @@ mod remote_paseo_tests {
             provider_limit_notice(&[prose("⚠ Tests were skipped on this platform.")]),
             None
         );
+        // A bare "quota reached" without a provider qualifier.
+        assert_eq!(
+            provider_limit_notice(&[prose("⚠ fixture: quota reached handling untested")]),
+            None
+        );
         // A long message that happens to start with the marker.
-        let long = format!("⚠ quota reached {}", "detail ".repeat(80));
+        let long = format!("⚠ Individual quota reached {}", "detail ".repeat(80));
         assert_eq!(provider_limit_notice(&[prose(&long)]), None);
         // The banner in a user message is not provider output.
         assert_eq!(
