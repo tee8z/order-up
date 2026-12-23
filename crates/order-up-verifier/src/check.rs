@@ -17,6 +17,7 @@ use order_up_adapters::command::TokioCommandRunner;
 use order_up_adapters::verifier::{
     is_valid_acceptance_test_name, ACCEPTANCE_TESTS_STAGE_NAME, MAX_ACCEPTANCE_TESTS,
 };
+use order_up_core::config::{PolicyReview, PolicyReviewScope};
 use order_up_policy::dead_dep_items::{
     scan_dead_dependency_items_full_sweep, scan_dead_dependency_items_git, DeadDependencyItem,
 };
@@ -43,6 +44,8 @@ use crate::projects::{
     build_env, build_env_matrix, deployment_receipt, digest, target, warm_commands,
 };
 use crate::tasks;
+
+mod reviewed_doctests;
 
 pub const DEFAULT_INPUT: &str = "/var/lib/paseo-kitchen/inputs";
 pub const DEFAULT_WORKSPACE: &str = "/var/lib/paseo-kitchen/checks";
@@ -1651,9 +1654,8 @@ fn checked_policy_revision<'a>(
         return Ok(base);
     }
 
-    let review: order_up_core::config::PolicyReview =
-        serde_json::from_value(profile["policy_review"].clone())
-            .map_err(|_| anyhow!("Verification policy changes require manual review"))?;
+    let review: PolicyReview = serde_json::from_value(profile["policy_review"].clone())
+        .map_err(|_| anyhow!("Verification policy changes require manual review"))?;
     let revision = request["policy_revision"].as_str();
     ensure!(
         request["reviewed_pr"]
@@ -1669,7 +1671,10 @@ fn checked_policy_revision<'a>(
         "Verification policy changes require manual review (invalid request or stale approval)"
     );
 
-    check_reviewed_diff(entries)?;
+    match review.scope {
+        PolicyReviewScope::Policy => check_reviewed_diff(entries)?,
+        PolicyReviewScope::DoctestCi => reviewed_doctests::check_diff(entries)?,
+    }
     Ok(if revision == Some(head) { head } else { base })
 }
 

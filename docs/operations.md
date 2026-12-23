@@ -264,7 +264,20 @@ remove an obsolete YAML workflow directly under `.github/workflows/`.
 The same process supports a separate PR that edits only the existing
 `nix/options.nix`. The file must remain a regular, non-executable file
 (Git mode `100644`). Any other change in that diff, including a manifest or
-documentation edit, blocks verification. Other protected paths stay blocked.
+documentation edit, blocks verification.
+
+For the separate doctest rollout, add `scope = "doctest-ci"` to the reviewed
+PR record below in both registries. This scope requires exactly six changes.
+
+| Operation | Git mode | Paths |
+| --- | --- | --- |
+| Edit | Keep `100644` | `TESTING.md`, `scripts/ci/test_stages.py`, `scripts/ci/unit.sh` |
+| Edit | Keep `100755` | `scripts/ci/build-archive.sh`, `scripts/run-tests.sh` |
+| Add | Set `100644` | `scripts/ci/doctests.sh` |
+
+Both passes execute the candidate scripts. Check their failure handling and
+test selection before registering the pair. Omitting the scope keeps script
+changes blocked. Other protected paths stay blocked in either case.
 
 1. Update the branch to the current base. Have an independent reviewer inspect
    the exact commits, including every command and script that both policies run.
@@ -288,7 +301,7 @@ documentation edit, blocks verification. Other protected paths stay blocked.
 
 The controller runs quick and verification stages at full scope on the candidate
 with the base policy first, then with the proposed policy in fresh workspaces.
-Both passes are required even when the Nix edit leaves the manifest unchanged.
+Both passes are required even when the manifest stays unchanged.
 The verifier independently checks the registry, commits, file modes and policy
 hashes. Neither pass alone grants a status or a reusable verification receipt.
 
