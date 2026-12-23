@@ -34,7 +34,8 @@ use order_up_controller::paseo_origin::{
 };
 use order_up_controller::{Controller, ControllerConfig, ControllerDeps};
 use order_up_db::{
-    CreateRunQuestionRequest, OrderUpWriteDb, RecordRunEventRequest, RecordWorkerSessionRequest,
+    CreateRunQuestionRequest, OrderUpWriteDb, RecordRoundRequest, RecordRunEventRequest,
+    RecordWorkerSessionRequest,
 };
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
@@ -1276,10 +1277,26 @@ async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
     };
     let read = db.read_handle();
     let snapshot = || async { read.run_thread_snapshot(&run_id, 0).await.unwrap().unwrap() };
-    db.record_run_event(stage("coding")).await.unwrap();
+    for name in ["preparing", "queued", "preparing", "coding"] {
+        db.record_run_event(stage(name)).await.unwrap();
+    }
     db.record_worker_session(worker(1)).await.unwrap();
     assert_eq!(snapshot().await.attempts[0].status, "running");
 
+    db.record_round(RecordRoundRequest {
+        run_id: run_id.clone(),
+        attempt: 1,
+        round: 1,
+        kind: "quick".into(),
+        head: None,
+        started: "2026-12-17T20:00:00Z".into(),
+        finished: Some("2026-12-17T20:00:01Z".into()),
+        outcome: Some("fail".into()),
+        detail: Some("private check output".into()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
     // Simulate losing the worker before it can report a final outcome.
     db.record_run_event(stage("needs_you")).await.unwrap();
     assert_eq!(snapshot().await.attempts[0].status, "needs_you");
@@ -1293,6 +1310,35 @@ async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
     let card = snapshot().await;
     assert_eq!(card.attempts[0].status, "superseded");
     assert_eq!(card.attempts[1].status, "running");
+    let history = card.history.unwrap();
+    assert!(!history.created.is_empty());
+    assert!(history.milestones.windows(3).any(|window| {
+        window[0].stage == "preparing"
+            && window[1].stage == "queued"
+            && window[2].stage == "preparing"
+    }));
+    assert_eq!(
+        history
+            .milestones
+            .iter()
+            .filter(|m| m.stage == "coding")
+            .map(|m| m.attempt)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(history.rounds.len(), 1);
+    assert_eq!(history.rounds[0].attempt, 1);
+    assert_eq!(history.rounds[0].outcome.as_deref(), Some("fail"));
+    assert!(!serde_json::to_string(&history)
+        .unwrap()
+        .contains("private check output"));
+    assert!(read
+        .run_thread_snapshot(&run_id, card.latest_seq.max(1))
+        .await
+        .unwrap()
+        .unwrap()
+        .history
+        .is_none());
     assert!(card.attempts[0].outcome.is_none());
     assert!(card.attempts[0].finished.is_none());
     assert_eq!(
@@ -1475,6 +1521,7 @@ async fn optional_share_allows_verification_and_retains_late_feedback_without_re
         .run_thread_delivery_for_server(Some("srv_lab_001"), None, 10)
         .await
         .unwrap();
+    assert!(cards[0].history.is_none());
     let feedback = cards[0]
         .events
         .iter()

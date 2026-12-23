@@ -21,27 +21,12 @@ import {
   runCardItemDataSchema,
   runNoticeItemDataSchema,
   type AttemptTranscript,
-  type CardTone,
   type RunCardItemData,
   type RunNoticeItemData,
   type RunThreadSnapshot,
   type RunWorkerSession,
 } from "../shared/paseo-threads";
-
-function toneColor(tone: CardTone, colors: PluginTimelineItemProps<unknown>["theme"]["colors"]): string {
-  switch (tone) {
-    case "active":
-      return colors.accent;
-    case "warning":
-      return colors.statusWarning;
-    case "success":
-      return colors.statusSuccess;
-    case "danger":
-      return colors.statusDanger;
-    default:
-      return colors.foregroundMuted;
-  }
-}
+import { RunProgress, toneColor } from "./run-progress-view";
 
 function AttemptRow({
   runId,
@@ -149,7 +134,6 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
     [],
   );
   useSubscription(orderUpThreadRunSubscribe, { runId }, onSubEvent);
-  const [showAttempts, setShowAttempts] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -222,7 +206,7 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
           </Text>
           <View style={styles.metadata}>
             <Text style={[styles.secondary, muted]} numberOfLines={1}>
-              {displayTarget}
+              {!readOnly && snapshot?.identifier ? snapshot.identifier + " · " : ""}{displayTarget}
             </Text>
             {view?.subtitle ? (
               <Text style={[styles.secondary, muted]} numberOfLines={1}>
@@ -239,12 +223,29 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
         <View style={[styles.status, { backgroundColor: colors.surface0 }]}>
           <View accessible={false} style={[styles.dot, { backgroundColor: color }]} />
           <Text accessibilityLiveRegion="polite" style={[styles.statusText, { color }]}>
-            {view?.statusLabel ?? "Queued"}
+            {!readOnly && snapshot?.stage === "coding" && snapshot.attempt > 1 ? "Reworking" : view?.statusLabel ?? "Queued"}
           </Text>
         </View>
       </View>
 
-      {view?.headline ? (
+      {!readOnly && snapshot && view ? (
+        <RunProgress key={snapshot.run_id} snapshot={snapshot} colors={colors} headline={view.headline} tone={view.tone}>
+          <View style={styles.attemptsList}>
+            {snapshot.attempts.length > 0 ? (
+              snapshot.attempts.map((session) => (
+                <AttemptRow
+                  key={`${session.attempt}:${session.role}:${session.session_uuid}`}
+                  runId={snapshot.run_id}
+                  session={session}
+                  colors={colors}
+                />
+              ))
+            ) : (
+              <Text style={[styles.secondary, muted]}>No worker attempts recorded yet.</Text>
+            )}
+          </View>
+        </RunProgress>
+      ) : view?.headline ? (
         <Text style={[styles.detail, text]}>{view.headline}</Text>
       ) : null}
 
@@ -316,24 +317,6 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
           </Pressable>
         ) : null}
 
-        {!readOnly ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: showAttempts }}
-            onPress={() => setShowAttempts((prev) => !prev)}
-            style={({ pressed }) => [styles.action, { opacity: pressed ? 0.65 : 1 }]}
-          >
-            <Text style={[styles.actionText, muted]}>
-              View attempts{snapshot?.attempts.length ? ` (${snapshot.attempts.length})` : ""}
-            </Text>
-            <Icon
-              name={showAttempts ? "ChevronUp" : "ChevronDown"}
-              size={15}
-              color={colors.foregroundMuted}
-            />
-          </Pressable>
-        ) : null}
-
         {canCancel ? (
           <Pressable
             accessibilityRole="button"
@@ -352,22 +335,6 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
         </Text>
       ) : null}
 
-      {!readOnly && showAttempts ? (
-        <View style={styles.attemptsList}>
-          {snapshot && snapshot.attempts.length > 0 ? (
-            snapshot.attempts.map((session) => (
-              <AttemptRow
-                key={`${session.attempt}:${session.role}:${session.session_uuid}`}
-                runId={snapshot.run_id}
-                session={session}
-                colors={colors}
-              />
-            ))
-          ) : (
-            <Text style={[styles.secondary, muted]}>No worker attempts recorded yet.</Text>
-          )}
-        </View>
-      ) : null}
     </View>
   );
 }

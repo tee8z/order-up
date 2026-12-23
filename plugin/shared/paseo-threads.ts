@@ -138,6 +138,16 @@ export const runThreadSnapshotSchema = z.object({
   next_actions: z.array(z.string()),
   pending_question: runQuestionSchema.nullable(),
   shares: z.array(runShareSchema).default([]),
+  history: z.object({
+    created: z.string(),
+    milestones: z.array(z.object({
+      attempt: z.number().int(), stage: z.string(), stamp: z.string().nullable(),
+    })),
+    rounds: z.array(z.object({
+      attempt: z.number().int(), kind: z.string(), outcome: z.string().nullable(),
+      started: z.string().nullable(), finished: z.string().nullable(),
+    })),
+  }).optional(),
   attempts: z.array(runWorkerSessionSchema),
   events: z.array(runThreadEventSchema),
   latest_seq: z.number().int(),

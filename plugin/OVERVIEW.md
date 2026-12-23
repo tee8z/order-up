@@ -29,6 +29,21 @@ See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fle
 Choose different model families for the Line Cook and Sous Chef. The Head Chef coordinates runs. The Expeditor checks each candidate.
 Production releases require separate approval.
 
+## Follow a run in chat
+
+Select **Details** on a managed run card. **Route** shows the stations reached in each
+attempt. Expand a station for recent updates, worker outcomes and check results.
+A failed check stays in the route after a retry. Dashed circles show possible next
+stations. They carry no time estimate.
+
+**Agents** places worker sessions and checks on a shared time axis. Open a worker
+below the chart to read its transcript. Handoffs count consecutive lanes that change
+roles without overlapping. A dash means timing or result data is unavailable.
+
+The full snapshot includes up to 96 recent stage transitions and 48 check and review
+rounds. Older servers show a route based on thread events. Chat delivery and incremental
+event responses omit the extra history.
+
 ## Troubleshooting
 
 If the plugin is read-only, check `/ready` on the configured host. The server must report `controller` for managed runs.

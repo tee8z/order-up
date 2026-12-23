@@ -166,6 +166,59 @@ pub struct AppendRunThreadEventRequest {
     pub record_in_history: bool,
 }
 
+/// Recorded milestones only. Worker output and verification logs stay out of the card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CardMilestone {
+    pub attempt: i64,
+    pub stage: String,
+    pub stamp: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CardRound {
+    pub attempt: i64,
+    pub kind: String,
+    pub started: Option<String>,
+    pub finished: Option<String>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardHistory {
+    pub created: String,
+    pub milestones: Vec<CardMilestone>,
+    pub rounds: Vec<CardRound>,
+}
+
+async fn card_history(conn: &mut SqliteConnection, run: &RunRow) -> Result<CardHistory> {
+    // Unlike run_transitions, delivery_events retains repeat visits to a stage.
+    // IDs order events that share a timestamp. Return the newest tail in route order.
+    let mut milestones = sqlx::query_as::<_, CardMilestone>(
+        "SELECT attempt, stage, stamp FROM delivery_events WHERE run_id = ?
+         ORDER BY attempt DESC, id DESC LIMIT 96",
+    )
+    .bind(&run.id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    milestones.reverse();
+    let mut rounds = sqlx::query_as::<_, CardRound>(
+        "SELECT attempt, kind, started, finished, outcome FROM rounds
+         WHERE run_id = ? AND kind IN ('quick', 'full', 'review')
+         ORDER BY id DESC LIMIT 48",
+    )
+    .bind(&run.id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    rounds.reverse();
+    Ok(CardHistory {
+        created: run.created.clone(),
+        milestones,
+        rounds,
+    })
+}
+
 /// Complete live card snapshot for one Paseo-bound run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunThreadSnapshot {
@@ -188,6 +241,8 @@ pub struct RunThreadSnapshot {
     pub pending_question: Option<RunQuestion>,
     #[serde(default)]
     pub shares: Vec<crate::run_shares::RunShare>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<CardHistory>,
     pub attempts: Vec<RunWorkerSession>,
     pub events: Vec<RunThreadEvent>,
     pub latest_seq: i64,
@@ -1499,6 +1554,11 @@ pub(crate) async fn snapshot_for_view(
     }
 
     Ok(Some(RunThreadSnapshot {
+        history: if matches!(view, ThreadView::Detail(0)) {
+            Some(card_history(conn, &run).await?)
+        } else {
+            None
+        },
         shares: if delivery {
             Vec::new()
         } else {
