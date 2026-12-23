@@ -8,6 +8,7 @@
 
 pub mod advisor;
 pub mod advisor_mcp;
+pub mod area_brief;
 pub mod benchmark;
 pub mod branch_watcher;
 pub mod builder_watcher;

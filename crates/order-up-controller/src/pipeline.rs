@@ -2571,6 +2571,20 @@ impl PipelineContext {
             .unwrap_or(false)
     }
 
+    /// Read-only area brief from unconsolidated `work_lessons` for the areas named in
+    /// the issue text and recon brief; empty on any read failure.
+    async fn area_brief_for_run(&self, run: &RunRow, recon_context: &str) -> String {
+        let areas = crate::area_brief::candidate_areas(&[&run.instructions, recon_context]);
+        match self
+            .db
+            .list_work_lessons(Some(&run.target_id), true, 200)
+            .await
+        {
+            Ok(lessons) => crate::area_brief::render_area_brief(&lessons, &areas),
+            Err(_) => String::new(),
+        }
+    }
+
     async fn known_flaky_tests_note(&self, repository: &str, now: time::OffsetDateTime) -> String {
         let since = format_utc_seconds(now - time::Duration::days(14));
         let Ok((observations, open_proposals)) = self
@@ -3869,6 +3883,9 @@ impl PipelineContext {
                 extra_context.push_str(&recon_brief);
             }
         }
+
+        let area_brief = self.area_brief_for_run(run, &extra_context).await;
+        extra_context.push_str(&area_brief);
 
         // Inject prior cross-provider advisor retry guidance if recorded on earlier attempts.
         let advisor_rounds = self
