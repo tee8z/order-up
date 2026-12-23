@@ -13,6 +13,11 @@
 //!   commits after queueing ("stop pushing once queued"), hits a rebase conflict, fails
 //!   verification, or fails required checks.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -4026,11 +4031,11 @@ async fn process_batch(
             }
         }
 
-        if stacked.is_empty() {
+        let Some(tip) = stacked.last() else {
             return Ok(report);
-        }
+        };
         if stacked.len() == 1 {
-            let only = stacked.remove(0).entry;
+            let only = &tip.entry;
             deps.db
                 .update_land_queue_state(UpdateLandQueueStateRequest {
                     id: only.id,
@@ -4046,7 +4051,7 @@ async fn process_batch(
             let _ = run_single_entry_with_retry(
                 deps,
                 profile,
-                &only,
+                only,
                 cancel,
                 &mut report,
                 "single-PR fallback from reduced batch",
@@ -4183,7 +4188,7 @@ async fn process_batch(
         }
 
         // Verify the combined batch tip ONCE.
-        let tip_entry = &stacked.last().expect("non-empty stacked batch").entry;
+        let tip_entry = &tip.entry;
         let batch_entry_ids: Vec<i64> = stacked.iter().map(|m| m.entry.id).collect();
         match verify_land_commit(
             deps,
@@ -4783,13 +4788,13 @@ async fn process_batch(
                     None => CulpritPlan::Bisect,
                 };
                 if let CulpritPlan::Suspect(idx) = plan {
-                    let mut remainder: Vec<LandQueueEntry> = Vec::new();
-                    let mut suspect: Option<LandQueueEntry> = None;
-                    for (i, member) in stacked.into_iter().enumerate() {
-                        if i == idx {
-                            suspect = Some(member.entry);
-                            continue;
-                        }
+                    anyhow::ensure!(
+                        idx < stacked.len(),
+                        "suspect index outside the verified batch"
+                    );
+                    let suspect = stacked.remove(idx).entry;
+                    let mut remainder = Vec::with_capacity(stacked.len());
+                    for member in stacked {
                         deps.db
                             .update_land_queue_state(UpdateLandQueueStateRequest {
                                 id: member.entry.id,
@@ -4807,7 +4812,6 @@ async fn process_batch(
                             .await?;
                         remainder.push(member.entry);
                     }
-                    let suspect = suspect.expect("suspect index within stacked batch");
                     let mut summary = format!(
                         "VERIFICATION_FAILED: batch stage `{stage}` failed; PR #{} is the suspected culprit by path-scoped selection.",
                         suspect.pr_number
@@ -7258,28 +7262,9 @@ async fn process_speculative_train(
         outcomes[idx] = outcome.clone();
         match &outcome {
             SpeculativeLaneOutcome::Passed => {
-                let drift = match verified_meta.as_ref() {
-                    Some(meta) => {
-                        meta.policy_hash != base_policy.hash
-                            || meta.tree_sha != lanes[idx].spec_tree
-                    }
-                    None => true,
-                };
-                if drift {
-                    outcomes[idx] = SpeculativeLaneOutcome::Cancelled;
-                    let _ = deps
-                        .db
-                        .update_speculative_lane_state(
-                            lanes[idx].lane_id,
-                            SpeculativeLaneState::Invalidated,
-                            "Verification policy or tree drifted between planning and speculative verification.".to_owned(),
-                        )
-                        .await;
-                    for downstream in lane_tokens.iter().skip(idx + 1) {
-                        downstream.cancel();
-                    }
-                } else {
-                    let meta = verified_meta.expect("checked non-empty above");
+                if let Some(meta) = verified_meta.filter(|meta| {
+                    meta.policy_hash == base_policy.hash && meta.tree_sha == lanes[idx].spec_tree
+                }) {
                     let short_tree = &meta.tree_sha[..meta.tree_sha.len().min(8)];
                     let marked_passed = deps
                         .db
@@ -7326,6 +7311,19 @@ async fn process_speculative_train(
                                 pr_number: Some(lanes[idx].entry.pr_number),
                             })
                             .await;
+                    }
+                } else {
+                    outcomes[idx] = SpeculativeLaneOutcome::Cancelled;
+                    let _ = deps
+                        .db
+                        .update_speculative_lane_state(
+                            lanes[idx].lane_id,
+                            SpeculativeLaneState::Invalidated,
+                            "Verification policy or tree drifted between planning and speculative verification.".to_owned(),
+                        )
+                        .await;
+                    for downstream in lane_tokens.iter().skip(idx + 1) {
+                        downstream.cancel();
                     }
                 }
             }

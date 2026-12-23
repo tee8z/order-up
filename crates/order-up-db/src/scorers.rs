@@ -1,6 +1,11 @@
 //! SQLite persistence and read-only queries for non-blocking post-run quality
 //! scorers (`post_run_quality_scores`, `LAB-114`).
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use order_up_core::scorers::{
