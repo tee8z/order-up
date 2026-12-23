@@ -99,17 +99,59 @@ pub fn classify_provider_failure(status: &str, message: &str) -> Option<Provider
         return Some(ProviderFailure::Authentication);
     }
 
-    static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
-    let quota_re = QUOTA_RE.get_or_init(|| {
-        Regex::new(
-            r"\b(insufficient_quota|usage_limit_reached|rate_limit_error|rate_limit_exceeded|usage limit reached|rate limit exceeded|exceeded your current quota|hit your usage limit|credit balance is too low|out of credits|you['’]ve hit your (?:session|usage) limit|429 too many requests)\b",
-        )
-        .expect("valid quota failure regex")
-    });
-    if quota_re.is_match(&lower) {
+    if names_quota_limit(&lower) {
         return Some(ProviderFailure::Quota);
     }
     None
+}
+
+/// Whether lowercased provider text names a usage, credit, or rate limit.
+fn names_quota_limit(lower: &str) -> bool {
+    static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
+    QUOTA_RE
+        .get_or_init(|| {
+            Regex::new(
+                r"\b(insufficient_quota|usage_limit_reached|rate_limit_error|rate_limit_exceeded|usage limit reached|rate limit exceeded|exceeded your current quota|hit your usage limit|credit balance is too low|out of credits|you['’]ve hit your (?:session|usage) limit|429 too many requests|(?:individual|daily|usage) quota reached)\b",
+            )
+            .expect("valid quota failure regex")
+        })
+        .is_match(lower)
+}
+
+/// Longest banner treated as a provider notice rather than model prose.
+const PROVIDER_NOTICE_MAX_CHARS: usize = 400;
+
+/// Classify a coder turn that ended `idle` on a provider usage-limit banner.
+///
+/// Some providers (the Antigravity CLI) do not fail the turn when the account
+/// runs out of quota. They print a `⚠ Individual quota reached ... Resets in
+/// 20h45m` notice as the final assistant message and go idle, which leaves a
+/// half-edited checkout that verification then misreads. Only a short final
+/// assistant message that starts with the `⚠` banner marker, with no tool call
+/// after it, qualifies. A coder that quotes or discusses quota text in prose
+/// never does.
+pub fn provider_limit_notice(items: &[Value]) -> Option<ProviderFailure> {
+    // A later user message means the agent was prompted again after the
+    // banner, so the banner no longer describes the current turn.
+    let last = items.iter().rev().find(|item| {
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("assistant_message" | "tool_call" | "user_message")
+        )
+    })?;
+    if last.get("type").and_then(Value::as_str) != Some("assistant_message") {
+        return None;
+    }
+    let banner = last
+        .get("text")
+        .and_then(Value::as_str)?
+        .trim()
+        .strip_prefix('⚠')?
+        .trim_start();
+    if banner.chars().count() > PROVIDER_NOTICE_MAX_CHARS {
+        return None;
+    }
+    names_quota_limit(&banner.to_lowercase()).then_some(ProviderFailure::Quota)
 }
 
 /// Look up one session label under its `order-up.*` or `kitchen.*` name.
@@ -3713,6 +3755,82 @@ mod remote_paseo_tests {
             receipt,
             json!({"type":"assistant_message","text":"started"})
         ]));
+    }
+
+    #[test]
+    fn idle_turn_ending_on_a_quota_banner_is_a_provider_quota_failure() {
+        let banner = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 20h45m10s.\n";
+        let read = json!({"type":"tool_call","name":"read","status":"completed"});
+        let notice = json!({"type":"assistant_message","text":banner});
+        assert_eq!(
+            provider_limit_notice(&[read.clone(), notice.clone()]),
+            Some(ProviderFailure::Quota)
+        );
+        // Reasoning or other non-content items after the banner do not hide it.
+        assert_eq!(
+            provider_limit_notice(&[
+                read.clone(),
+                notice.clone(),
+                json!({"type":"reasoning","text":"…"})
+            ]),
+            Some(ProviderFailure::Quota)
+        );
+        // The coder kept working after the banner: not a terminal notice.
+        assert_eq!(provider_limit_notice(&[notice.clone(), read.clone()]), None);
+        // The agent was prompted again after the banner: a stale notice.
+        assert_eq!(
+            provider_limit_notice(&[
+                notice.clone(),
+                json!({"type":"user_message","text":"continue"})
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn quota_words_in_model_prose_are_not_a_provider_notice() {
+        let prose = |text: &str| json!({"type":"assistant_message","text":text});
+        // Prose that discusses quota text, without the banner marker.
+        assert_eq!(
+            provider_limit_notice(&[prose(
+                "I replaced the `quota reached` string match with a typed variant."
+            )]),
+            None
+        );
+        // A banner marker on a non-quota warning.
+        assert_eq!(
+            provider_limit_notice(&[prose("⚠ Tests were skipped on this platform.")]),
+            None
+        );
+        // A bare "quota reached" without a provider qualifier.
+        assert_eq!(
+            provider_limit_notice(&[prose("⚠ fixture: quota reached handling untested")]),
+            None
+        );
+        // A long message that happens to start with the marker.
+        let long = format!("⚠ Individual quota reached {}", "detail ".repeat(80));
+        assert_eq!(provider_limit_notice(&[prose(&long)]), None);
+        // The banner in a user message is not provider output.
+        assert_eq!(
+            provider_limit_notice(&[json!({
+                "type":"user_message",
+                "text":"⚠ Individual quota reached."
+            })]),
+            None
+        );
+        assert_eq!(provider_limit_notice(&[]), None);
+    }
+
+    #[test]
+    fn errored_turns_classify_the_antigravity_quota_wording() {
+        assert_eq!(
+            classify_provider_failure("error", "Individual quota reached. Resets in 3h."),
+            Some(ProviderFailure::Quota)
+        );
+        assert_eq!(
+            classify_provider_failure("idle", "Individual quota reached."),
+            None
+        );
     }
 
     #[test]
