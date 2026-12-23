@@ -54,8 +54,9 @@ export type AndonProjectInput = {
 
 export type AndonWorkspaceInput = {
   readonly id: string;
-  readonly projectId: string;
-  readonly projectDisplayName: string;
+  readonly projectId: string | null;
+  /** Null when the workspace belongs to no project (Paseo 0.22 and later). */
+  readonly projectDisplayName: string | null;
   readonly directory: string;
   readonly name: string;
   readonly title: string | null;
@@ -182,8 +183,8 @@ export function decodeProjects(groups: readonly { readonly key: string }[]): And
 
 export function encodeWorkspaceGroup(workspace: {
   readonly id: string;
-  readonly projectId: string;
-  readonly projectDisplayName: string;
+  readonly projectId: string | null;
+  readonly projectDisplayName: string | null;
   readonly directory: string;
   readonly name: string;
   readonly title: string | null;
@@ -209,8 +210,8 @@ export function decodeWorkspaces(groups: readonly { readonly key: string }[]): A
       const [id, projectId, projectDisplayName, directory, name, title, branch, indicator] =
         JSON.parse(group.key) as [
           string,
-          string,
-          string,
+          string | null,
+          string | null,
           string,
           string,
           string | null,
@@ -479,6 +480,7 @@ function createProjectRegistry(
   }
 
   for (const ws of workspaces) {
+    if (ws.projectDisplayName === null) continue;
     const display = ws.projectDisplayName.trim() || ws.name.trim();
     const key = normKey(display);
     if (key) {
@@ -550,7 +552,7 @@ function resolveProject(
     return { key, label: registry.labels.get(key)! };
   };
 
-  if (hints.workspace?.projectDisplayName.trim()) {
+  if (hints.workspace?.projectDisplayName?.trim()) {
     const raw = hints.workspace.projectDisplayName.trim();
     const k = normKey(raw);
     if (k) {

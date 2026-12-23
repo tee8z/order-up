@@ -24,14 +24,14 @@ const admits = (range, version) => {
 test("the declared daemon range admits the supported host versions", () => {
   const range = manifest.requirements.paseo;
   // Clients before 0.19 also check this range.
-  for (const version of ["0.17.3", "0.17.4", "0.18.0", "0.18.9", "0.19.0", "0.19.3", "0.20.0", "0.20.2", "0.21.0", "0.21.1"]) {
+  for (const version of ["0.17.3", "0.17.4", "0.18.0", "0.18.9", "0.19.0", "0.19.3", "0.20.0", "0.20.2", "0.21.0", "0.21.1", "0.22.0", "0.22.4"]) {
     assert.ok(admits(range, version), `${version} must satisfy ${range}`);
   }
 });
 
 test("the range still excludes lines nobody has tried", () => {
   const range = manifest.requirements.paseo;
-  for (const version of ["0.17.2", "0.22.0", "1.0.0"]) {
+  for (const version of ["0.17.2", "0.23.0", "1.0.0"]) {
     assert.ok(!admits(range, version), `${version} must not satisfy ${range}`);
   }
 });
