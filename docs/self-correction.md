@@ -50,6 +50,24 @@ For the export bug, the proposed skill might tell agents to check the saved curs
 The [consolidation prompt](../kitchen/prompts/skill-consolidate-v1.txt) keeps personal preferences separate and treats lesson text as untrusted input.
 It asks the agent to propose changes to verification policy separately.
 
+## Nightly regression-fix runs
+
+The nightly sweep can queue a `regression-fix` run for each new failing Rust test on a target's default branch.
+It is off by default. Opt in per target in `projects.toml`:
+
+```toml
+[targets.example.nightly]
+auto_regression_fix = true            # default false
+auto_regression_fix_max_per_sweep = 2 # 1..=10
+```
+
+The controller reads exact test names from the failing stage's log tail.
+It queues at most one run per `(target, test, main SHA)` and skips a test that already has an open `regression-fix` run.
+It skips and logs flaky tests using the same stored history as Land Queue retries (up to 2,000 observations over 14 days and open flake proposals).
+The interactive `order-up-tests` report can also include local gate events that have not been stored.
+A flaky result for any nextest binary suppresses automatic repairs for that test path.
+Names that are not exact Rust test paths are not queued.
+
 ## Dream history index
 
 Scheduled dreams and on-demand consolidation rebuild a local SQLite full-text index for the target.
