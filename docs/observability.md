@@ -125,6 +125,47 @@ It combines matching records with the recent sample, removes duplicates and retu
 Pass only the citation fields for one row type to `history_read`.
 Use a lesson’s run ID and optional attempt with `history_query` to inspect recent outcomes.
 
+## Compare runtime traces
+
+A fix compiles and the tests pass. Did the failing code path change, or did the run avoid it?
+
+The `order-up-trace` crate records what a Rust binary actually ran, and `order-up trace` compares two recordings.
+A binary records traces only when it calls `order_up_trace::try_init_from_env()` and `ORDER_UP_TRACE_FILE` is set.
+The layer records only `tracing` spans, so instrument the code path first with `#[tracing::instrument]`.
+
+| Variable | Effect |
+| --- | --- |
+| `ORDER_UP_TRACE_FILE` | Appends one JSON line per finished root span to this file. Unset turns recording off. |
+| `ORDER_UP_TRACE_SLOW_MS` | Keeps spans at least this slow in full. The default is 5. |
+| `ORDER_UP_TRACE_PLAIN_FIELDS` | Comma-separated field names to record as plain text. Add `message` to keep event messages. |
+
+Each closed span folds into its parent:
+
+- A span stays in full when it is slow, has an `ERROR` or `WARN` event, or keeps a child.
+- A parent keeps at most 32 such children, or 64 when the extra children contain errors.
+- Other sibling spans with the same name fold into one counted group, such as `db_query ×14`. The group counts any folded errors.
+- Field values become their shape, such as `str(12)` or `u64`, unless the field is on the plain-text list.
+- Events record their source location, so the trace points to the code without copying values.
+- The layer ignores `ERROR` and `WARN` events outside any span.
+
+The layer creates the trace file with owner-only permissions. Do not commit trace files, because plain-text fields can contain private data.
+
+1. Reproduce the problem with `ORDER_UP_TRACE_FILE=before.jsonl`.
+2. Apply the fix and run the same steps with `ORDER_UP_TRACE_FILE=after.jsonl`.
+3. Compare the recordings and attach the output as verification evidence.
+
+```sh
+order-up trace show before.jsonl --errors
+order-up trace diff before.jsonl after.jsonl
+```
+
+The diff reports the first point where matching root trees differ.
+It then lists error changes, added or removed call paths, call counts and per-call duration changes.
+A path that one run folded and the other kept is counted as hidden, not as added.
+Lower `ORDER_UP_TRACE_SLOW_MS` to expand those paths.
+Record both runs with the same settings, because a different threshold can move the first divergence.
+Add `--json` to either command for machine-readable output.
+
 ## Monitor the builder
 
 [Builder Watcher](../crates/order-up-controller/src/builder_watcher.rs) is disabled by default.
