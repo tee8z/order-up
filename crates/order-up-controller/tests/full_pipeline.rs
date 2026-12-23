@@ -194,6 +194,7 @@ struct MockTracker {
     issues: Mutex<BTreeMap<i64, Issue>>,
     comments: Mutex<Vec<(i64, String)>>,
     fail_clear_wait_once: AtomicBool,
+    clear_wait_gate: Mutex<Option<TargetGate>>,
     fail_add_wait_once: AtomicBool,
     lose_create_reply_once: AtomicBool,
     fail_lookup_once: AtomicBool,
@@ -214,6 +215,7 @@ impl MockTracker {
             issues: Mutex::new(issues),
             comments: Mutex::new(Vec::new()),
             fail_clear_wait_once: AtomicBool::new(false),
+            clear_wait_gate: Mutex::new(None),
             fail_add_wait_once: AtomicBool::new(false),
             lose_create_reply_once: AtomicBool::new(false),
             fail_lookup_once: AtomicBool::new(false),
@@ -367,6 +369,11 @@ impl Tracker for MockTracker {
     async fn clear_wait(&self, issue_id: i64, wait_id: i64) -> AdapterResult<Value> {
         if self.fail_clear_wait_once.swap(false, Ordering::SeqCst) {
             return Err(AdapterError::unavailable("tracker did not clear wait"));
+        }
+        let gate = self.clear_wait_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
         }
         let mut guard = self.issues.lock().unwrap();
         let issue = guard
@@ -3190,12 +3197,12 @@ async fn paseo_decision_reuses_chat_and_records_revised_answer_before_clearing_w
         .contains("Quarantine this test today."));
 
     link["answer"] = json!("Keep this test in the gate after all.");
-    assert_eq!(
-        resolve_with_thread(link.clone(), &thread_link)
-            .await
-            .unwrap()["resolved"],
-        true
-    );
+    let recorded = resolve_with_thread(link.clone(), &thread_link)
+        .await
+        .unwrap();
+    assert_eq!(recorded["resolved"], true);
+    assert_eq!(recorded["delivery_mode"], "no_waiting_run");
+    assert_eq!(recorded["delivered"], false);
     assert_eq!(
         resolve_with_thread(link.clone(), &thread_link)
             .await
@@ -9976,6 +9983,10 @@ async fn raise_owner_question(h: &TestHarness) -> (String, i64, String) {
         .await
         .unwrap();
     let id = queued["run_id"].as_str().unwrap().to_owned();
+    ask_format_question(h, id).await
+}
+
+async fn ask_format_question(h: &TestHarness, id: String) -> (String, i64, String) {
     let (stage, summary) = run_until_stage(h, &id, "coding", 3).await;
     assert_eq!(stage, "coding", "{summary}");
     *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
@@ -9992,6 +10003,195 @@ async fn raise_owner_question(h: &TestHarness) -> (String, i64, String) {
     let questions = h.db.read_handle().run_questions(&id).await.unwrap();
     assert_eq!(questions.len(), 1);
     (id, row.attempt, questions[0].question_id.clone())
+}
+
+async fn decision_with_waiting_worker() -> (TestHarness, String, i64) {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+    )
+    .await;
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action":"queue", "issue_id":92, "seq":1, "target_id":"demo"
+        }))
+        .await
+        .unwrap();
+    let (id, attempt, _) =
+        ask_format_question(&h, queued["run_id"].as_str().unwrap().to_owned()).await;
+    (h, id, attempt)
+}
+
+async fn decision_request(h: &TestHarness, question: &str) -> Value {
+    h.tracker.issues.lock().unwrap().get_mut(&92).unwrap().waits =
+        vec![order_up_adapters::tracker::WaitRecord {
+            id: Some(11),
+            username: Some("operator".to_owned()),
+            note: Some(format!(
+                "Paseo decision\nRecommendation: CSV.\nQuestion: {question}"
+            )),
+            ..Default::default()
+        }];
+    let pending = h
+        .controller
+        .handle_rpc(json!({"action": "pending_decision_calls"}))
+        .await
+        .unwrap();
+    let mut request = json!({
+        "action": "link_decision_chat", "issue_id": 92, "wait_id": 11,
+        "agent_id": "f01fcb8a-97bb-47c2-827e-2091e9a9a140",
+        "request_hash": pending[0]["decisionCalls"][0]["requestHash"],
+    });
+    h.controller.handle_rpc(request.clone()).await.unwrap();
+    request["delivered"] = json!(true);
+    h.controller.handle_rpc(request.clone()).await.unwrap();
+    request["action"] = json!("resolve_decision_chat");
+    request["answer"] = json!("Use CSV with headers.");
+    request
+}
+
+#[tokio::test]
+async fn paseo_decision_resumes_matching_worker_only_once_after_wait_clears() {
+    let (h, id, attempt) = decision_with_waiting_worker().await;
+    let request = decision_request(&h, "Which format should I use?").await;
+    h.tracker.fail_clear_wait_once.store(true, Ordering::SeqCst);
+    assert!(h.controller.handle_rpc(request.clone()).await.is_err());
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    let result = h.controller.handle_rpc(request.clone()).await.unwrap();
+    assert_eq!(result["resolved"], true);
+    assert_eq!(result["delivery_mode"], "resumed_worker");
+    assert_eq!(result["release_approval"], false);
+    assert_eq!(result["run_id"], id);
+    assert_eq!(result["attempt"], attempt);
+    assert_eq!(
+        h.controller.handle_rpc(request).await.unwrap()["resolved"],
+        false
+    );
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "coding"
+    );
+    let replies = h.paseo.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].1.contains("Use CSV with headers."));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_decision_requeues_same_run_and_next_prompt_includes_answer() {
+    let (h, id, attempt) = decision_with_waiting_worker().await;
+    let request = decision_request(&h, "Which format should I use?").await;
+    h.paseo.fail_send_agent.store(true, Ordering::SeqCst);
+    let result = h.controller.handle_rpc(request).await.unwrap();
+    assert_eq!(result["delivery_mode"], "requeued_with_answer");
+    let runs = h.db.read_handle().runs_for_issue(92).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, id);
+    assert_eq!(runs[0].attempt, attempt + 1);
+    assert_eq!(runs[0].stage, "queued");
+    h.paseo.agent_log_items.lock().unwrap().clear();
+    let (stage, summary) = run_until_stage(&h, &id, "coding", 3).await;
+    assert_eq!(stage, "coding", "{summary}");
+    assert!(h
+        .paseo
+        .coder_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .contains("Use CSV with headers."));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_decision_does_not_answer_unrelated_question() {
+    let (h, id, _) = decision_with_waiting_worker().await;
+    let request = decision_request(&h, "Which endpoint should I use?").await;
+    let result = h.controller.handle_rpc(request).await.unwrap();
+    assert_eq!(result["delivery_mode"], "no_waiting_run");
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    assert_eq!(
+        h.db.read_handle().run_questions(&id).await.unwrap()[0].status,
+        "pending"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_decision_does_not_revive_a_run_after_replacement() {
+    let (h, id, _) = decision_with_waiting_worker().await;
+    let request = decision_request(&h, "Which format should I use?").await;
+    replace_waiting_run(&h, &id).await;
+    let result = h.controller.handle_rpc(request).await.unwrap();
+    assert_eq!(result["resolved"], true);
+    assert_eq!(result["delivery_mode"], "no_waiting_run");
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    assert_eq!(
+        h.db.read_handle().run_questions(&id).await.unwrap()[0].status,
+        "pending"
+    );
+    close_writer(h.writer).await;
+}
+
+async fn replace_waiting_run(h: &TestHarness, id: &str) {
+    let old = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    h.db.insert_run(order_up_db::InsertRunRequest {
+        run_id: None,
+        issue_id: old.issue_id,
+        identifier: old.identifier,
+        title: old.title,
+        instructions: old.instructions,
+        fingerprint: old.fingerprint,
+        target_id: old.target_id,
+        profile_hash: old.profile_hash,
+        stage_id: String::new(),
+        stage_hash: None,
+        stage_spec: None,
+        task_spec: None,
+        feedback_parent: None,
+        attach_kind: None,
+        initial_stage: "queued".to_owned(),
+        initial_summary: "Replacement".to_owned(),
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn paseo_decision_rechecks_the_run_when_replaced_during_tracker_clear() {
+    let (h, id, _) = decision_with_waiting_worker().await;
+    let request = decision_request(&h, "Which format should I use?").await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *h.tracker.clear_wait_gate.lock().unwrap() = Some((started.clone(), release.clone()));
+    let (reply, ()) = tokio::join!(h.controller.handle_rpc(request), async {
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        replace_waiting_run(&h, &id).await;
+        release.notify_one();
+    });
+    let result = reply.unwrap();
+    assert_eq!(result["resolved"], true);
+    assert_eq!(result["delivery_mode"], "recorded");
+    assert_eq!(result["delivered"], false);
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    assert_eq!(
+        h.db.read_handle().run_questions(&id).await.unwrap()[0].status,
+        "pending"
+    );
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]

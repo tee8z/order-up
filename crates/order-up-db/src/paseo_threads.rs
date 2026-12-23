@@ -122,6 +122,8 @@ pub struct CreateRunQuestionRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerRunQuestionRequest {
+    /// A tracker decision may answer only the latest waiting run for this issue.
+    pub decision_issue_id: Option<i64>,
     pub run_id: String,
     pub attempt: i64,
     pub question_id: String,
@@ -1117,6 +1119,19 @@ pub async fn answer_run_question(
         )));
     }
 
+    // Clearing a tracker wait is a remote call. Recheck the binding inside
+    // the answer write so a replacement cannot revive the previous worker.
+    if let Some(issue_id) = req.decision_issue_id {
+        let current = pending_decision_question(conn, issue_id, &run.identifier).await?;
+        if !current.is_some_and(|q| {
+            q.run_id == req.run_id && q.attempt == req.attempt && q.question_id == req.question_id
+        }) {
+            return Err(OrderUpError::Conflict(
+                "The decision no longer matches the current worker question.".to_owned(),
+            ));
+        }
+    }
+
     let q_row = sqlx::query(
         "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
                 answer, answered_by, answered_at, reply_id, created, updated
@@ -1296,6 +1311,30 @@ pub async fn inbox_questions(
             Ok((key, question))
         })
         .collect()
+}
+
+/// Select the newest run before checking eligibility. A replacement run
+/// must hide earlier pending questions, even if it is no longer active.
+pub(crate) async fn pending_decision_question(
+    conn: &mut SqliteConnection,
+    issue_id: i64,
+    identifier: &str,
+) -> Result<Option<RunQuestion>> {
+    let latest = sqlx::query_as::<_, (String, i64)>(
+        "SELECT id, attempt FROM (
+             SELECT id, attempt, identifier, stage, cancel FROM runs
+             WHERE issue_id = ? ORDER BY created DESC, rowid DESC LIMIT 1
+         ) WHERE identifier = ? AND stage = 'needs_you' AND cancel = 0",
+    )
+    .bind(issue_id)
+    .bind(identifier)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    match latest {
+        Some((id, attempt)) => pending_question_for_run(conn, &id, attempt).await,
+        None => Ok(None),
+    }
 }
 
 pub async fn pending_question_for_run(

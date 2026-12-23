@@ -1735,6 +1735,20 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Read the newest run and its current owner question in one snapshot.
+    pub async fn pending_decision_question(
+        &self,
+        issue_id: i64,
+        identifier: &str,
+    ) -> Result<Option<crate::paseo_threads::RunQuestion>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::paseo_threads::pending_decision_question(snap.conn(), issue_id, identifier)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
     pub async fn run_questions(
         &self,
         run_id: &str,

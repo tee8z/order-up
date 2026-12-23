@@ -3903,7 +3903,9 @@ impl Controller {
                     .await?;
                 Ok(serde_json::to_value(share)?)
             }
-            ControllerRpcRequest::ReplyRunQuestion(req) => self.rpc_reply_run_question(&req).await,
+            ControllerRpcRequest::ReplyRunQuestion(req) => {
+                self.rpc_reply_run_question(&req, None).await
+            }
             ControllerRpcRequest::Cancel(req) => {
                 ensure!(!req.run_id.is_empty(), "Missing required field `run_id`");
                 self.deps.db.request_cancel(req.run_id.clone()).await?;
@@ -7615,6 +7617,7 @@ impl Controller {
     async fn rpc_reply_run_question(
         &self,
         request: &crate::rpc::ReplyRunQuestionRpcRequest,
+        decision_issue_id: Option<i64>,
     ) -> Result<Value> {
         let run_id = request.run_id.trim().to_owned();
         let question_id = request.question_id.trim().to_owned();
@@ -7657,6 +7660,7 @@ impl Controller {
             .deps
             .db
             .answer_run_question(order_up_db::AnswerRunQuestionRequest {
+                decision_issue_id,
                 run_id: run_id.clone(),
                 attempt,
                 question_id: question_id.clone(),

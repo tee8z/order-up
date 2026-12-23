@@ -17,6 +17,8 @@ test("Paseo adds workstream blocker instructions when opening a work session", a
   const result = await addDecisionInstructions({ request });
   assert.equal(result.appendSystemPrompt[0], "Existing guidance.");
   assert.match(result.appendSystemPrompt[1], /Paseo decision on its own line/);
+  assert.match(result.appendSystemPrompt[1], /Question: on a new line/);
+  assert.match(result.appendSystemPrompt[1], /pending question verbatim/);
   assert.match(result.appendSystemPrompt[1], /separate release-approval workflow/);
   assert.equal(await addDecisionInstructions({ request: { ...request, purpose: "history" } }), undefined);
   assert.equal(await addDecisionInstructions({ request: { ...request, metadata: { "order-up-decision": {} } } }), undefined);

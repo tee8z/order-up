@@ -58,7 +58,7 @@ export async function addDecisionInstructions({ request }: PluginHookPayload<"ag
     ...request,
     appendSystemPrompt: [
       ...(request.appendSystemPrompt ?? []),
-      "When work tracked in Lific needs an ordinary Order Up workstream decision from the configured owner, add a person blocker for that owner. Start the blocker note with Paseo decision on its own line, followed by the evidence, your recommendation, and the exact question. Order Up uses this note to open the decision chat in Paseo. Use the separate release-approval workflow for production releases.",
+      "When work tracked in Lific needs an ordinary Order Up workstream decision from the configured owner, add a person blocker for that owner. Start the blocker note with Paseo decision on its own line, followed by the evidence and your recommendation. Start the final section with Question: on a new line. If a worker is waiting for this decision, copy its pending question verbatim after that label so the answer can reach it. Order Up uses this note to open the decision chat in Paseo. Use the separate release-approval workflow for production releases.",
     ],
   };
 }
