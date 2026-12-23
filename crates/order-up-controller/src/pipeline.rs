@@ -28,9 +28,9 @@ use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
     coder_assumptions, evaluate_verdict_with_decisions, extract_attempt_events,
-    ordered_review_schema, summarize_agent_logs, verdict_schema_with_decisions, CoderResumeTarget,
-    FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
-    ReviewFinding,
+    ordered_review_schema, provider_limit_notice, summarize_agent_logs,
+    verdict_schema_with_decisions, CoderResumeTarget, FindSessionQuery, LaunchCoderRequest,
+    LaunchReviewRequest, ObservedSession, Paseo, ProviderFailure, ReviewFinding,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -2695,6 +2695,19 @@ impl PipelineContext {
         }
     }
 
+    /// Read the tail of an idle coder's timeline for a provider usage-limit
+    /// banner (`provider_limit_notice`). A log read failure is not evidence of
+    /// a limit, so it keeps the normal idle path.
+    async fn idle_provider_limit(&self, run: &RunRow, agent_id: Uuid) -> Option<ProviderFailure> {
+        match self.paseo.agent_logs(agent_id, 20).await {
+            Ok(logs) => provider_limit_notice(&logs.items),
+            Err(err) => {
+                tracing::warn!(run_id = %run.id, %agent_id, %err, "could not read idle coder timeline for a provider limit notice");
+                None
+            }
+        }
+    }
+
     async fn active_cooldowns(&self, policy: &AgentPolicy, now_unix: f64) -> BTreeSet<String> {
         let mut down = BTreeSet::new();
         for provider in policy.providers.keys() {
@@ -4487,7 +4500,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }).await?;
             return Ok(());
         }
-        if status == "error" {
+        // A provider that runs out of quota mid-turn may print a usage-limit
+        // banner and go idle instead of failing the turn. Route that turn
+        // through the same cooldown and failover as an errored one, so a
+        // half-edited checkout never reaches verification.
+        let idle_limit = if status == "idle" {
+            self.idle_provider_limit(run, agent_id).await
+        } else {
+            None
+        };
+        if status == "error" || idle_limit.is_some() {
             let _cleanup = cook.map(crate::cook::Session::cleanup);
             self.ingest_coder_attempt_events(run, agent_id, true).await;
             self.coder_poll_trackers
@@ -4495,7 +4517,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .unwrap_or_else(|e| e.into_inner())
                 .checkpoints
                 .remove(&run.id, run.attempt);
-            if let Ok(Some(failure)) = self.paseo.wait_provider_failure(agent_id).await {
+            let failure = match idle_limit {
+                Some(failure) => Some(failure),
+                None => self
+                    .paseo
+                    .wait_provider_failure(agent_id)
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            if let Some(failure) = failure {
                 let policy = self.config.load_agent_policy();
                 let until =
                     self.db.now().unix_timestamp() as f64 + (policy.cooldown_hours as f64) * 3600.0;

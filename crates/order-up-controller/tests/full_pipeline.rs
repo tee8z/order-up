@@ -10875,6 +10875,80 @@ async fn subscription_busy_fails_over_to_alternate_provider_and_escalates_when_n
 }
 
 #[tokio::test]
+async fn idle_coder_ending_on_quota_banner_fails_over_instead_of_verifying() {
+    // A provider that runs out of quota mid-turn prints a usage-limit banner and
+    // goes idle. The half-edited checkout must not reach verification: the
+    // provider goes on a quota cooldown and the run retries on an alternate.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![
+        json!({"type": "tool_call", "name": "edit", "status": "completed"}),
+        json!({
+            "type": "assistant_message",
+            "text": "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 20h45m10s.\n"
+        }),
+    ];
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..2 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        row.stage, "queued",
+        "expected quota failover retry, not verification of a partial candidate: {}",
+        row.summary
+    );
+    assert_eq!(row.attempt, 2, "expected failover to advance to attempt 2");
+    let sess1 =
+        h.db.coding_session(&run_id, 1)
+            .await
+            .unwrap()
+            .expect("attempt 1 coding session");
+    let cooldown =
+        h.db.setting_value(&format!("provider_cooldown:{}", sess1.provider))
+            .await
+            .unwrap()
+            .expect("quota-limited provider should be placed on cooldown");
+    assert_eq!(
+        cooldown.get("reason").and_then(Value::as_str),
+        Some("quota")
+    );
+
+    // Attempt 2 starts on a different provider.
+    h.paseo.agent_log_items.lock().unwrap().clear();
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let sess2 =
+        h.db.coding_session(&run_id, 2)
+            .await
+            .unwrap()
+            .expect("attempt 2 coding session");
+    assert_ne!(sess2.provider, sess1.provider);
+}
+
+#[tokio::test]
 async fn pipeline_pr_watch_and_owner_reply_record_work_lessons() {
     // 1. Structured review records repeat-violation + deterministic-candidate findings.
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
