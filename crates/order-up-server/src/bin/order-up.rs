@@ -13,7 +13,7 @@ use std::process::ExitCode;
 async fn main() -> ExitCode {
     // Opt-in compact span recording: a no-op unless `ORDER_UP_TRACE_FILE` is set.
     // A bad trace setting must never keep the CLI from running.
-    if let Err(error) = order_up_trace::try_init_from_env() {
+    if let Err(error) = spanshot::try_init_from_env("ORDER_UP_TRACE") {
         eprintln!("order-up: trace recording disabled: {error}");
     }
     let mut args = std::env::args_os().skip(1).peekable();
@@ -37,7 +37,8 @@ async fn main() -> ExitCode {
         order_up_diagnostics::cli::run_cli(args.collect()).await
     } else if args.peek().is_some_and(|arg| arg == "trace") {
         args.next();
-        order_up_trace::cli::run_cli(args.collect())
+        let args: Vec<_> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+        spanshot::cli::run_as("order-up trace", &args, &mut std::io::stdout().lock())
     } else {
         order_up_db::migrations::run_cli(args.collect::<Vec<OsString>>()).await
     };

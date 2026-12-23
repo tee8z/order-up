@@ -47,7 +47,7 @@ const RUNTIME_DRAIN: Duration = Duration::from_secs(5);
 fn main() -> ExitCode {
     // Opt-in compact span recording: a no-op unless `ORDER_UP_TRACE_FILE` is set.
     // A bad trace setting must never keep the controller from starting.
-    if let Err(error) = order_up_trace::try_init_from_env() {
+    if let Err(error) = spanshot::try_init_from_env("ORDER_UP_TRACE") {
         eprintln!("order-up-server: trace recording disabled: {error}");
     }
     let runtime = match tokio::runtime::Runtime::new() {
