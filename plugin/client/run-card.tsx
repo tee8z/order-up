@@ -3,7 +3,8 @@ import { noticeLabel, noticeTone } from "./run-notice-label";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { openExternalUrl, useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { RunFeedback } from "./feedback";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import {
   RUN_CARD_KIND,
   RUN_CARD_VERSION,
@@ -12,13 +13,11 @@ import {
   acceptOrderedSnapshot,
   orderUpThreadAttemptTranscript,
   orderUpThreadRunCancel,
-  orderUpThreadRunReply,
   orderUpThreadRunRetry,
   orderUpThreadRunSnapshot,
   orderUpThreadRunSubscribe,
   presentRunSnapshot,
   presentResumedPr,
-  resolveRunCardReplyUi,
   runCardItemDataSchema,
   runNoticeItemDataSchema,
   type AttemptTranscript,
@@ -126,10 +125,9 @@ function AttemptRow({
   );
 }
 
-function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
+function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCardItemData>) {
   const { runId, targetId, title, readOnly, hostedChatReplies: initialHostedChatReplies } = item.data;
   const fetchSnapshot = useRpc(orderUpThreadRunSnapshot);
-  const submitReply = useRpc(orderUpThreadRunReply);
   const cancelRun = useRpc(orderUpThreadRunCancel);
   const retryRun = useRpc(orderUpThreadRunRetry);
 
@@ -152,8 +150,6 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
   );
   useSubscription(orderUpThreadRunSubscribe, { runId }, onSubEvent);
   const [showAttempts, setShowAttempts] = useState(false);
-  const [replyOpen, setReplyOpen] = useState(false);
-  const [replyText, setReplyText] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -185,33 +181,9 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
   const color = toneColor(view?.tone ?? "active", colors);
   const displayTitle = readOnly ? title : snapshot?.title || title || "Order Up task";
   const displayTarget = snapshot?.target_id || targetId || "Order Up";
-  const pendingQ = !readOnly && snapshot?.pending_question && snapshot.stage === "needs_you" ? snapshot.pending_question : null;
-  const replyUi = resolveRunCardReplyUi({ readOnly, hostedChatReplies, pendingQuestion: pendingQ });
   const prUrl = snapshot?.pr_url ?? null;
   const canRetry = !readOnly && (snapshot?.next_actions.includes("retry") ?? false);
   const canCancel = !readOnly && (snapshot?.next_actions.includes("cancel") ?? false);
-
-  const sendReply = () => {
-    if (!snapshot || !pendingQ || actionBusy) return;
-    const trimmed = replyText.trim();
-    if (!trimmed) return;
-    setActionBusy(true);
-    setActionError(null);
-    setActionNotice(null);
-    void submitReply({
-      runId: snapshot.run_id,
-      attempt: pendingQ.attempt,
-      questionId: pendingQ.question_id,
-      answer: trimmed,
-    })
-      .then((res) => {
-        setReplyText("");
-        setReplyOpen(false);
-        setActionNotice(res.message);
-      })
-      .catch((err) => setActionError(err instanceof Error ? err.message : "Could not submit reply."))
-      .finally(() => setActionBusy(false));
-  };
 
   const handleCancel = () => {
     if (!snapshot || actionBusy) return;
@@ -294,70 +266,18 @@ function RunCard({ item, theme }: PluginTimelineItemProps<RunCardItemData>) {
         <Text style={[styles.secondary, muted]}>{actionNotice}</Text>
       ) : null}
 
-      {replyUi === "hosted_guidance" ? (
-        <Text style={[styles.secondary, muted]}>
-          Answer in chat below. If several tasks are waiting, include the task name.
-        </Text>
-      ) : null}
-
-      {replyUi === "inline" && replyOpen ? (
-        <View style={[styles.replyBox, { borderColor: colors.border, backgroundColor: colors.surface0 }]}>
-          <TextInput
-            accessibilityLabel="Answer to worker question"
-            value={replyText}
-            onChangeText={setReplyText}
-            placeholder="Answer this worker question…"
-            placeholderTextColor={colors.foregroundMuted}
-            multiline
-            editable={!actionBusy}
-            style={[styles.replyInput, { color: colors.foreground, borderColor: colors.border }]}
-          />
-          <View style={styles.replyActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Send answer"
-              accessibilityState={{ disabled: actionBusy || !replyText.trim(), busy: actionBusy }}
-              disabled={actionBusy || !replyText.trim()}
-              onPress={sendReply}
-              style={({ pressed }) => [
-                styles.action,
-                styles.primary,
-                {
-                  backgroundColor: colors.accent,
-                  borderColor: colors.accent,
-                  opacity: pressed || actionBusy || !replyText.trim() ? 0.6 : 1,
-                },
-              ]}
-            >
-              <Text accessible={false} style={[styles.actionText, { color: colors.accentForeground, fontWeight: "700" }]}>Send answer</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setReplyOpen(false)}
-              style={({ pressed }) => [styles.action, { opacity: pressed ? 0.65 : 1 }]}
-            >
-              <Text style={[styles.actionText, muted]}>Close</Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
+      {!readOnly && !loadError && snapshot && snapshot.run_id === runId &&
+        snapshot.binding.paseo_server_id === host.id && snapshot.binding.conversation_agent_id === agentId && (
+        <>
+          <RunFeedback snapshot={snapshot} colors={colors} hosted={hostedChatReplies} />
+          {snapshot.shares.map(share => (
+            <RunFeedback key={share.item_id} snapshot={snapshot} colors={colors}
+              hosted={hostedChatReplies} share={share} />
+          ))}
+        </>
+      )}
 
       <View style={[styles.footer, { borderTopColor: colors.border }]}>
-        {replyUi === "inline" ? (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setReplyOpen((prev) => !prev)}
-            style={({ pressed }) => [
-              styles.action,
-              styles.primary,
-              { backgroundColor: colors.surface2, borderColor: colors.border, opacity: pressed ? 0.65 : 1 },
-            ]}
-          >
-            <Icon name="MessageSquare" size={14} color={colors.foreground} />
-            <Text style={[styles.actionText, text]}>Reply</Text>
-          </Pressable>
-        ) : null}
-
         {prUrl ? (
           <Pressable
             accessibilityRole="link"
@@ -543,9 +463,6 @@ const styles = StyleSheet.create({
   dot: { width: 6, height: 6, borderRadius: 3 },
   statusText: { fontSize: 12, lineHeight: 16, fontWeight: "600" },
   detail: { fontSize: 14, lineHeight: 20 },
-  replyBox: { borderWidth: 1, borderRadius: 8, padding: 8, gap: 8 },
-  replyInput: { minHeight: 56, borderWidth: 1, borderRadius: 6, padding: 8, fontSize: 13, lineHeight: 18 },
-  replyActions: { flexDirection: "row", alignItems: "center", gap: 8 },
   footer: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, borderTopWidth: 1, paddingTop: 8 },
   action: { minHeight: 44, minWidth: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 11, borderRadius: 7 },
   primary: { borderWidth: 1 },

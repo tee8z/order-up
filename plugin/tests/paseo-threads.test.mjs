@@ -12,6 +12,7 @@ const {
   RUN_NOTICE_KIND,
   runNoticeItemDataSchema,
   acceptOrderedSnapshot,
+  discussionReference,
   presentRunSnapshot,
   presentResumedPr,
   resolvePlainReplyTarget,
@@ -940,6 +941,17 @@ test("ORDER_UP_HOSTED_CHAT_REPLIES switches wake prompts, run cards, and reply R
       /Hosted mode routes question answers through the main chat composer/,
     );
 
+    const shareTarget = {
+      kind: "share", runId: snapshot.run_id, attempt: 1, itemId: "preview", revision: 3,
+      serverId: snapshot.binding.paseo_server_id, conversation: snapshot.binding.conversation_agent_id,
+      recipient: snapshot.binding.owner,
+    };
+    assert.equal(discussionReference(shareTarget), `run_id=${snapshot.run_id} attempt=1 item_id=preview revision=3`);
+    await assert.rejects(
+      replyHandler({ target: shareTarget, answer: "One" }, { paseo: {} }),
+      /main chat composer/,
+    );
+
     const snapshotHandler = hostedStub.handlers.get("order-up.thread.run.snapshot");
     assert.ok(snapshotHandler);
     const snapRes = await snapshotHandler({ runId: snapshot.run_id }, { paseo: {} });
@@ -1096,4 +1108,137 @@ test("a later decision does not suppress a deferred feedback page", async () => 
     await reconcileBoundRunSnapshot(snap, snap.binding.paseo_server_id, adapter, seen);
   }
   assert.deepEqual(ids, ["order-up-notice:1", "order-up-notice:3", "order-up-notice:2"]);
+});
+
+function feedbackFixture(t) {
+  const snapshot = makeSnapshot({ stage: "needs_you", shares: [] });
+  const { run_id: runId, binding: b, attempt } = snapshot;
+  const scope = { runId, attempt, recipient: b.owner, serverId: b.paseo_server_id, conversation: b.conversation_agent_id };
+  const question = { ...scope, kind: "question", questionId: "q1" };
+  const share = { ...scope, kind: "share", itemId: "preview", revision: 2 };
+  snapshot.pending_question = {
+    run_id: runId, question_id: "q1", attempt, worker_agent_id: null, prompt: "Which platform?",
+    status: "pending", answer: null, answered_by: null, answered_at: null, reply_id: null,
+    created: snapshot.updated, updated: snapshot.updated,
+  };
+  snapshot.shares.push({
+    run_id: runId, attempt, recipient: b.owner, conversation_agent_id: b.conversation_agent_id,
+    author_agent_id: b.conversation_agent_id, item_id: share.itemId, revision: 2,
+    summary: "Preview ready", question: "Which heading?", options: ["One", "Two"], created: snapshot.updated,
+  });
+  const handlers = new Map();
+  const cleanup = registerPaseoThreads({
+    handle: (def, fn) => handlers.set(def.name, fn), addHook: () => () => {}, on: () => () => {},
+  }, { ORDER_UP_SERVER_API: "http://127.0.0.1:1", PASEO_SERVER_ID: scope.serverId });
+  t.after(cleanup);
+  const send = (target, answer = "Other") => handlers.get("order-up.thread.run.reply")({ target, answer }, { paseo: {} });
+  const kitchen = { owner: scope.recipient, paseo_server_id: scope.serverId };
+  const posts = [];
+  const authority = { loseReceipt: false, count: 0 };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/v1/kitchen") return Response.json(kitchen);
+    if (path === "/api/v1/paseo/threads/events") return new Response(null, { status: 503 });
+    if (path === "/api/v1/paseo/threads/runs") return Response.json({ runs: [] });
+    if (path === `/api/v1/paseo/threads/runs/${runId}`) {
+      const after = new URL(url).searchParams.get("after_seq");
+      if (after === String(Number.MAX_SAFE_INTEGER)) return Response.json({ ...snapshot, events: [] });
+      return Response.json(snapshot);
+    }
+    assert.equal(path, `/api/v1/runs/${runId}/reply`);
+    assert.equal(init.method, "POST");
+    const body = JSON.parse(init.body);
+    posts.push(body);
+    let receipt;
+    if (body.item_id) {
+      const current = snapshot.shares[0];
+      if (current.answer && current.answer !== body.answer) return Response.json({}, { status: 409 });
+      if (!current.answer) authority.count++;
+      current.answer = body.answer;
+      receipt = current;
+    } else {
+      if (!snapshot.pending_question) return Response.json({}, { status: 409 });
+      snapshot.pending_question = null;
+      authority.count++;
+      receipt = { run_id: runId, attempt, question_id: body.question_id, delivered: true };
+    }
+    if (authority.loseReceipt) throw new Error("connection closed");
+    return Response.json(receipt);
+  });
+  const read = feedbackOnly => handlers.get("order-up.thread.run.snapshot")({ runId, feedbackOnly }, { paseo: {} });
+  return { snapshot, question, share, send, posts, authority, kitchen, read };
+}
+
+test("feedback skips oversized history while retaining current identity and ordinary detail limits", async t => {
+  const { snapshot, question, share, send, posts, read } = feedbackFixture(t);
+  snapshot.events = Array.from({ length: 200 }, (_, i) => ({
+    run_id: snapshot.run_id, seq: i + 1, event_id: String(i), attempt: 1, kind: "share", stage: "coding",
+    summary: "Preview", payload_json: "x".repeat(3000), record_in_history: false,
+    delivered_to_chat: true, created: snapshot.updated,
+  }));
+  assert.match((await read()).error, /exceeded size limit/);
+  const compact = (await read(true)).snapshot;
+  assert.deepEqual(compact.events, []);
+  assert.equal(compact.pending_question.question_id, question.questionId);
+  assert.equal(compact.shares[0].item_id, share.itemId);
+  const original = snapshot.binding.conversation_agent_id;
+  snapshot.binding.conversation_agent_id = "different";
+  assert.equal((await send(share)).status, "stale");
+  assert.equal((await send(question)).status, "stale");
+  assert.equal(posts.length, 0);
+  snapshot.binding.conversation_agent_id = original;
+  assert.equal((await send(share)).status, "accepted");
+  assert.equal((await send(question)).status, "accepted");
+  snapshot.events.length = 1;
+  assert.deepEqual((await read()).snapshot.events, snapshot.events);
+});
+
+test("two devices and double tap submit only one effective ordinary answer without choices", async t => {
+  const { question, send, posts, authority } = feedbackFixture(t);
+  const results = await Promise.all([send(question), send(question), send(question, "Different")]);
+  assert.deepEqual(results.map(r => r.status).sort(), ["accepted", "stale", "stale"]);
+  assert.equal(authority.count, 1);
+  assert.deepEqual(posts[0], { attempt: 1, owner: "tee8z", answer: "Other", question_id: "q1" });
+});
+
+test("a lost share acknowledgement is recoverable without resolving a worker wait", async t => {
+  const { snapshot, share, send, posts, authority } = feedbackFixture(t);
+  authority.loseReceipt = true;
+  await assert.rejects(send(share, "Two"), /connection closed/);
+  assert.equal((await send(share, "Two")).status, "accepted");
+  assert.equal((await send(share, "One")).status, "stale");
+  assert.deepEqual(posts, [{ item_id: "preview", revision: 2, attempt: 1,
+    recipient: share.recipient, conversation_agent_id: share.conversation, answer: "Two" }]);
+  assert.equal(snapshot.pending_question.status, "pending");
+});
+
+test("lost worker acknowledgement never resends to a new question", async t => {
+  const { question, send, snapshot, authority, posts } = feedbackFixture(t);
+  const next = { ...snapshot.pending_question, question_id: "q2" };
+  authority.loseReceipt = true;
+  await assert.rejects(send(question), /connection closed/);
+  snapshot.pending_question = next;
+  assert.equal((await send(question)).status, "stale");
+  assert.equal(posts.length, 1);
+});
+
+test("scope, revision, current question, protected workflow and recipient are rechecked before writing", async t => {
+  const { question, share, send, snapshot, posts, kitchen } = feedbackFixture(t);
+  for (const target of [question, share]) {
+    for (const change of [{ attempt: 2 }, { recipient: "other" }, { serverId: "other" }, { conversation: "other" }]) {
+      assert.equal((await send({ ...target, ...change })).status, "stale");
+    }
+  }
+  assert.equal((await send({ ...share, revision: 1 })).status, "stale");
+  assert.equal((await send({ ...question, questionId: "old" })).status, "stale");
+  for (const decision_kind of ["merge", "deployment", "release", "unknown"]) {
+    snapshot.pending_question.decision_kind = decision_kind;
+    assert.equal((await send(question)).status, "stale");
+  }
+  delete snapshot.pending_question.decision_kind;
+  delete snapshot.shares[0].question;
+  assert.equal((await send(share)).status, "stale");
+  kitchen.owner = "other";
+  assert.equal((await send(question)).status, "stale");
+  assert.deepEqual(posts, []);
 });
