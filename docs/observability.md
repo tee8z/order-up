@@ -48,6 +48,26 @@ matching the graded attempt and role. Local evidence UUIDs are separate
 from hosted turn digests.
 Advisor history search and citation access retain their existing restrictions.
 
+## Track completed work per human interruption
+
+Open **Evals → Verified Autonomy** or read `interruption_weeks` in `GET /api/v1/autonomy?window_days=30`.
+Each row divides completed tasks by distinct requests for human input.
+For example, 12 completed tasks and three requests yield 4.00 completed tasks per interruption.
+
+- Weeks start Monday UTC. The first and last rows cover only observed seconds in the selected window.
+  Tracking starts at migration 34 because resolved decision links were previously discarded.
+- A top-level task counts once per target and issue, falling back to its order or run for untracked work.
+  Its first successful delivery needs passing verification and approval when reviewed.
+  Retries, follow-ups, stages and PR review jobs add no completions.
+- Count owner Calls, worker questions, delivered tracker decisions and explicit feedback questions when first surfaced.
+  An unanswered request counts immediately. Replies, reminders and passive shares add nothing.
+  A generic Call counts once with a unique tracker decision on the same issue when their agent or question matches.
+- With no requests, the ratio is null. The counts distinguish uninterrupted work from an idle week.
+  Missing history is unavailable. Repository and target filters omit the trend because tracker decisions can lack repository ownership.
+
+Prometheus exports the current week as `order_up_verified_tasks_week_to_date` and `order_up_human_interruptions_week_to_date`.
+The gauge `order_up_completed_per_interruption_week_to_date` appears after the first request.
+
 ## Check reported cost per merged PR
 
 Orders shows 30 days of reported session spend per merged PR when both spend and merge evidence are available.

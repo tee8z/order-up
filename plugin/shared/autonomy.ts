@@ -61,6 +61,13 @@ export const verifiedAutonomyReportSchema = z.object({
   target_filter: z.string().nullable().optional(),
   repository_filter: z.string().nullable().optional(),
   overall: verifiedAutonomyMetricsSchema,
+  interruption_weeks: z.array(z.object({
+    start: z.string(),
+    end_exclusive: z.string(),
+    completed: z.number().int().nonnegative(),
+    interruptions: z.number().int().nonnegative(),
+    completed_per_interruption: z.number().nonnegative().nullable(),
+  })).optional(),
   by_repository: z.array(repoAutonomyRowSchema).default([]),
   by_line_cook_family: z.array(modelFamilyAutonomyRowSchema).default([]),
   by_pairing: z.array(modelPairingAutonomyRowSchema).default([]),

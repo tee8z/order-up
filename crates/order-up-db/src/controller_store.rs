@@ -756,6 +756,47 @@ pub struct RecordSessionUsageRequest {
     pub created_at: Option<String>,
 }
 
+/// Replace the trigger's per-attempt fallback inside the same writer transaction.
+/// A new prompt can arrive without a stage change. Retried prompts keep their
+/// original timestamp, even when the owner's decision chat has another agent.
+async fn identify_owner_call(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    summary: &str,
+    stamp: &str,
+) -> Result<()> {
+    let question = summary.trim();
+    if question.is_empty() {
+        return Ok(());
+    }
+    let hash = order_up_core::workstreams::decision_text_hash(question);
+    sqlx::query(
+        "DELETE FROM owner_calls WHERE run_id=?1 AND stage='needs_you'
+           AND revision='attempt:'||(SELECT attempt FROM runs WHERE id=?1)
+           AND surfaced=unixepoch(?2)",
+    )
+    .bind(run_id)
+    .bind(stamp)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "INSERT INTO owner_calls(run_id,stage,revision,issue_id,agent_id,surfaced)
+         SELECT id,'needs_you',?2,issue_id,agent_id,unixepoch(?3)
+         FROM runs r WHERE id=?1 AND unixepoch(?3) IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM run_questions q WHERE q.run_id=r.id
+             AND q.attempt=r.attempt AND q.status='pending')
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(run_id)
+    .bind(hash)
+    .bind(stamp)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 /// Pure SQLite store for controller mutations.
 #[derive(Debug, Clone, Default)]
 pub struct ControllerStore {
@@ -902,6 +943,10 @@ impl ControllerStore {
                 ));
             }
             return Err(db_err(err));
+        }
+
+        if req.initial_stage == "needs_you" {
+            identify_owner_call(conn, &run_id, &req.initial_summary, &stamp).await?;
         }
 
         let mut attached_order_id = None;
@@ -1059,6 +1104,10 @@ impl ControllerStore {
                 &stamp,
             )
             .await?;
+        }
+
+        if req.stage == "needs_you" {
+            identify_owner_call(conn, &req.run_id, &req.summary, &stamp).await?;
         }
 
         if req.emit_outbox && run.issue_id > 0 {

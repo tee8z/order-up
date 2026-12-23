@@ -118,6 +118,44 @@ fn fmt_ratio2(val: Option<f64>) -> String {
         .unwrap_or_else(|| "—".to_owned())
 }
 
+fn render_interruption_weeks(report: &order_up_core::autonomy::VerifiedAutonomyReport) -> Markup {
+    html! {
+        h3 class="section-title" { "Completed work per human interruption" }
+        @if let Some(weeks) = &report.interruption_weeks {
+            p class="muted small" {
+                "Weeks start Monday UTC. Only observed time is shown. The first and current weeks may be partial."
+            }
+            div class="table-wrap" {
+                table class="data" {
+                    thead { tr {
+                        th { "From (UTC)" } th { "Completed" } th { "Interruptions" } th { "Per interruption" }
+                    } }
+                    tbody {
+                        @for week in weeks {
+                            tr {
+                                td title=(week.start) { (week.start.get(..10).unwrap_or(&week.start)) }
+                                td { (week.completed) }
+                                td { (week.interruptions) }
+                                td {
+                                    @if let Some(ratio) = week.completed_per_interruption {
+                                        (format!("{ratio:.2}"))
+                                    } @else if week.completed > 0 {
+                                        (week.completed) " completed without interruption"
+                                    } @else {
+                                        "No activity"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } @else {
+            p class="muted small" { "Interruption history unavailable" }
+        }
+    }
+}
+
 fn render_verified_autonomy_section(
     autonomy: &order_up_core::autonomy::VerifiedAutonomyReport,
 ) -> Markup {
@@ -200,6 +238,7 @@ fn render_verified_autonomy_section(
                 " · Runs reporting spend: " (m.runs_with_reported_cost) "/" (m.terminal_runs)
             }
 
+            (render_interruption_weeks(autonomy))
             @if !autonomy.by_repository.is_empty() {
                 h3 class="section-title" { "By repository" }
                 div class="table-wrap" {

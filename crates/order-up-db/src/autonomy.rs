@@ -7,6 +7,8 @@
 //! `delivery_events`) are checked via `sqlite_master` so older databases degrade
 //! cleanly.
 
+mod interruptions;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -493,6 +495,18 @@ pub async fn verified_autonomy_from_db_scoped(
         return Ok(report);
     }
 
+    // Owner decisions can exist without a run and have no repository ACL.
+    // Include them only in the unfiltered local report, even on a quiet week.
+    let interruption_weeks = if target_filter_clean.is_none()
+        && allowed_repos.is_none()
+        && allowed_score_identities.is_none()
+        && has_table(conn, "interruption_coverage").await?
+    {
+        interruptions::weeks(conn, days, now).await?
+    } else {
+        None
+    };
+
     let has_order_id = has_column(conn, "runs", "order_id").await?;
     let join_provenance = has_table(conn, "run_provenance").await?;
     let runs_sql = match (has_order_id, join_provenance) {
@@ -629,6 +643,7 @@ pub async fn verified_autonomy_from_db_scoped(
             target_filter_clean.clone(),
             repository_filter,
         );
+        report.interruption_weeks = interruption_weeks;
         report.quality_scores = crate::scorers::quality_score_summary_scoped_sql(
             conn,
             Some(&cutoff),
@@ -1144,6 +1159,7 @@ pub async fn verified_autonomy_from_db_scoped(
         target_filter_clean.clone(),
         repository_filter,
     );
+    report.interruption_weeks = interruption_weeks;
     report.quality_scores = crate::scorers::quality_score_summary_scoped_sql(
         conn,
         Some(&cutoff),

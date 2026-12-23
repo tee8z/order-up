@@ -479,6 +479,24 @@ fn append_autonomy_metrics(
              order_up_autonomy_reported_cost_per_merged_pr_usd {cost:.4}\n"
         ));
     }
+    if let Some(week) = report.interruption_weeks.as_ref().and_then(|w| w.first()) {
+        body.push_str(&format!(
+            "# HELP order_up_verified_tasks_week_to_date Distinct verified tasks since Monday UTC or start of tracking.\n\
+             # TYPE order_up_verified_tasks_week_to_date gauge\n\
+             order_up_verified_tasks_week_to_date {}\n\
+             # HELP order_up_human_interruptions_week_to_date Distinct owner requests since Monday UTC or start of tracking.\n\
+             # TYPE order_up_human_interruptions_week_to_date gauge\n\
+             order_up_human_interruptions_week_to_date {}\n",
+            week.completed, week.interruptions
+        ));
+        if let Some(ratio) = week.completed_per_interruption {
+            body.push_str(&format!(
+                "# HELP order_up_completed_per_interruption_week_to_date Verified tasks per human interruption this UTC week.\n\
+                 # TYPE order_up_completed_per_interruption_week_to_date gauge\n\
+                 order_up_completed_per_interruption_week_to_date {ratio:.4}\n"
+            ));
+        }
+    }
     if let Some(score) = m.verified_autonomy_score {
         body.push_str(&format!(
             "# HELP order_up_autonomy_score Composite Verified Autonomy score (verified_merge_rate * first_pass_yield * unassisted_rate) over 30d.\n\
