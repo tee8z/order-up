@@ -6,6 +6,11 @@
 //! Paseo, uses an allowlisted read-only mode in an isolated scratch directory, and
 //! recovers/stops/archives orphaned agents on timeout, cancellation, or restart.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};

@@ -93,6 +93,9 @@ Prefer strong algebraic types over raw `serde_json::Value` probing, stringly-typ
 - Use linear consuming typestates (`self -> NextState`) for multi-step lifecycles, authorization gates, and side-effect execution. Verify unrepresentable transitions with `compile_fail` doctests and real validator-bound proofs.
 - Parse untrusted JSON and database rows into typed models at the boundary while preserving existing wire compatibility and fail-closed safety.
 
+Clippy rejects production `unwrap`, `expect` and `panic!` in the controller's land queue and in the core, database and controller scorer modules.
+Tests can still use them. During review, trace each outcome to its validation and finalization steps. Flag inconsistent behavior and cite the rule it violates.
+
 ## Pull request guidelines
 
 - Open pull requests against `main` from a feature branch using conventional commit messages (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).

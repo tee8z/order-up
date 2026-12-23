@@ -16,6 +16,11 @@
 //! - **Separate usage accounting**: judge token and reported USD usage are tracked
 //!   separately from coding spend and missing prices are never fabricated.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
