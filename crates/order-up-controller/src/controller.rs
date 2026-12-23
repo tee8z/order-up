@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::{watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use order_up_adapters::buzz::{BuzzNotifyClient, BuzzRelayClient};
@@ -7935,6 +7936,11 @@ impl Controller {
                 "pending",
             )
             .await;
+            let verify_span = tracing::info_span!(
+                "land.pr_verify",
+                target_id = %target_id_c,
+                pr = pr_number
+            );
             let result = run_standalone_pr_verify(
                 &deps,
                 &target_id_c,
@@ -7945,6 +7951,7 @@ impl Controller {
                 &log_path_c,
                 cancel_c,
             )
+            .instrument(verify_span)
             .await;
             let status = match &result {
                 Err(err)

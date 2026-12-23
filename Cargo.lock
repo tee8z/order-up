@@ -1693,6 +1693,7 @@ dependencies = [
  "order-up-db",
  "order-up-gate",
  "order-up-policy",
+ "order-up-trace",
  "proptest",
  "regex",
  "reqwest",
@@ -1706,6 +1707,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

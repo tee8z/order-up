@@ -434,6 +434,7 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    #[tracing::instrument(skip_all, name = "db.insert_run")]
     pub async fn insert_run(
         &self,
         req: InsertRunRequest,
@@ -466,6 +467,7 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    #[tracing::instrument(skip_all, name = "db.run_event", fields(run_id = %req.run_id, stage = %req.stage))]
     pub async fn record_run_event(
         &self,
         req: RecordRunEventRequest,
@@ -474,6 +476,7 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    #[tracing::instrument(skip_all, name = "db.update_run", fields(run_id = %req.run_id))]
     pub async fn update_run_fields(
         &self,
         req: UpdateRunFieldsRequest,
@@ -1187,6 +1190,7 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    #[tracing::instrument(skip_all, name = "db.land_state", fields(entry_id = req.id, state = ?req.state))]
     pub async fn update_land_queue_state(
         &self,
         req: UpdateLandQueueStateRequest,

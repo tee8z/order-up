@@ -31,6 +31,7 @@ use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use order_up_adapters::command::CommandRunner;
@@ -394,6 +395,7 @@ pub(crate) fn order_repositories_fairly(
 ///
 /// Purely SQLite-backed (performs no GitHub network calls) so `Controller::run_tick`
 /// never blocks on network I/O while scheduling idle repositories.
+#[tracing::instrument(skip_all, name = "land.plan")]
 pub async fn plan_idle_repository_land_work(
     deps: &LandQueueDeps,
     registry: &ProjectRegistry,
@@ -437,6 +439,7 @@ pub async fn plan_idle_repository_land_work(
 
 /// Execute all target queues belonging to a single repository strictly sequentially,
 /// reconciling any `blocked` stack children for this repository first.
+#[tracing::instrument(skip_all, name = "land.repository", fields(repo = %work.repo_key, targets = work.target_ids.len()))]
 pub async fn run_repository_land_work(
     deps: &LandQueueDeps,
     registry: &ProjectRegistry,
@@ -496,8 +499,11 @@ pub async fn run_repository_land_work(
         if cancel.is_cancelled() {
             break;
         }
+        let target_span =
+            tracing::info_span!("land.target", target_id = %target_id, entries = entries.len());
         let sub =
             process_target_land_queue(deps, &target_id, profile.as_ref(), entries, cancel.clone())
+                .instrument(target_span)
                 .await;
         if sub.merged > 0 && !cancel.is_cancelled() {
             if let Some(ref prof) = profile {
@@ -532,6 +538,7 @@ pub async fn process_land_queue_tick(
 
 /// Controller-owned variant reusing a persistent cooldown throttle across inline ticks.
 /// Passing `None` skips dequeued reconciliation when a background reconcile task is already active.
+#[tracing::instrument(skip_all, name = "land.tick")]
 pub(crate) async fn process_land_queue_tick_with_throttle(
     deps: &LandQueueDeps,
     registry: &Arc<ProjectRegistry>,
@@ -922,7 +929,15 @@ async fn process_target_land_queue(
                 .into_iter()
                 .filter_map(|idx| slots[idx].take())
                 .collect();
-            match process_speculative_train(deps, profile, &train, cancel.clone()).await {
+            let train_span = tracing::info_span!(
+                "land.speculative",
+                repo = %profile.repository,
+                candidates = train.len()
+            );
+            match process_speculative_train(deps, profile, &train, cancel.clone())
+                .instrument(train_span)
+                .await
+            {
                 Ok(sub) => {
                     report.merged += sub.merged;
                     report.dequeued += sub.dequeued;
@@ -993,7 +1008,11 @@ async fn process_target_land_queue(
 
     if batch.len() >= 2 {
         let batch_ids: Vec<i64> = batch.iter().map(|e| e.id).collect();
-        match process_batch(deps, profile, batch, cancel.clone()).await {
+        let batch_span = tracing::info_span!("land.batch", size = batch.len());
+        match process_batch(deps, profile, batch, cancel.clone())
+            .instrument(batch_span)
+            .await
+        {
             Ok(sub) => {
                 report.merged += sub.merged;
                 report.dequeued += sub.dequeued;
@@ -1637,7 +1656,11 @@ async fn run_single_entry_with_retry(
     report: &mut LandQueueTickReport,
     context: &str,
 ) -> SingleRunOutcome {
-    match process_single_entry(deps, profile, entry, cancel.clone()).await {
+    let entry_span = tracing::info_span!("land.entry", entry_id = entry.id, pr = entry.pr_number);
+    match process_single_entry(deps, profile, entry, cancel.clone())
+        .instrument(entry_span)
+        .await
+    {
         Ok(AdvanceOutcome::Merged) => {
             clear_exec_error_count(deps, entry.id).await;
             clear_pending_push_head(deps, entry.id).await;
@@ -2081,6 +2104,7 @@ async fn requeue_drifted_waiting_batch_entry(
     Ok(AdvanceOutcome::Requeued)
 }
 
+#[tracing::instrument(skip_all, name = "land.forge", fields(entry_id = entry.id, pr = entry.pr_number))]
 async fn land_on_forge(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
@@ -5298,6 +5322,7 @@ fn sandbox_land_run_id(
 /// test is known-flaky (see `decide_flaky_retry`). A pass after a retry records the
 /// failed tests as `flaky`; failures are recorded by the caller as before.
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, name = "land.verify", fields(entry_id = entry.id, pr = entry.pr_number))]
 async fn verify_land_commit(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
@@ -5333,6 +5358,8 @@ async fn verify_land_commit(
             break Ok(LandVerifyResult::Cancelled);
         }
         let result = match run_land_policies(reviewed, |pass| {
+            let pass_span =
+                tracing::info_span!("land.verify_pass", entry_id = entry.id, pass = ?pass);
             verify_land_commit_once(
                 deps,
                 profile,
@@ -5354,6 +5381,7 @@ async fn verify_land_commit(
                     Uuid::new_v4()
                 },
             )
+            .instrument(pass_span)
         })
         .await
         {
@@ -5432,6 +5460,7 @@ enum PolicyPass {
 
 // Each pass gets its own bundle, workspace and verifier evidence. The caller
 // can only post a status after both policies have passed on the same commit.
+#[tracing::instrument(skip_all, name = "land.policies", fields(reviewed = reviewed))]
 async fn run_land_policies<F, Fut>(reviewed: bool, mut run: F) -> Result<LandVerifyResult>
 where
     F: FnMut(PolicyPass) -> Fut,
@@ -5463,6 +5492,8 @@ pub(crate) async fn verify_git_candidate(
     head: &str,
     cancel: CancellationToken,
 ) -> Result<LandVerifyResult> {
+    let pass_span =
+        tracing::info_span!("land.verify_pass", entry_id = entry.id, pass = ?PolicyPass::Frozen);
     verify_land_commit_once(
         deps,
         profile,
@@ -5474,12 +5505,14 @@ pub(crate) async fn verify_git_candidate(
         PolicyPass::Frozen,
         Uuid::new_v4(),
     )
+    .instrument(pass_span)
     .await
 }
 
 // Land and standalone PR verification own an in-flight task. Keep the same
 // request while waiting for capacity, with one phase timeout of total backoff.
 // A worker still receives its full lease, and only stage failures reach flake logic.
+#[tracing::instrument(skip_all, name = "verifier.phase", fields(phase = %request.phase))]
 async fn run_verifier_phase(
     verifier: &dyn Verifier,
     request: &VerifierRequest,
@@ -6269,6 +6302,7 @@ fn verification_failure_card(
     card
 }
 
+#[tracing::instrument(skip_all, name = "land.dequeue", fields(entry_id = entry.id, pr = entry.pr_number))]
 async fn dequeue_entry_with_card(
     deps: &LandQueueDeps,
     entry: &LandQueueEntry,
@@ -8013,6 +8047,111 @@ mod sandbox_phase_tests {
             Err(AdapterError::Cancelled { .. })
         ));
         assert_eq!(stopped.requests.lock().unwrap().len(), 2);
+    }
+
+    /// Shared in-memory sink so the test can read back what the layer wrote.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn instrumented_land_verification_records_a_compact_tree_without_argument_values() {
+        use order_up_trace::fold::FoldPolicy;
+        use order_up_trace::model::{parse_traces, Child};
+        use order_up_trace::{CompactTreeLayer, TraceConfig};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        // A head value that must never reach the trace: `skip_all` drops every
+        // argument, and non-allowlisted fields keep only their shape.
+        const SECRET_HEAD: &str = "ghp-not-a-real-token-0123456789";
+        let request: VerifierRequest = serde_json::from_value(json!({
+            "head": SECRET_HEAD, "phase": "quick", "run_id": "land", "attempt": 1
+        }))
+        .unwrap();
+
+        let buf = SharedBuf::default();
+        let config = TraceConfig {
+            // Keep every span so the assertions do not depend on timing.
+            fold: FoldPolicy {
+                slow: Duration::ZERO,
+                max_kept_children: 32,
+            },
+            // Allowlist the argument `instrument` would name if `skip_all` were
+            // dropped. Shape reduction would otherwise hide the token on its own,
+            // leaving nothing for the secret assertion below to prove.
+            plain_fields: ["request".to_owned()].into_iter().collect(),
+        };
+        let subscriber =
+            tracing_subscriber::registry().with(CompactTreeLayer::new(buf.clone(), config));
+        let verifier = DeferredOnce::default();
+        let cancel = CancellationToken::new();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let result = run_land_policies(true, |_pass| async {
+                        run_verifier_phase(
+                            &verifier,
+                            &request,
+                            Path::new("log"),
+                            VerifierLimits::default(),
+                            &cancel,
+                        )
+                        .await
+                        .unwrap();
+                        Ok(LandVerifyResult::Passed {
+                            policy_hash: String::new(),
+                            quick_stages: vec![],
+                            verif_stages: vec![],
+                            tree_sha: String::new(),
+                            changed_paths: vec![],
+                            scope_json: String::new(),
+                        })
+                    })
+                    .await
+                    .unwrap();
+                    assert!(matches!(result, LandVerifyResult::Passed { .. }));
+                });
+        });
+
+        let bytes = buf.0.lock().unwrap().clone();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("ghp-not-a-real-token"),
+            "skip_all must keep argument values out of the trace, even allowlisted ones"
+        );
+        let records = parse_traces(bytes.as_slice()).unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "one root span closes once per land policy run"
+        );
+        let root = &records[0].root;
+        assert_eq!(root.name, "land.policies");
+        assert_eq!(
+            root.fields.get("reviewed").map(String::as_str),
+            Some("bool")
+        );
+        let children: Vec<&str> = root.children.iter().map(Child::name).collect();
+        assert_eq!(children, vec!["verifier.phase", "verifier.phase"]);
+        for child in &root.children {
+            let Child::Span(span) = child else {
+                panic!("child spans stay in full under a zero slow threshold");
+            };
+            assert!(span.fields.contains_key("phase"), "phase names the stage");
+            assert!(span.marks.is_empty(), "a passing phase records no marks");
+        }
     }
 
     #[tokio::test]

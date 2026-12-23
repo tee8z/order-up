@@ -11,6 +11,11 @@ use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Opt-in compact span recording: a no-op unless `ORDER_UP_TRACE_FILE` is set.
+    // A bad trace setting must never keep the CLI from running.
+    if let Err(error) = order_up_trace::try_init_from_env() {
+        eprintln!("order-up: trace recording disabled: {error}");
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     let result = if args.peek().is_some_and(|arg| arg == "benchmark") {
         args.next();
