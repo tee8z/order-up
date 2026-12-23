@@ -46,33 +46,8 @@
 //! [`VerifiedCandidate::execute_merge`], so a candidate cannot be merged twice:
 //!
 //! ```compile_fail
-//! use order_up_controller::land_queue::typestate::{
-//!     BaseAndPolicyProof, PendingCandidate, RebasedHeadProof, RequiredChecksProof,
-//!     ReviewPolicyProof, ReviewedPatchBinding, VerificationBindingProof,
-//! };
-//!
-//! async fn attempt_double_merge() {
-//!     let verified = PendingCandidate::new(1, "owner/repo", 42, "main", "aaa", "bbb", None)
-//!         .bind_rebased(RebasedHeadProof {
-//!             live_head: "bbb".to_owned(),
-//!             base_branch: "main".to_owned(),
-//!             patch_binding: ReviewedPatchBinding::NotRecorded,
-//!         })
-//!         .unwrap()
-//!         .bind_verification(VerificationBindingProof {
-//!             verified_head: "bbb".to_owned(),
-//!             base_and_policy: BaseAndPolicyProof::BatchReceipt {
-//!                 verified_base_tree: "tree-1".to_owned(),
-//!                 live_base_tree: "tree-1".to_owned(),
-//!                 verified_policy_hash: "pol-1".to_owned(),
-//!                 live_policy_hash: "pol-1".to_owned(),
-//!             },
-//!             required_checks: RequiredChecksProof::Verified {
-//!                 head: "bbb".to_owned(),
-//!             },
-//!             review_policy: ReviewPolicyProof::Verified,
-//!         })
-//!         .unwrap();
+//! use order_up_controller::land_queue::typestate::VerifiedCandidate;
+//! async fn attempt_double_merge(verified: VerifiedCandidate) {
 //!     let _first = verified.execute_merge(|_auth| async { Ok(()) }).await;
 //!     let _second = verified.execute_merge(|_auth| async { Ok(()) }).await;
 //! }
@@ -124,32 +99,35 @@ pub enum BaseAndPolicyProof {
     SingleEntryLiveBranch { base_branch: String },
 }
 
-/// Evidence that required GitHub checks / Actions gates passed on `head`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RequiredChecksProof {
-    Verified { head: String },
-}
+pub use super::admission::Admission;
 
-/// Evidence that merge/review policy passed or is explicitly exempt in manual mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReviewPolicyProof {
-    Verified,
-    ManualModeExempt,
-}
-
-/// Observed verification, base/policy, checks, and review-policy evidence used
-/// to promote [`RebasedCandidate`] to [`VerifiedCandidate`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A head string alone cannot establish that checks and policy passed.
+///
+/// ```compile_fail
+/// use order_up_controller::land_queue::typestate::Admission;
+/// fn forge(existing: Admission) -> Admission {
+///     Admission { head: "another-sha".to_owned(), ..existing }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use order_up_controller::land_queue::typestate::VerificationBindingProof;
+/// fn duplicate(proof: VerificationBindingProof) {
+///     let first = proof;
+///     let second = proof;
+/// }
+/// ```
+#[derive(Debug)]
 pub struct VerificationBindingProof {
-    pub verified_head: String,
-    pub base_and_policy: BaseAndPolicyProof,
-    pub required_checks: RequiredChecksProof,
-    pub review_policy: ReviewPolicyProof,
+    pub(super) verified_head: String,
+    pub(super) base_and_policy: BaseAndPolicyProof,
+    pub(super) admission: Admission,
 }
 
 /// Reason a candidate failed to advance along the linear landing typestate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateTransitionError {
+    AdmissionMismatch,
     HeadMoved {
         expected: String,
         actual: String,
@@ -179,6 +157,7 @@ pub enum CandidateTransitionError {
 impl fmt::Display for CandidateTransitionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AdmissionMismatch => f.write_str("landing admission does not match this candidate or strategy"),
             Self::HeadMoved { expected, actual } => {
                 write!(f, "PR head moved from `{expected}` to `{actual}`")
             }
@@ -343,12 +322,15 @@ impl RebasedCandidate {
                 receipt_head: proof.verified_head,
             });
         }
-        let RequiredChecksProof::Verified { head: checks_head } = proof.required_checks;
-        if checks_head != self.expected_head {
-            return Err(CandidateTransitionError::StaleReceiptHead {
-                expected: self.expected_head,
-                receipt_head: checks_head,
-            });
+        if !proof.admission.permits(
+            self.entry_id,
+            &self.repository,
+            self.pr_number,
+            &self.target_branch,
+            &self.expected_head,
+            &proof.base_and_policy,
+        ) {
+            return Err(CandidateTransitionError::AdmissionMismatch);
         }
         match &proof.base_and_policy {
             BaseAndPolicyProof::BatchReceipt {
@@ -400,7 +382,6 @@ impl RebasedCandidate {
                 }
             }
         }
-        let _ = proof.review_policy;
         Ok(VerifiedCandidate {
             entry_id: self.entry_id,
             repository: self.repository,
@@ -690,10 +671,37 @@ mod tests {
                 verified_policy_hash: "policy-aaa".to_owned(),
                 live_policy_hash: "policy-aaa".to_owned(),
             },
-            required_checks: RequiredChecksProof::Verified {
-                head: "rebased-sha".to_owned(),
-            },
-            review_policy: ReviewPolicyProof::Verified,
+            admission: Admission::fixture(),
+        }
+    }
+
+    #[test]
+    fn admission_cannot_move_between_candidates_or_strategies() {
+        let mut other = sample_pending();
+        other.pr_number += 1;
+        let mut wrong_route = sample_verification_proof();
+        wrong_route.base_and_policy = BaseAndPolicyProof::FastForwardProof {
+            verified_base_sha: "base".into(),
+            live_base_sha: "base".into(),
+            verified_profile_digest: "profile".into(),
+            live_profile_digest: "profile".into(),
+        };
+        let mut other_head = sample_pending();
+        other_head.expected_head = "other".into();
+        let mut other_receipt = sample_verification_proof();
+        other_receipt.verified_head = "other".into();
+        for (pending, proof) in [
+            (other, sample_verification_proof()),
+            (sample_pending(), wrong_route),
+            (other_head, other_receipt),
+        ] {
+            let mut live = sample_rebased_proof();
+            live.live_head.clone_from(&pending.expected_head);
+            let rebased = pending.bind_rebased(live).unwrap();
+            assert!(matches!(
+                rebased.bind_verification(proof),
+                Err(CandidateTransitionError::AdmissionMismatch)
+            ));
         }
     }
 
