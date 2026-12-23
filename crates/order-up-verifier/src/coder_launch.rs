@@ -825,6 +825,8 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         let mut fds = Vec::new();
         let mounts = workspace_mounts(&work, &checkout, uid, false, &mut fds).unwrap();
+        assert_eq!(mounts[0], "--ro-bind-fd");
+        assert_eq!(mounts[2], checkout.to_string_lossy());
         let overlay_pos = mounts.iter().position(|a| a == "--tmp-overlay").unwrap();
         assert_eq!(mounts[overlay_pos + 1], git_dir.to_string_lossy());
         let chan_pos = mounts

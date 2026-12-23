@@ -2230,6 +2230,46 @@ impl PaseoCliClient {
         Self { runner, config }
     }
 
+    // Paseo's Codex plugin calls its workspace-write preset "auto". Only
+    // translate read-only requests inside review checkouts: the cook launcher
+    // validates the session path and enforces a read-only bind mount there.
+    fn cook_mode<'a>(&self, provider: &str, mode: &'a str, cwd: &Path, role: &str) -> &'a str {
+        if provider != "kitchen-codex" || role == "quality-scorer" {
+            return mode;
+        }
+        let Some(launcher) = self.cook_launcher() else {
+            return mode;
+        };
+        let Ok(relative) = cwd.strip_prefix(launcher.root) else {
+            return mode;
+        };
+        let mut parts = relative.iter();
+        let (Some(run), Some(attempt), Some(dir), Some(session), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return mode;
+        };
+        let canonical_uuid = |part: &std::ffi::OsStr| {
+            part.to_str()
+                .is_some_and(|s| Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s))
+        };
+        if !canonical_uuid(run)
+            || !canonical_uuid(session)
+            || !matches!(attempt.to_str(), Some("1" | "2" | "3"))
+        {
+            return mode;
+        }
+        match (dir.to_str(), mode) {
+            (Some("implement"), "workspace-write") if role == "implement" => "auto",
+            (Some("review" | "second-review"), "read-only") => "auto",
+            _ => mode,
+        }
+    }
+
     fn run_args(&self, prompt: String, provider: &str, model: &str, mode: &str) -> Vec<String> {
         let mut args = vec![
             "run".into(),
@@ -3004,7 +3044,8 @@ impl Paseo for PaseoCliClient {
             }
             None => None,
         };
-        let mut args = self.run_args(prompt, &req.provider, &req.model, &req.mode);
+        let mode = self.cook_mode(&req.provider, &req.mode, effective_cwd, "implement");
+        let mut args = self.run_args(prompt, &req.provider, &req.model, mode);
         for (k, v) in &req.extra_env {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
@@ -3168,7 +3209,8 @@ impl Paseo for PaseoCliClient {
         } else {
             req.cwd.as_path()
         };
-        let mut args = self.run_args(prompt, &req.provider, &req.model, &req.mode);
+        let mode = self.cook_mode(&req.provider, &req.mode, effective_cwd, &req.role);
+        let mut args = self.run_args(prompt, &req.provider, &req.model, mode);
         for (k, v) in &req.extra_env {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
@@ -3413,7 +3455,8 @@ impl Paseo for PaseoCliClient {
         } else {
             req.prompt.clone()
         };
-        let mut args = self.run_args(prompt, &req.provider, &req.model, &req.mode);
+        let mode = self.cook_mode(&req.provider, &req.mode, effective_cwd, role);
+        let mut args = self.run_args(prompt, &req.provider, &req.model, mode);
         args.extend([
             "--cwd".into(),
             effective_cwd.to_string_lossy().into_owned(),
@@ -3677,6 +3720,62 @@ fn parse_wait_timeout_secs(raw: &str) -> Option<u64> {
 mod remote_paseo_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codex_cook_mode_translates_only_isolated_session_presets() {
+        let runner = Arc::new(crate::command::TokioCommandRunner);
+        let local = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/paseo"));
+        let hosted = PaseoCliClient::new(runner, PaseoConfig::hosted("/tmp/paseo"));
+        let root = local
+            .cook_launcher()
+            .unwrap()
+            .root
+            .join(Uuid::new_v4().to_string())
+            .join("2");
+        let checkout = |role: &str| root.join(role).join(Uuid::new_v4().to_string());
+        let coder = checkout("implement");
+        let provider = "kitchen-codex";
+        assert_eq!(
+            local.cook_mode(provider, "workspace-write", &coder, "implement"),
+            "auto"
+        );
+        assert_eq!(
+            local.cook_mode(provider, "read-only", &coder, "review"),
+            "read-only"
+        );
+        for dir in ["review", "second-review"] {
+            let review = checkout(dir);
+            for role in [dir, "recon", "advisor"] {
+                assert_eq!(
+                    local.cook_mode(provider, "read-only", &review, role),
+                    "auto"
+                );
+            }
+            assert_eq!(
+                local.cook_mode(provider, "read-only", &review, "quality-scorer"),
+                "read-only"
+            );
+            assert_eq!(
+                local.cook_mode("codex", "read-only", &review, dir),
+                "read-only"
+            );
+            assert_eq!(
+                hosted.cook_mode(provider, "read-only", &review, dir),
+                "read-only"
+            );
+            assert_eq!(local.cook_mode(provider, "plan", &review, dir), "plan");
+        }
+        for path in [
+            Path::new("/tmp/review/session"),
+            &root.join("review/.."),
+            &checkout("other"),
+        ] {
+            assert_eq!(
+                local.cook_mode(provider, "read-only", path, "review"),
+                "read-only"
+            );
+        }
+    }
 
     #[test]
     fn assumptions_require_the_assigned_coders_final_named_block() {
