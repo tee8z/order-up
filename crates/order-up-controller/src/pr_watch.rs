@@ -18,7 +18,7 @@ use order_up_db::{
     UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
 };
 
-use crate::pipeline::{clip_lesson_summary, lesson_scope_for_file};
+use crate::pipeline::clip_lesson_summary;
 
 /// Inspect all runs currently in `pr_open`: settle merged/closed PRs atomically,
 /// refresh owner reviews + required CI diagnostics, and record flaky test reruns.
@@ -130,6 +130,7 @@ pub async fn watch_open_prs(
                                 repeat_violation: false,
                                 deterministic_check_candidate: false,
                                 summary: format!("PR review ({}): {review_body}", review.state),
+                                area: None,
                                 file_path: None,
                                 created_at: created_at.clone(),
                             });
@@ -139,12 +140,10 @@ pub async fn watch_open_prs(
                             if body.is_empty() {
                                 continue;
                             }
-                            let scope = comment
-                                .path
-                                .as_deref()
-                                .map(lesson_scope_for_file)
-                                .unwrap_or("repo")
-                                .to_owned();
+                            let (scope, area) = crate::area_brief::lesson_scope_for_file(
+                                comment.path.as_deref().unwrap_or_default(),
+                                &profile.areas,
+                            );
                             pr_lessons.push(RecordWorkLessonRequest {
                                 id: Some(format!(
                                     "pr-comment:{}:{}:{}",
@@ -158,7 +157,8 @@ pub async fn watch_open_prs(
                                 pr_url: Some(url.clone()),
                                 source_kind: "pr_comment".to_owned(),
                                 explicitness: explicitness.to_owned(),
-                                scope,
+                                scope: scope.to_owned(),
+                                area,
                                 rule_ref: None,
                                 repeat_violation: false,
                                 deterministic_check_candidate: false,

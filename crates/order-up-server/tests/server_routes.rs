@@ -1437,7 +1437,9 @@ async fn lessons_consolidation_brief_endpoint_renders_and_filters_unconsolidated
           NULL, '2026-12-12T18:00:03+00:00', '2026-12-12T19:00:00+00:00'),
          ('b-4', 'demo', 'run-4', 1, 'LAB-121', NULL, 'pr_comment', 'instructed', 'repo',
           'docs/quality.md#traits', 1, 0, 'Other target rule',
-          NULL, '2026-12-12T18:00:04+00:00', NULL);",
+          NULL, '2026-12-12T18:00:04+00:00', NULL);
+         ALTER TABLE work_lessons ADD COLUMN area TEXT;
+         UPDATE work_lessons SET area = 'api' WHERE id = 'b-1';",
     )
     .await
     .unwrap();
@@ -1464,6 +1466,20 @@ async fn lessons_consolidation_brief_endpoint_renders_and_filters_unconsolidated
     assert!(md.contains("Keep handoffs telegraphic"));
     assert!(!md.contains("Already consolidated item"));
     assert!(!md.contains("Other target rule"));
+
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/lessons/consolidation-brief?target=order-up&area=api&limit=1",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let filtered: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(filtered["total_unconsolidated"], 1);
+    assert_eq!(filtered["lesson_ids"], serde_json::json!(["b-1"]));
+    assert_eq!(filtered["owner_profile_count"], 0);
 
     // Versioned alias GET /api/v1/lessons/consolidation-brief works identically.
     let (status, _, body) = send(

@@ -2391,6 +2391,7 @@ pub async fn lessons(
 
 #[derive(Debug, Deserialize)]
 pub struct ConsolidationBriefQuery {
+    pub area: Option<String>,
     pub target: Option<String>,
     pub limit: Option<i64>,
 }
@@ -2418,7 +2419,12 @@ pub async fn consolidation_brief(
 
     match state
         .db
-        .consolidation_brief_at(target, limit, state.now())
+        .area_consolidation_brief_at(
+            target,
+            query.area.as_deref().map(str::trim),
+            limit,
+            state.now(),
+        )
         .await
     {
         Ok(brief) => json_ok(brief),

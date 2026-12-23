@@ -67,18 +67,30 @@ fn original_review(raw: &str, head: &str) -> Option<(String, Value)> {
 pub struct OrderUpReadStore;
 
 // Use the same candidate set before ordering, limiting and counting. Historical
-// reads skip the freshness join entirely. Both query variants are SQL literals.
+// reads skip the freshness join. Filter both lessons and superseding instructions
+// by area before applying the limit. Unfiltered reads support pre-area replicas.
 macro_rules! lesson_query {
-    ($at:expr, $query:literal) => {
-        match $at {
-            Some(at) => sqlx::query(concat!(
+    ($at:expr, $area:expr, $query:literal) => {
+        match ($at, $area) {
+            (Some(at), Some(area)) => lesson_query!(@fresh "SELECT * FROM work_lessons WHERE area = ?", $query)
+                .bind(at).bind(area),
+            (Some(at), None) => lesson_query!(@fresh "SELECT * FROM work_lessons", $query).bind(at),
+            (None, _) => sqlx::query(concat!(
+                "WITH lesson_source AS (SELECT * FROM work_lessons) ",
+                $query
+            )),
+        }
+    };
+    (@fresh $pool:literal, $query:literal) => {
+            sqlx::query(concat!(
                 "WITH lesson_clock(ts) AS (VALUES (?)),
+                 lesson_pool AS NOT MATERIALIZED (", $pool, "),
                  lesson_source AS (
-                    SELECT l.* FROM work_lessons l
+                    SELECT l.* FROM lesson_pool l
                     LEFT JOIN (
                         SELECT target_id, scope, trim(rule_ref) AS rule_key,
                                MAX(unixepoch(created_at)) AS decision_at
-                        FROM work_lessons
+                        FROM lesson_pool
                         WHERE explicitness = 'instructed' AND trim(rule_ref) <> ''
                           AND unixepoch(created_at) <= (SELECT ts FROM lesson_clock)
                         GROUP BY target_id, scope, trim(rule_ref)
@@ -92,12 +104,6 @@ macro_rules! lesson_query {
                  ) ",
                 $query
             ))
-            .bind(at),
-            None => sqlx::query(concat!(
-                "WITH lesson_source AS (SELECT * FROM work_lessons) ",
-                $query
-            )),
-        }
     };
 }
 
@@ -2450,10 +2456,7 @@ impl OrderUpReadStore {
         let target_f = target_id.map(str::trim).filter(|s| !s.is_empty());
         let unconsolidated_flag = if unconsolidated_only { 1i64 } else { 0i64 };
         let rows = sqlx::query(
-            "SELECT id, target_id, run_id, attempt, issue_ref, pr_url, source_kind,
-                    explicitness, scope, rule_ref, repeat_violation,
-                    deterministic_check_candidate, summary, file_path,
-                    created_at, consolidated_at
+            "SELECT *
              FROM work_lessons
              WHERE (? IS NULL OR target_id = ?)
                AND (? = 0 OR consolidated_at IS NULL)
@@ -2491,6 +2494,7 @@ impl OrderUpReadStore {
             limit,
             time::OffsetDateTime::now_utc(),
             true,
+            None,
         )
         .await
     }
@@ -2502,6 +2506,7 @@ impl OrderUpReadStore {
         limit: i64,
         now: time::OffsetDateTime,
         consolidate: bool,
+        area: Option<&str>,
     ) -> Result<Vec<WorkLesson>> {
         if !self.has_work_lessons_table(conn).await? {
             return Ok(Vec::new());
@@ -2510,10 +2515,8 @@ impl OrderUpReadStore {
         let as_of = Some(now.unix_timestamp());
         let rows = lesson_query!(
             as_of,
-            "SELECT id, target_id, run_id, attempt, issue_ref, pr_url, source_kind,
-                    explicitness, scope, rule_ref, repeat_violation,
-                    deterministic_check_candidate, summary, file_path,
-                    created_at, consolidated_at
+            area,
+            "SELECT *
              FROM lesson_source
              WHERE (? IS NULL OR target_id = ?)
                AND (? = 0 OR consolidated_at IS NULL)
@@ -2554,8 +2557,14 @@ impl OrderUpReadStore {
         target_id: Option<&str>,
         limit: i64,
     ) -> Result<ConsolidationBrief> {
-        self.consolidation_brief_at(conn, target_id, limit, time::OffsetDateTime::now_utc())
-            .await
+        self.consolidation_brief_at(
+            conn,
+            target_id,
+            limit,
+            time::OffsetDateTime::now_utc(),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn consolidation_brief_at(
@@ -2564,13 +2573,27 @@ impl OrderUpReadStore {
         target_id: Option<&str>,
         limit: i64,
         now: time::OffsetDateTime,
+        area: Option<&str>,
     ) -> Result<ConsolidationBrief> {
         let clamped = limit.clamp(1, 500);
+        if area.is_some() {
+            let has_area: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_lessons') WHERE name = 'area')",
+            ).fetch_one(&mut *conn).await.map_err(db_err)?;
+            if !has_area {
+                return Ok(build_consolidation_brief(
+                    target_id,
+                    &WorkLessonSummary::default(),
+                    &[],
+                    clamped as usize,
+                ));
+            }
+        }
         let summary = self
-            .lesson_summary(conn, target_id, true, Some(now))
+            .lesson_summary(conn, target_id, true, Some(now), area)
             .await?;
         let lessons = self
-            .reusable_work_lessons(conn, target_id, clamped, now, true)
+            .reusable_work_lessons(conn, target_id, clamped, now, true, area)
             .await?;
         Ok(build_consolidation_brief(
             target_id,
@@ -2589,7 +2612,7 @@ impl OrderUpReadStore {
         target_id: Option<&str>,
         unconsolidated_only: bool,
     ) -> Result<WorkLessonSummary> {
-        self.lesson_summary(conn, target_id, unconsolidated_only, None)
+        self.lesson_summary(conn, target_id, unconsolidated_only, None, None)
             .await
     }
 
@@ -2599,6 +2622,7 @@ impl OrderUpReadStore {
         target_id: Option<&str>,
         unconsolidated_only: bool,
         at: Option<time::OffsetDateTime>,
+        area: Option<&str>,
     ) -> Result<WorkLessonSummary> {
         let as_of = at.map(time::OffsetDateTime::unix_timestamp);
         if !self.has_work_lessons_table(conn).await? {
@@ -2607,7 +2631,7 @@ impl OrderUpReadStore {
         let target_f = target_id.map(str::trim).filter(|s| !s.is_empty());
         let unconsolidated_flag = if unconsolidated_only { 1i64 } else { 0i64 };
 
-        let row = lesson_query!(as_of, "SELECT
+        let row = lesson_query!(as_of, area, "SELECT
                 COUNT(*) AS total_lessons,
                 COALESCE(SUM(CASE WHEN consolidated_at IS NULL THEN 1 ELSE 0 END), 0) AS unconsolidated_lessons,
                 COALESCE(SUM(CASE WHEN source_kind = 'review_finding' AND id NOT LIKE 'review-efficiency:%' THEN 1 ELSE 0 END), 0) AS review_findings,
@@ -2651,6 +2675,7 @@ impl OrderUpReadStore {
 
         let by_kind_rows = lesson_query!(
             as_of,
+            area,
             "SELECT CASE
                         WHEN source_kind = 'review_finding' AND id LIKE 'review-efficiency:%'
                         THEN 'efficiency_review'
@@ -2678,6 +2703,7 @@ impl OrderUpReadStore {
 
         let unconsolidated_target_rows = lesson_query!(
             as_of,
+            area,
             "SELECT target_id, COUNT(*) AS cnt
              FROM lesson_source
              WHERE consolidated_at IS NULL
@@ -2703,6 +2729,7 @@ impl OrderUpReadStore {
 
         let top_rule_rows = lesson_query!(
             as_of,
+            area,
             "SELECT rule_ref, COUNT(*) AS cnt
              FROM lesson_source
              WHERE repeat_violation = 1
@@ -3120,6 +3147,11 @@ fn work_lesson_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<WorkLesson> {
         deterministic_check_candidate: det_raw != 0,
         summary: r.try_get("summary").map_err(db_err)?,
         file_path: r.try_get("file_path").map_err(db_err)?,
+        // A read-only replica may still have the pre-area schema.
+        area: match r.try_get("area") {
+            Err(sqlx::Error::ColumnNotFound(_)) => None,
+            value => value.map_err(db_err)?,
+        },
         created_at: r.try_get("created_at").map_err(db_err)?,
         consolidated_at: r.try_get("consolidated_at").map_err(db_err)?,
     })

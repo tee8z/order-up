@@ -702,6 +702,9 @@ pub struct RecordWorkLessonRequest {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// Area assigned when this lesson was recorded. Older rows have no area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     /// Optional RFC3339 timestamp; defaults to sole-writer `now` if omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
@@ -5553,8 +5556,8 @@ impl ControllerStore {
             "INSERT OR IGNORE INTO work_lessons
              (id, target_id, run_id, attempt, issue_ref, pr_url, source_kind,
               explicitness, scope, rule_ref, repeat_violation,
-              deterministic_check_candidate, summary, file_path, created_at, consolidated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+              deterministic_check_candidate, summary, file_path, area, created_at, consolidated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         )
         .bind(&id)
         .bind(target_id)
@@ -5585,6 +5588,7 @@ impl ControllerStore {
         .bind(i64::from(req.deterministic_check_candidate))
         .bind(summary)
         .bind(file_path)
+        .bind(req.area.as_deref())
         .bind(&created_at)
         .execute(&mut *conn)
         .await

@@ -1087,6 +1087,7 @@ async fn queue_maintenance(
         ),
         None => order_up_controller::rpc::ControllerRpcRequest::ConsolidateSkills(Box::new(
             order_up_controller::rpc::ConsolidateSkillsRpcRequest {
+                area: None,
                 target_id: target.to_owned(),
                 limit: None,
                 min_lessons: None,
@@ -1285,6 +1286,7 @@ mod tests {
             repeat_violation: true,
             deterministic_check_candidate: true,
             summary: "Handle <missing> input".into(),
+            area: None,
             file_path: None,
             created_at: "2026-12-12T12:00:00Z".into(),
             consolidated_at: None,

@@ -150,6 +150,8 @@ pub struct PromoteRuleRpcRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ConsolidateSkillsRpcRequest {
+    #[serde(default)]
+    pub area: Option<String>,
     pub target_id: String,
     #[serde(default)]
     pub limit: Option<i64>,

@@ -2573,8 +2573,16 @@ impl PipelineContext {
 
     /// Read-only area brief from unconsolidated `work_lessons` for the areas named in
     /// the issue text and recon brief; empty on any read failure.
-    async fn area_brief_for_run(&self, run: &RunRow, recon_context: &str) -> String {
-        let areas = crate::area_brief::candidate_areas(&[&run.instructions, recon_context]);
+    async fn area_brief_for_run(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        recon_context: &str,
+    ) -> String {
+        let areas = crate::area_brief::configured_candidates(
+            &[&run.instructions, recon_context],
+            &profile.areas,
+        );
         match self
             .db
             .list_work_lessons(Some(&run.target_id), true, 200)
@@ -2695,6 +2703,7 @@ impl PipelineContext {
             repeat_violation: false,
             deterministic_check_candidate: false,
             summary,
+            area: None,
             file_path: None,
             created_at: None,
         };
@@ -3884,7 +3893,7 @@ impl PipelineContext {
             }
         }
 
-        let area_brief = self.area_brief_for_run(run, &extra_context).await;
+        let area_brief = self.area_brief_for_run(run, profile, &extra_context).await;
         extra_context.push_str(&area_brief);
 
         // Inject prior cross-provider advisor retry guidance if recorded on earlier attempts.
@@ -8850,6 +8859,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             })
             .await?;
 
+        let registry = self.config.load_registry();
+        let fallback = order_up_core::config::LessonAreas::new();
+        let areas = registry
+            .targets
+            .get(&run.target_id)
+            .map(|profile| &profile.areas)
+            .unwrap_or(&fallback);
         if !executed.parsed.findings.is_empty() {
             let lessons: Vec<RecordWorkLessonRequest> = executed
                 .parsed
@@ -8862,7 +8878,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         return None;
                     }
                     let file_trimmed = finding.file.trim();
-                    let scope = lesson_scope_for_file(file_trimmed).to_owned();
+                    let (scope, area) =
+                        crate::area_brief::lesson_scope_for_file(file_trimmed, areas);
                     Some(RecordWorkLessonRequest {
                         id: Some(format!(
                             "review-finding:{}:{}:{head}:{idx}",
@@ -8875,7 +8892,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         pr_url: run.pr_url.clone(),
                         source_kind: "review_finding".to_owned(),
                         explicitness: "observed".to_owned(),
-                        scope,
+                        scope: scope.to_owned(),
+                        area,
                         rule_ref: finding.rule_ref.clone(),
                         repeat_violation: finding.repeat_violation,
                         deterministic_check_candidate: finding.deterministic_check_candidate,
@@ -8908,20 +8926,20 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             return None;
                         }
                         let target_trimmed = sug.target.trim();
-                        let scope = if sug.category
+                        let (scope, area) = if sug.category
                             == order_up_core::usage::EfficiencyCategory::Workflow
                             && target_trimmed.eq_ignore_ascii_case("owner_profile")
                         {
-                            "owner_profile".to_owned()
+                            ("owner_profile", None)
                         } else if matches!(
                             sug.category,
                             order_up_core::usage::EfficiencyCategory::AgentsMd
                                 | order_up_core::usage::EfficiencyCategory::Skill
                                 | order_up_core::usage::EfficiencyCategory::RepoStructure
                         ) {
-                            lesson_scope_for_file(target_trimmed).to_owned()
+                            crate::area_brief::lesson_scope_for_file(target_trimmed, areas)
                         } else {
-                            "repo".to_owned()
+                            ("repo", None)
                         };
                         let default_rule_ref = {
                             let raw = format!("efficiency:{}:{target_trimmed}", sug.category);
@@ -8943,7 +8961,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             pr_url: run.pr_url.clone(),
                             source_kind: "review_finding".to_owned(),
                             explicitness: "observed".to_owned(),
-                            scope,
+                            scope: scope.to_owned(),
+                            area,
                             rule_ref,
                             repeat_violation: false,
                             deterministic_check_candidate: sug.deterministic_check_candidate,
@@ -10433,16 +10452,6 @@ pub(crate) fn render_prompt_template(template: &str, vars: &[(&str, &str)]) -> S
         i = next_i;
     }
     out
-}
-
-/// Classify whether a file path scopes a work lesson to a specific crate/area or the whole repo.
-pub(crate) fn lesson_scope_for_file(path: &str) -> &'static str {
-    let normalized = path.trim().trim_start_matches("./");
-    if normalized.contains('/') {
-        "area"
-    } else {
-        "repo"
-    }
 }
 
 /// Normalize whitespace and clip a work-lesson summary to a bounded character length.
