@@ -1292,3 +1292,175 @@ test("ten workers, a visual replacement and a lost blocker receipt produce one h
   assert.equal(wakes.length, 1);
   assert.match(wakes[0], /order_up_write reply_question/);
 });
+
+const { progress, duration } = await import("../client/run-progress.ts");
+const { runThreadSnapshotSchema } = await import("../shared/paseo-threads.ts");
+const at = seconds => new Date(Date.parse("2026-12-17T20:00:00Z") + seconds * 1000).toISOString();
+
+test("legacy cards use sequenced notices, retain a current stage and tolerate absent clocks", () => {
+  const old = runThreadSnapshotSchema.parse(makeSnapshot());
+  assert.equal(old.history, undefined);
+  const data = progress({ ...old, events: [
+    { attempt: 1, stage: "queued", created: at(0), summary: "Waiting for a slot" },
+  ] }, Date.parse(at(90)));
+  assert.deepEqual(data.route.map(l => l.station), ["Claim", "Code"]);
+  assert.ok(data.route[0].steps.includes("Waiting for a slot"));
+  assert.equal(data.elapsed, "1m 30s");
+  assert.deepEqual(data.future, ["Verify", "Review", "Publish", "Land"]);
+  assert.equal(duration(null, 0), "—");
+  assert.equal(duration(5, 4), "—");
+});
+
+test("verification errors stay visible across retries and require a later pass for recovery", () => {
+  const history = {
+    created: at(0),
+    milestones: [
+      { attempt: 1, stage: "queued", stamp: null },
+      { attempt: 1, stage: "coding", stamp: at(2) },
+      { attempt: 1, stage: "checking", stamp: at(12) },
+      { attempt: 1, stage: "needs_you", stamp: at(15) },
+      { attempt: 2, stage: "coding", stamp: at(30) },
+      { attempt: 2, stage: "verifying", stamp: at(45) },
+    ],
+    rounds: [{ attempt: 1, kind: "quick", started: at(12), finished: at(15), outcome: "fail" }],
+  };
+  const run = runThreadSnapshotSchema.parse(makeSnapshot({ history, attempt: 2, stage: "verifying", updated: at(45) }));
+  const first = progress(run, Date.parse(at(50)));
+  assert.equal(first.route[2].outcome, "fail · retried");
+  assert.equal(first.route[2].end, Date.parse(at(15)));
+  assert.equal(first.route[2].steps.at(-1), "quick · fail · 3s");
+  run.history.rounds.push({ attempt: 2, kind: "full", started: at(45), finished: at(52), outcome: "pass" });
+  const done = progress({ ...run, stage: "done", updated: at(55) }, Date.parse(at(125)));
+  assert.equal(done.route[2].outcome, "fail · passed on retry");
+  assert.equal(done.elapsed, "55s");
+  assert.equal(done.live, false);
+  assert.deepEqual(done.future, []);
+  assert.equal(done.route.at(-1).station, "Verify");
+});
+
+test("only current workers tick and a pending question owns the waiting clock", () => {
+  const attempts = [1, 2].map(attempt => ({ role: "implement", attempt, model: "gpt",
+    status: "running", started: at(attempt * 5), finished: null }));
+  const run = makeSnapshot({ attempt: 2, attempts, updated: at(10) });
+  const active = progress(run, Date.parse(at(22)));
+  assert.deepEqual(active.active, [attempts[1]]);
+  assert.equal(active.bars[0].end, null);
+  assert.equal(active.bars[1].end, Date.parse(at(22)));
+  const waiting = progress({ ...run, stage: "needs_you", pending_question: { created: at(20) } }, Date.parse(at(64)));
+  assert.equal(waiting.timer, "44s");
+  assert.deepEqual(waiting.active, []);
+  assert.ok(waiting.bars.every(bar => bar.end == null));
+});
+
+test("parallel workers do not create a handoff until another role takes over", () => {
+  const run = makeSnapshot({ stage: "reviewing", attempts: [
+    { role: "implement", attempt: 1, started: at(1), finished: at(9), status: "done" },
+    { role: "advisor", attempt: 1, started: at(3), finished: at(10), status: "done" },
+    { role: "review", attempt: 1, started: at(12), finished: null, status: "running" },
+  ] });
+  const data = progress(run, Date.parse(at(21)));
+  assert.equal(data.handoffs, 1);
+  assert.equal(data.active[0].role, "review");
+});
+
+test("resuming a question keeps the pause separate from active work on the same attempt", () => {
+  const history = { created: at(0), rounds: [], milestones: [
+    { attempt: 1, stage: "coding", stamp: at(2) },
+    { attempt: 1, stage: "needs_you", stamp: at(10) },
+    { attempt: 1, stage: "coding", stamp: at(70) },
+  ] };
+  const run = makeSnapshot({ history, updated: at(70), events: [
+    { attempt: 1, stage: "coding", created: at(71), summary: "Resuming with your answer" },
+  ] });
+  const data = progress(run, Date.parse(at(75)));
+  assert.equal(data.route.length, 2);
+  assert.equal(data.route[0].outcome, "Stopped · resumed");
+  assert.equal(data.route[0].end, Date.parse(at(10)));
+  assert.equal(data.route[0].steps.includes("Resuming with your answer"), false);
+  assert.equal(data.route[1].steps.at(-1), "Resuming with your answer");
+  assert.equal(data.timer, "5s");
+});
+
+test("an answered worker retains the old finish timestamp without painting the pause", () => {
+  const history = { created: at(0), rounds: [], milestones: [
+    { attempt: 1, stage: "coding", stamp: at(2) },
+    { attempt: 1, stage: "needs_you", stamp: at(10) },
+    { attempt: 1, stage: "coding", stamp: at(70) },
+  ] };
+  const worker = { attempt: 1, role: "implement", model: "gpt", status: "running",
+    outcome: "answered", started: at(3), finished: at(10) };
+  const run = makeSnapshot({ history, attempts: [worker], updated: at(70) });
+  const data = progress(run, Date.parse(at(75)));
+  assert.deepEqual(data.active, [worker]);
+  assert.deepEqual(data.bars.map(b => [b.start, b.end, b.tone]), [
+    [Date.parse(at(3)), Date.parse(at(10)), "warning"],
+    [Date.parse(at(70)), Date.parse(at(75)), "active"],
+  ]);
+  assert.ok(data.route[1].steps.includes("Coder · gpt · running"));
+  const done = progress({ ...run, stage: "done", updated: at(90),
+    attempts: [{ ...worker, status: "done", outcome: "packaged", finished: at(80) }] }, Date.parse(at(92)));
+  assert.deepEqual(done.bars.map(b => duration(b.start, b.end)), ["7s", "10s"]);
+});
+
+test("reviewers stay live while checks run concurrently", () => {
+  const attempts = ["review", "second-review"].map(role => ({
+    role, attempt: 1, model: "gpt", status: "running", started: at(3), finished: null,
+  }));
+  const run = makeSnapshot({ stage: "checking", attempts });
+  const data = progress(run, Date.parse(at(7)));
+  assert.deepEqual(data.active, attempts);
+  assert.equal(data.bars.filter(b => b.tone === "active" && b.end === Date.parse(at(7))).length, 3);
+  assert.ok(data.route[0].steps.includes("Reviewer · gpt · running"));
+  assert.deepEqual(progress({ ...run, stage: "publishing" }, Date.parse(at(10))).active, []);
+});
+
+test("a failed full check requires a later full pass", () => {
+  const history = { created: at(0), milestones: [
+    { attempt: 1, stage: "checking", stamp: at(0) },
+    { attempt: 2, stage: "checking", stamp: at(10) },
+  ], rounds: [
+    { attempt: 1, kind: "full", started: at(1), finished: at(5), outcome: "fail" },
+    { attempt: 2, kind: "quick", started: at(10), finished: at(11), outcome: "pass" },
+  ] };
+  const run = makeSnapshot({ stage: "checking", attempt: 2, history, checks_status: "pass" });
+  assert.equal(progress(run, Date.parse(at(12))).route[0].outcome, "fail · retried");
+  history.rounds.push({ attempt: 2, kind: "full", started: at(12), finished: at(15), outcome: "pass" });
+  assert.equal(progress(run, Date.parse(at(16))).route[0].outcome, "fail · passed on retry");
+});
+
+test("finished timestamps alone do not imply successful worker outcomes", () => {
+  const attempts = [["failed", "task_failed"], ["failed", "missing_result"], ["cancelled", null],
+    ["needs_input", "question"], ["done", "pass"]].map(([status, outcome]) => ({
+      status, outcome, attempt: 1, role: "review", started: at(2), finished: at(4),
+    }));
+  const data = progress(makeSnapshot({ attempts, stage: "reviewing" }), Date.parse(at(6)));
+  assert.deepEqual(data.bars.map(b => b.tone), ["danger", "danger", "muted", "warning", "success"]);
+});
+
+test("publication retry restarts timing after intervention", () => {
+  const history = { created: at(0), rounds: [], milestones: [
+    { attempt: 1, stage: "publishing", stamp: at(2) },
+    { attempt: 1, stage: "publication_attention", stamp: at(10) },
+    { attempt: 1, stage: "publication_retry", stamp: at(70) },
+  ] };
+  const data = progress(makeSnapshot({ stage: "publication_retry", history, updated: at(70) }), Date.parse(at(75)));
+  assert.equal(data.timer, "5s");
+  assert.deepEqual(data.route.map(l => duration(l.start, l.end)), ["8s", "5s"]);
+  assert.deepEqual(data.bars.map(b => b.tone), ["warning", "active"]);
+});
+
+test("Verify only lists reviewers whose work overlapped checking", () => {
+  const history = { created: at(0), rounds: [], milestones: [
+    { attempt: 1, stage: "checking", stamp: at(5) },
+    { attempt: 1, stage: "reviewing", stamp: at(10) },
+  ] };
+  const attempts = [
+    { role: "review", attempt: 1, model: "parallel", started: at(7), finished: at(9), status: "done" },
+    { role: "review", attempt: 1, model: "sequential", started: at(10), finished: null, status: "running" },
+  ];
+  const run = makeSnapshot({ history, stage: "reviewing", attempts, updated: at(10) });
+  const [verify, review] = progress(run, Date.parse(at(13))).route;
+  assert.ok(verify.steps.includes("Reviewer · parallel · done"));
+  assert.ok(!verify.steps.includes("Reviewer · sequential · running"));
+  assert.ok(review.steps.includes("Reviewer · sequential · running"));
+});
