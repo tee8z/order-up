@@ -10,6 +10,57 @@ Start with the ticket identifier. A run waiting for a decision, a run waiting fo
 | A check fails across runs | **Health** and event history | Compare the stage, commit and failure details. |
 | Several hosts appear idle | [Fleet](fleet.md) | Check replica freshness before interpreting activity. |
 
+## Explain a coder assignment
+
+For an implementation attempt, inspect the `coder_assignment` round's JSON detail.
+The existing `coder` and `session` identify the assignment. Older records lack
+`routing`. Treat them as unknown instead of reconstructing the pool from current settings.
+
+In `routing.version` 1, `candidates` lists each eligible runner's adapter, preferred
+model and family in preference order. A pin restricts the pool to one runner.
+`selected_index` is zero-based. The reason is `pinned`, `priority` or `prefer_idle`.
+Only automatic hosted selection records `busy`, measured in the assignment transaction.
+If every eligible hosted runner is busy, the first choice keeps priority.
+
+The record includes the preferences revision, verification manifest hash, task
+category, instruction byte count and whether the task follows feedback.
+Join outcomes by run, attempt and session. Keep unused alternatives unlabeled.
+A hosted model such as `buzz` can stand for a later subscription selection.
+Require execution evidence before attributing the outcome to a specific model.
+
+### Interpret the shadow prediction
+
+The controller writes `routing.shadow` before assignment. It never uses the
+prediction to select a coder, retry work or authorize a launch.
+Set `ORDER_UP_DISABLE_CODER_SHADOW=1` on the controller and restart it to disable
+scoring and execution markers. The controller waits at most 50 ms for a marker
+write. A queued write may still finish later. Verification proceeds either way.
+
+The CPU-only `first_full_failure_beta_v1` model estimates failure risk among
+attempts that reach full verification. It examines the last 512 run records
+and keeps up to 30 days of matching target, profile and verification manifest history.
+Each sample needs a matching first-attempt assignment and session. The stage receipt
+must fall within the first full verification round. Receipts can be replaced,
+and timestamps have only second precision. A receipt at either boundary counts
+only when a matching `coder_verification` record follows that full round before
+the next one. The controller writes this record after actual execution and skips
+it on replay. Older receipts strictly inside the first round remain eligible.
+A verifier failure can have infrastructure causes. Differences in task mix can also skew scores.
+
+Scores follow candidate order. For each provider and model, the estimate is
+`(failures + 1) / (observations + 2)`. A score requires at least ten observations.
+Only `ranked` includes a zero-based `recommended_index`. Its 95% Wilson interval
+must lie below every other candidate's interval. Treat separation as a heuristic.
+
+| Status | Interpretation |
+| --- | --- |
+| `insufficient_history` or `overlap` | At least one score is missing or the estimates do not separate. |
+| `score_only` | A pinned or sole candidate has enough history for a risk estimate. |
+| `no_comparison` | Retry or empty candidate pool. |
+| `unresolved_model` | The pool includes a hosted runner or an unknown model. |
+| `timeout` or `unavailable` | The history read exceeded 50 ms or failed. |
+| `disabled` | The controller has the disable variable set. |
+
 ## Inspect a sampled grade
 
 Open `GET /api/v1/quality-scores?repos=owner/repo&status=scored` as the owner.

@@ -14,6 +14,7 @@ pub mod branch_watcher;
 pub mod builder_watcher;
 pub mod checkpoints;
 mod cluster_metrics;
+mod coder_shadow;
 pub mod config;
 pub mod controller;
 mod cook;

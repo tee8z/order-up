@@ -2358,6 +2358,35 @@ impl AgentPolicy {
             .unwrap_or(actor)
     }
 
+    /// The policy-ordered pool before the hosted runner occupancy preference.
+    pub(crate) fn eligible_coders<'a>(
+        &'a self,
+        prefs: &'a AgentPreferences,
+        available: &'a BTreeSet<String>,
+        cooldowns: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = AgentActor> + 'a {
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let candidates = prefs
+            .coder
+            .as_ref()
+            .map_or(prefs.order.as_slice(), std::slice::from_ref);
+        candidates.iter().filter_map(move |provider| {
+            if !self.is_enrolled(provider)
+                || !self.providers[provider].allows(AgentRole::Coder)
+                || disabled.contains(provider.as_str())
+                || cooldowns.contains(provider)
+                || !available.contains(provider)
+            {
+                return None;
+            }
+            self.preferred_model(provider, prefs)
+                .map(|model| AgentActor {
+                    provider: provider.clone(),
+                    model,
+                })
+        })
+    }
+
     /// Select the highest-priority available coder not in cooldown or disabled.
     pub fn select_coder(
         &self,
@@ -2365,26 +2394,11 @@ impl AgentPolicy {
         available_providers: &BTreeSet<String>,
         cooldowns: &BTreeSet<String>,
     ) -> Result<AgentActor> {
-        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
-        let candidates: Vec<&str> = match prefs.coder.as_deref() {
-            Some(pin) => vec![pin],
-            None => prefs.order.iter().map(String::as_str).collect(),
-        };
-        for provider in candidates {
-            if !self.is_enrolled(provider)
-                || !self.providers[provider].allows(AgentRole::Coder)
-                || disabled.contains(provider)
-                || cooldowns.contains(provider)
-                || !available_providers.contains(provider)
-            {
-                continue;
-            }
-            if let Some(model) = self.preferred_model(provider, prefs) {
-                return Ok(AgentActor {
-                    provider: provider.to_owned(),
-                    model,
-                });
-            }
+        if let Some(actor) = self
+            .eligible_coders(prefs, available_providers, cooldowns)
+            .next()
+        {
+            return Ok(actor);
         }
         if let Some(pin) = &prefs.coder {
             bail!("Pinned coding provider {pin} is unavailable or ineligible for implementation");
@@ -3151,12 +3165,27 @@ review_model = "gemini-2.5-pro"
             "three"
         );
         prefs.disabled.push("three".into());
+        let down = BTreeSet::from(["one".into()]);
+        let eligible: Vec<_> = policy.eligible_coders(&prefs, &available, &down).collect();
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].provider, "two");
+        assert_eq!(
+            eligible[0],
+            policy.select_coder(&prefs, &available, &down).unwrap()
+        );
         assert_eq!(
             pick(&prefs, &["one".into(), "two".into()], true, &cooldowns),
             "one"
         );
         prefs.disabled.clear();
         prefs.coder = Some("one".into());
+        assert_eq!(
+            policy
+                .eligible_coders(&prefs, &available, &cooldowns)
+                .collect::<Vec<_>>(),
+            vec![chosen.clone()]
+        );
+        assert_eq!(policy.eligible_coders(&prefs, &available, &down).count(), 0);
         assert_eq!(pick(&prefs, &["one".into()], true, &cooldowns), "one");
     }
 

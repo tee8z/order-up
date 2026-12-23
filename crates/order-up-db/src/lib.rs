@@ -17,6 +17,7 @@ pub mod autonomy;
 pub mod builder;
 pub mod buzz_builds;
 pub mod buzz_intents;
+pub mod coder_history;
 pub mod controller_events;
 pub mod controller_store;
 pub mod db;
