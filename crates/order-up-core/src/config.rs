@@ -203,6 +203,21 @@ impl MergeMethod {
     }
 }
 
+/// The complete diff allowed for a pinned policy review.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyReviewScope {
+    #[default]
+    Policy,
+    DoctestCi,
+}
+
+impl PolicyReviewScope {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One operator-reviewed CI policy update, scoped to a single enrolled target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,6 +225,8 @@ pub struct PolicyReview {
     pub pr: u64,
     pub base: String,
     pub head: String,
+    #[serde(default, skip_serializing_if = "PolicyReviewScope::is_default")]
+    pub scope: PolicyReviewScope,
 }
 
 impl PolicyReview {
