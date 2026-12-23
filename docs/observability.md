@@ -153,6 +153,26 @@ The `order-up-trace` crate records what a Rust binary actually ran, and `order-u
 A binary records traces only when it calls `order_up_trace::try_init_from_env()` and `ORDER_UP_TRACE_FILE` is set.
 The layer records only `tracing` spans, so instrument the code path first with `#[tracing::instrument]`.
 
+`order-up-server` and `order-up` both call `try_init_from_env()` at startup.
+With `ORDER_UP_TRACE_FILE` unset they behave exactly as before. A bad trace setting prints a warning and never blocks startup.
+Other binaries, including the verifier, do not record.
+
+These paths carry spans today. Everything else stays silent.
+
+| Area | Spans |
+| --- | --- |
+| Land queue | `land.plan`, `land.tick`, `land.repository`, `land.target`, `land.entry`, `land.batch`, `land.speculative`, `land.forge`, `land.dequeue` |
+| Land verification | `land.verify`, `land.verify_pass`, `land.policies`, `land.pr_verify`, `verifier.phase` |
+| Run lifecycle | `run.step`, `run.coding`, `run.observe`, `run.verify`, `run.verify_phase`, `run.verify_stages`, `run.stage_outcome`, `run.review` |
+| Sole-writer writes | `db.insert_run`, `db.run_event`, `db.update_run`, `db.land_state` |
+
+Every span uses `skip_all`, so no argument value reaches the trace.
+Fields carry only identifiers, stage names and outcomes, such as `entry_id`, `pr` and `phase`.
+
+The largest futures, such as `land.entry` and `run.verify`, open their span at the call site instead.
+`#[instrument]` wraps a body in another async block, and a debug-build poll frame holds that extra state on the stack.
+Adding it to those futures overflowed a test thread's stack. Keep using `.instrument(...)` there.
+
 | Variable | Effect |
 | --- | --- |
 | `ORDER_UP_TRACE_FILE` | Appends one JSON line per finished root span to this file. Unset turns recording off. |

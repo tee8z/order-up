@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use order_up_adapters::cluster::SandboxControl;
@@ -2250,6 +2251,7 @@ impl PipelineContext {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all, name = "run.stage_outcome")]
     async fn record_verifier_stage_outcome(
         &self,
         run: &RunRow,
@@ -2924,6 +2926,7 @@ impl PipelineContext {
 
     /// Execute one state-machine step and report whether the run transitioned to a
     /// new stage/attempt that warrants waking the controller loop immediately.
+    #[tracing::instrument(skip_all, name = "run.step", fields(run_id = %run.id, attempt = run.attempt, stage = %run.stage))]
     pub(crate) async fn step_run_and_should_wake(
         &self,
         run: &RunRow,
@@ -2954,33 +2957,46 @@ impl PipelineContext {
         {
             return Ok(false);
         }
-        let outcome = match run.stage.as_str() {
-            "queued" => Box::pin(self.step_queued_to_coding(run, cancel.clone())).await,
-            "coding" => {
-                let res = Box::pin(self.step_observe_coder(run, cancel.clone())).await;
-                let still_coding = self
-                    .db
-                    .read_handle()
-                    .run_by_id(&run.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|r| r.stage == "coding" && r.attempt == run.attempt);
-                if !still_coding || res.is_err() {
-                    let _ = self
+        let outcome =
+            match run.stage.as_str() {
+                "queued" => Box::pin(self.step_queued_to_coding(run, cancel.clone()))
+                    .instrument(
+                        tracing::info_span!("run.coding", run_id = %run.id, attempt = run.attempt),
+                    )
+                    .await,
+                "coding" => {
+                    let res = Box::pin(self.step_observe_coder(run, cancel.clone()))
+                    .instrument(
+                        tracing::info_span!("run.observe", run_id = %run.id, attempt = run.attempt),
+                    )
+                    .await;
+                    let still_coding = self
                         .db
-                        .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
-                        .await;
+                        .read_handle()
+                        .run_by_id(&run.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.stage == "coding" && r.attempt == run.attempt);
+                    if !still_coding || res.is_err() {
+                        let _ = self
+                            .db
+                            .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
+                            .await;
+                    }
+                    res
                 }
-                res
-            }
-            "verification_queued" => Box::pin(self.step_verify(run, cancel.clone())).await,
-            "review_queued" => Box::pin(self.step_review(run, cancel.clone())).await,
-            "publish_queued" | "publication_retry" | "publication_attention" | "publishing" => {
-                Box::pin(self.step_publish(run)).await
-            }
-            _ => Ok(()),
-        };
+                "verification_queued" => Box::pin(self.step_verify(run, cancel.clone()))
+                    .instrument(
+                        tracing::info_span!("run.verify", run_id = %run.id, attempt = run.attempt),
+                    )
+                    .await,
+                "review_queued" => Box::pin(self.step_review(run, cancel.clone())).await,
+                "publish_queued" | "publication_retry" | "publication_attention" | "publishing" => {
+                    Box::pin(self.step_publish(run)).await
+                }
+                _ => Ok(()),
+            };
 
         if let Err(err) = outcome {
             if run.stage == "verification_queued" && self.config.sandbox_verification() {
@@ -5275,6 +5291,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
     /// The owner stop is durable and can arrive outside the controller RPC.
     /// Cancel only this worker and let it journal its outcome and release the UID.
+    #[tracing::instrument(skip_all, name = "run.verify_phase", fields(run_id = %run.id, phase = %request.phase))]
     async fn run_verification_phase(
         &self,
         run: &RunRow,
@@ -5698,6 +5715,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all, name = "run.verify_stages", fields(run_id = %run.id, stages = stages.len()))]
     async fn run_verification_phase_stages(
         &self,
         run: &RunRow,
@@ -6611,16 +6629,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     self.config.verifier_limits(&stages_to_run),
                                     &verify_cancel,
                                 );
-                                let mut review_fut = Box::pin(self.execute_fresh_review(
-                                    run,
-                                    base,
-                                    head,
-                                    &repo,
-                                    &fresh_plan,
-                                    Some(&mut active_review_sessions),
-                                    Some(&mut review_workspace_slot),
-                                    review_cancel.clone(),
-                                ));
+                                let mut review_fut = Box::pin(
+                                    self.execute_fresh_review(
+                                        run,
+                                        base,
+                                        head,
+                                        &repo,
+                                        &fresh_plan,
+                                        Some(&mut active_review_sessions),
+                                        Some(&mut review_workspace_slot),
+                                        review_cancel.clone(),
+                                    )
+                                    .instrument(tracing::info_span!("run.review", run_id = %run.id, attempt = run.attempt)),
+                                );
                                 tokio::pin!(verify_fut);
 
                                 let mut verify_res: Option<Result<VerificationOutcome>> = None;
@@ -9352,6 +9373,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await?;
                 match self
                     .execute_fresh_review(run, base, head, &repo, &plan, None, None, cancel)
+                    .instrument(
+                        tracing::info_span!("run.review", run_id = %run.id, attempt = run.attempt),
+                    )
                     .await?
                 {
                     FreshReviewOutcome::Completed(executed) => {
