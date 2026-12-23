@@ -75,6 +75,10 @@ export const runQuestionSchema = z.object({
   attempt: z.number().int(),
   worker_agent_id: z.string().nullable(),
   prompt: z.string(),
+  options: z.array(z.string()).optional(),
+  recommendation: z.string().optional(),
+  rationale: z.string().optional(),
+  decision_kind: z.string().optional(),
   status: z.string(),
   answer: z.string().nullable(),
   answered_by: z.string().nullable(),
@@ -183,6 +187,7 @@ export function resolveRunCardReplyUi(input: {
 export const orderUpThreadRunSnapshot = defineRpc({
   name: "order-up.thread.run.snapshot",
   input: z.object({
+    feedbackOnly: z.boolean().optional(),
     runId: z.string().min(1).max(128),
   }),
   output: z.object({
@@ -204,21 +209,60 @@ export const orderUpThreadRunSubscribe = defineSubscription({
   }),
 });
 
+const replyScope = z.object({
+  runId: z.string().min(1).max(128),
+  attempt: z.number().int().positive(),
+  serverId: z.string().min(1),
+  conversation: z.string().min(1),
+  recipient: z.string().min(1),
+});
+
+export const feedbackTarget = z.discriminatedUnion("kind", [
+  replyScope.extend({ kind: z.literal("question"), questionId: z.string().min(1).max(128) }),
+  replyScope.extend({ kind: z.literal("share"), itemId: z.string().min(1).max(96), revision: z.number().int().positive() }),
+]);
+export type FeedbackTarget = z.infer<typeof feedbackTarget>;
+
 export const orderUpThreadRunReply = defineRpc({
   name: "order-up.thread.run.reply",
   input: z.object({
-    runId: z.string().min(1).max(128),
-    attempt: z.number().int().positive(),
-    questionId: z.string().min(1).max(128),
+    target: feedbackTarget,
     answer: z.string().trim().min(1).max(12_000),
-    replyId: z.string().max(128).optional(),
   }),
-  output: z.object({
-    delivered: z.boolean(),
-    deliveryMode: z.string(),
-    message: z.string(),
-  }),
+  output: z.object({ status: z.enum(["accepted", "stale"]) }),
 });
+
+// A selectable reference for the existing hosted chat composer. It carries
+// no answer, owner credentials or instructions to invoke a second writer.
+export function discussionReference(target: FeedbackTarget) {
+  const run = `run_id=${target.runId} attempt=${target.attempt}`;
+  return target.kind === "share"
+    ? `${run} item_id=${target.itemId} revision=${target.revision}`
+    : `${run} question_id=${target.questionId}`;
+}
+
+export function matchesShare(i: RunShare, t: Extract<FeedbackTarget, { kind: "share" }>) {
+  return i.run_id === t.runId && i.attempt === t.attempt && i.recipient === t.recipient &&
+    i.conversation_agent_id === t.conversation && i.item_id === t.itemId && i.revision === t.revision;
+}
+
+// Both surfaces and the write handler use the same current-item predicate.
+export function currentFeedback(s: RunThreadSnapshot, t: FeedbackTarget) {
+  const b = s.binding;
+  if (s.superseded_by || b.parent_unavailable || b.run_id !== t.runId || s.run_id !== t.runId ||
+      s.attempt !== t.attempt || b.owner !== t.recipient || b.paseo_server_id !== t.serverId ||
+      b.conversation_agent_id !== t.conversation) return;
+  if (t.kind === "share") {
+    return s.shares.find(i => matchesShare(i, t));
+  }
+  const q = s.pending_question;
+  if (s.stage === "needs_you" && q && q.run_id === t.runId && q.attempt === t.attempt &&
+      q.status === "pending" && q.question_id === t.questionId) return q;
+}
+
+export function protectedQuestion(q: RunQuestion) {
+  return q.decision_kind !== undefined && q.decision_kind !== "ordinary";
+}
 
 export const orderUpThreadRunCancel = defineRpc({
   name: "order-up.thread.run.cancel",

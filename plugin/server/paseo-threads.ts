@@ -25,6 +25,10 @@ import {
   orderUpThreadRunSnapshot,
   orderUpThreadRunSubscribe,
   runThreadSnapshotSchema,
+  currentFeedback,
+  matchesShare,
+  protectedQuestion,
+  runShareSchema,
   presentResumedPr,
   type RunThreadEvent,
   type RunThreadSnapshot,
@@ -528,9 +532,13 @@ function makePaseoReconcileAdapter(paseo: PaseoApi, env: NodeJS.ProcessEnv = pro
 async function fetchRunSnapshot(
   runId: string,
   env: NodeJS.ProcessEnv = process.env,
+  feedbackOnly = false,
 ): Promise<{ snapshot: RunThreadSnapshot | null; error: string | null }> {
   try {
-    const reply = await orderUpGet(`/api/v1/paseo/threads/runs/${encodeURIComponent(runId)}`, {
+    // Feedback needs the live binding, question and shares. Exclude historical
+    // events so they cannot exhaust the bounded response before validation.
+    const query = feedbackOnly ? `?after_seq=${Number.MAX_SAFE_INTEGER}` : "";
+    const reply = await orderUpGet(`/api/v1/paseo/threads/runs/${encodeURIComponent(runId)}${query}`, {
       timeoutMs: 10_000,
       maxBytes: 512 * 1024,
       env,
@@ -891,9 +899,9 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
   const agentTools = buildOrderUpAgentTools(reconciler, env, { hostedChatReplies });
   const enableAgentTools = (env.ORDER_UP_PASEO_AGENT_TOOLS ?? "1").trim() !== "0";
 
-  server.handle(orderUpThreadRunSnapshot, async ({ runId }, { paseo }) => {
+  server.handle(orderUpThreadRunSnapshot, async ({ runId, feedbackOnly }, { paseo }) => {
     reconciler.attach(paseo);
-    const snap = await fetchRunSnapshot(runId, env);
+    const snap = await fetchRunSnapshot(runId, env, feedbackOnly);
     return { ...snap, hostedChatReplies };
   });
 
@@ -980,35 +988,54 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
     void runStream();
   });
 
-  server.handle(orderUpThreadRunReply, async ({ runId, attempt, questionId, answer, replyId }, { paseo }) => {
+  server.handle(orderUpThreadRunReply, async ({ target, answer }, { paseo }) => {
     if (hostedChatReplies) {
       throw new Error("Hosted mode routes question answers through the main chat composer.");
     }
-    reconciler.attach(paseo);
+    // Never trust owner or host assertions from a cached card. Read the current
+    // controller identity without the agent-tool cache or environment fallback.
+    const [identity, localServer, live] = await Promise.all([
+      orderUpGet("/api/v1/kitchen", { env, maxBytes: 16_384 }),
+      readLocalServerId(paseo, env),
+      fetchRunSnapshot(target.runId, env, true),
+    ]);
+    if (identity.status !== 200 || live.error) throw new Error("Cannot verify reply scope.");
+    const kitchen = JSON.parse(identity.body);
+    const item = live.snapshot && currentFeedback(live.snapshot, target);
+    const stale = { status: "stale" as const };
+    if (!item || kitchen.owner !== target.recipient || localServer !== target.serverId ||
+        (kitchen.paseo_server_id && kitchen.paseo_server_id !== localServer)) return stale;
+    const accepted = { status: "accepted" as const };
+    if ("prompt" in item) {
+      if (protectedQuestion(item)) return stale;
+    } else {
+      if (!item.question || answer.length > 1600) return stale;
+      if (item.answer !== undefined) return item.answer === answer ? accepted : stale;
+    }
+    const payload = "prompt" in item
+      ? { attempt: item.attempt, question_id: item.question_id, owner: kitchen.owner, answer }
+      : { attempt: item.attempt, item_id: item.item_id, revision: item.revision,
+          recipient: kitchen.owner, conversation_agent_id: item.conversation_agent_id, answer };
     const reply = await orderUpPost(
-      `/api/v1/runs/${encodeURIComponent(runId)}/reply`,
-      {
-        attempt,
-        question_id: questionId,
-        answer,
-        ...(replyId ? { reply_id: replyId } : {}),
-      },
+      `/api/v1/runs/${encodeURIComponent(target.runId)}/reply`, payload,
       { timeoutMs: 30_000, maxBytes: 65_536, env },
     );
-    if (reply.status !== 200) {
-      throw new Error(extractErrorMessage(reply.body, `Order Up rejected reply (HTTP ${reply.status}).`));
+    if (reply.status === 409 || reply.status === 404) return stale;
+    if (reply.status !== 200) throw new Error("Reply not confirmed.");
+    const receipt = JSON.parse(reply.body);
+    if (target.kind === "question") {
+      if (receipt.delivered !== true || receipt.question_id !== target.questionId ||
+          receipt.run_id !== target.runId || receipt.attempt !== target.attempt) {
+        throw new Error("Question reply not confirmed.");
+      }
+    } else {
+      const share = runShareSchema.parse(receipt);
+      if (share.answer !== answer || !matchesShare(share, target)) {
+        throw new Error("Feedback not confirmed.");
+      }
     }
-    const parsed = JSON.parse(reply.body) as {
-      delivered?: boolean;
-      delivery_mode?: string;
-      message?: string;
-    };
     void reconciler.reconcileNow();
-    return {
-      delivered: parsed.delivered === true,
-      deliveryMode: parsed.delivery_mode ?? "recorded",
-      message: parsed.message ?? "Reply delivered.",
-    };
+    return accepted;
   });
 
   server.handle(orderUpThreadRunCancel, async ({ runId }, { paseo }) => {
