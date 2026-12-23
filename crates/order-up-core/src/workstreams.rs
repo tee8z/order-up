@@ -164,6 +164,12 @@ pub struct WorkstreamHistory {
 /// Best-known open decision threads registered by the local Paseo plugin.
 pub const PASEO_DECISION_CHATS: &str = "paseo_decision_chats";
 
+/// Stable identity shared by a tracker decision and its mirrored Call.
+pub fn decision_text_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaseoDecisionChat {

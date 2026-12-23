@@ -37,6 +37,12 @@ async fn setup_server() -> (TempDir, AppState) {
         .unwrap();
     MIGRATOR.run(&mut conn).await.unwrap();
 
+    sqlx::query("UPDATE interruption_coverage SET started=?")
+        .bind(now.unix_timestamp() - 21 * 86400)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
     // Verified first-pass unassisted cross-model run
     sqlx::query(
         "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id, pr_url)
@@ -165,9 +171,22 @@ async fn autonomy_api_prometheus_and_ssr_views_render_verified_autonomy() {
     assert_eq!(report.by_pairing.len(), 1);
     assert!(report.by_pairing[0].cross_model);
 
+    let weeks = report.interruption_weeks.unwrap();
+    assert_eq!(weeks[0].completed, 1);
+    assert_eq!(weeks[0].interruptions, 0);
+    assert_eq!(weeks[0].completed_per_interruption, None);
+    for scope in ["target=order-up", "repos=tee8z/order-up"] {
+        let (status, body) = get(&state, &format!("/api/v1/autonomy?{scope}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("interruption_weeks"));
+    }
+
     // 2. Prometheus /metrics
     let (status, prom) = get(&state, "/metrics").await;
     assert_eq!(status, StatusCode::OK);
+    assert!(prom.contains("order_up_verified_tasks_week_to_date 1"));
+    assert!(prom.contains("order_up_human_interruptions_week_to_date 0"));
+    assert!(!prom.contains("order_up_completed_per_interruption_week_to_date"));
     assert!(prom.contains("order_up_autonomy_score 1.0000"));
     assert!(prom.contains("order_up_autonomy_merged_prs 1"));
     assert!(prom.contains("order_up_autonomy_runs_with_reported_cost 1"));
@@ -190,6 +209,9 @@ async fn autonomy_api_prometheus_and_ssr_views_render_verified_autonomy() {
     let (status, evals_html) = get(&state, "/evals?days=30").await;
     assert_eq!(status, StatusCode::OK);
     assert!(evals_html.contains("Fleet Verified Autonomy"));
+    assert!(evals_html.contains("Completed work per human interruption"));
+    assert!(evals_html.contains("1 completed without interruption"));
+    assert!(evals_html.contains("No activity"));
     assert!(evals_html.contains("Reported cost per merged PR: $0.3000"));
     assert!(evals_html.contains("Line Cook × Sous Chef pairing matrix"));
     assert!(evals_html.contains("cross-model"));

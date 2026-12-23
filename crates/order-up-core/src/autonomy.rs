@@ -278,6 +278,16 @@ pub struct ModelPairingAutonomyRow {
     pub metrics: VerifiedAutonomyMetrics,
 }
 
+/// A UTC calendar week clipped to the report window and available telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterruptionWeek {
+    pub start: String,
+    pub end_exclusive: String,
+    pub completed: u64,
+    pub interruptions: u64,
+    pub completed_per_interruption: Option<f64>,
+}
+
 /// Complete Verified Autonomy analytics report returned by `/api/v1/autonomy`
 /// and embedded in `FleetAnalytics.autonomy`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -295,6 +305,9 @@ pub struct VerifiedAutonomyReport {
     pub by_pairing: Vec<ModelPairingAutonomyRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_scores: Option<QualityScoreSummary>,
+    /// Local, unfiltered reports only. Missing history must never look like quiet weeks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption_weeks: Option<Vec<InterruptionWeek>>,
 }
 
 /// Streaming accumulator for one [`VerifiedAutonomyMetrics`] bucket.
@@ -664,6 +677,7 @@ pub fn build_verified_autonomy_report(
         by_line_cook_family,
         by_pairing: by_pairing_rows,
         quality_scores: None,
+        interruption_weeks: None,
     }
 }
 

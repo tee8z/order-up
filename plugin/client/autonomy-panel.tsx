@@ -162,6 +162,29 @@ export function VerifiedAutonomyPanel({
         </View>
       </View>
 
+      <View style={{ gap: 4, marginBottom: 12 }}>
+        <Text accessibilityRole="header" style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>
+          Completed work per human interruption
+        </Text>
+        <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
+          {report.interruption_weeks?.length
+            ? "Weeks start Monday UTC. First and current weeks may be partial."
+            : "Interruption history unavailable"}
+        </Text>
+        {report.interruption_weeks?.map(week => (
+          <View key={week.start} style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 4 }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+              {week.start.slice(0, 10)} · {week.completed} completed · {week.interruptions} interruptions
+            </Text>
+            <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
+              {week.completed_per_interruption != null
+                ? week.completed_per_interruption.toFixed(2)
+                : week.completed ? `${week.completed} completed without interruption` : "No activity"}
+            </Text>
+          </View>
+        ))}
+      </View>
+
       {report.by_pairing.length > 0 && (
         <View style={{ marginTop: 4 }}>
           <Text

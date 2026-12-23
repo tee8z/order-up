@@ -3,10 +3,9 @@ use std::collections::BTreeSet;
 use anyhow::{bail, Result};
 use order_up_adapters::tracker::{Issue, WaitRecord};
 use order_up_adapters::AdapterError;
-use order_up_core::workstreams::{PaseoDecisionChat, PASEO_DECISION_CHATS};
+use order_up_core::workstreams::{decision_text_hash, PaseoDecisionChat, PASEO_DECISION_CHATS};
 use order_up_core::OrderUpError;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{clip_lesson_summary, Controller};
@@ -112,10 +111,6 @@ pub(super) fn decision_wait<'a>(wait: &'a WaitRecord, owner: &str) -> Option<(i6
     Some((id, question))
 }
 
-fn text_hash(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
-}
-
 fn validate_positive_id(id: i64, field: &str) -> Result<i64> {
     if id > 0 {
         Ok(id)
@@ -160,7 +155,7 @@ impl Controller {
             .iter()
             .filter_map(|wait| decision_wait(wait, &self.deps.config.owner))
             .map(|(wait_id, question)| {
-                let request_hash = text_hash(question);
+                let request_hash = decision_text_hash(question);
                 let chat = chats.iter().find(|chat| {
                     chat.issue_id == issue.id
                         && chat.wait_id == wait_id
@@ -367,7 +362,7 @@ impl Controller {
 
         let prefix = format!("<!-- order-up-paseo-decision:{wait_id}:{hash}:");
         let chat_prefix = format!("{prefix}{agent_id}:");
-        let answer_hash = text_hash(answer);
+        let answer_hash = decision_text_hash(answer);
         let marker = format!("{chat_prefix}{answer_hash} -->");
         let thread = paseo_thread.map_or_else(
             || format!("Paseo chat ID: `{agent_id}`"),
