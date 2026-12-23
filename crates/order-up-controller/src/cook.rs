@@ -62,7 +62,7 @@ impl Session {
         let source = bundle.unwrap_or(&repo).to_owned();
         let head = head.to_owned();
         tokio::task::spawn_blocking(move || {
-            session.parents(true)?;
+            let setgid = session.parents(true)?;
             DirBuilder::new().mode(0o700).create(&session.path)?;
             let checkout = Checkout(Some(session));
             let session = checkout.0.as_ref().unwrap();
@@ -99,7 +99,7 @@ impl Session {
                     )?;
                 }
             }
-            publish(&session.path, writable)?;
+            publish(&session.path, writable, setgid)?;
             Ok(checkout)
         })
         .await?
@@ -107,9 +107,13 @@ impl Session {
 
     // The sticky, setgid root protects owned entries. Check each parent before
     // descending, including on restart, and never follow a pre-created link.
-    fn parents(&self, create: bool) -> Result<()> {
+    fn parents(&self, create: bool) -> Result<u32> {
         let mut parent = self.launcher.root.clone();
-        ensure!(parent.symlink_metadata()?.is_dir(), "Invalid cook root");
+        let root = parent.symlink_metadata()?;
+        ensure!(root.is_dir(), "Invalid cook root");
+        // Propagate the shared root's setgid bit through the checkout. Ordinary
+        // temporary roots do not need it and Nix can reject setting it.
+        let setgid = root.mode() & 0o2000;
         for part in self
             .path
             .parent()
@@ -132,10 +136,10 @@ impl Session {
                 "Unsafe cook session parent"
             );
             if create {
-                fs::set_permissions(&parent, Permissions::from_mode(0o2750))?;
+                fs::set_permissions(&parent, Permissions::from_mode(setgid | 0o750))?;
             }
         }
-        Ok(())
+        Ok(setgid)
     }
 
     pub async fn collect(&self, repo: &Path) -> Result<()> {
@@ -265,13 +269,13 @@ fn apply(repo: &Path, patch: &[u8]) -> Result<()> {
 
 // Start private. Grant group access bottom-up, never through symlinks.
 // Metadata must stay read-only even under a permissive controller umask.
-fn publish(dir: &Path, writable: bool) -> Result<()> {
+fn publish(dir: &Path, writable: bool, setgid: u32) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            publish(&path, writable && entry.file_name() != ".git")?;
+            publish(&path, writable && entry.file_name() != ".git", setgid)?;
         } else if kind.is_file() {
             let owner = entry.metadata()?.mode() & 0o700;
             let group = if writable { 0o060 } else { 0o040 };
@@ -283,7 +287,7 @@ fn publish(dir: &Path, writable: bool) -> Result<()> {
     }
     fs::set_permissions(
         dir,
-        Permissions::from_mode(if writable { 0o2770 } else { 0o2750 }),
+        Permissions::from_mode(setgid | if writable { 0o770 } else { 0o750 }),
     )?;
     Ok(())
 }
@@ -302,17 +306,20 @@ mod tests {
         let run = Uuid::new_v4();
         let id = Uuid::new_v4();
         let session = Session::new(launcher.clone(), run, 1, Role::Implement, id).unwrap();
-        session.parents(true).unwrap();
-        fs::create_dir(&session.path).unwrap();
+        let setgid = session.parents(true).unwrap();
+        let git_dir = session.path.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        publish(&session.path, true, setgid).unwrap();
+        let inherited = root.path().metadata().unwrap().mode() & 0o2000;
+        for dir in git_dir.ancestors().take(5) {
+            let access = if dir == session.path { 0o770 } else { 0o750 };
+            assert_eq!(dir.metadata().unwrap().mode() & 0o7777, inherited | access);
+        }
         for (script, expected) in [
             ("echo partial; exit 1", "order-up-cook-patch failed"),
             ("head -c 8388609 /dev/zero", "exceeds 8 MiB"),
         ] {
-            fs::write(
-                &launcher.collector,
-                format!("#!/usr/bin/env bash\n{script}\n"),
-            )
-            .unwrap();
+            fs::write(&launcher.collector, format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(&launcher.collector, Permissions::from_mode(0o700)).unwrap();
             let err = session.collect(root.path()).await.unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");

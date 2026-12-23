@@ -50,7 +50,7 @@ fn fixture_git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 git output")
 }
 
-fn code_intel_suite_inputs(root: &Path, temp: &TempDir) -> (PathBuf, PathBuf) {
+fn code_intel_suite_inputs(root: &Path, temp: &TempDir, use_history: bool) -> (PathBuf, PathBuf) {
     let shipped = root.join("benchmarks/code-intel-ab");
     let suite = LoadedSuite::load(&shipped, None).expect("load code-intel-ab suite");
     assert_eq!(suite.tasks.len(), 3);
@@ -60,7 +60,8 @@ fn code_intel_suite_inputs(root: &Path, temp: &TempDir) -> (PathBuf, PathBuf) {
             && suite.spec.profiles.iter().any(|p| !p.code_intel_mcp),
         "code-intel-ab suite must pair code_intel_mcp false and true profiles"
     );
-    if root.join(".git").exists() {
+    // Stall tests need a small checkout so fetching history cannot consume their wall budget.
+    if use_history && root.join(".git").exists() {
         let is_shallow = Command::new("git")
             .current_dir(root)
             .args(["rev-parse", "--is-shallow-repository"])
@@ -118,7 +119,7 @@ fn code_intel_suite_inputs(root: &Path, temp: &TempDir) -> (PathBuf, PathBuf) {
 fn eval_cli_dry_run_and_paired_ab_from_report_respect_wire_budget() {
     let root = workspace_root();
     let temp = TempDir::new().unwrap();
-    let (suite_dir, repo) = code_intel_suite_inputs(&root, &temp);
+    let (suite_dir, repo) = code_intel_suite_inputs(&root, &temp, true);
     let agents_cfg = root.join("kitchen/agents.toml");
     let prompts_dir = root.join("kitchen/prompts");
     let types_dir = root.join("kitchen/types");
@@ -449,9 +450,9 @@ fn eval_cli_run_exits_promptly_when_git_preflight_stalls_under_max_wall() {
     fs::write(&fake_git, "#!/bin/sh\nexec sleep 30\n").unwrap();
     fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let repo = workspace_root();
-    let suite = repo.join("benchmarks/code-intel-ab");
-    let prompts = repo.join("kitchen/prompts");
+    let root = workspace_root();
+    let (suite, repo) = code_intel_suite_inputs(&root, &tmp, false);
+    let prompts = root.join("kitchen/prompts");
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", fake_bin.display());
 
@@ -504,7 +505,11 @@ fn eval_cli_run_exits_promptly_when_git_preflight_stalls_under_max_wall() {
             String::from_utf8_lossy(&out.stderr)
         )
     });
-    assert_eq!(parsed["verdict"], "budget_exceeded");
+    assert_eq!(
+        parsed["verdict"], "budget_exceeded",
+        "{}",
+        parsed["reasons"]
+    );
     assert_eq!(parsed["budget_stop_reason"], "wall_time");
 }
 
@@ -530,15 +535,23 @@ fn eval_cli_run_exits_promptly_when_checkout_git_fetch_stalls_under_max_wall() {
     // then stall the subsequent session checkout `git fetch` to prove cancellable async
     // checkout kills the hung child and exits the CLI promptly under `--max-wall-secs 1`.
     let script = format!(
-        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"fetch\" ]; then\n    exec sleep 30\n  fi\ndone\nexec \"{real_git}\" \"$@\"\n"
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = fetch ]; then
+    : > "${{0%/*}}/../fetch-started"
+    exec sleep 30
+  fi
+done
+exec "{real_git}" "$@"
+"#
     );
     fs::write(&fake_git, script).unwrap();
     fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let repo = workspace_root();
-    let suite = repo.join("benchmarks/code-intel-ab");
-    let prompts = repo.join("kitchen/prompts");
-    let types = repo.join("kitchen/types");
+    let root = workspace_root();
+    let (suite, repo) = code_intel_suite_inputs(&root, &tmp, false);
+    let prompts = root.join("kitchen/prompts");
+    let types = root.join("kitchen/types");
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", fake_bin.display());
 
@@ -555,6 +568,8 @@ fn eval_cli_run_exits_promptly_when_checkout_git_fetch_stalls_under_max_wall() {
             prompts.to_str().unwrap(),
             "--types-dir",
             types.to_str().unwrap(),
+            "--task",
+            "verifier-backup-tempdir-isolation",
             "--profile",
             "claude-baseline",
             "--paseo-bin",
@@ -595,8 +610,17 @@ fn eval_cli_run_exits_promptly_when_checkout_git_fetch_stalls_under_max_wall() {
             String::from_utf8_lossy(&out.stderr)
         )
     });
-    assert_eq!(parsed["verdict"], "budget_exceeded");
+    assert_eq!(
+        parsed["verdict"], "budget_exceeded",
+        "{}",
+        parsed["reasons"]
+    );
     assert_eq!(parsed["budget_stop_reason"], "wall_time");
+    assert!(
+        tmp.path().join("fetch-started").exists(),
+        "timed out before git fetch: {}",
+        parsed["reasons"]
+    );
 }
 
 #[cfg(unix)]
@@ -617,13 +641,41 @@ fn eval_cli_run_exits_and_archives_agent_when_candidate_git_add_stalls_under_max
     let fake_bin = tmp.path().join("bin");
     fs::create_dir_all(&fake_bin).unwrap();
     let archive_log = tmp.path().join("archived.log");
+    let add_marker = tmp.path().join("add-started");
     let agent_uuid = "11111111-1111-1111-1111-111111111111";
 
-    // Fake `git` forwards preflight + checkout cleanly, then stalls on `git add --all`
-    // during post-coding candidate collection.
+    // This test targets candidate staging, not Git checkout latency. Prepare
+    // a clean, detached fixture before the CLI starts its one-second clock.
+    // The runner still verifies the copied HEAD with real Git.
+    let root = workspace_root();
+    let (suite, repo) = code_intel_suite_inputs(&root, &tmp, false);
+    fixture_git(&repo, &["checkout", "--quiet", "--detach", "HEAD"]);
     let fake_git = fake_bin.join("git");
     let git_script = format!(
-        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"add\" ]; then\n    exec sleep 30\n  fi\ndone\nexec \"{real_git}\" \"$@\"\n"
+        r#"#!/bin/sh
+set -eu
+intercept() {{
+  while [ "$1" = -c ]; do shift 2; done
+  case "$1" in
+    init|checkout|update-ref|clean)
+      # The one-commit fixture already has a clean checkout and no FETCH_HEAD.
+      exit 0
+      ;;
+    fetch)
+      while [ "$1" != -- ]; do shift; done
+      [ "$#" -eq 3 ] || exit 1
+      exec cp -R "$2/." .
+      ;;
+    add)
+      [ "$2" = --all ] || exit 1
+      : > "${{0%/*}}/../add-started"
+      exec sleep 30
+      ;;
+  esac
+}}
+intercept "$@"
+exec "{real_git}" "$@"
+"#
     );
     fs::write(&fake_git, git_script).unwrap();
     fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
@@ -642,7 +694,7 @@ case "$cmd" in
   agent)
     case "$sub" in
       inspect)
-        printf '{{"id":"{agent_uuid}","status":"idle","provider":"claude","model":"claude-sonnet-5","cwd":"/tmp","archived":false,"pendingPermissions":false}}\n'
+        printf '{{"Id":"{agent_uuid}","Status":"idle","Provider":"claude","Model":"claude-sonnet-5","Cwd":"/tmp","Archived":false,"PendingPermissions":[]}}\n'
         ;;
       logs)
         printf '{{"agentId":"{agent_uuid}","items":[{{"type":"assistant_message","text":"Done","usage":{{"input_tokens":100,"output_tokens":50,"total_tokens":150,"cost_usd":0.01}}}}]}}\n'
@@ -672,10 +724,8 @@ esac
     fs::write(&fake_paseo, paseo_script).unwrap();
     fs::set_permissions(&fake_paseo, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let repo = workspace_root();
-    let suite = repo.join("benchmarks/code-intel-ab");
-    let prompts = repo.join("kitchen/prompts");
-    let types = repo.join("kitchen/types");
+    let prompts = root.join("kitchen/prompts");
+    let types = root.join("kitchen/types");
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", fake_bin.display());
     let fake_home = tmp.path().join("home");
@@ -697,6 +747,8 @@ esac
             prompts.to_str().unwrap(),
             "--types-dir",
             types.to_str().unwrap(),
+            "--task",
+            "verifier-backup-tempdir-isolation",
             "--profile",
             "claude-baseline",
             "--paseo-bin",
@@ -737,8 +789,17 @@ esac
             String::from_utf8_lossy(&out.stderr)
         )
     });
-    assert_eq!(parsed["verdict"], "budget_exceeded");
+    assert_eq!(
+        parsed["verdict"], "budget_exceeded",
+        "{}",
+        parsed["reasons"]
+    );
     assert_eq!(parsed["budget_stop_reason"], "wall_time");
+    assert!(
+        add_marker.exists(),
+        "timed out before git add: {}",
+        parsed["reasons"]
+    );
     let archived = fs::read_to_string(&archive_log).unwrap_or_default();
     assert!(
         archived.contains(agent_uuid),
