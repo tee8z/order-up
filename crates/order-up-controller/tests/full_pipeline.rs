@@ -3969,6 +3969,92 @@ async fn pr_watch_records_flaky_reruns_proposes_once_and_injects_into_coder_prom
     close_writer(h.writer).await;
 }
 
+async fn coder_prompt_with_area_lesson(description: &str) -> String {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.db.record_work_lesson(RecordWorkLessonRequest {
+        id: Some("area-lesson-1".to_owned()),
+        target_id: "demo".to_owned(),
+        run_id: None,
+        attempt: None,
+        issue_ref: None,
+        pr_url: None,
+        source_kind: "review_finding".to_owned(),
+        explicitness: "observed".to_owned(),
+        scope: "area".to_owned(),
+        rule_ref: None,
+        repeat_violation: false,
+        deterministic_check_candidate: false,
+        summary: "Always guard overflow in crates/x helpers".to_owned(),
+        file_path: Some("crates/x/src/a.rs".to_owned()),
+        created_at: None,
+    })
+    .await
+    .unwrap();
+    h.tracker.issues.lock().unwrap().insert(
+        93,
+        Issue {
+            id: 93,
+            identifier: "LAB-93".to_owned(),
+            project_id: 1,
+            title: "Add helper".to_owned(),
+            description: Some(description.to_owned()),
+            status: "todo".to_owned(),
+            seq: Some(1),
+            source: None,
+            labels: Vec::new(),
+            waits: Vec::new(),
+            extra: Map::new(),
+        },
+    );
+    let res = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 93,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = res["run_id"].as_str().unwrap().to_owned();
+    let (stage, _) = run_until_stage(&h, &run_id, "coding", 5).await;
+    assert_eq!(stage, "coding");
+    let prompt = h
+        .paseo
+        .coder_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("coder prompt recorded");
+    // Read-only: the lesson stays unconsolidated.
+    let remaining =
+        h.db.list_work_lessons(Some("demo"), true, 50)
+            .await
+            .unwrap();
+    assert!(remaining.iter().any(|l| l.id == "area-lesson-1"));
+    close_writer(h.writer).await;
+    prompt
+}
+
+#[tokio::test]
+async fn coder_prompt_includes_area_brief_for_named_area_only() {
+    let hit =
+        coder_prompt_with_area_lesson("Add a helper under crates/x/src with full unit tests.")
+            .await;
+    assert!(
+        hit.contains("Always guard overflow in crates/x helpers") && hit.contains("advisory"),
+        "expected area brief in coder prompt, got:\n{hit}"
+    );
+    let miss =
+        coder_prompt_with_area_lesson("Add a helper under crates/other/src with full unit tests.")
+            .await;
+    assert!(
+        !miss.contains("Always guard overflow"),
+        "unrelated area must not receive the lesson, got:\n{miss}"
+    );
+}
+
 fn push_file_commit(
     bare: &Path,
     branch: &str,
