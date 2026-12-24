@@ -1,5 +1,6 @@
 # What order up runs to verify changes to this repository. The controller reads
 # this file at the frozen base commit, so changes to it are reviewed by hand.
+# Cluster controllers use the named sandbox template. A builder ignores it.
 version = 2
 type = "rust-workspace"
 omit = ["check"]
@@ -20,12 +21,14 @@ escalate_all = [
   "rust-toolchain.toml",
   ".order-up.toml",
   "nix/**",
+  "justfile",
 ]
 
 [stages.docs]
 name = "Markdown links, diagrams and style"
 trigger = ["quick"]
 argv = ["bash", "nix/order-up-doc-check.sh"]
+sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 1
 mem_per_shard_gb = 1
@@ -33,7 +36,8 @@ mem_per_shard_gb = 1
 [stages.fmt]
 name = "Formatting"
 trigger = ["quick"]
-argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "fmt", "--all", "--check"]
+argv = ["just", "order-up-check", "run", "cargo", "fmt", "--all", "--check"]
+sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -44,7 +48,7 @@ always_on = ["rust-toolchain.toml"]
 name = "Clippy"
 trigger = ["quick"]
 argv = [
-  "nix", "develop", "--no-update-lock-file", "--command", "bash", "-ec",
+  "just", "order-up-check", "run", "bash", "-ec",
   '''
 packages=(--workspace)
 case ${ORDER_UP_TIER:-full} in
@@ -56,6 +60,7 @@ esac
 CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
 ''',
 ]
+sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 6
 mem_per_shard_gb = 6
@@ -65,7 +70,8 @@ always_on = ["flake.nix", "flake.lock"]
 [stages.plugin]
 name = "Paseo plugin typecheck and tests"
 trigger = ["quick"]
-argv = ["nix", "build", "--no-link", "--no-update-lock-file", ".#checks.x86_64-linux.plugin"]
+argv = ["just", "order-up-check", "plugin"]
+sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -76,7 +82,7 @@ always_on = ["flake.nix", "flake.lock"]
 name = "Rust tests"
 trigger = ["verification"]
 argv = [
-  "nix", "develop", "--no-update-lock-file", "--command", "bash", "-ec",
+  "just", "order-up-check", "run", "bash", "-ec",
   '''
 packages=(--workspace)
 case ${ORDER_UP_TIER:-full} in
@@ -94,6 +100,7 @@ fi
 PROPTEST_CASES=256 CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked "${packages[@]}"
 ''',
 ]
+sandbox_template = "ci-order-up"
 hours = 2
 jobs_per_shard = 6
 mem_per_shard_gb = 6
@@ -103,7 +110,8 @@ always_on = ["flake.nix", "flake.lock"]
 [stages.dependencies]
 name = "Dependency advisories, licenses and sources"
 trigger = ["verification"]
-argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "deny", "check", "advisories", "licenses", "sources"]
+argv = ["just", "order-up-check", "run", "cargo", "deny", "check", "advisories", "licenses", "sources"]
+sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -111,7 +119,8 @@ mem_per_shard_gb = 2
 [stages.nix-eval]
 name = "NixOS module checks"
 trigger = ["verification"]
-argv = ["nix", "build", "--no-link", "--no-update-lock-file", ".#checks.x86_64-linux.order-up-stack-modes", ".#checks.x86_64-linux.agent-tools"]
+argv = ["just", "order-up-check", "modules"]
+sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 3
