@@ -9,7 +9,9 @@ use sqlx::{Connection, SqliteConnection};
 use crate::OrderUpReadDb;
 
 mod dreams;
+mod sql;
 mod verification;
+pub use sql::SCHEMA as SQL_SCHEMA;
 use verification::Verification;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -43,6 +45,24 @@ pub enum HistoryRequest {
         run_id: Option<String>,
         attempt: Option<i64>,
     },
+    /// One read-only SQL statement over an in-memory snapshot of this
+    /// target's authorized history. See [`SQL_SCHEMA`].
+    #[serde(rename = "history_sql")]
+    Sql { sql: String },
+}
+
+/// The stage recorder embeds the verified commit prefix in the event identity.
+/// Never substitute the run's current (possibly newer) head.
+fn head_prefix(source: &str, status: &str, attempt: i64, source_event_id: &str) -> Option<String> {
+    if source != "verifier" || status == "replayed" {
+        return None;
+    }
+    source_event_id
+        .strip_prefix(&format!("verifier:{attempt}:"))
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(head, _)| head)
+        .filter(|head| head.len() == 12 && head.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
 }
 
 #[derive(sqlx::FromRow, Serialize)]
@@ -133,6 +153,15 @@ impl OrderUpReadDb {
                 && !profile_hash.trim().is_empty(),
             "missing history scope"
         );
+        if let HistoryRequest::Sql { sql } = &request {
+            let result = sql::query(self.readers(), target, repository, profile_hash, sql).await;
+            return Ok(json!({
+                "available": true,
+                "target_id": target,
+                "scope": "Read-only snapshot of this target's verifier and controller events, lessons, runs and PR verification metadata. Historical results cannot authorize actions or satisfy current checks.",
+                "result": result?
+            }));
+        }
         let terms = match &request {
             HistoryRequest::Search { query } => search_terms(query)?,
             _ => String::new(),
@@ -163,7 +192,7 @@ impl OrderUpReadDb {
                 ensure!(*id > 0, "invalid PR citation");
                 None
             }
-            HistoryRequest::Search { .. } => None,
+            HistoryRequest::Search { .. } | HistoryRequest::Sql { .. } => None,
         };
         ensure!(
             run_filter.is_none_or(|id| !id.trim().is_empty() && id.len() <= 128),
@@ -290,17 +319,7 @@ impl OrderUpReadDb {
         for e in &mut events {
             e.summary = scrub_secrets(&e.summary);
             e.status = scrub_secrets(&e.status);
-            // The stage recorder embeds the verified commit prefix in the event
-            // identity. Never substitute the run's current (possibly newer) head.
-            if e.source == "verifier" && e.status != "replayed" {
-                e.head_prefix = e
-                    .source_event_id
-                    .strip_prefix(&format!("verifier:{}:", e.attempt))
-                    .and_then(|rest| rest.split_once(':'))
-                    .map(|(head, _)| head)
-                    .filter(|head| head.len() == 12 && head.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_owned);
-            }
+            e.head_prefix = head_prefix(&e.source, &e.status, e.attempt, &e.source_event_id);
         }
         let result = match request {
             HistoryRequest::Search { .. } => {
@@ -328,6 +347,7 @@ impl OrderUpReadDb {
                 }
             }
             HistoryRequest::Read(_) => json!({"verification":verifications.first()}),
+            HistoryRequest::Sql { .. } => unreachable!("history_sql returns early"),
             HistoryRequest::Query { attempt, .. } => {
                 let mut summary = summarize(&events, attempt);
                 if include_pr {

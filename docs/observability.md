@@ -196,6 +196,28 @@ It combines matching records with the recent sample, removes duplicates and retu
 Pass only the citation fields for one row type to `history_read`.
 Use a lesson’s run ID and optional attempt with `history_query` to inspect recent outcomes.
 
+### Query history with SQL
+
+The fixed tools return a recent sample in fixed shapes. Use `history_sql` to write your own retrieval over the full scoped history. For example, compare passing and failing attempts, group lessons by file or area, or rank events with FTS5.
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"history_sql","arguments":{"target_id":"order-up","sql":"SELECT area, count(*) FROM lessons GROUP BY area ORDER BY 2 DESC"}}}' | order-up advisor-mcp
+```
+
+Each call builds a private in-memory snapshot. The snapshot contains only rows the fixed tools can already return for the current target and profile:
+
+| Table | Contents |
+| --- | --- |
+| `runs` | Run ID, issue identifier, title, stage, attempt, timestamps, PR URL. |
+| `events` | Verifier and controller events only, with scrubbed summaries and the verified commit prefix. |
+| `lessons` | Scrubbed work lessons with their source, scope, area, rule and file metadata. |
+| `verifications` | PR receipts and queue failures, with the same metadata as `history_read`. |
+| `events_fts`, `lessons_fts`, `verifications_fts` | FTS5 indexes. Join on `rowid` to the base table. |
+
+Limits per snapshot: 5,000 runs, 50,000 events, 20,000 lessons and 10,000 verification records. `snapshot.truncated` reports when a limit applies. The live database is never attached. Raw agent messages and tool calls are excluded.
+
+The query must be one read-only `SELECT` or `WITH` statement. An authorizer denies `ATTACH`, `PRAGMA`, writes and schema changes. The only pragma it permits is `PRAGMA data_version` with no argument, because FTS5 reads it internally. Table-valued pragma functions such as `pragma_table_info` are denied, and so are `randomblob`, `zeroblob`, `fts3_tokenizer` and `load_extension`. Use the schema returned with each error instead. A call returns up to 200 rows and 64 KiB, and stops after 2 seconds or after it writes 32 MiB to SQLite temp files. Each value is capped at 8 KiB, which fits every snapshot cell. At most two calls run at once. A busy call returns an error after 10 seconds. A rejected or failing query returns `error` with the schema. Cite results with `history_read` before you rely on them.
+
 ## Compare runtime traces
 
 A fix compiles and the tests pass. Did the failing code path change, or did the run avoid it?

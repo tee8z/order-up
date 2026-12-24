@@ -1732,6 +1732,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "libsqlite3-sys",
  "order-up-core",
  "proptest",
  "serde",
