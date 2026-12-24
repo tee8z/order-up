@@ -170,16 +170,14 @@ fn default_clock_skew_secs() -> u64 {
     60
 }
 
-/// Exact comparison keys selected by the Fleet operator.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub use order_up_core::fleet_learning::LearningCohort;
+
+/// Opt-in for both contribution and receipt in one private learning group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LearningCohort {
-    pub target: String,
-    pub profile_hash: String,
-    pub stage_hash: String,
-    pub task_kind: String,
-    pub adapter: String,
-    pub model: String,
+pub struct LearningDelivery {
+    pub subject: String,
+    pub channel: uuid::Uuid,
 }
 
 /// Trusted operator input, separate from reader ACLs and replicated data.
@@ -197,6 +195,8 @@ pub struct LearningGrant {
     /// Empty by default. A read grant alone never starts periodic learning.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cohorts: BTreeSet<LearningCohort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<LearningDelivery>,
 }
 
 /// Complete authentication and fail-closed repository ACL policy file.
@@ -204,6 +204,9 @@ pub struct LearningGrant {
 pub struct AuthPolicyConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub learning_grants: Vec<LearningGrant>,
+    /// Never registered as general Fleet readers, even after grant removal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_tokens: Vec<StaticTokenPolicy>,
     #[serde(default)]
     pub sources: Vec<SourceBinding>,
     #[serde(default)]

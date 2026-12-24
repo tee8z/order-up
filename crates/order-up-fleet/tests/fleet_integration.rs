@@ -80,6 +80,7 @@ fn policy(sources: Vec<SourceBinding>) -> AuthPolicyConfig {
     let developers = ["alice", "bob", "carol"];
     AuthPolicyConfig {
         learning_grants: vec![],
+        delivery_tokens: vec![],
         sources,
         tokens: vec![
             reader("tok-alpha", &developers, &["org/alpha"]),

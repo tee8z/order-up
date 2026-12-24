@@ -140,6 +140,7 @@ async fn verification_counts_require_current_grants_and_confirmed_first_executio
         expires_at_unix: now.unix_timestamp() + 3600,
         withdrawn_runs: BTreeSet::new(),
         cohorts: BTreeSet::new(),
+        delivery: None,
     };
     policy.learning_grants = vec![
         grant.clone(),
@@ -305,6 +306,7 @@ fn enrolled_policy() -> AuthPolicyConfig {
             expires_at_unix: datetime!(2027-03-01 00:00 UTC).unix_timestamp(),
             withdrawn_runs: BTreeSet::new(),
             cohorts: BTreeSet::from([enrolled()]),
+            delivery: None,
         })
         .collect();
     policy
@@ -319,7 +321,14 @@ async fn learning_state(
     root: &Path,
     now: time::OffsetDateTime,
 ) -> (Arc<FleetEngine>, FleetAppState) {
-    let policy = enrolled_policy();
+    learning_state_with_policy(root, now, enrolled_policy()).await
+}
+
+async fn learning_state_with_policy(
+    root: &Path,
+    now: time::OffsetDateTime,
+    policy: AuthPolicyConfig,
+) -> (Arc<FleetEngine>, FleetAppState) {
     let mut cfg = EngineConfig::new(root.join("work"));
     cfg.sources = SourceRegistry::new(&policy.sources).unwrap();
     let engine =
@@ -604,4 +613,407 @@ async fn same_tip_object_replacement_invalidates_cached_counts_before_and_after_
     engine.sync_once().await.unwrap();
     state.reconcile_learning().await.unwrap();
     assert_eq!(prior(&state, "bob").await, Some((1, 1)));
+}
+
+mod publication {
+    use super::*;
+    use order_up_core::fleet_learning::{Receiver, Sample, Snapshot, Support};
+    use order_up_fleet::config::LearningDelivery;
+
+    const ROUTE: &str = "/api/v1/fleet/learning";
+    const NOW: time::OffsetDateTime = datetime!(2026-12-21 00:00 UTC);
+    const BATCH: &str = r#"
+        CREATE TEMP TABLE extra AS SELECT 'extra-'||value AS rid,
+            CASE WHEN value < 5 THEN 'fail' ELSE 'pass' END AS original,
+            printf('aaaa0000-0000-4000-8000-%012d',value) AS eid
+            FROM json_each('[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]');
+        INSERT INTO runs SELECT rid,'alpha','profile','done',0,NULL FROM extra;
+        INSERT INTO coding_sessions SELECT rid,1,rid,'private-account','m-1' FROM extra;
+        INSERT INTO rounds(run_id,attempt,kind,head,started,finished,outcome,detail,execution_id)
+        SELECT rid,attempt,kind,head,started,finished,outcome,
+               CASE WHEN kind='coder_assignment' THEN json_set(detail,'$.session',rid) ELSE detail END,
+               CASE WHEN kind='coder_verification' THEN eid END
+        FROM extra JOIN rounds ON run_id=original ORDER BY rounds.id;
+        INSERT INTO verifier_stage_receipts
+        SELECT DISTINCT rid,attempt,head,tree,stage_hash,phase,outcome,recorded_at,stage_name,eid
+        FROM extra JOIN verifier_stage_receipts ON run_id=original;
+    "#;
+
+    fn private_policy() -> AuthPolicyConfig {
+        let mut policy = enrolled_policy();
+        for grant in &mut policy.learning_grants {
+            let user = reader(
+                &format!("receive-{}", grant.developer),
+                &[&grant.developer],
+                &["org/alpha"],
+            );
+            grant.delivery = Some(LearningDelivery {
+                subject: user.subject.clone(),
+                channel: uuid::Uuid::new_v4(),
+            });
+            policy.delivery_tokens.push(user);
+        }
+        policy
+    }
+
+    async fn fetch(state: &FleetAppState, token: &str) -> Snapshot {
+        let response = get(&router(state.clone()), ROUTE, token).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let raw = response.into_body().collect().await.unwrap().to_bytes();
+        for secret in [
+            "PRIVATE",
+            "private-account",
+            "extra-",
+            "alice",
+            "bob",
+            "org/alpha",
+            &source("alice").kitchen_id,
+        ] {
+            assert!(!std::str::from_utf8(&raw).unwrap().contains(secret));
+        }
+        serde_json::from_slice(&raw).unwrap()
+    }
+
+    async fn after(state: &FleetAppState, version: u64) -> axum::response::Response {
+        router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(ROUTE)
+                    .header(header::AUTHORIZATION, "Bearer receive-bob")
+                    .header("x-fleet-after", version)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replacement_excludes_self_suppresses_small_cells_and_seals_corrections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        setup_learning(root).await;
+        let policy = private_policy();
+        set_policy(root, &policy);
+        amend(root, "alice", 2, BATCH).await;
+        amend(root, "bob", 2, "UPDATE runs SET cancel=1").await;
+        let (engine, state) = learning_state(root, NOW).await;
+        state.reconcile_learning().await.unwrap();
+        let first = fetch(&state, "receive-bob").await;
+        let mut receiver = Receiver::resume(
+            policy.learning_grants[1].delivery.as_ref().unwrap().channel,
+            BTreeSet::from([enrolled()]),
+            0,
+        );
+        assert!(receiver.accept(first.clone(), NOW.unix_timestamp()));
+        assert_eq!(
+            first.estimates[0].sample,
+            Support::Available(Sample {
+                observations: 17,
+                failures: 6
+            })
+        );
+        assert_eq!(
+            fetch(&state, "receive-alice").await.estimates[0].sample,
+            Support::Suppressed
+        );
+        assert_eq!(
+            after(&state, first.version + 1).await.status(),
+            StatusCode::CONFLICT
+        );
+
+        amend(root, "bob", 3, BATCH).await;
+        engine.sync_once().await.unwrap();
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(fetch(&state, "receive-bob").await, first);
+        assert_eq!(
+            fetch(&state, "receive-alice").await.estimates[0].sample,
+            Support::Available(Sample {
+                observations: 15,
+                failures: 5
+            })
+        );
+        drop((state, engine));
+
+        // Even a still-supported correction cannot reveal a one-run delta.
+        amend(
+            root,
+            "alice",
+            3,
+            "UPDATE runs SET cancel=1 WHERE id='extra-1'",
+        )
+        .await;
+        let (_engine, state) = learning_state(root, NOW).await;
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(prior(&state, "bob").await, Some((16, 5)));
+        let next = fetch(&state, "receive-bob").await;
+        assert_eq!(next.estimates[0].sample, Support::Suppressed);
+        assert!(receiver.accept(next, NOW.unix_timestamp()));
+        assert_eq!(after(&state, first.version).await.status(), StatusCode::OK);
+        let disk = fs::read_to_string(root.join("work/learning-cursors-v1.json")).unwrap();
+        for private in [
+            "observations",
+            "failures",
+            "alice",
+            "extra-",
+            "receive-",
+            "org/alpha",
+        ] {
+            assert!(!disk.contains(private));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_cannot_release_moved_observations_under_a_new_day_or_cohort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        setup_learning(root).await;
+        let mut policy = private_policy();
+        set_policy(root, &policy);
+        amend(root, "alice", 2, BATCH).await;
+        let (engine, state) = learning_state(root, NOW).await;
+        state.reconcile_learning().await.unwrap();
+        let first = fetch(&state, "receive-bob").await;
+        assert_eq!(
+            first.estimates[0].sample,
+            Support::Available(Sample {
+                observations: 17,
+                failures: 6
+            })
+        );
+        drop((state, engine));
+
+        // Both totals pass the support thresholds. Publishing the second one
+        // would reveal the cancelled run's outcome by simple subtraction.
+        amend(
+            root,
+            "alice",
+            3,
+            r#"
+            UPDATE runs SET cancel=1 WHERE id='extra-1';
+            UPDATE rounds SET started=replace(started,'12-20','12-19'),
+                finished=replace(finished,'12-20','12-19') WHERE run_id<>'extra-1';
+            UPDATE verifier_stage_receipts SET recorded_at=replace(recorded_at,'12-20','12-19')
+                WHERE run_id<>'extra-1';
+        "#,
+        )
+        .await;
+        let (engine, state) = learning_state(root, NOW).await;
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(prior(&state, "bob").await, Some((16, 5)));
+        let corrected = fetch(&state, "receive-bob").await;
+        assert!(corrected.version > first.version);
+        assert_eq!(corrected.estimates[0].sample, Support::Suppressed);
+        drop((state, engine));
+
+        let revised = LearningCohort {
+            profile_hash: "revised".into(),
+            ..enrolled()
+        };
+        for grant in &mut policy.learning_grants {
+            grant.cohorts = BTreeSet::from([revised.clone()]);
+        }
+        set_policy(root, &policy);
+        amend(
+            root,
+            "alice",
+            4,
+            r#"
+            UPDATE runs SET profile_hash='revised';
+            UPDATE rounds SET detail=json_set(detail,'$.profile_hash','revised')
+                WHERE kind='full' AND json_valid(detail);
+        "#,
+        )
+        .await;
+        let (_engine, state) = learning_state(root, NOW).await;
+        state.reconcile_learning().await.unwrap();
+        let counts = state
+            .organization_counts_for(
+                "tok-alpha",
+                &source("bob").kitchen_id,
+                "org/alpha",
+                &revised,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            counts,
+            VerificationCounts {
+                observations: 16,
+                failures: 5
+            }
+        );
+        let moved = fetch(&state, "receive-bob").await;
+        assert_eq!(moved.estimates[0].cohort, revised);
+        assert_eq!(moved.estimates[0].sample, Support::Suppressed);
+    }
+
+    #[tokio::test]
+    async fn midnight_and_reconnect_replace_the_entire_window_without_new_transactions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        setup_learning(root).await;
+        set_policy(root, &private_policy());
+        amend(root, "alice", 2, BATCH).await;
+        let start = NOW - time::Duration::minutes(1);
+        let (engine, state) = learning_state(root, start).await;
+        state.reconcile_learning().await.unwrap();
+        let initial = fetch(&state, "receive-bob").await;
+        assert_eq!(initial.estimates[0].sample, Support::Suppressed);
+        assert_eq!(initial.expires, NOW.unix_timestamp());
+        drop((state, engine));
+
+        let mut receiver = Receiver::resume(
+            initial.channel,
+            BTreeSet::from([enrolled()]),
+            initial.version,
+        );
+        for step in 0..=2 {
+            let now = NOW + time::Duration::minutes(step);
+            let (_engine, state) = learning_state(root, now).await;
+            state.reconcile_learning().await.unwrap();
+            if step == 2 {
+                let reply = after(&state, initial.version).await;
+                assert_eq!(reply.status(), StatusCode::OK);
+                let snapshot: Snapshot =
+                    serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                assert!(snapshot.version > initial.version + 1);
+                assert!(matches!(
+                    snapshot.estimates[0].sample,
+                    Support::Available(_)
+                ));
+                assert!(receiver.accept(snapshot, now.unix_timestamp()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_trainer_cannot_mix_two_organizations_with_identical_cohorts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        setup_learning(root).await;
+        let mut policy = private_policy();
+        let mut other = source("carol");
+        other.target_repositories = BTreeMap::from([("alpha".into(), "other/alpha".into())]);
+        let user = reader("receive-carol", &["carol"], &["other/alpha"]);
+        policy.tokens[0].allowed_repos.insert("other/alpha".into());
+        policy.learning_grants.push(LearningGrant {
+            developer: other.dev_id.clone(),
+            kitchen_id: other.kitchen_id.clone(),
+            organization: "other".into(),
+            repository: "other/alpha".into(),
+            delivery: Some(LearningDelivery {
+                subject: user.subject.clone(),
+                channel: uuid::Uuid::new_v4(),
+            }),
+            ..policy.learning_grants[0].clone()
+        });
+        policy.sources.push(other);
+        policy.delivery_tokens.push(user);
+        set_policy(root, &policy);
+        let image = snapshot(root, "carol").await;
+        write_ltx_file(
+            &root.join("store"),
+            "carol",
+            1,
+            &encode_sqlite_snapshot_as_ltx(&image, 1000).unwrap(),
+        );
+        amend(root, "carol", 2, BATCH).await;
+        amend(root, "alice", 2, BATCH).await;
+        let (_engine, state) = learning_state_with_policy(root, NOW, policy).await;
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(
+            fetch(&state, "receive-carol").await.estimates[0].sample,
+            Support::Suppressed
+        );
+        assert_eq!(
+            fetch(&state, "receive-bob").await.estimates[0].sample,
+            Support::Available(Sample {
+                observations: 17,
+                failures: 6
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_recipient_only_and_pending_request_rechecks_live_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        setup_learning(root).await;
+        let (_engine, state) = learning_state(root, NOW).await;
+        state.reconcile_learning().await.unwrap();
+        let app = router(state.clone());
+        assert_eq!(
+            get(&app, ROUTE, "tok-alpha").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let policy = private_policy();
+        set_policy(root, &policy);
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(
+            get(&app, ROUTE, "no-such-token").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get(&app, ROUTE, "tok-alpha").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get(&app, "/api/v1/fleet/digest", "receive-bob")
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let current = fetch(&state, "receive-bob").await;
+        assert_eq!(current.estimates[0].sample, Support::Suppressed);
+        let request = after(&state, current.version);
+        tokio::pin!(request);
+        // Poll the request through subscription before publishing a new policy.
+        tokio::select! {
+            biased;
+            response = &mut request => panic!("unexpected response {}", response.status()),
+            _ = std::future::ready(()) => {}
+        }
+        let mut revoked = policy.clone();
+        revoked
+            .delivery_tokens
+            .last_mut()
+            .unwrap()
+            .allowed_repos
+            .clear();
+        set_policy(root, &revoked);
+        let (denied, refreshed) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(request, state.reconcile_learning())
+        })
+        .await
+        .unwrap();
+        refreshed.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        for i in 0..6 {
+            let mut wrong = policy.clone();
+            match i {
+                0 => wrong
+                    .delivery_tokens
+                    .last_mut()
+                    .unwrap()
+                    .allowed_developers
+                    .clear(),
+                1 => wrong.learning_grants[1].organization = "unrelated".into(),
+                2 => wrong.learning_grants[1].expires_at_unix = NOW.unix_timestamp(),
+                3 => wrong.learning_grants[1].delivery = wrong.learning_grants[0].delivery.clone(),
+                4 => wrong.learning_grants[1].delivery = None,
+                _ => wrong.tokens[0].allowed_developers.clear(),
+            }
+            set_policy(root, &wrong);
+            assert_eq!(
+                get(&app, ROUTE, "receive-bob").await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
 }

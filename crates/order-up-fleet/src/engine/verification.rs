@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Result};
 use order_up_core::format_utc_seconds;
+use sha2::{Digest, Sha256};
 use sole_writer::ReadOnlyDatabase;
 use sqlx::SqliteConnection;
 use time::{Duration, OffsetDateTime};
@@ -45,8 +46,55 @@ impl<'a> From<&'a LearningCohort> for VerificationCohort<'a> {
 }
 
 #[derive(Clone)]
+pub(super) struct Day {
+    pub start: i64,
+    pub counts: VerificationCounts,
+    pub members: Arc<[String]>,
+    pub fingerprint: [u8; 32],
+}
+
+impl Day {
+    fn from_positions(
+        start: i64,
+        counts: VerificationCounts,
+        kitchen: &str,
+        allowed: &[&String],
+        positions: &str,
+    ) -> Result<Self> {
+        let rows: Vec<(usize, u8)> = serde_json::from_str(positions)?;
+        ensure!(
+            rows.len() as u64 == counts.observations,
+            "incomplete membership"
+        );
+        let mut members = Vec::with_capacity(rows.len());
+        for (position, failed) in rows {
+            let run = allowed
+                .get(position)
+                .ok_or_else(|| anyhow::anyhow!("invalid verification position"))?;
+            // The first attempt is the only eligible observation per run.
+            // A corrected session, outcome, date or cohort cannot re-key it.
+            let id = hex::encode(Sha256::digest(serde_json::to_vec(&(kitchen, run))?));
+            members.push((id, failed));
+        }
+        members.sort_unstable();
+        ensure!(
+            members.windows(2).all(|w| w[0].0 != w[1].0),
+            "duplicate verification member"
+        );
+        let fingerprint = Sha256::digest(serde_json::to_vec(&members)?).into();
+        Ok(Self {
+            start,
+            counts,
+            fingerprint,
+            members: members.into_iter().map(|(id, _)| id).collect(),
+        })
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Window {
     pub counts: VerificationCounts,
+    pub days: Vec<Day>,
     pub measured: i64,
     pub until: i64,
 }
@@ -164,7 +212,8 @@ impl FleetEngine {
             })
             .map(|r| &r.id)
             .collect();
-        let counts = read_counts(&mut conn, &allowed, cohort, self.now()).await;
+        let membership = grant.delivery.as_ref().map(|_| source.kitchen_id.as_str());
+        let counts = read_counts(&mut conn, &allowed, cohort, self.now(), membership).await;
         drop(conn);
         ro.close().await;
         let current = self.replicas_snapshot();
@@ -195,6 +244,7 @@ async fn read_counts(
     allowed: &[&String],
     cohort: &VerificationCohort<'_>,
     now: OffsetDateTime,
+    membership: Option<&str>,
 ) -> Result<Option<Window>> {
     for (table, required) in [
         ("runs", "id profile_hash target_id cancel stage"),
@@ -217,33 +267,82 @@ async fn read_counts(
             return Ok(None);
         }
     }
-    let (n, failed, until): (i64, i64, Option<i64>) =
-        sqlx::query_as(include_str!("verification.sql"))
-            .bind(serde_json::to_string(allowed)?)
-            .bind(cohort.target)
-            .bind(cohort.profile_hash)
-            .bind(cohort.stage_hash)
-            .bind(cohort.task_kind)
-            .bind(cohort.adapter)
-            .bind(cohort.model)
-            .bind(format_utc_seconds(now - Duration::days(30)))
-            .bind(format_utc_seconds(now))
-            .fetch_one(conn)
-            .await?;
-    ensure!(n >= failed && failed >= 0, "invalid verification counts");
-    Ok(Some(Window {
-        counts: VerificationCounts {
-            observations: n as u64,
-            failures: failed as u64,
-        },
+    type DailyRow = (Option<i64>, i64, i64, i64, String);
+    let rows: Vec<DailyRow> = sqlx::query_as(include_str!("verification.sql"))
+        .bind(serde_json::to_string(allowed)?)
+        .bind(cohort.target)
+        .bind(cohort.profile_hash)
+        .bind(cohort.stage_hash)
+        .bind(cohort.task_kind)
+        .bind(cohort.adapter)
+        .bind(cohort.model)
+        .bind(format_utc_seconds(now - Duration::days(30)))
+        .bind(format_utc_seconds(now))
+        .bind(membership.is_some())
+        .fetch_all(conn)
+        .await?;
+    let mut window = Window {
+        counts: VerificationCounts::default(),
+        days: Vec::new(),
         measured: now.unix_timestamp(),
-        until: until.unwrap_or(i64::MAX),
-    }))
+        until: i64::MAX,
+    };
+    for (day, n, failed, until, positions) in rows {
+        ensure!(n >= failed && failed >= 0, "invalid verification counts");
+        window.until = window.until.min(until);
+        if let Some(day) = day {
+            let counts = VerificationCounts {
+                observations: n as u64,
+                failures: failed as u64,
+            };
+            window.counts.observations += counts.observations;
+            window.counts.failures += counts.failures;
+            if let Some(kitchen) = membership {
+                window.days.push(Day::from_positions(
+                    day, counts, kitchen, allowed, &positions,
+                )?);
+            }
+        }
+    }
+    Ok(Some(window))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_is_stable_across_reordering_but_binds_members_and_outcomes() {
+        let ids = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let day = |positions: &str| {
+            Day::from_positions(
+                1,
+                VerificationCounts {
+                    observations: 2,
+                    failures: 1,
+                },
+                "kitchen",
+                &[&ids[0], &ids[1], &ids[2]],
+                positions,
+            )
+        };
+        let original = day("[[0,0],[1,1]]").unwrap();
+        assert_eq!(
+            original.fingerprint,
+            day("[[1,1],[0,0]]").unwrap().fingerprint
+        );
+        assert_ne!(
+            original.fingerprint,
+            day("[[0,1],[1,0]]").unwrap().fingerprint
+        );
+        assert_ne!(
+            original.fingerprint,
+            day("[[0,0],[2,1]]").unwrap().fingerprint
+        );
+        for bad in ["[[0,0]]", "[[0,0],[0,1]]", "[[0,0],[3,1]]"] {
+            assert!(day(bad).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn expired_scan_interrupts_the_sqlite_worker() {
@@ -270,6 +369,7 @@ mod tests {
     fn quiet_window_expires_at_next_transition_and_rejects_clock_rewind() {
         let window = Window {
             counts: VerificationCounts::default(),
+            days: vec![],
             measured: 10,
             until: 15,
         };
