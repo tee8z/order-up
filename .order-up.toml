@@ -21,6 +21,7 @@ escalate_all = [
   "rust-toolchain.toml",
   ".order-up.toml",
   "nix/**",
+  "justfile",
 ]
 
 [stages.docs]
@@ -35,7 +36,7 @@ mem_per_shard_gb = 1
 [stages.fmt]
 name = "Formatting"
 trigger = ["quick"]
-argv = ["bash", "nix/order-up-check.sh", "run", "cargo", "fmt", "--all", "--check"]
+argv = ["just", "order-up-check", "run", "cargo", "fmt", "--all", "--check"]
 sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2
@@ -47,7 +48,7 @@ always_on = ["rust-toolchain.toml"]
 name = "Clippy"
 trigger = ["quick"]
 argv = [
-  "bash", "nix/order-up-check.sh", "run", "bash", "-ec",
+  "just", "order-up-check", "run", "bash", "-ec",
   '''
 packages=(--workspace)
 case ${ORDER_UP_TIER:-full} in
@@ -69,7 +70,7 @@ always_on = ["flake.nix", "flake.lock"]
 [stages.plugin]
 name = "Paseo plugin typecheck and tests"
 trigger = ["quick"]
-argv = ["bash", "nix/order-up-check.sh", "plugin"]
+argv = ["just", "order-up-check", "plugin"]
 sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2
@@ -81,7 +82,7 @@ always_on = ["flake.nix", "flake.lock"]
 name = "Rust tests"
 trigger = ["verification"]
 argv = [
-  "bash", "nix/order-up-check.sh", "run", "bash", "-ec",
+  "just", "order-up-check", "run", "bash", "-ec",
   '''
 packages=(--workspace)
 case ${ORDER_UP_TIER:-full} in
@@ -109,7 +110,7 @@ always_on = ["flake.nix", "flake.lock"]
 [stages.dependencies]
 name = "Dependency advisories, licenses and sources"
 trigger = ["verification"]
-argv = ["bash", "nix/order-up-check.sh", "run", "cargo", "deny", "check", "advisories", "licenses", "sources"]
+argv = ["just", "order-up-check", "run", "cargo", "deny", "check", "advisories", "licenses", "sources"]
 sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2
@@ -118,7 +119,7 @@ mem_per_shard_gb = 2
 [stages.nix-eval]
 name = "NixOS module checks"
 trigger = ["verification"]
-argv = ["bash", "nix/order-up-check.sh", "modules"]
+argv = ["just", "order-up-check", "modules"]
 sandbox_template = "ci-order-up"
 hours = 1
 jobs_per_shard = 2

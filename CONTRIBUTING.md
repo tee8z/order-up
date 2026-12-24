@@ -23,8 +23,12 @@ A maintainer queues reviewed pull requests in Order Up. The required `order-up/v
 Every change gets documentation and dependency checks. The [verification manifest](.order-up.toml) selects additional Rust, plugin and Nix checks by changed path.
 If you push a new commit, ask the maintainer to verify it again.
 
-The manifest runs the same checks on a builder and in a cluster runner. [`nix/order-up-check.sh`](nix/order-up-check.sh) uses Nix on a builder. A cluster runner has no internet access, so it uses the tools in its image.
-A cluster runner evaluates the NixOS module checks but does not build them. It rejects a changed `flake.lock`. Verify that change on a builder, or rebuild the runner image first.
+The [verification manifest](.order-up.toml) calls the `order-up-check` recipe in the [justfile](justfile).
+On a builder, the recipe uses Nix. In a cluster, it uses the tools and locked inputs in the runner image.
+A change to the manifest or the justfile selects the full check set.
+
+The cluster evaluates the NixOS module checks. The builder also builds them.
+If `flake.lock` differs from the image copy, the module check fails. Verify the change on a builder or rebuild the image first.
 
 ## Running quality checks
 
