@@ -14056,7 +14056,8 @@ async fn review_bounce_stops_after_three_rounds_and_escalate_never_bounces() {
             .await
             .unwrap();
     assert!(response.runs[0].can_retry);
-    assert_eq!(response.runs[0].attempt_label, "1/3");
+    assert_eq!(response.runs[0].fix_round, 3);
+    assert_eq!(response.runs[0].attempt_label, "fix round 3/3");
     assert!(stopped.summary.contains("Still missing edge-case check."));
     {
         let prompts = h.paseo.coder_prompts.lock().unwrap();
