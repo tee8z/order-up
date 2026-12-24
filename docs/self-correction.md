@@ -91,6 +91,8 @@ The interactive `order-up-tests` report can also include local gate events that 
 A flaky result for any nextest binary suppresses automatic repairs for that test path.
 Names that are not exact Rust test paths are not queued.
 
+For push delivery from GitHub checks and private Alertmanager alerts, see [Event-driven repairs](repair-events.md). These mappings are independent of the nightly setting.
+
 ## Dream history index
 
 Scheduled dreams and on-demand consolidation rebuild a local SQLite full-text index for the target.

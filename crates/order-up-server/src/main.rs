@@ -20,10 +20,11 @@ use sole_writer::{
 use tokio_util::sync::CancellationToken;
 
 mod project_watch;
+mod repair_intake;
 mod restore;
 
 const USAGE: &str = "usage:
-  order-up-server [--listen 127.0.0.1:PORT] [--metrics-listen ADDR:PORT] [--job-events-listen ADDR:PORT] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN | --api-token-file PATH] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
+  order-up-server [--listen 127.0.0.1:PORT] [--metrics-listen ADDR:PORT] [--job-events-listen ADDR:PORT] [--repair-events FILE] [--db PATH] [--read-only | --read-write] [--controller --config FILE [--restore-from REPLICA_URL]] [--litestream-socket PATH --litestream-replica REPLICA_URL [--replication-stale-secs SECS]] [--shutdown-grace-secs SECS] [--runtime local|remote] [--api-token TOKEN | --api-token-file PATH] [--forecasts-db PATH] [--projects FILE] [--policy FILE] [--home DIR] [--cgroup-root DIR] [--allow-host NAME]... [--paseo-url URL] [--host-alias NAME] [--public-url URL] [--fleet-url URL] [--fleet-token TOKEN] [--fleet-token-file PATH] [--paseo-cgroup DIR] [--live-env NAME]... [--header-timeout-secs SECS] [--write-capacity N] [--reader-connections N] [--queue-wait-ms MS] [--lock-wait-ms MS]
   order-up-server restore --config FILE --from REPLICA_URL
   order-up-server reconcile-buzz CONFIG ROOT HANDOFF_ID
   order-up-server migrate <status|adopt-baseline|up|down> --database PATH [options]";
@@ -149,6 +150,7 @@ fn bundled_benchmarks() -> std::io::Result<tempfile::TempDir> {
 
 async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), String> {
     let mut listen = DEFAULT_LISTEN.to_string();
+    let mut repair_events = None;
     let mut job_events_listen: Option<SocketAddr> = None;
     let mut metrics_listen: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
@@ -190,6 +192,7 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => listen = value(&mut args, &arg)?,
+            "--repair-events" => repair_events = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--job-events-listen" => {
                 job_events_listen = Some(
                     value(&mut args, &arg)?
@@ -399,6 +402,13 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
             "--listen {listen}: use a loopback address and put the tunnel in front"
         ));
     }
+    let repair_listener = match repair_events {
+        Some(path) if controller_config.is_some() && read_write => {
+            Some(repair_intake::bind(&path).await?)
+        }
+        Some(_) => return Err("--repair-events requires a writable controller".into()),
+        None => None,
+    };
     let job_events_listener = match job_events_listen {
         Some(addr) if read_write => Some(
             tokio::net::TcpListener::bind(addr)
@@ -885,6 +895,17 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         signal_token.cancel();
     });
 
+    let repair_handle =
+        repair_listener
+            .zip(controller.clone())
+            .map(|((listener, intake), ctrl)| {
+                tokio::spawn(serve(
+                    listener,
+                    repair_intake::router(intake, ctrl),
+                    header_timeout,
+                    app_shutdown.clone(),
+                ))
+            });
     let controller_handle = match (controller, process_lock.as_ref().cloned()) {
         (Some(ctrl), Some(lock)) => {
             let token = app_shutdown.clone();
@@ -986,6 +1007,9 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
                 break;
             }
         }
+    }
+    if let Some(handle) = repair_handle {
+        let _ = join_by(handle, drain_deadline).await;
     }
     if let Some(handle) = job_events_handle {
         let _ = join_by(handle, drain_deadline).await;

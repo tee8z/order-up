@@ -21729,3 +21729,195 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
 
     close_writer(h.writer).await;
 }
+
+mod repair_event_tests {
+    use super::*;
+    use order_up_controller::controller::repair_events::{validate, Event, Outcome, Rules};
+    use order_up_core::repair_events::FailedCheck;
+
+    fn rules(cap: u8) -> Rules {
+        serde_json::from_value(json!({"demo":{
+            "repository":"example/demo","github_app_id":7,"max_per_hour":cap,
+            "checks":{"billing":"billing::test_rounding"},
+            "alerts":{"InvoiceFailed":"billing::test_invoice"}
+        }}))
+        .unwrap()
+    }
+
+    fn check(h: &TestHarness) -> FailedCheck {
+        FailedCheck {
+            repository: "example/demo".into(),
+            branch: "main".into(),
+            sha: git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+            app_id: 7,
+            check: "billing".into(),
+            run_id: 42,
+            delivery: uuid::Uuid::new_v4().to_string(),
+            completed_at: h.db.now().unix_timestamp(),
+        }
+    }
+
+    fn firing(h: &TestHarness) -> Event {
+        Event::Firing {
+            target: "demo".into(),
+            name: "InvoiceFailed".into(),
+            fingerprint: "1234567890abcdef".into(),
+            started: h.db.now().unix_timestamp() - 5,
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_event_races_retries_and_nightly_queue_only_once() {
+        let h = nightly_auto_fix_harness(true).await;
+        let cfg = rules(3);
+        validate(&cfg).unwrap();
+        let event = check(&h);
+        let submit = || {
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+        };
+        let (first, second) = tokio::join!(submit(), submit());
+        assert!(matches!(
+            (first.unwrap(), second.unwrap()),
+            (Outcome::Queued, Outcome::Duplicate) | (Outcome::Duplicate, Outcome::Queued)
+        ));
+        let mut retry = event.clone();
+        retry.delivery = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(retry.clone()))
+                .await
+                .unwrap(),
+            Outcome::Duplicate
+        );
+        retry.run_id += 1;
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(retry))
+                .await
+                .unwrap(),
+            Outcome::Skipped
+        );
+        h.controller
+            .run_nightly_sweep_now(CancellationToken::new())
+            .await
+            .unwrap();
+        let runs = nightly_fix_runs(&h).await;
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].instructions.contains("GitHub check"));
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn repair_event_only_enrolled_current_checks_and_exact_mappings() {
+        let h = nightly_auto_fix_harness(false).await;
+        let mut cfg = rules(2);
+        let mut event = check(&h);
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&Rules::new(), Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Ignored
+        );
+        event.app_id = 9;
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Ignored
+        );
+        event.app_id = 7;
+        event.branch = "topic".into();
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Ignored
+        );
+        event.branch = "main".into();
+        event.sha = "f".repeat(40);
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Stale
+        );
+        event.check = "unknown".into();
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event))
+                .await
+                .unwrap(),
+            Outcome::Unmapped
+        );
+        cfg.get_mut("demo")
+            .unwrap()
+            .checks
+            .insert("unsafe".into(), "run billing::test".into());
+        assert!(validate(&cfg).is_err());
+        assert!(nightly_fix_runs(&h).await.is_empty());
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn repair_event_private_firing_alert_respects_replays_and_shared_rate_limit() {
+        let h = nightly_auto_fix_harness(false).await;
+        let cfg = rules(1);
+        let started = h.db.now().unix_timestamp() - 10;
+        let alert = || Event::Firing {
+            target: "demo".into(),
+            name: "InvoiceFailed".into(),
+            fingerprint: "1234567890abcdef".into(),
+            started,
+        };
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, alert())
+                .await
+                .unwrap(),
+            Outcome::Queued
+        );
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, alert())
+                .await
+                .unwrap(),
+            Outcome::Duplicate
+        );
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(check(&h)))
+                .await
+                .unwrap(),
+            Outcome::Limited
+        );
+        let runs = nightly_fix_runs(&h).await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            order_up_core::lessons::regression_fix_inputs(runs[0].task_spec.as_deref())
+                .unwrap()
+                .test,
+            "billing::test_invoice"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn repair_event_known_flakes_do_not_queue() {
+        let h = nightly_auto_fix_harness(false).await;
+        seed_test_outcome(&h, "billing::test_invoice", "flaky").await;
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&rules(2), firing(&h))
+                .await
+                .unwrap(),
+            Outcome::Skipped
+        );
+        assert!(nightly_fix_runs(&h).await.is_empty());
+        close_writer(h.writer).await;
+    }
+}
