@@ -11376,7 +11376,7 @@ async fn idle_coder_ending_on_quota_banner_fails_over_instead_of_verifying() {
         row.summary
     );
     assert_eq!(row.attempt, 2, "expected failover to advance to attempt 2");
-    assert_eq!(h.db.retry_counts(&run_id).await.unwrap().setup, 1);
+    assert_eq!(h.db.retry_counts(&run_id).await.unwrap().setup, 0);
     let sess1 =
         h.db.coding_session(&run_id, 1)
             .await
