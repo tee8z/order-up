@@ -26,6 +26,7 @@ use tokio_stream::Stream;
 
 use crate::auth::{AuthError, CallerIdentity, FleetAuthenticator};
 use crate::config::{AuthPolicyConfig, SourceBinding};
+use crate::engine::verification::{VerificationCohort, VerificationCounts};
 use crate::engine::FleetEngine;
 use crate::mcp::{handle_mcp_request, JsonRpcRequest};
 use crate::warehouse::AnalyticsError;
@@ -348,6 +349,36 @@ impl FleetAppState {
             return Ok(self.0.auth.clone());
         };
         cache.current().await
+    }
+
+    /// Internal trainer read only. Refresh authentication and the independent
+    /// learning grant at both boundaries, including on a quiet replica.
+    pub async fn verification_counts_for(
+        &self,
+        token: &str,
+        kitchen: &str,
+        repo: &str,
+        cohort: &VerificationCohort<'_>,
+    ) -> anyhow::Result<Option<VerificationCounts>> {
+        let authorize = || async {
+            let auth = self.current_auth().await.ok()?;
+            let caller = auth.authenticate_token(token, self.0.engine.now()).ok()?;
+            let grant = auth.learning_grant(&caller.subject, kitchen, repo)?;
+            (grant.expires_at_unix > self.0.engine.now().unix_timestamp())
+                .then(|| (caller, grant.clone()))
+        };
+        let Some((caller, grant)) = authorize().await else {
+            return Ok(None);
+        };
+        let counts = self
+            .0
+            .engine
+            .verification_counts_for(&caller, &grant, cohort)
+            .await?;
+        if authorize().await != Some((caller, grant)) {
+            return Ok(None);
+        }
+        Ok(counts)
     }
 
     async fn authenticate_header_value(
@@ -850,6 +881,7 @@ mod tests {
         let mut target_repositories = BTreeMap::new();
         target_repositories.insert("main".to_owned(), "org/repo".to_owned());
         AuthPolicyConfig {
+            learning_grants: vec![],
             sources: vec![SourceBinding {
                 prefix: "alice".to_owned(),
                 kitchen_id: uuid::Uuid::new_v4().to_string(),

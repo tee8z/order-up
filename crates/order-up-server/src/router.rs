@@ -150,6 +150,7 @@ pub fn router(state: AppState) -> Router {
             post(api::record_browser_review_check),
         )
         .route("/api/v1/runs/{id}", get(api::run_detail))
+        .route("/api/v1/runs/{id}/coder-shadow", get(api::coder_shadow))
         .route("/api/v1/runs/{id}/trace", get(api::execution_trace))
         .route("/api/v1/runs/{id}/checkpoints", get(api::run_checkpoints))
         .route("/api/v1/runs/{id}/shares", post(api::post_run_share))

@@ -1741,6 +1741,7 @@ async fn replayable_harness_events_checkpoints_and_stage_receipts_round_trip() {
         outcome: "pass".to_owned(),
         duration_ms: Some(1250),
         attempt: 1,
+        execution_id: None,
         recorded_at: None,
     })
     .await

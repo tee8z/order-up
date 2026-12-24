@@ -1179,3 +1179,81 @@ async fn api_write_token_enforced_uniformly_on_all_html_form_post_routes() {
 
     close_writer(writer).await;
 }
+
+#[tokio::test]
+async fn coder_shadow_requires_local_owner_and_returns_only_the_policy_check() {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::ConnectOptions;
+    let (tmp, mut state, _db, writer, _) = setup_writable_app(Some("owner")).await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO runs(id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated)
+        VALUES ('r',1,'secret','secret','secret','fp','coding','now','now');
+        INSERT INTO coding_sessions(run_id,attempt,session,base,bundle,provider,model,preferences,deadline)
+        VALUES ('r',1,'secret-session','base','secret','secret-provider','model-a','{"revision":1,"coder":null}',0);
+        INSERT INTO rounds(run_id,attempt,round,kind,outcome,detail)
+        VALUES ('r',1,1,'coder_assignment','assigned','{
+          "assignment_version":1,"role":"implement","session":"secret-session",
+          "coder":{"provider":"secret-provider","model":"model-a"},
+          "routing":{"version":1,"preferences_revision":1,"reason":"priority","selected_index":0,
+              "candidates":[{"adapter":"codex","model":"model-a"},{"adapter":"claude","model":"model-b"}],
+              "shadow":{"model":"first_full_failure_beta_v1","status":"ranked","recommended_index":1,
+                  "secret":"secret","scores":[{"observations":18,"failure_probability":0.9,"extra":"secret"},
+                  {"observations":18,"failure_probability":0.1}]}}}');
+    "#).execute(&mut conn).await.unwrap();
+    let app = router(state.clone());
+    let request = |host: &str| {
+        Request::builder()
+            .uri("/api/v1/runs/r/coder-shadow")
+            .header(header::HOST, host)
+            .header(LOCAL_API_HEADER, "1")
+    };
+    let owner = || request("localhost").header(LOCAL_API_TOKEN_HEADER, "owner");
+    for denied in [
+        request("localhost"),
+        request("localhost").header(LOCAL_API_TOKEN_HEADER, "wrong"),
+        request("order-up.lab.example").header(LOCAL_API_TOKEN_HEADER, "owner"),
+        owner().header(header::AUTHORIZATION, "Bearer observer"),
+        owner().header(header::ORIGIN, "https://unrelated.example"),
+        Request::builder()
+            .method(Method::HEAD)
+            .uri("/api/v1/runs/r/coder-shadow")
+            .header(header::HOST, "localhost")
+            .header(LOCAL_API_TOKEN_HEADER, "owner"),
+    ] {
+        let (status, _, _) = send(&app, denied.body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    state.make_mut().api_write_token = None;
+    assert_eq!(
+        send(&router(state), owner().body(Body::empty()).unwrap())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, headers, body) = send(&app, owner().body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        json!({
+            "model":"first_full_failure_beta_v1","status":"ranked","recommended_index":1,
+            "selected_index":0,"expected_index":0,"selection_matches_policy":true,
+            "selected_score":{"observations":18,"failure_probability":0.9}
+        })
+    );
+    sqlx::query("UPDATE coding_sessions SET session='different'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app, owner().body(Body::empty()).unwrap()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    close_writer(writer).await;
+}

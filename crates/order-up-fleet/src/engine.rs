@@ -32,6 +32,8 @@ use crate::storage::LtxObjectStore;
 use crate::timeline;
 use crate::warehouse::{AnalyticsError, FleetWarehouse, SourceAccess};
 
+pub mod verification;
+
 /// Lock-free Prometheus telemetry for `GET /metrics`.
 #[derive(Debug, Default)]
 pub struct FleetMetrics {

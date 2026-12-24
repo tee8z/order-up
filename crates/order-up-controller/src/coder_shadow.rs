@@ -71,22 +71,19 @@ pub(crate) async fn record_execution(
     stage_hash: &str,
     started: String,
     outcome: &str,
+    execution_id: uuid::Uuid,
 ) {
     if run.attempt != 1 || disabled() {
         return;
     }
-    let write = db.record_round(order_up_db::RecordRoundRequest {
-        run_id: run.id.clone(),
-        attempt: run.attempt,
-        round: 1,
-        kind: "coder_verification".into(),
-        head: Some(head.into()),
+    let write = db.record_coder_verification(
+        run.id.clone(),
+        head.into(),
+        stage_hash.into(),
         started,
-        finished: Some(order_up_core::format_utc_seconds(db.now())),
-        outcome: Some(outcome.into()),
-        detail: Some(stage_hash.into()),
-        reviewer_provider: None,
-    });
+        outcome.into(),
+        execution_id.to_string(),
+    );
     // The writer may finish a queued marker later. Never make verification
     // wait indefinitely for advisory data or retry an ambiguous write.
     let _ = tokio::time::timeout(IO_TIMEOUT, write).await;

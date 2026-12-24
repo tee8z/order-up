@@ -15,6 +15,23 @@ tokio::task_local! {
     pub static STALL_CODER_HISTORY: ();
 }
 
+/// Check the controller's persisted marker/receipt pair in pipeline fixtures.
+#[cfg(feature = "test-support")]
+pub async fn has_execution_receipt(pool: &SqlitePool, marker_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM rounds m JOIN verifier_stage_receipts s
+              ON s.run_id = m.run_id AND s.attempt = m.attempt AND s.head = m.head
+             AND s.outcome = m.outcome AND s.stage_hash = m.detail AND s.execution_id = m.execution_id
+            WHERE m.id = ? AND m.kind = 'coder_verification' AND length(m.execution_id) = 36
+              AND s.phase = 'verification'
+        )",
+    )
+    .bind(marker_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Count at most one fresh full verification per prior implementation run.
 /// Start with a bounded rowid walk, then use indexed per-attempt lookups.
 /// Stage receipts can be replaced on a later execution. Require a receipt in

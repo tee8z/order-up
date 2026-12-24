@@ -191,6 +191,34 @@ Fleet [selects fields](../crates/order-up-fleet/src/replica.rs) for reporting an
 The underlying replication files and SQLite caches can still contain sensitive data.
 Restrict access to the store, work directory and token files. Keep them outside version control.
 
+### First verification evidence
+
+Fleet can compute a private training count on demand. There is no network
+endpoint, routing change or distribution to kitchens. Existing policies grant
+no learning access. The in-process reader checks the current token's developer
+and repository permissions and requires exactly one matching entry in
+`learning_grants`. Each entry binds `subject`, `organization` (repository owner),
+`developer`, `kitchen_id`, `repository`, `expires_at_unix` and an explicit
+`withdrawn_runs` list. It checks the policy again before returning counts.
+Keep withdrawals in the operator policy so a restored replica cannot undo them.
+
+Only a healthy, verified replica contributes. Each read replaces the counts for
+one kitchen, target, profile, verification manifest, task category, adapter and
+model over the last 30 days. One first-attempt session contributes at most once.
+Fleet requires a matching assignment, the first full round, its execution marker
+and a matching stage receipt. The marker and receipt must share an execution ID.
+The receipt must match the verified tree and manifest. Failures must also match
+the failed stage. Older records without execution IDs supply no samples.
+Replays, cancellations, withdrawals and unresolved
+hosted models are excluded. SQLite compares assignment fields internally.
+Predictions never supply labels or determine inclusion. Raw round detail and
+training counts stay out of dashboards, streams, MCP and Parquet.
+
+Treat unavailable evidence separately from zero observations. The reader has
+no durable training cursor or publication policy. Sharing estimates requires
+aggregation, privacy thresholds, protection against differencing, and authenticated
+versioned updates for both established and new kitchens.
+
 ## Check the connection
 
 Run `curl -fsS http://127.0.0.1:8742/ready` on the Fleet host. Expect `ok` when the service is listening.
