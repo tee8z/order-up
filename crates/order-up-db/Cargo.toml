@@ -15,6 +15,8 @@ test-support = ["sole-writer/test-support"]
 [dependencies]
 anyhow.workspace = true
 hex.workspace = true
+# Same version sqlx-sqlite links. Used only to sandbox history_sql snapshots.
+libsqlite3-sys = { version = "0.40", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 order-up-core = { path = "../order-up-core" }
