@@ -7,12 +7,14 @@ use anyhow::{ensure, Result};
 use order_up_core::format_utc_seconds;
 use sha2::{Digest, Sha256};
 use sole_writer::ReadOnlyDatabase;
-use sqlx::SqliteConnection;
+use sqlx::{sqlite::SqliteArguments, sqlite::SqliteRow, FromRow, Sqlite, SqliteConnection};
 use time::{Duration, OffsetDateTime};
 
 use super::FleetEngine;
 use crate::auth::CallerIdentity;
 use crate::replica::{table_columns, verify_identity};
+
+pub mod evaluation;
 
 /// Exact matching only. Neither task text nor provider/account labels are keys.
 pub struct VerificationCohort<'a> {
@@ -176,6 +178,29 @@ impl FleetEngine {
         cohort: &VerificationCohort<'_>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<Window>> {
+        self.read_verified(
+            caller,
+            grant,
+            cohort,
+            deadline,
+            async |conn, allowed, now| {
+                let membership = grant.delivery.as_ref().map(|_| grant.kitchen_id.as_str());
+                read_counts(conn, allowed, cohort, now, membership).await
+            },
+        )
+        .await
+    }
+
+    // Both consumers use the same identity, allowlist, schema and snapshot
+    // fences. Only the explicit evaluation read inspects forecast fields.
+    async fn read_verified<T>(
+        &self,
+        caller: &CallerIdentity,
+        grant: &LearningGrant,
+        cohort: &VerificationCohort<'_>,
+        deadline: Option<std::time::Instant>,
+        read: impl std::ops::AsyncFnOnce(&mut SqliteConnection, &[&String], OffsetDateTime) -> Result<T>,
+    ) -> Result<Option<T>> {
         let Some(source) = self.learning_source(caller, grant, cohort) else {
             return Ok(None);
         };
@@ -212,8 +237,11 @@ impl FleetEngine {
             })
             .map(|r| &r.id)
             .collect();
-        let membership = grant.delivery.as_ref().map(|_| source.kitchen_id.as_str());
-        let counts = read_counts(&mut conn, &allowed, cohort, self.now(), membership).await;
+        let result = if has_evidence_schema(&mut conn).await? {
+            read(&mut conn, &allowed, self.now()).await.map(Some)
+        } else {
+            Ok(None)
+        };
         drop(conn);
         ro.close().await;
         let current = self.replicas_snapshot();
@@ -226,7 +254,7 @@ impl FleetEngine {
         {
             return Ok(None);
         }
-        counts
+        result
     }
 }
 
@@ -239,13 +267,7 @@ async fn limit_scan(conn: &mut SqliteConnection, deadline: std::time::Instant) -
     Ok(())
 }
 
-async fn read_counts(
-    conn: &mut SqliteConnection,
-    allowed: &[&String],
-    cohort: &VerificationCohort<'_>,
-    now: OffsetDateTime,
-    membership: Option<&str>,
-) -> Result<Option<Window>> {
+async fn has_evidence_schema(conn: &mut SqliteConnection) -> Result<bool> {
     for (table, required) in [
         ("runs", "id profile_hash target_id cancel stage"),
         (
@@ -264,11 +286,19 @@ async fn read_counts(
             .split_whitespace()
             .any(|name| !columns.contains(name))
         {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    type DailyRow = (Option<i64>, i64, i64, i64, String);
-    let rows: Vec<DailyRow> = sqlx::query_as(include_str!("verification.sql"))
+    Ok(true)
+}
+
+fn executions<'a, T: for<'r> FromRow<'r, SqliteRow>>(
+    sql: &'static str,
+    allowed: &[&String],
+    cohort: &VerificationCohort<'a>,
+    now: OffsetDateTime,
+) -> Result<sqlx::query::QueryAs<'a, Sqlite, T, SqliteArguments>> {
+    Ok(sqlx::query_as(sql)
         .bind(serde_json::to_string(allowed)?)
         .bind(cohort.target)
         .bind(cohort.profile_hash)
@@ -277,7 +307,22 @@ async fn read_counts(
         .bind(cohort.adapter)
         .bind(cohort.model)
         .bind(format_utc_seconds(now - Duration::days(30)))
-        .bind(format_utc_seconds(now))
+        .bind(format_utc_seconds(now)))
+}
+
+async fn read_counts(
+    conn: &mut SqliteConnection,
+    allowed: &[&String],
+    cohort: &VerificationCohort<'_>,
+    now: OffsetDateTime,
+    membership: Option<&str>,
+) -> Result<Window> {
+    type DailyRow = (Option<i64>, i64, i64, i64, String);
+    const SQL: &str = concat!(
+        include_str!("verification.sql"),
+        include_str!("verification_counts.sql")
+    );
+    let rows: Vec<DailyRow> = executions(SQL, allowed, cohort, now)?
         .bind(membership.is_some())
         .fetch_all(conn)
         .await?;
@@ -304,7 +349,7 @@ async fn read_counts(
             }
         }
     }
-    Ok(Some(window))
+    Ok(window)
 }
 
 #[cfg(test)]

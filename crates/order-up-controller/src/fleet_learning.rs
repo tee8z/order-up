@@ -143,7 +143,7 @@ impl Comparison {
         }
         Some(json!({
             "version": 1, "calibration": "unvalidated",
-            "fleet_version": snapshot.version, "age_seconds": age,
+            "fleet_version": snapshot.version, "scored_at": now, "age_seconds": age,
             "window_end": snapshot.window_end, "scores": scores,
         }))
     }
