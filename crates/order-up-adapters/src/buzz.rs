@@ -1333,6 +1333,14 @@ pub fn parse_send_event_id(raw: &str) -> AdapterResult<String> {
     Ok(event_id.to_owned())
 }
 
+fn mention_error(error: AdapterError) -> AdapterError {
+    if error.is_refused() {
+        error
+    } else {
+        AdapterError::MentionUncertain(Box::new(error))
+    }
+}
+
 /// Parse normalized events array from `buzz --format json messages thread` stdout.
 pub fn parse_thread_events(raw: &str) -> AdapterResult<Vec<BuzzEvent>> {
     let trimmed = raw.trim();
@@ -2092,7 +2100,7 @@ impl Paseo for BuzzRelayClient {
                 &prompt,
             )
             .await
-            .map_err(|err| AdapterError::MentionUncertain(Box::new(err)))?;
+            .map_err(mention_error)?;
             thread_root
         } else {
             let event_id = self
@@ -2103,7 +2111,7 @@ impl Paseo for BuzzRelayClient {
                     &prompt,
                 )
                 .await
-                .map_err(|err| AdapterError::MentionUncertain(Box::new(err)))?;
+                .map_err(mention_error)?;
             resume_root.map(ToOwned::to_owned).unwrap_or(event_id)
         };
         self.save_binding(BuzzThreadBinding {
@@ -2318,7 +2326,14 @@ mod tests {
         assert_eq!(parse_send_event_id(&ok).unwrap(), id);
 
         let rejected = format!(r#"{{"event_id":"{id}","accepted":false,"message":"denied"}}"#);
-        assert!(parse_send_event_id(&rejected).is_err());
+        assert!(parse_send_event_id(&rejected)
+            .map_err(mention_error)
+            .unwrap_err()
+            .is_refused());
+        assert!(matches!(
+            parse_send_event_id("{}").map_err(mention_error),
+            Err(AdapterError::MentionUncertain(_))
+        ));
     }
 
     struct StubBuzzRunner {
@@ -2645,37 +2660,45 @@ mod tests {
                 "7".repeat(64)
             ),
         ]));
-        let client = BuzzRelayClient::new(runner.clone(), cfg).unwrap();
 
         // 1. Matching agent + channel replies inside existing thread (`--reply-to`).
         let s1 = Uuid::new_v4();
-        client
-            .launch_coder(&LaunchCoderRequest {
-                run_id: Uuid::new_v4(),
-                attempt: 2,
-                session: s1,
-                provider: "codex-sandbox".to_owned(),
-                model: "gpt-5.4".to_owned(),
-                mode: "workspace-write".to_owned(),
-                cwd: tmp.path().to_path_buf(),
-                prompt: "Resume work".to_owned(),
-                title: "DEMO-2".to_owned(),
-                identifier: Some("DEMO-2".to_owned()),
-                project_name: None,
-                task_title: None,
-                kitchen_id: None,
-                repository: None,
-                target_id: None,
-                extra_env: Vec::new(),
-                resume: Some(crate::paseo::CoderResumeTarget {
-                    buzz_channel_id: channel_id.clone(),
-                    buzz_thread_root: prior_root.clone(),
-                    buzz_agent_pubkey: agent_pk.clone(),
-                }),
-                workspace_id: None,
-            })
-            .await
-            .unwrap();
+        let request = &LaunchCoderRequest {
+            run_id: Uuid::new_v4(),
+            attempt: 2,
+            session: s1,
+            provider: "codex-sandbox".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            mode: "workspace-write".to_owned(),
+            cwd: tmp.path().to_path_buf(),
+            prompt: "Resume work".to_owned(),
+            title: "DEMO-2".to_owned(),
+            identifier: Some("DEMO-2".to_owned()),
+            project_name: None,
+            task_title: None,
+            kitchen_id: None,
+            repository: None,
+            target_id: None,
+            extra_env: Vec::new(),
+            resume: Some(crate::paseo::CoderResumeTarget {
+                buzz_channel_id: channel_id.clone(),
+                buzz_thread_root: prior_root.clone(),
+                buzz_agent_pubkey: agent_pk.clone(),
+            }),
+            workspace_id: None,
+        };
+        // An accepted mention followed by an unwritable binding is ambiguous.
+        let mut broken = cfg.clone();
+        broken.state_file = tmp.path().to_owned();
+        let accepted = format!(r#"{{"event_id":"{}","accepted":true}}"#, "a".repeat(64));
+        let unbound =
+            BuzzRelayClient::new(Arc::new(StubBuzzRunner::new(vec![accepted])), broken).unwrap();
+        assert!(matches!(
+            unbound.launch_coder(request).await,
+            Err(AdapterError::MentionUncertain(_))
+        ));
+        let client = BuzzRelayClient::new(runner.clone(), cfg).unwrap();
+        client.launch_coder(request).await.unwrap();
 
         // 2. Mismatched pubkey fails closed and starts a fresh thread (no `--reply-to`).
         let s2 = Uuid::new_v4();

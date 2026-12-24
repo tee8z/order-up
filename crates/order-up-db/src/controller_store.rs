@@ -1081,10 +1081,14 @@ impl ControllerStore {
                 req.notice.as_deref(),
                 Some("setup_failed" | "subscription_busy")
             )
+            && !has_coder_tools(&mut *conn, &run.id, run.attempt).await?
         {
-            sqlx::query("UPDATE runs SET agent_id=NULL WHERE id=? AND attempt=? AND NOT EXISTS
-                (SELECT 1 FROM attempt_events WHERE run_id=runs.id AND attempt=runs.attempt AND kind IN ('tool_call','tool_result'))")
-                .bind(&run.id).bind(run.attempt).execute(&mut *conn).await.map_err(db_err)?;
+            sqlx::query("UPDATE runs SET agent_id=NULL WHERE id=? AND attempt=?")
+                .bind(&run.id)
+                .bind(run.attempt)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
         }
         if run.stage == "coding" && TERMINAL_STAGES.contains(&req.stage.as_str()) {
             sqlx::query(
@@ -6136,4 +6140,20 @@ pub(crate) async fn retry_budgets(
             .map(|(id, setup, revisions)| (id, RetryCounts { setup, revisions }))
             .collect(),
     })
+}
+
+pub(crate) async fn has_coder_tools(
+    conn: &mut SqliteConnection,
+    id: &str,
+    attempt: i64,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM attempt_events
+        WHERE run_id=? AND attempt=? AND kind IN ('tool_call','tool_result'))",
+    )
+    .bind(id)
+    .bind(attempt)
+    .fetch_one(conn)
+    .await
+    .map_err(db_err)
 }

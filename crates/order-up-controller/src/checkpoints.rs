@@ -2304,7 +2304,7 @@ mod tests {
         // 4. Bounded auto-recovery allows 1st recovery and refuses 2nd once cap reached.
         let ok1 = db
             .queue_auto_recovery(order_up_db::QueueAutoRecoveryRequest {
-                setup_limit: None,
+                setup_limit: Some(3),
                 run_id: run_id.clone(),
                 from_attempt: 1,
                 max_attempts: 3,
@@ -2328,7 +2328,7 @@ mod tests {
         .unwrap();
         let ok2 = db
             .queue_auto_recovery(order_up_db::QueueAutoRecoveryRequest {
-                setup_limit: None,
+                setup_limit: Some(3),
                 run_id: run_id.clone(),
                 from_attempt: 2,
                 max_attempts: 3,

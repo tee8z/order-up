@@ -783,7 +783,7 @@ pub async fn queue_auto_recovery(
         return Ok(false);
     }
     let row = sqlx::query(
-        "SELECT stage, attempt, cancel, feedback_parent, stage_id
+        "SELECT stage, attempt, cancel, feedback_parent, stage_id, head
          FROM runs
          WHERE id = ?",
     )
@@ -799,6 +799,9 @@ pub async fn queue_auto_recovery(
     let cancel: i64 = row.get("cancel");
     let feedback_parent: Option<String> = row.get("feedback_parent");
     let stage_id: String = row.get("stage_id");
+    let setup = req.setup_limit.is_some()
+        && row.get::<Option<String>, _>("head").is_none()
+        && !crate::controller_store::has_coder_tools(&mut *conn, &req.run_id, attempt).await?;
     let counts = crate::controller_store::retry_counts(&mut *conn, &req.run_id).await?;
     if stage != "coding"
         || attempt != req.from_attempt
@@ -807,7 +810,7 @@ pub async fn queue_auto_recovery(
         || !stage_id.is_empty()
         || !counts.allows(
             attempt,
-            req.setup_limit.is_some(),
+            setup,
             req.max_attempts,
             req.setup_limit.unwrap_or_default(),
         )
@@ -829,17 +832,32 @@ pub async fn queue_auto_recovery(
     let stamp = format_utc_seconds(now);
     sqlx::query(
         "INSERT INTO rounds (run_id, attempt, round, kind, head, started, finished, outcome, detail, reviewer_provider)
-         VALUES (?, ?, 1, ?, NULL, ?, ?, 'queued', ?, NULL)",
+         VALUES (?, ?, 1, 'auto_recovery', NULL, ?, ?, 'queued', ?, NULL)",
     )
     .bind(&req.run_id)
     .bind(req.from_attempt)
-    .bind(if req.setup_limit.is_some() { "setup_retry" } else { "auto_recovery" })
     .bind(&stamp)
     .bind(&stamp)
     .bind(&req.detail_json)
     .execute(&mut *conn)
     .await
     .map_err(db_err)?;
+
+    // Failover spends one automatic recovery even when no coding took place.
+    if setup {
+        sqlx::query(
+            "INSERT INTO rounds (run_id,attempt,round,kind,started,finished,outcome)
+                     VALUES (?, ?, ?, 'setup_retry', ?, ?, 'queued')",
+        )
+        .bind(&req.run_id)
+        .bind(attempt)
+        .bind(counts.setup + 1)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    }
 
     let updated = sqlx::query(
         "UPDATE runs

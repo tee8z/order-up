@@ -11157,6 +11157,42 @@ async fn explicit_coding_session_cap_still_limits_concurrent_coders() {
 }
 
 #[tokio::test]
+async fn busy_after_tool_use_cannot_bypass_coding_limit() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.limits.max_attempts = 1;
+        },
+    )
+    .await;
+    *h.paseo.coder_status_override.lock().unwrap() = Some("subscription_busy".into());
+    *h.paseo.agent_log_items.lock().unwrap() =
+        vec![json!({"type":"tool_call","name":"edit","status":"completed"})];
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    for _ in 0..2 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    assert_eq!(row.stage, "needs_you");
+    assert!(!row.is_setup_attempt());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn subscription_busy_fails_over_to_alternate_provider_and_escalates_when_none_left() {
     // 1. With an alternate coding provider available (`codex` + `claude`), `subscription_busy`
     //    places the busy provider on a short cooldown and automatically retries on the alternate.
@@ -11204,6 +11240,7 @@ async fn subscription_busy_fails_over_to_alternate_provider_and_escalates_when_n
         row.summary
     );
     assert_eq!(row.attempt, 2, "expected failover to advance to attempt 2");
+    assert_eq!(h.db.retry_counts(&run_id).await.unwrap().setup, 1);
 
     let sess1 =
         h.db.coding_session(&run_id, 1)
@@ -11339,6 +11376,7 @@ async fn idle_coder_ending_on_quota_banner_fails_over_instead_of_verifying() {
         row.summary
     );
     assert_eq!(row.attempt, 2, "expected failover to advance to attempt 2");
+    assert_eq!(h.db.retry_counts(&run_id).await.unwrap().setup, 1);
     let sess1 =
         h.db.coding_session(&run_id, 1)
             .await
