@@ -143,9 +143,10 @@ async fn run() -> Result<()> {
 
     let shutdown = CancellationToken::new();
     let watcher_shutdown = shutdown.clone();
-    let watcher_engine = engine.clone();
+    let state = FleetAppState::new(engine, auth).with_policy_file(auth_path, auth_policy.sources);
+    let watcher = state.clone();
     let watcher_handle = tokio::spawn(async move {
-        watcher_engine.run_watcher(watcher_shutdown).await;
+        watcher.run_watcher(watcher_shutdown).await;
     });
 
     let signal_shutdown = shutdown.clone();
@@ -159,8 +160,7 @@ async fn run() -> Result<()> {
         .with_context(|| format!("cannot bind {addr}"))?;
     eprintln!("order-up-fleet: serving http://{addr}/");
 
-    let app =
-        router(FleetAppState::new(engine, auth).with_policy_file(auth_path, auth_policy.sources));
+    let app = router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown.cancelled().await;

@@ -35,6 +35,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true

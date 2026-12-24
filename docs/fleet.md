@@ -214,10 +214,36 @@ hosted models are excluded. SQLite compares assignment fields internally.
 Predictions never supply labels or determine inclusion. Raw round detail and
 training counts stay out of dashboards, streams, MCP and Parquet.
 
-Treat unavailable evidence separately from zero observations. The reader has
-no durable training cursor or publication policy. Sharing estimates requires
-aggregation, privacy thresholds, protection against differencing, and authenticated
-versioned updates for both established and new kitchens.
+### Refresh private organization counts
+
+To opt into periodic refresh, set `cohorts` on each participating learning grant.
+Each item must specify the exact `target`, `profile_hash`, `stage_hash`,
+`task_kind`, `adapter` and `model`. Omit the list or empty it to stop refresh.
+Use one uniquely identified static policy subject with access to each participating
+developer and repository. Fleet cannot infer JWT claims during a background poll.
+Duplicate subjects and conflicting grants disable the affected contributions.
+
+The existing Fleet poll refreshes changed sources and rechecks grants, replica
+health and the 30-day window even when no events arrive. Late receipts,
+corrections and withdrawals replace the affected counts. Use the same subject,
+repository and cohort across kitchens. The internal organization total excludes
+the receiving kitchen, including when that kitchen has substantial history.
+A newly enrolled kitchen with a healthy replica can use the same calculation.
+Unavailable evidence differs from a confirmed count of zero.
+
+Keep `learning-cursors-v1.json` in the private Fleet work directory across restarts.
+It stores hashed kitchen keys, transaction positions and chain fingerprints.
+Leave `learning-cursors-v1.lock` in place. Fleet holds this lock while it caches
+cursors or completes a write. A replacement engine skips learning until it can
+acquire the lock and reread the cursor file on a subsequent poll.
+
+Fleet rebuilds counts in memory from authorized replicas. An older transaction
+or a changed chain at the same position cannot contribute. After replacing
+storage objects, a newer verified transaction may be required. Restore a damaged
+cursor file from a trusted backup before resuming learning.
+
+There is no publication endpoint. Sharing estimates still requires privacy
+thresholds, protection against differencing and authenticated versioned updates.
 
 ## Check the connection
 

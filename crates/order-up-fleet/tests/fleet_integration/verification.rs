@@ -1,5 +1,5 @@
 use super::*;
-use order_up_fleet::config::LearningGrant;
+use order_up_fleet::config::{LearningCohort, LearningGrant};
 use order_up_fleet::engine::verification::{VerificationCohort, VerificationCounts};
 
 async fn snapshot(root: &Path, dev: &str) -> Vec<u8> {
@@ -53,6 +53,8 @@ async fn snapshot(root: &Path, dev: &str) -> Vec<u8> {
     UPDATE rounds AS m SET execution_id=(
         SELECT s.execution_id FROM verifier_stage_receipts s WHERE s.run_id=m.run_id LIMIT 1
     ) WHERE m.kind='coder_verification';
+    UPDATE rounds SET execution_id='99999999-9999-4999-8999-999999999999'
+      WHERE kind='coder_verification' AND run_id='missing';
     -- Retain the first marker and timestamps. Exercise independent failures of
     -- tree, failed stage and execution identity, including a same-tree rewrite.
     UPDATE verifier_stage_receipts SET tree='other' WHERE run_id='fail-wrong-tree';
@@ -137,6 +139,7 @@ async fn verification_counts_require_current_grants_and_confirmed_first_executio
         repository: "org/alpha".into(),
         expires_at_unix: now.unix_timestamp() + 3600,
         withdrawn_runs: BTreeSet::new(),
+        cohorts: BTreeSet::new(),
     };
     policy.learning_grants = vec![
         grant.clone(),
@@ -274,4 +277,331 @@ async fn verification_counts_require_current_grants_and_confirmed_first_executio
     );
     engine.sync_once().await.unwrap();
     assert_eq!(counts().await, None);
+}
+
+fn enrolled() -> LearningCohort {
+    let c = cohort();
+    LearningCohort {
+        target: c.target.into(),
+        profile_hash: c.profile_hash.into(),
+        stage_hash: c.stage_hash.into(),
+        task_kind: c.task_kind.into(),
+        adapter: c.adapter.into(),
+        model: c.model.into(),
+    }
+}
+
+fn enrolled_policy() -> AuthPolicyConfig {
+    let mut policy = policy(vec![source("alice"), source("bob")]);
+    policy.learning_grants = policy
+        .sources
+        .iter()
+        .map(|s| LearningGrant {
+            subject: policy.tokens[0].subject.clone(),
+            organization: "org".into(),
+            developer: s.dev_id.clone(),
+            kitchen_id: s.kitchen_id.clone(),
+            repository: "org/alpha".into(),
+            expires_at_unix: datetime!(2027-03-01 00:00 UTC).unix_timestamp(),
+            withdrawn_runs: BTreeSet::new(),
+            cohorts: BTreeSet::from([enrolled()]),
+        })
+        .collect();
+    policy
+}
+
+fn set_policy(root: &Path, policy: &AuthPolicyConfig) {
+    fs::write(root.join("next.json"), serde_json::to_vec(policy).unwrap()).unwrap();
+    fs::rename(root.join("next.json"), root.join("policy.json")).unwrap();
+}
+
+async fn learning_state(
+    root: &Path,
+    now: time::OffsetDateTime,
+) -> (Arc<FleetEngine>, FleetAppState) {
+    let policy = enrolled_policy();
+    let mut cfg = EngineConfig::new(root.join("work"));
+    cfg.sources = SourceRegistry::new(&policy.sources).unwrap();
+    let engine =
+        FleetEngine::with_fixed_now(Arc::new(LocalLtxStore::new(root.join("store"))), cfg, now);
+    let state = FleetAppState::new(
+        engine.clone(),
+        FleetAuthenticator::from_policy(&policy).unwrap(),
+    )
+    .with_policy_file(root.join("policy.json"), policy.sources);
+    engine.sync_once().await.unwrap();
+    (engine, state)
+}
+
+async fn setup_learning(root: &Path) {
+    set_policy(root, &enrolled_policy());
+    for name in ["alice", "bob"] {
+        let image = snapshot(root, name).await;
+        write_ltx_file(
+            &root.join("store"),
+            name,
+            1,
+            &encode_sqlite_snapshot_as_ltx(&image, 1000).unwrap(),
+        );
+    }
+}
+
+async fn amend(root: &Path, name: &str, tip: u64, query: &'static str) {
+    let db = root.join(format!("{name}.db"));
+    let before = fs::read(&db).unwrap();
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&db)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql(query).execute(&mut conn).await.unwrap();
+    drop(conn);
+    let after = fs::read(db).unwrap();
+    write_ltx_file(
+        &root.join("store"),
+        name,
+        tip,
+        &encode_sqlite_delta_as_ltx(&before, &after, tip, 2000).unwrap(),
+    );
+}
+
+async fn prior(state: &FleetAppState, recipient: &str) -> Option<(u64, u64)> {
+    state
+        .organization_counts_for(
+            "tok-alpha",
+            &source(recipient).kitchen_id,
+            "org/alpha",
+            &enrolled(),
+        )
+        .await
+        .map(|c| (c.observations, c.failures))
+}
+
+#[tokio::test]
+async fn organization_replaces_each_source_and_excludes_the_recipient() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup_learning(root).await;
+    let now = datetime!(2026-12-21 00:00 UTC);
+    let (engine, state) = learning_state(root, now).await;
+    assert_eq!(prior(&state, "alice").await, None);
+    for _ in 0..2 {
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(prior(&state, "alice").await, Some((2, 1)));
+        assert_eq!(prior(&state, "bob").await, Some((2, 1)));
+    }
+    // A correction on A must change B, with A's own prior untouched.
+    amend(root, "alice", 2, "UPDATE runs SET cancel=1 WHERE id='fail'").await;
+    engine.sync_once().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, None);
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, Some((1, 0)));
+    assert_eq!(prior(&state, "alice").await, Some((2, 1)));
+
+    // B's delayed receipt belongs to an earlier round in the same time window.
+    amend(
+        root,
+        "bob",
+        2,
+        "INSERT INTO verifier_stage_receipts
+        SELECT run_id,1,head,'t',detail,'verification',outcome,finished,'unit',execution_id
+        FROM rounds WHERE kind='coder_verification' AND run_id='missing'",
+    )
+    .await;
+    engine.sync_once().await.unwrap();
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "alice").await, Some((3, 1)));
+    assert_eq!(prior(&state, "bob").await, Some((1, 0)));
+    amend(root, "alice", 3, "UPDATE runs SET cancel=0 WHERE id='fail'").await;
+    engine.sync_once().await.unwrap();
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, Some((2, 1)));
+
+    let path = root.join("work/learning-cursors-v1.json");
+    let cursor = fs::read_to_string(&path).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions())
+            & 0o077,
+        0
+    );
+    for forbidden in [
+        "tok-alpha",
+        "org/alpha",
+        "alice",
+        "observations",
+        "PRIVATE",
+        &source("alice").kitchen_id,
+    ] {
+        assert!(!cursor.contains(forbidden));
+    }
+    drop((engine, state));
+    let (engine, state) = learning_state(root, now).await;
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "alice").await, Some((3, 1)));
+    assert_eq!(prior(&state, "bob").await, Some((2, 1)));
+    drop((engine, state));
+
+    // Restart with an older but otherwise healthy chain. Recover only after
+    // the missing transaction reappears. Preserve the other kitchen's cursor.
+    let path = root.join("store/alice/ltx/0000");
+    let tip = path.join("0000000000000003-0000000000000003.ltx");
+    fs::rename(&tip, root.join("late")).unwrap();
+    let (engine, state) = learning_state(root, now).await;
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, None);
+    fs::copy(root.join("late"), &tip).unwrap();
+    // Replacing an object changes its version. A fresh tip is required.
+    engine.sync_once().await.unwrap();
+    state.reconcile_learning().await.unwrap();
+    #[cfg(unix)]
+    assert_eq!(prior(&state, "bob").await, None);
+    amend(root, "alice", 4, "UPDATE runs SET cancel=1 WHERE id='pass'").await;
+    engine.sync_once().await.unwrap();
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, Some((1, 1)));
+}
+
+#[tokio::test]
+async fn quiet_grants_withdrawal_expiry_and_unrelated_callers_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup_learning(root).await;
+    let now = datetime!(2026-12-21 00:00 UTC);
+    let (_engine, state) = learning_state(root, now).await;
+    let mut policy = enrolled_policy();
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, Some((2, 1)));
+    assert_eq!(prior(&state, "carol").await, None);
+    for (token, repo) in [
+        ("tok-empty", "org/alpha"),
+        ("tok-alpha", "other/alpha"),
+        ("unknown", "org/alpha"),
+    ] {
+        assert!(state
+            .organization_counts_for(token, &source("bob").kitchen_id, repo, &enrolled())
+            .await
+            .is_none());
+    }
+    policy.learning_grants[0]
+        .withdrawn_runs
+        .insert("fail".into());
+    set_policy(root, &policy);
+    assert_eq!(prior(&state, "bob").await, None);
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, Some((1, 0)));
+    for change in 0..8 {
+        let mut denied = policy.clone();
+        match change {
+            0 => {
+                denied.tokens[0].allowed_developers.remove("alice");
+            }
+            1 => {
+                denied.learning_grants[0].cohorts.clear();
+            }
+            2 => {
+                denied.learning_grants[0].expires_at_unix = now.unix_timestamp();
+            }
+            3 => {
+                denied.learning_grants[1].organization = "foreign".into();
+            }
+            4 => {
+                denied.tokens[0].allowed_repos.clear();
+            }
+            5 => {
+                denied
+                    .learning_grants
+                    .push(policy.learning_grants[0].clone());
+            }
+            6 => {
+                let mut other = denied.tokens[0].clone();
+                other.token = "duplicate-subject".into();
+                denied.tokens.push(other);
+            }
+            _ => {
+                denied.learning_grants.clear();
+            }
+        };
+        set_policy(root, &denied);
+        assert_eq!(prior(&state, "bob").await, None, "before poll {change}");
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(prior(&state, "bob").await, None, "after poll {change}");
+        set_policy(root, &policy);
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(prior(&state, "bob").await, Some((1, 0)));
+    }
+    // An enrolled new kitchen with no usable outcomes can still receive a prior.
+    policy.learning_grants[1]
+        .withdrawn_runs
+        .extend(["pass".into(), "fail".into()]);
+    set_policy(root, &policy);
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "alice").await, Some((0, 0)));
+    assert_eq!(prior(&state, "bob").await, Some((1, 0)));
+    drop((state, _engine));
+    for (when, expected) in [
+        (datetime!(2026-12-20 09:59:59 UTC), Some((0, 0))),
+        (datetime!(2027-01-19 10:00:00 UTC), Some((1, 0))),
+        (datetime!(2027-01-19 10:00:01 UTC), Some((0, 0))),
+    ] {
+        let (_engine, state) = learning_state(root, when).await;
+        state.reconcile_learning().await.unwrap();
+        assert_eq!(prior(&state, "bob").await, expected);
+    }
+}
+
+#[tokio::test]
+async fn enrollment_is_opt_in_and_corrupt_cursors_never_reset_implicitly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup_learning(root).await;
+    let now = datetime!(2026-12-21 00:00 UTC);
+    let mut disabled = enrolled_policy();
+    for grant in &mut disabled.learning_grants {
+        grant.cohorts.clear();
+    }
+    set_policy(root, &disabled);
+    let (engine, state) = learning_state(root, now).await;
+    state.reconcile_learning().await.unwrap();
+    let file = root.join("work/learning-cursors-v1.json");
+    assert!(!file.exists());
+    assert_eq!(prior(&state, "alice").await, None);
+    set_policy(root, &enrolled_policy());
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "alice").await, Some((2, 1)));
+    drop((engine, state));
+    fs::write(&file, b"{truncated").unwrap();
+    let (_engine, state) = learning_state(root, now).await;
+    assert!(state.reconcile_learning().await.is_err());
+    assert_eq!(prior(&state, "alice").await, None);
+    assert_eq!(fs::read(&file).unwrap(), b"{truncated");
+}
+
+#[tokio::test]
+async fn same_tip_object_replacement_invalidates_cached_counts_before_and_after_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup_learning(root).await;
+    let (engine, state) = learning_state(root, datetime!(2026-12-21 00:00 UTC)).await;
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, Some((2, 1)));
+
+    // Change the storage object and LTX timestamp, preserving the verified
+    // database bytes and transaction. Sync retains the same live Arc.
+    let bytes = fs::read(root.join("alice.db")).unwrap();
+    let replacement = encode_sqlite_snapshot_as_ltx(&bytes, 2000).unwrap();
+    let path = root.join("store/alice/ltx/0000/0000000000000001-0000000000000001.ltx");
+    fs::write(root.join("next.ltx"), replacement).unwrap();
+    fs::rename(root.join("next.ltx"), path).unwrap();
+    assert_eq!(engine.sync_once().await.unwrap(), 0);
+    // The source is healthy and can still receive the other kitchen's prior.
+    assert_eq!(prior(&state, "alice").await, Some((2, 1)));
+    assert_eq!(prior(&state, "bob").await, None);
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, None);
+
+    amend(root, "alice", 2, "UPDATE runs SET cancel=1 WHERE id='pass'").await;
+    engine.sync_once().await.unwrap();
+    state.reconcile_learning().await.unwrap();
+    assert_eq!(prior(&state, "bob").await, Some((1, 1)));
 }

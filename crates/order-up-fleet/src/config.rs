@@ -170,6 +170,18 @@ fn default_clock_skew_secs() -> u64 {
     60
 }
 
+/// Exact comparison keys selected by the Fleet operator.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningCohort {
+    pub target: String,
+    pub profile_hash: String,
+    pub stage_hash: String,
+    pub task_kind: String,
+    pub adapter: String,
+    pub model: String,
+}
+
 /// Trusted operator input, separate from reader ACLs and replicated data.
 /// A grant covers one verified source and one repository in its organization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +194,9 @@ pub struct LearningGrant {
     pub repository: String,
     pub expires_at_unix: i64,
     pub withdrawn_runs: BTreeSet<String>,
+    /// Empty by default. A read grant alone never starts periodic learning.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cohorts: BTreeSet<LearningCohort>,
 }
 
 /// Complete authentication and fail-closed repository ACL policy file.

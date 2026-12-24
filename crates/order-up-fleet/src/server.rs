@@ -26,6 +26,7 @@ use tokio_stream::Stream;
 
 use crate::auth::{AuthError, CallerIdentity, FleetAuthenticator};
 use crate::config::{AuthPolicyConfig, SourceBinding};
+use crate::engine::learning::Learning;
 use crate::engine::verification::{VerificationCohort, VerificationCounts};
 use crate::engine::FleetEngine;
 use crate::mcp::{handle_mcp_request, JsonRpcRequest};
@@ -349,6 +350,58 @@ impl FleetAppState {
             return Ok(self.0.auth.clone());
         };
         cache.current().await
+    }
+
+    /// Share the existing replica poll, including quiet and failed polls.
+    pub async fn run_watcher(&self, shutdown: tokio_util::sync::CancellationToken) {
+        self.0
+            .engine
+            .run_watcher_with(shutdown, || async {
+                if self.reconcile_learning().await.is_err() {
+                    eprintln!("order-up-fleet: learning refresh unavailable");
+                }
+            })
+            .await;
+    }
+
+    /// Replace private contributions. No credentials are retained by the trainer.
+    pub async fn reconcile_learning(&self) -> anyhow::Result<()> {
+        let mut learning = self.0.engine.learning.clone().lock_owned().await;
+        let Ok(auth) = self.current_auth().await else {
+            learning.clear();
+            return Ok(());
+        };
+        let update = Learning::refresh(learning, &self.0.engine, &auth).await?;
+        if self
+            .current_auth()
+            .await
+            .is_ok_and(|a| a.learning_sources().eq(auth.learning_sources()))
+        {
+            update.publish();
+        }
+        Ok(())
+    }
+
+    /// Internal pre-publication counts. Recheck live permissions and replica
+    /// freshness at consumption, even if no poll has run since a policy change.
+    pub async fn organization_counts_for(
+        &self,
+        token: &str,
+        recipient: &str,
+        repository: &str,
+        cohort: &crate::config::LearningCohort,
+    ) -> Option<VerificationCounts> {
+        let learning = self.0.engine.learning.lock().await;
+        let auth = self.current_auth().await.ok()?;
+        let caller = auth.authenticate_token(token, self.0.engine.now()).ok()?;
+        learning.organization_counts(
+            &self.0.engine,
+            &auth,
+            &caller,
+            recipient,
+            repository,
+            cohort,
+        )
     }
 
     /// Internal trainer read only. Refresh authentication and the independent
