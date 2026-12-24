@@ -1,4 +1,4 @@
-{ lib, rustPlatform, clippy, rustfmt, git, gitleaks, openssh, ripgrep, duckdb }:
+{ lib, rustPlatform, clippy, rustfmt, git, gitleaks, openssh, ripgrep, which, duckdb }:
 
 # Workspace-wide Rust check: rustfmt, clippy (-D warnings across all targets),
 # and unit/integration tests for every crate in the Cargo workspace. Built from
@@ -15,6 +15,7 @@ rustPlatform.buildRustPackage {
       ../README.md
       ../docs/buzz-paseo.md
       ../.order-up.toml
+      ../benchmarks/code-intel-ab
       ../benchmarks/order-up-core
       ../crates
       ../kitchen/agents.toml
@@ -31,7 +32,8 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
   nativeBuildInputs = [ clippy rustfmt git ];
   # The land queue signs test commits with ssh-keygen. The audit script uses rg.
-  nativeCheckInputs = [ gitleaks openssh ripgrep ];
+  # Evaluation tests locate Git with which before installing their stalling shims.
+  nativeCheckInputs = [ gitleaks openssh ripgrep which ];
   buildInputs = [ duckdb ];
   DUCKDB_LIB_DIR = "${duckdb.lib}/lib";
   DUCKDB_INCLUDE_DIR = "${duckdb.dev}/include";
@@ -42,6 +44,8 @@ rustPlatform.buildRustPackage {
     jobs="$NIX_BUILD_CORES"
     if (( jobs < 1 || jobs > 4 )); then jobs=4; fi
     export CARGO_BUILD_JOBS="$jobs"
+    # libtest otherwise runs database-heavy tests across all visible host CPUs.
+    export RUST_TEST_THREADS="$jobs"
   '';
 
   buildPhase = ''
