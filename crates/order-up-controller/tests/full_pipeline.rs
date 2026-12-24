@@ -13676,8 +13676,66 @@ async fn owner_decisions_verified_in_review_and_bounded_coder_bounce_succeeds() 
 }
 
 #[tokio::test]
-async fn review_bounce_stops_after_one_round_and_escalate_never_bounces() {
-    // Part A: Second `changes` verdict stops in `needs_you` instead of looping endlessly.
+async fn setup_failures_have_a_separate_bounded_budget() {
+    for start_coder in [false, true] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        for attempt in 1..=3 {
+            if start_coder && attempt == 3 {
+                h.controller
+                    .run_tick(CancellationToken::new(), true)
+                    .await
+                    .unwrap();
+            }
+            h.db.record_run_event(RecordRunEventRequest {
+                run_id: id.clone(),
+                stage: "failed".into(),
+                summary: "Failure".into(),
+                stamp: None,
+                notice: None,
+                emit_outbox: false,
+            })
+            .await
+            .unwrap();
+            let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+            assert_eq!(row.attempt, attempt);
+            assert_eq!(row.agent_id.is_some(), start_coder && attempt == 3);
+            let result =
+                h.db.queue_retry(id.clone(), 1, 3, row.profile_hash, row.fingerprint)
+                    .await;
+            if attempt < 3 {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                let expected = if start_coder {
+                    "Attempts are limited to 1"
+                } else {
+                    "Setup failure limit of 3"
+                };
+                assert!(error.contains(expected), "{error}");
+                assert_eq!(
+                    h.db.read_handle()
+                        .run_by_id(&id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .stage,
+                    "failed"
+                );
+            }
+        }
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn review_bounce_stops_after_three_rounds_and_escalate_never_bounces() {
+    // Part A: Fourth `changes` verdict stops in `needs_you` instead of looping endlessly.
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let cancel = CancellationToken::new();
     let changes_verdict = json!({
@@ -13695,8 +13753,9 @@ async fn review_bounce_stops_after_one_round_and_escalate_never_bounces() {
         },
         "within_task_scope": true
     });
-    h.paseo.push_verdict(changes_verdict.clone());
-    h.paseo.push_verdict(changes_verdict);
+    for _ in 0..4 {
+        h.paseo.push_verdict(changes_verdict.clone());
+    }
 
     let queued = h
         .controller
@@ -13710,8 +13769,8 @@ async fn review_bounce_stops_after_one_round_and_escalate_never_bounces() {
         .unwrap();
     let run_id = queued["run_id"].as_str().unwrap().to_owned();
 
-    // 4 ticks for attempt 1 (bounces to attempt 2), then 4 ticks for attempt 2 (lands in needs_you).
-    for _ in 0..8 {
+    // Four ticks per attempt, including the initial implementation.
+    for _ in 0..16 {
         let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
     }
     let stopped =
@@ -13721,9 +13780,15 @@ async fn review_bounce_stops_after_one_round_and_escalate_never_bounces() {
             .unwrap()
             .unwrap();
     assert_eq!(stopped.stage, "needs_you");
-    assert_eq!(stopped.attempt, 2);
+    assert_eq!(stopped.attempt, 4);
     assert!(stopped.summary.contains("Still missing edge-case check."));
-    assert_eq!(h.paseo.coder_prompts.lock().unwrap().len(), 2);
+    {
+        let prompts = h.paseo.coder_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 4);
+        for i in 1..=3 {
+            assert!(prompts[i].contains(&format!("bounded revision round {i}/3")));
+        }
+    }
     close_writer(h.writer).await;
 
     // Part B: `escalate` (including `pass` with `decisions_honored: false`) never bounces.

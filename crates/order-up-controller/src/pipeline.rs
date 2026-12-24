@@ -77,7 +77,7 @@ use crate::stages::plan_from_repo_with_fallback;
 
 /// Maximum automatic coder revision rounds triggered by an independent review
 /// returning `verdict = "changes"` before escalating to `needs_you`.
-pub const MAX_REVIEW_FIX_ROUNDS: i64 = 1;
+pub const MAX_REVIEW_FIX_ROUNDS: i64 = 3;
 
 const PASEO_OWNER_RESPONSE_HEADER: &str = "**Owner response through Paseo**";
 const MAX_OWNER_DECISIONS: usize = 8;
@@ -96,6 +96,8 @@ const ASSUMPTION_FIELDS: &str = "Include only consequential behavior left unspec
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReviewRevisionContext {
+    #[serde(default)]
+    revision: Option<i64>,
     from_attempt: i64,
     from_head: String,
     from_base: String,
@@ -925,7 +927,7 @@ fn format_review_revision_section(
     is_remote: bool,
 ) -> String {
     let mut lines =
-        vec!["\n\nIndependent review findings to address (bounded revision round 1/1):".to_owned()];
+        vec![format!("\n\nIndependent review findings to address (bounded revision round {}/{MAX_REVIEW_FIX_ROUNDS}):",rev.revision.unwrap_or(1))];
     if prior_patch_applied {
         lines.push(
             "Your previous candidate's changes are already applied in this working tree; fix the findings below and leave all updated changes in the working tree."
@@ -1427,6 +1429,26 @@ pub(crate) fn run_work_dir(state_dir: &Path, run_id: &str, attempt: i64) -> Path
 }
 
 impl PipelineContext {
+    // Setup retries must not hide the patch, findings or checkpoint being retried.
+    async fn previous_work_attempt(&self, run: &RunRow) -> Result<i64> {
+        let mut previous = run.attempt - 1;
+        if previous > 0 {
+            for retry in self
+                .db
+                .rounds_for_run_kind(&run.id, "setup_retry")
+                .await?
+                .iter()
+                .rev()
+            {
+                if retry.attempt != previous {
+                    break;
+                }
+                previous -= 1;
+            }
+        }
+        Ok(previous)
+    }
+
     pub(crate) fn cook_session(
         &self,
         run: Uuid,
@@ -2819,7 +2841,13 @@ impl PipelineContext {
         let max_attempts = i64::try_from(self.config.limits.max_attempts)
             .unwrap_or(i64::MAX)
             .saturating_add(prior_conflicts);
-        if run.attempt >= max_attempts || run.feedback_parent.is_some() {
+        let setup_retries = self
+            .db
+            .rounds_for_run_kind(&run.id, "setup_retry")
+            .await
+            .unwrap_or_default()
+            .len() as i64;
+        if run.attempt - setup_retries >= max_attempts || run.feedback_parent.is_some() {
             return String::new();
         }
         let task_kind = run_task_kind(run.task_spec.as_deref());
@@ -3608,9 +3636,10 @@ impl PipelineContext {
             || self.config.runtime == order_up_core::config::RuntimeMode::Remote;
         let owner_decisions = self.owner_decisions_for_run(run).await?;
         let owner_decisions_note = format_owner_decisions_section(&owner_decisions, false);
+        let previous_attempt = self.previous_work_attempt(run).await?;
         let review_revision_note = if let Some(raw) = self
             .db
-            .review_revision_detail(&run.id, run.attempt - 1)
+            .review_revision_detail(&run.id, previous_attempt)
             .await?
         {
             let rev: ReviewRevisionContext = serde_json::from_str(&raw)?;
@@ -3624,7 +3653,7 @@ impl PipelineContext {
         let land_conflict_note = if review_revision_note.is_empty() {
             if let Some(raw) = self
                 .db
-                .land_conflict_detail(&run.id, run.attempt - 1)
+                .land_conflict_detail(&run.id, previous_attempt)
                 .await?
             {
                 let ctx: LandConflictContext = serde_json::from_str(&raw)?;
@@ -3671,7 +3700,7 @@ impl PipelineContext {
         if review_revision_note.is_empty() && land_conflict_note.is_empty() && run.attempt > 1 {
             if let Ok(Some(prior_cp)) = self
                 .db
-                .latest_run_checkpoint(&run.id, Some(run.attempt - 1))
+                .latest_run_checkpoint(&run.id, Some(previous_attempt))
                 .await
             {
                 let prior_events = self
@@ -3925,7 +3954,7 @@ impl PipelineContext {
             if let Some(step_plan) = crate::advisor::extract_latest_step_plan(&recon_rounds) {
                 let prior_cp = self
                     .db
-                    .latest_run_checkpoint(&run.id, Some(run.attempt - 1))
+                    .latest_run_checkpoint(&run.id, Some(previous_attempt))
                     .await
                     .ok()
                     .flatten();
@@ -7709,7 +7738,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     && !has_owner_decisions
                     && self
                         .db
-                        .review_revision_detail(&run.id, run.attempt - 1)
+                        .review_revision_detail(&run.id, self.previous_work_attempt(run).await?)
                         .await?
                         .is_none()
                     && self.db.active_land_conflict(&run.id).await?.is_none()
@@ -9062,7 +9091,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .map(|f| format!("{} {}:{} — {}", f.severity, f.file, f.line, f.summary)),
             );
 
-            // Allow one bounded coder revision round on actionable `changes` verdicts
+            // Allow bounded coder revision rounds on actionable `changes` verdicts
             // (never on `escalate`, out-of-scope, or test-integrity failures).
             if executed.decision == "changes" && !notes.is_empty() {
                 // A `pr-revise` revision replays only the new commits on top of the PR
@@ -9076,7 +9105,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         .unwrap_or_else(|| base.to_owned()),
                     None => base.to_owned(),
                 };
+                let revision = self
+                    .db
+                    .rounds_for_run_kind(&run.id, "review_revision")
+                    .await?
+                    .len() as i64
+                    + 1;
                 let rev_ctx = ReviewRevisionContext {
+                    revision: Some(revision),
                     from_attempt: run.attempt,
                     from_head: head.to_owned(),
                     from_base,
@@ -9085,24 +9121,21 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     findings: executed.parsed.findings.clone(),
                 };
                 let findings_summary = notes.join("\n");
-                let prior_conflicts = self.db.count_land_conflicts(&run.id).await.unwrap_or(0);
                 let queued = self
                     .db
                     .queue_review_revision(QueueReviewRevisionRequest {
                         run_id: run.id.clone(),
                         from_attempt: run.attempt,
                         from_head: head.to_owned(),
-                        max_attempts: (self.config.limits.max_attempts as i64)
-                            .saturating_add(prior_conflicts),
                         max_revisions: MAX_REVIEW_FIX_ROUNDS,
                         detail_json: serde_json::to_string(&rev_ctx)?,
                         reviewer_provider: Some(executed.reviewer.provider.clone()),
                         summary: format!(
-                            "Independent review ({}) requested changes; queued bounded revision round (1/{MAX_REVIEW_FIX_ROUNDS}).",
+                            "Independent review ({}) requested changes; queued bounded revision round ({revision}/{MAX_REVIEW_FIX_ROUNDS}).",
                             executed.reviewer.provider
                         ),
                         outbox_notice: format!(
-                            "Independent review by `{}` requested changes on `{}`. Starting one automatic bounded revision round (1/{MAX_REVIEW_FIX_ROUNDS}):\n\n{findings_summary}",
+                            "Independent review by `{}` requested changes on `{}`. Starting automatic bounded revision round ({revision}/{MAX_REVIEW_FIX_ROUNDS}):\n\n{findings_summary}",
                             executed.reviewer.provider,
                             &head[..head.len().min(8)]
                         ),

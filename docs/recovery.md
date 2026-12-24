@@ -60,3 +60,19 @@ Each trial uses temporary Git repositories, SQLite and the controller through si
 The test requires successful verification, independent review and one draft per trial.
 The JSON report separates repair interventions from ordinary publication approvals and sums recorded usage across attempts.
 Elapsed time measures the test harness. Costs use synthetic session prices. Provider, verifier, tracker and GitHub responses are simulated.
+
+## Retry budgets
+
+Set `limits.max_setup_failures` in `config.json` to a positive integer.
+The default is three failures per run, so the third setup failure leaves the run stopped.
+The limit applies across retries, even if coding succeeds between setup failures.
+
+Coding starts when the controller records the agent ID after launch or adoption.
+A failed checkout or sandbox launch before that point does not consume `limits.max_attempts`.
+Stage runs and attempts with a frozen head count as work even when they skip coding.
+Attempt IDs still increase to keep evidence separate.
+Each queued setup retry records a `setup_retry` round that the controller subtracts when checking the coding budget.
+Existing runs keep their previous accounting.
+
+Independent review can request up to three automatic fixes per run, even when the normal retry budget is exhausted.
+If the third fix still needs changes, the run stops in `needs_you`.

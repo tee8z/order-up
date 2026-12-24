@@ -309,7 +309,44 @@ pub struct RunRow {
 /// Stable prefix persisted in run summaries for hosted review transport failures.
 pub const REVIEW_INTERRUPTED: &str = "Hosted review interrupted: ";
 
+/// Snapshot for retry decisions in the board and watcher. The writer
+/// rechecks the same limits inside its transaction.
+#[derive(Default)]
+pub struct RetryBudgets {
+    pub limits: crate::config::Limits,
+    pub setup_retries: std::collections::BTreeMap<String, i64>,
+}
+
+impl RetryBudgets {
+    pub fn allows(&self, run: &RunRow) -> bool {
+        run.has_retry_budget(
+            self.limits.max_attempts as i64,
+            self.limits.max_setup_failures,
+            self.setup_retries.get(&run.id).copied().unwrap_or_default(),
+        )
+    }
+}
+
 impl RunRow {
+    pub fn has_retry_budget(
+        &self,
+        max_attempts: i64,
+        max_setup_failures: u32,
+        setup_retries: i64,
+    ) -> bool {
+        if self.is_setup_attempt() {
+            setup_retries + 1 < i64::from(max_setup_failures)
+        } else {
+            self.effective_attempt() - setup_retries < max_attempts
+        }
+    }
+
+    /// Launch or adoption sets agent_id. A frozen head or a stage run
+    /// can bypass the coder entirely and still count as work.
+    pub fn is_setup_attempt(&self) -> bool {
+        self.agent_id.is_none() && self.head.is_none() && self.stage_id.is_empty()
+    }
+
     /// A draft without a verdict must keep its candidate on retry. The writer
     /// separately verifies the quick check and the one-resume limit.
     pub fn retained_review_interruption(&self) -> bool {

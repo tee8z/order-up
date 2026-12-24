@@ -291,7 +291,6 @@ pub struct QueueReviewRevisionRequest {
     pub run_id: String,
     pub from_attempt: i64,
     pub from_head: String,
-    pub max_attempts: i64,
     pub max_revisions: i64,
     pub detail_json: String,
     pub reviewer_provider: Option<String>,
@@ -1289,11 +1288,13 @@ impl ControllerStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn queue_retry(
         &self,
         conn: &mut SqliteConnection,
         run_id: &str,
         max_attempts: i64,
+        max_setup_failures: u32,
         expected_profile_hash: &str,
         expected_fingerprint: &str,
         now: OffsetDateTime,
@@ -1313,9 +1314,15 @@ impl ControllerStore {
                 "Each feedback round keeps its own attempt. Inspect the unchanged or superseded PR before starting new work.".to_owned(),
             ));
         }
-        if !matches!(run.stage.as_str(), "failed" | "needs_you" | "interrupted")
-            || run.attempt >= max_attempts
-        {
+        let setup = run.is_setup_attempt();
+        let retries = setup_retries(conn, run_id).await?;
+        let allowed = run.has_retry_budget(max_attempts, max_setup_failures, retries);
+        if setup && !allowed {
+            return Err(OrderUpError::InvalidInput(format!(
+                "Setup failure limit of {max_setup_failures} reached."
+            )));
+        }
+        if !matches!(run.stage.as_str(), "failed" | "needs_you" | "interrupted") || !allowed {
             return Err(OrderUpError::InvalidInput(format!(
                 "Attempts are limited to {max_attempts}. Queue a fresh run after reviewing this one."
             )));
@@ -1347,6 +1354,20 @@ impl ControllerStore {
         .map_err(db_err)?;
         let _ = crate::paseo_threads::supersede_pending_questions(conn, run_id, "superseded", now)
             .await?;
+        if setup {
+            sqlx::query(
+                "INSERT INTO rounds (run_id, attempt, round, kind, started, finished, outcome)
+                VALUES (?, ?, ?, 'setup_retry', ?, ?, 'queued')",
+            )
+            .bind(run_id)
+            .bind(run.attempt)
+            .bind(retries + 1)
+            .bind(&stamp)
+            .bind(&stamp)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        }
         let next_attempt = run.attempt + 1;
         let retry_summary = if run.summary.trim().is_empty() {
             format!("Retrying as attempt {next_attempt}.")
@@ -1387,7 +1408,6 @@ impl ControllerStore {
             || run.is_cancelled()
             || run.feedback_parent.is_some()
             || !run.stage_id.is_empty()
-            || run.attempt >= req.max_attempts
         {
             return Ok(false);
         }
@@ -1412,10 +1432,11 @@ impl ControllerStore {
         let stamp = format_utc_seconds(now);
         sqlx::query(
             "INSERT INTO rounds (run_id, attempt, round, kind, head, started, finished, outcome, detail, reviewer_provider)
-             VALUES (?, ?, 1, 'review_revision', ?, ?, ?, 'queued', ?, ?)",
+             VALUES (?, ?, ?, 'review_revision', ?, ?, ?, 'queued', ?, ?)",
         )
         .bind(&req.run_id)
         .bind(req.from_attempt)
+        .bind(prior_revisions + 1)
         .bind(&req.from_head)
         .bind(&stamp)
         .bind(&stamp)
@@ -1532,7 +1553,9 @@ impl ControllerStore {
         }
         // Strike-free accounting: conflict recovery gets its own attempt headroom above
         // `max_attempts`, bounded strictly by `max_recoveries`.
-        if run.attempt >= req.max_attempts.saturating_add(req.max_recoveries) {
+        if run.attempt - setup_retries(conn, &req.run_id).await?
+            >= req.max_attempts.saturating_add(req.max_recoveries)
+        {
             return Ok(QueueLandConflictOutcome::Skipped("attempt_cap"));
         }
 
@@ -4244,6 +4267,19 @@ impl ControllerStore {
         }))
     }
 
+    pub async fn setup_retry_counts(
+        &self,
+        pool: &sqlx::SqlitePool,
+    ) -> Result<BTreeMap<String, i64>> {
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT run_id, COUNT(*) FROM rounds WHERE kind = 'setup_retry' GROUP BY run_id",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn count_land_conflicts(&self, pool: &sqlx::SqlitePool, run_id: &str) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM rounds WHERE run_id = ? AND kind = 'land_conflict'",
@@ -6055,4 +6091,12 @@ fn run_from_row(r: &sqlx::sqlite::SqliteRow) -> RunRow {
         published_branch: r.get("published_branch"),
         order_id: r.get("order_id"),
     }
+}
+
+pub(crate) async fn setup_retries(conn: &mut SqliteConnection, run_id: &str) -> Result<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM rounds WHERE run_id = ? AND kind = 'setup_retry'")
+        .bind(run_id)
+        .fetch_one(conn)
+        .await
+        .map_err(db_err)
 }

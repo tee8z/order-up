@@ -1370,7 +1370,7 @@ pub fn validate_remediation(
     snap: &BuilderDiagnosticSnapshot,
     state: &BuilderWatcherState,
     runs: &[RunRow],
-    max_attempts: u64,
+    budgets: &order_up_core::model::RetryBudgets,
     planned_this_run: usize,
     planned_cooldowns: &BTreeSet<String>,
     now: OffsetDateTime,
@@ -1496,10 +1496,10 @@ pub fn validate_remediation(
                     rem.target, run.stage
                 ));
             }
-            if run.attempt >= max_attempts as i64 {
+            if !budgets.allows(run) {
                 return RemediationCheck::Reject(format!(
-                    "run `{}` already reached max attempts ({})",
-                    rem.target, max_attempts
+                    "run `{}` exhausted its retry budget",
+                    rem.target
                 ));
             }
             RemediationCheck::Allow { cooldown_key }
@@ -2961,7 +2961,16 @@ mod tests {
         };
         let mut planned_cd = BTreeSet::new();
         assert!(matches!(
-            validate_remediation(&disable_last, &snap, &state, &runs, 3, 0, &planned_cd, now),
+            validate_remediation(
+                &disable_last,
+                &snap,
+                &state,
+                &runs,
+                &Default::default(),
+                0,
+                &planned_cd,
+                now
+            ),
             RemediationCheck::Reject(_)
         ));
 
@@ -2987,7 +2996,7 @@ mod tests {
             &two_snap,
             &state,
             &runs,
-            3,
+            &Default::default(),
             0,
             &planned_cd,
             now,
@@ -3001,7 +3010,7 @@ mod tests {
                 &two_snap,
                 &state,
                 &runs,
-                3,
+                &Default::default(),
                 1,
                 &planned_cd,
                 now
@@ -3024,7 +3033,7 @@ mod tests {
                 &snap,
                 &state,
                 &runs,
-                3,
+                &Default::default(),
                 0,
                 &planned_cd,
                 now
@@ -3041,14 +3050,32 @@ mod tests {
             reversible: true,
         };
         assert!(matches!(
-            validate_remediation(&retry, &snap, &state, &runs, 3, 0, &planned_cd, now),
+            validate_remediation(
+                &retry,
+                &snap,
+                &state,
+                &runs,
+                &Default::default(),
+                0,
+                &planned_cd,
+                now
+            ),
             RemediationCheck::Allow { .. }
         ));
 
         // Refuses retry_run when execution_hold is active.
         snap.execution_hold = true;
         assert!(matches!(
-            validate_remediation(&retry, &snap, &state, &runs, 3, 0, &planned_cd, now),
+            validate_remediation(
+                &retry,
+                &snap,
+                &state,
+                &runs,
+                &Default::default(),
+                0,
+                &planned_cd,
+                now
+            ),
             RemediationCheck::Reject(_)
         ));
     }

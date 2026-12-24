@@ -778,7 +778,7 @@ pub async fn queue_auto_recovery(
     req: &QueueAutoRecoveryRequest,
     now: OffsetDateTime,
 ) -> Result<bool> {
-    if req.max_auto_recoveries <= 0 || req.from_attempt >= req.max_attempts {
+    if req.max_auto_recoveries <= 0 {
         return Ok(false);
     }
     let row = sqlx::query(
@@ -803,7 +803,8 @@ pub async fn queue_auto_recovery(
         || cancel != 0
         || feedback_parent.is_some()
         || !stage_id.is_empty()
-        || attempt >= req.max_attempts
+        || attempt - crate::controller_store::setup_retries(conn, &req.run_id).await?
+            >= req.max_attempts
     {
         return Ok(false);
     }
