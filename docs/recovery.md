@@ -88,3 +88,13 @@ A coding retry keeps the latest review findings until a land conflict replaces t
 
 Independent review can request up to three automatic fixes per run, even when the normal retry budget is exhausted.
 If the third fix still needs changes, the run stops in `needs_you`.
+
+## Resuming a coder thread
+
+Order Up saves the resume mention ID and its creation time in Unix seconds.
+If the CLI returns only the ID, Order Up uses the controller clock immediately before sending.
+When the mention is visible, only replies after it belong to the resumed attempt.
+If the mention is delayed or outside the newest 500 replies, Order Up excludes the root and checks each reply timestamp.
+It accepts replies dated up to two seconds before dispatch to allow for clock skew between hosts.
+A prior reply within that margin can also qualify. Replies without timestamps are ignored in this case.
+For older bindings without a send time, a missing mention still requires a full window of 500 replies before any count.

@@ -1205,6 +1205,9 @@ pub struct BuzzThreadBinding {
     /// A resumed session shares its thread with earlier attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_event_id: Option<String>,
+    /// Unix seconds. Older persisted bindings have only the mention ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_created_at: Option<i64>,
 }
 
 // The CLI caps replies independently of the thread root.
@@ -1218,18 +1221,24 @@ fn thread_replies<'a>(events: &'a [BuzzEvent], root: &str) -> &'a [BuzzEvent] {
 }
 
 impl BuzzThreadBinding {
-    fn current_events<'a>(&self, events: &'a [BuzzEvent]) -> &'a [BuzzEvent] {
+    fn current_events(&self, mut events: Vec<BuzzEvent>) -> Vec<BuzzEvent> {
         let Some(id) = &self.resume_event_id else {
             return events;
         };
-        let replies = thread_replies(events, &self.root_event_id);
-        match replies.iter().position(|e| &e.id == id) {
-            Some(index) => &replies[index + 1..],
-            // A full window contains only replies newer than the evicted mention.
-            None if replies.len() >= MAX_THREAD_REPLIES => replies,
-            // A shorter thread may not yet show the mention.
-            None => &[],
+        if let Some(index) = events.iter().position(|e| &e.id == id) {
+            // Thread order is authoritative even when sender clocks disagree.
+            return events.split_off(index + 1);
         }
+        events.retain(|e| e.id != self.root_event_id);
+        if let Some(sent) = self.resume_created_at {
+            // Allow two seconds for skew between the controller and worker.
+            let earliest = sent.saturating_sub(2);
+            events.retain(|e| e.created_at > 0 && e.created_at >= earliest);
+        } else if events.len() < MAX_THREAD_REPLIES {
+            // Legacy bindings can only infer eviction from a full reply window.
+            events.clear();
+        }
+        events
     }
 }
 
@@ -1341,6 +1350,15 @@ fn is_safe_branch_name(branch: &str) -> bool {
 
 /// Parse `event_id` from `buzz --format json messages send` stdout.
 pub fn parse_send_event_id(raw: &str) -> AdapterResult<String> {
+    parse_sent_message(raw).map(|sent| sent.id)
+}
+
+struct SentMessage {
+    id: String,
+    created_at: Option<i64>,
+}
+
+fn parse_sent_message(raw: &str) -> AdapterResult<SentMessage> {
     let val: Value = serde_json::from_str(raw.trim())
         .map_err(|e| AdapterError::malformed(format!("invalid buzz send JSON: {e}")))?;
     if val.get("accepted").and_then(Value::as_bool) == Some(false) {
@@ -1359,7 +1377,13 @@ pub fn parse_send_event_id(raw: &str) -> AdapterResult<String> {
         .map(str::trim)
         .filter(|s| is_hex64(s))
         .ok_or_else(|| AdapterError::malformed("buzz send response missing 64-hex event_id"))?;
-    Ok(event_id.to_owned())
+    Ok(SentMessage {
+        id: event_id.to_owned(),
+        created_at: val
+            .get("created_at")
+            .and_then(Value::as_i64)
+            .filter(|t| *t > 0),
+    })
 }
 
 fn mention_error(error: AdapterError) -> AdapterError {
@@ -1676,7 +1700,7 @@ impl BuzzRelayClient {
         mention_pubkey: Option<&str>,
         reply_to: Option<&str>,
         body: &str,
-    ) -> AdapterResult<String> {
+    ) -> AdapterResult<SentMessage> {
         let mut args = vec![
             "--format".to_owned(),
             "json".to_owned(),
@@ -1699,18 +1723,23 @@ impl BuzzRelayClient {
         let spec = CommandSpec::new(self.config.cli_path.to_string_lossy().into_owned(), args)
             .with_stdin(body.as_bytes().to_vec())
             .with_timeout(self.timeout());
+        // Some CLI versions acknowledge the ID without the signed timestamp.
+        let dispatched = time::OffsetDateTime::now_utc().unix_timestamp();
         let out = run_checked(self.runner.as_ref(), spec).await?;
-        parse_send_event_id(&out.stdout_utf8()?)
+        let mut sent = parse_sent_message(&out.stdout_utf8()?)?;
+        sent.created_at.get_or_insert(dispatched);
+        Ok(sent)
     }
 
     async fn read_thread(
         &self,
         channel_id: &str,
         root_event_id: &str,
-        resume_id: Option<&str>,
+        binding: Option<&BuzzThreadBinding>,
     ) -> AdapterResult<Vec<BuzzEvent>> {
         // The CLI returns the root and newest replies. Expand only when
         // needed so old history does not exhaust the command output budget.
+        let resume_id = binding.and_then(|b| b.resume_event_id.as_deref());
         let mut limit = 128usize;
         let mut lower = 0usize;
         let mut upper: Option<usize> = None;
@@ -1746,7 +1775,10 @@ impl BuzzRelayClient {
                 || limit == MAX_THREAD_REPLIES
                 || thread_replies(&events, root_event_id).len() < limit
             {
-                return Ok(events);
+                return Ok(match binding {
+                    Some(binding) => binding.current_events(events),
+                    None => events,
+                });
             }
             lower = limit;
             limit = match upper {
@@ -1939,14 +1971,9 @@ impl Paseo for BuzzRelayClient {
             ));
         };
         let events = self
-            .read_thread(
-                &binding.channel_id,
-                &binding.root_event_id,
-                binding.resume_event_id.as_deref(),
-            )
+            .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
             .await?;
-        let status = match parse_coder_reply(binding.current_events(&events), &binding.agent_pubkey)
-        {
+        let status = match parse_coder_reply(&events, &binding.agent_pubkey) {
             CoderThreadState::Running => "running",
             CoderThreadState::Done(_) | CoderThreadState::NeedsInput(_) => "idle",
             CoderThreadState::Error(_) => "error",
@@ -2031,19 +2058,14 @@ impl Paseo for BuzzRelayClient {
             return Ok(None);
         };
         let events = self
-            .read_thread(
-                &binding.channel_id,
-                &binding.root_event_id,
-                binding.resume_event_id.as_deref(),
-            )
+            .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
             .await?;
-        let (status, remote_candidate) =
-            match parse_coder_reply(binding.current_events(&events), &binding.agent_pubkey) {
-                CoderThreadState::Running => ("running".to_owned(), None),
-                CoderThreadState::Done(candidate) => ("idle".to_owned(), Some(candidate)),
-                CoderThreadState::NeedsInput(_) => ("idle".to_owned(), None),
-                CoderThreadState::Error(_) => ("error".to_owned(), None),
-            };
+        let (status, remote_candidate) = match parse_coder_reply(&events, &binding.agent_pubkey) {
+            CoderThreadState::Running => ("running".to_owned(), None),
+            CoderThreadState::Done(candidate) => ("idle".to_owned(), Some(candidate)),
+            CoderThreadState::NeedsInput(_) => ("idle".to_owned(), None),
+            CoderThreadState::Error(_) => ("error".to_owned(), None),
+        };
         Ok(Some(ObservedSession::Found {
             id: query.session,
             status,
@@ -2060,11 +2082,7 @@ impl Paseo for BuzzRelayClient {
             return Ok(None);
         };
         let events = self
-            .read_thread(
-                &binding.channel_id,
-                &binding.root_event_id,
-                binding.resume_event_id.as_deref(),
-            )
+            .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
             .await?;
         let recovered = parse_review_reply(&events, &binding.agent_pubkey);
         let status = if recovered.is_some() {
@@ -2088,13 +2106,8 @@ impl Paseo for BuzzRelayClient {
             });
         };
         let events = self
-            .read_thread(
-                &binding.channel_id,
-                &binding.root_event_id,
-                binding.resume_event_id.as_deref(),
-            )
+            .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
             .await?;
-        let events = binding.current_events(&events);
         let start = events.len().saturating_sub(tail.max(1));
         let items = events[start..]
             .iter()
@@ -2144,7 +2157,7 @@ impl Paseo for BuzzRelayClient {
             .then_some(r.buzz_thread_root.as_str())
         });
 
-        let (root_event_id, mention_id) = if let Some(ref je) = self.config.job_events {
+        let (root_event_id, mention) = if let Some(ref je) = self.config.job_events {
             let kitchen = req
                 .kitchen_id
                 .as_deref()
@@ -2183,6 +2196,7 @@ impl Paseo for BuzzRelayClient {
                     );
                     self.send_message(&self.config.channel_id, None, None, &root_header)
                         .await?
+                        .id
                 }
             };
             bind_job_events(
@@ -2213,7 +2227,7 @@ impl Paseo for BuzzRelayClient {
                 .map_err(mention_error)?;
             (thread_root, mention)
         } else {
-            let event_id = self
+            let mention = self
                 .send_message(
                     &self.config.channel_id,
                     Some(&agent.pubkey),
@@ -2222,7 +2236,7 @@ impl Paseo for BuzzRelayClient {
                 )
                 .await
                 .map_err(mention_error)?;
-            (resume_root.unwrap_or(&event_id).to_owned(), event_id)
+            (resume_root.unwrap_or(&mention.id).to_owned(), mention)
         };
         self.save_binding(BuzzThreadBinding {
             session_id: req.session.to_string(),
@@ -2232,7 +2246,8 @@ impl Paseo for BuzzRelayClient {
             agent_pubkey: agent.pubkey.clone(),
             channel_id: self.config.channel_id.clone(),
             root_event_id,
-            resume_event_id: resume_root.map(|_| mention_id),
+            resume_event_id: resume_root.map(|_| mention.id),
+            resume_created_at: resume_root.and(mention.created_at),
         })
         .await
         .map_err(|err| AdapterError::MentionUncertain(Box::new(err)))?;
@@ -2253,7 +2268,8 @@ impl Paseo for BuzzRelayClient {
         );
         let event_id = self
             .send_message(&self.config.channel_id, Some(&agent.pubkey), None, &prompt)
-            .await?;
+            .await?
+            .id;
         self.save_binding(BuzzThreadBinding {
             session_id: req.session.to_string(),
             run_id: req.run_id.to_string(),
@@ -2263,6 +2279,7 @@ impl Paseo for BuzzRelayClient {
             channel_id: self.config.channel_id.clone(),
             root_event_id: event_id.clone(),
             resume_event_id: None,
+            resume_created_at: None,
         })
         .await?;
 
@@ -2809,7 +2826,7 @@ mod tests {
         };
         let runner = Arc::new(StubBuzzRunner::new(vec![
             format!(
-                r#"{{"event_id":"{}","accepted":true,"message":""}}"#,
+                r#"{{"event_id":"{}","accepted":true,"created_at":1700000000,"message":""}}"#,
                 "8".repeat(64)
             ),
             format!(
@@ -2845,15 +2862,36 @@ mod tests {
             workspace_id: None,
         };
         // An accepted mention followed by an unwritable binding is ambiguous.
+        let accepted = format!(r#"{{"event_id":"{}","accepted":true}}"#, "a".repeat(64));
         let mut broken = cfg.clone();
         broken.state_file = tmp.path().to_owned();
-        let accepted = format!(r#"{{"event_id":"{}","accepted":true}}"#, "a".repeat(64));
-        let unbound =
-            BuzzRelayClient::new(Arc::new(StubBuzzRunner::new(vec![accepted])), broken).unwrap();
+        let unbound = BuzzRelayClient::new(
+            Arc::new(StubBuzzRunner::new(vec![accepted.clone()])),
+            broken,
+        )
+        .unwrap();
         assert!(matches!(
             unbound.launch_coder(request).await,
             Err(AdapterError::MentionUncertain(_))
         ));
+        // ID-only acknowledgements still persist a dispatch time across restart.
+        let mut id_only = cfg.clone();
+        id_only.state_file = tmp.path().join("id-only.json");
+        let stub = Arc::new(StubBuzzRunner::new(vec![accepted]));
+        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        BuzzRelayClient::new(stub.clone(), id_only.clone())
+            .unwrap()
+            .launch_coder(request)
+            .await
+            .unwrap();
+        let restored = BuzzRelayClient::new(stub, id_only)
+            .unwrap()
+            .get_binding(s1)
+            .unwrap();
+        assert_eq!(restored.resume_event_id, Some("a".repeat(64)));
+        assert!((before..=time::OffsetDateTime::now_utc().unix_timestamp())
+            .contains(&restored.resume_created_at.unwrap()));
+
         let client = BuzzRelayClient::new(runner.clone(), cfg).unwrap();
         client.launch_coder(request).await.unwrap();
 
@@ -2864,8 +2902,8 @@ mod tests {
             {"id":"new","pubkey":agent_pk,"content":"{\"status\":\"error\"}"}
         ]))
         .unwrap();
-        assert!(binding.current_events(&history[..1]).is_empty());
-        assert_eq!(binding.current_events(&history), &history[2..]);
+        assert!(binding.current_events(history[..1].to_vec()).is_empty());
+        assert_eq!(binding.current_events(history.clone()), &history[2..]);
 
         // 2. Mismatched pubkey fails closed and starts a fresh thread (no `--reply-to`).
         let s2 = Uuid::new_v4();
@@ -2897,21 +2935,43 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(binding.resume_created_at, Some(1_700_000_000));
         let mut long = history[..2].to_vec();
         for i in 0..1000 {
             long.push(BuzzEvent {
                 id: i.to_string(),
+                created_at: 1_700_000_001,
                 ..history[0].clone()
             });
         }
         let result = BuzzEvent {
             content: "```order-up-result\n{\"status\":\"failed\"}\n```".into(),
+            created_at: 1_700_000_002,
             ..history[2].clone()
         };
         long.push(result.clone());
         let window = [&long[..1], &long[long.len() - 500..]].concat();
-        assert_eq!(binding.current_events(&window), &window[1..]);
-        assert!(binding.current_events(&window[..500]).is_empty());
+        assert_eq!(binding.current_events(window.clone()), &window[1..]);
+        // The mention has not propagated yet. Even a full thread with a
+        // terminal result must stay running when all its replies are old.
+        let mut stale = window.clone();
+        for event in &mut stale[1..] {
+            event.created_at = 1_699_999_997;
+        }
+        *runner.thread.lock().unwrap() = Some(stale.clone());
+        assert_eq!(client.inspect_agent(s1).await.unwrap().status, "running");
+        assert!(client.agent_logs(s1, 500).await.unwrap().items.is_empty());
+        let mut persisted = serde_json::to_value(&binding).unwrap();
+        persisted
+            .as_object_mut()
+            .unwrap()
+            .remove("resume_created_at");
+        let legacy: BuzzThreadBinding = serde_json::from_value(persisted).unwrap();
+        assert_eq!(legacy.current_events(stale.clone()), &stale[1..]);
+        assert!(legacy.current_events(stale[..500].to_vec()).is_empty());
+        stale[1].created_at = 1_699_999_998;
+        stale[2].created_at = 0;
+        assert_eq!(binding.current_events(stale.clone()), &stale[1..2]);
         *runner.thread.lock().unwrap() = Some(long);
         assert_eq!(client.inspect_agent(s1).await.unwrap().status, "error");
         // The marker fits in 129 replies, but expanding to 256 exceeds
@@ -3408,6 +3468,7 @@ mod tests {
             channel_id: channel_id.clone(),
             root_event_id: root.to_owned(),
             resume_event_id: None,
+            resume_created_at: None,
         };
 
         let s1 = Uuid::new_v4();
@@ -3469,6 +3530,7 @@ mod tests {
             channel_id: channel_id.clone(),
             root_event_id: root.to_owned(),
             resume_event_id: None,
+            resume_created_at: None,
         };
 
         // Pick UUIDs whose lexicographical order is opposite their save order.
