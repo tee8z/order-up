@@ -13762,10 +13762,10 @@ async fn missing_checkout_and_uncertain_mention_use_different_budgets() {
     }
 }
 
-struct ImagePullFailure;
+struct PendingSandbox(Option<&'static str>);
 
 #[async_trait]
-impl order_up_adapters::cluster::SandboxControl for ImagePullFailure {
+impl order_up_adapters::cluster::SandboxControl for PendingSandbox {
     async fn stop_sandbox(&self, _: &str) -> AdapterResult<()> {
         Ok(())
     }
@@ -13776,7 +13776,63 @@ impl order_up_adapters::cluster::SandboxControl for ImagePullFailure {
         &self,
         session: &str,
     ) -> AdapterResult<Option<order_up_adapters::cluster::SandboxSummary>> {
-        Ok(Some(serde_json::from_value(json!({"name":"worker","session_id":session,"deleting":false,"container_state":"waiting","pod_phase":"Pending","waiting_reason":"ImagePullBackOff"})).unwrap()))
+        let waiting = if self.0.is_some() {
+            "PodInitializing"
+        } else {
+            "ImagePullBackOff"
+        };
+        let pending = json!({
+            "name":"worker", "session_id":session, "deleting":false,
+            "container_state":"waiting", "pod_phase":"Pending", "agent_started":false,
+            "lifecycle":self.0.map(|_| "ended"), "ended_reason":self.0, "waiting_reason":waiting
+        });
+        Ok(Some(serde_json::from_value(pending).unwrap()))
+    }
+}
+
+#[tokio::test]
+async fn pending_replacement_preserves_loss_recovery() {
+    for reason in ["lost", "replaced", "stopped"] {
+        for work in [false, true] {
+            let h = setup_harness_with_config(
+                CoderBehavior::AwaitStartup,
+                MockVerifier::new(true),
+                None,
+                1,
+                1,
+                0,
+                |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+            )
+            .await;
+            *h.paseo.coder_status_override.lock().unwrap() = Some("running".into());
+            if work {
+                *h.paseo.agent_log_items.lock().unwrap() =
+                    vec![json!({"id":"progress","from_assigned_agent":true,"content":"editing"})];
+            }
+            let queued = h
+                .controller
+                .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+                .await
+                .unwrap();
+            let id = queued["run_id"].as_str().unwrap().to_owned();
+            let h = restart_with_sandbox(h, Some(Arc::new(PendingSandbox(Some(reason))))).await;
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            let launched = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+            assert!(launched.agent_id.is_some());
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+
+            let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+            assert_eq!(run.stage, "queued", "{reason} work={work}: {}", run.summary);
+            assert_eq!(run.attempt, 2);
+            assert_eq!(h.db.retry_counts(&id).await.unwrap().setup, 0);
+            close_writer(h.writer).await;
+        }
     }
 }
 
@@ -13823,7 +13879,7 @@ async fn remote_setup_failure_survives_restart() {
             .await
             .unwrap();
         let id = queued["run_id"].as_str().unwrap().to_owned();
-        let h = restart_with_sandbox(h, Some(Arc::new(ImagePullFailure))).await;
+        let h = restart_with_sandbox(h, Some(Arc::new(PendingSandbox(None)))).await;
         h.controller
             .run_tick(CancellationToken::new(), true)
             .await

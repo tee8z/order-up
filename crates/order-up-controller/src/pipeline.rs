@@ -4794,10 +4794,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             .await
                             .ok()
                             .flatten();
-                            let recoverable_reason =
-                                matches!(ended_reason.as_str(), "lost" | "replaced" | "stopped");
-                            if recoverable_reason
-                                && !sb.failed_before_work()
+                            if sb.recoverable_loss()
                                 && self
                                     .try_auto_recover_coder(
                                         run,

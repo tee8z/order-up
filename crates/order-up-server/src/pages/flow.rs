@@ -975,13 +975,15 @@ mod tests {
 
     #[test]
     fn flow_rail_renders_refire_loop_and_ticket_badge() {
+        let mut fix = sample_ticket("moving", 1);
+        fix.fix_round = 3;
         let stations = [
             FlowStation {
                 id: "coding".into(),
                 label: "Coding".into(),
                 kind: "software.build".into(),
                 checks: vec![],
-                tickets: vec![sample_ticket("moving", 2)],
+                tickets: vec![sample_ticket("moving", 2), fix],
             },
             FlowStation {
                 id: "verification".into(),
@@ -1008,7 +1010,7 @@ mod tests {
         }))
         .into_string();
         assert!(rail.contains(r#"class="flow-return-loop hot""#));
-        assert!(rail.contains("1 refired"));
+        assert!(rail.contains("2 refired"));
         assert!(rail.contains("returns to Coding"));
         assert!(rail.contains(r##"href="#station-coding""##));
         assert!(!rail.contains(r##"href="#station-verification""##));
@@ -1020,10 +1022,12 @@ mod tests {
         )
         .into_string();
         assert!(ticket_html.contains("↩ refired · attempt 2/3"));
-        let mut fix = sample_ticket("moving", 1);
-        fix.fix_round = 3;
-        let html =
-            render_flow_ticket(&fix, &HashMap::new(), OffsetDateTime::UNIX_EPOCH).into_string();
+        let html = render_flow_ticket(
+            &stations[0].tickets[1],
+            &HashMap::new(),
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .into_string();
         assert!(html.contains("↩ refired · fix round 3/3"));
     }
 

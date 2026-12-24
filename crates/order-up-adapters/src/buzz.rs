@@ -1694,21 +1694,58 @@ impl BuzzRelayClient {
         &self,
         channel_id: &str,
         root_event_id: &str,
+        resume_id: Option<&str>,
     ) -> AdapterResult<Vec<BuzzEvent>> {
-        let args = vec![
-            "--format".to_owned(),
-            "json".to_owned(),
-            "messages".to_owned(),
-            "thread".to_owned(),
-            "--channel".to_owned(),
-            channel_id.to_owned(),
-            "--event".to_owned(),
-            root_event_id.to_owned(),
-        ];
-        let spec = CommandSpec::new(self.config.cli_path.to_string_lossy().into_owned(), args)
-            .with_timeout(self.timeout());
-        let out = run_checked(self.runner.as_ref(), spec).await?;
-        parse_thread_events(&out.stdout_utf8()?)
+        // The CLI returns the root and newest replies. Expand only when
+        // needed so old history does not exhaust the command output budget.
+        let mut limit = 128usize;
+        let mut lower = 0usize;
+        let mut upper: Option<usize> = None;
+        loop {
+            let mut args = vec![
+                "--format".to_owned(),
+                "json".to_owned(),
+                "messages".to_owned(),
+                "thread".to_owned(),
+                "--channel".to_owned(),
+                channel_id.to_owned(),
+                "--event".to_owned(),
+                root_event_id.to_owned(),
+            ];
+            if resume_id.is_some() {
+                args.extend(["--limit".to_owned(), limit.to_string()]);
+            }
+            let spec = CommandSpec::new(self.config.cli_path.to_string_lossy().into_owned(), args)
+                .with_timeout(self.timeout());
+            let out = match run_checked(self.runner.as_ref(), spec).await {
+                Ok(out) => out,
+                // The next window may include large replies older than the
+                // marker. Bisect until the marker fits or no size remains.
+                Err(AdapterError::Malformed { .. }) if resume_id.is_some() && limit > lower + 1 => {
+                    upper = Some(limit);
+                    limit = lower.midpoint(limit);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let events = parse_thread_events(&out.stdout_utf8()?)?;
+            if resume_id.is_none_or(|id| events.iter().any(|e| e.id == id)) || events.len() < limit
+            {
+                return Ok(events);
+            }
+            lower = limit;
+            limit = match upper {
+                Some(high) if high == lower + 1 => {
+                    return Err(AdapterError::malformed(
+                        "resume marker outside readable thread window",
+                    ))
+                }
+                Some(high) => lower.midpoint(high),
+                None => limit
+                    .checked_mul(2)
+                    .ok_or_else(|| AdapterError::malformed("thread limit overflow"))?,
+            };
+        }
     }
 
     async fn save_binding(&self, binding: BuzzThreadBinding) -> AdapterResult<()> {
@@ -1889,7 +1926,11 @@ impl Paseo for BuzzRelayClient {
             ));
         };
         let events = self
-            .read_thread(&binding.channel_id, &binding.root_event_id)
+            .read_thread(
+                &binding.channel_id,
+                &binding.root_event_id,
+                binding.resume_event_id.as_deref(),
+            )
             .await?;
         let status = match parse_coder_reply(binding.current_events(&events), &binding.agent_pubkey)
         {
@@ -1977,7 +2018,11 @@ impl Paseo for BuzzRelayClient {
             return Ok(None);
         };
         let events = self
-            .read_thread(&binding.channel_id, &binding.root_event_id)
+            .read_thread(
+                &binding.channel_id,
+                &binding.root_event_id,
+                binding.resume_event_id.as_deref(),
+            )
             .await?;
         let (status, remote_candidate) =
             match parse_coder_reply(binding.current_events(&events), &binding.agent_pubkey) {
@@ -2002,7 +2047,11 @@ impl Paseo for BuzzRelayClient {
             return Ok(None);
         };
         let events = self
-            .read_thread(&binding.channel_id, &binding.root_event_id)
+            .read_thread(
+                &binding.channel_id,
+                &binding.root_event_id,
+                binding.resume_event_id.as_deref(),
+            )
             .await?;
         let recovered = parse_review_reply(&events, &binding.agent_pubkey);
         let status = if recovered.is_some() {
@@ -2026,7 +2075,11 @@ impl Paseo for BuzzRelayClient {
             });
         };
         let events = self
-            .read_thread(&binding.channel_id, &binding.root_event_id)
+            .read_thread(
+                &binding.channel_id,
+                &binding.root_event_id,
+                binding.resume_event_id.as_deref(),
+            )
             .await?;
         let events = binding.current_events(&events);
         let start = events.len().saturating_sub(tail.max(1));
@@ -2203,7 +2256,9 @@ impl Paseo for BuzzRelayClient {
         let deadline = Instant::now() + parse_wait_timeout(&req.wait_timeout);
         let poll = Duration::from_secs(self.config.review_poll_interval_secs.max(1));
         loop {
-            let events = self.read_thread(&self.config.channel_id, &event_id).await?;
+            let events = self
+                .read_thread(&self.config.channel_id, &event_id, None)
+                .await?;
             if let Some(verdict) = parse_review_reply(&events, &agent.pubkey) {
                 return Ok(verdict);
             }
@@ -2405,6 +2460,7 @@ mod tests {
     }
 
     struct StubBuzzRunner {
+        thread: Mutex<Option<Vec<BuzzEvent>>>,
         calls: Mutex<Vec<(Vec<String>, String)>>,
         responses: Mutex<std::collections::VecDeque<crate::command::CommandOutput>>,
     }
@@ -2413,6 +2469,7 @@ mod tests {
         fn new(responses: Vec<String>) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                thread: Mutex::new(None),
                 responses: Mutex::new(
                     responses
                         .into_iter()
@@ -2436,6 +2493,23 @@ mod tests {
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
             self.calls.lock().unwrap().push((spec.args.clone(), stdin));
+            if let Some(thread) = self.thread.lock().unwrap().as_ref() {
+                let limit = spec
+                    .args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--limit")
+                    .map_or(128, |pair| pair[1].parse::<usize>().unwrap());
+                let stdout =
+                    serde_json::to_vec(&thread[thread.len().saturating_sub(limit)..]).unwrap();
+                if stdout.len() > spec.max_stdout_bytes {
+                    return Err(AdapterError::malformed("stdout too large"));
+                }
+                return Ok(crate::command::CommandOutput {
+                    status_code: Some(0),
+                    stdout,
+                    stderr: vec![],
+                });
+            }
             let resp = self
                 .responses
                 .lock()
@@ -2808,8 +2882,37 @@ mod tests {
             .await
             .unwrap();
 
+        let mut long = history[..2].to_vec();
+        for i in 0..1000 {
+            long.push(BuzzEvent {
+                id: i.to_string(),
+                ..history[0].clone()
+            });
+        }
+        let result = BuzzEvent {
+            content: "```order-up-result\n{\"status\":\"failed\"}\n```".into(),
+            ..history[2].clone()
+        };
+        long.push(result.clone());
+        *runner.thread.lock().unwrap() = Some(long);
+        assert_eq!(client.inspect_agent(s1).await.unwrap().status, "error");
+        // The marker fits in 129 replies, but expanding to 256 exceeds
+        // the output cap because the older replies are large.
+        let mut recent = vec![
+            BuzzEvent {
+                content: "x".repeat(140_000),
+                ..history[0].clone()
+            };
+            128
+        ];
+        recent.push(history[1].clone());
+        recent.push(result.clone());
+        *runner.thread.lock().unwrap() = Some(recent.clone());
+        assert_eq!(client.inspect_agent(s1).await.unwrap().status, "error");
+        recent.extend(vec![history[0].clone(); 127]);
+        *runner.thread.lock().unwrap() = Some(recent);
+        assert_eq!(client.inspect_agent(s1).await.unwrap().status, "error");
         let calls = runner.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
         assert!(
             calls[0].0.contains(&"--reply-to".to_owned()) && calls[0].0.contains(&prior_root),
             "same-provider resume must reply in-thread: {:?}",
