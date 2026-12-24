@@ -13793,7 +13793,7 @@ impl order_up_adapters::cluster::SandboxControl for PendingSandbox {
 #[tokio::test]
 async fn pending_replacement_preserves_loss_recovery() {
     for reason in ["lost", "replaced", "stopped"] {
-        for work in [false, true] {
+        for (work, recover) in [(false, true), (true, true), (false, false)] {
             let h = setup_harness_with_config(
                 CoderBehavior::AwaitStartup,
                 MockVerifier::new(true),
@@ -13801,7 +13801,12 @@ async fn pending_replacement_preserves_loss_recovery() {
                 1,
                 1,
                 0,
-                |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+                |cfg| {
+                    cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                    if !recover {
+                        cfg.recovery_policy.max_auto_recoveries = 0;
+                    }
+                },
             )
             .await;
             *h.paseo.coder_status_override.lock().unwrap() = Some("running".into());
@@ -13828,8 +13833,15 @@ async fn pending_replacement_preserves_loss_recovery() {
                 .unwrap();
 
             let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
-            assert_eq!(run.stage, "queued", "{reason} work={work}: {}", run.summary);
-            assert_eq!(run.attempt, 2);
+            if recover {
+                assert_eq!(run.stage, "queued", "{reason} work={work}: {}", run.summary);
+                assert_eq!(run.attempt, 2);
+            } else {
+                assert_eq!(run.stage, "needs_you");
+                assert_eq!(run.attempt, 1);
+                // Loss must preserve the launch marker even without recorded work.
+                assert_eq!(run.agent_id, launched.agent_id, "{reason}");
+            }
             assert_eq!(h.db.retry_counts(&id).await.unwrap().setup, 0);
             close_writer(h.writer).await;
         }

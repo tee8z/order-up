@@ -1207,16 +1207,29 @@ pub struct BuzzThreadBinding {
     pub resume_event_id: Option<String>,
 }
 
+// The CLI caps replies independently of the thread root.
+const MAX_THREAD_REPLIES: usize = 500;
+
+fn thread_replies<'a>(events: &'a [BuzzEvent], root: &str) -> &'a [BuzzEvent] {
+    match events {
+        [first, rest @ ..] if first.id == root => rest,
+        _ => events,
+    }
+}
+
 impl BuzzThreadBinding {
     fn current_events<'a>(&self, events: &'a [BuzzEvent]) -> &'a [BuzzEvent] {
         let Some(id) = &self.resume_event_id else {
             return events;
         };
-        // Until the mention is visible, prior results cannot be attributed to this attempt.
-        events
-            .iter()
-            .position(|e| &e.id == id)
-            .map_or(&[], |index| &events[index + 1..])
+        let replies = thread_replies(events, &self.root_event_id);
+        match replies.iter().position(|e| &e.id == id) {
+            Some(index) => &replies[index + 1..],
+            // A full window contains only replies newer than the evicted mention.
+            None if replies.len() >= MAX_THREAD_REPLIES => replies,
+            // A shorter thread may not yet show the mention.
+            None => &[],
+        }
     }
 }
 
@@ -1729,7 +1742,9 @@ impl BuzzRelayClient {
                 Err(err) => return Err(err),
             };
             let events = parse_thread_events(&out.stdout_utf8()?)?;
-            if resume_id.is_none_or(|id| events.iter().any(|e| e.id == id)) || events.len() < limit
+            if resume_id.is_none_or(|id| events.iter().any(|e| e.id == id))
+                || limit == MAX_THREAD_REPLIES
+                || thread_replies(&events, root_event_id).len() < limit
             {
                 return Ok(events);
             }
@@ -1741,9 +1756,7 @@ impl BuzzRelayClient {
                     ))
                 }
                 Some(high) => lower.midpoint(high),
-                None => limit
-                    .checked_mul(2)
-                    .ok_or_else(|| AdapterError::malformed("thread limit overflow"))?,
+                None => (limit * 2).min(MAX_THREAD_REPLIES),
             };
         }
     }
@@ -2499,8 +2512,10 @@ mod tests {
                     .windows(2)
                     .find(|pair| pair[0] == "--limit")
                     .map_or(128, |pair| pair[1].parse::<usize>().unwrap());
-                let stdout =
-                    serde_json::to_vec(&thread[thread.len().saturating_sub(limit)..]).unwrap();
+                let replies = &thread[1..];
+                let start = replies.len().saturating_sub(limit.min(500));
+                let window = [&thread[..1], &replies[start..]].concat();
+                let stdout = serde_json::to_vec(&window).unwrap();
                 if stdout.len() > spec.max_stdout_bytes {
                     return Err(AdapterError::malformed("stdout too large"));
                 }
@@ -2844,7 +2859,7 @@ mod tests {
 
         let binding = client.get_binding(s1).unwrap();
         let history: Vec<BuzzEvent> = serde_json::from_value(json!([
-            {"id":"old","pubkey":agent_pk,"content":"prior checkpoint"},
+            {"id":prior_root,"pubkey":agent_pk,"content":"prior checkpoint"},
             {"id":"8".repeat(64)},
             {"id":"new","pubkey":agent_pk,"content":"{\"status\":\"error\"}"}
         ]))
@@ -2894,22 +2909,33 @@ mod tests {
             ..history[2].clone()
         };
         long.push(result.clone());
+        let window = [&long[..1], &long[long.len() - 500..]].concat();
+        assert_eq!(binding.current_events(&window), &window[1..]);
+        assert!(binding.current_events(&window[..500]).is_empty());
         *runner.thread.lock().unwrap() = Some(long);
         assert_eq!(client.inspect_agent(s1).await.unwrap().status, "error");
         // The marker fits in 129 replies, but expanding to 256 exceeds
         // the output cap because the older replies are large.
-        let mut recent = vec![
+        let mut recent = vec![history[0].clone()];
+        recent.extend(vec![
             BuzzEvent {
                 content: "x".repeat(140_000),
+                id: "older".into(),
                 ..history[0].clone()
             };
             128
-        ];
+        ]);
         recent.push(history[1].clone());
         recent.push(result.clone());
         *runner.thread.lock().unwrap() = Some(recent.clone());
         assert_eq!(client.inspect_agent(s1).await.unwrap().status, "error");
-        recent.extend(vec![history[0].clone(); 127]);
+        recent.extend(vec![
+            BuzzEvent {
+                id: "later".into(),
+                ..history[0].clone()
+            };
+            127
+        ]);
         *runner.thread.lock().unwrap() = Some(recent);
         assert_eq!(client.inspect_agent(s1).await.unwrap().status, "error");
         let calls = runner.calls.lock().unwrap();
