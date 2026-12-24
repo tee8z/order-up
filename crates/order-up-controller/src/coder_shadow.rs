@@ -9,7 +9,7 @@ use crate::config::{AgentActor, AgentPolicy};
 const MIN_OBSERVATIONS: i64 = 10;
 const IO_TIMEOUT: Duration = Duration::from_millis(50);
 
-fn disabled() -> bool {
+pub(crate) fn disabled() -> bool {
     std::env::var_os("ORDER_UP_DISABLE_CODER_SHADOW").is_some()
 }
 
@@ -92,11 +92,11 @@ pub(crate) async fn record_execution(
 async fn score_with_deadline<E>(
     candidates: &[AgentActor],
     query: impl std::future::Future<Output = Result<Vec<CoderOutcomes>, E>>,
-) -> Value {
+) -> (Value, Option<Vec<CoderOutcomes>>) {
     match tokio::time::timeout(IO_TIMEOUT, query).await {
-        Ok(Ok(history)) => classify(candidates, &history),
-        Ok(Err(_)) => json!({"status":"unavailable"}),
-        Err(_) => json!({"status":"timeout"}),
+        Ok(Ok(history)) => (classify(candidates, &history), Some(history)),
+        Ok(Err(_)) => (json!({"status":"unavailable"}), None),
+        Err(_) => (json!({"status":"timeout"}), None),
     }
 }
 
@@ -106,22 +106,22 @@ pub(crate) async fn predict(
     stage_hash: &str,
     policy: &AgentPolicy,
     candidates: &[AgentActor],
-) -> Value {
-    let mut prediction = if disabled() {
-        json!({"status":"disabled"})
+) -> (Value, Option<Vec<CoderOutcomes>>) {
+    let (mut prediction, history) = if disabled() {
+        (json!({"status":"disabled"}), None)
     } else if run.attempt != 1 || candidates.is_empty() {
-        json!({"status":"no_comparison"})
+        (json!({"status":"no_comparison"}), None)
     } else if candidates.iter().any(|c| {
         policy.adapter_name(&c.provider) == "paseo-buzz" || c.model.is_empty() || c.model == "buzz"
     }) {
-        json!({"status":"unresolved_model"})
+        (json!({"status":"unresolved_model"}), None)
     } else {
         let since = order_up_core::format_utc_seconds(db.now() - time::Duration::days(30));
         let query = first_verifications(db.readers(), &run.id, stage_hash, &since);
         score_with_deadline(candidates, query).await
     };
     prediction["model"] = json!("first_full_failure_beta_v1");
-    prediction
+    (prediction, history)
 }
 
 #[cfg(test)]
@@ -133,7 +133,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = score_with_deadline::<()>(&[], std::future::pending()).await;
         assert_eq!(start.elapsed(), Duration::from_millis(50));
-        assert_eq!(result, json!({"status": "timeout"}));
+        assert_eq!(result, (json!({"status": "timeout"}), None));
     }
 
     #[test]

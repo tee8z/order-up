@@ -1364,6 +1364,7 @@ enum QueuedTaskKind {
 /// Shared dependencies injected into every pipeline worker step.
 #[derive(Clone)]
 pub struct PipelineContext {
+    pub(crate) fleet: crate::fleet_learning::Cache,
     pub(crate) draft_edit_locks: Arc<crate::controller::KeyedAsyncLocks<(String, u64)>>,
     pub(crate) coder_poll_trackers: Arc<Mutex<CoderPollTrackers>>,
     pub(crate) review_authority:
@@ -3509,8 +3510,32 @@ impl PipelineContext {
             .eligible_coders(&prefs, &available, &cooldowns)
             .collect();
         let pinned = prefs.coder.is_some();
-        let shadow =
+        let task_kind = match kind.as_deref() {
+            Some(
+                k @ (BOOTSTRAP_VERIFICATION_TASK
+                | REGRESSION_FIX_TASK
+                | SKILL_CONSOLIDATE_TASK
+                | order_up_core::lessons::PR_REVISE_TASK
+                | "dependency-update"
+                | "flaky-test"),
+            ) => k,
+            None => "implement",
+            _ => "other",
+        };
+        let (shadow, history) =
             crate::coder_shadow::predict(&self.db, run, &policy.hash, &agent_policy, &pool).await;
+        let comparison = self.fleet.prepare(
+            crate::fleet_learning::Scope {
+                repository: &profile.repository,
+                target: &run.target_id,
+                profile_hash: &run.profile_hash,
+                stage_hash: &policy.hash,
+                task_kind,
+            },
+            &agent_policy,
+            &pool,
+            history.as_deref(),
+        );
         let candidates: Vec<_> = pool
             .into_iter()
             .map(|candidate| {
@@ -3526,12 +3551,7 @@ impl PipelineContext {
             "version": 1,
             "shadow": shadow,
             "preferences_revision": prefs.revision,
-            "task_kind": match kind.as_deref() {
-                Some(k @ (BOOTSTRAP_VERIFICATION_TASK | REGRESSION_FIX_TASK | SKILL_CONSOLIDATE_TASK
-                    | order_up_core::lessons::PR_REVISE_TASK | "dependency-update" | "flaky-test")) => k,
-                None => "implement",
-                _ => "other",
-            },
+            "task_kind": task_kind,
             "instruction_bytes": run.instructions.len(),
             "feedback": run.feedback_parent.is_some(),
             "stage_hash": policy.hash,
@@ -3542,6 +3562,11 @@ impl PipelineContext {
                     .iter()
                     .position(|(provider, _)| provider == &coder.provider);
                 detail["routing"]["selected_index"] = json!(selected);
+                if let Some(scores) = comparison.and_then(|input| {
+                    input.scores(time::OffsetDateTime::now_utc().unix_timestamp())
+                }) {
+                    detail["routing"]["learning"] = scores;
+                }
                 detail["routing"]["reason"] = json!(if pinned {
                     "pinned"
                 } else if selected == Some(0) {
