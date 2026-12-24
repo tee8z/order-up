@@ -460,6 +460,8 @@ pub struct FastRunSummary {
     pub can_retry: bool,
     #[serde(default, rename = "attemptLabel")]
     pub attempt_label: String,
+    #[serde(default, rename = "fixRound")]
+    pub fix_round: i64,
     pub id: String,
     pub issue_id: i64,
     pub identifier: String,

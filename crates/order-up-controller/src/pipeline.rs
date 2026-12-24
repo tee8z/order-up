@@ -77,7 +77,7 @@ use crate::stages::plan_from_repo_with_fallback;
 
 /// Maximum automatic coder revision rounds triggered by an independent review
 /// returning `verdict = "changes"` before escalating to `needs_you`.
-pub const MAX_REVIEW_FIX_ROUNDS: i64 = 3;
+pub use order_up_core::model::MAX_REVIEW_FIX_ROUNDS;
 
 const PASEO_OWNER_RESPONSE_HEADER: &str = "**Owner response through Paseo**";
 const MAX_OWNER_DECISIONS: usize = 8;
@@ -1889,7 +1889,10 @@ impl PipelineContext {
         let Ok(logs) = self.paseo.agent_logs(agent_id, tail).await else {
             return;
         };
-        let normalized = extract_attempt_events(&logs.items);
+        // Shared threads also include dispatch, operator and reviewer messages.
+        let mut items = logs.items;
+        items.retain(|item| item.get("from_assigned_agent") != Some(&Value::Bool(false)));
+        let normalized = extract_attempt_events(&items);
         if normalized.is_empty() {
             return;
         }
@@ -4794,6 +4797,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             let recoverable_reason =
                                 matches!(ended_reason.as_str(), "lost" | "replaced" | "stopped");
                             if recoverable_reason
+                                && !sb.failed_before_work()
                                 && self
                                     .try_auto_recover_coder(
                                         run,

@@ -69,7 +69,12 @@ The limit applies across retries, even if coding succeeds between setup failures
 
 A recorded launch or adoption normally counts as coding. Remote dispatch can
 precede startup. An explicit subscription refusal, image pull, container creation,
-clone or checkout failure before any recorded coder tool use counts as setup.
+clone or checkout failure counts as setup before recorded coder activity.
+A failed init container or fatal pod failure before the agent starts also counts
+as setup. Running state and current or prior container start timestamps identify
+a started agent. Tool activity and notes or checkpoints from the assigned coder
+preserve the coding charge. Missing executables and refused connections count
+as setup.
 The controller clears the launch marker but retains the session history. A frozen
 head or stage run always counts as work. If a worker mention may have been sent
 but the binding or acknowledgement was lost, the controller conservatively

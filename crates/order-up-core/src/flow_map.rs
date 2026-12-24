@@ -419,6 +419,8 @@ pub struct FlowTicket {
     pub attempts: u64,
     #[serde(rename = "canRetry", default)]
     pub can_retry: bool,
+    #[serde(default, rename = "fixRound")]
+    pub fix_round: i64,
     pub since: Option<String>,
     pub started: String,
     pub updated: String,
@@ -688,6 +690,7 @@ fn build_ticket(
         attempt: budgets.displayed_attempt(run),
         attempts: budgets.limits.max_attempts,
         can_retry: budgets.can_retry(run),
+        fix_round: budgets.for_run(&run.id).revisions,
         since,
         started: run.created.clone(),
         updated: run.updated.clone(),

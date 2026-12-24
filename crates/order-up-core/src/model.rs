@@ -336,6 +336,7 @@ impl RetryCounts {
     }
 }
 
+pub const MAX_REVIEW_FIX_ROUNDS: i64 = 3;
 impl RetryBudgets {
     pub fn for_run(&self, id: &str) -> RetryCounts {
         self.counts.get(id).copied().unwrap_or_default()
@@ -354,6 +355,10 @@ impl RetryBudgets {
             .min(self.limits.max_attempts as i64)
     }
     pub fn label(&self, run: &RunRow) -> String {
+        let round = self.for_run(&run.id).revisions;
+        if round > 0 {
+            return format!("fix round {round}/{MAX_REVIEW_FIX_ROUNDS}");
+        }
         format!(
             "{}/{}",
             self.displayed_attempt(run),

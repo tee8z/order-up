@@ -1334,7 +1334,31 @@ pub fn parse_send_event_id(raw: &str) -> AdapterResult<String> {
 }
 
 fn mention_error(error: AdapterError) -> AdapterError {
-    if error.is_refused() {
+    use std::io::ErrorKind;
+    let unsent = match &error {
+        AdapterError::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::PermissionDenied
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+        ),
+        AdapterError::CommandFailed { stderr_tail, .. } => {
+            let message = stderr_tail.to_ascii_lowercase();
+            [
+                "connection refused",
+                "network is unreachable",
+                "no such host",
+                "relay unreachable",
+                "unreachable relay",
+            ]
+            .iter()
+            .any(|reason| message.contains(reason))
+        }
+        _ => error.is_refused(),
+    };
+    if unsent {
         error
     } else {
         AdapterError::MentionUncertain(Box::new(error))
@@ -2319,6 +2343,28 @@ mod tests {
         assert_eq!(verdict["test_integrity"]["notes"], "verified cleanly");
     }
 
+    #[test]
+    fn mention_distinguishes_pre_dispatch_errors() {
+        assert!(matches!(
+            mention_error(AdapterError::Io(std::io::ErrorKind::NotFound.into())),
+            AdapterError::Io(_)
+        ));
+        let failed = |s: &str| {
+            mention_error(AdapterError::CommandFailed {
+                program: "buzz".into(),
+                code: Some(1),
+                stderr_tail: s.into(),
+            })
+        };
+        assert!(matches!(
+            failed("dial tcp: connection refused"),
+            AdapterError::CommandFailed { .. }
+        ));
+        assert!(matches!(
+            failed("connection reset"),
+            AdapterError::MentionUncertain(_)
+        ));
+    }
     #[test]
     fn parse_send_event_id_validates_acceptance_and_hex64() {
         let id = "f".repeat(64);

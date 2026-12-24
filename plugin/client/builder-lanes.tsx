@@ -1,3 +1,4 @@
+import { attemptLabel, retryAllowed } from "./flow-view";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
@@ -1590,7 +1591,7 @@ function ManagedRunsPanel({
           const reviewer = formatProviderModel(run.reviewer_provider, run.reviewer_model);
           const prHref = safeHttpsUrl(run.pr_url);
           const canRetry =
-            ["failed", "needs_you", "interrupted"].includes(run.stage) && run.canRetry &&
+            ["failed", "needs_you", "interrupted"].includes(run.stage) && retryAllowed(run) &&
             !targets.isError && targets.data?.includes(run.target_id);
           const canPublish =
             (run.stage === "ready" || run.stage === "publication_attention") && Boolean(run.head);
@@ -1631,7 +1632,7 @@ function ManagedRunsPanel({
                     {run.identifier}
                   </Text>
                   <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                    {run.target_id} · attempt {run.attemptLabel ?? run.attempt}
+                    {run.target_id} · {attemptLabel(run)}
                     {run.task_kind ? ` · ${run.task_kind}` : ""}
                   </Text>
                 </View>

@@ -1116,6 +1116,7 @@ pub async fn recent_runs_fast(
         out.push(FastRunSummary {
             can_retry: false,
             attempt_label: String::new(),
+            fix_round: 0,
             id: run.id.clone(),
             issue_id: run.issue_id,
             identifier: run.identifier.clone(),
@@ -1239,6 +1240,7 @@ pub async fn recent_runs_fast(
         for (row, run) in out.iter_mut().zip(&runs) {
             row.can_retry = budgets.can_retry(run);
             row.attempt_label = budgets.label(run);
+            row.fix_round = budgets.for_run(&run.id).revisions;
             if let Some((p, m)) = coder_by_run.get(&row.id) {
                 row.coder_provider = Some(p.clone());
                 if !m.is_empty() {

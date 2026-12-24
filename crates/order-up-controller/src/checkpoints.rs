@@ -2146,6 +2146,7 @@ mod tests {
             checkpoint_source: Some("receipt".to_owned()),
             pod_name: None,
             pod_phase: None,
+            agent_started: None,
             container_state: None,
             waiting_reason: None,
             node_name: None,

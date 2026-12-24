@@ -801,7 +801,7 @@ pub async fn queue_auto_recovery(
     let stage_id: String = row.get("stage_id");
     let setup = req.setup_limit.is_some()
         && row.get::<Option<String>, _>("head").is_none()
-        && !crate::controller_store::has_coder_tools(&mut *conn, &req.run_id, attempt).await?;
+        && !crate::controller_store::has_coder_activity(&mut *conn, &req.run_id, attempt).await?;
     let counts = crate::controller_store::retry_counts(&mut *conn, &req.run_id).await?;
     if stage != "coding"
         || attempt != req.from_attempt

@@ -10843,6 +10843,7 @@ async fn controller_tick_persists_periodic_cluster_metrics_when_idle() {
                     checkpoint_source: None,
                     pod_name: Some("sb-live-1-pod".into()),
                     pod_phase: Some("Running".into()),
+                    agent_started: Some(true),
                     container_state: Some("running".into()),
                     waiting_reason: None,
                     node_name: Some("ip-10-0-1-77".into()),
@@ -13781,48 +13782,66 @@ impl order_up_adapters::cluster::SandboxControl for ImagePullFailure {
 
 #[tokio::test]
 async fn remote_setup_failure_survives_restart() {
-    let h = setup_harness_with_config(
-        CoderBehavior::AwaitStartup,
-        MockVerifier::new(true),
-        None,
-        1,
-        1,
-        0,
-        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
-    )
-    .await;
-    *h.paseo.coder_status_override.lock().unwrap() = Some("running".into());
-    let queued = h
-        .controller
-        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
-        .await
-        .unwrap();
-    let id = queued["run_id"].as_str().unwrap().to_owned();
-    let h = restart_with_sandbox(h, Some(Arc::new(ImagePullFailure))).await;
-    h.controller
-        .run_tick(CancellationToken::new(), true)
-        .await
-        .unwrap();
-    let launched = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
-    assert!(launched.agent_id.is_some());
-    h.controller
-        .run_tick(CancellationToken::new(), true)
-        .await
-        .unwrap();
-    let h = restart(h).await;
-    let failed = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
-    assert!(
-        failed.summary.contains("ImagePullBackOff"),
-        "{}",
-        failed.summary
-    );
-    assert!(failed.is_setup_attempt());
-    h.db.queue_retry(id.clone(), 1, 2, failed.profile_hash, failed.fingerprint)
-        .await
-        .unwrap();
-    let h = restart(h).await;
-    assert_eq!(h.db.retry_counts(&id).await.unwrap().setup, 1);
-    close_writer(h.writer).await;
+    for (status, assigned, content) in [
+        ("running", false, "dispatch"),
+        ("error", false, "dispatch"),
+        ("error", true, "editing"),
+        ("error", true, "```order-up-checkpoint\n{}\n```"),
+    ] {
+        let h = setup_harness_with_config(
+            CoderBehavior::AwaitStartup,
+            MockVerifier::new(true),
+            None,
+            1,
+            1,
+            0,
+            |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+        )
+        .await;
+        *h.paseo.coder_status_override.lock().unwrap() = Some(status.into());
+        *h.paseo.agent_log_items.lock().unwrap() =
+            vec![json!({"id":"event","from_assigned_agent":assigned,"content":content})];
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        let h = restart_with_sandbox(h, Some(Arc::new(ImagePullFailure))).await;
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let launched = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert!(launched.agent_id.is_some());
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let h = restart(h).await;
+        let failed = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert!(
+            failed.summary.contains(if status == "error" {
+                "Remote sandbox setup failed"
+            } else {
+                "ImagePullBackOff"
+            }),
+            "{}",
+            failed.summary
+        );
+        if assigned {
+            assert!(!failed.is_setup_attempt());
+            close_writer(h.writer).await;
+            continue;
+        }
+        assert!(failed.is_setup_attempt());
+        h.db.queue_retry(id.clone(), 1, 2, failed.profile_hash, failed.fingerprint)
+            .await
+            .unwrap();
+        let h = restart(h).await;
+        assert_eq!(h.db.retry_counts(&id).await.unwrap().setup, 1);
+        close_writer(h.writer).await;
+    }
 }
 
 #[tokio::test]

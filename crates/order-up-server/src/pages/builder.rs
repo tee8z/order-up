@@ -110,7 +110,9 @@ fn render_builder_ops_footer(
                                             }
                                             br;
                                             span class="muted small" {
-                                                (run.target_id) " · attempt " (run.attempt)
+                                                (run.target_id) " · "
+                                                @if run.fix_round > 0 { (run.attempt_label) }
+                                                @else { "attempt " (run.attempt) }
                                                 @if let Some(pr) = &run.pr_url { " · " (pr_link(pr)) }
                                             }
                                         }

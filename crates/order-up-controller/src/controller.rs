@@ -5399,6 +5399,7 @@ impl Controller {
                 let mut v = serde_json::to_value(run).unwrap_or(Value::Null);
                 v["canRetry"] = json!(budgets.can_retry(run));
                 v["attemptLabel"] = json!(budgets.label(run));
+                v["fixRound"] = json!(budgets.for_run(&run.id).revisions);
                 if run.stage == "needs_you" {
                     if let Some(question) = questions.remove(&(run.id.clone(), run.attempt)) {
                         v["inbox_question"] = json!(question);

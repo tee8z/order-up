@@ -1,3 +1,4 @@
+import { attemptLabel, retryAllowed } from "./flow-view";
 import { InboxFeedback, ShareFeedback } from "./feedback";
 import { combinePages, currentShareChat, previewKey, shareControls, shareGroups, type Preview } from "./share-digest";
 import { DeliveryPanel } from "./delivery";
@@ -622,7 +623,7 @@ function HostInbox({
         : stageName[run.stage] || run.stage;
     const tagParts = [
       run.feedback_parent ? "PR follow-up" : null,
-      `Attempt ${run.attemptLabel ?? run.attempt}`,
+      attemptLabel(run),
       run.stage_id ? `${run.stage_id} stage` : run.task_kind ? run.task_kind : null,
     ].filter(Boolean);
 
@@ -922,7 +923,7 @@ function HostInbox({
           )}
           {!run.feedback_parent && data?.targets?.some(t => t.id === run.target_id) &&
             ["failed", "needs_you", "interrupted"].includes(run.stage) &&
-            run.canRetry && (
+            retryAllowed(run) && (
               <ActionBtn
                 label="Retry with latest replies"
                 tone={run.stage === "failed" ? "danger" : "attention"}
@@ -1011,7 +1012,7 @@ function HostInbox({
               {run && (
                 <View style={{ marginLeft: 6 }}>
                   <StatusPill
-                    label={`${stageName[run.stage] || run.stage} · #${run.attempt}`}
+                    label={`${stageName[run.stage] || run.stage} · ${attemptLabel(run)}`}
                     color={runAccent ?? c.foregroundMuted}
                     c={c}
                   />
@@ -1042,7 +1043,7 @@ function HostInbox({
         {item && wait && (
           <View style={{ marginTop: 8 }}>
             <Text style={{ color: c.foregroundMuted, fontSize: 13, marginBottom: 8 }}>
-              {run ? `${run.target_id} · Attempt ${run.attempt}` : `Lific · Request #${wait.id}`}
+              {run ? `${run.target_id} · ${attemptLabel(run)}` : `Lific · Request #${wait.id}`}
               {" · "}{wait.created_by || "Requester unavailable"}
               {" · "}{ago(wait.created_at, now) || "Request time unavailable"}
               {wait.paseo_decision && !wait.paseo_agent_id ? " · Chat pending" : ""}
@@ -1119,7 +1120,7 @@ function HostInbox({
                 }}
               >
                 <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600" }}>
-                  Superseded · {stageName[run.stage] || run.stage} · attempt {run.attemptLabel ?? run.attempt}
+                  Superseded · {stageName[run.stage] || run.stage} · {attemptLabel(run)}
                 </Text>
                 <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
                   {moved(run.updated, run.created)}

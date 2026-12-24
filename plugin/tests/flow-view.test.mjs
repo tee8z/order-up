@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {age, capacity, firstTarget, load, notQueued, queueLine, reworkReason, routeReworkSummary,
+import {attemptLabel, retryAllowed, age, capacity, firstTarget, load, notQueued, queueLine, reworkReason, routeReworkSummary,
   stationOldestAge, stationSignal, targetConfigState, ticketLine, ticketRefireNote, ticketSignal,
   unconfiguredPaseoProjects} from "../client/flow-view.ts";
 
@@ -176,4 +176,20 @@ test("every refire arrow asks for text presentation, not the emoji glyph", async
       assert.doesNotMatch(source, /↩(?!︎)/, name + " has a bare refire arrow");
     }
   }
+});
+
+test("server retry decisions override legacy limits in both directions", () => {
+  assert.equal(retryAllowed({attempt:4, canRetry:true}), true);
+  assert.equal(retryAllowed({attempt:1, canRetry:false}), false);
+  assert.equal(retryAllowed({attempt:2}), true);
+  assert.equal(retryAllowed({attempt:3}), false);
+  assert.equal(retryAllowed({attempt:3, attempts:4}), true);
+  assert.equal(attemptLabel({attempt:4, attemptLabel:"2/3"}), "attempt 2/3");
+});
+
+test("fix rounds refire without consuming a coding attempt", () => {
+  const fix = ticket("moving", {fixRound:3});
+  assert.match(ticketLine(fix, NOW), /fix round 3\/3/);
+  assert.match(ticketRefireNote(fix, {id:"coding"}).text, /Refired · fix round 3\/3/);
+  assert.equal(routeReworkSummary([{id:"coding", label:"Coding", tickets:[fix]}]).refiredCount, 1);
 });

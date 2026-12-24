@@ -5,10 +5,26 @@
 // each, and an andon signal on the station where a problem is. Every signal is a symbol
 // and a word as well as a colour, so it reads without colour.
 
+type RetryInfo = {attempt:number; attempts?:number; fixRound?:number; canRetry?:boolean; attemptLabel?:string};
+
+// Older controllers only supplied attempt counts.
+export function retryAllowed(run:RetryInfo):boolean {
+  return run.canRetry ?? (run.attempt < (run.attempts ?? 3));
+}
+
+export function isRefired(run:{attempt?:number; fixRound?:number}):boolean {
+  return (run.fixRound ?? 0) > 0 || (run.attempt ?? 1) > 1;
+}
+
+export function attemptLabel(run:RetryInfo):string {
+  if (run.fixRound) return "fix round " + run.fixRound + "/3";
+  return "attempt " + (run.attemptLabel ?? (run.attempt + "/" + (run.attempts ?? 3)));
+}
+
 export type TicketState = "moving"|"waiting"|"decision"|"stopped"|"stopping"|"done"|"cancelled"|"closed";
 // A state is any word: one this plugin does not know reads as unknown, not as an error.
 export type Ticket = {runId:string; issueRef:string|null; title:string; state:string;
-  waiting:boolean; attempt:number; attempts:number; since:string|null; started:string|null;
+  waiting:boolean; fixRound?:number; attempt:number; attempts:number; since:string|null; started:string|null;
   failedCheck:string|null; placed:boolean; summary:string; offRoute?:unknown};
 export type Station = {id:string; label:string; tickets:readonly Ticket[]};
 export type Tone = "attention"|"accent"|"muted";
@@ -101,7 +117,7 @@ export function ticketLine(ticket:Ticket, now:number):string {
   }
   const total = age(ticket.started, now);
   if (total && ticket.state !== "done") parts.push(total + " since queued");
-  if (ticket.attempt > 1) parts.push("attempt " + ticket.attempt + "/" + ticket.attempts);
+  if (isRefired(ticket)) parts.push(attemptLabel(ticket));
   if (!ticket.placed) parts.push("where it stopped is not recorded");
   return parts.join(" · ");
 }
@@ -294,7 +310,7 @@ export type ReworkStation = {
   id:string;
   label:string;
   type?:string|null;
-  tickets:readonly {state:string; attempt?:number; attempts?:number; followUp?:unknown; offRoute?:unknown}[];
+  tickets:readonly {state:string; fixRound?:number; attempt?:number; attempts?:number; followUp?:unknown; offRoute?:unknown}[];
 };
 
 export type RouteReworkSummary = {
@@ -327,7 +343,7 @@ export function routeReworkSummary(stations:readonly ReworkStation[]):RouteRewor
     for (const ticket of station.tickets) {
       if (ticket.offRoute) continue;
       const active = !TERMINAL_STATES.has(ticket.state);
-      if (active && ((ticket.attempt ?? 1) > 1 || Boolean(ticket.followUp))) {
+      if (active && (isRefired(ticket) || Boolean(ticket.followUp))) {
         refiredCount += 1;
       }
       if (isSource && (ticket.state === "stopped" || ticket.state === "decision")) {
@@ -350,13 +366,13 @@ export function routeReworkSummary(stations:readonly ReworkStation[]):RouteRewor
 // Explicit callout on a ticket when it has already looped back (attempt > 1) or is stopped/waiting
 // at a review or verification station where changes send it back to Coding.
 export function ticketRefireNote(
-  ticket:{state:string; attempt:number; attempts:number},
+  ticket:{state:string; fixRound?:number; attempt:number; attempts:number},
   station:{id:string; type?:string|null},
 ):{text:string; tone:Tone}|null {
-  if (ticket.attempt > 1) {
+  if (isRefired(ticket)) {
     const attentionState = ticket.state === "stopped" || ticket.state === "decision";
     return {
-      text:"↩︎ Refired · attempt " + ticket.attempt + "/" + ticket.attempts,
+      text:"↩︎ Refired · " + attemptLabel(ticket),
       tone:attentionState ? "attention" : "accent",
     };
   }
