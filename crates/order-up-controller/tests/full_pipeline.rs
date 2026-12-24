@@ -2426,6 +2426,20 @@ async fn isolated_coder_adopts_lost_launch_reply_and_replayed_dispatch() {
         let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
         assert_eq!(run.stage, "coding", "{}", run.summary);
         let row = h.db.coding_session(id, 1).await.unwrap().unwrap();
+        let assignments =
+            h.db.rounds_for_run_kind(id, "coder_assignment")
+                .await
+                .unwrap();
+        let detail: Value =
+            serde_json::from_str(assignments[0].detail.as_deref().unwrap()).unwrap();
+        let route = &detail["routing"];
+        assert_eq!(route["version"], 1);
+        assert_eq!(route["shadow"]["model"], "first_full_failure_beta_v1");
+        assert!(route["shadow"].get("recommended_index").is_none());
+        assert_eq!(route["reason"], "priority");
+        assert_eq!(route["selected_index"], 0);
+        assert_eq!(route["candidates"][0]["model"], row.model);
+        assert!(route["candidates"][0].get("busy").is_none());
         let cwd = h.state_dir.join(id).join("1/implement").join(row.session);
         assert!(cwd.join("src/lib.rs").is_file());
         assert_eq!(h.paseo.launched.lock().unwrap().len(), 1);
@@ -2694,6 +2708,30 @@ async fn integrity_protected_paths_and_verifier_failure_halt_at_needs_you() {
             "unexpected summary: {}",
             run.summary
         );
+        let markers =
+            h.db.rounds_for_run_kind(&run_id, "coder_verification")
+                .await
+                .unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].outcome.as_deref(), Some("fail"));
+        assert!(
+            order_up_db::coder_history::has_execution_receipt(h.db.readers(), markers[0].id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(markers[0].detail, run.stage_hash);
+        assert_eq!(markers[0].head, run.head);
+        let rounds = h.db.rounds_for_run_kind(&run_id, "full").await.unwrap();
+        let detail: serde_json::Value =
+            serde_json::from_str(rounds[0].detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["tree"].as_str(), Some(run.tree.as_deref().unwrap()));
+        assert_eq!(
+            detail["stage_hash"].as_str(),
+            Some(run.stage_hash.as_deref().unwrap())
+        );
+        assert_eq!(detail["profile_hash"], run.profile_hash);
+        assert_eq!(detail["target_id"], run.target_id);
+        assert_eq!(detail["failed_stage"], "unit");
         close_writer(h.writer).await;
     }
 }
@@ -10516,6 +10554,120 @@ async fn hosted_persona_roles_gate_automatic_and_manual_assignments() {
 }
 
 #[tokio::test]
+async fn pinned_coder_assignment_records_only_the_pinned_candidate() {
+    check_pinned_assignment("insufficient_history").await;
+}
+
+#[tokio::test]
+async fn pinned_coder_assignment_survives_missing_history_table() {
+    check_pinned_assignment("unavailable").await;
+}
+
+#[tokio::test]
+async fn pinned_coder_assignment_survives_history_timeout() {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        order_up_db::coder_history::STALL_CODER_HISTORY
+            .scope((), check_pinned_assignment("timeout")),
+    )
+    .await
+    .expect("stalled history must not block assignment");
+}
+
+#[tokio::test]
+async fn pinned_coder_assignment_survives_disabled_scoring() {
+    // Keep the process-wide kill switch out of other tests.
+    if std::env::var_os("ORDER_UP_DISABLE_CODER_SHADOW").is_some() {
+        check_pinned_assignment("disabled").await;
+        return;
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pinned_coder_assignment_survives_disabled_scoring",
+        ])
+        .env("ORDER_UP_DISABLE_CODER_SHADOW", "1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "{child:?}"
+    );
+}
+
+async fn check_pinned_assignment(expected_status: &str) {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    if expected_status == "unavailable" {
+        order_up_db::create_sqlite_tables_for_test(
+            &h.db_path,
+            &["ALTER TABLE verifier_stage_receipts RENAME TO unavailable_receipts"],
+        )
+        .await
+        .unwrap();
+    }
+    h.controller
+        .handle_rpc(json!({
+            "action": "agents", "operation": "coder", "provider": "codex", "revision": 0
+        }))
+        .await
+        .unwrap();
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run", "target_id": "demo", "title": "Pinned task",
+            "instructions": "Private instruction."
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    // Step on this task so the simulated history stall stays local to this assignment.
+    let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    h.controller
+        .pipeline_context()
+        .step_run(&run, CancellationToken::new())
+        .await
+        .unwrap();
+    let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    assert_eq!(run.stage, "coding", "{}", run.summary);
+    let assignments =
+        h.db.rounds_for_run_kind(id, "coder_assignment")
+            .await
+            .unwrap();
+    let detail: Value = serde_json::from_str(assignments[0].detail.as_deref().unwrap()).unwrap();
+    let route = &detail["routing"];
+    assert_eq!(detail["coder"]["provider"], "codex");
+    assert_eq!(route["reason"], "pinned");
+    let session = h.db.coding_session(id, 1).await.unwrap().unwrap();
+    assert_eq!(session.provider, "codex");
+    assert_eq!(detail["coder"]["model"], session.model);
+    assert_eq!(route["shadow"]["status"], expected_status);
+    assert!(route.get("learning").is_none());
+    if expected_status == "insufficient_history" {
+        assert_eq!(route["shadow"]["scores"][0]["observations"], 0);
+    } else {
+        assert!(route["shadow"].get("scores").is_none());
+    }
+    assert!(route["shadow"].get("recommended_index").is_none());
+    assert_eq!(route["selected_index"], 0);
+    assert_eq!(route["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(route["candidates"][0]["model"], detail["coder"]["model"]);
+    assert!(route["candidates"][0].get("busy").is_none());
+    assert!(!route.to_string().contains("Private instruction"));
+    if expected_status == "disabled" {
+        let (stage, summary) = run_until_stage(&h, id, "review_queued", 10).await;
+        assert_eq!(stage, "review_queued", "{summary}");
+        assert_eq!(h.db.rounds_for_run_kind(id, "full").await.unwrap().len(), 1);
+        assert!(h
+            .db
+            .rounds_for_run_kind(id, "coder_verification")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn simultaneous_hosted_orders_prefer_distinct_available_workers() {
     let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
@@ -10557,6 +10709,7 @@ async fn simultaneous_hosted_orders_prefer_distinct_available_workers() {
     );
     first.unwrap();
     second.unwrap();
+    let mut choices = BTreeSet::new();
     let mut providers = BTreeSet::new();
     for run in runs {
         let row =
@@ -10581,8 +10734,22 @@ async fn simultaneous_hosted_orders_prefer_distinct_available_workers() {
         assert_eq!(detail["coder"]["provider"], session.provider);
         assert_eq!(detail["coder"]["model"], session.model);
         assert!(detail.get("job_usage").is_none());
+        let route = &detail["routing"];
+        assert_eq!(route["shadow"]["status"], "unresolved_model");
+        let pool = route["candidates"].as_array().unwrap();
+        assert_eq!(pool.len(), 2);
+        let selected = route["selected_index"].as_u64().unwrap() as usize;
+        assert_eq!(pool[selected]["model"], session.model);
+        assert_eq!(pool[selected]["busy"], false);
+        assert_eq!(pool[0]["busy"], selected == 1);
+        assert!(pool.iter().all(|entry| entry.get("provider").is_none()));
+        choices.insert((selected, route["reason"].as_str().unwrap().to_owned()));
         providers.insert(session.provider);
     }
+    assert_eq!(
+        choices,
+        BTreeSet::from([(0, "priority".to_owned()), (1, "prefer_idle".to_owned())])
+    );
     assert_eq!(providers, BTreeSet::from(["claude".into(), "codex".into()]));
     close_writer(h.writer).await;
 }
@@ -15849,6 +16016,26 @@ paths = ["src/**"]
         h.verifier.calls.lock().unwrap().is_empty(),
         "expected both quick and verification phases to replay without re-invoking verifier"
     );
+
+    let markers =
+        h.db.rounds_for_run_kind(&run_id, "coder_verification")
+            .await
+            .unwrap();
+    assert_eq!(
+        markers.len(),
+        1,
+        "replay must not issue a second execution marker"
+    );
+    assert_eq!(markers[0].outcome.as_deref(), Some("pass"));
+    assert!(
+        order_up_db::coder_history::has_execution_receipt(h.db.readers(), markers[0].id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(markers[0].detail.as_deref(), Some(stage_hash.as_str()));
+    let full = h.db.rounds_for_run_kind(&run_id, "full").await.unwrap();
+    assert_eq!(full.len(), 2);
+    assert!(full[0].id < markers[0].id && markers[0].id < full[1].id);
 
     // Stored verifier evidence remains intact after replay.
     let evidence = h.db.pr_evidence_records(&run_id, 1, &head).await.unwrap();
@@ -22145,4 +22332,196 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
     assert_eq!(after_closed.summary, expected_summary);
 
     close_writer(h.writer).await;
+}
+
+mod repair_event_tests {
+    use super::*;
+    use order_up_controller::controller::repair_events::{validate, Event, Outcome, Rules};
+    use order_up_core::repair_events::FailedCheck;
+
+    fn rules(cap: u8) -> Rules {
+        serde_json::from_value(json!({"demo":{
+            "repository":"example/demo","github_app_id":7,"max_per_hour":cap,
+            "checks":{"billing":"billing::test_rounding"},
+            "alerts":{"InvoiceFailed":"billing::test_invoice"}
+        }}))
+        .unwrap()
+    }
+
+    fn check(h: &TestHarness) -> FailedCheck {
+        FailedCheck {
+            repository: "example/demo".into(),
+            branch: "main".into(),
+            sha: git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+            app_id: 7,
+            check: "billing".into(),
+            run_id: 42,
+            delivery: uuid::Uuid::new_v4().to_string(),
+            completed_at: h.db.now().unix_timestamp(),
+        }
+    }
+
+    fn firing(h: &TestHarness) -> Event {
+        Event::Firing {
+            target: "demo".into(),
+            name: "InvoiceFailed".into(),
+            fingerprint: "1234567890abcdef".into(),
+            started: h.db.now().unix_timestamp() - 5,
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_event_races_retries_and_nightly_queue_only_once() {
+        let h = nightly_auto_fix_harness(true).await;
+        let cfg = rules(3);
+        validate(&cfg).unwrap();
+        let event = check(&h);
+        let submit = || {
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+        };
+        let (first, second) = tokio::join!(submit(), submit());
+        assert!(matches!(
+            (first.unwrap(), second.unwrap()),
+            (Outcome::Queued, Outcome::Duplicate) | (Outcome::Duplicate, Outcome::Queued)
+        ));
+        let mut retry = event.clone();
+        retry.delivery = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(retry.clone()))
+                .await
+                .unwrap(),
+            Outcome::Duplicate
+        );
+        retry.run_id += 1;
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(retry))
+                .await
+                .unwrap(),
+            Outcome::Skipped
+        );
+        h.controller
+            .run_nightly_sweep_now(CancellationToken::new())
+            .await
+            .unwrap();
+        let runs = nightly_fix_runs(&h).await;
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].instructions.contains("GitHub check"));
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn repair_event_only_enrolled_current_checks_and_exact_mappings() {
+        let h = nightly_auto_fix_harness(false).await;
+        let mut cfg = rules(2);
+        let mut event = check(&h);
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&Rules::new(), Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Ignored
+        );
+        event.app_id = 9;
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Ignored
+        );
+        event.app_id = 7;
+        event.branch = "topic".into();
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Ignored
+        );
+        event.branch = "main".into();
+        event.sha = "f".repeat(40);
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event.clone()))
+                .await
+                .unwrap(),
+            Outcome::Stale
+        );
+        event.check = "unknown".into();
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(event))
+                .await
+                .unwrap(),
+            Outcome::Unmapped
+        );
+        cfg.get_mut("demo")
+            .unwrap()
+            .checks
+            .insert("unsafe".into(), "run billing::test".into());
+        assert!(validate(&cfg).is_err());
+        assert!(nightly_fix_runs(&h).await.is_empty());
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn repair_event_private_firing_alert_respects_replays_and_shared_rate_limit() {
+        let h = nightly_auto_fix_harness(false).await;
+        let cfg = rules(1);
+        let started = h.db.now().unix_timestamp() - 10;
+        let alert = || Event::Firing {
+            target: "demo".into(),
+            name: "InvoiceFailed".into(),
+            fingerprint: "1234567890abcdef".into(),
+            started,
+        };
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, alert())
+                .await
+                .unwrap(),
+            Outcome::Queued
+        );
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, alert())
+                .await
+                .unwrap(),
+            Outcome::Duplicate
+        );
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&cfg, Event::Github(check(&h)))
+                .await
+                .unwrap(),
+            Outcome::Limited
+        );
+        let runs = nightly_fix_runs(&h).await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            order_up_core::lessons::regression_fix_inputs(runs[0].task_spec.as_deref())
+                .unwrap()
+                .test,
+            "billing::test_invoice"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn repair_event_known_flakes_do_not_queue() {
+        let h = nightly_auto_fix_harness(false).await;
+        seed_test_outcome(&h, "billing::test_invoice", "flaky").await;
+        assert_eq!(
+            h.controller
+                .accept_repair_event(&rules(2), firing(&h))
+                .await
+                .unwrap(),
+            Outcome::Skipped
+        );
+        assert!(nightly_fix_runs(&h).await.is_empty());
+        close_writer(h.writer).await;
+    }
 }

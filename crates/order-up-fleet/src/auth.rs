@@ -354,7 +354,9 @@ impl TokenVerifier for Hs256JwtVerifier {
 /// Composite authenticator checking configured static tokens and pluggable JWT verifiers.
 #[derive(Clone)]
 pub struct FleetAuthenticator {
+    learning_grants: Arc<Vec<crate::config::LearningGrant>>,
     static_tokens: Arc<Vec<(String, CallerIdentity)>>,
+    delivery_tokens: Arc<Vec<(String, CallerIdentity)>>,
     verifiers: Arc<Vec<Arc<dyn TokenVerifier>>>,
 }
 
@@ -362,7 +364,7 @@ impl FleetAuthenticator {
     pub fn from_policy(policy: &AuthPolicyConfig) -> Result<Self> {
         let mut static_tokens = Vec::new();
         let mut seen = BTreeSet::new();
-        for entry in &policy.tokens {
+        for entry in policy.tokens.iter().chain(&policy.delivery_tokens) {
             anyhow::ensure!(
                 valid_subject(&entry.subject)
                     && !entry.token.is_empty()
@@ -395,9 +397,96 @@ impl FleetAuthenticator {
         }
 
         Ok(Self {
+            learning_grants: Arc::new(policy.learning_grants.clone()),
+            delivery_tokens: Arc::new(static_tokens.split_off(policy.tokens.len())),
             static_tokens: Arc::new(static_tokens),
             verifiers: Arc::new(verifiers),
         })
+    }
+
+    pub(crate) fn learning_grant(
+        &self,
+        subject: &str,
+        kitchen: &str,
+        repo: &str,
+    ) -> Option<&crate::config::LearningGrant> {
+        let mut matching = self.learning_grants.iter().filter(|g| {
+            g.subject == subject
+                && g.kitchen_id == kitchen
+                && g.repository.eq_ignore_ascii_case(repo)
+        });
+        let grant = matching.next()?;
+        // Conflicting versions can disagree about withdrawals. Never pick one.
+        matching.next().is_none().then_some(grant)
+    }
+
+    /// Background work requires an unambiguous operator-configured identity.
+    /// Never infer token claims for a JWT or union multiple callers' rights.
+    pub(crate) fn learning_sources(
+        &self,
+    ) -> impl Iterator<Item = (&CallerIdentity, &crate::config::LearningGrant)> {
+        self.learning_grants.iter().filter_map(|grant| {
+            if grant.cohorts.is_empty() {
+                return None;
+            }
+            let mut identities = self
+                .static_tokens
+                .iter()
+                .filter(|(_, c)| c.subject == grant.subject);
+            let (_, caller) = identities.next()?;
+            if identities.next().is_some() {
+                return None;
+            }
+            self.learning_grant(&grant.subject, &grant.kitchen_id, &grant.repository)
+                .map(|g| (caller, g))
+        })
+    }
+
+    /// Delivery accepts only a dedicated static credential. A JWT with a
+    /// matching subject, or a general Fleet reader, cannot claim a channel.
+    pub(crate) fn delivery_caller(&self, token: &str) -> Option<&CallerIdentity> {
+        self.delivery_tokens
+            .iter()
+            .find(|(t, _)| constant_time_token_eq(token, t))
+            .map(|(_, c)| c)
+    }
+
+    pub(crate) fn recipient(
+        &self,
+        grant: &crate::config::LearningGrant,
+    ) -> Option<&CallerIdentity> {
+        let delivery = grant.delivery.as_ref()?;
+        if self
+            .static_tokens
+            .iter()
+            .any(|(_, user)| user.subject == delivery.subject)
+            || delivery.channel.get_version_num() != 4
+            || delivery.channel.get_variant() != uuid::Variant::RFC4122
+            || self.learning_grants.iter().any(|g| {
+                g.subject == delivery.subject
+                    || (!std::ptr::eq(g, grant)
+                        && g.delivery.as_ref().is_some_and(|other| {
+                            other.subject == delivery.subject
+                                || other.channel == delivery.channel
+                                || (g.kitchen_id == grant.kitchen_id
+                                    && g.repository.eq_ignore_ascii_case(&grant.repository))
+                        }))
+            })
+        {
+            return None;
+        }
+        let mut matches = self
+            .delivery_tokens
+            .iter()
+            .filter(|(_, c)| c.subject == delivery.subject);
+        let (_, user) = matches.next()?;
+        (matches.next().is_none()
+            && !user.metrics
+            && user.allowed_developers.len() == 1
+            && user.allowed_developers.contains(&grant.developer)
+            && user.allowed_repos.len() == 1
+            && user.allows_repo(&grant.repository))
+        .then_some(user)
     }
 
     pub fn with_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
@@ -433,6 +522,9 @@ impl FleetAuthenticator {
                 return Ok(identity.clone());
             }
         }
+        if self.delivery_caller(token).is_some() {
+            return Err(AuthError::InvalidToken);
+        }
         for verifier in self.verifiers.iter() {
             if let Ok(identity) = verifier.verify(token, now) {
                 return Ok(identity);
@@ -459,6 +551,8 @@ mod tests {
             ["org/alpha".to_owned()].into_iter().collect(),
         );
         let policy = AuthPolicyConfig {
+            learning_grants: vec![],
+            delivery_tokens: vec![],
             sources: vec![],
             tokens: vec![StaticTokenPolicy {
                 subject: "dev-alice".to_owned(),

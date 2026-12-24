@@ -191,6 +191,191 @@ Fleet [selects fields](../crates/order-up-fleet/src/replica.rs) for reporting an
 The underlying replication files and SQLite caches can still contain sensitive data.
 Restrict access to the store, work directory and token files. Keep them outside version control.
 
+### First verification evidence
+
+Fleet computes private verification counts on demand. Existing policies grant
+no learning access. Only the separate delivery policy below allows an aggregate
+to leave Fleet. No learning result controls routing. The in-process reader checks the current token's developer
+and repository permissions and requires exactly one matching entry in
+`learning_grants`. Each entry binds `subject`, `organization` (repository owner),
+`developer`, `kitchen_id`, `repository`, `expires_at_unix` and an explicit
+`withdrawn_runs` list. It checks the policy again before returning counts.
+Keep withdrawals in the operator policy so a restored replica cannot undo them.
+
+Only a healthy, verified replica contributes. Each read replaces the counts for
+one kitchen, target, profile, verification manifest, task category, adapter and
+model over the last 30 days. One first-attempt session contributes at most once.
+Fleet requires a matching assignment, the first full round, its execution marker
+and a matching stage receipt. The marker and receipt must share an execution ID.
+The receipt must match the verified tree and manifest. Failures must also match
+the failed stage. Older records without execution IDs supply no samples.
+Replays, cancellations, withdrawals and unresolved
+hosted models are excluded. SQLite compares assignment fields internally.
+Predictions never supply labels or determine inclusion. Raw round detail and
+training counts stay out of dashboards, streams, MCP and Parquet.
+
+### Refresh private organization counts
+
+To opt into periodic refresh, set `cohorts` on each participating learning grant.
+Each item must specify the exact `target`, `profile_hash`, `stage_hash`,
+`task_kind`, `adapter` and `model`. Omit the list or empty it to stop refresh.
+Use one uniquely identified static policy subject with access to each participating
+developer and repository. Fleet cannot infer JWT claims during a background poll.
+Duplicate subjects and conflicting grants disable the affected contributions.
+
+The existing Fleet poll refreshes changed sources and rechecks grants, replica
+health and the 30-day window even when no events arrive. Late receipts,
+corrections and withdrawals replace the affected counts. Use the same subject,
+repository and cohort across kitchens. The internal organization total excludes
+the receiving kitchen, including when that kitchen has substantial history.
+A newly enrolled kitchen with a healthy replica can use the same calculation.
+Unavailable evidence differs from a confirmed count of zero.
+
+Keep `learning-cursors-v1.json` in the private Fleet work directory across restarts.
+It stores hashed kitchen keys, transaction positions and chain fingerprints.
+Leave `learning-cursors-v1.lock` in place. Fleet holds this lock while it caches
+cursors or completes a write. A replacement engine skips learning until it can
+acquire the lock and reread the cursor file on a subsequent poll.
+
+Fleet rebuilds counts in memory from authorized replicas. An older transaction
+or a changed chain at the same position cannot contribute. After replacing
+storage objects, a newer verified transaction may be required. Restore a damaged
+cursor file from a trusted backup before resuming learning.
+
+### Deliver private estimates
+
+Delivery is off by default. First configure the learning grants above.
+For each participating kitchen and repository, add a `delivery` object to
+its learning grant. Both contributors and recipients must opt in.
+
+- Add a dedicated static credential to `delivery_tokens` and set
+  `delivery.subject` to its unique subject. Grant only the recipient developer
+  and repository, without metrics. Keep the trainer credential inside Fleet.
+  Delivery credentials cannot read dashboards. Viewer credentials and JWTs
+  cannot claim a delivery channel.
+- Assign a unique random UUIDv4 to `delivery.channel`. Configure the same
+  channel and exact cohort set at the recipient. Never recycle a channel
+  across kitchens, repositories or organizations. Use only non-sensitive
+  labels for targets, adapters, task classes and exact model versions.
+- Use a private connection with authenticated TLS or a trusted local tunnel.
+  Do not expose this endpoint through a dashboard, public proxy or MCP.
+
+Fleet excludes the receiving kitchen, even if it has substantial history.
+The recipient must have a healthy verified replica. It needs no local samples.
+For each other kitchen, each exact cohort and each of the last 29 **complete**
+UTC days, require at least ten observations, three failures and three passes.
+These days fit entirely inside the rolling 30-day verification window.
+
+The first supported group fixes its membership and outcomes. Fleet omits
+a changed group. It also omits a new group if even one run previously
+contributed to another day or cohort in the same kitchen.
+This prevents a corrected timestamp from revealing a single outcome by
+subtraction across releases.
+Corrections still update private counts. A later complete day can contribute
+independently. Small or missing groups return no estimate. This rule protects
+individual outcomes against simple subtraction. In a two-kitchen organization
+a recipient can infer the other kitchen's supported aggregate.
+
+Keep the private cursor file across restarts. Delivery stores group and version
+fingerprints and one kitchen-scoped fingerprint per released run. These
+sensitive markers remain after expiry or withdrawal so a corrected replica
+cannot reuse those observations. They contain no raw run IDs or individual
+outcomes. Allow space for the growing history. Never reset or roll back
+the file to resume publication. Disable delivery by removing the delivery
+objects before downgrading. Older readers may reject the extended file.
+Keep publication disabled if the original release history is unavailable.
+
+#### Receive a replacement
+
+Use `GET /api/v1/fleet/learning` with the recipient bearer token. The credential
+selects the entire scope. Send no kitchen identifiers or client filters.
+Schema 1 reports a channel version, validity times in Unix seconds, a half-open
+training window and one result per configured cohort. Supported results carry
+observations and failures. Estimate first-full failure risk as
+`(failures + 1) / (observations + 2)`. Calibration remains `unvalidated`.
+Treat `suppressed` as unavailable.
+
+After accepting a snapshot, send its version in `X-Fleet-After`. Fleet checks
+the live policy and replica state again on each poll. A change returns a
+complete replacement. An unchanged request ends with 204 after 20 seconds.
+Repeat on timeout and reconnect. Versions refresh each minute on the existing
+Fleet poll and expire within two minutes, earlier at grant expiry or UTC midnight.
+
+Use [Receiver](../crates/order-up-core/src/fleet_learning.rs) to validate the
+channel, exact cohort set, schema, support, expiry and increasing version
+before replacing the local estimate. Persist the accepted version per channel.
+Gaps are safe because snapshots are complete. On 401 or 403 invalidate the
+estimate immediately. On 409 keep the prior version floor and investigate
+rollback. Retry transient failures with backoff and fall back to local data
+at expiry.
+
+#### Subscribe a kitchen in shadow mode
+
+The controller subscribes only when `ORDER_UP_FLEET_LEARNING_FILE` points
+to a private JSON file at startup. Leave this variable unset for local scoring.
+The controller reads the file once. Subsequent Fleet updates need no restart.
+The existing `ORDER_UP_DISABLE_CODER_SHADOW` switch disables both predictors.
+
+Use an absolute path to a regular file with mode `0600` or `0400`.
+Keep it outside checkouts and away from agent processes.
+The following example uses placeholders. Match the kitchen identity from
+its database and the channel, repository and complete cohort set from Fleet.
+Use a dedicated delivery credential for each subscription.
+
+```json
+{
+  "kitchen_id": "2e26a046-685a-4da3-baa4-f47c4ff7cad8",
+  "origin": "https://fleet.example",
+  "subscriptions": [{
+    "repository": "example/project",
+    "channel": "82d39065-236d-487d-8caf-64b53fa531ef",
+    "token": "REPLACE_WITH_DELIVERY_TOKEN",
+    "cohorts": [{
+      "target": "demo",
+      "profile_hash": "REPLACE_WITH_PROFILE_HASH",
+      "stage_hash": "REPLACE_WITH_STAGE_HASH",
+      "task_kind": "implement",
+      "adapter": "codex",
+      "model": "REPLACE_WITH_EXACT_MODEL"
+    }]
+  }]
+}
+```
+
+Use an HTTPS origin without a path, credentials, query or fragment.
+Only trusted tunnels on `127.0.0.1` or `[::1]` may use HTTP.
+The client ignores proxy settings and rejects redirects.
+Configure up to eight distinct repositories and 128 cohorts per repository.
+Configuration and individual responses each have a 256 KiB limit.
+
+Each channel persists its accepted version and issue time under the controller
+state directory in `fleet-learning-<channel>.json`. Keep these files across
+restarts and rollbacks. The controller waits for a newer complete snapshot
+before using Fleet again. Failed persistence stops that subscription.
+Authorization loss, rollback and incompatible updates clear cached estimates.
+During an outage the last valid estimate remains available until expiry.
+Once either clock observes expiry, moving the wall clock back cannot restore
+that estimate. A newer authorized version is required.
+After a restart the subscriber retries a busy channel lock while a previous
+save finishes. It reads the durable version before polling again.
+Unset the file variable and restart the controller to disable the subscriber.
+Keep the version files when disabling it.
+
+The assignment records optional `routing.learning` scores in candidate order
+after selecting the coder. Missing or suppressed peers contribute no score.
+The original `routing.shadow` diagnostic and its minimum support stay unchanged.
+With no local history the combined estimate equals the peer estimate.
+Otherwise the advisory calculation uses separate smoothed probabilities.
+Local support uses recent provider and model history for the target, profile
+and verification stage. Fleet support also requires the exact task kind and adapter.
+
+Peer support starts at the smaller of 20 and the peer observation count.
+Divide that support by `1 + snapshot_age_seconds / 60` and by
+`1 + 4 * abs(local_probability - fleet_probability)`.
+The peer weight is the discounted support divided by its sum with local observations.
+These weights are experimental. Scores never change eligibility, pins, quotas,
+selection, review or verification. Only confirmed outcomes supply training evidence.
+
 ## Check the connection
 
 Run `curl -fsS http://127.0.0.1:8742/ready` on the Fleet host. Expect `ok` when the service is listening.

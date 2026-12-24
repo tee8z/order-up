@@ -376,6 +376,30 @@ pub async fn run_detail(
     }
 }
 
+/// Local owner diagnostic. GET bypasses the write middleware, so check both
+/// the verified loopback host and the configured owner credential here.
+pub async fn coder_shadow(
+    Actor::Owner { host }: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let token = state.api_write_token.as_deref().filter(|t| !t.is_empty());
+    let response = if token.is_none()
+        || headers.contains_key(header::AUTHORIZATION)
+        || crate::router::verify_local_api_write(&host, &headers, token).is_err()
+    {
+        StatusCode::FORBIDDEN.into_response()
+    } else {
+        match order_up_db::coder_shadow::first_assignment(state.db.readers(), &id).await {
+            Ok(Some(check)) => json_ok(check),
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], response).into_response()
+}
+
 /// `GET /api/v1/runs/{id}/checkpoints` — durable harness checkpoints and recent
 /// structured `attempt_events` for a run (`LAB-173`).
 pub async fn run_checkpoints(

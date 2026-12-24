@@ -1366,6 +1366,7 @@ enum QueuedTaskKind {
 /// Shared dependencies injected into every pipeline worker step.
 #[derive(Clone)]
 pub struct PipelineContext {
+    pub(crate) fleet: crate::fleet_learning::Cache,
     pub(crate) draft_edit_locks: Arc<crate::controller::KeyedAsyncLocks<(String, u64)>>,
     pub(crate) coder_poll_trackers: Arc<Mutex<CoderPollTrackers>>,
     pub(crate) review_authority:
@@ -2291,6 +2292,7 @@ impl PipelineContext {
         tree: &str,
         stage_hash: &str,
         phase: &str,
+        execution_id: Option<Uuid>,
         stages: &[(String, String)],
         outcome: &str,
         duration_ms: Option<i64>,
@@ -2311,6 +2313,7 @@ impl PipelineContext {
                     tree: tree.to_owned(),
                     stage_hash: stage_hash.to_owned(),
                     phase: phase.to_owned(),
+                    execution_id: execution_id.map(|id| id.to_string()),
                     stage_name: stage_name.clone(),
                     inputs_digest: digest.clone(),
                     outcome: outcome.to_owned(),
@@ -3474,7 +3477,8 @@ impl PipelineContext {
         // Implementation run: verify stage manifest declares a verification gate,
         // except for `bootstrap-verification` which is specifically allowed to
         // onboard a repository that does not yet have a verification manifest.
-        if run_task_kind(run.task_spec.as_deref()).as_deref() != Some(BOOTSTRAP_VERIFICATION_TASK) {
+        let kind = run_task_kind(run.task_spec.as_deref());
+        if kind.as_deref() != Some(BOOTSTRAP_VERIFICATION_TASK) {
             let _ = policy.verification_stages()?;
         }
         let bundle_name = format!("{}-{}-base.bundle", run.id, run.attempt);
@@ -3535,11 +3539,91 @@ impl PipelineContext {
                     Some(run.target_id.as_str()), &profile.repository),
             });
         }
-        let describe_assignment = move |coder: &crate::config::AgentActor, family: Option<&str>| {
-            detail["coder"] = json!({ "provider": coder.provider, "model": coder.model });
-            detail["coder_family"] = json!(family);
-            detail
+        // Snapshot the same effective policy as selection. Only the hosted writer
+        // knows which workers are busy at the instant the assignment commits.
+        let pool: Vec<_> = agent_policy
+            .eligible_coders(&prefs, &available, &cooldowns)
+            .collect();
+        let pinned = prefs.coder.is_some();
+        let task_kind = match kind.as_deref() {
+            Some(
+                k @ (BOOTSTRAP_VERIFICATION_TASK
+                | REGRESSION_FIX_TASK
+                | SKILL_CONSOLIDATE_TASK
+                | order_up_core::lessons::PR_REVISE_TASK
+                | "dependency-update"
+                | "flaky-test"),
+            ) => k,
+            None => "implement",
+            _ => "other",
         };
+        let (shadow, history) =
+            crate::coder_shadow::predict(&self.db, run, &policy.hash, &agent_policy, &pool).await;
+        let comparison = self.fleet.prepare(
+            crate::fleet_learning::Scope {
+                repository: &profile.repository,
+                target: &run.target_id,
+                profile_hash: &run.profile_hash,
+                stage_hash: &policy.hash,
+                task_kind,
+            },
+            &agent_policy,
+            &pool,
+            history.as_deref(),
+        );
+        let candidates: Vec<_> = pool
+            .into_iter()
+            .map(|candidate| {
+                let entry = json!({
+                    "adapter": agent_policy.adapter_name(&candidate.provider),
+                    "model": candidate.model,
+                    "family": agent_policy.model_family_for(&candidate.provider, &candidate.model),
+                });
+                (candidate.provider, entry)
+            })
+            .collect();
+        detail["routing"] = json!({
+            "version": 1,
+            "shadow": shadow,
+            "preferences_revision": prefs.revision,
+            "task_kind": task_kind,
+            "instruction_bytes": run.instructions.len(),
+            "feedback": run.feedback_parent.is_some(),
+            "stage_hash": policy.hash,
+        });
+        let describe_assignment =
+            move |coder: &AgentActor, family: Option<&str>, busy: Option<&[String]>| {
+                let selected = candidates
+                    .iter()
+                    .position(|(provider, _)| provider == &coder.provider);
+                detail["routing"]["selected_index"] = json!(selected);
+                if let Some(scores) = comparison.and_then(|input| {
+                    input.scores(time::OffsetDateTime::now_utc().unix_timestamp())
+                }) {
+                    detail["routing"]["learning"] = scores;
+                }
+                detail["routing"]["reason"] = json!(if pinned {
+                    "pinned"
+                } else if selected == Some(0) {
+                    "priority"
+                } else {
+                    "prefer_idle"
+                });
+                detail["routing"]["candidates"] = Value::Array(
+                    candidates
+                        .into_iter()
+                        .map(|(provider, mut entry)| {
+                            if let Some(busy) = busy {
+                                entry["busy"] = json!(busy.contains(&provider));
+                            }
+                            entry
+                        })
+                        .collect(),
+                );
+                detail["coder"] = json!({ "provider": coder.provider, "model": coder.model });
+                detail["coder_family"] = json!(family);
+                detail
+            };
 
         let actor = if hosted && prefs.coder.is_none() {
             let agent_policy_c = agent_policy.clone();
@@ -3562,7 +3646,8 @@ impl PipelineContext {
                     );
                     let coder_family =
                         agent_policy_c.model_family_for(&chosen.provider, &chosen.model);
-                    let assignment_detail = describe_assignment(&chosen, coder_family.as_deref());
+                    let assignment_detail =
+                        describe_assignment(&chosen, coder_family.as_deref(), Some(busy));
                     let detail = serde_json::to_string(&assignment_detail)
                         .map_err(|err| order_up_core::OrderUpError::InvalidData(err.to_string()))?;
                     Ok(order_up_db::write_db::CodingAssignmentSelection {
@@ -3599,7 +3684,7 @@ impl PipelineContext {
             chosen
         } else {
             let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
-            let assignment_detail = describe_assignment(&actor, coder_family.as_deref());
+            let assignment_detail = describe_assignment(&actor, coder_family.as_deref(), None);
             self.db
                 .begin_coding_assignment(
                     (actor.provider.clone(), actor.model.clone()),
@@ -5482,6 +5567,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         tree: &str,
         policy: &crate::stages::StagePlan,
         generation: i64,
+        execution_id: Uuid,
         started_stamp: String,
         status_profile: Option<&TargetProfile>,
         pipeline_telemetry_ctx: &crate::scope::PhaseTelemetryContext<'_>,
@@ -5540,6 +5626,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             tree,
             &policy.hash,
             "verification",
+            Some(execution_id),
             &[(stage_name.to_owned(), failed_digest)],
             "fail",
             Some(verif_elapsed_ms),
@@ -5573,6 +5660,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     tree,
                     &policy.hash,
                     trigger,
+                    None,
                     &[(
                         stage_name.to_owned(),
                         verifier_stage_inputs_digest(
@@ -5623,7 +5711,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .chars()
             .take(240)
             .collect();
-        let _ = self
+        let recorded = self
             .db
             .record_round(RecordRoundRequest {
                 run_id: run.id.clone(),
@@ -5631,17 +5719,33 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 round: 1,
                 kind: "full".to_owned(),
                 head: Some(head.to_owned()),
-                started: started_stamp,
+                started: started_stamp.clone(),
                 finished: Some(finished_stamp),
                 outcome: Some("fail".to_owned()),
                 detail: Some(serde_json::to_string(&json!({
                     "failed_stage": stage_name,
+                    "tree": tree,
+                    "stage_hash": policy.hash,
+                    "profile_hash": run.profile_hash,
+                    "target_id": run.target_id,
                     "failure_signature": sig,
                     "summary": fail_summary,
                 }))?),
                 reviewer_provider: None,
             })
             .await;
+        if recorded.is_ok() {
+            crate::coder_shadow::record_execution(
+                &self.db,
+                run,
+                head,
+                &policy.hash,
+                started_stamp,
+                "fail",
+                execution_id,
+            )
+            .await;
+        }
         let review_suffix = extra_review_note.unwrap_or_default();
         let err_msg =
             format!("Verification stage `{stage_name}` failed: {fail_summary}{review_suffix}");
@@ -5672,6 +5776,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         tree: &str,
         policy_hash: &str,
         generation: i64,
+        execution_id: Uuid,
         acceptance_tests: &[String],
         pipeline_telemetry_ctx: &crate::scope::PhaseTelemetryContext<'_>,
         verif_scope: Option<&crate::scope::ResolvedScope>,
@@ -5737,6 +5842,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             tree,
             policy_hash,
             "verification",
+            Some(execution_id),
             verif_digests,
             "pass",
             Some(verif_elapsed_ms),
@@ -5755,6 +5861,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         tree: &str,
         policy_hash: &str,
         started_stamp: String,
+        verification_execution: Option<Uuid>,
         verifier_result: Option<(i64, String)>,
         has_base_verification_gate: bool,
         target_profile: Option<&TargetProfile>,
@@ -5828,7 +5935,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     round: 1,
                     kind: "full".to_owned(),
                     head: Some(head.to_owned()),
-                    started: started_stamp,
+                    started: started_stamp.clone(),
                     finished: None,
                     outcome: Some("pass".to_owned()),
                     detail: Some(identity_json),
@@ -5838,6 +5945,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 receipt_req,
             )
             .await?;
+        if let (Some(execution_id), Some(_)) = (verification_execution, &committed) {
+            crate::coder_shadow::record_execution(
+                &self.db,
+                run,
+                head,
+                policy_hash,
+                started_stamp,
+                "pass",
+                execution_id,
+            )
+            .await;
+        }
         if let Some(profile) = status_profile.filter(|_| publish_status && committed.is_some()) {
             sandbox_status(&self.config, self.github.as_ref(), profile, head, "success").await;
         }
@@ -6297,6 +6416,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy.hash,
                             "quick",
+                            None,
                             &[(stage_name.to_owned(), failed_digest)],
                             "fail",
                             Some(quick_elapsed_ms),
@@ -6385,6 +6505,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy.hash,
                             "quick",
+                            None,
                             &quick_digests,
                             "pass",
                             Some(quick_elapsed_ms),
@@ -6448,6 +6569,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             Vec::new()
         };
         let started_stamp = format_utc_seconds(self.db.now());
+        let mut verification_execution = None;
         let mut verifier_result = if has_base_verification_gate {
             let mut verif_digests: Vec<(String, String)> = if stages_to_run.is_empty() {
                 let extra = stage_receipt_extra(&self.config, None, "");
@@ -6603,6 +6725,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await;
                 replayed_ev.map(|raw| (generation, raw))
             } else {
+                // Allocate once per execution. Replays cannot reproduce this association,
+                // even when a replacement receipt has the same second, head and tree.
+                let execution_id = Uuid::new_v4();
+                verification_execution = Some(execution_id);
                 let verif_timer = Instant::now();
                 let mut verif_payload = base_payload.clone();
                 if !acceptance_tests.is_empty() {
@@ -6665,6 +6791,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         tree,
                                         &policy,
                                         generation,
+                                        execution_id,
                                         started_stamp,
                                         status_profile,
                                         &pipeline_telemetry_ctx,
@@ -6686,6 +6813,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             generation,
+                                            execution_id,
                                             &acceptance_tests,
                                             &pipeline_telemetry_ctx,
                                             verif_scope.as_ref(),
@@ -6703,6 +6831,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             started_stamp,
+                                            verification_execution,
                                             serialized,
                                             has_base_verification_gate,
                                             target_profile,
@@ -6879,6 +7008,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             generation,
+                                            execution_id,
                                             &acceptance_tests,
                                             &pipeline_telemetry_ctx,
                                             verif_scope.as_ref(),
@@ -6910,6 +7040,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             started_stamp,
+                                            verification_execution,
                                             serialized,
                                             has_base_verification_gate,
                                             target_profile,
@@ -6987,6 +7118,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         tree,
                                         &policy,
                                         generation,
+                                        execution_id,
                                         started_stamp,
                                         status_profile,
                                         &pipeline_telemetry_ctx,
@@ -7124,6 +7256,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy,
                             generation,
+                            execution_id,
                             started_stamp,
                             status_profile,
                             &pipeline_telemetry_ctx,
@@ -7144,6 +7277,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy.hash,
                             generation,
+                            execution_id,
                             &acceptance_tests,
                             &pipeline_telemetry_ctx,
                             verif_scope.as_ref(),
@@ -7280,6 +7414,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 tree,
                                 &policy.hash,
                                 "regression-proof",
+                                None,
                                 &[("regression-proof".to_owned(), rp_digest)],
                                 "fail",
                                 Some(rp_elapsed_ms),
@@ -7361,6 +7496,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 tree,
                                 &policy.hash,
                                 "regression-proof",
+                                None,
                                 &[("regression-proof".to_owned(), rp_digest)],
                                 "pass",
                                 Some(rp_elapsed_ms),
@@ -7539,6 +7675,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             tree,
             &policy.hash,
             started_stamp,
+            verification_execution,
             verifier_result,
             has_base_verification_gate,
             target_profile,
@@ -11422,6 +11559,47 @@ diff --git a/src/lib.rs b/src/lib.rs
             published_branch: None,
             order_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_coder_shadow_marker_cannot_block_pass_or_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, writer) = OrderUpWriteDb::open(&dir.path().join("runs.sqlite3"), 16, None)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(writer.run(cancel.clone()));
+        let (held, resume) = db.mutations().hold();
+        held.await.unwrap();
+        tokio::time::pause();
+        let run = test_run_with_task_spec(None);
+        for outcome in ["pass", "fail"] {
+            let start = tokio::time::Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                crate::coder_shadow::record_execution(
+                    &db,
+                    &run,
+                    "head",
+                    "gate",
+                    run.created.clone(),
+                    outcome,
+                    Uuid::new_v4(),
+                ),
+            )
+            .await
+            .expect("stalled advisory write blocked verification");
+            // Tokio rounds deadlines up to the next millisecond tick.
+            let elapsed = start.elapsed();
+            assert!(
+                (Duration::from_millis(50)..=Duration::from_millis(51)).contains(&elapsed),
+                "{outcome} marker waited {elapsed:?}",
+            );
+        }
+        tokio::time::resume();
+        resume.send(()).unwrap();
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
     }
 
     #[test]

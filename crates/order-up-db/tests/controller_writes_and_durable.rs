@@ -1741,6 +1741,7 @@ async fn replayable_harness_events_checkpoints_and_stage_receipts_round_trip() {
         outcome: "pass".to_owned(),
         duration_ms: Some(1250),
         attempt: 1,
+        execution_id: None,
         recorded_at: None,
     })
     .await
@@ -1961,6 +1962,112 @@ async fn history_scopes_search_context_and_retry_counts_to_current_profile() {
         .is_err());
     assert!(reader
         .history(scope.0, "example/demo", scope.1, search("***"))
+        .await
+        .is_err());
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn history_sql_sees_only_the_scoped_snapshot() {
+    use order_up_db::RecordAttemptEventRequest;
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("history-sql.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+    let reader = db.read_handle();
+    let scope = ("order-up", "prof-hash-1");
+    let event = |source: &str, kind: &str, status: &str, summary: &str| RecordAttemptEventRequest {
+        ts: None,
+        source: source.into(),
+        kind: kind.into(),
+        status: Some(status.into()),
+        summary: summary.into(),
+        source_event_id: format!("{source}:1:0123456789ab:{status}"),
+        target: None,
+        tool_name: None,
+        digest: None,
+    };
+    for (i, id) in ["mine", "other", "retargeted"].into_iter().enumerate() {
+        let mut req = sample_run_req(i as i64 + 1, id, "done");
+        req.run_id = Some(id.into());
+        if i == 1 {
+            req.target_id = "another".into();
+        }
+        if i == 2 {
+            req.profile_hash = "old".into();
+        }
+        db.insert_run(req).await.unwrap();
+        db.append_attempt_events(
+            id.into(),
+            1,
+            vec![
+                event(
+                    "verifier",
+                    "stage_fail",
+                    "fail",
+                    "Clippy failed token=hiddenvalue",
+                ),
+                event("paseo_text", "note", "ok", "Clippy private transcript"),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    let sql = |q: &str| order_up_db::history::HistoryRequest::Sql { sql: q.into() };
+    let run = |q: &'static str| {
+        let reader = reader.clone();
+        async move {
+            reader
+                .history(scope.0, "example/demo", scope.1, sql(q))
+                .await
+                .unwrap()["result"]
+                .clone()
+        }
+    };
+
+    let all = run("SELECT run_id, source, summary, head_prefix FROM events").await;
+    assert_eq!(all["row_count"], 1, "{all}");
+    assert_eq!(all["rows"][0][0], "mine");
+    assert_eq!(all["rows"][0][1], "verifier");
+    assert_eq!(all["rows"][0][3], "0123456789ab");
+    assert!(!all.to_string().contains("hiddenvalue"));
+    assert!(!all.to_string().contains("transcript"));
+    assert_eq!(all["snapshot"]["runs"], 1);
+
+    let fts = run(
+        "SELECT e.run_id, bm25(events_fts) FROM events_fts JOIN events e ON e.rowid=events_fts.rowid
+         WHERE events_fts MATCH 'clippy'",
+    )
+    .await;
+    assert_eq!(fts["row_count"], 1, "{fts}");
+
+    let runs = run("SELECT run_id, stage FROM runs").await;
+    assert_eq!(runs["rows"], serde_json::json!([["mine", "done"]]));
+
+    // The live database file cannot be reached from the snapshot.
+    let path = db_path.display().to_string().replace('\'', "''");
+    let attach = reader
+        .history(
+            scope.0,
+            "example/demo",
+            scope.1,
+            sql(&format!("ATTACH DATABASE '{path}' AS live")),
+        )
+        .await
+        .unwrap();
+    assert!(attach["result"]["error"].is_string(), "{attach}");
+    for q in [
+        "SELECT 1; DROP TABLE events",
+        "UPDATE events SET summary=''",
+    ] {
+        let rejected = run(q).await;
+        assert!(rejected["error"].is_string(), "{q}: {rejected}");
+        assert!(rejected["schema"].as_str().unwrap().contains("events("));
+    }
+    let bad = run("SELECT nope FROM events").await;
+    assert!(bad["error"].as_str().unwrap().contains("nope"), "{bad}");
+
+    assert!(reader
+        .history(scope.0, "example/demo", "", sql("SELECT 1"))
         .await
         .is_err());
     close_writer(writer).await;

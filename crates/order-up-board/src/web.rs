@@ -29,6 +29,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -68,13 +69,24 @@ struct WebState {
     config: Arc<Config>,
     sse_permits: Arc<Semaphore>,
     sampler: Arc<BoardSampler>,
+    shutdown: Option<watch::Receiver<()>>,
 }
 
 pub fn router(config: Arc<Config>) -> Router {
+    build_router(config, None)
+}
+
+/// Stop live event producers when the corresponding watch sender is dropped.
+pub fn router_with_shutdown(config: Arc<Config>, shutdown: watch::Receiver<()>) -> Router {
+    build_router(config, Some(shutdown))
+}
+
+fn build_router(config: Arc<Config>, shutdown: Option<watch::Receiver<()>>) -> Router {
     let state = WebState {
         config: config.clone(),
         sse_permits: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
-        sampler: BoardSampler::new(config.clone()),
+        sampler: BoardSampler::new(config.clone(), shutdown.clone()),
+        shutdown,
     };
     Router::new()
         .route("/", get(page))
@@ -89,6 +101,24 @@ pub fn router(config: Arc<Config>) -> Router {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .layer(middleware::from_fn_with_state(config, known_host))
         .with_state(state)
+}
+
+fn spawn_until_shutdown(
+    shutdown: Option<watch::Receiver<()>>,
+    work: impl Future<Output = ()> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        if let Some(mut shutdown) = shutdown {
+            let closed = async move { while shutdown.changed().await.is_ok() {} };
+            tokio::select! {
+                biased;
+                _ = closed => {}
+                _ = work => {}
+            }
+        } else {
+            work.await;
+        }
+    });
 }
 
 /// Refuse a request for any other host name. A page that DNS rebinding points at the board
@@ -968,6 +998,7 @@ struct BoardSample {
 /// lock-free `watch` channel so N concurrent SSE clients share 1 snapshot/s.
 struct BoardSampler {
     config: Arc<Config>,
+    shutdown: Option<watch::Receiver<()>>,
     tx: watch::Sender<Option<Arc<BoardSample>>>,
     subscribers: AtomicUsize,
     running: AtomicBool,
@@ -977,10 +1008,11 @@ struct BoardSampler {
 }
 
 impl BoardSampler {
-    fn new(config: Arc<Config>) -> Arc<Self> {
+    fn new(config: Arc<Config>, shutdown: Option<watch::Receiver<()>>) -> Arc<Self> {
         let (tx, _) = watch::channel(None);
         Arc::new(Self {
             config,
+            shutdown,
             tx,
             subscribers: AtomicUsize::new(0),
             running: AtomicBool::new(false),
@@ -1007,9 +1039,7 @@ impl BoardSampler {
             .is_ok()
         {
             let this = Arc::clone(self);
-            tokio::spawn(async move {
-                this.run_loop().await;
-            });
+            spawn_until_shutdown(self.shutdown.clone(), this.run_loop());
         }
     }
 
@@ -1118,7 +1148,7 @@ async fn events(State(state): State<WebState>) -> Response {
     };
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
     let mut sub = state.sampler.subscribe();
-    tokio::spawn(async move {
+    spawn_until_shutdown(state.shutdown, async move {
         let _permit = permit;
         let mut last_fp: Option<[u8; 32]> = None;
         let mut ticks_since_send: u32 = 0;
@@ -1179,7 +1209,7 @@ async fn api_events(State(state): State<WebState>) -> Response {
     };
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(4);
     let mut sub = state.sampler.subscribe();
-    tokio::spawn(async move {
+    spawn_until_shutdown(state.shutdown, async move {
         let _permit = permit;
         let mut last_fp: Option<[u8; 32]> = None;
 
@@ -1703,7 +1733,7 @@ mod tests {
     #[tokio::test]
     async fn shared_sampler_runs_lazily_shares_samples_and_stops_when_idle() {
         let (_home, config) = fixture();
-        let sampler = BoardSampler::new(config);
+        let sampler = BoardSampler::new(config, None);
         assert!(!sampler.running.load(Ordering::Acquire));
         assert_eq!(sampler.samples_taken.load(Ordering::Acquire), 0);
 

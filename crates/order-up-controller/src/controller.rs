@@ -98,6 +98,7 @@ pub mod decision_chat;
 mod discovery;
 mod draft_actions;
 mod git_enrollment;
+pub mod repair_events;
 mod reply_delivery;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
@@ -628,6 +629,7 @@ struct CachedModelCatalog {
 /// with `order-up-server`.
 #[derive(Clone)]
 pub struct Controller {
+    fleet: crate::fleet_learning::Cache,
     review_authority: Option<Arc<dyn buzz_intake::hosted::review::ReviewAuthority>>,
     deps: Arc<ControllerDeps>,
     tick_state: Arc<std::sync::Mutex<TickState>>,
@@ -636,6 +638,7 @@ pub struct Controller {
     model_catalog_cache: Arc<std::sync::Mutex<BTreeMap<String, CachedModelCatalog>>>,
     verifier_ready_cache: Arc<watch::Sender<Option<CachedVerifierReady>>>,
     watcher_run_lock: Arc<Mutex<()>>,
+    regression_locks: Arc<KeyedAsyncLocks<String>>,
     decision_wait_locks: Arc<KeyedAsyncLocks<(i64, i64)>>,
     eval_run_active: Arc<AtomicBool>,
     draft_edit_locks: Arc<KeyedAsyncLocks<(String, u64)>>,
@@ -853,6 +856,7 @@ impl Controller {
         });
         Self {
             land_dry_run_github,
+            fleet: Default::default(),
             review_authority: None,
             deps: Arc::new(deps),
             tick_state: Arc::new(std::sync::Mutex::new(TickState {
@@ -903,6 +907,7 @@ impl Controller {
             model_catalog_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             verifier_ready_cache: Arc::new(watch::channel(None).0),
             watcher_run_lock: Arc::new(Mutex::new(())),
+            regression_locks: Arc::new(KeyedAsyncLocks::default()),
             decision_wait_locks: Arc::new(KeyedAsyncLocks::default()),
             eval_run_active: Arc::new(AtomicBool::new(false)),
             draft_edit_locks: Arc::new(KeyedAsyncLocks::default()),
@@ -1194,6 +1199,7 @@ impl Controller {
 
     pub fn pipeline_context(&self) -> PipelineContext {
         PipelineContext {
+            fleet: self.fleet.clone(),
             draft_edit_locks: Arc::clone(&self.draft_edit_locks),
             coder_poll_trackers: Arc::clone(&self.coder_poll_trackers),
             review_authority: self.review_authority.clone(),
@@ -1360,6 +1366,11 @@ impl Controller {
         cancel: CancellationToken,
     ) -> Result<()> {
         let _lock = lock.into();
+        let mut subscriptions = self.fleet.start(
+            self.deps.db.clone(),
+            self.deps.config.state.clone(),
+            cancel.clone(),
+        );
         self.shutting_down.store(false, Ordering::Release);
         let pause = Duration::from_secs(self.deps.config.tick_seconds.max(1));
         while !cancel.is_cancelled() {
@@ -1373,6 +1384,10 @@ impl Controller {
             }
         }
 
+        // The supervisor joins the individual channel tasks on cancellation.
+        if let Some(Err(_)) = subscriptions.join_next().await {
+            tracing::warn!("Fleet subscription supervisor exited unexpectedly");
+        }
         self.shutdown_background_tasks().await;
         Ok(())
     }
@@ -1615,8 +1630,15 @@ impl Controller {
             if !profile.nightly.auto_regression_fix || failed_tests.is_empty() {
                 continue;
             }
+            let _guard = self.regression_locks.lock(target_id.clone()).await;
             if let Err(err) = self
-                .queue_target_regression_fixes(target_id, profile, head, failed_stage, failed_tests)
+                .queue_target_regression_fixes(
+                    target_id,
+                    profile,
+                    head,
+                    repair_events::Origin::Nightly(failed_stage),
+                    failed_tests,
+                )
                 .await
             {
                 tracing::warn!(
@@ -1633,9 +1655,9 @@ impl Controller {
         target_id: &str,
         profile: &order_up_core::config::TargetProfile,
         head: &str,
-        failed_stage: &str,
+        origin: repair_events::Origin<'_>,
         failed_tests: &[String],
-    ) -> Result<()> {
+    ) -> Result<u32> {
         use crate::nightly::{decide_auto_fix, exact_test_name, AutoFixDecision, AutoFixFacts};
         use order_up_core::test_health::TestHealthStatus;
 
@@ -1658,14 +1680,14 @@ impl Controller {
             .map(|i| i.test)
             .collect();
 
-        let cap = profile.nightly.auto_regression_fix_max_per_sweep;
+        let cap = origin.cap(profile);
         let mut queued = 0u32;
         for raw in failed_tests {
             let Some(test) = exact_test_name(raw) else {
                 tracing::info!(
                     target_id = %target_id,
                     test = %raw,
-                    "order-up nightly runner: failing test is not an exact Rust test name; not auto-queued"
+                    "order-up regression repair: failing test is not an exact Rust test name; not auto-queued"
                 );
                 continue;
             };
@@ -1681,26 +1703,26 @@ impl Controller {
                 .await?
                 .is_some();
             let decision = decide_auto_fix(AutoFixFacts {
-                enabled: profile.nightly.auto_regression_fix,
+                enabled: true, // The caller checked the source-specific opt-in.
                 flaky: flaky.contains(test),
                 duplicate: already_queued_for_sha || open_tests.contains(test),
                 queued_this_sweep: queued,
                 cap,
             });
             match decision {
-                AutoFixDecision::Disabled => return Ok(()),
+                AutoFixDecision::Disabled => return Ok(queued),
                 AutoFixDecision::SkipFlaky => {
                     tracing::warn!(
                         target_id = %target_id,
                         test = %test,
-                        "order-up nightly runner: failing test is flaky; regression-fix not queued"
+                        "order-up regression repair: failing test is flaky; regression-fix not queued"
                     );
                 }
                 AutoFixDecision::SkipDuplicate => {
                     tracing::info!(
                         target_id = %target_id,
                         test = %test,
-                        "order-up nightly runner: regression-fix already queued or open for test"
+                        "order-up regression repair: regression-fix already queued or open for test"
                     );
                 }
                 AutoFixDecision::SkipCap => {
@@ -1708,31 +1730,25 @@ impl Controller {
                         target_id = %target_id,
                         test = %test,
                         cap,
-                        "order-up nightly runner: per-sweep regression-fix cap reached"
+                        "order-up regression repair: per-sweep regression-fix cap reached"
                     );
                     break;
                 }
                 AutoFixDecision::Queue => {
                     let short_sha: String = head.chars().take(12).collect();
-                    let report = format!(
-                        "Nightly sweep stage `{failed_stage}` failed on `{}` at {short_sha}.",
-                        profile.branch
-                    );
+                    let report = origin.report(&profile.branch, &short_sha);
                     let task_spec = parse_regression_fix_task_spec(&json!({
                         "kind": REGRESSION_FIX_TASK,
                         "test": test,
                         "workspace": ".",
                         "report": report,
                     }))?;
-                    let title: String = format!("Fix nightly regression: {test}")
+                    let title: String = format!("Fix {} regression: {test}", origin.label())
                         .chars()
                         .take(240)
                         .collect();
                     let instructions = format!(
-                        "The scheduled nightly sweep found `{test}` failing on `{}` at {short_sha} \
-                         (stage `{failed_stage}`). Reproduce the failure, fix the root cause, and \
-                         keep or add a regression test so it stays green.",
-                        profile.branch
+                        "{report} Reproduce the failure in `{test}`, fix the root cause, and keep or add a regression test so it stays green."
                     );
                     let ids = TrackerlessIds {
                         prefix: "NFIX",
@@ -1748,7 +1764,7 @@ impl Controller {
                             ids,
                             Some("repair".to_owned()),
                             Some(task_spec),
-                            format!("Queued by the nightly sweep for failing test `{test}`."),
+                            format!("Queued by {} for failing test `{test}`.", origin.label()),
                         )
                         .await
                     {
@@ -1763,7 +1779,7 @@ impl Controller {
                 }
             }
         }
-        Ok(())
+        Ok(queued)
     }
 
     /// Returns the currently cached next scheduled dreams check timestamp (for tests).

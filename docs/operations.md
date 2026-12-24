@@ -372,7 +372,11 @@ This opt-in command reads local agent logs. Review its output for sensitive deta
 | Who owns the next step? | Open **Orders** and select the ticket. Check **Calls** for approval requests. |
 | Why is work waiting? | **Flow** shows available slots. [Builder in dark mode](builder.png) shows the Kitchen Brigade and queued checks. |
 | Which model ran? | **Providers** shows assignments. **Evals** compares model results. |
+| Why did the controller select this coder? | Check the [assignment and shadow estimate](observability.md#explain-a-coder-assignment) for that attempt. |
 | Why did a check fail? | Read the attempt log, then check **Health** for previous failures. |
+
+To stop advisory scoring, set `ORDER_UP_DISABLE_CODER_SHADOW=1` and restart the controller.
+Remove the variable and restart to resume scoring. Coder selection stays the same in both modes.
 
 ## Answer a worker question in a Paseo decision chat
 

@@ -32,6 +32,9 @@ use crate::storage::LtxObjectStore;
 use crate::timeline;
 use crate::warehouse::{AnalyticsError, FleetWarehouse, SourceAccess};
 
+pub(crate) mod learning;
+pub mod verification;
+
 /// Lock-free Prometheus telemetry for `GET /metrics`.
 #[derive(Debug, Default)]
 pub struct FleetMetrics {
@@ -45,7 +48,7 @@ pub struct FleetMetrics {
     pub auth_rejected_total: AtomicU64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 enum ObjectVersion {
     Listed(String),
     Content([u8; 32]),
@@ -61,6 +64,23 @@ impl ObjectVersion {
 }
 
 type VerifiedChain = BTreeMap<String, ObjectVersion>;
+
+/// The verified object list can change without replacing the live replica.
+/// Cache its digest only for the lifetime of this immutable publication.
+#[derive(Debug, Default)]
+struct PublishedChain {
+    objects: VerifiedChain,
+    fingerprint: std::sync::OnceLock<[u8; 32]>,
+}
+
+impl From<VerifiedChain> for PublishedChain {
+    fn from(objects: VerifiedChain) -> Self {
+        Self {
+            objects,
+            fingerprint: Default::default(),
+        }
+    }
+}
 
 fn db_hash(path: &std::path::Path) -> Result<[u8; 32]> {
     use std::io::Read;
@@ -80,7 +100,7 @@ fn db_hash(path: &std::path::Path) -> Result<[u8; 32]> {
 struct DevReplicaState {
     dev_id: String,
     applied_txid: u64,
-    chain: Arc<VerifiedChain>,
+    chain: Arc<PublishedChain>,
     last_synced_at: Option<OffsetDateTime>,
     last_error: Option<String>,
     repositories: BTreeSet<String>,
@@ -170,6 +190,8 @@ pub struct FleetEngine {
     // Serialize writers to the warm cache. Keep the highest advertised txid
     // for this process even if identity validation removes the live extract.
     observed_tips: Mutex<BTreeMap<String, u64>>,
+    // All app handles using this replica cache serialize cursor updates here.
+    pub(crate) learning: Arc<Mutex<learning::Learning>>,
     /// Lock-free immutable snapshot map published via copy-on-write on rare sync updates.
     replicas: watch::Sender<Arc<BTreeMap<String, DevReplicaState>>>,
     pub metrics: Arc<FleetMetrics>,
@@ -188,6 +210,7 @@ impl FleetEngine {
             warehouse,
             config,
             observed_tips: Mutex::default(),
+            learning: Default::default(),
             replicas,
             metrics: Arc::new(FleetMetrics::default()),
             fixed_now: None,
@@ -209,6 +232,7 @@ impl FleetEngine {
             warehouse,
             config,
             observed_tips: Mutex::default(),
+            learning: Default::default(),
             replicas,
             metrics: Arc::new(FleetMetrics::default()),
             fixed_now: Some(fixed_now),
@@ -272,7 +296,7 @@ impl FleetEngine {
                 DevReplicaState {
                     dev_id: dev_id.to_owned(),
                     applied_txid: 1,
-                    chain: Arc::new(VerifiedChain::new()),
+                    chain: Arc::default(),
                     last_synced_at: Some(synced_at),
                     last_error: None,
                     repositories: BTreeSet::from([repo.to_owned()]),
@@ -407,11 +431,11 @@ impl FleetEngine {
         };
         // Only skip an idle poll after checking for silent source replacement.
         let (base, mut chain) = match prior {
-            Some(chain) if self.chain_matches(&chain, &available).await? => {
+            Some(chain) if self.chain_matches(&chain.objects, &available).await? => {
                 if applied_txid == latest_txid {
                     return Ok(false);
                 }
-                (applied_txid, (*chain).clone())
+                (applied_txid, chain.objects.clone())
             }
             _ => (0, VerifiedChain::new()),
         };
@@ -472,7 +496,7 @@ impl FleetEngine {
             self.modify_replicas(|replicas| {
                 if let Some(state) = replicas.get_mut(dev_id) {
                     state.last_error = None;
-                    state.chain = Arc::new(chain);
+                    state.chain = Arc::new(chain.into());
                 }
             });
             return Ok(false);
@@ -493,7 +517,7 @@ impl FleetEngine {
                 DevReplicaState {
                     dev_id: dev_id.to_owned(),
                     applied_txid: latest_txid,
-                    chain: Arc::new(chain),
+                    chain: Arc::new(chain.into()),
                     last_synced_at: Some(synced_at),
                     last_error: None,
                     repositories: source.target_repositories.values().cloned().collect(),
@@ -583,6 +607,15 @@ impl FleetEngine {
 
     /// Background watcher loop running until `shutdown` is cancelled.
     pub async fn run_watcher(self: Arc<Self>, shutdown: CancellationToken) {
+        self.run_watcher_with(shutdown, || std::future::ready(()))
+            .await;
+    }
+
+    pub(crate) async fn run_watcher_with<F: std::future::Future<Output = ()>>(
+        &self,
+        shutdown: CancellationToken,
+        after_sync: impl Fn() -> F,
+    ) {
         let mut poll = tokio::time::interval(self.config.poll_interval);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -590,6 +623,7 @@ impl FleetEngine {
                 () = shutdown.cancelled() => break,
                 _ = poll.tick() => {
                     let _ = self.sync_once().await;
+                    after_sync().await;
                 }
             }
         }
@@ -911,7 +945,7 @@ mod tests {
                 DevReplicaState {
                     dev_id: "alice".into(),
                     applied_txid: 1,
-                    chain: Arc::new(VerifiedChain::new()),
+                    chain: Arc::default(),
                     last_synced_at: Some(now),
                     last_error: None,
                     repositories: BTreeSet::from(["org/app".into()]),

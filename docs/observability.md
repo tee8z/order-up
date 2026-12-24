@@ -10,6 +10,74 @@ Start with the ticket identifier. A run waiting for a decision, a run waiting fo
 | A check fails across runs | **Health** and event history | Compare the stage, commit and failure details. |
 | Several hosts appear idle | [Fleet](fleet.md) | Check replica freshness before interpreting activity. |
 
+## Explain a coder assignment
+
+For the first implementation attempt, use the [local shadow check](#check-one-assignment-locally).
+The controller keeps the underlying `coder_assignment` detail private.
+The existing `coder` and `session` identify the assignment. Older records lack
+`routing`. Treat them as unknown instead of reconstructing the pool from current settings.
+
+In `routing.version` 1, `candidates` lists each eligible runner's adapter, preferred
+model and family in preference order. A pin restricts the pool to one runner.
+`selected_index` is zero-based. The reason is `pinned`, `priority` or `prefer_idle`.
+Only automatic hosted selection records `busy`, measured in the assignment transaction.
+If every eligible hosted runner is busy, the first choice keeps priority.
+
+The record includes the preferences revision, verification manifest hash, task
+category, instruction byte count and whether the task follows feedback.
+Join outcomes by run, attempt and session. Keep unused alternatives unlabeled.
+A hosted model such as `buzz` can stand for a later subscription selection.
+Require execution evidence before attributing the outcome to a specific model.
+
+### Interpret the shadow prediction
+
+The controller writes `routing.shadow` before assignment. It never uses the
+prediction to select a coder, retry work or authorize a launch.
+Set `ORDER_UP_DISABLE_CODER_SHADOW=1` on the controller and restart it to disable
+scoring and execution markers. The controller waits at most 50 ms for a marker
+write. A queued write may still finish later. Verification proceeds either way.
+
+The CPU-only `first_full_failure_beta_v1` model estimates failure risk among
+attempts that reach full verification. It examines the last 512 run records
+and keeps up to 30 days of matching target, profile and verification manifest history.
+Each sample needs a matching first-attempt assignment and session. The stage receipt
+must fall within the first full verification round. Receipts can be replaced,
+and timestamps have only second precision. A receipt at either boundary counts
+only when a matching `coder_verification` record follows that full round before
+the next one. The controller writes this record after actual execution and skips
+it on replay. Older receipts strictly inside the first round remain eligible.
+A verifier failure can have infrastructure causes. Differences in task mix can also skew scores.
+
+Scores follow candidate order. For each provider and model, the estimate is
+`(failures + 1) / (observations + 2)`. A score requires at least ten observations.
+Only `ranked` includes a zero-based `recommended_index`. Its 95% Wilson interval
+must lie below every other candidate's interval. Treat separation as a heuristic.
+
+| Status | Interpretation |
+| --- | --- |
+| `insufficient_history` or `overlap` | At least one score is missing or the estimates do not separate. |
+| `score_only` | A pinned or sole candidate has enough history for a risk estimate. |
+| `no_comparison` | Retry or empty candidate pool. |
+| `unresolved_model` | The pool includes a hosted runner or an unknown model. |
+| `timeout` or `unavailable` | The history read exceeded 50 ms or failed. |
+| `disabled` | The controller has the disable variable set. |
+
+### Check one assignment locally
+
+After a normal implementation assignment, request
+`GET /api/v1/runs/{id}/coder-shadow` on the loopback listener. Send
+`X-Order-Up-Local: 1` and the configured owner credential in `X-Order-Up-Token`.
+Keep the token out of command history and reports. Without a configured token,
+or with an observer bearer or tunnel host, the server returns 403. A missing,
+ambiguous or unsupported assignment returns 404.
+
+Check `model`, `status` and `selected_score` for the recorded forecast or
+abstention. Compare `selected_index` with `expected_index`.
+`selection_matches_policy` checks the recorded choice and reason against the
+saved pin, eligible order and occupancy at assignment. It cannot independently
+verify eligibility before the snapshot. A different `recommended_index` is
+valid. Report a policy mismatch for investigation. The check never starts a run.
+
 ## Inspect a sampled grade
 
 Open `GET /api/v1/quality-scores?repos=owner/repo&status=scored` as the owner.
@@ -145,15 +213,37 @@ It combines matching records with the recent sample, removes duplicates and retu
 Pass only the citation fields for one row type to `history_read`.
 Use a lesson’s run ID and optional attempt with `history_query` to inspect recent outcomes.
 
+### Query history with SQL
+
+The fixed tools return a recent sample in fixed shapes. Use `history_sql` to write your own retrieval over the full scoped history. For example, compare passing and failing attempts, group lessons by file or area, or rank events with FTS5.
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"history_sql","arguments":{"target_id":"order-up","sql":"SELECT area, count(*) FROM lessons GROUP BY area ORDER BY 2 DESC"}}}' | order-up advisor-mcp
+```
+
+Each call builds a private in-memory snapshot. The snapshot contains only rows the fixed tools can already return for the current target and profile:
+
+| Table | Contents |
+| --- | --- |
+| `runs` | Run ID, issue identifier, title, stage, attempt, timestamps, PR URL. |
+| `events` | Verifier and controller events only, with scrubbed summaries and the verified commit prefix. |
+| `lessons` | Scrubbed work lessons with their source, scope, area, rule and file metadata. |
+| `verifications` | PR receipts and queue failures, with the same metadata as `history_read`. |
+| `events_fts`, `lessons_fts`, `verifications_fts` | FTS5 indexes. Join on `rowid` to the base table. |
+
+Limits per snapshot: 5,000 runs, 50,000 events, 20,000 lessons and 10,000 verification records. `snapshot.truncated` reports when a limit applies. The live database is never attached. Raw agent messages and tool calls are excluded.
+
+The query must be one read-only `SELECT` or `WITH` statement. An authorizer denies `ATTACH`, `PRAGMA`, writes and schema changes. The only pragma it permits is `PRAGMA data_version` with no argument, because FTS5 reads it internally. Table-valued pragma functions such as `pragma_table_info` are denied, and so are `randomblob`, `zeroblob`, `fts3_tokenizer` and `load_extension`. Use the schema returned with each error instead. A call returns up to 200 rows and 64 KiB, and stops after 2 seconds or after it writes 32 MiB to SQLite temp files. Each value is capped at 8 KiB, which fits every snapshot cell. At most two calls run at once. A busy call returns an error after 10 seconds. A rejected or failing query returns `error` with the schema. Cite results with `history_read` before you rely on them.
+
 ## Compare runtime traces
 
 A fix compiles and the tests pass. Did the failing code path change, or did the run avoid it?
 
-The `order-up-trace` crate records what a Rust binary actually ran, and `order-up trace` compares two recordings.
-A binary records traces only when it calls `order_up_trace::try_init_from_env()` and `ORDER_UP_TRACE_FILE` is set.
-The layer records only `tracing` spans, so instrument the code path first with `#[tracing::instrument]`.
+[spanshot](https://docs.rs/spanshot/0.1.0/spanshot/) records instrumented `tracing` spans and provides the `order-up trace` reports.
+The CLI reads version 1 JSONL recordings from earlier Order Up builds and other spanshot consumers, including Ghost Kitchen’s relay.
 
-`order-up-server` and `order-up` both call `try_init_from_env()` at startup.
+`order-up-server` and `order-up` both call `spanshot::try_init_from_env("ORDER_UP_TRACE")` at startup.
+Use `ORDER_UP_TRACE` for `<PREFIX>` in the CLI help.
 With `ORDER_UP_TRACE_FILE` unset they behave exactly as before. A bad trace setting prints a warning and never blocks startup.
 Other binaries, including the verifier, do not record.
 

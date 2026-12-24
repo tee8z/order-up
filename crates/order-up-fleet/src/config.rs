@@ -170,9 +170,43 @@ fn default_clock_skew_secs() -> u64 {
     60
 }
 
+pub use order_up_core::fleet_learning::LearningCohort;
+
+/// Opt-in for both contribution and receipt in one private learning group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningDelivery {
+    pub subject: String,
+    pub channel: uuid::Uuid,
+}
+
+/// Trusted operator input, separate from reader ACLs and replicated data.
+/// A grant covers one verified source and one repository in its organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningGrant {
+    pub subject: String,
+    pub organization: String,
+    pub developer: String,
+    pub kitchen_id: String,
+    pub repository: String,
+    pub expires_at_unix: i64,
+    pub withdrawn_runs: BTreeSet<String>,
+    /// Empty by default. A read grant alone never starts periodic learning.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cohorts: BTreeSet<LearningCohort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<LearningDelivery>,
+}
+
 /// Complete authentication and fail-closed repository ACL policy file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthPolicyConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learning_grants: Vec<LearningGrant>,
+    /// Never registered as general Fleet readers, even after grant removal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_tokens: Vec<StaticTokenPolicy>,
     #[serde(default)]
     pub sources: Vec<SourceBinding>,
     #[serde(default)]

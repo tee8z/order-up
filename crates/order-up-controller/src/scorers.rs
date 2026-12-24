@@ -4792,6 +4792,8 @@ labels = [
         });
 
         // Sweep 1 enumerates entries 0 and 1, then expires its deadline INSIDE `next_entry()` for entry 2.
+        // Entry 2 stalls until the gate opens, so the deadline always expires there; it only
+        // needs enough headroom for setup and entries 0..1 to finish on a loaded host.
         let _ = run_quality_scorer_sweep_inner(
             &db,
             &mock,
@@ -4799,7 +4801,7 @@ labels = [
             dir.path(),
             CancellationToken::new(),
             SweepTiming {
-                reconcile_deadline: Duration::from_millis(60),
+                reconcile_deadline: Duration::from_secs(2),
                 stale_untracked_schema_age: Duration::ZERO,
                 schema_dir_opener: Some(
                     std::sync::Arc::clone(&opener) as std::sync::Arc<dyn SchemaDirOpener>

@@ -14,7 +14,6 @@ members = [
     "crates/order-up-fleet",
     "crates/order-up-code-intel",
     "crates/order-up-diagnostics",
-    "crates/order-up-trace",
 ]
 resolver = "2"
 
@@ -43,6 +42,7 @@ sha2 = "0.10.9"
 # Standalone SQLite sole-writer kernel; opt into `macros`, `durable`, and
 # `test-support` only in the crates that use them so read-only CLI binaries stay lean.
 sole-writer = { version = "0.4.0", default-features = false, features = ["sqlx-sqlite"] }
+spanshot = "0.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3.27.0"
 thiserror = "2"

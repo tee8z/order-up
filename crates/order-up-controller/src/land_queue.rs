@@ -8038,9 +8038,9 @@ mod sandbox_phase_tests {
 
     #[test]
     fn instrumented_land_verification_records_a_compact_tree_without_argument_values() {
-        use order_up_trace::fold::FoldPolicy;
-        use order_up_trace::model::{parse_traces, Child};
-        use order_up_trace::{CompactTreeLayer, TraceConfig};
+        use spanshot::fold::FoldPolicy;
+        use spanshot::model::{parse_traces, Child};
+        use spanshot::{CompactTreeLayer, TraceConfig};
         use tracing_subscriber::layer::SubscriberExt as _;
 
         // A head value that must never reach the trace: `skip_all` drops every

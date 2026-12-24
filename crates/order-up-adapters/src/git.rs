@@ -213,6 +213,31 @@ impl GitOps {
         Ok(out.stdout_utf8()?.trim().to_string())
     }
 
+    /// Read the remote's symbolic HEAD and revision together without touching a checkout.
+    pub async fn default_revision(
+        &self,
+        state: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> AdapterResult<Option<String>> {
+        let refs = self
+            .run_git(
+                state,
+                &["ls-remote", "--symref", "--", remote, "HEAD"],
+                Duration::from_secs(6),
+            )
+            .await?;
+        let expected = format!("ref: refs/heads/{branch}\tHEAD");
+        if !refs.lines().any(|line| line == expected) {
+            return Ok(None);
+        }
+        Ok(refs
+            .lines()
+            .filter_map(|line| line.strip_suffix("\tHEAD"))
+            .find(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned))
+    }
+
     pub async fn rev_parse(&self, repo: &Path, rev: &str) -> AdapterResult<String> {
         self.run_git(
             repo,

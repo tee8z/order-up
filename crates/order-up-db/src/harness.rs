@@ -209,6 +209,9 @@ pub struct RecordVerifierStageReceiptRequest {
     pub outcome: String,
     pub duration_ms: Option<i64>,
     pub attempt: i64,
+    /// Only present for an actual full verification, never a replay.
+    #[serde(default)]
+    pub execution_id: Option<String>,
     pub recorded_at: Option<String>,
 }
 
@@ -725,9 +728,15 @@ pub async fn record_verifier_stage_receipt(
             req.outcome
         )));
     }
-    if !has_table(conn, "verifier_stage_receipts").await? {
+    let supports_execution: Option<bool> = sqlx::query_scalar(
+        "SELECT MAX(name='execution_id') FROM pragma_table_info('verifier_stage_receipts')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some(supports_execution) = supports_execution else {
         return Ok(());
-    }
+    };
     let recorded_at = req
         .recorded_at
         .as_deref()
@@ -736,25 +745,34 @@ pub async fn record_verifier_stage_receipt(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format_utc_seconds(now));
 
-    sqlx::query(
-        "INSERT OR REPLACE INTO verifier_stage_receipts
-         (run_id, head, tree, stage_hash, phase, stage_name, inputs_digest, outcome, duration_ms, attempt, recorded_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(req.run_id.trim())
-    .bind(req.head.trim())
-    .bind(req.tree.trim())
-    .bind(req.stage_hash.trim())
-    .bind(req.phase.trim())
-    .bind(req.stage_name.trim())
-    .bind(req.inputs_digest.trim())
-    .bind(&req.outcome)
-    .bind(req.duration_ms)
-    .bind(req.attempt)
-    .bind(&recorded_at)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    let query = if supports_execution {
+        sqlx::query(
+            "INSERT OR REPLACE INTO verifier_stage_receipts
+             (execution_id, run_id, head, tree, stage_hash, phase, stage_name, inputs_digest, outcome, duration_ms, attempt, recorded_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).bind(&req.execution_id)
+    } else {
+        sqlx::query(
+            "INSERT OR REPLACE INTO verifier_stage_receipts
+             (run_id, head, tree, stage_hash, phase, stage_name, inputs_digest, outcome, duration_ms, attempt, recorded_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+    };
+    query
+        .bind(req.run_id.trim())
+        .bind(req.head.trim())
+        .bind(req.tree.trim())
+        .bind(req.stage_hash.trim())
+        .bind(req.phase.trim())
+        .bind(req.stage_name.trim())
+        .bind(req.inputs_digest.trim())
+        .bind(&req.outcome)
+        .bind(req.duration_ms)
+        .bind(req.attempt)
+        .bind(&recorded_at)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
     Ok(())
 }
 

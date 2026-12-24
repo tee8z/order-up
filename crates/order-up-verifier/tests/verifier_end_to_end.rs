@@ -1286,6 +1286,7 @@ async fn env_matrix_executes_fresh_processes_across_timezones_for_non_rust_stage
 name = "Timezone and locale matrix"
 trigger = ["verification"]
 argv = ["sh", "check_tz.sh"]
+jobs_per_shard = 3
 env = { NODE_ENV = "test", PYTHONDONTWRITEBYTECODE = "1" }
 env_matrix = [
   { TZ = "UTC", LC_ALL = "C.UTF-8" },
@@ -1311,7 +1312,13 @@ env_matrix = [
     // 1. Both matrix cells pass in fresh processes with merged stage.env + cell env.
     std::fs::write(
         repo.join("check_tz.sh"),
-        "#!/bin/sh\nset -eu\necho \"PASS_CELL TZ=$TZ LC_ALL=$LC_ALL NODE_ENV=$NODE_ENV PY=$PYTHONDONTWRITEBYTECODE\"\n",
+        r#"#!/bin/sh
+set -eu
+test "$CARGO_BUILD_JOBS" = 6
+test "$RUST_TEST_THREADS" = 3
+test "$NEXTEST_TEST_THREADS" = 3
+echo "PASS_CELL TZ=$TZ LC_ALL=$LC_ALL NODE_ENV=$NODE_ENV PY=$PYTHONDONTWRITEBYTECODE"
+"#,
     )
     .unwrap();
     let head_ok = commit(&repo, "timezone-safe candidate");
@@ -1323,6 +1330,7 @@ env_matrix = [
     );
     let ok_req = json!({
         "run_id": rid1,
+        "jobs": 6,
         "attempt": 1,
         "phase": "verification",
         "bundle": bundle1.to_str().unwrap(),
