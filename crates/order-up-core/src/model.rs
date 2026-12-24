@@ -309,7 +309,77 @@ pub struct RunRow {
 /// Stable prefix persisted in run summaries for hosted review transport failures.
 pub const REVIEW_INTERRUPTED: &str = "Hosted review interrupted: ";
 
+/// Snapshot for retry decisions in the board and watcher. The writer
+/// rechecks the same limits inside its transaction.
+#[derive(Default)]
+pub struct RetryBudgets {
+    pub limits: crate::config::Limits,
+    pub counts: std::collections::BTreeMap<String, RetryCounts>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct RetryCounts {
+    pub setup: i64,
+    pub revisions: i64,
+}
+
+impl RetryCounts {
+    pub fn consumed(self, attempt: i64) -> i64 {
+        (attempt - self.setup - self.revisions).max(1)
+    }
+    pub fn allows(self, attempt: i64, setup: bool, max_attempts: i64, max_setup: u32) -> bool {
+        if setup {
+            self.setup + 1 < i64::from(max_setup)
+        } else {
+            self.consumed(attempt) < max_attempts
+        }
+    }
+}
+
+pub const MAX_REVIEW_FIX_ROUNDS: i64 = 3;
+impl RetryBudgets {
+    pub fn for_run(&self, id: &str) -> RetryCounts {
+        self.counts.get(id).copied().unwrap_or_default()
+    }
+    pub fn allows(&self, run: &RunRow) -> bool {
+        self.for_run(&run.id).allows(
+            run.effective_attempt(),
+            run.is_setup_attempt(),
+            self.limits.max_attempts as i64,
+            self.limits.max_setup_failures,
+        )
+    }
+    pub fn displayed_attempt(&self, run: &RunRow) -> i64 {
+        self.for_run(&run.id)
+            .consumed(run.effective_attempt())
+            .min(self.limits.max_attempts as i64)
+    }
+    pub fn label(&self, run: &RunRow) -> String {
+        let round = self.for_run(&run.id).revisions;
+        if round > 0 {
+            return format!("fix round {round}/{MAX_REVIEW_FIX_ROUNDS}");
+        }
+        format!(
+            "{}/{}",
+            self.displayed_attempt(run),
+            self.limits.max_attempts
+        )
+    }
+    pub fn can_retry(&self, run: &RunRow) -> bool {
+        !run.retained_review_interruption()
+            && run.feedback_parent.is_none()
+            && matches!(run.stage.as_str(), "failed" | "needs_you" | "interrupted")
+            && self.allows(run)
+    }
+}
+
 impl RunRow {
+    /// Launch or adoption sets agent_id. A frozen head or a stage run
+    /// can bypass the coder entirely and still count as work.
+    pub fn is_setup_attempt(&self) -> bool {
+        self.agent_id.is_none() && self.head.is_none() && self.stage_id.is_empty()
+    }
+
     /// A draft without a verdict must keep its candidate on retry. The writer
     /// separately verifies the quick check and the one-resume limit.
     pub fn retained_review_interruption(&self) -> bool {

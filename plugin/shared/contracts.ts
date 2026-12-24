@@ -38,7 +38,7 @@ export const issue = z.object({
 export type Issue = z.infer<typeof issue>;
 export const run = z.object({
   id: z.string(), issue_id: z.number(), identifier: z.string(), title: z.string(),
-  stage: z.string(), attempt: z.number(), created: z.string(), updated: z.string(),
+  stage: z.string(), attempt: z.number(), fixRound: z.number().int().optional(), canRetry:z.boolean().optional(), attemptLabel:z.string().optional(), created: z.string(), updated: z.string(),
   head: z.string().nullable(), tree: z.string().nullable(), agent_id: z.string().nullable(),
   target_id: z.string(), stage_id: z.string().default(""),
   inbox_question: z.object({

@@ -160,6 +160,8 @@ pub struct SandboxSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_started: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_reason: Option<String>,
@@ -178,6 +180,49 @@ pub struct SandboxSummary {
 }
 
 impl SandboxSummary {
+    pub fn recoverable_loss(&self) -> bool {
+        matches!(
+            self.ended_reason.as_deref(),
+            Some("lost" | "replaced" | "stopped")
+        )
+    }
+
+    /// Only explicit provisioning failures can override a recorded launch.
+    pub fn failed_before_work(&self) -> bool {
+        // A pending replacement says nothing about the previous worker.
+        if self.recoverable_loss()
+            || self.agent_started == Some(true)
+            || self.container_state.as_deref() == Some("running")
+        {
+            return false;
+        }
+        if self.agent_started == Some(false) && self.fatal_failure_reason().is_some() {
+            return true;
+        }
+        [self.ended_reason.as_deref(), self.waiting_reason.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|reason| {
+                reason.starts_with("init_exit_")
+                    || (self.container_state.is_some()
+                        && (reason.starts_with("exit_")
+                            || matches!(reason, "CrashLoopBackOff" | "Error")))
+                    || matches!(
+                        reason,
+                        "ImagePullBackOff"
+                            | "ErrImagePull"
+                            | "CreateContainerConfigError"
+                            | "CreateContainerError"
+                            | "InvalidImageName"
+                            | "clone_failed"
+                            | "checkout_failed"
+                            | "setup_failed"
+                            | "CloneFailed"
+                            | "CheckoutFailed"
+                    )
+            })
+    }
+
     /// Retained terminal pods consume no slots. A suspended Sandbox can still
     /// have a draining pod, but it will not provision one after it disappears.
     pub fn is_active(&self) -> bool {
@@ -1679,6 +1724,31 @@ pub fn build_cluster_snapshot_with_metrics(
             .copied()
             .or_else(|| initial_uid.and_then(|u| pods_by_uid.get(u).copied()));
 
+        let agent_cs = pod.and_then(|p| {
+            p.pointer("/status/containerStatuses")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find(|c| {
+                        c.get("name").and_then(Value::as_str) == Some(AGENT_CONTAINER_NAME)
+                    })
+                })
+        });
+        let agent_started = pod.map(|_| {
+            agent_cs.is_some_and(|cs| {
+                cs.pointer("/state/running").is_some()
+                    || cs["started"] == true
+                    || [
+                        "/state/terminated/startedAt",
+                        "/lastState/terminated/startedAt",
+                    ]
+                    .iter()
+                    .any(|path| {
+                        cs.pointer(path)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty() && !s.starts_with("0001-"))
+                    })
+            })
+        });
         let (pod_name, pod_phase, container_state, waiting_reason, node_name) = if let Some(p) = pod
         {
             let pname = p
@@ -1693,16 +1763,6 @@ pub fn build_cluster_snapshot_with_metrics(
                 .pointer("/spec/nodeName")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let agent_cs = p
-                .pointer("/status/containerStatuses")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|c| {
-                            c.get("name").and_then(Value::as_str) == Some(AGENT_CONTAINER_NAME)
-                        })
-                        .or_else(|| arr.first())
-                });
             let (cstate, wreason) = match agent_cs.and_then(|c| c.get("state")) {
                 Some(st) if st.get("running").is_some() => (Some("running".to_owned()), None),
                 Some(st) if st.get("terminated").is_some() => {
@@ -1714,12 +1774,18 @@ pub fn build_cluster_snapshot_with_metrics(
                         .or_else(|| exit.filter(|&c| c != 0).map(|c| format!("exit_{c}")));
                     (Some("terminated".to_owned()), reason)
                 }
-                Some(st) if st.get("waiting").is_some() => (
-                    Some("waiting".to_owned()),
-                    st.pointer("/waiting/reason")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                ),
+                Some(st)
+                    if st.get("waiting").is_some()
+                        && st.pointer("/waiting/reason").and_then(Value::as_str)
+                            != Some("PodInitializing") =>
+                {
+                    (
+                        Some("waiting".to_owned()),
+                        st.pointer("/waiting/reason")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    )
+                }
                 _ => {
                     // Check init containers (including the native `tools` sidecar) for fatal startup states.
                     let init_fatal = p
@@ -1728,18 +1794,23 @@ pub fn build_cluster_snapshot_with_metrics(
                         .and_then(|arr| {
                             arr.iter().find_map(|c| {
                                 let st = c.get("state")?;
+                                // Pending init containers, including native sidecars, may restart.
+                                let exhausted = phase.as_deref() == Some("Failed")
+                                    || c.get("restartCount").and_then(Value::as_u64).unwrap_or(0)
+                                        >= 3;
                                 if let Some(reason) =
                                     st.pointer("/waiting/reason").and_then(Value::as_str)
                                 {
-                                    if matches!(
-                                        reason,
-                                        "CrashLoopBackOff"
-                                            | "ImagePullBackOff"
-                                            | "ErrImagePull"
-                                            | "CreateContainerConfigError"
-                                            | "CreateContainerError"
-                                            | "InvalidImageName"
-                                    ) {
+                                    if (reason == "CrashLoopBackOff" && exhausted)
+                                        || matches!(
+                                            reason,
+                                            "ImagePullBackOff"
+                                                | "ErrImagePull"
+                                                | "CreateContainerConfigError"
+                                                | "CreateContainerError"
+                                                | "InvalidImageName"
+                                        )
+                                    {
                                         return Some((
                                             Some("waiting".to_owned()),
                                             Some(reason.to_owned()),
@@ -1749,7 +1820,7 @@ pub fn build_cluster_snapshot_with_metrics(
                                 if let Some(code) =
                                     st.pointer("/terminated/exitCode").and_then(Value::as_i64)
                                 {
-                                    if code != 0 {
+                                    if code != 0 && exhausted {
                                         let reason = st
                                             .pointer("/terminated/reason")
                                             .and_then(Value::as_str)
@@ -1816,6 +1887,7 @@ pub fn build_cluster_snapshot_with_metrics(
             checkpoint_source: checkpoint_source.map(ToOwned::to_owned),
             pod_name,
             pod_phase,
+            agent_started,
             container_state,
             waiting_reason,
             node_name,
@@ -2994,6 +3066,71 @@ mod tests {
         for phase in ["Pending", "Succeeded", "Failed"] {
             pod["status"]["phase"] = json!(phase);
             assert_eq!(holds_claude_account(&pod), phase == "Pending");
+        }
+    }
+
+    #[test]
+    fn startup_failures_respect_agent_history() {
+        for reason in ["Error", "exit_128", "CrashLoopBackOff"] {
+            let sb: SandboxSummary = serde_json::from_value(
+                json!({"name":"worker","lifecycle":"ended","ended_reason":reason,"deleting":false}),
+            )
+            .unwrap();
+            assert!(!sb.failed_before_work());
+        }
+        for (init, state, reason) in [
+            (
+                false,
+                json!({"waiting":{"reason":"CrashLoopBackOff"}}),
+                "CrashLoopBackOff",
+            ),
+            (
+                false,
+                json!({"terminated":{"reason":"Error","exitCode":1}}),
+                "Error",
+            ),
+            (false, json!({"terminated":{"exitCode":128}}), "exit_128"),
+            (
+                true,
+                json!({"waiting":{"reason":"CrashLoopBackOff"}}),
+                "CrashLoopBackOff",
+            ),
+            (true, json!({"terminated":{"exitCode":1}}), "init_exit_1"),
+            (
+                true,
+                json!({"terminated":{"exitCode":128,"reason":"Error"}}),
+                "Error",
+            ),
+        ] {
+            let mut pod = running_pod("worker");
+            pod["status"]["containerStatuses"] = json!([{"name":"agent","state":state}]);
+            if init {
+                pod["status"]["initContainerStatuses"] = json!([{"name":"clone","state":state}]);
+                pod["status"]["containerStatuses"][0]["state"] =
+                    json!({"waiting":{"reason":"PodInitializing"}});
+            }
+            let snapshot = |pod: Value| {
+                snapshot_of(&[sandbox("worker", NOW)], &[], &[pod], &[], NOW)
+                    .sandboxes
+                    .remove(0)
+            };
+            if init {
+                pod["status"]["phase"] = json!("Pending");
+                pod["spec"]["restartPolicy"] = json!("Never");
+                pod["spec"]["initContainers"] = json!([{"name":"clone","restartPolicy":"Always"}]);
+                pod["status"]["initContainerStatuses"][0]["restartCount"] = json!(1);
+                assert!(snapshot(pod.clone()).fatal_failure_reason().is_none());
+                let mut terminal = pod.clone();
+                terminal["status"]["phase"] = json!("Failed");
+                assert!(snapshot(terminal).failed_before_work());
+                pod["status"]["initContainerStatuses"][0]["restartCount"] = json!(3);
+            }
+            let sb = snapshot(pod.clone());
+            assert_eq!(sb.fatal_failure_reason().as_deref(), Some(reason));
+            assert!(sb.failed_before_work());
+            pod["status"]["containerStatuses"][0]["lastState"] =
+                json!({"terminated":{"startedAt":ts(NOW)}});
+            assert!(!snapshot(pod).failed_before_work());
         }
     }
 

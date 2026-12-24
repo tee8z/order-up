@@ -3362,7 +3362,7 @@ impl Controller {
             &runs,
             &registry,
             &self.deps.config.owner,
-            self.deps.config.limits.max_attempts,
+            &self.deps.db.retry_budgets(self.deps.config.limits).await?,
             &self.deps.config.report_project,
             now,
         );
@@ -3972,6 +3972,7 @@ impl Controller {
                     .queue_retry(
                         run.id.clone(),
                         self.deps.config.limits.max_attempts as i64,
+                        self.deps.config.limits.max_setup_failures,
                         profile.digest(),
                         fingerprint,
                     )
@@ -5387,6 +5388,7 @@ impl Controller {
         if runs.is_empty() {
             return Ok(Vec::new());
         }
+        let budgets = self.deps.db.retry_budgets(self.deps.config.limits).await?;
         let mut questions = if runs.iter().any(|run| run.stage == "needs_you") {
             order_up_db::paseo_threads::inbox_questions(self.deps.db.readers(), self.owner())
                 .await?
@@ -5411,6 +5413,9 @@ impl Controller {
             .iter()
             .map(|run| {
                 let mut v = serde_json::to_value(run).unwrap_or(Value::Null);
+                v["canRetry"] = json!(budgets.can_retry(run));
+                v["attemptLabel"] = json!(budgets.label(run));
+                v["fixRound"] = json!(budgets.for_run(&run.id).revisions);
                 if run.stage == "needs_you" {
                     if let Some(question) = questions.remove(&(run.id.clone(), run.attempt)) {
                         v["inbox_question"] = json!(question);
@@ -8506,13 +8511,14 @@ impl Controller {
         let mut planned_cooldowns: BTreeSet<String> = BTreeSet::new();
         let mut new_cooldowns: BTreeMap<String, String> = BTreeMap::new();
         let mut new_remediation_stamps: Vec<String> = Vec::new();
+        let budgets = self.deps.db.retry_budgets(self.deps.config.limits).await?;
         for rem in &verdict.remediations {
             match validate_remediation(
                 rem,
                 &snap,
                 &working_state,
                 &runs,
-                self.deps.config.limits.max_attempts,
+                &budgets,
                 planned_count,
                 &planned_cooldowns,
                 now,
@@ -8826,6 +8832,7 @@ impl Controller {
                     .queue_retry(
                         run.id.clone(),
                         self.deps.config.limits.max_attempts as i64,
+                        self.deps.config.limits.max_setup_failures,
                         profile.digest(),
                         issue_fingerprint(&issue),
                     )

@@ -505,7 +505,9 @@ where
                 continue;
             }
             let active = !matches!(ticket.state.as_str(), "done" | "cancelled" | "closed");
-            if active && (ticket.attempt > 1 || ticket.follow_up.is_some()) {
+            if active
+                && ((ticket.fix_round > 0 || ticket.attempt > 1) || ticket.follow_up.is_some())
+            {
                 refired_count += 1;
             }
             if is_source && matches!(ticket.state.as_str(), "stopped" | "decision") {
@@ -880,9 +882,9 @@ fn render_flow_ticket(
                         @if let Some(v) = ticket.kind_version { " v" (v) }
                     }
                 }
-                @if ticket.attempt > 1 && !matches!(ticket.state.as_str(), "done" | "cancelled" | "closed") {
+                @if (ticket.fix_round > 0 || ticket.attempt > 1) && !matches!(ticket.state.as_str(), "done" | "cancelled" | "closed") {
                     span class="chip decision" title="Sent back to coding on a prior attempt" {
-                        "↩ refired · attempt " (ticket.attempt) "/" (ticket.attempts)
+                        "↩ refired · " @if ticket.fix_round>0 { "fix round " (ticket.fix_round) "/" (order_up_core::model::MAX_REVIEW_FIX_ROUNDS) } @else {"attempt " (ticket.attempt) "/" (ticket.attempts)}
                     }
                 }
                 @if ticket.amended > 0 {
@@ -950,6 +952,8 @@ mod tests {
             waiting: false,
             attempt,
             attempts: 3,
+            can_retry: attempt < 3,
+            fix_round: 0,
             since: Some("2026-12-10T10:00:00Z".into()),
             started: "2026-12-10T09:00:00Z".into(),
             updated: "2026-12-10T10:00:00Z".into(),
@@ -971,13 +975,15 @@ mod tests {
 
     #[test]
     fn flow_rail_renders_refire_loop_and_ticket_badge() {
+        let mut fix = sample_ticket("moving", 1);
+        fix.fix_round = 3;
         let stations = [
             FlowStation {
                 id: "coding".into(),
                 label: "Coding".into(),
                 kind: "software.build".into(),
                 checks: vec![],
-                tickets: vec![sample_ticket("moving", 2)],
+                tickets: vec![sample_ticket("moving", 2), fix],
             },
             FlowStation {
                 id: "verification".into(),
@@ -1004,7 +1010,7 @@ mod tests {
         }))
         .into_string();
         assert!(rail.contains(r#"class="flow-return-loop hot""#));
-        assert!(rail.contains("1 refired"));
+        assert!(rail.contains("2 refired"));
         assert!(rail.contains("returns to Coding"));
         assert!(rail.contains(r##"href="#station-coding""##));
         assert!(!rail.contains(r##"href="#station-verification""##));
@@ -1016,6 +1022,13 @@ mod tests {
         )
         .into_string();
         assert!(ticket_html.contains("↩ refired · attempt 2/3"));
+        let html = render_flow_ticket(
+            &stations[0].tickets[1],
+            &HashMap::new(),
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .into_string();
+        assert!(html.contains("↩ refired · fix round 3/3"));
     }
 
     #[test]

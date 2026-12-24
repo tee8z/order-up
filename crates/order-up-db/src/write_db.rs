@@ -507,6 +507,7 @@ impl OrderUpWriteDb {
         &self,
         run_id: String,
         max_attempts: i64,
+        max_setup_failures: u32,
         expected_profile_hash: String,
         expected_fingerprint: String,
     ) -> std::result::Result<(), OrderWriteError> {
@@ -515,6 +516,7 @@ impl OrderUpWriteDb {
                 conn,
                 &run_id,
                 max_attempts,
+                max_setup_failures,
                 &expected_profile_hash,
                 &expected_fingerprint,
                 now,
@@ -2081,6 +2083,19 @@ impl OrderUpWriteDb {
         self.controller
             .active_land_conflict(self.db.readers(), run_id)
             .await
+    }
+
+    pub async fn retry_budgets(
+        &self,
+        limits: order_up_core::config::Limits,
+    ) -> order_up_core::Result<order_up_core::model::RetryBudgets> {
+        crate::controller_store::retry_budgets(self.db.readers(), limits).await
+    }
+    pub async fn retry_counts(
+        &self,
+        id: &str,
+    ) -> order_up_core::Result<order_up_core::model::RetryCounts> {
+        crate::controller_store::retry_counts(self.db.readers(), id).await
     }
 
     pub async fn count_land_conflicts(&self, run_id: &str) -> order_up_core::Result<i64> {

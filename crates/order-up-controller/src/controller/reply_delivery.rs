@@ -230,6 +230,7 @@ impl Controller {
             .queue_retry(
                 run.id.clone(),
                 self.deps.config.limits.max_attempts as i64,
+                self.deps.config.limits.max_setup_failures,
                 profile.digest(),
                 run.fingerprint.clone(),
             )

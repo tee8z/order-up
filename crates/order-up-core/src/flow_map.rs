@@ -8,7 +8,7 @@ use serde_json::Value;
 use time::{Duration, OffsetDateTime};
 
 use crate::actor::CONTROLLER_ACTOR;
-use crate::config::{Limits, ProjectRegistry, TargetProfile};
+use crate::config::{ProjectRegistry, TargetProfile};
 use crate::format_epoch_seconds;
 use crate::format_utc_seconds;
 use crate::kinds::{owns_stages_lenient, station_type, KindDefinition};
@@ -417,6 +417,10 @@ pub struct FlowTicket {
     pub waiting: bool,
     pub attempt: i64,
     pub attempts: u64,
+    #[serde(rename = "canRetry", default)]
+    pub can_retry: bool,
+    #[serde(default, rename = "fixRound")]
+    pub fix_round: i64,
     pub since: Option<String>,
     pub started: String,
     pub updated: String,
@@ -595,7 +599,7 @@ pub struct LatestEvent {
 /// All raw store data needed to build a [`FlowMap`] purely in memory.
 pub struct FlowMapInput {
     pub targets: ProjectRegistry,
-    pub limits: Limits,
+    pub budgets: crate::model::RetryBudgets,
     pub now: OffsetDateTime,
     pub recent_days: i64,
     pub runs: Vec<RunRow>,
@@ -650,7 +654,7 @@ fn build_ticket(
     run: &RunRow,
     steps: &[TransitionStep],
     verdicts: &HashMap<(&str, i64), &VerifierVerdict>,
-    max_attempts: u64,
+    budgets: &crate::model::RetryBudgets,
     entered: &HashMap<(&str, i64), &LatestEvent>,
     follow: Option<&RunRow>,
     order: Option<&OrderMarks>,
@@ -683,8 +687,10 @@ fn build_ticket(
         stage: run.stage.clone(),
         state: state_of(run).to_owned(),
         waiting: is_waiting_stage(&run.stage),
-        attempt: run.effective_attempt(),
-        attempts: max_attempts,
+        attempt: budgets.displayed_attempt(run),
+        attempts: budgets.limits.max_attempts,
+        can_retry: budgets.can_retry(run),
+        fix_round: budgets.for_run(&run.id).revisions,
         since,
         started: run.created.clone(),
         updated: run.updated.clone(),
@@ -963,7 +969,7 @@ fn build_target_map(
             run,
             steps,
             &idx.verdicts,
-            input.limits.max_attempts,
+            &input.budgets,
             &idx.latest_events,
             idx.follow.get(run.id.as_str()).copied(),
             marks,

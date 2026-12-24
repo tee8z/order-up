@@ -11,7 +11,7 @@ import type {AttentionCard, InFlightRow, ProjectTile} from "./andon-view";
 import {agentsOf, runStageLabel, type Grouped} from "./board-view";
 import {age, attention, capacity, deployedAfter, drawnRoutes, firstTarget, kindChips, load, notQueued, orderMarks, queueLine,
   reworkReason, routeKey, routeReworkSummary, shownRoutes, stationOldestAge, stationSignal, stationType, targetConfigState,
-  ticketLabel, ticketLine, ticketRefireNote, ticketSignal, unconfiguredPaseoProjects, type Signal} from "./flow-view";
+  isRefired, retryAllowed, ticketLabel, ticketLine, ticketRefireNote, ticketSignal, unconfiguredPaseoProjects, type Signal} from "./flow-view";
 import {OrderDetailView} from "./order-detail";
 import {showsChips} from "./order-view";
 import {HEAT_LAMP_TINT, PASS_BRASS, PassTag, passBrassText} from "./pass-ui";
@@ -146,7 +146,7 @@ function TicketRow({ticket, station, now, c, agents, actions, kindName}:{ticket:
     {ticket.state === "stopped" && !!ticket.summary &&
       <Text selectable numberOfLines={3} style={{color:c.foregroundMuted, fontSize:12}}>{ticket.summary}</Text>}
     <View style={{flexDirection:"row", flexWrap:"wrap"}}>
-      {ticket.state === "stopped" && ticket.attempt < ticket.attempts && (() => {
+      {ticket.state === "stopped" && retryAllowed(ticket) && (() => {
         const retryingThis = actions.retryingRunId !== undefined
           ? actions.retryingRunId === ticket.runId
           : actions.busy;
@@ -156,7 +156,7 @@ function TicketRow({ticket, station, now, c, agents, actions, kindName}:{ticket:
         return <Action label={retryingThis ? "Retrying…" : "Retry"} disabled={retryDisabled}
           attention c={c} press={() => actions.retry(ticket.runId)}/>;
       })()}
-      {ticket.state === "stopped" && ticket.attempt >= ticket.attempts && ticket.issueId != null &&
+      {ticket.state === "stopped" && !retryAllowed(ticket) && ticket.issueId != null &&
         <Action label="Queue a fresh run" attention c={c} press={() => actions.openTask(ticket.issueId!)}/>}
       {ticket.state === "decision" && ticket.issueId != null &&
         <Action label="Open task" attention c={c} press={() => actions.openTask(ticket.issueId!)}/>}
@@ -182,7 +182,7 @@ function StationRow({station, last, now, c, agents, actions, limit, kindName, lo
   const reason = reworkReason(station);
   const sourceHot = Boolean(reason && (signal.tone === "attention"));
   const refiredHere = stationType(station) === "software.build"
-    ? station.tickets.filter(t => !t.offRoute && t.attempt > 1).length
+    ? station.tickets.filter(t => !t.offRoute && isRefired(t)).length
     : 0;
   const loopRailColor = loopHot ? c.statusWarning : PASS_BRASS;
   return <View style={{flexDirection:"row"}}>

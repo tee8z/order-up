@@ -456,6 +456,12 @@ pub struct ModelPerformanceReport {
 /// Compact SQLite-backed run row returned by fast `GET /api/v1/runs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FastRunSummary {
+    #[serde(default, rename = "canRetry")]
+    pub can_retry: bool,
+    #[serde(default, rename = "attemptLabel")]
+    pub attempt_label: String,
+    #[serde(default, rename = "fixRound")]
+    pub fix_round: i64,
     pub id: String,
     pub issue_id: i64,
     pub identifier: String,

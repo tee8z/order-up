@@ -244,9 +244,15 @@ async fn replacement_waits_for_merge_and_preserves_unrelated_attention() {
         .await
         .unwrap();
     let stopped = h.db.read_handle().run_by_id(&retry).await.unwrap().unwrap();
-    h.db.queue_retry(retry.clone(), 10, stopped.profile_hash, stopped.fingerprint)
-        .await
-        .unwrap();
+    h.db.queue_retry(
+        retry.clone(),
+        10,
+        3,
+        stopped.profile_hash,
+        stopped.fingerprint,
+    )
+    .await
+    .unwrap();
     transition(&h, &retry, "failed").await;
     // A delayed delivery of the first attempt's request must not retire its retry.
     assert!(

@@ -56,6 +56,8 @@ pub struct Limits {
     pub max_open_prs: u64,
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u64,
+    #[serde(default = "default_max_setup_failures")]
+    pub max_setup_failures: u32,
 }
 
 // Hardware (pod/host memory and cluster autoscaling) bounds concurrent coders;
@@ -68,6 +70,9 @@ const fn default_max_coding_sessions() -> u64 {
 const fn unlimited() -> u64 {
     Limits::UNLIMITED
 }
+const fn default_max_setup_failures() -> u32 {
+    3
+}
 const fn default_max_attempts() -> u64 {
     3
 }
@@ -79,6 +84,7 @@ impl Default for Limits {
             max_daily_starts: unlimited(),
             max_open_prs: unlimited(),
             max_attempts: default_max_attempts(),
+            max_setup_failures: default_max_setup_failures(),
         }
     }
 }
@@ -105,6 +111,7 @@ impl Limits {
             || self.max_daily_starts < 1
             || self.max_open_prs < 1
             || self.max_attempts < 1
+            || self.max_setup_failures < 1
         {
             return Err(OrderUpError::Config(
                 "Invalid order up scheduling limits".to_owned(),

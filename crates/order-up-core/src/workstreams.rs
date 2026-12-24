@@ -331,11 +331,11 @@ fn project_label_from_target(name: &str, fallback_key: &str) -> String {
     }
 }
 
-fn attention_action(stage: &str, attempt: i64, max_attempts: u64) -> &'static str {
-    match stage {
+fn attention_action(run: &RunRow, budgets: &crate::model::RetryBudgets) -> &'static str {
+    match run.stage.as_str() {
         "ready" => "publish",
         "needs_you" | "failed" | "interrupted" => {
-            if attempt >= 0 && (attempt as u64) < max_attempts {
+            if budgets.allows(run) {
                 "retry"
             } else {
                 "queue"
@@ -352,7 +352,7 @@ pub fn build_stored_board(
     runs: &[RunRow],
     registry: &ProjectRegistry,
     owner: &str,
-    max_attempts: u64,
+    budgets: &crate::model::RetryBudgets,
     report_project: &str,
     now: OffsetDateTime,
 ) -> StoredBoard {
@@ -511,7 +511,7 @@ pub fn build_stored_board(
         if run.is_cancelled() || !waiting_on_owner(&run.stage) {
             continue;
         }
-        let attempt = run.effective_attempt();
+        let attempt = budgets.displayed_attempt(run);
         let issue_ref = (!run.identifier.is_empty()).then_some(run.identifier.as_str());
         let issue_id = (run.issue_id > 0).then_some(run.issue_id);
         let title = if !run.title.is_empty() {
@@ -526,7 +526,7 @@ pub fn build_stored_board(
         } else {
             run.stage.clone()
         };
-        let action = attention_action(&run.stage, attempt, max_attempts);
+        let action = attention_action(run, budgets);
         let (action, reason) =
             if action == "retry" && !registry.targets.contains_key(&run.target_id) {
                 (
@@ -549,7 +549,7 @@ pub fn build_stored_board(
             "action": action,
             "runId": run.id,
             "attempt": attempt,
-            "attempts": max_attempts,
+            "attempts": budgets.limits.max_attempts,
             "stage": run.stage,
             "movedAt": (!run.updated.is_empty()).then_some(run.updated.as_str()),
         }));
@@ -617,6 +617,24 @@ mod tests {
     }
 
     #[test]
+    fn attention_uses_setup_budget_independently_of_attempt_limit() {
+        let mut run = sample_run("r", "issue", "demo", "failed");
+        run.agent_id = None;
+        run.head = None;
+        run.stage_id.clear();
+        let mut budgets = crate::model::RetryBudgets::default();
+        budgets.limits.max_attempts = 1;
+        assert_eq!(attention_action(&run, &budgets), "retry");
+        budgets.limits.max_attempts = 5;
+        run.attempt = 3;
+        budgets.counts.entry(run.id.clone()).or_default().setup = 2;
+        assert_eq!(attention_action(&run, &budgets), "queue");
+        run.agent_id = Some("worker".into());
+        budgets.limits.max_attempts = 2;
+        assert_eq!(attention_action(&run, &budgets), "retry");
+    }
+
+    #[test]
     fn build_stored_board_round_trips_through_from_setting_without_pending() {
         let mut registry = ProjectRegistry::default();
         registry.targets.insert(
@@ -673,7 +691,14 @@ mod tests {
             sample_run("run-cancelled", "FCAST-1", "coordinator", "cancelled"),
         ];
         let now = datetime!(2026-12-10 15:00:00 UTC);
-        let built = build_stored_board(&runs, &registry, "operator", 3, "LAB", now);
+        let built = build_stored_board(
+            &runs,
+            &registry,
+            "operator",
+            &Default::default(),
+            "LAB",
+            now,
+        );
         assert!(!built.pending);
         assert_eq!(built.needs_you_count, 1);
         assert_eq!(built.needs_you.len(), 1);
@@ -685,7 +710,7 @@ mod tests {
             &runs,
             &ProjectRegistry::default(),
             "operator",
-            3,
+            &Default::default(),
             "LAB",
             now,
         );

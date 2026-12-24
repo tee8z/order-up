@@ -402,6 +402,8 @@ export function scheduleAccess(data: ScheduleSnapshotResult | null | undefined):
 }
 
 export const fastRunSummary = z.object({
+  fixRound: z.number().int().optional(), canRetry: z.boolean().optional(),
+  attemptLabel: z.string().optional(),
   id: z.string(),
   issue_id: z.number().int(),
   identifier: z.string(),
