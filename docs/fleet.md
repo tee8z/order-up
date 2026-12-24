@@ -307,7 +307,74 @@ before replacing the local estimate. Persist the accepted version per channel.
 Gaps are safe because snapshots are complete. On 401 or 403 invalidate the
 estimate immediately. On 409 keep the prior version floor and investigate
 rollback. Retry transient failures with backoff and fall back to local data
-at expiry. This protocol does not start a kitchen subscriber or change model selection.
+at expiry.
+
+#### Subscribe a kitchen in shadow mode
+
+The controller subscribes only when `ORDER_UP_FLEET_LEARNING_FILE` points
+to a private JSON file at startup. Leave this variable unset for local scoring.
+The controller reads the file once. Subsequent Fleet updates need no restart.
+The existing `ORDER_UP_DISABLE_CODER_SHADOW` switch disables both predictors.
+
+Use an absolute path to a regular file with mode `0600` or `0400`.
+Keep it outside checkouts and away from agent processes.
+The following example uses placeholders. Match the kitchen identity from
+its database and the channel, repository and complete cohort set from Fleet.
+Use a dedicated delivery credential for each subscription.
+
+```json
+{
+  "kitchen_id": "2e26a046-685a-4da3-baa4-f47c4ff7cad8",
+  "origin": "https://fleet.example",
+  "subscriptions": [{
+    "repository": "example/project",
+    "channel": "82d39065-236d-487d-8caf-64b53fa531ef",
+    "token": "REPLACE_WITH_DELIVERY_TOKEN",
+    "cohorts": [{
+      "target": "demo",
+      "profile_hash": "REPLACE_WITH_PROFILE_HASH",
+      "stage_hash": "REPLACE_WITH_STAGE_HASH",
+      "task_kind": "implement",
+      "adapter": "codex",
+      "model": "REPLACE_WITH_EXACT_MODEL"
+    }]
+  }]
+}
+```
+
+Use an HTTPS origin without a path, credentials, query or fragment.
+Only trusted tunnels on `127.0.0.1` or `[::1]` may use HTTP.
+The client ignores proxy settings and rejects redirects.
+Configure up to eight distinct repositories and 128 cohorts per repository.
+Configuration and individual responses each have a 256 KiB limit.
+
+Each channel persists its accepted version and issue time under the controller
+state directory in `fleet-learning-<channel>.json`. Keep these files across
+restarts and rollbacks. The controller waits for a newer complete snapshot
+before using Fleet again. Failed persistence stops that subscription.
+Authorization loss, rollback and incompatible updates clear cached estimates.
+During an outage the last valid estimate remains available until expiry.
+Once either clock observes expiry, moving the wall clock back cannot restore
+that estimate. A newer authorized version is required.
+After a restart the subscriber retries a busy channel lock while a previous
+save finishes. It reads the durable version before polling again.
+Unset the file variable and restart the controller to disable the subscriber.
+Keep the version files when disabling it.
+
+The assignment records optional `routing.learning` scores in candidate order
+after selecting the coder. Missing or suppressed peers contribute no score.
+The original `routing.shadow` diagnostic and its minimum support stay unchanged.
+With no local history the combined estimate equals the peer estimate.
+Otherwise the advisory calculation uses separate smoothed probabilities.
+Local support uses recent provider and model history for the target, profile
+and verification stage. Fleet support also requires the exact task kind and adapter.
+
+Peer support starts at the smaller of 20 and the peer observation count.
+Divide that support by `1 + snapshot_age_seconds / 60` and by
+`1 + 4 * abs(local_probability - fleet_probability)`.
+The peer weight is the discounted support divided by its sum with local observations.
+These weights are experimental. Scores never change eligibility, pins, quotas,
+selection, review or verification. Only confirmed outcomes supply training evidence.
 
 ## Check the connection
 

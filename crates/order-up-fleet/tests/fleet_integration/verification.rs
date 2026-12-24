@@ -971,14 +971,24 @@ mod publication {
         );
         let current = fetch(&state, "receive-bob").await;
         assert_eq!(current.estimates[0].sample, Support::Suppressed);
+        let slots = state.available_learning_slots();
         let request = after(&state, current.version);
         tokio::pin!(request);
-        // Poll the request through subscription before publishing a new policy.
-        tokio::select! {
-            biased;
-            response = &mut request => panic!("unexpected response {}", response.status()),
-            _ = std::future::ready(()) => {}
-        }
+        // A watch receiver exists even before authorization. Only the acquired
+        // permit proves we are waiting on a previously authorized snapshot.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                response = &mut request => panic!("unexpected response {}", response.status()),
+                _ = async {
+                    while state.available_learning_slots() == slots {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("authorized request never entered the long poll");
+        assert_eq!(state.available_learning_slots(), slots - 1);
         let mut revoked = policy.clone();
         revoked
             .delivery_tokens
@@ -994,6 +1004,15 @@ mod publication {
         .unwrap();
         refreshed.unwrap();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.available_learning_slots(), slots);
+        assert!(axum::body::to_bytes(denied.into_body(), 1)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            after(&state, current.version).await.status(),
+            StatusCode::FORBIDDEN
+        );
         for i in 0..6 {
             let mut wrong = policy.clone();
             match i {

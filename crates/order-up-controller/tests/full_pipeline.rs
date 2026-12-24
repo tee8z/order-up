@@ -10639,6 +10639,7 @@ async fn check_pinned_assignment(expected_status: &str) {
     assert_eq!(session.provider, "codex");
     assert_eq!(detail["coder"]["model"], session.model);
     assert_eq!(route["shadow"]["status"], expected_status);
+    assert!(route.get("learning").is_none());
     if expected_status == "insufficient_history" {
         assert_eq!(route["shadow"]["scores"][0]["observations"], 0);
     } else {

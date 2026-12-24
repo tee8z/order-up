@@ -21,6 +21,7 @@ mod cook;
 pub mod delivery_forecasts;
 mod exit_interviews;
 pub mod fanout;
+mod fleet_learning;
 pub mod git_queue;
 pub mod job_events;
 pub mod land_dry_run;

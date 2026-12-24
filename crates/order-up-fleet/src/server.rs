@@ -351,6 +351,12 @@ impl FleetAppState {
         MAX_SSE_CLIENTS.saturating_sub(active)
     }
 
+    /// Long polls consume a permit only after the initial authorization and
+    /// version check. These permits are independent of dashboard SSE streams.
+    pub fn available_learning_slots(&self) -> usize {
+        self.0.subscribers.available_permits()
+    }
+
     async fn current_auth(&self) -> Result<FleetAuthenticator, AuthError> {
         let Some(cache) = self.0.policy_file.as_ref() else {
             return Ok(self.0.auth.clone());

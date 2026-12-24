@@ -629,6 +629,7 @@ struct CachedModelCatalog {
 /// with `order-up-server`.
 #[derive(Clone)]
 pub struct Controller {
+    fleet: crate::fleet_learning::Cache,
     review_authority: Option<Arc<dyn buzz_intake::hosted::review::ReviewAuthority>>,
     deps: Arc<ControllerDeps>,
     tick_state: Arc<std::sync::Mutex<TickState>>,
@@ -855,6 +856,7 @@ impl Controller {
         });
         Self {
             land_dry_run_github,
+            fleet: Default::default(),
             review_authority: None,
             deps: Arc::new(deps),
             tick_state: Arc::new(std::sync::Mutex::new(TickState {
@@ -1197,6 +1199,7 @@ impl Controller {
 
     pub fn pipeline_context(&self) -> PipelineContext {
         PipelineContext {
+            fleet: self.fleet.clone(),
             draft_edit_locks: Arc::clone(&self.draft_edit_locks),
             coder_poll_trackers: Arc::clone(&self.coder_poll_trackers),
             review_authority: self.review_authority.clone(),
@@ -1363,6 +1366,11 @@ impl Controller {
         cancel: CancellationToken,
     ) -> Result<()> {
         let _lock = lock.into();
+        let mut subscriptions = self.fleet.start(
+            self.deps.db.clone(),
+            self.deps.config.state.clone(),
+            cancel.clone(),
+        );
         self.shutting_down.store(false, Ordering::Release);
         let pause = Duration::from_secs(self.deps.config.tick_seconds.max(1));
         while !cancel.is_cancelled() {
@@ -1376,6 +1384,10 @@ impl Controller {
             }
         }
 
+        // The supervisor joins the individual channel tasks on cancellation.
+        if let Some(Err(_)) = subscriptions.join_next().await {
+            tracing::warn!("Fleet subscription supervisor exited unexpectedly");
+        }
         self.shutdown_background_tasks().await;
         Ok(())
     }
