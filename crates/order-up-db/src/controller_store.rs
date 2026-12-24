@@ -1074,6 +1074,18 @@ impl ControllerStore {
             req
         };
 
+        // A remote session ID can precede worker startup. Preserve the session
+        // history but retract the launch marker on confirmed setup failure.
+        if run.stage == "coding"
+            && matches!(
+                req.notice.as_deref(),
+                Some("setup_failed" | "subscription_busy")
+            )
+        {
+            sqlx::query("UPDATE runs SET agent_id=NULL WHERE id=? AND attempt=? AND NOT EXISTS
+                (SELECT 1 FROM attempt_events WHERE run_id=runs.id AND attempt=runs.attempt AND kind IN ('tool_call','tool_result'))")
+                .bind(&run.id).bind(run.attempt).execute(&mut *conn).await.map_err(db_err)?;
+        }
         if run.stage == "coding" && TERMINAL_STAGES.contains(&req.stage.as_str()) {
             sqlx::query(
                 "INSERT OR IGNORE INTO pending_coder_cleanup (session, run_id, attempt, provider, model, agent_id)
@@ -1315,8 +1327,13 @@ impl ControllerStore {
             ));
         }
         let setup = run.is_setup_attempt();
-        let retries = setup_retries(conn, run_id).await?;
-        let allowed = run.has_retry_budget(max_attempts, max_setup_failures, retries);
+        let retries = retry_counts(&mut *conn, run_id).await?;
+        let allowed = retries.allows(
+            run.effective_attempt(),
+            setup,
+            max_attempts,
+            max_setup_failures,
+        );
         if setup && !allowed {
             return Err(OrderUpError::InvalidInput(format!(
                 "Setup failure limit of {max_setup_failures} reached."
@@ -1361,7 +1378,7 @@ impl ControllerStore {
             )
             .bind(run_id)
             .bind(run.attempt)
-            .bind(retries + 1)
+            .bind(retries.setup + 1)
             .bind(&stamp)
             .bind(&stamp)
             .execute(&mut *conn)
@@ -1553,7 +1570,9 @@ impl ControllerStore {
         }
         // Strike-free accounting: conflict recovery gets its own attempt headroom above
         // `max_attempts`, bounded strictly by `max_recoveries`.
-        if run.attempt - setup_retries(conn, &req.run_id).await?
+        if retry_counts(&mut *conn, &req.run_id)
+            .await?
+            .consumed(run.attempt)
             >= req.max_attempts.saturating_add(req.max_recoveries)
         {
             return Ok(QueueLandConflictOutcome::Skipped("attempt_cap"));
@@ -4213,9 +4232,9 @@ impl ControllerStore {
         from_attempt: i64,
     ) -> Result<Option<String>> {
         let detail: Option<String> = sqlx::query_scalar(
-            "SELECT detail FROM rounds
-             WHERE run_id = ? AND attempt = ? AND kind = 'review_revision'
-             ORDER BY id DESC LIMIT 1",
+            "SELECT CASE WHEN kind='review_revision' THEN detail END FROM rounds
+             WHERE run_id = ? AND attempt <= ? AND kind IN ('review_revision','land_conflict')
+             ORDER BY attempt DESC, id DESC LIMIT 1",
         )
         .bind(run_id)
         .bind(from_attempt)
@@ -4265,19 +4284,6 @@ impl ControllerStore {
             let detail: Option<String> = r.get("detail");
             detail.map(|d| (id, d))
         }))
-    }
-
-    pub async fn setup_retry_counts(
-        &self,
-        pool: &sqlx::SqlitePool,
-    ) -> Result<BTreeMap<String, i64>> {
-        let rows = sqlx::query_as::<_, (String, i64)>(
-            "SELECT run_id, COUNT(*) FROM rounds WHERE kind = 'setup_retry' GROUP BY run_id",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(db_err)?;
-        Ok(rows.into_iter().collect())
     }
 
     pub async fn count_land_conflicts(&self, pool: &sqlx::SqlitePool, run_id: &str) -> Result<i64> {
@@ -6061,7 +6067,7 @@ pub fn verifier_identity(run: &RunRow) -> String {
     serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_owned())
 }
 
-fn run_from_row(r: &sqlx::sqlite::SqliteRow) -> RunRow {
+pub(crate) fn run_from_row(r: &sqlx::sqlite::SqliteRow) -> RunRow {
     RunRow {
         id: r.get("id"),
         issue_id: r.get("issue_id"),
@@ -6093,10 +6099,41 @@ fn run_from_row(r: &sqlx::sqlite::SqliteRow) -> RunRow {
     }
 }
 
-pub(crate) async fn setup_retries(conn: &mut SqliteConnection, run_id: &str) -> Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM rounds WHERE run_id = ? AND kind = 'setup_retry'")
-        .bind(run_id)
-        .fetch_one(conn)
-        .await
-        .map_err(db_err)
+use order_up_core::model::RetryCounts;
+
+pub(crate) async fn retry_counts(
+    conn: impl sqlx::SqliteExecutor<'_>,
+    run_id: &str,
+) -> Result<RetryCounts> {
+    let (setup, revisions) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE kind = 'setup_retry'),
+                COUNT(*) FILTER (WHERE kind = 'review_revision')
+         FROM rounds WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(RetryCounts { setup, revisions })
+}
+
+pub(crate) async fn retry_budgets(
+    conn: impl sqlx::SqliteExecutor<'_>,
+    limits: order_up_core::config::Limits,
+) -> Result<order_up_core::model::RetryBudgets> {
+    let rows = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT run_id, COUNT(*) FILTER (WHERE kind = 'setup_retry'),
+                COUNT(*) FILTER (WHERE kind = 'review_revision')
+         FROM rounds WHERE kind IN ('setup_retry','review_revision') GROUP BY run_id",
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(order_up_core::model::RetryBudgets {
+        limits,
+        counts: rows
+            .into_iter()
+            .map(|(id, setup, revisions)| (id, RetryCounts { setup, revisions }))
+            .collect(),
+    })
 }

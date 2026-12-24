@@ -67,12 +67,19 @@ Set `limits.max_setup_failures` in `config.json` to a positive integer.
 The default is three failures per run, so the third setup failure leaves the run stopped.
 The limit applies across retries, even if coding succeeds between setup failures.
 
-Coding starts when the controller records the agent ID after launch or adoption.
-A failed checkout or sandbox launch before that point does not consume `limits.max_attempts`.
-Stage runs and attempts with a frozen head count as work even when they skip coding.
-Attempt IDs still increase to keep evidence separate.
-Each queued setup retry records a `setup_retry` round that the controller subtracts when checking the coding budget.
-Existing runs keep their previous accounting.
+A recorded launch or adoption normally counts as coding. Remote dispatch can
+precede startup. An explicit subscription refusal, image pull, container creation,
+clone or checkout failure before any recorded coder tool use counts as setup.
+The controller clears the launch marker but retains the session history. A frozen
+head or stage run always counts as work. If a worker mention may have been sent
+but the binding or acknowledgement was lost, the controller conservatively
+counts that session as work because the worker may already have started.
+
+Attempt IDs increase for every dispatch. Each queued setup retry and review fix
+subtracts one from the ID when calculating coding budget usage. Existing stopped
+runs without an agent, frozen head or stage use the setup budget even at or above
+the coding limit. Only recorded setup retries count toward the setup cap.
+A coding retry keeps the latest review findings until a land conflict replaces them.
 
 Independent review can request up to three automatic fixes per run, even when the normal retry budget is exhausted.
 If the third fix still needs changes, the run stops in `needs_you`.

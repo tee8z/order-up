@@ -3139,7 +3139,11 @@ pub async fn list_runs(
             OrderUpError::InvalidInput("stage filter exceeds 64 bytes".to_owned()),
         );
     }
-    match state.db.recent_runs_fast(limit, stage, state.now()).await {
+    match state
+        .db
+        .recent_runs_with_limits(limit, stage, state.now(), state.limits)
+        .await
+    {
         Ok(resp) => json_ok(resp),
         Err(err) => api_error(&state, err),
     }

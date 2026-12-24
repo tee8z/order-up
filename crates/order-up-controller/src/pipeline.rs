@@ -2028,7 +2028,12 @@ impl PipelineContext {
         checkpoint_id: Option<&str>,
         summary_detail: &str,
     ) -> bool {
-        if !self.config.recovery_policy.allows_trigger(reason_key) {
+        let trigger = if reason_key == "subscription_busy" {
+            "provider_cooldown"
+        } else {
+            reason_key
+        };
+        if !self.config.recovery_policy.allows_trigger(trigger) {
             return false;
         }
         let prior_conflicts = self.db.count_land_conflicts(&run.id).await.unwrap_or(0);
@@ -2054,6 +2059,8 @@ impl PipelineContext {
                 from_attempt: run.attempt,
                 max_attempts,
                 max_auto_recoveries: max_auto,
+                setup_limit: (reason_key == "subscription_busy")
+                    .then_some(self.config.limits.max_setup_failures),
                 detail_json,
                 summary,
             })
@@ -2814,14 +2821,14 @@ impl PipelineContext {
             "{provider} subscription is reserved by another thread; retrying on {alternate} ({provider} cooling down for {}m).",
             SUBSCRIPTION_BUSY_COOLDOWN_SECS / 60
         );
-        self.try_auto_recover_coder(run, "provider_cooldown", None, &detail)
+        self.try_auto_recover_coder(run, "subscription_busy", None, &detail)
             .await
     }
 
     /// Controller-triggered cross-provider retry diagnosis (`LAB-124`).
     ///
     /// When `advisor_policy` enables `retry_diagnosis` + `repeated_error` and either the
-    /// deterministic failure signature already appeared earlier on this run or `run.attempt >= 2`,
+    /// deterministic failure signature already appeared earlier on this run or at least two coding attempts have been consumed,
     /// runs a bounded read-only advisor turn on a compact diff/tail packet and persists the
     /// diagnosis as a durable `advisor` round for the next coding attempt.
     #[allow(clippy::too_many_arguments)]
@@ -2841,13 +2848,10 @@ impl PipelineContext {
         let max_attempts = i64::try_from(self.config.limits.max_attempts)
             .unwrap_or(i64::MAX)
             .saturating_add(prior_conflicts);
-        let setup_retries = self
-            .db
-            .rounds_for_run_kind(&run.id, "setup_retry")
-            .await
-            .unwrap_or_default()
-            .len() as i64;
-        if run.attempt - setup_retries >= max_attempts || run.feedback_parent.is_some() {
+        let Ok(counts) = self.db.retry_counts(&run.id).await else {
+            return String::new();
+        };
+        if counts.consumed(run.attempt) >= max_attempts || run.feedback_parent.is_some() {
             return String::new();
         }
         let task_kind = run_task_kind(run.task_spec.as_deref());
@@ -2870,8 +2874,8 @@ impl PipelineContext {
                 .await
                 .unwrap_or_default(),
         );
-        let repeated =
-            run.attempt >= 2 || crate::advisor::has_repeated_failure_signature(&prior_rounds, sig);
+        let repeated = counts.consumed(run.attempt) >= 2
+            || crate::advisor::has_repeated_failure_signature(&prior_rounds, sig);
         if !repeated {
             return String::new();
         }
@@ -4318,6 +4322,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 outcome: Some("launch_failed".to_owned()),
                             })
                             .await;
+                        if matches!(launch_err, AdapterError::MentionUncertain(_)) {
+                            // Keep the session as evidence even if the binding was lost.
+                            self.db
+                                .update_run_fields(UpdateRunFieldsRequest {
+                                    run_id: run.id.clone(),
+                                    agent_id: Some(session_uuid.to_string()),
+                                    ..Default::default()
+                                })
+                                .await?;
+                        }
                         return Err(launch_err.into());
                     }
                 }
@@ -4565,6 +4579,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         } else {
             None
         };
+        // A failed container can surface as an errored thread before the next poll.
+        if status == "error" && self.is_remote_runtime() {
+            if let Some(control) = &self.sandbox_control {
+                if let Ok(Some(sb)) = control.checkpoint_status(&session.session).await {
+                    if sb.failed_before_work() {
+                        self.ingest_coder_attempt_events(run, agent_id, true).await;
+                        self.db
+                            .record_run_event(RecordRunEventRequest {
+                                run_id: run.id.clone(),
+                                stage: "needs_you".into(),
+                                summary: "Remote sandbox setup failed before coding.".into(),
+                                stamp: None,
+                                notice: Some("setup_failed".into()),
+                                emit_outbox: true,
+                            })
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if status == "error" || idle_limit.is_some() {
             let _cleanup = cook.map(crate::cook::Session::cleanup);
             self.ingest_coder_attempt_events(run, agent_id, true).await;
@@ -4776,7 +4811,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     stage: "needs_you".to_owned(),
                                     summary: err_msg,
                                     stamp: None,
-                                    notice: Some("sandbox_failed".to_owned()),
+                                    notice: Some(
+                                        if sb.failed_before_work() {
+                                            "setup_failed"
+                                        } else {
+                                            "sandbox_failed"
+                                        }
+                                        .to_owned(),
+                                    ),
                                     emit_outbox: true,
                                 })
                                 .await?;

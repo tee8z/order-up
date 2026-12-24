@@ -457,6 +457,7 @@ impl Tracker for MockTracker {
 
 #[derive(Clone, Copy)]
 enum CoderBehavior {
+    AwaitStartup,
     AddFeatureAndTest,
     AddMultiDomainFiles,
     AddRoutineUpkeepFiles,
@@ -754,6 +755,7 @@ impl Paseo for MockPaseo {
         if self.remote_candidate.lock().unwrap().is_none() {
             // Apply deterministic worktree edits directly so the packaging step stages & commits them.
             match self.behavior {
+                CoderBehavior::AwaitStartup => {}
                 CoderBehavior::AddFeatureAndTest => {
                     let is_conflict_recovery =
                         req.prompt.contains("Land Queue merge-conflict resolution");
@@ -13676,6 +13678,200 @@ async fn owner_decisions_verified_in_review_and_bounded_coder_bounce_succeeds() 
 }
 
 #[tokio::test]
+async fn missing_checkout_and_uncertain_mention_use_different_budgets() {
+    for mentioned in [false, true] {
+        let h = setup_harness(CoderBehavior::AwaitStartup, true).await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        if mentioned {
+            *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(|_| {
+                Box::pin(async {
+                    Err(AdapterError::MentionUncertain(Box::new(
+                        AdapterError::unavailable("binding lost"),
+                    )))
+                })
+            }));
+        } else {
+            std::fs::rename(&h.bare_repo, h.bare_repo.with_extension("offline")).unwrap();
+        }
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(run.is_setup_attempt(), !mentioned, "{}", run.summary);
+        assert_eq!(
+            h.paseo.coder_prompts.lock().unwrap().len(),
+            usize::from(mentioned)
+        );
+        let result =
+            h.db.queue_retry(id, 1, 3, run.profile_hash, run.fingerprint)
+                .await;
+        if mentioned {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Attempts are limited"));
+        } else {
+            result.unwrap();
+        }
+        close_writer(h.writer).await;
+    }
+}
+
+struct ImagePullFailure;
+
+#[async_trait]
+impl order_up_adapters::cluster::SandboxControl for ImagePullFailure {
+    async fn stop_sandbox(&self, _: &str) -> AdapterResult<()> {
+        Ok(())
+    }
+    async fn cancel_worker_claim(&self, _: &str) -> AdapterResult<()> {
+        Ok(())
+    }
+    async fn checkpoint_status(
+        &self,
+        session: &str,
+    ) -> AdapterResult<Option<order_up_adapters::cluster::SandboxSummary>> {
+        Ok(Some(serde_json::from_value(json!({"name":"worker","session_id":session,"deleting":false,"container_state":"waiting","pod_phase":"Pending","waiting_reason":"ImagePullBackOff"})).unwrap()))
+    }
+}
+
+#[tokio::test]
+async fn remote_setup_failure_survives_restart() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AwaitStartup,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+    )
+    .await;
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".into());
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap().to_owned();
+    let h = restart_with_sandbox(h, Some(Arc::new(ImagePullFailure))).await;
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let launched = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert!(launched.agent_id.is_some());
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let h = restart(h).await;
+    let failed = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert!(
+        failed.summary.contains("ImagePullBackOff"),
+        "{}",
+        failed.summary
+    );
+    assert!(failed.is_setup_attempt());
+    h.db.queue_retry(id.clone(), 1, 2, failed.profile_hash, failed.fingerprint)
+        .await
+        .unwrap();
+    let h = restart(h).await;
+    assert_eq!(h.db.retry_counts(&id).await.unwrap().setup, 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn review_rounds_preserve_recovery_and_findings() {
+    for rounds in [2, 3] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        for _ in 0..rounds {
+            h.paseo.push_verdict(json!({"verdict":"changes","findings":[{"severity":"major","file":"src/lib.rs","line":7,"summary":"Missing edge-case check."}],"test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":"Tests intact."},"within_task_scope":true}));
+        }
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        for _ in 0..(4 * rounds + 1) {
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+        }
+        let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(run.stage, "coding");
+        assert_eq!(run.attempt, rounds + 1);
+        let budgets =
+            h.db.retry_budgets(h.controller.config().limits)
+                .await
+                .unwrap();
+        assert_eq!(budgets.displayed_attempt(&run), 1);
+        assert!(h
+            .db
+            .queue_auto_recovery(order_up_db::QueueAutoRecoveryRequest {
+                run_id: id.clone(),
+                from_attempt: run.attempt,
+                max_attempts: 2,
+                max_auto_recoveries: 1,
+                setup_limit: None,
+                detail_json: "{}".into(),
+                summary: "Retry coding".into()
+            })
+            .await
+            .unwrap());
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert!(h
+            .paseo
+            .coder_prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains(&format!("bounded revision round {rounds}/3")));
+        let url = "https://example.org/pull/1".to_owned();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            stage: Some("pr_open".into()),
+            pr_url: Some(url.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let result =
+            h.db.queue_land_conflict_recovery(order_up_db::QueueLandConflictRecoveryRequest {
+                run_id: id,
+                pr_url: url,
+                target_id: run.target_id,
+                profile_hash: run.profile_hash,
+                from_head: "a".repeat(40),
+                max_attempts: 2,
+                max_recoveries: 1,
+                detail_json: "{}".into(),
+                summary: "Recover conflict".into(),
+                outbox_notice: "retry".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, order_up_db::QueueLandConflictOutcome::Queued { .. }),
+            "{result:?}"
+        );
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
 async fn setup_failures_have_a_separate_bounded_budget() {
     for start_coder in [false, true] {
         let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
@@ -13781,6 +13977,13 @@ async fn review_bounce_stops_after_three_rounds_and_escalate_never_bounces() {
             .unwrap();
     assert_eq!(stopped.stage, "needs_you");
     assert_eq!(stopped.attempt, 4);
+    let response =
+        h.db.read_handle()
+            .recent_runs_with_limits(1, None, h.db.now(), h.controller.config().limits)
+            .await
+            .unwrap();
+    assert!(response.runs[0].can_retry);
+    assert_eq!(response.runs[0].attempt_label, "1/3");
     assert!(stopped.summary.contains("Still missing edge-case check."));
     {
         let prompts = h.paseo.coder_prompts.lock().unwrap();
@@ -20895,6 +21098,13 @@ async fn paseo_recovery_requests_are_bounded_per_entry() {
 }
 
 async fn restart(h: TestHarness) -> TestHarness {
+    restart_with_sandbox(h, None).await
+}
+
+async fn restart_with_sandbox(
+    h: TestHarness,
+    sandbox_control: Option<Arc<dyn order_up_adapters::cluster::SandboxControl>>,
+) -> TestHarness {
     close_writer(h.writer).await;
     let (wdb, writer) = OrderUpWriteDb::open(&h.db_path, 32, None).await.unwrap();
     let db = Arc::new(wdb);
@@ -20914,7 +21124,7 @@ async fn restart(h: TestHarness) -> TestHarness {
         enforce_secret_scan: false,
         rollout_owner_uid: None,
         cluster_capacity: None,
-        sandbox_control: None,
+        sandbox_control,
         remote_execution: None,
     };
     TestHarness {

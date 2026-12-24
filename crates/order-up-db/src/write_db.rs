@@ -2062,13 +2062,13 @@ impl OrderUpWriteDb {
         &self,
         limits: order_up_core::config::Limits,
     ) -> order_up_core::Result<order_up_core::model::RetryBudgets> {
-        Ok(order_up_core::model::RetryBudgets {
-            limits,
-            setup_retries: self
-                .controller
-                .setup_retry_counts(self.db.readers())
-                .await?,
-        })
+        crate::controller_store::retry_budgets(self.db.readers(), limits).await
+    }
+    pub async fn retry_counts(
+        &self,
+        id: &str,
+    ) -> order_up_core::Result<order_up_core::model::RetryCounts> {
+        crate::controller_store::retry_counts(self.db.readers(), id).await
     }
 
     pub async fn count_land_conflicts(&self, run_id: &str) -> order_up_core::Result<i64> {

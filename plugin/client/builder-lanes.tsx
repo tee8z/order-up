@@ -1590,7 +1590,7 @@ function ManagedRunsPanel({
           const reviewer = formatProviderModel(run.reviewer_provider, run.reviewer_model);
           const prHref = safeHttpsUrl(run.pr_url);
           const canRetry =
-            ["failed", "needs_you", "interrupted"].includes(run.stage) && run.attempt < 3 &&
+            ["failed", "needs_you", "interrupted"].includes(run.stage) && run.canRetry &&
             !targets.isError && targets.data?.includes(run.target_id);
           const canPublish =
             (run.stage === "ready" || run.stage === "publication_attention") && Boolean(run.head);
@@ -1631,7 +1631,7 @@ function ManagedRunsPanel({
                     {run.identifier}
                   </Text>
                   <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                    {run.target_id} · attempt {run.attempt}
+                    {run.target_id} · attempt {run.attemptLabel ?? run.attempt}
                     {run.task_kind ? ` · ${run.task_kind}` : ""}
                   </Text>
                 </View>

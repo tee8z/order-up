@@ -2091,7 +2091,8 @@ impl Paseo for BuzzRelayClient {
                 Some(&thread_root),
                 &prompt,
             )
-            .await?;
+            .await
+            .map_err(|err| AdapterError::MentionUncertain(Box::new(err)))?;
             thread_root
         } else {
             let event_id = self
@@ -2101,7 +2102,8 @@ impl Paseo for BuzzRelayClient {
                     resume_root,
                     &prompt,
                 )
-                .await?;
+                .await
+                .map_err(|err| AdapterError::MentionUncertain(Box::new(err)))?;
             resume_root.map(ToOwned::to_owned).unwrap_or(event_id)
         };
         self.save_binding(BuzzThreadBinding {
@@ -2113,7 +2115,8 @@ impl Paseo for BuzzRelayClient {
             channel_id: self.config.channel_id.clone(),
             root_event_id,
         })
-        .await?;
+        .await
+        .map_err(|err| AdapterError::MentionUncertain(Box::new(err)))?;
         Ok(req.session)
     }
 

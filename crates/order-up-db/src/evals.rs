@@ -696,7 +696,7 @@ pub async fn model_performance_from_db(
          FROM rounds rd
          INNER JOIN runs r ON r.id = rd.run_id
          WHERE r.updated >= ?
-           AND rd.kind IN ('coder_assignment', 'review', 'second_review', 'advisor', 'recon')
+           AND rd.kind IN ('coder_assignment', 'review', 'second_review', 'advisor', 'recon', 'setup_retry', 'review_revision')
          ORDER BY rd.id ASC",
     )
     .bind(&cutoff)
@@ -1045,6 +1045,7 @@ pub async fn recent_runs_fast(
     limit: i64,
     stage_filter: Option<&str>,
     now: OffsetDateTime,
+    limits: order_up_core::config::Limits,
 ) -> Result<FastRunsResponse> {
     let clamped = limit.clamp(1, 200);
     let active_list = ACTIVE_STAGES
@@ -1069,8 +1070,7 @@ pub async fn recent_runs_fast(
     let stage_clean = stage_filter.map(str::trim).filter(|s| !s.is_empty());
     let run_rows = if let Some(stage) = stage_clean {
         sqlx::query(
-            "SELECT id, issue_id, identifier, title, target_id, stage, attempt,
-                    created, updated, head, agent_id, summary, pr_url, order_id, task_spec
+            "SELECT *
              FROM runs
              WHERE stage = ?
              ORDER BY updated DESC, rowid DESC
@@ -1083,8 +1083,7 @@ pub async fn recent_runs_fast(
         .map_err(db_err)?
     } else {
         let query_sql = format!(
-            "SELECT id, issue_id, identifier, title, target_id, stage, attempt,
-                    created, updated, head, agent_id, summary, pr_url, order_id, task_spec
+            "SELECT *
              FROM runs
              ORDER BY CASE WHEN stage IN ({active_list}) THEN 0 ELSE 1 END,
                       updated DESC, rowid DESC
@@ -1099,31 +1098,39 @@ pub async fn recent_runs_fast(
 
     let mut run_ids: Vec<String> = Vec::with_capacity(run_rows.len());
     let mut out: Vec<FastRunSummary> = Vec::with_capacity(run_rows.len());
-    for r in run_rows {
-        let id: String = r.try_get("id").map_err(db_err)?;
-        let stage: String = r.try_get("stage").map_err(db_err)?;
-        let task_spec: Option<String> = r.try_get("task_spec").map_err(db_err)?;
+    let mut budgets = order_up_core::model::RetryBudgets {
+        limits,
+        ..Default::default()
+    };
+    let runs: Vec<_> = run_rows
+        .iter()
+        .map(crate::controller_store::run_from_row)
+        .collect();
+    for run in &runs {
+        let task_spec = &run.task_spec;
         let task_kind = task_spec
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|v| v.get("kind").and_then(Value::as_str).map(ToOwned::to_owned));
-        run_ids.push(id.clone());
+        run_ids.push(run.id.clone());
         out.push(FastRunSummary {
-            id,
-            issue_id: r.try_get("issue_id").map_err(db_err)?,
-            identifier: r.try_get("identifier").map_err(db_err)?,
-            title: r.try_get("title").map_err(db_err)?,
-            target_id: r.try_get("target_id").map_err(db_err)?,
-            active: is_active_stage(&stage),
-            stage,
-            attempt: r.try_get("attempt").map_err(db_err)?,
-            created: r.try_get("created").map_err(db_err)?,
-            updated: r.try_get("updated").map_err(db_err)?,
-            head: r.try_get("head").map_err(db_err)?,
-            agent_id: r.try_get("agent_id").map_err(db_err)?,
-            summary: r.try_get("summary").map_err(db_err)?,
-            pr_url: r.try_get("pr_url").map_err(db_err)?,
-            order_id: r.try_get("order_id").map_err(db_err)?,
+            can_retry: false,
+            attempt_label: String::new(),
+            id: run.id.clone(),
+            issue_id: run.issue_id,
+            identifier: run.identifier.clone(),
+            title: run.title.clone(),
+            target_id: run.target_id.clone(),
+            active: is_active_stage(&run.stage),
+            stage: run.stage.clone(),
+            attempt: run.attempt,
+            created: run.created.clone(),
+            updated: run.updated.clone(),
+            head: run.head.clone(),
+            agent_id: run.agent_id.clone(),
+            summary: Some(run.summary.clone()),
+            pr_url: run.pr_url.clone(),
+            order_id: run.order_id.clone(),
             task_kind,
             coder_provider: None,
             coder_model: None,
@@ -1164,7 +1171,7 @@ pub async fn recent_runs_fast(
             "SELECT run_id, kind, reviewer_provider, detail
              FROM rounds
              WHERE run_id IN ({placeholders})
-               AND kind IN ('coder_assignment', 'review', 'second_review', 'advisor', 'recon')
+               AND kind IN ('coder_assignment', 'review', 'second_review', 'advisor', 'recon', 'setup_retry', 'review_revision')
              ORDER BY id ASC"
         );
         let mut rd_q = sqlx::query(sqlx::AssertSqlSafe(rd_sql));
@@ -1183,6 +1190,8 @@ pub async fn recent_runs_fast(
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
             match kind.as_str() {
+                "setup_retry" => budgets.counts.entry(run_id).or_default().setup += 1,
+                "review_revision" => budgets.counts.entry(run_id).or_default().revisions += 1,
                 "coder_assignment" => {
                     if let Some((p, m)) = detail.as_ref().and_then(|d| extract_actor(d, "coder")) {
                         coder_by_run.insert(run_id, (p, m));
@@ -1227,7 +1236,9 @@ pub async fn recent_runs_fast(
             }
         }
 
-        for row in &mut out {
+        for (row, run) in out.iter_mut().zip(&runs) {
+            row.can_retry = budgets.can_retry(run);
+            row.attempt_label = budgets.label(run);
             if let Some((p, m)) = coder_by_run.get(&row.id) {
                 row.coder_provider = Some(p.clone());
                 if !m.is_empty() {

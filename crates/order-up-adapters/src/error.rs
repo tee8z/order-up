@@ -13,6 +13,9 @@ pub type AdapterResult<T> = Result<T, AdapterError>;
 /// backends.
 #[derive(Debug, Error)]
 pub enum AdapterError {
+    /// Delivery may have succeeded even though launch could not be confirmed.
+    #[error("Worker mention outcome uncertain: {0}")]
+    MentionUncertain(Box<AdapterError>),
     /// Transient unavailability: HTTP 408/429/5xx, network error, or push down.
     #[error("{message}")]
     Unavailable {

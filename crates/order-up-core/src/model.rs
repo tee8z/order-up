@@ -314,33 +314,61 @@ pub const REVIEW_INTERRUPTED: &str = "Hosted review interrupted: ";
 #[derive(Default)]
 pub struct RetryBudgets {
     pub limits: crate::config::Limits,
-    pub setup_retries: std::collections::BTreeMap<String, i64>,
+    pub counts: std::collections::BTreeMap<String, RetryCounts>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct RetryCounts {
+    pub setup: i64,
+    pub revisions: i64,
+}
+
+impl RetryCounts {
+    pub fn consumed(self, attempt: i64) -> i64 {
+        (attempt - self.setup - self.revisions).max(1)
+    }
+    pub fn allows(self, attempt: i64, setup: bool, max_attempts: i64, max_setup: u32) -> bool {
+        if setup {
+            self.setup + 1 < i64::from(max_setup)
+        } else {
+            self.consumed(attempt) < max_attempts
+        }
+    }
 }
 
 impl RetryBudgets {
+    pub fn for_run(&self, id: &str) -> RetryCounts {
+        self.counts.get(id).copied().unwrap_or_default()
+    }
     pub fn allows(&self, run: &RunRow) -> bool {
-        run.has_retry_budget(
+        self.for_run(&run.id).allows(
+            run.effective_attempt(),
+            run.is_setup_attempt(),
             self.limits.max_attempts as i64,
             self.limits.max_setup_failures,
-            self.setup_retries.get(&run.id).copied().unwrap_or_default(),
         )
+    }
+    pub fn displayed_attempt(&self, run: &RunRow) -> i64 {
+        self.for_run(&run.id)
+            .consumed(run.effective_attempt())
+            .min(self.limits.max_attempts as i64)
+    }
+    pub fn label(&self, run: &RunRow) -> String {
+        format!(
+            "{}/{}",
+            self.displayed_attempt(run),
+            self.limits.max_attempts
+        )
+    }
+    pub fn can_retry(&self, run: &RunRow) -> bool {
+        !run.retained_review_interruption()
+            && run.feedback_parent.is_none()
+            && matches!(run.stage.as_str(), "failed" | "needs_you" | "interrupted")
+            && self.allows(run)
     }
 }
 
 impl RunRow {
-    pub fn has_retry_budget(
-        &self,
-        max_attempts: i64,
-        max_setup_failures: u32,
-        setup_retries: i64,
-    ) -> bool {
-        if self.is_setup_attempt() {
-            setup_retries + 1 < i64::from(max_setup_failures)
-        } else {
-            self.effective_attempt() - setup_retries < max_attempts
-        }
-    }
-
     /// Launch or adoption sets agent_id. A frozen head or a stage run
     /// can bypass the coder entirely and still count as work.
     pub fn is_setup_attempt(&self) -> bool {

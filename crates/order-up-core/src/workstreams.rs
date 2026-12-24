@@ -511,7 +511,7 @@ pub fn build_stored_board(
         if run.is_cancelled() || !waiting_on_owner(&run.stage) {
             continue;
         }
-        let attempt = run.effective_attempt();
+        let attempt = budgets.displayed_attempt(run);
         let issue_ref = (!run.identifier.is_empty()).then_some(run.identifier.as_str());
         let issue_id = (run.issue_id > 0).then_some(run.issue_id);
         let title = if !run.title.is_empty() {
@@ -627,7 +627,7 @@ mod tests {
         assert_eq!(attention_action(&run, &budgets), "retry");
         budgets.limits.max_attempts = 5;
         run.attempt = 3;
-        budgets.setup_retries.insert(run.id.clone(), 2);
+        budgets.counts.entry(run.id.clone()).or_default().setup = 2;
         assert_eq!(attention_action(&run, &budgets), "queue");
         run.agent_id = Some("worker".into());
         budgets.limits.max_attempts = 2;

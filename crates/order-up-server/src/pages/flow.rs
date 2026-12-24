@@ -950,6 +950,7 @@ mod tests {
             waiting: false,
             attempt,
             attempts: 3,
+            can_retry: attempt < 3,
             since: Some("2026-12-10T10:00:00Z".into()),
             started: "2026-12-10T09:00:00Z".into(),
             updated: "2026-12-10T10:00:00Z".into(),

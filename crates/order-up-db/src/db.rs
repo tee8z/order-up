@@ -769,8 +769,20 @@ impl OrderUpReadDb {
         stage_filter: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<FastRunsResponse> {
+        self.recent_runs_with_limits(limit, stage_filter, now, Limits::default())
+            .await
+    }
+
+    pub async fn recent_runs_with_limits(
+        &self,
+        limit: i64,
+        stage_filter: Option<&str>,
+        now: OffsetDateTime,
+        limits: Limits,
+    ) -> Result<FastRunsResponse> {
         let mut snap = self.acquire_snapshot().await?;
-        let res = crate::evals::recent_runs_fast(snap.conn(), limit, stage_filter, now).await;
+        let res =
+            crate::evals::recent_runs_fast(snap.conn(), limit, stage_filter, now, limits).await;
         snap.rollback().await;
         res
     }
@@ -1594,7 +1606,7 @@ impl OrderUpReadDb {
 
         Ok(build_flow_map(FlowMapInput {
             targets: targets.clone(),
-            limits: *limits,
+            budgets: crate::controller_store::retry_budgets(&mut *conn, *limits).await?,
             now,
             recent_days,
             runs,

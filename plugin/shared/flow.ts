@@ -23,7 +23,7 @@ const ticket = z.object({
   // Any word: an unknown state reads as "? Unknown" (flow-view.ts) rather than rejecting
   // the whole document. A plugin before kinds listed the states, so the controller adds none.
   state:z.string(),
-  waiting:z.boolean(), attempt:z.number().int(), attempts:z.number().int(),
+  waiting:z.boolean(), canRetry:z.boolean().optional(), attempt:z.number().int(), attempts:z.number().int(),
   since:z.string().nullable(), started:z.string().nullable(), updated:z.string().nullable(),
   summary:z.string(), failedCheck:z.string().nullable(), placed:z.boolean(),
   pr:z.string().nullable(),

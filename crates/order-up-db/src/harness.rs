@@ -762,6 +762,7 @@ pub async fn record_verifier_stage_receipt(
 /// round on transient failures (`provider_cooldown`, `sandbox_lost`, `coder_error`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueAutoRecoveryRequest {
+    pub setup_limit: Option<u32>,
     pub run_id: String,
     pub from_attempt: i64,
     pub max_attempts: i64,
@@ -798,13 +799,18 @@ pub async fn queue_auto_recovery(
     let cancel: i64 = row.get("cancel");
     let feedback_parent: Option<String> = row.get("feedback_parent");
     let stage_id: String = row.get("stage_id");
+    let counts = crate::controller_store::retry_counts(&mut *conn, &req.run_id).await?;
     if stage != "coding"
         || attempt != req.from_attempt
         || cancel != 0
         || feedback_parent.is_some()
         || !stage_id.is_empty()
-        || attempt - crate::controller_store::setup_retries(conn, &req.run_id).await?
-            >= req.max_attempts
+        || !counts.allows(
+            attempt,
+            req.setup_limit.is_some(),
+            req.max_attempts,
+            req.setup_limit.unwrap_or_default(),
+        )
     {
         return Ok(false);
     }
@@ -823,10 +829,11 @@ pub async fn queue_auto_recovery(
     let stamp = format_utc_seconds(now);
     sqlx::query(
         "INSERT INTO rounds (run_id, attempt, round, kind, head, started, finished, outcome, detail, reviewer_provider)
-         VALUES (?, ?, 1, 'auto_recovery', NULL, ?, ?, 'queued', ?, NULL)",
+         VALUES (?, ?, 1, ?, NULL, ?, ?, 'queued', ?, NULL)",
     )
     .bind(&req.run_id)
     .bind(req.from_attempt)
+    .bind(if req.setup_limit.is_some() { "setup_retry" } else { "auto_recovery" })
     .bind(&stamp)
     .bind(&stamp)
     .bind(&req.detail_json)

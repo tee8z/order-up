@@ -5372,6 +5372,7 @@ impl Controller {
         if runs.is_empty() {
             return Ok(Vec::new());
         }
+        let budgets = self.deps.db.retry_budgets(self.deps.config.limits).await?;
         let mut questions = if runs.iter().any(|run| run.stage == "needs_you") {
             order_up_db::paseo_threads::inbox_questions(self.deps.db.readers(), self.owner())
                 .await?
@@ -5396,6 +5397,8 @@ impl Controller {
             .iter()
             .map(|run| {
                 let mut v = serde_json::to_value(run).unwrap_or(Value::Null);
+                v["canRetry"] = json!(budgets.can_retry(run));
+                v["attemptLabel"] = json!(budgets.label(run));
                 if run.stage == "needs_you" {
                     if let Some(question) = questions.remove(&(run.id.clone(), run.attempt)) {
                         v["inbox_question"] = json!(question);

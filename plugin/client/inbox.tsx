@@ -622,7 +622,7 @@ function HostInbox({
         : stageName[run.stage] || run.stage;
     const tagParts = [
       run.feedback_parent ? "PR follow-up" : null,
-      `Attempt ${run.attempt}/3`,
+      `Attempt ${run.attemptLabel ?? run.attempt}`,
       run.stage_id ? `${run.stage_id} stage` : run.task_kind ? run.task_kind : null,
     ].filter(Boolean);
 
@@ -922,7 +922,7 @@ function HostInbox({
           )}
           {!run.feedback_parent && data?.targets?.some(t => t.id === run.target_id) &&
             ["failed", "needs_you", "interrupted"].includes(run.stage) &&
-            run.attempt < 3 && (
+            run.canRetry && (
               <ActionBtn
                 label="Retry with latest replies"
                 tone={run.stage === "failed" ? "danger" : "attention"}
@@ -1119,7 +1119,7 @@ function HostInbox({
                 }}
               >
                 <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600" }}>
-                  Superseded · {stageName[run.stage] || run.stage} · attempt {run.attempt}/3
+                  Superseded · {stageName[run.stage] || run.stage} · attempt {run.attemptLabel ?? run.attempt}
                 </Text>
                 <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
                   {moved(run.updated, run.created)}

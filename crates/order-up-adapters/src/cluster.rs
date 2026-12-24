@@ -178,6 +178,28 @@ pub struct SandboxSummary {
 }
 
 impl SandboxSummary {
+    /// Only explicit provisioning failures can override a recorded launch.
+    pub fn failed_before_work(&self) -> bool {
+        [self.ended_reason.as_deref(), self.waiting_reason.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|reason| {
+                matches!(
+                    reason,
+                    "ImagePullBackOff"
+                        | "ErrImagePull"
+                        | "CreateContainerConfigError"
+                        | "CreateContainerError"
+                        | "InvalidImageName"
+                        | "clone_failed"
+                        | "checkout_failed"
+                        | "setup_failed"
+                        | "CloneFailed"
+                        | "CheckoutFailed"
+                )
+            })
+    }
+
     /// Retained terminal pods consume no slots. A suspended Sandbox can still
     /// have a draining pod, but it will not provision one after it disappears.
     pub fn is_active(&self) -> bool {

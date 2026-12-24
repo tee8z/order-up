@@ -28,6 +28,10 @@ Verification and independent review still apply. The default is off. Finish acti
 
 ## Scheduling limits
 
+Set `limits.max_setup_failures` in `config.json` to a positive integer (default 3).
+The third setup failure stops retries at the default setting. Setup retries and
+review fixes do not consume `limits.max_attempts`. See [retry budgets](recovery.md#retry-budgets).
+
 Order Up counts starts, open pull requests, and concurrent coding sessions without limiting them by default.
 Host memory (through `lab-gate`) and Kubernetes autoscaling bound real throughput. Each order still gets three attempts by default.
 Verification, review, and publication steps run in parallel across distinct runs, and the Land Queue lands every repository concurrently while it serializes landings within one repository.
