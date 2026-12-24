@@ -180,6 +180,7 @@ pub fn stage_check(stage: &Value) -> Result<Value> {
         check.insert("env_matrix".into(), Value::Array(matrix_json));
     }
     for key in [
+        "jobs_per_shard",
         "shard_flag",
         "results_glob",
         "merge_argv",
@@ -1329,6 +1330,21 @@ fn apply_stage_env(
         env.insert("MBX_DISABLE".into(), "1".into());
     }
     env.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
+    // Cargo's build parallelism does not limit libtest or Nextest. Shards
+    // start with env_clear(), including when running a prebuilt archive.
+    let thread_limit = check
+        .get("jobs_per_shard")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)
+        .map_or(jobs, |n| n.min(jobs));
+    for key in ["RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"] {
+        let threads = env
+            .get(key)
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|&n| n > 0)
+            .map_or(thread_limit, |n| n.min(thread_limit));
+        env.insert(key.into(), threads.to_string());
+    }
     env
 }
 
@@ -3142,8 +3158,6 @@ async fn verify_request_inner(
         println!("VERIFY_PART {key}/{name}");
         let _ = std::io::stdout().flush();
         environment.insert("KITCHEN_VERIFICATION_PART".into(), name.clone());
-        environment.insert("NEXTEST_TEST_THREADS".into(), jobs.to_string());
-        environment.insert("RUST_TEST_THREADS".into(), jobs.to_string());
         active_part_name = Some(name);
         // Isolated per-PID UDS `sccache` stays active for phased parts unless the
         // phase opts out via `env = { RUSTC_WRAPPER = "" }` or `CARGO_INCREMENTAL = "1"`
@@ -4075,6 +4089,48 @@ mod tests {
         .is_none());
         assert!(!bad_env.contains_key("RUSTC_WRAPPER"));
         assert!(!bad_env.contains_key("SCCACHE_WEBDAV_ENDPOINT"));
+    }
+
+    #[test]
+    fn stage_test_threads_respect_admission_and_stricter_runner_limits() {
+        let check = stage_check(&json!({"argv": ["cargo", "test"]})).unwrap();
+        let ordinary = apply_stage_env(&BTreeMap::new(), &check, 6);
+        assert_eq!(ordinary["RUST_TEST_THREADS"], "6");
+        assert_eq!(ordinary["NEXTEST_TEST_THREADS"], "6");
+
+        let part = BTreeMap::from([
+            ("KITCHEN_VERIFICATION_PART".into(), "unit".into()),
+            ("RUST_TEST_THREADS".into(), "1".into()),
+            ("NEXTEST_TEST_THREADS".into(), "16".into()),
+        ]);
+        let env = apply_stage_env(&part, &check, 3);
+        assert_eq!(env["KITCHEN_VERIFICATION_PART"], "unit");
+        assert_eq!(env["RUST_TEST_THREADS"], "1");
+        assert_eq!(env["NEXTEST_TEST_THREADS"], "3");
+        assert_eq!(env["CARGO_BUILD_JOBS"], "3");
+    }
+
+    #[test]
+    fn archive_test_threads_use_the_smaller_of_stage_and_admitted_jobs() {
+        let check = stage_check(&json!({
+            "argv": ["bash", "unit.sh", "--archive"],
+            "jobs_per_shard": 4,
+        }))
+        .unwrap();
+        let mut base = BTreeMap::from([
+            ("ORDER_UP_ARTIFACT_IN".into(), "tests.tar.zst".into()),
+            ("NEXTEST_TEST_THREADS".into(), "num-cpus".into()),
+        ]);
+        let env = apply_stage_env(&base, &check, 8);
+        assert_eq!(env["ORDER_UP_ARTIFACT_IN"], "tests.tar.zst");
+        assert_eq!(env["CARGO_BUILD_JOBS"], "8");
+        assert_eq!(env["RUST_TEST_THREADS"], "4");
+        assert_eq!(env["NEXTEST_TEST_THREADS"], "4");
+
+        base.insert("NEXTEST_TEST_THREADS".into(), "1".into());
+        let env = apply_stage_env(&base, &check, 2);
+        assert_eq!(env["RUST_TEST_THREADS"], "2");
+        assert_eq!(env["NEXTEST_TEST_THREADS"], "1");
     }
 
     #[test]
