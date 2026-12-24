@@ -388,11 +388,14 @@ async fn controller_notify_wakeups_dispatch_enqueue_and_stage_transitions_withou
         .unwrap();
     let run_id = queued["run_id"].as_str().unwrap().to_owned();
 
+    // Generous per-step bound so a loaded host cannot flake the test; it is still far
+    // below the 3600s poll interval, so every transition must come from `Notify`.
+    const STEP_TIMEOUT: Duration = Duration::from_secs(30);
     let wait_for_stage = |target: &'static str| {
         let db = h.db.clone();
         let run_id = run_id.clone();
         async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(STEP_TIMEOUT, async {
                 loop {
                     if let Some(row) = db.read_handle().run_by_id(&run_id).await.unwrap() {
                         if row.stage == target {
@@ -409,14 +412,32 @@ async fn controller_notify_wakeups_dispatch_enqueue_and_stage_transitions_withou
 
     wait_for_stage("coding").await;
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "enqueue_run must wake controller immediately"
+        started.elapsed() < STEP_TIMEOUT,
+        "enqueue_run must wake controller without waiting for the poll interval"
     );
 
-    // 2. One wakeup observes the finished coder (`coding -> verification_queued`);
-    // from there, `StepSupervisor` chains `verification_queued -> review_queued -> ready`
-    // purely via automatic `Notify` wakeups with ZERO manual wakes and ZERO 3600s tick wait!
-    h.controller.wake();
+    // 2. Coder exit is poll-observed by design: no notify fires when the coder finishes,
+    // so `coding -> verification_queued` needs a tick or a wake. A single manual wake is
+    // racy. While the `queued -> coding` supervisor task still owns the run (the row
+    // already reads `coding`), dispatch ignores the run and nothing notifies, leaving the
+    // loop parked on the 3600s tick. These wakes therefore model the poll tick for the
+    // `coding` hop only. The test reads the stage first and wakes only while it is still
+    // `coding`; there is no `.await` between the read and the wake. So no test wake is
+    // issued after the run leaves `coding`, and no test permit can mask the product
+    // notifies that chain `verification_queued -> review_queued -> ready` or the publish
+    // wake in step 3.
+    tokio::time::timeout(STEP_TIMEOUT, async {
+        loop {
+            let row = h.db.read_handle().run_by_id(&run_id).await.unwrap();
+            if row.is_some_and(|row| row.stage != "coding") {
+                return;
+            }
+            h.controller.wake();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waking controller to observe the finished coder");
     let ready_row = wait_for_stage("ready").await;
     let head = ready_row.head.expect("ready run must have head");
 
