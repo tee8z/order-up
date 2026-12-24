@@ -354,6 +354,7 @@ impl TokenVerifier for Hs256JwtVerifier {
 /// Composite authenticator checking configured static tokens and pluggable JWT verifiers.
 #[derive(Clone)]
 pub struct FleetAuthenticator {
+    learning_grants: Arc<Vec<crate::config::LearningGrant>>,
     static_tokens: Arc<Vec<(String, CallerIdentity)>>,
     verifiers: Arc<Vec<Arc<dyn TokenVerifier>>>,
 }
@@ -395,9 +396,26 @@ impl FleetAuthenticator {
         }
 
         Ok(Self {
+            learning_grants: Arc::new(policy.learning_grants.clone()),
             static_tokens: Arc::new(static_tokens),
             verifiers: Arc::new(verifiers),
         })
+    }
+
+    pub(crate) fn learning_grant(
+        &self,
+        subject: &str,
+        kitchen: &str,
+        repo: &str,
+    ) -> Option<&crate::config::LearningGrant> {
+        let mut matching = self.learning_grants.iter().filter(|g| {
+            g.subject == subject
+                && g.kitchen_id == kitchen
+                && g.repository.eq_ignore_ascii_case(repo)
+        });
+        let grant = matching.next()?;
+        // Conflicting versions can disagree about withdrawals. Never pick one.
+        matching.next().is_none().then_some(grant)
     }
 
     pub fn with_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
@@ -459,6 +477,7 @@ mod tests {
             ["org/alpha".to_owned()].into_iter().collect(),
         );
         let policy = AuthPolicyConfig {
+            learning_grants: vec![],
             sources: vec![],
             tokens: vec![StaticTokenPolicy {
                 subject: "dev-alice".to_owned(),

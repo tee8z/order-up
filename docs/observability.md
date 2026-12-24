@@ -12,7 +12,8 @@ Start with the ticket identifier. A run waiting for a decision, a run waiting fo
 
 ## Explain a coder assignment
 
-For an implementation attempt, inspect the `coder_assignment` round's JSON detail.
+For the first implementation attempt, use the [local shadow check](#check-one-assignment-locally).
+The controller keeps the underlying `coder_assignment` detail private.
 The existing `coder` and `session` identify the assignment. Older records lack
 `routing`. Treat them as unknown instead of reconstructing the pool from current settings.
 
@@ -60,6 +61,22 @@ must lie below every other candidate's interval. Treat separation as a heuristic
 | `unresolved_model` | The pool includes a hosted runner or an unknown model. |
 | `timeout` or `unavailable` | The history read exceeded 50 ms or failed. |
 | `disabled` | The controller has the disable variable set. |
+
+### Check one assignment locally
+
+After a normal implementation assignment, request
+`GET /api/v1/runs/{id}/coder-shadow` on the loopback listener. Send
+`X-Order-Up-Local: 1` and the configured owner credential in `X-Order-Up-Token`.
+Keep the token out of command history and reports. Without a configured token,
+or with an observer bearer or tunnel host, the server returns 403. A missing,
+ambiguous or unsupported assignment returns 404.
+
+Check `model`, `status` and `selected_score` for the recorded forecast or
+abstention. Compare `selected_index` with `expected_index`.
+`selection_matches_policy` checks the recorded choice and reason against the
+saved pin, eligible order and occupancy at assignment. It cannot independently
+verify eligibility before the snapshot. A different `recommended_index` is
+valid. Report a policy mismatch for investigation. The check never starts a run.
 
 ## Inspect a sampled grade
 

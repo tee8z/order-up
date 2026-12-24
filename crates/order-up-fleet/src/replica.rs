@@ -529,10 +529,10 @@ pub(crate) fn col_expr(cols: &BTreeSet<String>, name: &str, fallback_sql: &str) 
     }
 }
 
-async fn extract_from_conn(
+pub(crate) async fn verify_identity(
     source: &SourceBinding,
     conn: &mut SqliteConnection,
-) -> Result<ReplicaExtract> {
+) -> Result<()> {
     ensure!(
         table_columns(conn, "kitchen_identity")
             .await?
@@ -547,6 +547,15 @@ async fn extract_from_conn(
         matches!(identities.as_slice(), [(1, kitchen)] if kitchen == &source.kitchen_id),
         "invalid kitchen identity"
     );
+
+    Ok(())
+}
+
+async fn extract_from_conn(
+    source: &SourceBinding,
+    conn: &mut SqliteConnection,
+) -> Result<ReplicaExtract> {
+    verify_identity(source, conn).await?;
 
     // 1. runs (schema-drift tolerant for older DBs missing `order_id`, `cancel`, `target_id`, etc.)
     let mut runs = Vec::new();

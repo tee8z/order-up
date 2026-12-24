@@ -2712,8 +2712,24 @@ async fn integrity_protected_paths_and_verifier_failure_halt_at_needs_you() {
                 .unwrap();
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0].outcome.as_deref(), Some("fail"));
+        assert!(
+            order_up_db::coder_history::has_execution_receipt(h.db.readers(), markers[0].id)
+                .await
+                .unwrap()
+        );
         assert_eq!(markers[0].detail, run.stage_hash);
         assert_eq!(markers[0].head, run.head);
+        let rounds = h.db.rounds_for_run_kind(&run_id, "full").await.unwrap();
+        let detail: serde_json::Value =
+            serde_json::from_str(rounds[0].detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["tree"].as_str(), Some(run.tree.as_deref().unwrap()));
+        assert_eq!(
+            detail["stage_hash"].as_str(),
+            Some(run.stage_hash.as_deref().unwrap())
+        );
+        assert_eq!(detail["profile_hash"], run.profile_hash);
+        assert_eq!(detail["target_id"], run.target_id);
+        assert_eq!(detail["failed_stage"], "unit");
         close_writer(h.writer).await;
     }
 }
@@ -15600,6 +15616,11 @@ paths = ["src/**"]
         "replay must not issue a second execution marker"
     );
     assert_eq!(markers[0].outcome.as_deref(), Some("pass"));
+    assert!(
+        order_up_db::coder_history::has_execution_receipt(h.db.readers(), markers[0].id)
+            .await
+            .unwrap()
+    );
     assert_eq!(markers[0].detail.as_deref(), Some(stage_hash.as_str()));
     let full = h.db.rounds_for_run_kind(&run_id, "full").await.unwrap();
     assert_eq!(full.len(), 2);

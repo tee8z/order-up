@@ -2259,6 +2259,7 @@ impl PipelineContext {
         tree: &str,
         stage_hash: &str,
         phase: &str,
+        execution_id: Option<Uuid>,
         stages: &[(String, String)],
         outcome: &str,
         duration_ms: Option<i64>,
@@ -2279,6 +2280,7 @@ impl PipelineContext {
                     tree: tree.to_owned(),
                     stage_hash: stage_hash.to_owned(),
                     phase: phase.to_owned(),
+                    execution_id: execution_id.map(|id| id.to_string()),
                     stage_name: stage_name.clone(),
                     inputs_digest: digest.clone(),
                     outcome: outcome.to_owned(),
@@ -5468,6 +5470,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         tree: &str,
         policy: &crate::stages::StagePlan,
         generation: i64,
+        execution_id: Uuid,
         started_stamp: String,
         status_profile: Option<&TargetProfile>,
         pipeline_telemetry_ctx: &crate::scope::PhaseTelemetryContext<'_>,
@@ -5526,6 +5529,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             tree,
             &policy.hash,
             "verification",
+            Some(execution_id),
             &[(stage_name.to_owned(), failed_digest)],
             "fail",
             Some(verif_elapsed_ms),
@@ -5559,6 +5563,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     tree,
                     &policy.hash,
                     trigger,
+                    None,
                     &[(
                         stage_name.to_owned(),
                         verifier_stage_inputs_digest(
@@ -5622,6 +5627,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 outcome: Some("fail".to_owned()),
                 detail: Some(serde_json::to_string(&json!({
                     "failed_stage": stage_name,
+                    "tree": tree,
+                    "stage_hash": policy.hash,
+                    "profile_hash": run.profile_hash,
+                    "target_id": run.target_id,
                     "failure_signature": sig,
                     "summary": fail_summary,
                 }))?),
@@ -5636,6 +5645,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 &policy.hash,
                 started_stamp,
                 "fail",
+                execution_id,
             )
             .await;
         }
@@ -5669,6 +5679,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         tree: &str,
         policy_hash: &str,
         generation: i64,
+        execution_id: Uuid,
         acceptance_tests: &[String],
         pipeline_telemetry_ctx: &crate::scope::PhaseTelemetryContext<'_>,
         verif_scope: Option<&crate::scope::ResolvedScope>,
@@ -5734,6 +5745,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             tree,
             policy_hash,
             "verification",
+            Some(execution_id),
             verif_digests,
             "pass",
             Some(verif_elapsed_ms),
@@ -5752,7 +5764,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         tree: &str,
         policy_hash: &str,
         started_stamp: String,
-        verification_executed: bool,
+        verification_execution: Option<Uuid>,
         verifier_result: Option<(i64, String)>,
         has_base_verification_gate: bool,
         target_profile: Option<&TargetProfile>,
@@ -5836,7 +5848,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 receipt_req,
             )
             .await?;
-        if verification_executed && committed.is_some() {
+        if let (Some(execution_id), Some(_)) = (verification_execution, &committed) {
             crate::coder_shadow::record_execution(
                 &self.db,
                 run,
@@ -5844,6 +5856,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 policy_hash,
                 started_stamp,
                 "pass",
+                execution_id,
             )
             .await;
         }
@@ -6306,6 +6319,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy.hash,
                             "quick",
+                            None,
                             &[(stage_name.to_owned(), failed_digest)],
                             "fail",
                             Some(quick_elapsed_ms),
@@ -6394,6 +6408,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy.hash,
                             "quick",
+                            None,
                             &quick_digests,
                             "pass",
                             Some(quick_elapsed_ms),
@@ -6457,7 +6472,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             Vec::new()
         };
         let started_stamp = format_utc_seconds(self.db.now());
-        let mut verification_executed = false;
+        let mut verification_execution = None;
         let mut verifier_result = if has_base_verification_gate {
             let mut verif_digests: Vec<(String, String)> = if stages_to_run.is_empty() {
                 let extra = stage_receipt_extra(&self.config, None, "");
@@ -6613,7 +6628,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await;
                 replayed_ev.map(|raw| (generation, raw))
             } else {
-                verification_executed = true;
+                // Allocate once per execution. Replays cannot reproduce this association,
+                // even when a replacement receipt has the same second, head and tree.
+                let execution_id = Uuid::new_v4();
+                verification_execution = Some(execution_id);
                 let verif_timer = Instant::now();
                 let mut verif_payload = base_payload.clone();
                 if !acceptance_tests.is_empty() {
@@ -6676,6 +6694,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         tree,
                                         &policy,
                                         generation,
+                                        execution_id,
                                         started_stamp,
                                         status_profile,
                                         &pipeline_telemetry_ctx,
@@ -6697,6 +6716,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             generation,
+                                            execution_id,
                                             &acceptance_tests,
                                             &pipeline_telemetry_ctx,
                                             verif_scope.as_ref(),
@@ -6714,7 +6734,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             started_stamp,
-                                            verification_executed,
+                                            verification_execution,
                                             serialized,
                                             has_base_verification_gate,
                                             target_profile,
@@ -6891,6 +6911,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             generation,
+                                            execution_id,
                                             &acceptance_tests,
                                             &pipeline_telemetry_ctx,
                                             verif_scope.as_ref(),
@@ -6922,7 +6943,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             tree,
                                             &policy.hash,
                                             started_stamp,
-                                            verification_executed,
+                                            verification_execution,
                                             serialized,
                                             has_base_verification_gate,
                                             target_profile,
@@ -7000,6 +7021,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         tree,
                                         &policy,
                                         generation,
+                                        execution_id,
                                         started_stamp,
                                         status_profile,
                                         &pipeline_telemetry_ctx,
@@ -7137,6 +7159,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy,
                             generation,
+                            execution_id,
                             started_stamp,
                             status_profile,
                             &pipeline_telemetry_ctx,
@@ -7157,6 +7180,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             tree,
                             &policy.hash,
                             generation,
+                            execution_id,
                             &acceptance_tests,
                             &pipeline_telemetry_ctx,
                             verif_scope.as_ref(),
@@ -7293,6 +7317,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 tree,
                                 &policy.hash,
                                 "regression-proof",
+                                None,
                                 &[("regression-proof".to_owned(), rp_digest)],
                                 "fail",
                                 Some(rp_elapsed_ms),
@@ -7374,6 +7399,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 tree,
                                 &policy.hash,
                                 "regression-proof",
+                                None,
                                 &[("regression-proof".to_owned(), rp_digest)],
                                 "pass",
                                 Some(rp_elapsed_ms),
@@ -7552,7 +7578,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             tree,
             &policy.hash,
             started_stamp,
-            verification_executed,
+            verification_execution,
             verifier_result,
             has_base_verification_gate,
             target_profile,
@@ -11457,6 +11483,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     "gate",
                     run.created.clone(),
                     outcome,
+                    Uuid::new_v4(),
                 ),
             )
             .await

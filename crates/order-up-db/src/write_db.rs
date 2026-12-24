@@ -933,6 +933,33 @@ impl OrderUpWriteDb {
         self.controller.record_round(conn, &req).await
     }
 
+    /// Advisory marker only. Keep the stage hash in detail for older local readers.
+    #[sole_writer::write(conn, now)]
+    pub async fn record_coder_verification(
+        &self,
+        run_id: String,
+        head: String,
+        stage_hash: String,
+        started: String,
+        outcome: String,
+        execution_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query(
+            "INSERT INTO rounds (run_id, attempt, round, kind, head, started, finished, outcome, detail, execution_id)
+             VALUES (?, 1, 1, 'coder_verification', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(run_id)
+        .bind(head)
+        .bind(started)
+        .bind(format_utc_seconds(now))
+        .bind(outcome)
+        .bind(stage_hash)
+        .bind(execution_id)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     #[sole_writer::write(conn)]
     pub async fn reserve_advisor_round(
         &self,

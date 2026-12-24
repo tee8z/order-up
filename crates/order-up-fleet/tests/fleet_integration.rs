@@ -31,6 +31,8 @@ mod preenable;
 mod replica_gaps;
 #[path = "fleet_integration/timeline.rs"]
 mod timeline;
+#[path = "fleet_integration/verification.rs"]
+mod verification;
 
 fn source(dev: &str) -> SourceBinding {
     let id = match dev {
@@ -77,6 +79,7 @@ fn reader(token: &str, developers: &[&str], repos: &[&str]) -> StaticTokenPolicy
 fn policy(sources: Vec<SourceBinding>) -> AuthPolicyConfig {
     let developers = ["alice", "bob", "carol"];
     AuthPolicyConfig {
+        learning_grants: vec![],
         sources,
         tokens: vec![
             reader("tok-alpha", &developers, &["org/alpha"]),
