@@ -20,6 +20,14 @@ Check the selected packages and skipped stages. If a required consumer is missin
 The preview does not execute the checks.
 The local verifier uses the [policy from the base commit](operations.md#define-checks), so a candidate cannot weaken its own checks.
 
+### Rust test concurrency
+
+For each shard, the verifier sets `RUST_TEST_THREADS` and `NEXTEST_TEST_THREADS` to the admitted job count or the stage's `jobs_per_shard`, whichever is smaller.
+It keeps a lower positive numeric limit already supplied for either runner.
+The same defaults apply to ordinary stages, named parts and tests run from a prebuilt archive.
+`CARGO_BUILD_JOBS` continues to control compilation separately.
+An explicit test runner command-line flag can override its environment default.
+
 ## Prove a regression fix
 
 For a supported Rust `regression-fix` task, the `regression-proof` stage checks the same named test twice.
