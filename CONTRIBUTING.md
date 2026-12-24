@@ -23,6 +23,8 @@ A maintainer queues reviewed pull requests in Order Up. The required `order-up/v
 Every change gets documentation and dependency checks. The [verification manifest](.order-up.toml) selects additional Rust, plugin and Nix checks by changed path.
 If you push a new commit, ask the maintainer to verify it again.
 
+GitHub Actions runs the full set of these checks and reports `CI Result`. Hosted controllers use that result to verify a pull request. It does not replace the required `order-up/verification` status.
+
 ## Running quality checks
 
 For pull requests, Order Up runs Clippy and tests on changed crates and their downstream dependents.

@@ -1,0 +1,71 @@
+name: CI
+
+# These checks mirror .order-up.toml for controllers that verify a pull request
+# from its GitHub checks. Each such controller requires the CI Result job.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Docs, formatting and dependency policy
+            run: |
+              bash nix/order-up-doc-check.sh
+              nix develop --no-update-lock-file --command cargo fmt --all --check
+              nix develop --no-update-lock-file --command cargo deny check advisories licenses sources
+          - name: Clippy
+            cache: clippy
+            run: nix develop --no-update-lock-file --command cargo clippy --locked --workspace --all-targets -- -D warnings
+          - name: Rust tests
+            cache: test
+            run: PROPTEST_CASES=256 nix develop --no-update-lock-file --command cargo test --locked --workspace
+          - name: Plugin and NixOS modules
+            run: >-
+              nix build --no-link --no-update-lock-file --print-build-logs
+              .#checks.x86_64-linux.plugin
+              .#checks.x86_64-linux.order-up-stack-modes
+              .#checks.x86_64-linux.agent-tools
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The benchmark tests read pinned historical commits.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: matrix.cache
+        with:
+          shared-key: ${{ matrix.cache }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ${{ matrix.run }}
+
+  result:
+    name: CI Result
+    if: always()
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every check to pass
+        env:
+          RESULT: ${{ needs.check.result }}
+        run: test "$RESULT" = success
