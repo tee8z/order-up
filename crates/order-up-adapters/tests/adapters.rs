@@ -2107,6 +2107,59 @@ async fn failed_watcher_archives_only_its_own_agent_even_if_stop_fails() {
 }
 
 #[tokio::test]
+async fn watcher_translates_codex_mode_only_for_local_review_checkouts() {
+    let local = || PaseoConfig::new("/tmp/home");
+    let root = PaseoCliClient::new(MockCommandRunner::new(vec![]), local())
+        .cook_launcher()
+        .unwrap()
+        .root
+        .join(Uuid::new_v4().to_string())
+        .join("1");
+    let review = root.join("review").join(Uuid::new_v4().to_string());
+    let implementation = root.join("implement").join(Uuid::new_v4().to_string());
+    for (config, cwd, expected) in [
+        (local(), review.clone(), "auto"),
+        (local(), implementation, "read-only"),
+        (local(), "/tmp/state".into(), "read-only"),
+        (PaseoConfig::hosted("/tmp/home"), review, "read-only"),
+    ] {
+        let runner = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(
+                json!([{
+                    "workspaceId": "wks_watcher", "cwd": cwd,
+                    "name": "Order Up builder watcher", "background": true
+                }])
+                .to_string(),
+            ),
+            MockCommandRunner::ok_stdout(json!({"agentId": Uuid::new_v4()}).to_string()),
+        ]);
+        let client = PaseoCliClient::new(runner.clone(), config);
+        client
+            .launch_builder_watcher(&LaunchWatcherRequest {
+                run_id: Uuid::new_v4(),
+                provider: "kitchen-codex".into(),
+                model: "test".into(),
+                mode: "read-only".into(),
+                cwd: cwd.clone(),
+                prompt: "Check the builder".into(),
+                title: "Builder watcher".into(),
+                schema_path: "/tmp/schema.json".into(),
+                wait_timeout: "5m".into(),
+                extra_labels: vec![],
+            })
+            .await
+            .unwrap();
+        let calls = runner.calls();
+        let args = &calls[1].args;
+        assert_eq!(args[0], "run");
+        assert!(args
+            .windows(2)
+            .any(|p| p == ["--cwd", cwd.to_str().unwrap()]));
+        assert!(args.windows(2).any(|p| p == ["--mode", expected]));
+    }
+}
+
+#[tokio::test]
 async fn watcher_reuses_only_its_background_workspace_across_runs() {
     let req = LaunchWatcherRequest {
         run_id: Uuid::new_v4(),
