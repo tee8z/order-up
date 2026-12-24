@@ -1,17 +1,28 @@
 use order_up_board::source::{paseo_base_url, PASEO_CGROUP_DEFAULT};
 use order_up_board::units::Units;
-use order_up_board::web::{router, Config};
+use order_up_board::web::{router_with_shutdown, Config};
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
 
 const USAGE: &str = "usage: order-up-board [--listen 127.0.0.1:PORT] [--allow-host NAME]... [--paseo-url URL] [--paseo-cgroup DIR] [--home DIR] [--policy FILE] [--cgroup-root DIR]";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8740";
+const CONNECTION_DRAIN: Duration = Duration::from_secs(3);
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    let result = tokio::runtime::Runtime::new()
+        .map_err(|error| format!("cannot start runtime: {error}"))
+        .and_then(|runtime| {
+            let result = runtime.block_on(run());
+            // A read already running in spawn_blocking cannot be cancelled.
+            runtime.shutdown_background();
+            result
+        });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("order-up-board: {message}");
@@ -81,10 +92,29 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot listen on {listen}: {error}"))?;
     eprintln!("order-up-board: serving http://{listen}/");
-    axum::serve(listener, router(Arc::new(config)))
-        .with_graceful_shutdown(stopped())
-        .await
-        .map_err(|error| error.to_string())
+    let (shutdown, mut listener_shutdown) = watch::channel(());
+    let app = router_with_shutdown(Arc::new(config), listener_shutdown.clone());
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = listener_shutdown.changed().await;
+        })
+        .into_future();
+    tokio::pin!(server);
+
+    tokio::select! {
+        biased;
+        _ = stopped() => drop(shutdown),
+        result = &mut server => return result.map_err(|error| error.to_string()),
+    }
+
+    match tokio::time::timeout(CONNECTION_DRAIN, server).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => {
+            // Runtime shutdown drops the remaining connection tasks and their sockets.
+            eprintln!("order-up-board: connection drain deadline reached");
+            Ok(())
+        }
+    }
 }
 
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
