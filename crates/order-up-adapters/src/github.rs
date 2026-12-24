@@ -500,6 +500,11 @@ impl PrMergeMethod {
 /// delivery-history loops.
 #[async_trait]
 pub trait GitHub: Send + Sync {
+    /// Whether this client refuses writes to `repository` without a request.
+    fn is_read_only_for(&self, _repository: &str) -> bool {
+        false
+    }
+
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView>;
 
     async fn fetch_pr_lifecycle(

@@ -46,6 +46,12 @@ pub struct HttpGitHubConfig {
     pub token: Option<String>,
     /// Read API credential reopened on each read request, including pagination.
     pub read_token_file: Option<PathBuf>,
+    /// Read credentials for repositories of specific owners, keyed by lowercase login.
+    /// These replace `read_token_file` for the owner. The client refuses writes to the
+    /// owner's repositories unless `repository_write_token_files` names them.
+    pub owner_read_token_files: BTreeMap<String, PathBuf>,
+    /// Write credentials for single repositories, keyed by lowercase `owner/name`.
+    pub repository_write_token_files: BTreeMap<String, PathBuf>,
     /// Write API credential reopened on each write request (when `!read_only`).
     pub write_token_file: Option<PathBuf>,
     /// Per-request HTTP timeout.
@@ -61,6 +67,14 @@ impl std::fmt::Debug for HttpGitHubConfig {
             .field("graphql_url", &self.graphql_url)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .field("read_token_file", &self.read_token_file.is_some())
+            .field(
+                "owner_read_token_files",
+                &self.owner_read_token_files.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "repository_write_token_files",
+                &self.repository_write_token_files.keys().collect::<Vec<_>>(),
+            )
             .field("write_token_file", &self.write_token_file.is_some())
             .field("timeout", &self.timeout)
             .field("read_only", &self.read_only)
@@ -75,6 +89,8 @@ impl Default for HttpGitHubConfig {
             graphql_url: None,
             token: None,
             read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
             write_token_file: None,
             timeout: Duration::from_secs(30),
             read_only: false,
@@ -88,6 +104,8 @@ impl HttpGitHubConfig {
     /// - `GITHUB_TOKEN_FILE` (shared projected repo-scoped token file)
     /// - `GITHUB_READ_TOKEN_FILE` (read requests; also used for writes when
     ///   `read_only_override == Some(false)` and no explicit write/shared file is set)
+    /// - `GITHUB_OWNER_READ_TOKEN_FILES` (`owner=/path,...`: read requests for those owners)
+    /// - `GITHUB_REPOSITORY_WRITE_TOKEN_FILES` (`owner/name=/path,...`: write requests there)
     ///
     /// Without a file, use `GITHUB_TOKEN`, `GH_TOKEN`, then `GITHUB_READ_TOKEN`.
     pub fn from_env(read_only_override: Option<bool>) -> Self {
@@ -139,11 +157,24 @@ impl HttpGitHubConfig {
         };
         let api_base_url =
             non_empty("GITHUB_API_URL").unwrap_or_else(|| DEFAULT_GITHUB_API_URL.to_owned());
+        let token_files = |key: &str| {
+            non_empty(key)
+                .map(|value| parse_token_files(&value))
+                .unwrap_or_default()
+        };
+        let owner_read_token_files = token_files("GITHUB_OWNER_READ_TOKEN_FILES");
+        let repository_write_token_files = if read_only {
+            BTreeMap::new()
+        } else {
+            token_files("GITHUB_REPOSITORY_WRITE_TOKEN_FILES")
+        };
         Self {
             api_base_url,
             graphql_url: non_empty("GITHUB_GRAPHQL_URL"),
             token,
             read_token_file,
+            owner_read_token_files,
+            repository_write_token_files,
             write_token_file,
             timeout: Duration::from_secs(30),
             read_only,
@@ -159,6 +190,8 @@ pub struct HttpGitHubClient {
     graphql_url: String,
     token: Option<String>,
     read_token_file: Option<PathBuf>,
+    owner_read_token_files: BTreeMap<String, PathBuf>,
+    repository_write_token_files: BTreeMap<String, PathBuf>,
     write_token_file: Option<PathBuf>,
     timeout: Duration,
     read_only: bool,
@@ -177,6 +210,27 @@ impl HttpGitHubClient {
                 return Err(AdapterError::refused(
                     None,
                     "GITHUB_READ_TOKEN_FILE requires a read-only API client or an explicit write_token_file",
+                ));
+            }
+        }
+        for (owner, path) in &config.owner_read_token_files {
+            if !valid_owner(owner) || !path.is_absolute() || config.read_token_file.is_none() {
+                return Err(AdapterError::refused(
+                    None,
+                    "GITHUB_OWNER_READ_TOKEN_FILES requires GITHUB_READ_TOKEN_FILE and unique owner=/absolute/path entries",
+                ));
+            }
+        }
+        for (repository, path) in &config.repository_write_token_files {
+            let known_owner = repository.split_once('/').is_some_and(|(owner, name)| {
+                config.owner_read_token_files.contains_key(owner)
+                    && !name.is_empty()
+                    && !name.contains('/')
+            });
+            if config.read_only || !known_owner || !path.is_absolute() {
+                return Err(AdapterError::refused(
+                    None,
+                    "GITHUB_REPOSITORY_WRITE_TOKEN_FILES requires a write-enabled API client, unique owner/name=/absolute/path entries and a GITHUB_OWNER_READ_TOKEN_FILES entry for each owner",
                 ));
             }
         }
@@ -217,6 +271,8 @@ impl HttpGitHubClient {
             graphql_url,
             token: config.token.filter(|t| !t.trim().is_empty()),
             read_token_file: config.read_token_file,
+            owner_read_token_files: config.owner_read_token_files,
+            repository_write_token_files: config.repository_write_token_files,
             write_token_file: config.write_token_file,
             timeout: config.timeout,
             read_only: config.read_only,
@@ -231,17 +287,54 @@ impl HttpGitHubClient {
         self.read_only
     }
 
-    fn require_write(&self, operation: &str) -> AdapterResult<()> {
-        if self.read_only {
+    fn require_write(&self, repository: &str, operation: &str) -> AdapterResult<()> {
+        if self.is_read_only_for(repository) {
             return Err(AdapterError::refused(
                 Some(403),
                 format!(
-                    "GitHub HTTP client is configured read-only; cannot {operation}. \
+                    "GitHub HTTP client is configured read-only for {repository}; cannot {operation}. \
                      Delegate GitHub writes to a remote Sandbox."
                 ),
             ));
         }
         Ok(())
+    }
+
+    /// Repository named in a REST path such as `repos/{owner}/{name}/...`.
+    fn path_repository(path: &str) -> Option<&str> {
+        let path = path.trim_start_matches('/').strip_prefix("repos/")?;
+        let name = path.find('/')? + 1;
+        let end = path[name..]
+            .find(['/', '?'])
+            .map_or(path.len(), |end| name + end);
+        Some(&path[..end])
+    }
+
+    fn owner_read_token_file(&self, repository: Option<&str>) -> Option<&PathBuf> {
+        let owner = repository?.split('/').next()?;
+        self.owner_read_token_files.get(&owner.to_ascii_lowercase())
+    }
+
+    /// Select one credential file. Never use another owner's file as a fallback.
+    fn token_file(
+        &self,
+        repository: Option<&str>,
+        is_write: bool,
+    ) -> (Option<&Path>, &'static str) {
+        let owner_file = self.owner_read_token_file(repository);
+        let (file, label) = match (is_write, owner_file) {
+            (true, Some(_)) => (
+                repository.and_then(|name| {
+                    self.repository_write_token_files
+                        .get(&name.to_ascii_lowercase())
+                }),
+                "GITHUB_REPOSITORY_WRITE_TOKEN_FILES",
+            ),
+            (true, None) => (self.write_token_file.as_ref(), "GITHUB_WRITE_TOKEN_FILE"),
+            (false, Some(path)) => (Some(path), "GITHUB_OWNER_READ_TOKEN_FILES"),
+            (false, None) => (self.read_token_file.as_ref(), "GITHUB_READ_TOKEN_FILE"),
+        };
+        (file.map(PathBuf::as_path), label)
     }
 
     fn endpoint_url(&self, path: &str) -> String {
@@ -253,35 +346,34 @@ impl HttpGitHubClient {
         &self,
         method: Method,
         url: &str,
-        body: Option<Value>,
+        repository: Option<&str>,
         extra_range: Option<&str>,
     ) -> AdapterResult<Response> {
-        self.send_request_inner(method, url, body, extra_range, false)
+        self.send_request_inner(method, url, repository, None, extra_range, false)
             .await
     }
 
     async fn send_write_request(
         &self,
         method: Method,
-        url: &str,
+        path: &str,
         body: Option<Value>,
     ) -> AdapterResult<Response> {
-        self.send_request_inner(method, url, body, None, true).await
+        let url = self.endpoint_url(path);
+        self.send_request_inner(method, &url, Self::path_repository(path), body, None, true)
+            .await
     }
 
     async fn send_request_inner(
         &self,
         method: Method,
         url: &str,
+        repository: Option<&str>,
         body: Option<Value>,
         extra_range: Option<&str>,
         is_write: bool,
     ) -> AdapterResult<Response> {
-        let (token_file, label) = if is_write {
-            (&self.write_token_file, "GITHUB_WRITE_TOKEN_FILE")
-        } else {
-            (&self.read_token_file, "GITHUB_READ_TOKEN_FILE")
-        };
+        let (token_file, label) = self.token_file(repository, is_write);
         let token = match token_file {
             Some(path) => Some(read_token(path, label).await?),
             None => self.token.clone(),
@@ -344,20 +436,26 @@ impl HttpGitHubClient {
 
     async fn get_json(&self, path: &str) -> AdapterResult<Value> {
         let url = self.endpoint_url(path);
-        let resp = self.send_request(Method::GET, &url, None, None).await?;
+        let resp = self
+            .send_request(Method::GET, &url, Self::path_repository(path), None)
+            .await?;
         resp.json::<Value>()
             .await
             .map_err(|e| AdapterError::malformed(format!("invalid JSON from GitHub: {e}")))
     }
 
     async fn get_paginated_array(&self, path: &str) -> AdapterResult<Vec<Value>> {
+        // GitHub's next links name the repository by ID, so keep the first page's repository.
+        let repository = Self::path_repository(path);
         let mut next_url = Some(self.endpoint_url(path));
         let mut all = Vec::new();
         for _ in 0..MAX_PAGINATION_PAGES {
             let Some(url) = next_url.take() else {
                 break;
             };
-            let resp = self.send_request(Method::GET, &url, None, None).await?;
+            let resp = self
+                .send_request(Method::GET, &url, repository, None)
+                .await?;
             let link_next = parse_next_link(
                 resp.headers()
                     .get("link")
@@ -386,13 +484,17 @@ impl HttpGitHubClient {
     }
 
     async fn get_paginated_field(&self, path: &str, field: &str) -> AdapterResult<Vec<Value>> {
+        // GitHub's next links name the repository by ID, so keep the first page's repository.
+        let repository = Self::path_repository(path);
         let mut next_url = Some(self.endpoint_url(path));
         let mut all = Vec::new();
         for _ in 0..MAX_PAGINATION_PAGES {
             let Some(url) = next_url.take() else {
                 break;
             };
-            let resp = self.send_request(Method::GET, &url, None, None).await?;
+            let resp = self
+                .send_request(Method::GET, &url, repository, None)
+                .await?;
             let link_next = parse_next_link(
                 resp.headers()
                     .get("link")
@@ -421,16 +523,28 @@ impl HttpGitHubClient {
         Ok(all)
     }
 
-    async fn graphql(&self, query: &str, variables: Value) -> AdapterResult<Value> {
-        self.graphql_inner(query, variables, false).await
+    async fn graphql(
+        &self,
+        repository: &str,
+        query: &str,
+        variables: Value,
+    ) -> AdapterResult<Value> {
+        self.graphql_inner(repository, query, variables, false)
+            .await
     }
 
-    async fn graphql_write(&self, query: &str, variables: Value) -> AdapterResult<Value> {
-        self.graphql_inner(query, variables, true).await
+    async fn graphql_write(
+        &self,
+        repository: &str,
+        query: &str,
+        variables: Value,
+    ) -> AdapterResult<Value> {
+        self.graphql_inner(repository, query, variables, true).await
     }
 
     async fn graphql_inner(
         &self,
+        repository: &str,
         query: &str,
         variables: Value,
         is_write: bool,
@@ -443,6 +557,7 @@ impl HttpGitHubClient {
             .send_request_inner(
                 Method::POST,
                 &self.graphql_url,
+                Some(repository),
                 Some(payload),
                 None,
                 is_write,
@@ -471,7 +586,7 @@ impl HttpGitHubClient {
         let url = self.endpoint_url(path);
         let range = format!("bytes=-{LOG_TAIL_BYTES}");
         let mut resp = self
-            .send_request(Method::GET, &url, None, Some(&range))
+            .send_request(Method::GET, &url, Self::path_repository(path), Some(&range))
             .await?;
         let mut tail: VecDeque<u8> = VecDeque::new();
         while let Some(chunk) = resp
@@ -666,6 +781,14 @@ fn rest_pr_state(pr: &Value) -> AdapterResult<PullRequestState> {
 
 #[async_trait]
 impl GitHub for HttpGitHubClient {
+    fn is_read_only_for(&self, repository: &str) -> bool {
+        self.read_only
+            || (self.owner_read_token_file(Some(repository)).is_some()
+                && !self
+                    .repository_write_token_files
+                    .contains_key(&repository.to_ascii_lowercase()))
+    }
+
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
         let (repo, number) = parse_pr_url(url)?;
         let raw = self
@@ -848,12 +971,12 @@ impl GitHub for HttpGitHubClient {
     }
 
     async fn create_draft_pr(&self, req: &CreateDraftPrRequest) -> AdapterResult<String> {
-        self.require_write("create draft pull request")?;
+        self.require_write(&req.repository, "create draft pull request")?;
         let body = std::fs::read_to_string(&req.body_file)?;
         let resp = self
             .send_write_request(
                 Method::POST,
-                &self.endpoint_url(&format!("repos/{}/pulls", req.repository)),
+                &format!("repos/{}/pulls", req.repository),
                 Some(json!({
                     "title": req.title,
                     "head": req.head_branch,
@@ -884,10 +1007,10 @@ impl GitHub for HttpGitHubClient {
         context: &str,
         description: &str,
     ) -> AdapterResult<()> {
-        self.require_write("set commit status")?;
+        self.require_write(repository, "set commit status")?;
         self.send_write_request(
             Method::POST,
-            &self.endpoint_url(&format!("repos/{repository}/statuses/{head}")),
+            &format!("repos/{repository}/statuses/{head}"),
             Some(json!({
                 "state": state,
                 "context": context,
@@ -919,7 +1042,9 @@ impl GitHub for HttpGitHubClient {
                 "number": number,
                 "endCursor": cursor,
             });
-            let page = self.graphql(REQUIRED_CHECKS_GRAPHQL, vars).await?;
+            let page = self
+                .graphql(repository, REQUIRED_CHECKS_GRAPHQL, vars)
+                .await?;
             let pr = page
                 .pointer("/data/repository/pullRequest")
                 .filter(|v| v.is_object())
@@ -1430,6 +1555,7 @@ impl GitHub for HttpGitHubClient {
             .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
         let parsed = self
             .graphql(
+                repository,
                 LANDING_PR_GRAPHQL,
                 json!({ "owner": owner, "name": name, "number": number }),
             )
@@ -1444,11 +1570,11 @@ impl GitHub for HttpGitHubClient {
         expected_head_sha: &str,
         method: PrMergeMethod,
     ) -> AdapterResult<()> {
-        self.require_write("merge pull request")?;
+        self.require_write(repository, "merge pull request")?;
         validate_expected_head_sha(expected_head_sha, "PR merge")?;
         self.send_write_request(
             Method::PUT,
-            &self.endpoint_url(&format!("repos/{repository}/pulls/{number}/merge")),
+            &format!("repos/{repository}/pulls/{number}/merge"),
             Some(json!({
                 "sha": expected_head_sha,
                 "merge_method": method.as_api_str(),
@@ -1485,10 +1611,10 @@ impl GitHub for HttpGitHubClient {
     }
 
     async fn update_pr_base(&self, repository: &str, number: u64, base: &str) -> AdapterResult<()> {
-        self.require_write("update pull request base")?;
+        self.require_write(repository, "update pull request base")?;
         self.send_write_request(
             Method::PATCH,
-            &self.endpoint_url(&format!("repos/{repository}/pulls/{number}")),
+            &format!("repos/{repository}/pulls/{number}"),
             Some(json!({ "base": base })),
         )
         .await?;
@@ -1501,13 +1627,14 @@ impl GitHub for HttpGitHubClient {
         number: u64,
         expected_head_sha: &str,
     ) -> AdapterResult<()> {
-        self.require_write("mark pull request ready for review")?;
+        self.require_write(repository, "mark pull request ready for review")?;
         validate_expected_head_sha(expected_head_sha, "mark PR ready")?;
         let (owner, name) = repository
             .split_once('/')
             .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
         let state = self
             .graphql(
+                repository,
                 PR_READY_STATE_GRAPHQL,
                 json!({ "owner": owner, "name": name, "number": number }),
             )
@@ -1517,7 +1644,7 @@ impl GitHub for HttpGitHubClient {
             return Ok(());
         }
         let mutated = self
-            .graphql_write(MARK_PR_READY_GRAPHQL, json!({ "id": pr_id }))
+            .graphql_write(repository, MARK_PR_READY_GRAPHQL, json!({ "id": pr_id }))
             .await?;
         verify_mark_pr_ready_response(&mutated)
     }
@@ -1536,10 +1663,10 @@ impl GitHub for HttpGitHubClient {
     }
 
     async fn update_pr_body(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()> {
-        self.require_write("update pull request body")?;
+        self.require_write(repository, "update pull request body")?;
         self.send_write_request(
             Method::PATCH,
-            &self.endpoint_url(&format!("repos/{repository}/pulls/{number}")),
+            &format!("repos/{repository}/pulls/{number}"),
             Some(json!({ "body": body })),
         )
         .await?;
@@ -1547,10 +1674,10 @@ impl GitHub for HttpGitHubClient {
     }
 
     async fn comment_pr(&self, repository: &str, number: u64, body: &str) -> AdapterResult<()> {
-        self.require_write("comment on pull request")?;
+        self.require_write(repository, "comment on pull request")?;
         self.send_write_request(
             Method::POST,
-            &self.endpoint_url(&format!("repos/{repository}/issues/{number}/comments")),
+            &format!("repos/{repository}/issues/{number}/comments"),
             Some(json!({ "body": body })),
         )
         .await?;
@@ -1574,6 +1701,27 @@ impl GitHub for HttpGitHubClient {
             .await?;
         Ok(parse_commit_checks(&check_runs, Some(&combined_status)))
     }
+}
+
+/// Parse `name=/path,...`. `HttpGitHubClient::new` rejects an empty path, so a malformed
+/// or repeated entry stops startup instead of selecting another credential.
+fn parse_token_files(value: &str) -> BTreeMap<String, PathBuf> {
+    let mut files = BTreeMap::new();
+    for entry in value.split(',') {
+        let (name, path) = entry.split_once('=').unwrap_or((entry, ""));
+        files
+            .entry(name.trim().to_ascii_lowercase())
+            .and_modify(|path: &mut PathBuf| *path = PathBuf::new())
+            .or_insert_with(|| PathBuf::from(path.trim()));
+    }
+    files
+}
+
+fn valid_owner(owner: &str) -> bool {
+    (1..=39).contains(&owner.len())
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 // A projected Secret can be replaced atomically between any two API calls.
@@ -1954,6 +2102,8 @@ mod tests {
             graphql_url: None,
             token: Some("test-read-token".to_owned()),
             read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
             write_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: true,
@@ -2021,6 +2171,8 @@ mod tests {
             graphql_url: None,
             token: Some("test-read-token".to_owned()),
             read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
             write_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: false,
@@ -2062,6 +2214,135 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("github_pat_super_secret"));
         assert!(dbg.contains("[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn owner_token_files_select_credentials_without_fallback() {
+        use std::sync::{Arc, Mutex};
+
+        type Seen = Arc<Mutex<Vec<(String, String)>>>;
+        let seen: Seen = Arc::default();
+        let base_holder = Arc::new(Mutex::new(String::new()));
+        let log = seen.clone();
+        let base_for_handler = base_holder.clone();
+        let app = Router::new().fallback(
+            move |method: Method, uri: axum::http::Uri, headers: AxumHeaderMap| {
+                let log = log.clone();
+                let base = base_for_handler.lock().unwrap().clone();
+                async move {
+                    let auth = headers["authorization"].to_str().unwrap().to_owned();
+                    log.lock().unwrap().push((format!("{method} {}", uri.path()), auth));
+                    match uri.path() {
+                        "/graphql" => Json(json!({ "data": { "repository": { "pullRequest": {
+                            "id": "PR_1", "state": "OPEN", "isDraft": false, "headRefOid": "a".repeat(40)
+                        } } } }))
+                        .into_response(),
+                        // GitHub's own next links name the repository by ID.
+                        "/repos/Alice/app/pulls" => {
+                            let mut headers = AxumHeaderMap::new();
+                            let next = format!(r#"<{base}/repositories/7/pulls?page=2>; rel="next""#);
+                            headers.insert("link", HeaderValue::from_str(&next).unwrap());
+                            (headers, Json(json!([]))).into_response()
+                        }
+                        _ => Json(json!([])).into_response(),
+                    }
+                }
+            },
+        );
+        let base = spawn_mock_github(app).await;
+        *base_holder.lock().unwrap() = base.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            path
+        };
+        let config = HttpGitHubConfig {
+            api_base_url: base,
+            read_token_file: Some(file("org-read")),
+            write_token_file: Some(file("org-write")),
+            owner_read_token_files: BTreeMap::from([("alice".to_owned(), file("alice-read"))]),
+            repository_write_token_files: BTreeMap::from([(
+                "alice/app".to_owned(),
+                file("alice-write"),
+            )]),
+            ..Default::default()
+        };
+        let client = HttpGitHubClient::new(config.clone()).unwrap();
+        let requests = || std::mem::take(&mut *seen.lock().unwrap());
+        let head = "a".repeat(40);
+
+        client.list_open_order_up_prs("Alice/app").await.unwrap();
+        client.list_open_order_up_prs("acme/app").await.unwrap();
+        client.mark_pr_ready("Alice/app", 1, &head).await.unwrap();
+        client.mark_pr_ready("acme/app", 1, &head).await.unwrap();
+        client.comment_pr("Alice/app", 1, "hi").await.unwrap();
+        client.comment_pr("acme/app", 1, "hi").await.unwrap();
+        let expected = [
+            ("GET /repos/Alice/app/pulls", "Bearer alice-read"),
+            ("GET /repositories/7/pulls", "Bearer alice-read"),
+            ("GET /repos/acme/app/pulls", "Bearer org-read"),
+            ("POST /graphql", "Bearer alice-read"),
+            ("POST /graphql", "Bearer org-read"),
+            (
+                "POST /repos/Alice/app/issues/1/comments",
+                "Bearer alice-write",
+            ),
+            ("POST /repos/acme/app/issues/1/comments", "Bearer org-write"),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(path, auth)| ((*path).to_owned(), (*auth).to_owned()))
+            .collect();
+        assert_eq!(requests(), expected);
+
+        // Another repository of the owner stays read-only and sends no request.
+        assert!(!client.is_read_only_for("ALICE/APP"));
+        assert!(client.is_read_only_for("alice/other"));
+        assert!(!client.is_read_only_for("acme/app"));
+        let refused = client.comment_pr("alice/other", 1, "hi").await.unwrap_err();
+        assert!(refused.is_refused());
+        assert!(requests().is_empty());
+
+        // A missing owner token stops the request instead of using the shared token.
+        std::fs::remove_file(dir.path().join("alice-read")).unwrap();
+        assert!(client.list_open_order_up_prs("alice/app").await.is_err());
+        assert!(requests().is_empty());
+
+        let rejects = |change: &dyn Fn(&mut HttpGitHubConfig)| {
+            let mut config = config.clone();
+            change(&mut config);
+            assert!(HttpGitHubClient::new(config).is_err_and(|error| error.is_refused()));
+        };
+        rejects(&|c| c.read_token_file = None);
+        rejects(&|c| c.read_only = true);
+        rejects(&|c| c.owner_read_token_files.clear());
+        rejects(&|c| {
+            c.owner_read_token_files
+                .insert("alice".to_owned(), PathBuf::new());
+        });
+        rejects(&|c| {
+            c.owner_read_token_files
+                .insert("bad/owner".to_owned(), PathBuf::from("/token"));
+        });
+        for name in ["alice", "alice/", "alice/a/b", "bob/app"] {
+            rejects(&|c| {
+                c.repository_write_token_files
+                    .insert(name.to_owned(), PathBuf::from("/token"));
+            });
+        }
+    }
+
+    #[test]
+    fn token_file_lists_reject_malformed_and_repeated_entries() {
+        let files = parse_token_files("Alice=/a, bob = /b");
+        assert_eq!(files["alice"], PathBuf::from("/a"));
+        assert_eq!(files["bob"], PathBuf::from("/b"));
+        for value in ["alice", "alice=", "alice=/a,ALICE=/b", "alice=/a,"] {
+            let files = parse_token_files(value);
+            assert!(files.values().any(|path| path.as_os_str().is_empty()));
+        }
     }
 
     #[tokio::test]
@@ -2114,6 +2395,8 @@ mod tests {
             graphql_url: None,
             token: None,
             read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
             write_token_file: None,
             timeout: Duration::from_secs(10),
             read_only: true,

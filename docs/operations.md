@@ -538,6 +538,8 @@ For rotating GitHub API access, configure mounted installation token files that 
 - Keep `github_write_enabled` off and set `GITHUB_READ_TOKEN_FILE` to an absolute path for strictly read-only API access.
 - When `github_write_enabled` is `true`, set `GITHUB_WRITE_TOKEN_FILE` for write requests (`update_pr_body`, `mark_pr_ready`, commit statuses, merges). When `GITHUB_WRITE_TOKEN_FILE` is unset, `HttpGitHubConfig` falls back to `GITHUB_TOKEN_FILE`, then `GITHUB_READ_TOKEN_FILE`.
 - The remote client reopens each token file on every request. A missing or invalid file stops the request without falling back to environment credentials.
+- To work with repositories of another owner, set `GITHUB_OWNER_READ_TOKEN_FILES` to `owner=/absolute/path` entries, separated by commas. Order Up then uses that file, not `GITHUB_READ_TOKEN_FILE`, to read the owner's repositories.
+- Those repositories stay read-only unless `GITHUB_REPOSITORY_WRITE_TOKEN_FILES` lists them as `owner/name=/absolute/path`. Order Up never uses the shared write token for a listed owner. An invalid or repeated entry stops startup.
 - Git checkouts still use their own credential helper. Keep the app's private key outside the controller.
 - To rehearse landing on a hosted controller without merging, see [hosted Land Queue dry-run](hosted-land-dry-run.md).
 

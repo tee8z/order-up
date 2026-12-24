@@ -9519,7 +9519,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     ) -> Result<bool> {
         let is_remote_ro = |err: &order_up_adapters::AdapterError| {
             self.config.runtime == order_up_core::config::RuntimeMode::Remote
-                && !self.config.github_write_enabled
+                && (!self.config.github_write_enabled || self.github.is_read_only_for(repository))
                 && is_github_read_only_err(err)
         };
         if let Some(body) = body_to_update {
@@ -9532,7 +9532,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     tracing::warn!(
                         repository,
                         pr_number,
-                        "skipping PR body update because remote daemon has github_write_enabled = false"
+                        "skipping PR body update because remote daemon has read-only GitHub access"
                     );
                     return Ok(false);
                 }
@@ -9545,7 +9545,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 tracing::warn!(
                     repository,
                     pr_number,
-                    "leaving PR in draft because remote daemon has github_write_enabled = false"
+                    "leaving PR in draft because remote daemon has read-only GitHub access"
                 );
                 Ok(false)
             }
