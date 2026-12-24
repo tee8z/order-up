@@ -17,6 +17,7 @@ pub mod digest;
 pub mod dreams;
 pub mod error;
 pub mod evals;
+pub mod fleet_learning;
 pub mod flow_map;
 pub mod git_queue;
 pub mod kinds;

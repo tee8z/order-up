@@ -1,5 +1,5 @@
 //! Private, replace-only learning state. Rebuild counts from verified replicas
-//! on restart. Only the anti-rollback cursors need durable storage.
+//! on restart. Persist only cursors and release fingerprints.
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
@@ -20,6 +20,8 @@ use super::{DevReplicaState, FleetEngine, LiveReplicaSlice};
 use crate::auth::{CallerIdentity, FleetAuthenticator};
 use crate::config::LearningCohort;
 
+mod publication;
+
 const FILE: &str = "learning-cursors-v1.json";
 const LOCK: &str = "learning-cursors-v1.lock";
 
@@ -27,6 +29,8 @@ const LOCK: &str = "learning-cursors-v1.lock";
 #[serde(deny_unknown_fields)]
 struct Cursor {
     tip: u64,
+    #[serde(default, skip_serializing_if = "publication::Ledger::empty")]
+    releases: publication::Ledger,
     chain: Option<[u8; 32]>,
 }
 
@@ -306,7 +310,8 @@ impl Learning {
                     .or_default();
                 // Remember a gap even if no replica survived validation.
                 if tip > cursor.tip {
-                    *cursor = Cursor { tip, chain: None };
+                    cursor.tip = tip;
+                    cursor.chain = None;
                 }
                 let Some(state) = replicas
                     .get(&source.dev_id)
@@ -356,6 +361,7 @@ impl Learning {
         )
         .await;
         next.extend(completed);
+        publication::prepare(engine, auth, &next, &mut cursors)?;
         Ok((cursors, next))
     }
 
@@ -419,7 +425,13 @@ mod tests {
     use tokio::sync::{oneshot, Mutex};
 
     fn positions(tip: u64) -> Cursors {
-        Cursors::from([("kitchen".into(), Cursor { tip, chain: None })])
+        Cursors::from([(
+            "kitchen".into(),
+            Cursor {
+                tip,
+                ..Default::default()
+            },
+        )])
     }
 
     async fn cancel_waiter_during_write(

@@ -193,9 +193,9 @@ Restrict access to the store, work directory and token files. Keep them outside 
 
 ### First verification evidence
 
-Fleet can compute a private training count on demand. There is no network
-endpoint, routing change or distribution to kitchens. Existing policies grant
-no learning access. The in-process reader checks the current token's developer
+Fleet computes private verification counts on demand. Existing policies grant
+no learning access. Only the separate delivery policy below allows an aggregate
+to leave Fleet. No learning result controls routing. The in-process reader checks the current token's developer
 and repository permissions and requires exactly one matching entry in
 `learning_grants`. Each entry binds `subject`, `organization` (repository owner),
 `developer`, `kitchen_id`, `repository`, `expires_at_unix` and an explicit
@@ -242,8 +242,72 @@ or a changed chain at the same position cannot contribute. After replacing
 storage objects, a newer verified transaction may be required. Restore a damaged
 cursor file from a trusted backup before resuming learning.
 
-There is no publication endpoint. Sharing estimates still requires privacy
-thresholds, protection against differencing and authenticated versioned updates.
+### Deliver private estimates
+
+Delivery is off by default. First configure the learning grants above.
+For each participating kitchen and repository, add a `delivery` object to
+its learning grant. Both contributors and recipients must opt in.
+
+- Add a dedicated static credential to `delivery_tokens` and set
+  `delivery.subject` to its unique subject. Grant only the recipient developer
+  and repository, without metrics. Keep the trainer credential inside Fleet.
+  Delivery credentials cannot read dashboards. Viewer credentials and JWTs
+  cannot claim a delivery channel.
+- Assign a unique random UUIDv4 to `delivery.channel`. Configure the same
+  channel and exact cohort set at the recipient. Never recycle a channel
+  across kitchens, repositories or organizations. Use only non-sensitive
+  labels for targets, adapters, task classes and exact model versions.
+- Use a private connection with authenticated TLS or a trusted local tunnel.
+  Do not expose this endpoint through a dashboard, public proxy or MCP.
+
+Fleet excludes the receiving kitchen, even if it has substantial history.
+The recipient must have a healthy verified replica. It needs no local samples.
+For each other kitchen, each exact cohort and each of the last 29 **complete**
+UTC days, require at least ten observations, three failures and three passes.
+These days fit entirely inside the rolling 30-day verification window.
+
+The first supported group fixes its membership and outcomes. Fleet omits
+a changed group. It also omits a new group if even one run previously
+contributed to another day or cohort in the same kitchen.
+This prevents a corrected timestamp from revealing a single outcome by
+subtraction across releases.
+Corrections still update private counts. A later complete day can contribute
+independently. Small or missing groups return no estimate. This rule protects
+individual outcomes against simple subtraction. In a two-kitchen organization
+a recipient can infer the other kitchen's supported aggregate.
+
+Keep the private cursor file across restarts. Delivery stores group and version
+fingerprints and one kitchen-scoped fingerprint per released run. These
+sensitive markers remain after expiry or withdrawal so a corrected replica
+cannot reuse those observations. They contain no raw run IDs or individual
+outcomes. Allow space for the growing history. Never reset or roll back
+the file to resume publication. Disable delivery by removing the delivery
+objects before downgrading. Older readers may reject the extended file.
+Keep publication disabled if the original release history is unavailable.
+
+#### Receive a replacement
+
+Use `GET /api/v1/fleet/learning` with the recipient bearer token. The credential
+selects the entire scope. Send no kitchen identifiers or client filters.
+Schema 1 reports a channel version, validity times in Unix seconds, a half-open
+training window and one result per configured cohort. Supported results carry
+observations and failures. Estimate first-full failure risk as
+`(failures + 1) / (observations + 2)`. Calibration remains `unvalidated`.
+Treat `suppressed` as unavailable.
+
+After accepting a snapshot, send its version in `X-Fleet-After`. Fleet checks
+the live policy and replica state again on each poll. A change returns a
+complete replacement. An unchanged request ends with 204 after 20 seconds.
+Repeat on timeout and reconnect. Versions refresh each minute on the existing
+Fleet poll and expire within two minutes, earlier at grant expiry or UTC midnight.
+
+Use [Receiver](../crates/order-up-core/src/fleet_learning.rs) to validate the
+channel, exact cohort set, schema, support, expiry and increasing version
+before replacing the local estimate. Persist the accepted version per channel.
+Gaps are safe because snapshots are complete. On 401 or 403 invalidate the
+estimate immediately. On 409 keep the prior version floor and investigate
+rollback. Retry transient failures with backoff and fall back to local data
+at expiry. This protocol does not start a kitchen subscriber or change model selection.
 
 ## Check the connection
 

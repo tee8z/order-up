@@ -307,6 +307,8 @@ struct FleetAppStateInner {
     engine: Arc<FleetEngine>,
     auth: FleetAuthenticator,
     policy_file: Option<PolicyFileCache>,
+    refreshed: watch::Sender<()>,
+    subscribers: tokio::sync::Semaphore,
 }
 
 #[derive(Clone)]
@@ -318,6 +320,8 @@ impl FleetAppState {
             engine,
             auth,
             policy_file: None,
+            refreshed: watch::channel(()).0,
+            subscribers: tokio::sync::Semaphore::new(MAX_SSE_CLIENTS),
         }))
     }
 
@@ -330,6 +334,8 @@ impl FleetAppState {
             engine: self.0.engine.clone(),
             auth: self.0.auth.clone(),
             policy_file: Some(PolicyFileCache::new(path, sources)),
+            refreshed: watch::channel(()).0,
+            subscribers: tokio::sync::Semaphore::new(MAX_SSE_CLIENTS),
         }))
     }
 
@@ -366,6 +372,12 @@ impl FleetAppState {
 
     /// Replace private contributions. No credentials are retained by the trainer.
     pub async fn reconcile_learning(&self) -> anyhow::Result<()> {
+        let result = self.refresh_learning().await;
+        self.0.refreshed.send_replace(());
+        result
+    }
+
+    async fn refresh_learning(&self) -> anyhow::Result<()> {
         let mut learning = self.0.engine.learning.clone().lock_owned().await;
         let Ok(auth) = self.current_auth().await else {
             learning.clear();
@@ -478,12 +490,90 @@ pub fn router(state: FleetAppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/api/v1/fleet/digest", get(fleet_digest))
         .route("/api/v1/fleet/delivery", get(fleet_delivery))
+        .route("/api/v1/fleet/learning", get(fleet_learning))
         .route("/api/v1/fleet/timeline", get(fleet_timeline))
         .route("/api/v1/fleet/analytics", get(fleet_analytics))
         .route("/api/v1/fleet/evals", get(fleet_analytics))
         .route("/api/v1/fleet/stream", get(fleet_stream))
         .route("/mcp", post(mcp_endpoint))
         .with_state(state)
+}
+
+// Private long poll. Watch messages contain no data. Every response,
+// including a timeout, must pass a fresh policy and replica check.
+async fn fleet_learning(State(state): State<FleetAppState>, headers: HeaderMap) -> Response {
+    let result = tokio::time::timeout(Duration::from_secs(25), learning_response(&state, &headers))
+        .await
+        .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE))
+        .unwrap_or_else(IntoResponse::into_response);
+    ([(header::CACHE_CONTROL, "private, no-store")], result).into_response()
+}
+
+async fn learning_response(
+    state: &FleetAppState,
+    headers: &HeaderMap,
+) -> Result<Response, StatusCode> {
+    use tokio::time::{timeout_at, Instant};
+    let one = |key: &str| {
+        let mut values = headers.get_all(key).iter();
+        let first = values
+            .next()
+            .map(|v| v.to_str())
+            .transpose()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if values.next().is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(first)
+    };
+    let token = one("authorization")?
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| !s.is_empty())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let after = one("x-fleet-after")?
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut updates = state.0.refreshed.subscribe();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut slot = None;
+    loop {
+        let auth = state
+            .current_auth()
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        auth.delivery_caller(token)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let snapshot = {
+            let learning = state.0.engine.learning.lock().await;
+            let current = state
+                .current_auth()
+                .await
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            learning
+                .snapshot(&state.0.engine, &current, token)
+                .ok_or(StatusCode::FORBIDDEN)?
+        };
+        if after.is_none_or(|v| v < snapshot.version) {
+            return Ok(Json(snapshot).into_response());
+        }
+        if after != Some(snapshot.version) {
+            return Err(StatusCode::CONFLICT);
+        }
+        if Instant::now() >= deadline {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        if slot.is_none() {
+            slot = Some(
+                state
+                    .0
+                    .subscribers
+                    .try_acquire()
+                    .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?,
+            );
+        }
+        let _ = timeout_at(deadline, updates.changed()).await;
+    }
 }
 
 async fn ready() -> impl IntoResponse {
@@ -935,6 +1025,7 @@ mod tests {
         target_repositories.insert("main".to_owned(), "org/repo".to_owned());
         AuthPolicyConfig {
             learning_grants: vec![],
+            delivery_tokens: vec![],
             sources: vec![SourceBinding {
                 prefix: "alice".to_owned(),
                 kitchen_id: uuid::Uuid::new_v4().to_string(),
