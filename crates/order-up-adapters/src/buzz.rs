@@ -1202,6 +1202,22 @@ pub struct BuzzThreadBinding {
     pub agent_pubkey: String,
     pub channel_id: String,
     pub root_event_id: String,
+    /// A resumed session shares its thread with earlier attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_event_id: Option<String>,
+}
+
+impl BuzzThreadBinding {
+    fn current_events<'a>(&self, events: &'a [BuzzEvent]) -> &'a [BuzzEvent] {
+        let Some(id) = &self.resume_event_id else {
+            return events;
+        };
+        // Until the mention is visible, prior results cannot be attributed to this attempt.
+        events
+            .iter()
+            .position(|e| &e.id == id)
+            .map_or(&[], |index| &events[index + 1..])
+    }
 }
 
 /// Minimal normalized Buzz relay event returned by `buzz --format json messages thread`.
@@ -1875,7 +1891,8 @@ impl Paseo for BuzzRelayClient {
         let events = self
             .read_thread(&binding.channel_id, &binding.root_event_id)
             .await?;
-        let status = match parse_coder_reply(&events, &binding.agent_pubkey) {
+        let status = match parse_coder_reply(binding.current_events(&events), &binding.agent_pubkey)
+        {
             CoderThreadState::Running => "running",
             CoderThreadState::Done(_) | CoderThreadState::NeedsInput(_) => "idle",
             CoderThreadState::Error(_) => "error",
@@ -1962,12 +1979,13 @@ impl Paseo for BuzzRelayClient {
         let events = self
             .read_thread(&binding.channel_id, &binding.root_event_id)
             .await?;
-        let (status, remote_candidate) = match parse_coder_reply(&events, &binding.agent_pubkey) {
-            CoderThreadState::Running => ("running".to_owned(), None),
-            CoderThreadState::Done(candidate) => ("idle".to_owned(), Some(candidate)),
-            CoderThreadState::NeedsInput(_) => ("idle".to_owned(), None),
-            CoderThreadState::Error(_) => ("error".to_owned(), None),
-        };
+        let (status, remote_candidate) =
+            match parse_coder_reply(binding.current_events(&events), &binding.agent_pubkey) {
+                CoderThreadState::Running => ("running".to_owned(), None),
+                CoderThreadState::Done(candidate) => ("idle".to_owned(), Some(candidate)),
+                CoderThreadState::NeedsInput(_) => ("idle".to_owned(), None),
+                CoderThreadState::Error(_) => ("error".to_owned(), None),
+            };
         Ok(Some(ObservedSession::Found {
             id: query.session,
             status,
@@ -2010,6 +2028,7 @@ impl Paseo for BuzzRelayClient {
         let events = self
             .read_thread(&binding.channel_id, &binding.root_event_id)
             .await?;
+        let events = binding.current_events(&events);
         let start = events.len().saturating_sub(tail.max(1));
         let items = events[start..]
             .iter()
@@ -2059,7 +2078,7 @@ impl Paseo for BuzzRelayClient {
             .then_some(r.buzz_thread_root.as_str())
         });
 
-        let root_event_id = if let Some(ref je) = self.config.job_events {
+        let (root_event_id, mention_id) = if let Some(ref je) = self.config.job_events {
             let kitchen = req
                 .kitchen_id
                 .as_deref()
@@ -2117,15 +2136,16 @@ impl Paseo for BuzzRelayClient {
                 },
             )
             .await?;
-            self.send_message(
-                &self.config.channel_id,
-                Some(&agent.pubkey),
-                Some(&thread_root),
-                &prompt,
-            )
-            .await
-            .map_err(mention_error)?;
-            thread_root
+            let mention = self
+                .send_message(
+                    &self.config.channel_id,
+                    Some(&agent.pubkey),
+                    Some(&thread_root),
+                    &prompt,
+                )
+                .await
+                .map_err(mention_error)?;
+            (thread_root, mention)
         } else {
             let event_id = self
                 .send_message(
@@ -2136,7 +2156,7 @@ impl Paseo for BuzzRelayClient {
                 )
                 .await
                 .map_err(mention_error)?;
-            resume_root.map(ToOwned::to_owned).unwrap_or(event_id)
+            (resume_root.unwrap_or(&event_id).to_owned(), event_id)
         };
         self.save_binding(BuzzThreadBinding {
             session_id: req.session.to_string(),
@@ -2146,6 +2166,7 @@ impl Paseo for BuzzRelayClient {
             agent_pubkey: agent.pubkey.clone(),
             channel_id: self.config.channel_id.clone(),
             root_event_id,
+            resume_event_id: resume_root.map(|_| mention_id),
         })
         .await
         .map_err(|err| AdapterError::MentionUncertain(Box::new(err)))?;
@@ -2175,6 +2196,7 @@ impl Paseo for BuzzRelayClient {
             agent_pubkey: agent.pubkey.clone(),
             channel_id: self.config.channel_id.clone(),
             root_event_id: event_id.clone(),
+            resume_event_id: None,
         })
         .await?;
 
@@ -2746,6 +2768,16 @@ mod tests {
         let client = BuzzRelayClient::new(runner.clone(), cfg).unwrap();
         client.launch_coder(request).await.unwrap();
 
+        let binding = client.get_binding(s1).unwrap();
+        let history: Vec<BuzzEvent> = serde_json::from_value(json!([
+            {"id":"old","pubkey":agent_pk,"content":"prior checkpoint"},
+            {"id":"8".repeat(64)},
+            {"id":"new","pubkey":agent_pk,"content":"{\"status\":\"error\"}"}
+        ]))
+        .unwrap();
+        assert!(binding.current_events(&history[..1]).is_empty());
+        assert_eq!(binding.current_events(&history), &history[2..]);
+
         // 2. Mismatched pubkey fails closed and starts a fresh thread (no `--reply-to`).
         let s2 = Uuid::new_v4();
         client
@@ -3246,6 +3278,7 @@ mod tests {
             agent_pubkey: "a".repeat(64),
             channel_id: channel_id.clone(),
             root_event_id: root.to_owned(),
+            resume_event_id: None,
         };
 
         let s1 = Uuid::new_v4();
@@ -3306,6 +3339,7 @@ mod tests {
             agent_pubkey: "a".repeat(64),
             channel_id: channel_id.clone(),
             root_event_id: root.to_owned(),
+            resume_event_id: None,
         };
 
         // Pick UUIDs whose lexicographical order is opposite their save order.

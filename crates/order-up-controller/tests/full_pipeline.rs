@@ -13782,11 +13782,24 @@ impl order_up_adapters::cluster::SandboxControl for ImagePullFailure {
 
 #[tokio::test]
 async fn remote_setup_failure_survives_restart() {
-    for (status, assigned, content) in [
-        ("running", false, "dispatch"),
-        ("error", false, "dispatch"),
-        ("error", true, "editing"),
-        ("error", true, "```order-up-checkpoint\n{}\n```"),
+    for (status, assigned, work, content) in [
+        ("running", false, false, "dispatch"),
+        ("error", false, false, "dispatch"),
+        ("error", true, false, r#"{"status":"error"}"#),
+        (
+            "error",
+            true,
+            false,
+            "```json\n{\"status\":\"failed\"}\n```",
+        ),
+        (
+            "error",
+            true,
+            false,
+            "```order-up-result\n{\"status\":\"failed\"}\n```",
+        ),
+        ("error", true, true, "editing"),
+        ("error", true, true, "```order-up-checkpoint\n{}\n```"),
     ] {
         let h = setup_harness_with_config(
             CoderBehavior::AwaitStartup,
@@ -13801,6 +13814,9 @@ async fn remote_setup_failure_survives_restart() {
         *h.paseo.coder_status_override.lock().unwrap() = Some(status.into());
         *h.paseo.agent_log_items.lock().unwrap() =
             vec![json!({"id":"event","from_assigned_agent":assigned,"content":content})];
+        if work {
+            h.paseo.agent_log_items.lock().unwrap().push(json!({"id":"failure","from_assigned_agent":true,"content":r#"{"status":"failed"}"#}));
+        }
         let queued = h
             .controller
             .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
@@ -13829,7 +13845,7 @@ async fn remote_setup_failure_survives_restart() {
             "{}",
             failed.summary
         );
-        if assigned {
+        if work {
             assert!(!failed.is_setup_attempt());
             close_writer(h.writer).await;
             continue;

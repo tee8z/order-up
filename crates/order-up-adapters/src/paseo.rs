@@ -1397,20 +1397,24 @@ pub fn extract_attempt_events(items: &[Value]) -> Vec<NormalizedAttemptEvent> {
             }
             let ts = extract_item_timestamp(item);
             let digest = sha256_hex_str(content);
-            let (kind, status) =
-                if crate::buzz::extract_fenced_json(content, CODER_CHECKPOINT_FENCE).is_some() {
-                    ("checkpoint".to_owned(), Some("ok".to_owned()))
-                } else if let Some(res) =
-                    crate::buzz::extract_fenced_json(content, crate::buzz::CODER_RESULT_FENCE)
-                {
-                    match res.get("status").and_then(Value::as_str) {
-                        Some("error") => ("error".to_owned(), Some("fail".to_owned())),
-                        Some("done") => ("checkpoint".to_owned(), Some("ok".to_owned())),
-                        _ => ("note".to_owned(), None),
-                    }
-                } else {
-                    ("note".to_owned(), None)
-                };
+            let (kind, status) = if matches!(
+                crate::buzz::parse_coder_messages(std::iter::once(content)),
+                crate::buzz::CoderThreadState::Error(_)
+            ) {
+                ("error".to_owned(), Some("fail".to_owned()))
+            } else if crate::buzz::extract_fenced_json(content, CODER_CHECKPOINT_FENCE).is_some() {
+                ("checkpoint".to_owned(), Some("ok".to_owned()))
+            } else if let Some(res) =
+                crate::buzz::extract_fenced_json(content, crate::buzz::CODER_RESULT_FENCE)
+            {
+                match res.get("status").and_then(Value::as_str) {
+                    Some("error") => ("error".to_owned(), Some("fail".to_owned())),
+                    Some("done") => ("checkpoint".to_owned(), Some("ok".to_owned())),
+                    _ => ("note".to_owned(), None),
+                }
+            } else {
+                ("note".to_owned(), None)
+            };
             out.push(NormalizedAttemptEvent {
                 ts,
                 source: "buzz_thread".to_owned(),

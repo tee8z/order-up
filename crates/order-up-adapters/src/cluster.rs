@@ -193,12 +193,12 @@ impl SandboxSummary {
             .flatten()
             .any(|reason| {
                 reason.starts_with("init_exit_")
-                    || reason.starts_with("exit_")
+                    || (self.container_state.is_some()
+                        && (reason.starts_with("exit_")
+                            || matches!(reason, "CrashLoopBackOff" | "Error")))
                     || matches!(
                         reason,
-                        "CrashLoopBackOff"
-                            | "Error"
-                            | "ImagePullBackOff"
+                        "ImagePullBackOff"
                             | "ErrImagePull"
                             | "CreateContainerConfigError"
                             | "CreateContainerError"
@@ -3055,6 +3055,13 @@ mod tests {
 
     #[test]
     fn startup_failures_respect_agent_history() {
+        for reason in ["Error", "exit_128", "CrashLoopBackOff"] {
+            let sb: SandboxSummary = serde_json::from_value(
+                json!({"name":"worker","lifecycle":"ended","ended_reason":reason,"deleting":false}),
+            )
+            .unwrap();
+            assert!(!sb.failed_before_work());
+        }
         for (init, state, reason) in [
             (
                 false,
