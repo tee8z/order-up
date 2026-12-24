@@ -1385,6 +1385,10 @@ mod tests {
     #[test]
     fn retires_idle_checkouts_and_cleans_empty_run_dirs() {
         let (root, work) = fixture();
+        // A killed verifier cannot drop its per-pass archive directory.
+        let orphan = work.join(".order-up-artifact-aborted/archive.tar.zst");
+        fs::create_dir(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, b"partial archive").unwrap();
         // Include an in-tree symlink to verify retirement unlinks it without following.
         let outside = tempfile::NamedTempFile::new().unwrap();
         symlink(outside.path(), work.join("in-tree-link")).unwrap();
@@ -1396,6 +1400,7 @@ mod tests {
         assert_eq!(dry.removed_retirements, 0);
         assert!(dry.estimated_retire_bytes > 0);
         assert!(work.exists());
+        assert!(orphan.exists());
 
         // Active Cargo lock protects the checkout from retirement.
         let cargo = File::open(work.join("target/debug/.cargo-lock")).unwrap();
@@ -1413,6 +1418,7 @@ mod tests {
         assert_eq!(applied.errors, 0);
         assert_eq!(applied.removed_retirements, 1);
         assert!(applied.estimated_retired_bytes > 0);
+        assert!(!orphan.exists());
         assert!(!work.exists());
         assert!(!work.parent().unwrap().exists());
         assert!(outside.path().exists());

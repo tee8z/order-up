@@ -45,6 +45,7 @@ use crate::projects::{
 };
 use crate::tasks;
 
+mod local_artifacts;
 mod reviewed_doctests;
 
 pub const DEFAULT_INPUT: &str = "/var/lib/paseo-kitchen/inputs";
@@ -1736,15 +1737,15 @@ pub async fn verify_request(
     workspace: &Path,
     data_dir: &Path,
 ) -> Result<VerifyOutcome> {
-    let (outcome, _) = verify_request_with_options(
+    verify_request_inner(
         request,
         inputs,
         workspace,
         data_dir,
-        &VerifyOptions::default(),
+        None,
+        &mut VerifyTimings::default(),
     )
-    .await?;
-    Ok(outcome)
+    .await
 }
 
 pub async fn verify_request_with_options(
@@ -1755,8 +1756,15 @@ pub async fn verify_request_with_options(
     options: &VerifyOptions,
 ) -> Result<(VerifyOutcome, VerifyTimings)> {
     let mut timings = VerifyTimings::default();
-    let outcome =
-        verify_request_inner(request, inputs, workspace, data_dir, options, &mut timings).await?;
+    let outcome = verify_request_inner(
+        request,
+        inputs,
+        workspace,
+        data_dir,
+        Some(options),
+        &mut timings,
+    )
+    .await?;
     Ok((outcome, timings))
 }
 
@@ -2952,9 +2960,11 @@ async fn verify_request_inner(
     inputs: &Path,
     workspace: &Path,
     data_dir: &Path,
-    options: &VerifyOptions,
+    sandbox: Option<&VerifyOptions>,
     timings: &mut VerifyTimings,
 ) -> Result<VerifyOutcome> {
+    let defaults = VerifyOptions::default();
+    let options = sandbox.unwrap_or(&defaults);
     let target_id = request
         .get("target_id")
         .and_then(Value::as_str)
@@ -3384,6 +3394,12 @@ async fn verify_request_inner(
         drop(trusted_repo);
     }
 
+    // Sandbox transfers and split invocations own their own artifact lifecycle.
+    let artifacts = if sandbox.is_none() && part.is_none() {
+        local_artifacts::LocalArtifacts::for_pass(&work_canon, &selected)?
+    } else {
+        local_artifacts::LocalArtifacts::default()
+    };
     for (key, stage) in &selected {
         check_stopping()?;
         let stage_started = Instant::now();
@@ -3485,15 +3501,17 @@ async fn verify_request_inner(
         let check = stage_check(stage)?;
         let effective_shards = command.effective_shards();
         let effective_warmup = command.effective_warmup();
-        if let Err(err) = run_stage_check_with_matrix(
-            key,
-            &check,
-            &work,
-            &stage_env,
-            effective_shards,
-            jobs,
-            effective_warmup,
-        ) {
+        if let Err(err) = artifacts.run(stage, stage_env, |env| {
+            run_stage_check_with_matrix(
+                key,
+                &check,
+                &work,
+                env,
+                effective_shards,
+                jobs,
+                effective_warmup,
+            )
+        }) {
             match err {
                 StageRunError::CommandFailed(msg) => {
                     let elapsed_ms =
@@ -3522,6 +3540,7 @@ async fn verify_request_inner(
         // immediately after each stage so tampered files cannot feed later stages.
         snapshot.verify_worktree(&work, "Gate changed tracked source")?;
     }
+    drop(artifacts);
 
     ensure!(
         git_text(&["rev-parse", "HEAD"])?.trim() == actual,

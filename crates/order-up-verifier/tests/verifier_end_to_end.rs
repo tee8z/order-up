@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use uuid::Uuid;
 
+#[path = "verifier_end_to_end/local_archive.rs"]
+mod local_archive;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_order-up-verifier")
 }
