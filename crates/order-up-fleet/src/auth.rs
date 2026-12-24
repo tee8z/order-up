@@ -418,6 +418,28 @@ impl FleetAuthenticator {
         matching.next().is_none().then_some(grant)
     }
 
+    /// Background work requires an unambiguous operator-configured identity.
+    /// Never infer token claims for a JWT or union multiple callers' rights.
+    pub(crate) fn learning_sources(
+        &self,
+    ) -> impl Iterator<Item = (&CallerIdentity, &crate::config::LearningGrant)> {
+        self.learning_grants.iter().filter_map(|grant| {
+            if grant.cohorts.is_empty() {
+                return None;
+            }
+            let mut identities = self
+                .static_tokens
+                .iter()
+                .filter(|(_, c)| c.subject == grant.subject);
+            let (_, caller) = identities.next()?;
+            if identities.next().is_some() {
+                return None;
+            }
+            self.learning_grant(&grant.subject, &grant.kitchen_id, &grant.repository)
+                .map(|g| (caller, g))
+        })
+    }
+
     pub fn with_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
         let mut list = (*self.verifiers).clone();
         list.push(verifier);

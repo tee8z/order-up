@@ -2,7 +2,7 @@
 -- testing eligibility. Only compare allowlisted fields inside SQLite. Never
 -- project detail or consult routing.shadow, even to decide sample membership.
 WITH executions AS (
-  SELECT DISTINCT r.id, c.attempt, c.session, v.outcome
+  SELECT DISTINCT r.id, c.attempt, c.session, v.outcome, v.finished
   FROM json_each(?1) allowed
   JOIN runs r ON r.id = allowed.value
   JOIN coding_sessions c ON c.run_id = r.id AND c.attempt = 1
@@ -38,7 +38,8 @@ WITH executions AS (
       )
     ELSE 0 END
     AND v.outcome IN ('pass','fail') AND v.head <> ''
-    AND v.started <= v.finished AND v.finished BETWEEN ?8 AND ?9
+    AND v.started <= v.finished AND v.finished >= ?8
+    AND v.finished = strftime('%Y-%m-%dT%H:%M:%S+00:00', v.finished)
     AND EXISTS (
       -- The cache can be replaced in the same second, even for the same
       -- candidate. Only the marker and receipts from one execution share an ID.
@@ -64,4 +65,10 @@ WITH executions AS (
         ELSE 0 END
     )
 )
-SELECT COUNT(*), COUNT(*) FILTER (WHERE outcome = 'fail') FROM executions
+-- A quiet source still changes when a late clock catches up or the oldest
+-- eligible observation leaves the inclusive 30-day window.
+SELECT COUNT(*) FILTER (WHERE finished <= ?9),
+       COUNT(*) FILTER (WHERE finished <= ?9 AND outcome = 'fail'),
+       MIN(CASE WHEN finished > ?9 THEN unixepoch(finished)
+                ELSE unixepoch(finished) + 30 * 86400 + 1 END)
+FROM executions
