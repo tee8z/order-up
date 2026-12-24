@@ -3666,10 +3666,13 @@ pub async fn ingest_job_events(
 
         // A sequence identifies one immutable observation, regardless of kind.
         let source_event_id = format!("job-event:{run_id}:{attempt_key}:{}", item.seq);
-        if obs_map.get("kind").and_then(serde_json::Value::as_str) == Some("turn_usage") {
+        if matches!(
+            obs_map.get("kind").and_then(serde_json::Value::as_str),
+            Some("turn_usage" | "reported_agent")
+        ) {
             if obs_map.contains_key("session") || obs_map.contains_key("project") {
                 return event_error_response(EventError::Invalid(
-                    "turn usage scope belongs in scope only".to_owned(),
+                    "observation scope belongs in scope only".to_owned(),
                 ));
             }
             obs_map.insert("session".to_owned(), serde_json::json!(item.scope.session));

@@ -289,6 +289,23 @@ A missing field without an adapter value displays as zero in the existing
 reports. Partial reports can therefore undercount spend. Usage cannot satisfy
 a verification gate or authorize a merge.
 
+### Optional reported agent
+
+A hosted bridge advertises only the model `buzz`. A worker can report the adapter
+and model that ran as a `reported_agent` observation. Order Up checks its scope
+in the same way as turn usage.
+
+```json
+{"kind": "reported_agent", "adapter": "claude", "model": "example-model-1"}
+```
+
+Order Up stores each distinct pair once per session in `reported_coding_agents`.
+Two rows for one session mean that the agent changed during the attempt.
+The report is untrusted. Routing, usage and reviewer independence keep the
+provider and model from the coding session.
+
+Upgrade Order Up before a worker sends this observation. Older versions reject it.
+
 ### Legacy workspace bind fallback
 
 When `job_events` is enabled without `sandbox_manager_url`, the bind callback runs `buzz-job-receiver bind` instead of starting a sandbox.

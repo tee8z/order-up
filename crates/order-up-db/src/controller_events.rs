@@ -14,7 +14,9 @@
 mod cluster;
 mod job_observations;
 pub(crate) mod job_usage;
+mod reported_agent;
 pub use job_usage::TurnUsagePayload;
+pub use reported_agent::ReportedAgentPayload;
 mod observed;
 pub(crate) use cluster::record as cluster_record;
 pub use cluster::{
@@ -685,6 +687,7 @@ pub struct TestCasePayload {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum JobObservation<'a> {
     TurnUsage(TurnUsagePayload),
+    ReportedAgent(ReportedAgentPayload),
     HeavyGateAdmission {
         wait_ms: u64,
         outcome: AdmissionOutcome,
@@ -729,6 +732,7 @@ pub struct WorkSplitPayload {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OwnedJobObservation {
     TurnUsage(TurnUsagePayload),
+    ReportedAgent(ReportedAgentPayload),
     HeavyGateAdmission(HeavyGateAdmissionPayload),
     RunnerResult(RunnerResultPayload),
     WorkSplit(WorkSplitPayload),
@@ -781,6 +785,12 @@ fn parse_job_observation(value: &Value) -> Result<OwnedJobObservation, EventErro
                 return Err(invalid());
             }
             OwnedJobObservation::TurnUsage(usage.clone())
+        }
+        JobObservation::ReportedAgent(agent) => {
+            if !agent.is_valid() {
+                return Err(invalid());
+            }
+            OwnedJobObservation::ReportedAgent(agent.clone())
         }
         JobObservation::HeavyGateAdmission { wait_ms, outcome } => {
             OwnedJobObservation::HeavyGateAdmission(HeavyGateAdmissionPayload {
@@ -1401,6 +1411,19 @@ fn write_canonical_job_observation<W: Write>(w: &mut W, obs: &OwnedJobObservatio
             write_key(w, &mut first, "turn_id");
             let _ = write!(w, r#""{}""#, u.turn_id);
         }
+        OwnedJobObservation::ReportedAgent(a) => {
+            let mut first = true;
+            write_key(w, &mut first, "adapter");
+            write_json_str(w, &a.adapter);
+            write_key(w, &mut first, "kind");
+            write_json_str(w, "reported_agent");
+            write_key(w, &mut first, "model");
+            write_json_str(w, &a.model);
+            write_key(w, &mut first, "project");
+            write_json_str(w, &a.project);
+            write_key(w, &mut first, "session");
+            let _ = write!(w, r#""{}""#, a.session);
+        }
         OwnedJobObservation::HeavyGateAdmission(HeavyGateAdmissionPayload { wait_ms, outcome }) => {
             let _ = write!(
                 w,
@@ -1781,10 +1804,14 @@ impl AuthorizedBatch {
                     (AckStatus::Conflict, false)
                 }
                 None => {
-                    if let Some(OwnedJobObservation::TurnUsage(usage)) =
-                        &event.payload.job_observation
-                    {
-                        job_usage::record(conn, event, usage, received_at_ns).await?;
+                    match &event.payload.job_observation {
+                        Some(OwnedJobObservation::TurnUsage(usage)) => {
+                            job_usage::record(conn, event, usage, received_at_ns).await?;
+                        }
+                        Some(OwnedJobObservation::ReportedAgent(agent)) => {
+                            reported_agent::record(conn, event, agent, received_at_ns).await?;
+                        }
+                        _ => {}
                     }
                     insert_event(conn, event, received_at_ns).await?;
                     if let Some(scope) = direct {
@@ -3168,6 +3195,15 @@ mod tests {
                     cache_read_tokens: None,
                     cache_write_tokens: Some(0),
                     cost_microusd: None,
+                })),
+                ..Default::default()
+            },
+            ControllerEventPayload {
+                job_observation: Some(OwnedJobObservation::ReportedAgent(ReportedAgentPayload {
+                    session: uuid::Uuid::from_u128(1),
+                    project: "test-project".into(),
+                    adapter: "claude".into(),
+                    model: "vendor/model-1[1m]".into(),
                 })),
                 ..Default::default()
             },
