@@ -1693,7 +1693,6 @@ dependencies = [
  "order-up-db",
  "order-up-gate",
  "order-up-policy",
- "order-up-trace",
  "proptest",
  "regex",
  "reqwest",
@@ -1701,6 +1700,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sole-writer",
+ "spanshot",
  "tempfile",
  "time",
  "tokio",
@@ -1849,7 +1849,6 @@ dependencies = [
  "order-up-core",
  "order-up-db",
  "order-up-diagnostics",
- "order-up-trace",
  "order-up-webkit",
  "percent-encoding",
  "proptest",
@@ -1858,6 +1857,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sole-writer",
+ "spanshot",
  "sqlx",
  "tempfile",
  "time",
@@ -1867,18 +1867,6 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "order-up-trace"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2601,6 +2589,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "spanshot"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49b8740ceccfbb9188e9647154cbd337631b449c271b1e47a905e3971d04bca5"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

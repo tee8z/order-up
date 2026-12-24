@@ -149,11 +149,11 @@ Use a lesson’s run ID and optional attempt with `history_query` to inspect rec
 
 A fix compiles and the tests pass. Did the failing code path change, or did the run avoid it?
 
-The `order-up-trace` crate records what a Rust binary actually ran, and `order-up trace` compares two recordings.
-A binary records traces only when it calls `order_up_trace::try_init_from_env()` and `ORDER_UP_TRACE_FILE` is set.
-The layer records only `tracing` spans, so instrument the code path first with `#[tracing::instrument]`.
+[spanshot](https://docs.rs/spanshot/0.1.0/spanshot/) records instrumented `tracing` spans and provides the `order-up trace` reports.
+The CLI reads version 1 JSONL recordings from earlier Order Up builds and other spanshot consumers, including Ghost Kitchen’s relay.
 
-`order-up-server` and `order-up` both call `try_init_from_env()` at startup.
+`order-up-server` and `order-up` both call `spanshot::try_init_from_env("ORDER_UP_TRACE")` at startup.
+Use `ORDER_UP_TRACE` for `<PREFIX>` in the CLI help.
 With `ORDER_UP_TRACE_FILE` unset they behave exactly as before. A bad trace setting prints a warning and never blocks startup.
 Other binaries, including the verifier, do not record.
 
