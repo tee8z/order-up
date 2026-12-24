@@ -1542,6 +1542,10 @@ impl MockGitHub {
 
 #[async_trait]
 impl GitHub for MockGitHub {
+    fn is_read_only_for(&self, _repository: &str) -> bool {
+        self.read_only_writes.load(Ordering::SeqCst)
+    }
+
     async fn commit_checks(
         &self,
         _repository: &str,
@@ -18995,6 +18999,15 @@ fn mul_test() {
 
 #[tokio::test]
 async fn auto_open_pr_remote_read_only_leaves_sandbox_pr_draft() {
+    assert_read_only_pr_stays_draft(false).await;
+}
+
+#[tokio::test]
+async fn auto_open_pr_leaves_draft_when_only_the_repository_is_read_only() {
+    assert_read_only_pr_stays_draft(true).await;
+}
+
+async fn assert_read_only_pr_stays_draft(github_write_enabled: bool) {
     let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
         MockVerifier::new(true),
@@ -19002,9 +19015,9 @@ async fn auto_open_pr_remote_read_only_leaves_sandbox_pr_draft() {
         1,
         1,
         0,
-        |cfg| {
+        move |cfg| {
             cfg.runtime = order_up_core::config::RuntimeMode::Remote;
-            cfg.github_write_enabled = false;
+            cfg.github_write_enabled = github_write_enabled;
         },
     )
     .await;

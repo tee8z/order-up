@@ -317,6 +317,7 @@ A missing or mismatched workspace pin blocks a workspace launch, and shared chan
 | --- | --- |
 | Order Up controller (`github_write_enabled = false`) | Strictly read-only; `HttpGitHubClient` refuses all writes locally without sending HTTP requests. Supply `GITHUB_READ_TOKEN_FILE` (reopened per request) or `GITHUB_READ_TOKEN` with read access to contents, PRs, checks, and commit statuses. |
 | Order Up controller (`github_write_enabled = true`) | Enables PR body evidence updates (`update_pr_body`), draft promotion (`mark_pr_ready`), commit statuses, and Land Queue merges. Supply `GITHUB_WRITE_TOKEN_FILE` (reopened per write request); when unset, Order Up falls back to `GITHUB_TOKEN_FILE`, then `GITHUB_READ_TOKEN_FILE`. |
+| Repositories of other owners | Supply `GITHUB_OWNER_READ_TOKEN_FILES`, and `GITHUB_REPOSITORY_WRITE_TOKEN_FILES` for each repository Order Up can update. See [token files](operations.md#remote-paseo-daemon-mode-buzz). |
 | Buzz coding sandbox | Give the agent separate repository-scoped credentials so it can push a branch and open a draft PR. |
 
 For per-target `auto_open_pr` and `[targets.<id>.merge.auto_bounds]` examples (unrestricted `order-up` and bounded `backend`), see [The Pass and automatic landing policy](order-up.md#ready-to-copy-target-examples).

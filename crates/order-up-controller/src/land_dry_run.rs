@@ -239,6 +239,10 @@ impl DryRunGitHub {
 
 #[async_trait]
 impl GitHub for DryRunGitHub {
+    fn is_read_only_for(&self, repository: &str) -> bool {
+        self.inner.is_read_only_for(repository)
+    }
+
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
         self.inner.view_pr(url).await
     }
