@@ -3339,7 +3339,8 @@ impl Paseo for PaseoCliClient {
         &self,
         req: &LaunchWatcherRequest,
     ) -> AdapterResult<WatcherSessionResult> {
-        let mut args = self.run_args(req.prompt.clone(), &req.provider, &req.model, &req.mode);
+        let mode = self.cook_mode(&req.provider, &req.mode, &req.cwd, "builder-watcher");
+        let mut args = self.run_args(req.prompt.clone(), &req.provider, &req.model, mode);
         args.extend([
             "--cwd".into(),
             req.cwd.to_string_lossy().into_owned(),
