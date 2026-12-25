@@ -2894,6 +2894,7 @@ mod remote_ci_tests {
             _number: u64,
             _expected_head_sha: &str,
             _method: PrMergeMethod,
+            _commit_body: Option<&str>,
         ) -> AdapterResult<()> {
             unimplemented!()
         }

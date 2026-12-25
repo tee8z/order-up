@@ -353,6 +353,7 @@ impl GitHub for DryRunGitHub {
         number: u64,
         expected_head_sha: &str,
         _method: PrMergeMethod,
+        _commit_body: Option<&str>,
     ) -> AdapterResult<()> {
         let Some(_lock) = self.try_hold_landing_lock(repository) else {
             return Err(self.refuse(
@@ -504,6 +505,7 @@ mod tests {
             files_truncated: false,
             all_commits_signed: Some(true),
             unresolved_review_threads: Some(0),
+            squash_commit_body: None,
         }
     }
 
@@ -583,7 +585,14 @@ mod tests {
         async fn inspect_pr_for_landing(&self, _: &str, _: u64) -> AdapterResult<LandingPrInfo> {
             Ok(self.pr.lock().unwrap().clone().unwrap())
         }
-        async fn merge_pr(&self, _: &str, _: u64, _: &str, _: PrMergeMethod) -> AdapterResult<()> {
+        async fn merge_pr(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: PrMergeMethod,
+            _: Option<&str>,
+        ) -> AdapterResult<()> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -606,7 +615,7 @@ mod tests {
     }
 
     async fn merge(g: &DryRunGitHub, head: &str) -> AdapterResult<()> {
-        g.merge_pr("example/demo", 7, head, PrMergeMethod::Squash)
+        g.merge_pr("example/demo", 7, head, PrMergeMethod::Squash, None)
             .await
     }
 

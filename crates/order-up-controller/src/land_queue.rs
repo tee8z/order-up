@@ -1906,6 +1906,7 @@ async fn revalidate_batch_waiting_receipt(
 struct ReadyPrEvidence {
     head_ref_oid: String,
     base_ref_name: String,
+    squash_commit_body: Option<String>,
 }
 
 enum WaitingPrStatus {
@@ -2073,6 +2074,7 @@ async fn validate_waiting_pr_info(
     Ok(WaitingPrStatus::ReadyToMerge(ReadyPrEvidence {
         head_ref_oid: info.head_ref_oid.clone(),
         base_ref_name: info.base_ref_name.clone(),
+        squash_commit_body: info.squash_commit_body.clone(),
     }))
 }
 
@@ -2204,6 +2206,23 @@ async fn land_on_forge(
     }
 
     let merge_method = to_pr_merge_method(profile.effective_merge_method());
+    let commit_body_owned = if merge_method == PrMergeMethod::Rebase {
+        None
+    } else {
+        let verified_by =
+            crate::git_queue::verified_by_trailer_for_land_entry(&deps.db, entry, expected_head)
+                .await;
+        let existing = if merge_method == PrMergeMethod::Squash {
+            ready_evidence.squash_commit_body.as_deref()
+        } else {
+            None
+        };
+        Some(order_up_core::git_queue::append_verified_by_trailer(
+            existing,
+            &verified_by,
+        ))
+    };
+    let commit_body = commit_body_owned.as_deref();
     match verified_candidate
         .execute_merge(|auth| async move {
             deps.github
@@ -2212,6 +2231,7 @@ async fn land_on_forge(
                     auth.pr_number(),
                     auth.expected_head(),
                     merge_method,
+                    commit_body,
                 )
                 .await
                 .map_err(Into::into)
@@ -8772,6 +8792,7 @@ deployment = "None"
             files_truncated: false,
             all_commits_signed: None,
             unresolved_review_threads: None,
+            squash_commit_body: None,
         };
 
         let inspected = Arc::new(Mutex::new(Vec::<u64>::new()));

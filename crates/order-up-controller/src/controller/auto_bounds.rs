@@ -489,6 +489,7 @@ mod tests {
             files_truncated: false,
             all_commits_signed: Some(true),
             unresolved_review_threads: Some(0),
+            squash_commit_body: None,
         }
     }
 

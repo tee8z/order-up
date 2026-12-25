@@ -1569,16 +1569,23 @@ impl GitHub for HttpGitHubClient {
         number: u64,
         expected_head_sha: &str,
         method: PrMergeMethod,
+        commit_body: Option<&str>,
     ) -> AdapterResult<()> {
         self.require_write(repository, "merge pull request")?;
         validate_expected_head_sha(expected_head_sha, "PR merge")?;
+        let mut payload = json!({
+            "sha": expected_head_sha,
+            "merge_method": method.as_api_str(),
+        });
+        if method != PrMergeMethod::Rebase {
+            if let Some(body) = commit_body.map(str::trim).filter(|b| !b.is_empty()) {
+                payload["commit_message"] = Value::String(body.to_owned());
+            }
+        }
         self.send_write_request(
             Method::PUT,
             &format!("repos/{repository}/pulls/{number}/merge"),
-            Some(json!({
-                "sha": expected_head_sha,
-                "merge_method": method.as_api_str(),
-            })),
+            Some(payload),
         )
         .await?;
         Ok(())
@@ -2089,7 +2096,21 @@ mod tests {
             )
             .route(
                 "/repos/example/buzz/pulls/42/merge",
-                put(|| async { (StatusCode::OK, Json(json!({ "merged": true }))) }),
+                put(|Json(body): Json<Value>| async move {
+                    let method = body.get("merge_method").and_then(Value::as_str);
+                    match method {
+                        Some("squash") => assert_eq!(
+                            body.get("commit_message").and_then(Value::as_str),
+                            Some("Verified-by: fmt,test,review(anthropic)")
+                        ),
+                        Some("rebase") => assert!(
+                            body.get("commit_message").is_none(),
+                            "rebase merge must omit commit_message: {body}"
+                        ),
+                        other => panic!("unexpected merge_method: {other:?}"),
+                    }
+                    (StatusCode::OK, Json(json!({ "merged": true })))
+                }),
             )
             .route(
                 "/repos/example/buzz/issues/42/comments",
@@ -2183,7 +2204,23 @@ mod tests {
             .await
             .unwrap();
         rw_client
-            .merge_pr("example/buzz", 42, &head, PrMergeMethod::Squash)
+            .merge_pr(
+                "example/buzz",
+                42,
+                &head,
+                PrMergeMethod::Squash,
+                Some("Verified-by: fmt,test,review(anthropic)"),
+            )
+            .await
+            .unwrap();
+        rw_client
+            .merge_pr(
+                "example/buzz",
+                42,
+                &head,
+                PrMergeMethod::Rebase,
+                Some("Verified-by: fmt,test,review(anthropic)"),
+            )
             .await
             .unwrap();
     }

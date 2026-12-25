@@ -871,7 +871,14 @@ mod tests {
         async fn inspect_pr_for_landing(&self, _: &str, _: u64) -> AdapterResult<LandingPrInfo> {
             unreachable!()
         }
-        async fn merge_pr(&self, _: &str, _: u64, _: &str, _: PrMergeMethod) -> AdapterResult<()> {
+        async fn merge_pr(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: PrMergeMethod,
+            _: Option<&str>,
+        ) -> AdapterResult<()> {
             unreachable!()
         }
         async fn mark_pr_ready(&self, _: &str, _: u64, _: &str) -> AdapterResult<()> {

@@ -53,6 +53,8 @@ pub(crate) const LANDING_PR_GRAPHQL: &str = r#"query($owner:String!, $name:Strin
         totalCount
         nodes {
           commit {
+            messageHeadline
+            messageBody
             signature { isValid }
           }
         }
@@ -301,6 +303,10 @@ pub struct LandingPrInfo {
     /// Unresolved PR review thread count (`Some(0)` means zero unresolved threads).
     #[serde(default)]
     pub unresolved_review_threads: Option<usize>,
+    /// Reconstructed default squash commit body from PR commits (preserving commit list and
+    /// `Co-authored-by:` / `Signed-off-by:` trailers when appending `Verified-by:`).
+    #[serde(default)]
+    pub squash_commit_body: Option<String>,
 }
 
 /// Outcome matched inside Rust cargo test step logs.
@@ -574,12 +580,14 @@ pub trait GitHub: Send + Sync {
 
     /// Merge a PR via GitHub's normal branch-protected merge path (`--squash|--merge|--rebase --match-head-commit`).
     /// Never uses `--admin` or bypasses branch protection.
+    /// Optional `commit_body` is attached to squash/merge commits (omitted for rebase).
     async fn merge_pr(
         &self,
         repository: &str,
         number: u64,
         expected_head_sha: &str,
         method: PrMergeMethod,
+        commit_body: Option<&str>,
     ) -> AdapterResult<()>;
 
     /// Number of the open same-repository PR whose head branch is `branch`, if any.
@@ -1327,6 +1335,55 @@ pub(crate) fn parse_landing_pr_graphql(
                     == Some(true)
             })
     });
+    let squash_commit_body = pr.get("allCommits").and_then(|ac| {
+        let nodes = ac.get("nodes").and_then(Value::as_array)?;
+        let entries: Vec<(&str, &str)> = nodes
+            .iter()
+            .filter_map(|node| {
+                let c = node.get("commit")?;
+                let headline = c
+                    .get("messageHeadline")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let body = c
+                    .get("messageBody")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if headline.is_empty() && body.is_empty() {
+                    None
+                } else {
+                    Some((headline, body))
+                }
+            })
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        let raw = if entries.len() == 1 {
+            entries[0].1.to_owned()
+        } else {
+            let mut parts = Vec::with_capacity(entries.len());
+            for (headline, body) in entries {
+                if body.is_empty() {
+                    parts.push(format!("* {headline}"));
+                } else if headline.is_empty() {
+                    parts.push(body.to_owned());
+                } else {
+                    parts.push(format!("* {headline}\n\n{body}"));
+                }
+            }
+            parts.join("\n\n")
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            // Cap reconstructed body so GitHub merge payloads stay bounded.
+            Some(trimmed.chars().take(4096).collect())
+        }
+    });
     let unresolved_review_threads = pr.get("reviewThreads").map(|rt| {
         let total = rt.get("totalCount").and_then(Value::as_u64).unwrap_or(0) as usize;
         let nodes = rt
@@ -1373,6 +1430,7 @@ pub(crate) fn parse_landing_pr_graphql(
         files_truncated,
         all_commits_signed,
         unresolved_review_threads,
+        squash_commit_body,
     })
 }
 
@@ -2442,6 +2500,7 @@ impl GitHub for GhCliClient {
         number: u64,
         expected_head_sha: &str,
         method: PrMergeMethod,
+        commit_body: Option<&str>,
     ) -> AdapterResult<()> {
         if expected_head_sha.len() != 40
             || !expected_head_sha
@@ -2452,21 +2511,24 @@ impl GitHub for GhCliClient {
                 "Invalid expected_head_sha for PR merge",
             ));
         }
-        self.run_gh_lines(
-            vec![
-                "pr".into(),
-                "merge".into(),
-                number.to_string(),
-                "--repo".into(),
-                repository.to_owned(),
-                method.as_gh_flag().into(),
-                "--delete-branch".into(),
-                "--match-head-commit".into(),
-                expected_head_sha.to_owned(),
-            ],
-            Duration::from_secs(60),
-        )
-        .await?;
+        let mut args = vec![
+            "pr".into(),
+            "merge".into(),
+            number.to_string(),
+            "--repo".into(),
+            repository.to_owned(),
+            method.as_gh_flag().into(),
+            "--delete-branch".into(),
+            "--match-head-commit".into(),
+            expected_head_sha.to_owned(),
+        ];
+        if method != PrMergeMethod::Rebase {
+            if let Some(body) = commit_body.map(str::trim).filter(|b| !b.is_empty()) {
+                args.push("--body".into());
+                args.push(body.to_owned());
+            }
+        }
+        self.run_gh_lines(args, Duration::from_secs(60)).await?;
         Ok(())
     }
 

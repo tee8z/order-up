@@ -951,6 +951,199 @@ pub fn git_coalesce_decision(
     }
 }
 
+/// Maximum number of individual verification stage tokens rendered in a `Verified-by:` trailer.
+const MAX_VERIFIED_BY_STAGES: usize = 12;
+/// Maximum byte length of a single sanitized token inside a `Verified-by:` trailer.
+const MAX_VERIFIED_BY_TOKEN_LEN: usize = 32;
+/// Maximum byte length of the formatted `Verified-by: ...` trailer line.
+const MAX_VERIFIED_BY_LINE_LEN: usize = 240;
+
+fn sanitize_verified_by_stage(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        .take(MAX_VERIFIED_BY_TOKEN_LEN)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '.' | '/' | '-'));
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn sanitize_reviewer_family(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(MAX_VERIFIED_BY_TOKEN_LEN)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '.' | '-'));
+    if trimmed.is_empty() || trimmed == "unknown" {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Extract deterministic, deduplicated reviewer model family names from a persisted
+/// review round JSON payload (supporting single reviewers, `prior_review_detail`
+/// carried reviews, and multi-reviewer arrays).
+pub fn extract_reviewer_families(review_detail: &Value) -> Vec<String> {
+    let effective: std::borrow::Cow<'_, Value> = review_detail
+        .get("prior_review_detail")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(review_detail));
+
+    let mut families = std::collections::BTreeSet::new();
+    let mut record = |provider: &str, model: &str| {
+        let inferred = crate::autonomy::infer_model_family(provider, model, None);
+        if let Some(fam) = sanitize_reviewer_family(&inferred) {
+            families.insert(fam);
+        } else if let Some(prov) = sanitize_reviewer_family(provider) {
+            families.insert(prov);
+        }
+    };
+
+    if let Some(obj) = effective.get("reviewer").and_then(Value::as_object) {
+        let provider = obj.get("provider").and_then(Value::as_str).unwrap_or("");
+        let model = obj.get("model").and_then(Value::as_str).unwrap_or("");
+        record(provider, model);
+    }
+    if let Some(obj) = effective.get("second_reviewer").and_then(Value::as_object) {
+        let provider = obj.get("provider").and_then(Value::as_str).unwrap_or("");
+        let model = obj.get("model").and_then(Value::as_str).unwrap_or("");
+        record(provider, model);
+    }
+    if let Some(arr) = effective.get("reviews").and_then(Value::as_array) {
+        for item in arr {
+            let rev = item.get("reviewer").unwrap_or(item);
+            if let Some(obj) = rev.as_object() {
+                let provider = obj.get("provider").and_then(Value::as_str).unwrap_or("");
+                let model = obj.get("model").and_then(Value::as_str).unwrap_or("");
+                record(provider, model);
+            }
+        }
+    }
+
+    families.into_iter().collect()
+}
+
+/// Format a bounded, single-line, secret-free `Verified-by:` Git commit trailer.
+///
+/// Examples:
+/// - `Verified-by: fmt,clippy,test,review(anthropic)`
+/// - `Verified-by: remote-ci,review(anthropic+openai)`
+/// - `Verified-by: land-queue`
+pub fn format_verified_by_trailer(
+    stages: &[String],
+    reviewer_families: &[String],
+    fallback: &str,
+) -> String {
+    let mut seen_stages = std::collections::BTreeSet::new();
+    let mut clean_stages = Vec::new();
+    for raw in stages {
+        if let Some(tok) = sanitize_verified_by_stage(raw) {
+            if seen_stages.insert(tok.clone()) {
+                clean_stages.push(tok);
+            }
+        }
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    if clean_stages.is_empty() {
+        let fb = sanitize_verified_by_stage(fallback).unwrap_or_else(|| "verification".to_owned());
+        tokens.push(fb);
+    } else if clean_stages.len() > MAX_VERIFIED_BY_STAGES {
+        let overflow = clean_stages.len() - MAX_VERIFIED_BY_STAGES;
+        tokens.extend(clean_stages.into_iter().take(MAX_VERIFIED_BY_STAGES));
+        tokens.push(format!("+{overflow}"));
+    } else {
+        tokens.extend(clean_stages);
+    }
+
+    let clean_families: Vec<String> = reviewer_families
+        .iter()
+        .filter_map(|f| sanitize_reviewer_family(f))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let review_token = if clean_families.is_empty() {
+        None
+    } else {
+        Some(format!("review({})", clean_families.join("+")))
+    };
+
+    const PREFIX: &str = "Verified-by: ";
+    let mut line = String::from(PREFIX);
+    let reserved = review_token.as_ref().map_or(0, |r| r.len() + 1);
+    let stage_budget = MAX_VERIFIED_BY_LINE_LEN.saturating_sub(reserved);
+    let mut added_any = false;
+    for tok in tokens {
+        let sep = if added_any { 1 } else { 0 };
+        if line.len() + sep + tok.len() > stage_budget {
+            break;
+        }
+        if added_any {
+            line.push(',');
+        }
+        line.push_str(&tok);
+        added_any = true;
+    }
+    if let Some(rev) = review_token {
+        let sep = if added_any { 1 } else { 0 };
+        if line.len() + sep + rev.len() <= MAX_VERIFIED_BY_LINE_LEN {
+            if added_any {
+                line.push(',');
+            }
+            line.push_str(&rev);
+        }
+    }
+    if line.len() == PREFIX.len() {
+        line.push_str("verification");
+    }
+    line
+}
+
+fn looks_like_git_trailer(line: &str) -> bool {
+    let Some((key, value)) = line.split_once(": ") else {
+        return false;
+    };
+    !key.is_empty()
+        && !value.trim().is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && key.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+}
+
+/// Append a `Verified-by:` trailer to an optional existing commit body while preserving
+/// prior commit descriptions and Git trailers (such as `Co-authored-by:` and `Signed-off-by:`).
+/// Replaces any stale `Verified-by:` line so repeated runs stay idempotent.
+pub fn append_verified_by_trailer(existing_body: Option<&str>, trailer: &str) -> String {
+    let clean_trailer = trailer.trim();
+    let Some(raw) = existing_body else {
+        return clean_trailer.to_owned();
+    };
+    let lines: Vec<&str> = raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("Verified-by:"))
+        .collect();
+    let trimmed = lines.join("\n").trim().to_owned();
+    if trimmed.is_empty() {
+        return clean_trailer.to_owned();
+    }
+    let last_line = trimmed.lines().last().unwrap_or_default().trim();
+    if looks_like_git_trailer(last_line) {
+        format!("{trimmed}\n{clean_trailer}")
+    } else {
+        format!("{trimmed}\n\n{clean_trailer}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,6 +1429,111 @@ mod tests {
                 "head": head, "base": base, "passed": true
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn verified_by_trailer_formats_stages_reviewers_and_sanitizes() {
+        let stages: Vec<String> = ["fmt", "clippy", "test", "fmt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let reviewers = vec!["anthropic".to_owned()];
+        assert_eq!(
+            format_verified_by_trailer(&stages, &reviewers, "verification"),
+            "Verified-by: fmt,clippy,test,review(anthropic)"
+        );
+
+        // Multi-family reviewers are sorted and deduplicated.
+        assert_eq!(
+            format_verified_by_trailer(
+                &["remote-ci".to_owned()],
+                &[
+                    "openai".to_owned(),
+                    "anthropic".to_owned(),
+                    "openai".to_owned()
+                ],
+                "verification"
+            ),
+            "Verified-by: remote-ci,review(anthropic+openai)"
+        );
+
+        // Empty stages fall back deterministically; unknown reviewers are dropped.
+        assert_eq!(
+            format_verified_by_trailer(&[], &["unknown".to_owned()], "land-queue"),
+            "Verified-by: land-queue"
+        );
+
+        // Injection attempts and control chars are stripped and bounded.
+        let dirty_stages = vec![
+            "fmt\nSigned-off-by: Evil <e@x>".to_owned(),
+            "test; rm -rf /".to_owned(),
+            "   ".to_owned(),
+        ];
+        let line = format_verified_by_trailer(
+            &dirty_stages,
+            &["Anthropic\nEvil".to_owned()],
+            "verification",
+        );
+        assert!(!line["Verified-by: ".len()..].contains(['\r', '\n', ';', ' ']));
+        assert!(line.starts_with("Verified-by: "));
+        assert!(line.len() <= MAX_VERIFIED_BY_LINE_LEN);
+
+        // Overflow beyond MAX_VERIFIED_BY_STAGES summarizes remainder.
+        let many: Vec<String> = (1..=15).map(|i| format!("s{i}")).collect();
+        assert_eq!(
+            format_verified_by_trailer(&many, &["google".to_owned()], "verification"),
+            "Verified-by: s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,+3,review(google)"
+        );
+    }
+
+    #[test]
+    fn extract_reviewer_families_handles_single_dual_and_carried_details() {
+        let single = serde_json::json!({
+            "reviewer": { "provider": "claude", "model": "claude-sonnet-4" }
+        });
+        assert_eq!(extract_reviewer_families(&single), vec!["anthropic"]);
+
+        let dual = serde_json::json!({
+            "reviewer": { "provider": "codex", "model": "gpt-5" },
+            "second_reviewer": { "provider": "claude", "model": "claude-opus-4" }
+        });
+        assert_eq!(
+            extract_reviewer_families(&dual),
+            vec!["anthropic", "openai"]
+        );
+
+        let carried = serde_json::json!({
+            "carried_review_from_head": "a".repeat(40),
+            "prior_review_detail": serde_json::json!({
+                "reviewer": { "provider": "gemini", "model": "gemini-2.5-pro" }
+            }).to_string()
+        });
+        assert_eq!(extract_reviewer_families(&carried), vec!["google"]);
+    }
+
+    #[test]
+    fn append_verified_by_trailer_preserves_body_and_coauthor_trailers() {
+        let trailer = "Verified-by: fmt,test,review(anthropic)";
+        assert_eq!(append_verified_by_trailer(None, trailer), trailer);
+        assert_eq!(append_verified_by_trailer(Some("   \n"), trailer), trailer);
+        assert_eq!(
+            append_verified_by_trailer(Some("* Add feature\n* Add test"), trailer),
+            "* Add feature\n* Add test\n\nVerified-by: fmt,test,review(anthropic)"
+        );
+        assert_eq!(
+            append_verified_by_trailer(
+                Some("* Add feature\n\nCo-authored-by: Alice <alice@example.org>"),
+                trailer
+            ),
+            "* Add feature\n\nCo-authored-by: Alice <alice@example.org>\nVerified-by: fmt,test,review(anthropic)"
+        );
+        assert_eq!(
+            append_verified_by_trailer(
+                Some("Body\n\nCo-authored-by: Bob <b@x>\nVerified-by: old"),
+                trailer
+            ),
+            "Body\n\nCo-authored-by: Bob <b@x>\nVerified-by: fmt,test,review(anthropic)"
         );
     }
 }
