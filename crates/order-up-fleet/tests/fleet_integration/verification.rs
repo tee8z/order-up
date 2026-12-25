@@ -1,3 +1,6 @@
+#[path = "verification/evaluation.rs"]
+mod evaluation;
+
 use super::*;
 use order_up_fleet::config::{LearningCohort, LearningGrant};
 use order_up_fleet::engine::verification::{VerificationCohort, VerificationCounts};

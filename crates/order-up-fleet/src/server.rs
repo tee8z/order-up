@@ -25,9 +25,11 @@ use tokio::sync::watch;
 use tokio_stream::Stream;
 
 use crate::auth::{AuthError, CallerIdentity, FleetAuthenticator};
-use crate::config::{AuthPolicyConfig, SourceBinding};
+use crate::config::{AuthPolicyConfig, LearningCohort, LearningGrant, SourceBinding};
 use crate::engine::learning::Learning;
-use crate::engine::verification::{VerificationCohort, VerificationCounts};
+use crate::engine::verification::{
+    evaluation::ShadowEvaluation, VerificationCohort, VerificationCounts,
+};
 use crate::engine::FleetEngine;
 use crate::mcp::{handle_mcp_request, JsonRpcRequest};
 use crate::warehouse::AnalyticsError;
@@ -407,7 +409,7 @@ impl FleetAppState {
         token: &str,
         recipient: &str,
         repository: &str,
-        cohort: &crate::config::LearningCohort,
+        cohort: &LearningCohort,
     ) -> Option<VerificationCounts> {
         let learning = self.0.engine.learning.lock().await;
         let auth = self.current_auth().await.ok()?;
@@ -431,6 +433,43 @@ impl FleetAppState {
         repo: &str,
         cohort: &VerificationCohort<'_>,
     ) -> anyhow::Result<Option<VerificationCounts>> {
+        self.with_learning_grant(token, kitchen, repo, async |caller, grant| {
+            self.0
+                .engine
+                .verification_counts_for(caller, grant, cohort)
+                .await
+        })
+        .await
+    }
+
+    /// In-process only. Small groups must never be exposed through Fleet
+    /// delivery, HTTP, MCP, telemetry, or warehouse projections.
+    pub async fn shadow_evaluation_for(
+        &self,
+        token: &str,
+        kitchen: &str,
+        repo: &str,
+        cohort: &LearningCohort,
+    ) -> anyhow::Result<Option<ShadowEvaluation>> {
+        self.with_learning_grant(token, kitchen, repo, async |caller, grant| {
+            if !grant.cohorts.contains(cohort) {
+                return Ok(None);
+            }
+            self.0
+                .engine
+                .shadow_evaluation(caller, grant, &cohort.into())
+                .await
+        })
+        .await
+    }
+
+    async fn with_learning_grant<T>(
+        &self,
+        token: &str,
+        kitchen: &str,
+        repo: &str,
+        read: impl std::ops::AsyncFnOnce(&CallerIdentity, &LearningGrant) -> anyhow::Result<Option<T>>,
+    ) -> anyhow::Result<Option<T>> {
         let authorize = || async {
             let auth = self.current_auth().await.ok()?;
             let caller = auth.authenticate_token(token, self.0.engine.now()).ok()?;
@@ -441,15 +480,11 @@ impl FleetAppState {
         let Some((caller, grant)) = authorize().await else {
             return Ok(None);
         };
-        let counts = self
-            .0
-            .engine
-            .verification_counts_for(&caller, &grant, cohort)
-            .await?;
+        let output = read(&caller, &grant).await?;
         if authorize().await != Some((caller, grant)) {
             return Ok(None);
         }
-        Ok(counts)
+        Ok(output)
     }
 
     async fn authenticate_header_value(

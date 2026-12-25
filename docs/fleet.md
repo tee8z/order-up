@@ -376,6 +376,50 @@ The peer weight is the discounted support divided by its sum with local observat
 These weights are experimental. Scores never change eligibility, pins, quotas,
 selection, review or verification. Only confirmed outcomes supply training evidence.
 
+#### Compare shadow forecasts privately
+
+`FleetAppState::shadow_evaluation_for` evaluates one healthy kitchen and one
+explicitly granted cohort on demand. It checks live permissions before and
+after reading the verified replica. Keep these small aggregates inside Fleet.
+There is no HTTP route, warehouse export or recurring evaluation job.
+
+The denominator is the confirmed first full verification outcomes in the
+last 30 days, including decisions without forecasts. Unverified work has
+no label. Evaluate only the selected coder using the probabilities saved
+at assignment. Never reconstruct an earlier prediction from current history.
+Fleet's evidence window must end at the start of the assignment's UTC day.
+The private diagnostic records the scoring second (`scored_at`). Subtract
+the snapshot age from that time to check the receiver's minute alignment.
+The assignment writer can record a different second. Both times must fit
+the same two-minute validity limit and precede or match verification.
+Older records without scoring time and invalid windows count as abstentions
+for Fleet and the blend. They still contribute to the verified total.
+
+- For each predictor, divide `scored` by `verified` to measure coverage.
+  Report `abstained` separately. This includes missing, unsupported and
+  invalid forecasts. The local diagnostic abstains below ten observations.
+  Ranked and overlapping pools require support for every candidate.
+  With insufficient history, the selected coder can still have a valid
+  score if another candidate lacks support.
+  A local term inside the blend cannot substitute for that diagnostic.
+- Compare accuracy only on decisions with all three predictions. For each
+  paired forecast the Brier score averages the squared difference between
+  its probability and the outcome (failure 1, pass 0). Lower is better.
+  Compare the mean predicted probability with the paired failure rate.
+  No pairs means no accuracy estimate. No authorized replica means no report.
+- Review the overall result and the chronological breakdown by UTC
+  verification day. Boundary days can be partial. Replace old reports
+  after corrections or withdrawals. Do not sum overlapping reads.
+
+For a live exchange, hold the receiving kitchen's local history fixed and
+compare the peer and combined probabilities on subsequent eligible decisions.
+Confirm that the change follows a newly supported peer batch. A newer
+version alone can reflect a routine refresh. Measure time to UTC close,
+publication, adoption and the next decision separately. Repeat in reverse.
+Three sequential round trips need three qualifying days per source, in
+addition to a supported baseline for numeric comparisons. Keep an unrelated
+organization isolated throughout. These checks require separate authorization.
+
 ## Check the connection
 
 Run `curl -fsS http://127.0.0.1:8742/ready` on the Fleet host. Expect `ok` when the service is listening.

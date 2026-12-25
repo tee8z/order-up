@@ -124,7 +124,9 @@ fn queued_decision_reads_the_latest_replacement_and_preserves_candidate_order() 
         failures: 7,
     });
     cache.replace("org/project", &next, NOW, Instant::now());
-    let scores = pending.scores(NOW).unwrap();
+    let scores = pending.scores(NOW + 5).unwrap();
+    assert_eq!(scores["scored_at"], NOW + 5);
+    assert_eq!(scores["age_seconds"], 5);
     assert_eq!(scores["fleet_version"], 3);
     assert!(scores["scores"][0].is_null());
     assert_eq!(scores["scores"][1]["combined_probability"], 8.0 / 12.0);
