@@ -1304,6 +1304,105 @@ impl ControllerStore {
         Ok(())
     }
 
+    /// Close a `needs_you` run whose work shipped or was replaced elsewhere.
+    ///
+    /// Returns `false` without writing when the run left `needs_you`, moved to
+    /// another attempt, was cancelled since the caller read it, or its latest
+    /// question has an answer that may still be on its way to the worker. The run moves
+    /// to the `closed` history stage with a summary that names the evidence, so
+    /// it is not reported as an owner cancellation. Pending questions are
+    /// superseded and undelivered owner prompts are retired from chat delivery.
+    /// Worker tokens and sandbox receipts are revoked as for a cancel. Retained
+    /// candidates and work directories are left for normal cleanup.
+    pub async fn close_resolved_needs_you(
+        &self,
+        conn: &mut SqliteConnection,
+        run_id: &str,
+        attempt: i64,
+        resolution: &order_up_core::needs_you::NeedsYouResolution,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let stamp = format_utc_seconds(now);
+        let summary = resolution.summary();
+        // An answered latest question means delivery to the worker may be in
+        // flight; leave the run to the answer path.
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT r.summary FROM runs r
+             WHERE r.id = ? AND r.attempt = ? AND r.stage = 'needs_you' AND r.cancel = 0
+               AND COALESCE((SELECT q.status FROM run_questions q
+                             WHERE q.run_id = r.id AND q.attempt = r.attempt
+                             ORDER BY q.created DESC, q.rowid DESC LIMIT 1), '') <> 'answered'",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some(previous_summary) = previous else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE runs SET stage = ?, summary = ?, updated = ?
+             WHERE id = ? AND attempt = ? AND stage = 'needs_you' AND cancel = 0",
+        )
+        .bind(order_up_core::needs_you::NeedsYouResolution::STAGE)
+        .bind(&summary)
+        .bind(&stamp)
+        .bind(run_id)
+        .bind(attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let _ = crate::paseo_threads::supersede_pending_questions(conn, run_id, "superseded", now)
+            .await?;
+        // Keep the history, but do not deliver an obsolete owner prompt.
+        sqlx::query(
+            "UPDATE run_thread_events SET delivered_to_chat = 1
+             WHERE run_id = ? AND delivered_to_chat = 0
+               AND stage IN ('needs_you', 'interrupted', 'failed')",
+        )
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let mut payload = resolution.payload();
+        payload["previous_stage"] = json!("needs_you");
+        payload["previous_summary"] = json!(previous_summary);
+        crate::paseo_threads::append_run_thread_event(
+            conn,
+            &crate::paseo_threads::AppendRunThreadEventRequest {
+                run_id: run_id.to_owned(),
+                event_id: format!("run:{run_id}:att:{attempt}:{}", resolution.event_kind()),
+                attempt,
+                kind: resolution.event_kind().to_owned(),
+                stage: order_up_core::needs_you::NeedsYouResolution::STAGE.to_owned(),
+                summary,
+                payload_json: payload.to_string(),
+                record_in_history: false,
+            },
+            now,
+        )
+        .await?;
+        // A worker may still hold a session for this attempt. Revoke it the
+        // same way an owner cancel does, and queue its sessions for cleanup.
+        sqlx::query(
+            "INSERT OR IGNORE INTO pending_coder_cleanup (session, run_id, attempt, provider, model, agent_id)
+             SELECT session, run_id, attempt, provider, model, agent_id
+             FROM coding_sessions
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        crate::sandbox_receipts::cancel_run(conn, run_id)
+            .await
+            .map_err(db_err)?;
+        let _ = crate::controller_events::revoke_tokens_for_run(conn, run_id, None, &stamp).await?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn queue_retry(
         &self,

@@ -24,6 +24,7 @@ pub mod kinds;
 pub mod land_queue;
 pub mod lessons;
 pub mod model;
+pub mod needs_you;
 pub mod nightly;
 pub mod offers;
 pub mod order_desk;

@@ -502,6 +502,20 @@ impl OrderUpWriteDb {
         self.controller.request_cancel(conn, &run_id, now).await
     }
 
+    /// Close a `needs_you` run with evidence that its work shipped or was
+    /// replaced. Returns `false` when the run changed since it was read.
+    #[sole_writer::write(conn, now)]
+    pub async fn close_resolved_needs_you(
+        &self,
+        run_id: String,
+        attempt: i64,
+        resolution: order_up_core::needs_you::NeedsYouResolution,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .close_resolved_needs_you(conn, &run_id, attempt, &resolution, now)
+            .await
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn queue_retry(
         &self,

@@ -378,6 +378,26 @@ This opt-in command reads local agent logs. Review its output for sensitive deta
 To stop advisory scoring, set `ORDER_UP_DISABLE_CODER_SHADOW=1` and restart the controller.
 Remove the variable and restart to resume scoring. Coder selection stays the same in both modes.
 
+### Close waiting runs that no longer need the owner
+
+Every 10 minutes the controller checks up to 50 `needs_you` runs and resumes where the last check stopped.
+It closes an implementation run when a newer one for the same identifier and target has a result.
+A result means the newer run holds a verified candidate, is publishing, or delivered.
+A newer run that also waits on the owner, failed, or is still queued replaces nothing.
+It closes a run when its pull request is merged.
+A pull request closed without merge closes only a PR review run, because other runs can still republish.
+It closes a run when its tracker issue is `done` or `cancelled` and the issue changed after the run started.
+A missing or unreadable tracker timestamp leaves the run waiting.
+Any tracker edit updates that timestamp, so a later comment on a closed issue also counts.
+Feedback runs and PR review runs never replace other runs, and the tracker status never closes a feedback run.
+If the owner answered the latest question, the run stays waiting so the answer can reach the worker.
+Closed runs move to the `closed` history stage, not `cancelled`.
+The summary starts with `Closed automatically:` and names the evidence.
+Pending questions become `superseded`, worker tokens are revoked, and the Paseo worker is queued for cleanup.
+Retained candidates stay for normal cleanup.
+A failed lookup leaves the run waiting. Each check stops after 5 minutes.
+The check pauses while execution hold is on.
+
 ## Answer a worker question in a Paseo decision chat
 
 Use the worker's exact question after the `Paseo decision` marker or in a final `Question:` section after the evidence and recommendation.

@@ -411,6 +411,9 @@ struct TickState {
     next_dreams_check_unix: Option<i64>,
     next_interview_unix: Option<i64>,
     interview_task: Option<tokio::task::JoinHandle<()>>,
+    next_needs_you_sweep_unix: Option<i64>,
+    needs_you_sweep_task: Option<tokio::task::JoinHandle<()>>,
+    needs_you_sweep_cursor: Arc<std::sync::Mutex<Option<String>>>,
     next_quality_scorers_unix: Option<i64>,
     quality_scorers_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
     capacity_ledger: ReservationLedger,
@@ -898,6 +901,9 @@ impl Controller {
                 next_dreams_check_unix: None,
                 next_interview_unix: None,
                 interview_task: None,
+                next_needs_you_sweep_unix: None,
+                needs_you_sweep_task: None,
+                needs_you_sweep_cursor: Arc::default(),
                 next_quality_scorers_unix: None,
                 quality_scorers_task: None,
                 capacity_ledger: ReservationLedger::default(),
@@ -1166,6 +1172,19 @@ impl Controller {
             enforce_signing: self.deps.enforce_signing,
             worktree_hygiene: Arc::clone(&self.worktree_hygiene),
         }
+    }
+
+    /// Run one needs-you reconciliation sweep immediately. Test entry point.
+    #[doc(hidden)]
+    pub async fn reconcile_needs_you_now(&self) -> Result<crate::needs_you_reconcile::SweepReport> {
+        crate::needs_you_reconcile::sweep(
+            &self.deps.db,
+            self.deps.github.as_ref(),
+            self.deps.tracker.as_ref(),
+            crate::needs_you_reconcile::SWEEP_LIMIT,
+            None,
+        )
+        .await
     }
 
     #[doc(hidden)]
@@ -1482,6 +1501,11 @@ impl Controller {
         }
         let interview = self.lock_tick_state().interview_task.take();
         if let Some(handle) = interview {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let needs_you_sweep = self.lock_tick_state().needs_you_sweep_task.take();
+        if let Some(handle) = needs_you_sweep {
             handle.abort();
             let _ = handle.await;
         }
@@ -3047,6 +3071,67 @@ impl Controller {
                         .is_err()
                     {
                         tracing::warn!("exit interview sweep unavailable");
+                    }
+                }));
+            }
+        }
+
+        // 10i. Close needs-you runs whose work shipped or was replaced.
+        if !inline_steps {
+            let mut st = self.lock_tick_state();
+            let at = now.unix_timestamp();
+            if !self.is_shutting_down()
+                && st.next_needs_you_sweep_unix.is_none_or(|next| at >= next)
+                && st
+                    .needs_you_sweep_task
+                    .as_ref()
+                    .is_none_or(|task| task.is_finished())
+            {
+                st.next_needs_you_sweep_unix =
+                    Some(at.saturating_add(crate::needs_you_reconcile::SWEEP_INTERVAL_SECS));
+                let db = self.deps.db.clone();
+                let github = self.deps.github.clone();
+                let tracker = self.deps.tracker.clone();
+                let cursor = st.needs_you_sweep_cursor.clone();
+                st.needs_you_sweep_task = Some(tokio::spawn(async move {
+                    let held = db
+                        .setting_value("execution_hold")
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if held {
+                        return;
+                    }
+                    let after = cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let sweep = crate::needs_you_reconcile::sweep(
+                        &db,
+                        github.as_ref(),
+                        tracker.as_ref(),
+                        crate::needs_you_reconcile::SWEEP_LIMIT,
+                        after.as_deref(),
+                    );
+                    // A hung lookup must not block every later sweep.
+                    let budget = std::time::Duration::from_secs(
+                        crate::needs_you_reconcile::SWEEP_TIMEOUT_SECS,
+                    );
+                    match tokio::time::timeout(budget, sweep)
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow!("needs_you sweep timed out")))
+                    {
+                        Ok(report) => {
+                            if report.closed > 0 || report.lookup_errors > 0 {
+                                tracing::info!(
+                                    inspected = report.inspected,
+                                    closed = report.closed,
+                                    lookup_errors = report.lookup_errors,
+                                    "needs_you sweep finished"
+                                );
+                            }
+                            *cursor.lock().unwrap_or_else(|e| e.into_inner()) = report.next_after;
+                        }
+                        Err(err) => tracing::warn!(error = %err, "needs_you sweep unavailable"),
                     }
                 }));
             }
