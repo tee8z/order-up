@@ -2171,6 +2171,91 @@ async fn turn_usage_fails_closed_and_rolls_back_conflicting_batches() {
 }
 
 #[tokio::test]
+async fn reported_agent_is_recorded_without_changing_the_assigned_model() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("runs.sqlite3");
+    let (app, db, writer) = open_app(&path, tmp.path()).await;
+    let mut batch = direct_usage(&fetch_kitchen_id(&app).await);
+    batch["events"][0]["payload"] =
+        json!({"kind":"reported_agent", "adapter":"claude", "model":"vendor/model-1[1m]"});
+    let token = usage_token(&app, 1).await;
+    let post = |value: &Value| {
+        post_bearer_json("order-up.lab.example", "/api/v1/job-events", &token, value)
+    };
+    assert_eq!(send(&app, post(&batch)).await.0, StatusCode::FORBIDDEN);
+    seed_remote_assignment(&path, 1, USAGE_SESSION).await;
+    for (key, bad) in [
+        ("session", json!("44000000-0000-4000-8000-000000000001")),
+        ("project", json!("other")),
+    ] {
+        let mut altered = batch.clone();
+        altered["events"][0]["scope"][key] = bad;
+        let (status, ack) = send(&app, post(&altered)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key} {ack}");
+    }
+    for (key, bad) in [
+        ("adapter", json!("paseo-buzz")),
+        ("adapter", json!("Claude Code")),
+        ("adapter", json!("")),
+        ("model", json!("buzz")),
+        ("model", json!("two words")),
+        ("model", json!("m".repeat(257))),
+        ("model", Value::Null),
+        ("provider", json!("spoof")),
+        ("session", json!(USAGE_SESSION)),
+    ] {
+        let mut altered = batch.clone();
+        altered["events"][0]["payload"][key] = bad;
+        let (status, ack) = send(&app, post(&altered)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{key} {ack}");
+    }
+
+    let read = || {
+        sqlx::query_as::<_, (String, i64, String, String, String)>(
+            "SELECT run_id, attempt, session, adapter, model FROM reported_coding_agents
+             ORDER BY first_reported_ns, model",
+        )
+        .fetch_all(db.readers())
+    };
+    let row = |model: &str| {
+        (
+            "run-usage".to_owned(),
+            1,
+            USAGE_SESSION.to_owned(),
+            "claude".to_owned(),
+            model.to_owned(),
+        )
+    };
+    // A replayed sequence and a repeated report both keep one row.
+    for (seq, field) in [(0, "accepted"), (0, "deduplicated"), (1, "accepted")] {
+        batch["events"][0]["seq"] = json!(seq);
+        let (status, ack) = send(&app, post(&batch)).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert_eq!(ack[field], 1, "{ack}");
+        assert_eq!(ack["acked_seqs"], json!([seq]));
+    }
+    assert_eq!(read().await.unwrap(), [row("vendor/model-1[1m]")]);
+
+    // A change during the attempt stays visible as a second row.
+    batch["events"][0]["seq"] = json!(2);
+    batch["events"][0]["payload"]["model"] = json!("vendor/model-2");
+    assert_eq!(send(&app, post(&batch)).await.0, StatusCode::OK);
+    assert_eq!(read().await.unwrap().len(), 2);
+
+    let assigned: (String, String) = sqlx::query_as("SELECT provider, model FROM coding_sessions")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(assigned, ("provider-a".into(), "model-a".into()));
+    let usage: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_usage")
+        .fetch_one(db.readers())
+        .await
+        .unwrap();
+    assert_eq!(usage, 0);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
 async fn oversized_usage_does_not_break_session_or_fleet_totals() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("runs.sqlite3");
