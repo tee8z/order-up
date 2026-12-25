@@ -29,6 +29,7 @@ pub mod land_queue;
 pub mod loop_guard;
 pub mod metrics_export;
 pub mod monitoring;
+pub mod needs_you_reconcile;
 pub mod nightly;
 mod observed_ci;
 pub mod outbox;

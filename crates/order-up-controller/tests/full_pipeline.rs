@@ -418,8 +418,13 @@ impl Tracker for MockTracker {
         Ok(issue)
     }
 
-    async fn resolve(&self, _identifier: &str) -> AdapterResult<Value> {
-        Ok(json!({}))
+    async fn resolve(&self, identifier: &str) -> AdapterResult<Value> {
+        let issues = self.issues.lock().unwrap();
+        Ok(issues
+            .values()
+            .find(|issue| issue.identifier == identifier)
+            .map(|issue| json!({"id": issue.id, "identifier": issue.identifier}))
+            .unwrap_or_else(|| json!({})))
     }
 
     async fn link(&self, _identifier: &str, _other: &str) -> AdapterResult<Value> {
@@ -18223,6 +18228,8 @@ async fn named_acceptance_test_witnesses_flow_through_verifier_and_fail_closed()
 
 #[path = "full_pipeline/buzz_intake.rs"]
 mod buzz_intake;
+#[path = "full_pipeline/needs_you_reconcile.rs"]
+mod needs_you_reconcile;
 
 const MIXED_POLICY: &str = r#"
 [providers.codex]
