@@ -217,6 +217,9 @@ pub enum PolicyReviewScope {
     #[default]
     Policy,
     DoctestCi,
+    /// In-place edits to the cook provider registry or launcher Nix, with an
+    /// optional edit to `tests/order-up-provider-registry-vm.nix`.
+    CookNix,
 }
 
 impl PolicyReviewScope {

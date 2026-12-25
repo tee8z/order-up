@@ -46,6 +46,7 @@ use crate::projects::{
 use crate::tasks;
 
 mod local_artifacts;
+mod reviewed_cook_nix;
 mod reviewed_doctests;
 
 pub const DEFAULT_INPUT: &str = "/var/lib/paseo-kitchen/inputs";
@@ -1691,6 +1692,7 @@ fn checked_policy_revision<'a>(
     match review.scope {
         PolicyReviewScope::Policy => check_reviewed_diff(entries)?,
         PolicyReviewScope::DoctestCi => reviewed_doctests::check_diff(entries)?,
+        PolicyReviewScope::CookNix => reviewed_cook_nix::check_diff(entries)?,
     }
     Ok(if revision == Some(head) { head } else { base })
 }
