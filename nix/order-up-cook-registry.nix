@@ -25,7 +25,13 @@ let
     if spec.adapter == "codex" then base // {
       extends = "codex";
       command = [ "/run/current-system/sw/bin/order-up-cook-${name}" ];
-      options = { web_search = "disabled"; };
+      # Cook sessions are unattended, so an approval prompt stalls the run.
+      # "never" keeps the sandbox from the requested mode: a command that the
+      # sandbox blocks fails and returns to the agent.
+      options = {
+        web_search = "disabled";
+        approval_policy = "never";
+      };
     }
     else if spec.adapter == "claude" then base // {
       extends = "claude";
