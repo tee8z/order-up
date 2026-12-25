@@ -318,6 +318,112 @@ argv = ["test", "-f", "candidate.txt"]
 }
 
 #[tokio::test]
+async fn sandbox_runs_one_candidate_stage_for_each_claim() {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    let registry = data.join("projects.toml");
+    let repo = dir.path().join("mirror");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let stage = |id: &str, trigger: &str, command: &str, path: &str| {
+        format!(
+            "[stages.{id}]\nname = \"{id}\"\ntrigger = [\"{trigger}\"]\n\
+             argv = [\"sh\", \"-c\", \"{command}\"]\npaths = [\"{path}\"]\n\
+             sandbox_template = \"ci-demo\"\n"
+        )
+    };
+    let manifest = [
+        "version = 2\n".to_owned(),
+        stage("fmt", "quick", "echo FMT_OK", "src/**"),
+        stage("lint", "quick", "echo LINT_OK", "src/**"),
+        stage("web-lint", "quick", "echo WEB_OK", "web/**"),
+        stage("unit", "verification", "echo UNIT_OK", "src/**"),
+        stage("deps", "verification", "echo DEPS_BAD; exit 1", "src/**"),
+        stage("web-unit", "verification", "echo WEB_OK", "web/**"),
+        stage("nightly", "scheduled", "echo NIGHTLY_OK", "src/**"),
+    ]
+    .concat();
+    std::fs::write(repo.join(".order-up.toml"), manifest).unwrap();
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/a.txt"), "old").unwrap();
+    let base = commit(&repo, "base policy");
+    std::fs::write(repo.join("src/a.txt"), "new").unwrap();
+    let head = commit(&repo, "candidate");
+    let policy = plan_from_repo(&TokioCommandRunner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+    let profile_hash = digest(&target("demo", &registry).unwrap());
+    let result = dir.path().join("termination-log");
+    // Build the claim as the controller does for each stage.
+    let run = |phase: &str, stage: &str, expected: &[&str], base: &str| {
+        let request = serde_json::from_value(json!({
+            "run_id":Uuid::new_v4().to_string(),"attempt":1,"target_id":"demo","phase":phase,
+            "profile_hash":profile_hash,"stage_hash":policy.hash,"base":base,"head":head,
+            "manifest":".order-up.toml","expected_stages":expected,"stage":stage,
+            "sandbox_template":"ci-demo","repository":"example/demo",
+        }))
+        .unwrap();
+        let task = order_up_adapters::verifier::SandboxTask::new(&request).unwrap();
+        let _ = std::fs::remove_file(&result);
+        let output = Command::new(bin())
+            .arg("sandbox")
+            .arg(&result)
+            .env("ORDER_UP_DATA_DIR", &data)
+            .env("ORDER_UP_VERIFY", serde_json::to_string(&task).unwrap())
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.{}.insteadOf", repo.display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", "https://github.com/example/demo.git")
+            .output()
+            .unwrap();
+        let log = [output.stdout, output.stderr].concat();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8_lossy(&log).into_owned(),
+            std::fs::read(&result)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok()),
+        )
+    };
+
+    for (phase, stage, marker, others) in [
+        ("quick", "fmt", "FMT_OK", ["LINT_OK", "UNIT_OK"]),
+        ("quick", "lint", "LINT_OK", ["FMT_OK", "UNIT_OK"]),
+        ("verification", "unit", "UNIT_OK", ["DEPS_BAD", "FMT_OK"]),
+    ] {
+        let (code, log, receipt) = run(phase, stage, &[stage], &base);
+        assert_eq!(code, 0, "{phase}/{stage}: {log}");
+        assert!(log.contains(marker), "{log}");
+        assert!(others.iter().all(|other| !log.contains(other)), "{log}");
+        let control = &receipt.unwrap()["control"];
+        assert_eq!(control["passed"], true);
+        assert_eq!(control["phase"], phase);
+        assert_eq!(control["head"], head);
+    }
+
+    let (code, log, receipt) = run("verification", "deps", &["deps"], &base);
+    assert_eq!(code, STAGE_FAILED, "{log}");
+    assert_eq!(receipt.unwrap()["control"]["failed_stage"], "deps");
+
+    // Refuse a stage that the phase would skip, a stage from another phase, a
+    // different expectation, and a candidate stage on the branch head.
+    for (phase, stage, expected, base) in [
+        ("quick", "web-lint", &["web-lint"][..], &base),
+        ("quick", "unit", &["unit"], &base),
+        ("quick", "fmt", &["fmt", "lint"], &base),
+        ("verification", "web-unit", &["web-unit"], &base),
+        ("verification", "fmt", &["fmt"], &base),
+        ("verification", "unit", &["unit"], &head),
+    ] {
+        let (code, log, _) = run(phase, stage, expected, base);
+        assert!(code != 0 && code != STAGE_FAILED, "{phase}/{stage}: {log}");
+        assert!(!log.contains("_OK"), "{phase}/{stage}: {log}");
+    }
+}
+
+#[tokio::test]
 async fn verify_passes_fails_and_blocks_protected_paths() {
     let tmp = TempDir::new().unwrap();
     let inputs = tmp.path().join("inputs");
@@ -2506,6 +2612,16 @@ fn main() {
         !stderr.contains("DEAD_DEPENDENCY_ITEM orch-domain pub method Store::active_cost"),
         "still-called active_cost must not be flagged: {stderr}"
     );
+
+    // The first stage of a run with one sandbox for each stage owns the same check.
+    let mut stage_req = req.clone();
+    stage_req["stage"] = json!("gate");
+    let stage_workspace = tmp.path().join("stage-checks");
+    std::fs::create_dir_all(&stage_workspace).unwrap();
+    let (code, stdout, stderr) = run_check_json(&inputs, &stage_workspace, &data, &stage_req);
+    assert_eq!(code, STAGE_FAILED, "{stderr}");
+    let record: Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(record["failed_stage"], "dead-dependency-items");
 
     // 2. Scheduled full sweep fails when `dead_dependency_items_scheduled = "fail"` and dead item exists.
     let sched_run_id = Uuid::new_v4().hyphenated().to_string();
