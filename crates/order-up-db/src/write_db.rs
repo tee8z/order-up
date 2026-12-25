@@ -1352,6 +1352,34 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn record_coder_friction(
+        &self,
+        items: Vec<crate::coder_friction::RecordCoderFrictionRequest>,
+    ) -> std::result::Result<usize, OrderWriteError> {
+        crate::coder_friction::record_complaints(conn, &items, now)
+            .await
+            .map_err(OrderWriteError::Domain)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_coder_friction_consolidated(
+        &self,
+        target_id: String,
+        fingerprint: String,
+        linked_issue_or_run: String,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        crate::coder_friction::mark_consolidated(
+            conn,
+            &target_id,
+            &fingerprint,
+            &linked_issue_or_run,
+            now,
+        )
+        .await
+        .map_err(OrderWriteError::Domain)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn record_phase_telemetry(
         &self,
         entries: Vec<RecordPhaseTelemetryRequest>,

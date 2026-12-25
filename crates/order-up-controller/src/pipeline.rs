@@ -27,10 +27,10 @@ use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
-    coder_assumptions, evaluate_verdict_for_review, extract_attempt_events, ordered_review_schema,
-    provider_limit_notice, summarize_agent_logs, verdict_schema_for_review, CoderResumeTarget,
-    FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
-    ProviderFailure, ReviewFinding,
+    coder_assumptions, coder_friction, evaluate_verdict_for_review, extract_attempt_events,
+    ordered_review_schema, provider_limit_notice, summarize_agent_logs, verdict_schema_for_review,
+    CoderResumeTarget, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession,
+    Paseo, ProviderFailure, ReviewFinding, FRICTION_FIELDS,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -1920,10 +1920,51 @@ impl PipelineContext {
         let Ok(logs) = self.paseo.agent_logs(agent_id, tail).await else {
             return;
         };
+        let friction_complaints = if force {
+            coder_friction(&logs, agent_id)
+        } else {
+            Vec::new()
+        };
         // Shared threads also include dispatch, operator and reviewer messages.
         let mut items = logs.items;
         items.retain(|item| item.get("from_assigned_agent") != Some(&Value::Bool(false)));
         let normalized = extract_attempt_events(&items);
+        let had_tool_errors = normalized
+            .iter()
+            .any(|e| e.status.as_deref() == Some("error"));
+        if !friction_complaints.is_empty() {
+            let registry = self.config.load_registry();
+            let areas = registry.targets.get(&run.target_id).map(|p| &p.areas);
+            let friction_reqs: Vec<order_up_db::RecordCoderFrictionRequest> = friction_complaints
+                .into_iter()
+                .map(|c| {
+                    let area = c.path.as_deref().and_then(|p| {
+                        areas.and_then(|cfg| crate::area_brief::lesson_scope_for_file(p, cfg).1)
+                    });
+                    order_up_db::RecordCoderFrictionRequest {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        target_id: run.target_id.clone(),
+                        area,
+                        kind: c.kind,
+                        summary: c.summary,
+                        repro: c.repro,
+                        cost: c.cost,
+                        path: c.path,
+                        run_outcome: Some(run.stage.clone()),
+                        had_tool_errors,
+                    }
+                })
+                .collect();
+            if let Err(err) = self.db.record_coder_friction(friction_reqs).await {
+                tracing::warn!(
+                    run_id = %run.id,
+                    attempt = run.attempt,
+                    %err,
+                    "failed to persist coder friction complaints"
+                );
+            }
+        }
         if normalized.is_empty() {
             return;
         }
@@ -4198,6 +4239,13 @@ impl PipelineContext {
              `order-up-assumptions` block before any result block. Omit it if empty. ",
         );
         prompt.push_str(ASSUMPTION_FIELDS);
+        prompt.push_str(
+            "\n\nIf repo or tooling friction slowed you down (flaky tests, broken scripts, stale \
+             docs, missing sandbox tools), report up to 2 worst complaints in a fenced \
+             `order-up-friction` JSON array before any result block. Do not fix them in this task; \
+             omit the block if smooth. ",
+        );
+        prompt.push_str(FRICTION_FIELDS);
         if !self.buzz_execution_allowed(run).await? {
             bail!("Buzz dispatch unavailable");
         }

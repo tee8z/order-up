@@ -1784,21 +1784,127 @@ pub struct AgentLogs {
 }
 
 const DISCLOSURE_FENCE: &str = "```order-up-assumptions";
+const FRICTION_FENCE: &str = "```order-up-friction";
 
-fn coder_event_summary(text: &str) -> String {
-    if text.contains(DISCLOSURE_FENCE) {
-        // Don't copy the raw advisory payload into the general event stream.
-        "Coder response with assumption disclosures".to_owned()
-    } else {
-        clip_event_text(text, 2048)
-    }
+/// Maximum friction complaints accepted per coding attempt ("pick the worst two").
+pub const MAX_CODER_FRICTION_ITEMS: usize = 2;
+
+/// Concise prompt guidance describing the optional `order-up-friction` block.
+pub const FRICTION_FIELDS: &str = "Fields per item: `kind` (`flaky_test`|`broken_script`|`stale_docs`|`sandbox_tool`|`slow_build`|`unclear_spec`|`other`), `summary` (<=240 chars, what happened), `repro` (<=400 chars, how to reproduce), `cost` (<=160 chars, what it cost you), optional repo-relative `path`.";
+
+/// One bounded, untrusted repo/tooling friction complaint reported by a coder at attempt end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoderFrictionComplaint {
+    pub kind: String,
+    pub summary: String,
+    pub repro: String,
+    pub cost: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
-/// Read only the named block in the assigned coder's final reply. A generic
-/// JSON block could be example code, a tool result, or a remote candidate.
-pub fn coder_assumptions(logs: &AgentLogs, expected: Uuid) -> Vec<Assumption> {
-    if logs.agent_id.as_deref() != Some(expected.to_string().as_str()) {
+fn is_valid_friction_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "flaky_test"
+            | "broken_script"
+            | "stale_docs"
+            | "sandbox_tool"
+            | "slow_build"
+            | "unclear_spec"
+            | "other"
+    )
+}
+
+fn sanitize_friction_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.len() > 240
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(['\r', '\n'])
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_coder_friction(raw: &Value) -> Vec<CoderFrictionComplaint> {
+    let Some(items) = raw.as_array() else {
         return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if out.len() >= MAX_CODER_FRICTION_ITEMS {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(kind) = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| is_valid_friction_kind(k))
+        else {
+            continue;
+        };
+        let summary = obj
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(|s| order_up_core::land_queue::scrub_secrets(&clip_chars(s, 240)))
+            .unwrap_or_default();
+        let repro = obj
+            .get("repro")
+            .and_then(Value::as_str)
+            .map(|s| order_up_core::land_queue::scrub_secrets(&clip_chars(s, 400)))
+            .unwrap_or_default();
+        let cost = obj
+            .get("cost")
+            .and_then(Value::as_str)
+            .map(|s| order_up_core::land_queue::scrub_secrets(&clip_chars(s, 160)))
+            .unwrap_or_default();
+        if summary.is_empty() || repro.is_empty() || cost.is_empty() {
+            continue;
+        }
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(sanitize_friction_path);
+        out.push(CoderFrictionComplaint {
+            kind: kind.to_owned(),
+            summary,
+            repro,
+            cost,
+            path,
+        });
+    }
+    out
+}
+
+fn extract_fenced_json_block(text: &str, fence: &str) -> Option<Value> {
+    let mut lines = text.lines();
+    if !lines.any(|line| line.trim() == fence) {
+        return None;
+    }
+    let mut body = String::new();
+    for line in lines {
+        if line.trim() == "```" {
+            return serde_json::from_str(&body).ok();
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    None
+}
+
+fn final_assigned_coder_reply(logs: &AgentLogs, expected: Uuid) -> Option<&str> {
+    if logs.agent_id.as_deref() != Some(expected.to_string().as_str()) {
+        return None;
     }
     let mut response = None;
     for item in &logs.items {
@@ -1811,24 +1917,39 @@ pub fn coder_assumptions(logs: &AgentLogs, expected: Uuid) -> Vec<Assumption> {
             _ => {}
         }
     }
-    let Some(text) = response.filter(|s| s.len() <= MAX_VERDICT_BYTES) else {
+    response.filter(|s| s.len() <= MAX_VERDICT_BYTES)
+}
+
+fn coder_event_summary(text: &str) -> String {
+    if text.contains(DISCLOSURE_FENCE) || text.contains(FRICTION_FENCE) {
+        // Don't copy raw advisory payloads into the general event stream.
+        "Coder response with structured disclosures".to_owned()
+    } else {
+        clip_event_text(text, 2048)
+    }
+}
+
+/// Read only the named block in the assigned coder's final reply. A generic
+/// JSON block could be example code, a tool result, or a remote candidate.
+pub fn coder_assumptions(logs: &AgentLogs, expected: Uuid) -> Vec<Assumption> {
+    let Some(text) = final_assigned_coder_reply(logs, expected) else {
         return Vec::new();
     };
-    let mut lines = text.lines();
-    if !lines.any(|line| line.trim() == DISCLOSURE_FENCE) {
+    extract_fenced_json_block(text, DISCLOSURE_FENCE)
+        .map(|items| parse_assumptions(&items))
+        .unwrap_or_default()
+}
+
+/// Read up to [`MAX_CODER_FRICTION_ITEMS`] bounded friction complaints from the assigned
+/// coder's final reply (`order-up-friction` fenced JSON array). Malformed, oversized, or
+/// untrusted-sender blocks return an empty vector and never fail the run.
+pub fn coder_friction(logs: &AgentLogs, expected: Uuid) -> Vec<CoderFrictionComplaint> {
+    let Some(text) = final_assigned_coder_reply(logs, expected) else {
         return Vec::new();
-    }
-    let mut body = String::new();
-    for line in lines {
-        if line.trim() == "```" {
-            return serde_json::from_str(&body)
-                .map(|items| parse_assumptions(&items))
-                .unwrap_or_default();
-        }
-        body.push_str(line);
-        body.push('\n');
-    }
-    Vec::new()
+    };
+    extract_fenced_json_block(text, FRICTION_FENCE)
+        .map(|items| parse_coder_friction(&items))
+        .unwrap_or_default()
 }
 
 /// Target context for resuming an ended remote Buzz Sandbox session in-place
@@ -3949,6 +4070,70 @@ mod remote_paseo_tests {
         assert!(coder_assumptions(&logs, id).is_empty());
         logs.items[0]["from_assigned_agent"] = json!(true);
         assert_eq!(coder_assumptions(&logs, id).len(), 1);
+    }
+
+    #[test]
+    fn coder_friction_reads_sender_bound_block_caps_at_two_and_ignores_malformed() {
+        let id = Uuid::new_v4();
+        let c1 = json!({
+            "kind": "broken_script",
+            "summary": "bootstrap fails without curl",
+            "repro": "bash scripts/bootstrap.sh",
+            "cost": "1 attempt",
+            "path": "./scripts/bootstrap.sh"
+        });
+        let c2 = json!({
+            "kind": "stale_docs",
+            "summary": "README lists wrong port",
+            "repro": "check README.md",
+            "cost": "2 min",
+            "path": "../escape.txt"
+        });
+        let c3 = json!({
+            "kind": "flaky_test",
+            "summary": "third complaint should be capped",
+            "repro": "cargo test",
+            "cost": "1 retry"
+        });
+        let bad = json!({
+            "kind": "invented_kind",
+            "summary": "should be dropped",
+            "repro": "x",
+            "cost": "y"
+        });
+        let text = format!(
+            "Done.\n```order-up-assumptions\n[]\n```\n```order-up-friction\n{}\n```\n```order-up-result\n{{}}\n```",
+            json!([bad, c1, c2, c3])
+        );
+        let logs = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![json!({"type": "assistant_message", "text": text})],
+        };
+        let parsed = coder_friction(&logs, id);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].kind, "broken_script");
+        assert_eq!(parsed[0].path.as_deref(), Some("scripts/bootstrap.sh"));
+        assert_eq!(parsed[1].kind, "stale_docs");
+        assert_eq!(parsed[1].path, None, "traversal path must be dropped");
+
+        // Wrong sender or generic JSON block returns empty.
+        assert!(coder_friction(&logs, Uuid::new_v4()).is_empty());
+        let generic = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![
+                json!({"type": "assistant_message", "text": format!("```json\n[{c1}]\n```")}),
+            ],
+        };
+        assert!(coder_friction(&generic, id).is_empty());
+
+        // Malformed JSON never panics or errors.
+        let malformed = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![
+                json!({"type": "assistant_message", "text": "```order-up-friction\n{not json\n```"}),
+            ],
+        };
+        assert!(coder_friction(&malformed, id).is_empty());
     }
 
     #[test]
