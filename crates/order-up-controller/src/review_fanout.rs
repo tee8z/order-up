@@ -564,6 +564,7 @@ mod tests {
             decisions_honored: None,
             assumptions: Vec::new(),
             browser_criteria: None,
+            review_checks: None,
             efficiency: None,
         }
     }

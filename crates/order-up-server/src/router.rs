@@ -206,6 +206,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/lessons", get(api::lessons))
         .route("/api/v1/lessons", get(api::lessons))
+        .route("/api/review-checks", get(api::review_checks))
+        .route("/api/v1/review-checks", get(api::review_checks))
         .route("/api/usage", get(api::usage))
         .route("/api/v1/usage", get(api::usage))
         .route(

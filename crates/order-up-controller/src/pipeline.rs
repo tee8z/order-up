@@ -27,10 +27,10 @@ use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
-    coder_assumptions, evaluate_verdict_with_decisions, extract_attempt_events,
-    ordered_review_schema, provider_limit_notice, summarize_agent_logs,
-    verdict_schema_with_decisions, CoderResumeTarget, FindSessionQuery, LaunchCoderRequest,
-    LaunchReviewRequest, ObservedSession, Paseo, ProviderFailure, ReviewFinding,
+    coder_assumptions, evaluate_verdict_for_review, extract_attempt_events, ordered_review_schema,
+    provider_limit_notice, summarize_agent_logs, verdict_schema_for_review, CoderResumeTarget,
+    FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
+    ProviderFailure, ReviewFinding,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -325,11 +325,29 @@ impl ReviewUnitTracker<'_> {
     }
 }
 
+fn format_triggered_review_checks_section(
+    checks: &[order_up_policy::stages::ReviewCheck],
+) -> String {
+    if checks.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\n## Triggered review checks (base-branch policy)\n\
+         The frozen base-branch `.order-up.toml` triggered these incident checks for the changed files.\n\
+         Evaluate every check against the diff and record `{\"result\": \"pass\" | \"fail\" | \"na\", \"proof\": \"<brief evidence>\"}` under `review_checks.<id>`:\n",
+    );
+    for c in checks {
+        out.push_str(&format!("- `[{}]` {} (why: {})\n", c.id, c.check, c.why));
+    }
+    out
+}
+
 async fn run_primary_review_unit(
     tracker: &ReviewUnitTracker<'_>,
     request: LaunchReviewRequest,
     repo_buf: PathBuf,
     head_owned: String,
+    expected_review_checks: &[String],
     has_owner_decisions: bool,
 ) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
     let Some(launch_res) = tracker
@@ -354,6 +372,7 @@ async fn run_primary_review_unit(
                 head: head_owned,
                 prompt: request.prompt.clone(),
                 browser_criteria: Vec::new(),
+                review_checks: expected_review_checks.to_vec(),
                 expected_agent_id: None,
             };
             let Some(recovered_res) = tracker
@@ -381,7 +400,12 @@ async fn run_primary_review_unit(
             }
         }
     };
-    match evaluate_verdict_with_decisions(&raw_verdict, &[], has_owner_decisions) {
+    match evaluate_verdict_for_review(
+        &raw_verdict,
+        &[],
+        Some(expected_review_checks),
+        has_owner_decisions,
+    ) {
         Ok((parsed, decision)) => {
             let Some(review_agent_id) = tracker
                 .run_cancellable(async {
@@ -430,6 +454,7 @@ async fn run_second_review_unit(
     request: LaunchReviewRequest,
     actor: AgentActor,
     level: crate::config::ReviewIndependence,
+    expected_review_checks: &[String],
     has_owner_decisions: bool,
 ) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
     let Some(launch_res) = tracker
@@ -452,7 +477,12 @@ async fn run_second_review_unit(
             )));
         }
     };
-    let (other, outcome) = match evaluate_verdict_with_decisions(&raw, &[], has_owner_decisions) {
+    let (other, outcome) = match evaluate_verdict_for_review(
+        &raw,
+        &[],
+        Some(expected_review_checks),
+        has_owner_decisions,
+    ) {
         Ok(pair) => pair,
         Err(err) => {
             if tracker.sibling_cancel.is_cancelled() {
@@ -8063,11 +8093,65 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let review_session = plan.review_session;
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
         let owner_decisions_note = format_owner_decisions_section(&plan.owner_decisions, true);
+
+        // Read base-branch `[[review_checks]]` from the frozen base commit so a candidate
+        // can never weaken or delete its own review checklist.
+        let fallback_manifest = plan
+            .target
+            .as_ref()
+            .and_then(|p| self.config.resolve_target_manifest(p));
+        let fallback_ref = fallback_manifest
+            .as_ref()
+            .map(|(l, p)| (l.as_str(), p.as_path()));
+        let base_review_checks = match plan_from_repo_with_fallback(
+            self.runner.as_ref(),
+            repo,
+            base,
+            self.config.types_dir.as_deref(),
+            fallback_ref,
+        )
+        .await
+        {
+            Ok(plan) => plan.review_checks,
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %run.id,
+                    target_id = %run.target_id,
+                    base,
+                    %err,
+                    "failed to read base-branch manifest for review_checks; continuing without diff-triggered review checks"
+                );
+                Vec::new()
+            }
+        };
+        let mut diff_changed_paths: Option<Vec<String>> = None;
+        let triggered_review_checks = if !base_review_checks.is_empty() {
+            let changed_paths = self
+                .git
+                .diff_name_only(repo, base, head)
+                .await
+                .unwrap_or_default();
+            let matched = order_up_policy::stages::matching_review_checks(
+                &base_review_checks,
+                &changed_paths,
+            );
+            diff_changed_paths = Some(changed_paths);
+            matched
+        } else {
+            Vec::new()
+        };
+        let triggered_check_ids: Arc<[String]> = triggered_review_checks
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let review_checks_note = format_triggered_review_checks_section(&triggered_review_checks);
+
         let schema_path = repo.join(".git").join("order-up-review-schema.json");
         tokio::fs::write(
             &schema_path,
-            serde_json::to_vec(&ordered_review_schema(&verdict_schema_with_decisions(
+            serde_json::to_vec(&ordered_review_schema(&verdict_schema_for_review(
                 &[],
+                &triggered_check_ids,
                 has_owner_decisions,
             )))?,
         )
@@ -8149,6 +8233,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         );
         // Keep the review independent. Never feed coder disclosures back as instructions.
         prompt.push_str(&owner_decisions_note);
+        prompt.push_str(&review_checks_note);
         prompt.push_str(
             "\n\nIndependently identify assumptions in the diff, including undisclosed choices. \
              Report them in the optional `assumptions` array. Report defects in findings as usual. ",
@@ -8285,13 +8370,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
 
         let specialist_started_stamp = format_utc_seconds(self.db.now());
-        let mut diff_changed_paths: Option<Vec<String>> = None;
         if self.config.review_fanout.enabled {
-            let changed_paths = self
-                .git
-                .diff_name_only(repo, base, head)
-                .await
-                .unwrap_or_default();
+            let changed_paths = match diff_changed_paths.take() {
+                Some(paths) => paths,
+                None => self
+                    .git
+                    .diff_name_only(repo, base, head)
+                    .await
+                    .unwrap_or_default(),
+            };
             let fanout = &self.config.review_fanout;
             let assignments = select_review_specialists(run, &changed_paths, fanout);
             if !assignments.is_empty() {
@@ -8432,6 +8519,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let attempt = run.attempt;
                 let ws_id = workspace_for(&unit.key);
                 let session_states = Arc::clone(&session_states);
+                let expected_checks = Arc::clone(&triggered_check_ids);
                 async move {
                     let session_state = &session_states[unit.index];
                     match unit.input {
@@ -8463,6 +8551,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 request,
                                 repo_buf,
                                 head_owned,
+                                &expected_checks,
                                 has_owner_decisions,
                             )
                             .await
@@ -8495,6 +8584,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 request,
                                 actor,
                                 level,
+                                &expected_checks,
                                 has_owner_decisions,
                             )
                             .await
@@ -8786,6 +8876,25 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             if second_res.parsed.decisions_honored == Some(false) {
                                 parsed.decisions_honored = Some(false);
                             }
+                            if let Some(second_checks) = second_res.parsed.review_checks {
+                                let rank = |r: &str| -> u8 {
+                                    match r {
+                                        "fail" => 3,
+                                        "pass" => 2,
+                                        _ => 1,
+                                    }
+                                };
+                                let merged =
+                                    parsed.review_checks.get_or_insert_with(Default::default);
+                                for (id, outcome) in second_checks {
+                                    let replace = merged.get(&id).is_none_or(|cur| {
+                                        rank(&outcome.result) > rank(&cur.result)
+                                    });
+                                    if replace {
+                                        merged.insert(id, outcome);
+                                    }
+                                }
+                            }
                         }
                         Err(err) => {
                             if !fanout_outcome.promoted_early {
@@ -8887,6 +8996,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 decisions_honored: None,
                                 assumptions: Vec::new(),
                                 browser_criteria: None,
+                                review_checks: None,
                                 efficiency: None,
                             },
                             primary_decision.to_owned(),
@@ -8913,6 +9023,33 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 (parsed, decision, primary, second_record, synthesis_report)
             }
         };
+
+        if !base_review_checks.is_empty() {
+            let triggered_set: std::collections::BTreeSet<&str> =
+                triggered_check_ids.iter().map(String::as_str).collect();
+            let hits: Vec<order_up_db::RecordReviewCheckHit> = base_review_checks
+                .iter()
+                .map(|c| {
+                    let triggered = triggered_set.contains(c.id.as_str());
+                    let failed = triggered
+                        && parsed
+                            .review_checks
+                            .as_ref()
+                            .and_then(|m| m.get(&c.id))
+                            .is_some_and(|v| v.result == "fail");
+                    order_up_db::RecordReviewCheckHit {
+                        check_id: c.id.clone(),
+                        why: c.why.clone(),
+                        triggered,
+                        failed,
+                    }
+                })
+                .collect();
+            let _ = self
+                .db
+                .record_review_check_hits(run.target_id.clone(), hits)
+                .await;
+        }
 
         // Best-effort capture of the primary reviewer session's own token usage & churn
         // when primary completed normally (its `run_worker_sessions` terminal status was
@@ -11765,6 +11902,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             decisions_honored: None,
             assumptions: Vec::new(),
             browser_criteria: None,
+            review_checks: None,
             efficiency: None,
         };
         let actor = AgentActor {

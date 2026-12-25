@@ -33,6 +33,7 @@ pub mod history;
 pub mod migrations;
 pub mod paseo_threads;
 mod replacements;
+pub mod review_checks;
 pub mod review_escapes;
 pub mod run_shares;
 pub mod sandbox_receipts;
@@ -89,6 +90,10 @@ pub use paseo_threads::{
     CreatePaseoBindingRequest, CreateRunQuestionRequest, InsertBoundRunOutcome,
     RecordWorkerSessionRequest, RunPaseoBinding, RunQuestion, RunThreadEvent, RunThreadSnapshot,
     RunWorkerSession,
+};
+pub use review_checks::{
+    evaluate_quiet_checks, QuietReviewCheck, RecordReviewCheckHit, ReviewCheckHitRow,
+    DEFAULT_QUIET_REVIEW_CHECK_DAYS,
 };
 pub use scorers::{
     ClaimQualityScoreDispatchRequest, ClaimQualityScoreOutcome, DailyScorerUsage,

@@ -625,6 +625,18 @@ impl OrderUpReadDb {
         Ok((summary?, lessons?))
     }
 
+    /// Reads persisted hit telemetry for base-branch `[[review_checks]]` rules.
+    pub async fn list_review_check_hits(
+        &self,
+        target_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::review_checks::ReviewCheckHitRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::review_checks::list_hits(snap.conn(), target_id, limit).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads unconsolidated work lessons (ordered explicitness-first in SQL) and
     /// their summary inside one consistent read-only SQLite snapshot and renders
     /// a structured, bounded consolidation brief.

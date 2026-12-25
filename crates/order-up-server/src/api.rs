@@ -2414,6 +2414,68 @@ pub async fn lessons(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ReviewChecksQuery {
+    pub target: Option<String>,
+    pub quiet_days: Option<i64>,
+    pub quiet_only: Option<bool>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReviewChecksResponse {
+    quiet_days: i64,
+    total_checks: usize,
+    quiet_count: usize,
+    checks: Vec<order_up_db::QuietReviewCheck>,
+}
+
+/// `GET /api/review-checks` (and `/api/v1/review-checks`) — read-only inspection of
+/// configured base-branch `[[review_checks]]` trigger/failure counts and quiet-pruning
+/// status (flagging never-fired checks, unparseable timestamps, and rules quiet for
+/// >= `quiet_days`, default 60).
+pub async fn review_checks(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<ReviewChecksQuery>,
+) -> Response {
+    let target = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if target.is_some_and(|t| t.len() > 128) {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("target query exceeds 128 bytes".to_owned()),
+        );
+    }
+    let quiet_days = query
+        .quiet_days
+        .unwrap_or(order_up_db::DEFAULT_QUIET_REVIEW_CHECK_DAYS)
+        .clamp(1, 3650);
+    let quiet_only = query.quiet_only.unwrap_or(false);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    match state.db.list_review_check_hits(target, limit).await {
+        Ok(hits) => {
+            let now = time::OffsetDateTime::now_utc();
+            let mut checks = order_up_db::evaluate_quiet_checks(&hits, now, quiet_days);
+            let total_checks = checks.len();
+            let quiet_count = checks.iter().filter(|c| c.quiet).count();
+            if quiet_only {
+                checks.retain(|c| c.quiet);
+            }
+            json_ok(ReviewChecksResponse {
+                quiet_days,
+                total_checks,
+                quiet_count,
+                checks,
+            })
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ConsolidationBriefQuery {
     pub area: Option<String>,
     pub target: Option<String>,

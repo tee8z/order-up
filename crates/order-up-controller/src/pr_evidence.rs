@@ -416,6 +416,22 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
                 detail_parts.push("carried forward via matching patch-id".to_owned());
             }
             if let Some(verdict) = detail.verdict.as_ref() {
+                if let Some(review_checks) = verdict.review_checks.as_ref() {
+                    for (check_id, outcome) in review_checks {
+                        let status = match outcome.result.as_str() {
+                            "pass" => "PASS",
+                            "fail" => "FAIL",
+                            "na" => "NOT_RUN",
+                            _ => "NOT_RUN",
+                        };
+                        checks.insert(format!("review-check/{check_id}"), status);
+                        rows.push((
+                            format!("`review-check` · `{}`", sanitize_cell(check_id)),
+                            status,
+                            sanitize_cell(&outcome.proof),
+                        ));
+                    }
+                }
                 if verdict.within_task_scope {
                     detail_parts.push("within scope".to_owned());
                 }
@@ -1212,6 +1228,60 @@ mod tests {
         assert!(
             section.contains("1 blocker(s), 0 major(s), 0 minor(s)"),
             "expected blocker count despite malformed line: {section}"
+        );
+    }
+
+    #[test]
+    fn render_pr_body_includes_triggered_review_checks() {
+        let records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "review".to_owned(),
+                outcome: Some("pass".to_owned()),
+                started: "2026-12-25T00:00:00+00:00".to_owned(),
+                finished: Some("2026-12-25T00:01:00+00:00".to_owned()),
+                reviewer_provider: Some("claude".to_owned()),
+                detail: Some(
+                    json!({
+                        "verdict": {
+                            "within_task_scope": true,
+                            "findings": [],
+                            "review_checks": {
+                                "auth-retry": {"result": "pass", "proof": "verified 2nd login"},
+                                "old-data": {"result": "na", "proof": "no migrations touched"}
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+            }],
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let section = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Check triggered review checks",
+                identifier: "OUOSS-35",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(1),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "",
+        );
+        assert!(
+            section.contains("| `review-check` · `auth-retry` | PASS | verified 2nd login |"),
+            "missing passing review check row:\n{section}"
+        );
+        assert!(
+            section.contains("| `review-check` · `old-data` | NOT_RUN | no migrations touched |"),
+            "missing na review check row:\n{section}"
         );
     }
 }
