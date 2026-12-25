@@ -2178,6 +2178,8 @@ enum VerifierCommand {
     Quick {
         tier: Option<String>,
         part: Option<i64>,
+        /// One selected stage, when each stage runs in its own sandbox.
+        stage: Option<String>,
     },
     PostStagingDeploy {
         tier: Option<String>,
@@ -2238,9 +2240,13 @@ impl VerifierCommand {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        if req_stage.is_some() && phase != "verification" {
+        if req_stage.is_some() && !matches!(phase, "quick" | "verification") {
             bail!("A stage run on the branch head has no candidate phase");
         }
+        ensure!(
+            phase != "quick" || req_stage.is_none() || part.is_none(),
+            "A quick stage run has no verification parts"
+        );
         let only = match request.get("only") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -2335,16 +2341,20 @@ impl VerifierCommand {
             .ok_or_else(|| anyhow!("Invalid commit"))?
             .to_owned();
 
-        let command = if let Some(stage_key) = req_stage {
-            Self::StandaloneStage {
+        let command = match (phase, req_stage) {
+            ("quick", stage) => Self::Quick {
+                tier: req_tier,
+                part,
+                stage,
+            },
+            (_, Some(stage_key)) => Self::StandaloneStage {
                 stage_key,
                 tier: req_tier,
                 part,
                 shards,
                 warmup_path,
-            }
-        } else {
-            match phase {
+            },
+            (phase, None) => match phase {
                 "warm" => Self::Warm { only },
                 "regression-proof" => Self::RegressionProof { only },
                 "bootstrap-verify" => Self::BootstrapVerify { only },
@@ -2352,10 +2362,6 @@ impl VerifierCommand {
                     tier: req_tier,
                     part,
                     acceptance_tests,
-                },
-                "quick" => Self::Quick {
-                    tier: req_tier,
-                    part,
                 },
                 "post-staging-deploy" => Self::PostStagingDeploy {
                     tier: req_tier,
@@ -2366,7 +2372,7 @@ impl VerifierCommand {
                     tier: req_tier,
                     only,
                 },
-            }
+            },
         };
 
         Ok(ParsedVerifierRequest {
@@ -2447,10 +2453,12 @@ impl VerifierCommand {
         base: &str,
         actual: &str,
         resolved_scope: Option<&ResolvedScope>,
+        leads_verification: bool,
     ) -> Option<(DeadDependencyItemsMode, bool)> {
         match self {
-            Self::Verification { part, .. }
+            Self::Verification { part, .. } | Self::StandaloneStage { part, .. }
                 if base != actual
+                    && (leads_verification || matches!(self, Self::Verification { .. }))
                     && (part.is_none() || *part == Some(0))
                     && resolved_scope.is_none_or(|s| !s.ignored_only) =>
             {
@@ -2495,7 +2503,46 @@ struct StageExecutionPlan {
     resolved_scope: Option<ResolvedScope>,
 }
 
+/// Select one stage of a candidate phase. The controller sends these requests when
+/// each stage has its own sandbox. The verifier repeats the scope decision, so the
+/// controller cannot select a stage that the phase would skip. The flag marks the
+/// first selected stage, which also owns the checks that run once for each phase.
+fn plan_candidate_stage(
+    request: &Value,
+    stage_key: &str,
+    stages: Vec<(String, Value)>,
+    policy: &StagePlan,
+    work: &Path,
+    changed_paths: &[String],
+    tier: &str,
+) -> Result<(StageExecutionPlan, bool)> {
+    let scope = resolve_scope_for_stages(policy, &stages, Some(work), Some(changed_paths), tier);
+    let (selected, _) = partition_stages_by_scope(stages, &scope);
+    let position = selected.iter().position(|(key, _)| key == stage_key);
+    let selected: Vec<_> = selected
+        .into_iter()
+        .filter(|(key, _)| key == stage_key)
+        .collect();
+    let expected = request
+        .get("expected_stages")
+        .ok_or_else(|| anyhow!("Missing expected_stages for a candidate stage"))?;
+    ensure!(
+        !selected.is_empty() && parse_expected_stages(expected)? == [stage_key],
+        "The controller and verifier disagree on the selected candidate stage"
+    );
+    Ok((
+        StageExecutionPlan {
+            selected,
+            skipped_stages: Vec::new(),
+            resolved_scope: Some(scope),
+        },
+        position == Some(0),
+    ))
+}
+
 enum CommandPlan {
+    /// The first stage of a verification that runs one stage for each sandbox.
+    LeadVerification(StageExecutionPlan),
     EarlyReturn(VerifyOutcome),
     RunStages(StageExecutionPlan),
 }
@@ -2576,10 +2623,29 @@ async fn plan_command_execution(
                 let m = policy.manifest.as_deref().unwrap_or("stage manifest");
                 bail!("This stage is not declared in the repository’s {m}");
             };
-            ensure!(
-                StagePlan::is_stage_queueable(stage),
-                "This stage runs only for a verified candidate"
-            );
+            if !StagePlan::is_stage_queueable(stage) {
+                let candidates = policy.verification_stages()?;
+                ensure!(
+                    base != actual
+                        && part.is_none()
+                        && candidates.iter().any(|(key, _)| key == stage_key),
+                    "This stage runs only for a verified candidate"
+                );
+                let (plan, leads) = plan_candidate_stage(
+                    request,
+                    stage_key,
+                    candidates,
+                    policy,
+                    work,
+                    changed_paths,
+                    tier.as_deref().unwrap_or("verification"),
+                )?;
+                return Ok(if leads {
+                    CommandPlan::LeadVerification(plan)
+                } else {
+                    CommandPlan::RunStages(plan)
+                });
+            }
             if part.is_some() {
                 ensure!(
                     stage.get("phases").is_some(),
@@ -2768,13 +2834,25 @@ async fn plan_command_execution(
                 Err(StageRunError::Internal(err)) => Err(err),
             }
         }
-        VerifierCommand::Quick { tier, part } => {
+        VerifierCommand::Quick { tier, part, stage } => {
             let raw_sel = policy.runnable("quick");
             ensure!(
                 !raw_sel.is_empty(),
                 "The repository declares no runnable stage for this phase"
             );
             let tier = tier.as_deref().unwrap_or("quick");
+            if let Some(stage_key) = stage {
+                let (plan, _) = plan_candidate_stage(
+                    request,
+                    stage_key,
+                    raw_sel,
+                    policy,
+                    work,
+                    changed_paths,
+                    tier,
+                )?;
+                return Ok(CommandPlan::RunStages(plan));
+            }
             let scope =
                 resolve_scope_for_stages(policy, &raw_sel, Some(work), Some(changed_paths), tier);
             let (selected, skipped_stages) = partition_stages_by_scope(raw_sel, &scope);
@@ -3107,11 +3185,7 @@ async fn verify_request_inner(
     println!("Verifying commit {actual}");
     let _ = std::io::stdout().flush();
 
-    let StageExecutionPlan {
-        mut selected,
-        skipped_stages,
-        resolved_scope,
-    } = match plan_command_execution(
+    let (plan, leads_verification) = match plan_command_execution(
         &command,
         request,
         target_id,
@@ -3131,8 +3205,14 @@ async fn verify_request_inner(
     .await?
     {
         CommandPlan::EarlyReturn(outcome) => return Ok(outcome),
-        CommandPlan::RunStages(plan) => plan,
+        CommandPlan::LeadVerification(plan) => (plan, true),
+        CommandPlan::RunStages(plan) => (plan, false),
     };
+    let StageExecutionPlan {
+        mut selected,
+        skipped_stages,
+        resolved_scope,
+    } = plan;
 
     if let Some(ref scope) = resolved_scope {
         for (k, v) in scope.to_env_vars() {
@@ -3181,7 +3261,13 @@ async fn verify_request_inner(
     let mut dead_dep_warnings: Vec<DeadDependencyItem> = Vec::new();
 
     // Native static dead-dependency-item check (`LAB-172`).
-    let dead_dep_run = command.dead_dep_run(&policy, base, &actual, resolved_scope.as_ref());
+    let dead_dep_run = command.dead_dep_run(
+        &policy,
+        base,
+        &actual,
+        resolved_scope.as_ref(),
+        leads_verification,
+    );
 
     if let Some((dead_mode, full_sweep)) = dead_dep_run {
         let cargo_required = policy.scope.as_ref().is_some_and(|c| c.cargo_workspace);
@@ -4947,9 +5033,22 @@ mod tests {
             format!("KITCHEN_PHASE_PASS post-staging-deploy {head}")
         );
 
-        // Reject stage + non-verification phase with exact message.
+        // A quick run can select one stage, but not a part of it.
+        let mut quick_stage = base_req();
+        quick_stage["phase"] = serde_json::json!("quick");
+        quick_stage["stage"] = serde_json::json!("fmt");
+        let parsed = VerifierCommand::parse(&quick_stage, inputs.path()).unwrap();
+        assert!(matches!(
+            parsed.command,
+            VerifierCommand::Quick { stage: Some(ref key), .. } if key == "fmt"
+        ));
+        quick_stage["part"] = serde_json::json!(0);
+        quick_stage["result_format"] = serde_json::json!(1);
+        assert!(VerifierCommand::parse(&quick_stage, inputs.path()).is_err());
+
+        // Reject stage + another phase with exact message.
         let mut bad_stage = base_req();
-        bad_stage["phase"] = serde_json::json!("quick");
+        bad_stage["phase"] = serde_json::json!("scheduled");
         bad_stage["stage"] = serde_json::json!("unit");
         let err = VerifierCommand::parse(&bad_stage, inputs.path()).unwrap_err();
         assert_eq!(
