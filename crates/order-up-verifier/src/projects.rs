@@ -694,18 +694,22 @@ policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", he
         assert!(without_review.policy_review.take().is_some());
         assert_ne!(without_review.digest(), digest(&ver_reg["external"]));
         assert!(ver_reg["external"]["policy_review"].get("scope").is_none());
-        let scoped = raw.replace("pr = 42,", "pr = 42, scope = \"doctest-ci\",");
-        std::fs::write(&path, scoped).unwrap();
-        let controller = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
-        let verifier = load_registry(&path).unwrap();
-        assert_eq!(
-            controller.targets["external"].digest(),
-            digest(&verifier["external"])
-        );
-        assert_ne!(
-            controller.targets["external"].digest(),
-            digest(&ver_reg["external"])
-        );
+        for scope in ["doctest-ci", "cook-nix"] {
+            let scoped = raw.replace("pr = 42,", &format!("pr = 42, scope = \"{scope}\","));
+            std::fs::write(&path, scoped).unwrap();
+            let controller = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+            let verifier = load_registry(&path).unwrap();
+            assert_eq!(
+                controller.targets["external"].digest(),
+                digest(&verifier["external"]),
+                "{scope}"
+            );
+            assert_ne!(
+                controller.targets["external"].digest(),
+                digest(&ver_reg["external"]),
+                "{scope}"
+            );
+        }
         let resolved = resolve_fallback_manifest(&ver_reg["external"], dir.path()).unwrap();
         assert_eq!(
             resolved,

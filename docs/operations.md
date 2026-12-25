@@ -283,6 +283,21 @@ Both passes execute the candidate scripts. Check their failure handling and
 test selection before registering the pair. Omitting the scope keeps script
 changes blocked. Other protected paths stay blocked in either case.
 
+For a cook provider update, add `scope = "cook-nix"` to the reviewed PR
+record. The cook provider registry and launcher decide how Kitchen agent
+sessions start and which sandbox they get. The diff must edit at least one of
+`nix/order-up-cook-registry.nix` and `nix/order-up-cook-launcher.nix`. It can
+also edit `tests/order-up-provider-registry-vm.nix`; other tests land separately.
+Every change must be an in-place edit that keeps Git mode `100644`. Any other
+path, addition, deletion, rename or mode change blocks verification.
+
+The registry file is a NixOS module, so an edit can change any host option
+after deploy, including sudo rules and services. The launcher sets the
+sudo-launched cook commands and their sandbox. Review the full evaluated host
+configuration diff, not only the sandbox and sudo settings. Deploy a controller
+and verifier that know the `cook-nix` scope before you register it. An older
+build rejects the unknown scope and fails to load the registry for every target.
+
 1. Update the branch to the current base. Have an independent reviewer inspect
    the exact commits, including every command and script that both policies run.
 2. After approval, the registry operator records the PR number and full lowercase
