@@ -8,11 +8,21 @@ import {builderPulse, builderPulseA11y, builderPulseLabel, orderUpWebUrl,
   type BuilderSummary} from "../shared/builder-board";
 import {resolveHostDisplayAlias} from "../shared/host";
 import {kitchenRpc} from "../shared/contracts";
+import {
+  orderUpCatchupCheck,
+  orderUpCatchupState,
+  orderUpCatchupUncheck,
+  type CatchupCard,
+  type CatchupLayout,
+  type CatchupState,
+} from "../shared/catchup";
 import {actionLabel, everyRow, marks, runStageLabel, signal, took} from "./board-view";
 import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
   encodeProjectGroup, encodeWorkspaceGroup, liveBoardData, signalSpec, type AndonSignal, type AndonTone,
   type AttentionCard, type InFlightRow, type ProjectTile} from "./andon-view";
 import {BuilderLanes} from "./builder-lanes";
+import {CatchupBoard} from "./catchup-board";
+import {buildCatchupBoard, selectReceiptBackfillAgentIds, type GitQueueEntry} from "./catchup-view";
 import {EvalsView} from "./evals-view";
 import {FleetView} from "./fleet-view";
 import {HealthView} from "./health-view";
@@ -413,9 +423,15 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const c = theme.colors;
   const boardRpc = useRpc(orderUpBoard);
   const kitchen = useRpc(kitchenRpc);
+  const catchupStateRpc = useRpc(orderUpCatchupState);
+  const catchupCheckRpc = useRpc(orderUpCatchupCheck);
+  const catchupUncheckRpc = useRpc(orderUpCatchupUncheck);
   const cache = useQueryClient();
   const boardKey = ["order-up.board", host.id];
   const [tab, setTab] = useState<OrderUpTab>(() => parseOrderUpTab(props.params?.tab) ?? DEFAULT_ORDER_UP_TAB);
+  const [nowLayout, setNowLayout] = useState<CatchupLayout>(() =>
+    props.params?.layout === "list" ? "list" : "board",
+  );
   const [taskOverlay, setTaskOverlay] = useState<{mode:"new"}|{mode:"issue"; issueId:number}|null>(null);
   const [opened, setOpened] = useState<Workstream|null>(null);
   const [selectedProject, setSelectedProject] = useState<string|null>(null);
@@ -510,6 +526,77 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const boardData = liveBoardData(shown);
   // Bucket wall clock to 10s so clicking project filter chips hits the memoized model.
   const nowMs = Math.floor(Date.now() / 10000) * 10000;
+  const hostInfo = useHostInfo(host.id);
+  const fleetEnabled = hostInfo.data?.fleetEnabled === true;
+  const visibleTabs = visibleOrderUpTabs(fleetEnabled);
+  const activeTab: OrderUpTab = !fleetEnabled && tab === "Fleet" ? DEFAULT_ORDER_UP_TAB : tab;
+
+  const backfillAgentIds = useMemo(() => selectReceiptBackfillAgentIds(agents, nowMs), [agents, nowMs]);
+  const backfillAgentIdsRef = useRef<string[]>(backfillAgentIds);
+  backfillAgentIdsRef.current = backfillAgentIds;
+  // Keep the query key stable per host so reordering agents by lastActivityAt never resets
+  // cached checked/receipt state to undefined while a refetch is in flight.
+  const catchupQueryKey = useMemo(() => ["order-up.catchup", host.id] as const, [host.id]);
+  const catchupQuery = useQuery({
+    queryKey: catchupQueryKey,
+    queryFn: () => catchupStateRpc({ agentIds: backfillAgentIdsRef.current }),
+    enabled: activeTab === "Now" && nowLayout === "board",
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const checkCard = useMutation({
+    mutationFn: (card: CatchupCard) =>
+      catchupCheckRpc({ key: card.key, checkedAtMs: Math.max(card.activityMs, Date.now()) }),
+    onMutate: async (card: CatchupCard) => {
+      await cache.cancelQueries({ queryKey: catchupQueryKey });
+      const previous = cache.getQueryData<CatchupState>(catchupQueryKey);
+      const checkedAtMs = Math.max(card.activityMs, Date.now());
+      cache.setQueryData<CatchupState>(catchupQueryKey, (prev) => ({
+        checked: { ...(prev?.checked ?? {}), [card.key]: checkedAtMs },
+        receipts: prev?.receipts ?? {},
+        updatedAt: checkedAtMs,
+      }));
+      return { previous };
+    },
+    onSuccess: (result) => {
+      cache.setQueryData<CatchupState>(catchupQueryKey, (prev) =>
+        prev
+          ? {
+              ...prev,
+              checked: { ...prev.checked, [result.key]: result.checkedAtMs },
+            }
+          : prev,
+      );
+    },
+    onError: (error: Error, _card, context) => {
+      if (context?.previous !== undefined) {
+        cache.setQueryData(catchupQueryKey, context.previous);
+      }
+      setNotice(cleanRpcError(error.message));
+      void cache.invalidateQueries({ queryKey: catchupQueryKey });
+    },
+  });
+  const uncheckCard = useMutation({
+    mutationFn: (card: CatchupCard) => catchupUncheckRpc({ key: card.key }),
+    onMutate: async (card: CatchupCard) => {
+      await cache.cancelQueries({ queryKey: catchupQueryKey });
+      const previous = cache.getQueryData<CatchupState>(catchupQueryKey);
+      cache.setQueryData<CatchupState>(catchupQueryKey, (prev) => {
+        if (!prev) return prev;
+        const checked = { ...prev.checked };
+        delete checked[card.key];
+        return { ...prev, checked, updatedAt: Date.now() };
+      });
+      return { previous };
+    },
+    onError: (error: Error, _card, context) => {
+      if (context?.previous !== undefined) {
+        cache.setQueryData(catchupQueryKey, context.previous);
+      }
+      setNotice(cleanRpcError(error.message));
+      void cache.invalidateQueries({ queryKey: catchupQueryKey });
+    },
+  });
   const model = useMemo(() => buildAndonBoard({
     projects,
     workspaces,
@@ -535,11 +622,18 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const visibleInFlight = activeFilter
     ? model.inFlight.filter(row => row.projectKey === activeFilter)
     : model.inFlight;
+  const catchupModel = useMemo(() => buildCatchupBoard({
+    andon: model,
+    agents,
+    workspaces,
+    board: boardData,
+    builder: builder.data,
+    gitQueue: (gitQueue.data?.git_queue ?? null) as readonly GitQueueEntry[] | null,
+    catchupState: catchupQuery.data ?? null,
+    nowMs,
+    projectFilter: activeFilter,
+  }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, catchupQuery.data, nowMs, activeFilter]);
 
-  const hostInfo = useHostInfo(host.id);
-  const fleetEnabled = hostInfo.data?.fleetEnabled === true;
-  const visibleTabs = visibleOrderUpTabs(fleetEnabled);
-  const activeTab: OrderUpTab = !fleetEnabled && tab === "Fleet" ? DEFAULT_ORDER_UP_TAB : tab;
   const hostDisplay = resolveHostDisplayAlias({
     configuredAlias:hostInfo.data?.alias,
     hostLabel:host.label,
@@ -655,9 +749,11 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
 
   const observedLabel = formatObservedTime(shown.data?.observed);
 
+  const wideBoard = !taskOverlay && !opened && activeTab === "Now" && nowLayout === "board" && !layout.compact;
+
   return <ScrollView style={{flex:1, backgroundColor:c.surface0}}
       contentContainerStyle={{padding:pad, paddingBottom:56}}>
-    <View style={{width:"100%", maxWidth:1050, alignSelf:"center"}}>
+    <View style={{width:"100%", maxWidth:wideBoard ? 1360 : 1050, alignSelf:"center"}}>
       {header}
       {!taskOverlay && !!notice && <View style={{backgroundColor:c.surface1, borderRadius:8, padding:10, marginBottom:12,
           borderWidth:1, borderColor:c.statusWarning, borderLeftWidth:4, borderLeftColor:c.statusWarning,
@@ -748,6 +844,33 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
         c={c}/>}
 
       {!taskOverlay && !opened && activeTab === "Now" && <>
+        <View style={{flexDirection:"row", flexWrap:"wrap", alignItems:"center", justifyContent:"space-between", marginBottom:8}}>
+          <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700", letterSpacing:0.8}}>
+            <Text style={{color:brassText}}>{nowLayout === "board" ? "CATCH UP" : "ANDON"}</Text>
+            {nowLayout === "board" ? " · SWIM-LANE BOARD" : " · EXPEDITE LIST"}
+          </Text>
+          <View accessibilityRole="tablist" style={{flexDirection:"row", alignItems:"center"}}>
+            {([["board", "Board"], ["list", "List"]] as const).map(([mode, label]) => {
+              const selected = nowLayout === mode;
+              return <Pressable key={mode} accessibilityRole="tab" accessibilityState={{selected}}
+                accessibilityLabel={`${label} layout`}
+                onPress={() => setNowLayout(mode)}
+                style={({pressed}) => ({
+                  minHeight:44, minWidth:44, justifyContent:"center", alignItems:"center",
+                  paddingHorizontal:12, borderRadius:8, borderWidth:1, marginLeft:6,
+                  borderColor:selected ? c.accent : c.border,
+                  backgroundColor:selected ? c.surface2 : c.surface1,
+                  opacity:pressed ? 0.72 : 1,
+                })}>
+                <Text accessible={false} style={{
+                  color:selected ? c.foreground : c.foregroundMuted,
+                  fontSize:12.5, fontWeight:selected ? "700" : "500",
+                }}>{label}</Text>
+              </Pressable>;
+            })}
+          </View>
+        </View>
+
         <AndonProjectStrip
           activeProjects={model.activeProjects}
           clearProjects={model.clearProjects}
@@ -762,6 +885,42 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           onSelect={setSelectedProject}
           compact={layout.compact}
           c={c}/>
+
+        {nowLayout === "board" ? (
+          <CatchupBoard
+            model={catchupModel}
+            compact={layout.compact}
+            loading={serverLoading}
+            errorText={serverError ? "Connect to order-up-server above to load kitchen workstreams." : null}
+            c={c}
+            callbacks={{
+              onOpenAgent: openAgent
+                ? (agentId, card) => {
+                    if (card.canCheck) checkCard.mutate(card);
+                    openAgent(agentId);
+                  }
+                : undefined,
+              onOpenTask: openTask,
+              onOpenHistory: openHistoryByRun,
+              onOpenUrl: openUrl,
+              onCheck: card => checkCard.mutate(card),
+              onUncheck: card => uncheckCard.mutate(card),
+              onRetry: runId => retry.mutate(runId),
+              onApprovePass: (runId, head) => approve.mutate({run_id: runId, head}),
+              onDismissEscalation: fp => dismissEscalation.mutate(fp),
+              onOpenBuilder: openBuilderTab,
+              onOpenHealth: openHealthTab,
+              checkingKey: checkCard.isPending
+                ? (checkCard.variables?.key ?? null)
+                : uncheckCard.isPending
+                  ? (uncheckCard.variables?.key ?? null)
+                  : null,
+              retryingRunId: retry.isPending ? (retry.variables ?? null) : null,
+              approvingRunId: approve.isPending ? (approve.variables?.run_id ?? null) : null,
+              dismissingFingerprint: dismissEscalation.isPending ? (dismissEscalation.variables ?? null) : null,
+            }}
+          />
+        ) : <>
 
         {gitQueue.data?.git_queue?.filter(row => row.state !== "merged" && row.state !== "cancelled").map(row =>
           <View key={row.id ?? row.run_id} style={{padding:12, backgroundColor:c.surface1, borderRadius:8, marginBottom:8}}>
@@ -864,6 +1023,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
                       first={index === 0} c={c} openAgent={openAgent}/>)}
                   </View>}
         </View>
+        </>}
       </>}
 
       <Text style={{color:c.foregroundMuted, fontSize:12, marginTop:12}}>

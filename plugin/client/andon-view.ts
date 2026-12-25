@@ -9,6 +9,11 @@ import type {
   BuilderWorkUnit,
 } from "../shared/builder-board";
 import type { Attention, Workstream, OrderUpBoard } from "../shared/workstreams";
+import {
+  extractActorMetadata,
+  extractChannelLabelMetadata,
+  type CatchupActor,
+} from "../shared/catchup";
 import { attempts, filedUnder, FORMER_RUN_LABEL, RUN_LABEL } from "./board-view";
 import { formatProviderModel } from "./provider-format";
 
@@ -81,6 +86,10 @@ export type AndonAgentInput = {
   readonly projectLabel: string | null;
   readonly orderUpTitle: string | null;
   readonly isRunWorker: boolean;
+  /** Optional persona/actor metadata stamped by Ghost Kitchen or companion plugins. */
+  readonly actor?: CatchupActor | null;
+  /** Optional channel display label stamped by Ghost Kitchen (e.g. `#ops`). */
+  readonly channelLabel?: string | null;
 };
 
 export type VerificationConfidence = {
@@ -264,6 +273,8 @@ export function encodeAgentGroup(agent: {
   // Omit ticking lastActivityAt while actively streaming so token output does not churn the board.
   const stableActivity =
     agent.status === "running" || agent.status === "initializing" ? null : agent.lastActivityAt;
+  const actor = extractActorMetadata(agent.metadata);
+  const channelLabel = extractChannelLabelMetadata(agent.metadata);
   return JSON.stringify([
     agent.id,
     agent.workspaceId,
@@ -281,6 +292,8 @@ export function encodeAgentGroup(agent: {
     projectLabel,
     orderUpTitle,
     isRunWorker,
+    actor,
+    channelLabel,
   ]);
 }
 
@@ -305,6 +318,8 @@ export function decodeAgents(groups: readonly { readonly key: string }[]): Andon
         projectLabel,
         orderUpTitle,
         isRunWorker,
+        actor,
+        channelLabel,
       ] = JSON.parse(group.key) as [
         string,
         string,
@@ -322,6 +337,8 @@ export function decodeAgents(groups: readonly { readonly key: string }[]): Andon
         string | null,
         string | null,
         boolean,
+        CatchupActor | null | undefined,
+        string | null | undefined,
       ];
       out.push({
         id,
@@ -340,6 +357,8 @@ export function decodeAgents(groups: readonly { readonly key: string }[]): Andon
         projectLabel,
         orderUpTitle,
         isRunWorker: Boolean(isRunWorker),
+        ...(actor ? { actor } : {}),
+        ...(channelLabel ? { channelLabel } : {}),
       });
     } catch {
       // Ignore malformed group keys.

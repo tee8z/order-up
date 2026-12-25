@@ -137,11 +137,18 @@ test("readHostInfo resolves env vars, falls back to /api/v1/summary, and never i
     webUrl: "https://order-up.work.example/",
     boardUrl: "https://order-up.work.example/builder/",
     fleetEnabled: false,
+    embeddedInGhostKitchen: false,
   });
 
   // Unconfigured host returns nulls instead of leaking another host's domain.
   const empty = await readHostInfo({}, { consultServer: false });
-  assert.deepEqual(empty, { alias: null, webUrl: null, boardUrl: null, fleetEnabled: false });
+  assert.deepEqual(empty, {
+    alias: null,
+    webUrl: null,
+    boardUrl: null,
+    fleetEnabled: false,
+    embeddedInGhostKitchen: false,
+  });
 
   // When env vars are unset, falls back to local order-up-server /api/v1/summary.
   const srv = await listen((req, res) => {
@@ -163,6 +170,7 @@ test("readHostInfo resolves env vars, falls back to /api/v1/summary, and never i
       webUrl: "https://order-up.work.example/",
       boardUrl: "https://order-up.work.example/builder/",
       fleetEnabled: true,
+      embeddedInGhostKitchen: false,
     });
 
     // Env overrides server values when both exist, while still picking up fleetEnabled.
