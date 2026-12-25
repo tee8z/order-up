@@ -17,11 +17,12 @@ printf '%s\n' "$legacy"
 ```
 
 Set `ORDER_UP_SERVER_API=http://127.0.0.1:8741` on the daemon. Give each connected host a distinct `ORDER_UP_HOST_ALIAS`.
+Set `ORDER_UP_EMBEDDED_IN_GHOST_KITCHEN=1` on a hosted Ghost Kitchen daemon to hide the duplicate top-level `order up` sidebar row while keeping the screen available.
 See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fleet.md) for activity across hosts.
 
 ## Daily workflow
 
-1. Open **Now** to answer a question or inspect a stopped ticket.
+1. Open **Now** to triage blockers, review finished threads, and track active work across projects. **Now** opens in **Board** layout by default; switch to **List** for the classic Andon view. Mark a finished item **✓ Checked** to move it to **Done today** until newer activity arrives.
 2. Use **+ New task** to create work. Check the target and branch before submitting.
 3. Follow the Kitchen Brigade in **Builder**. The Pass shows queued pull requests and recent failures.
 4. Use **Health** to investigate repeated failures. Compare results in **Evals** before changing **Providers**.

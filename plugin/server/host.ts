@@ -16,6 +16,19 @@ export function resolveHostAlias(env: NodeJS.ProcessEnv = process.env): string |
   return normalizeHostAlias(raw);
 }
 
+export function resolveEmbeddedInGhostKitchen(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = (
+    env.ORDER_UP_EMBEDDED_IN_GHOST_KITCHEN ??
+    env.ORDERUP_EMBEDDED_IN_GHOST_KITCHEN ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
 export function resolveWebUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const explicit = normalizeWebRootUrl(env.ORDER_UP_URL ?? env.ORDERUP_URL);
   if (explicit) return explicit;
@@ -80,7 +93,9 @@ export async function readHostInfo(
     boardUrl = `${webUrl}builder/`;
   }
 
-  return hostInfoSchema.parse({ alias, webUrl, boardUrl, fleetEnabled });
+  const embeddedInGhostKitchen = resolveEmbeddedInGhostKitchen(env);
+
+  return hostInfoSchema.parse({ alias, webUrl, boardUrl, fleetEnabled, embeddedInGhostKitchen });
 }
 
 export async function hostInfoHandler(): Promise<HostInfo> {

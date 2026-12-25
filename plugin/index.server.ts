@@ -62,6 +62,17 @@ import {
   verifiedAutonomyHandler,
 } from "./server/ops-api";
 import { registerPaseoThreads } from "./server/paseo-threads";
+import {
+  orderUpCatchupCheck,
+  orderUpCatchupState,
+  orderUpCatchupUncheck,
+} from "./shared/catchup";
+import {
+  catchupCheckHandler,
+  catchupStateHandler,
+  catchupTurnEnded,
+  catchupUncheckHandler,
+} from "./server/catchup";
 export default function contribute(server: PluginServerContext) {
   server.handle(kitchenRpc, request);
   server.handle(orderUpDelivery, deliveryTimes);
@@ -96,12 +107,17 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpProviders, providersSnapshotHandler);
   server.handle(orderUpLessons, lessonsHandler);
   server.handle(orderUpConsolidationBrief, consolidationBriefHandler);
+  server.handle(orderUpCatchupState, catchupStateHandler);
+  server.handle(orderUpCatchupCheck, catchupCheckHandler);
+  server.handle(orderUpCatchupUncheck, catchupUncheckHandler);
   const stopDecisionInstructions = server.addHook("agent.open.before", addDecisionInstructions);
   const stopRecordingDecisionTurns = server.addHook("agent.turn.after", decisionTurnEnded);
+  const stopCatchupReceipts = server.addHook("agent.turn.after", catchupTurnEnded);
   const stopPaseoThreads = registerPaseoThreads(server);
   return () => {
     stopDecisionInstructions();
     stopRecordingDecisionTurns();
+    stopCatchupReceipts();
     stopPaseoThreads();
   };
 }

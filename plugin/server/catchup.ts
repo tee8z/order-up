@@ -1,0 +1,401 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type {
+  PluginHandlerContext,
+  PluginHookContext,
+  PluginHookPayload,
+} from "@getpaseo/plugin/server";
+import {
+  MAX_KEY_LEN,
+  catchupStateSchema,
+  cleanReceiptText,
+  type CatchupReceipt,
+  type CatchupState,
+} from "../shared/catchup";
+
+export const MAX_STORE_ENTRIES = 500;
+export const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_BACKFILL_PER_CALL = 8;
+const BACKFILL_TIMEOUT_MS = 2_000;
+const MAX_ATTEMPTED_BACKFILL = 500;
+
+export function resolveCatchupStateFile(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.ORDER_UP_CATCHUP_STATE_FILE?.trim();
+  if (explicit) return explicit;
+  return join(env.HOME?.trim() || homedir(), ".local/state/order-up/catchup-state.json");
+}
+
+function emptyState(nowMs = Date.now()): CatchupState {
+  return { checked: {}, receipts: {}, updatedAt: nowMs };
+}
+
+function pruneRecord<T>(
+  record: Record<string, T>,
+  timestampOf: (value: T) => number,
+  nowMs: number,
+): Record<string, T> {
+  const cutoff = nowMs - RETENTION_MS;
+  const entries = Object.entries(record)
+    .filter(([key, value]) => key.length > 0 && key.length <= MAX_KEY_LEN && timestampOf(value) >= cutoff)
+    .sort((a, b) => timestampOf(b[1]) - timestampOf(a[1]))
+    .slice(0, MAX_STORE_ENTRIES);
+  return Object.fromEntries(entries);
+}
+
+export function pruneCatchupState(state: CatchupState, nowMs = Date.now()): CatchupState {
+  return {
+    checked: pruneRecord(state.checked, (ts) => ts, nowMs),
+    receipts: pruneRecord(state.receipts, (r) => r.at, nowMs),
+    updatedAt: state.updatedAt,
+  };
+}
+
+/**
+ * Reads persisted catch-up state from disk.
+ * Returns an empty state ONLY when the file does not exist yet (`ENOENT`).
+ * Throws on I/O errors or corrupt/invalid JSON so callers never silently wipe persisted state.
+ */
+export async function readCatchupStateFile(file: string): Promise<CatchupState> {
+  let raw: string;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return emptyState();
+    }
+    throw error;
+  }
+  const parsed = catchupStateSchema.safeParse(JSON.parse(raw));
+  if (!parsed.success) {
+    throw new Error(`Invalid catch-up state file at ${file}: ${parsed.error.message}`);
+  }
+  return parsed.data;
+}
+
+async function writeCatchupStateFile(file: string, state: CatchupState): Promise<void> {
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  await writeFile(temp, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  await rename(temp, file);
+}
+
+// Per-file serialized write queue so concurrent turn hooks and check RPCs never clobber updates.
+const writeChains = new Map<string, Promise<void>>();
+
+export function serializeWrite<T>(file: string, task: () => Promise<T>): Promise<T> {
+  const previous = writeChains.get(file) ?? Promise.resolve();
+  const next = previous.then(task);
+  // Swallow rejection on the tracked chain so a failed write never triggers an unhandledRejection
+  // in Node 22 while the caller still receives the original rejection via `next`.
+  const tracked = next.then(
+    () => undefined,
+    () => undefined,
+  ).finally(() => {
+    if (writeChains.get(file) === tracked) {
+      writeChains.delete(file);
+    }
+  });
+  writeChains.set(file, tracked);
+  return next;
+}
+
+export type TimelineEntryLike = {
+  readonly turnId?: string | null;
+  readonly item: {
+    readonly type: string;
+    readonly text?: string;
+    readonly message?: string;
+  };
+};
+
+/**
+ * Extracts a concise plain-text receipt from a tail slice of Paseo timeline entries.
+ * When `turnId` is provided, strictly scopes to entries matching that turn so a newer
+ * turn's message is never misattributed to `turnId`. When `turnId` is omitted (lazy backfill),
+ * scans the latest entries in the tail slice.
+ */
+export function extractTurnReceipt(
+  entries: readonly TimelineEntryLike[],
+  turnId?: string | null,
+): { text: string; source: "excerpt" | "status" } | null {
+  const candidates = turnId
+    ? entries.filter((entry) => entry.turnId === turnId)
+    : entries;
+
+  if (candidates.length === 0) return null;
+
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const item = candidates[i]?.item;
+    if (!item) continue;
+    if (item.type === "assistant_message" && typeof item.text === "string") {
+      const cleaned = cleanReceiptText(item.text);
+      if (cleaned) return { text: cleaned, source: "excerpt" };
+    }
+  }
+
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const item = candidates[i]?.item;
+    if (!item) continue;
+    if ((item.type === "error" || item.type === "notification") && typeof item.message === "string") {
+      const cleaned = cleanReceiptText(item.message);
+      if (cleaned) return { text: cleaned, source: "status" };
+    }
+  }
+
+  return null;
+}
+
+export async function recordCatchupReceipt(
+  key: string,
+  receipt: CatchupReceipt,
+  options: { file?: string; nowMs?: number } = {},
+): Promise<CatchupState> {
+  const file = options.file ?? resolveCatchupStateFile();
+  const nowMs = options.nowMs ?? Date.now();
+  return serializeWrite(file, async () => {
+    const current = await readCatchupStateFile(file);
+    const existing = current.receipts[key];
+    // Never overwrite a newer receipt with an older backfill read.
+    if (existing && existing.at > receipt.at) {
+      return current;
+    }
+    const next = pruneCatchupState(
+      {
+        checked: current.checked,
+        receipts: { ...current.receipts, [key]: receipt },
+        updatedAt: nowMs,
+      },
+      nowMs,
+    );
+    await writeCatchupStateFile(file, next);
+    return next;
+  });
+}
+
+export async function markCatchupChecked(
+  key: string,
+  checkedAtMs?: number,
+  options: { file?: string; nowMs?: number } = {},
+): Promise<{ key: string; checkedAtMs: number }> {
+  const file = options.file ?? resolveCatchupStateFile();
+  const nowMs = options.nowMs ?? Date.now();
+  const targetTs = typeof checkedAtMs === "number" && Number.isFinite(checkedAtMs)
+    ? Math.max(0, Math.floor(checkedAtMs))
+    : nowMs;
+  const effective = await serializeWrite(file, async () => {
+    const current = await readCatchupStateFile(file);
+    const prev = current.checked[key] ?? 0;
+    const nextTs = Math.max(prev, targetTs);
+    const next = pruneCatchupState(
+      {
+        checked: { ...current.checked, [key]: nextTs },
+        receipts: current.receipts,
+        updatedAt: nowMs,
+      },
+      nowMs,
+    );
+    await writeCatchupStateFile(file, next);
+    return nextTs;
+  });
+  return { key, checkedAtMs: effective };
+}
+
+export async function unmarkCatchupChecked(
+  key: string,
+  options: { file?: string; nowMs?: number } = {},
+): Promise<{ key: string }> {
+  const file = options.file ?? resolveCatchupStateFile();
+  const nowMs = options.nowMs ?? Date.now();
+  await serializeWrite(file, async () => {
+    const current = await readCatchupStateFile(file);
+    if (!(key in current.checked)) return;
+    const checked = { ...current.checked };
+    delete checked[key];
+    const next = pruneCatchupState(
+      {
+        checked,
+        receipts: current.receipts,
+        updatedAt: nowMs,
+      },
+      nowMs,
+    );
+    await writeCatchupStateFile(file, next);
+  });
+  return { key };
+}
+
+async function fetchAgentTailReceipt(
+  paseo: PluginHookContext["paseo"],
+  agentId: string,
+  turnId?: string | null,
+): Promise<{ text: string; source: "excerpt" | "status" } | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const page = await Promise.race([
+      paseo.agents.ref(agentId).timeline.refetch({
+        direction: "tail",
+        limit: 1,
+        wholeTurns: true,
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), BACKFILL_TIMEOUT_MS);
+      }),
+    ]);
+    return extractTurnReceipt(page.entries as readonly TimelineEntryLike[], turnId);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Paseo `agent.turn.after` hook: best-effort capture of a clean 1-2 line receipt for every
+ * completed, failed, or canceled non-background turn so mobile cards show what changed without
+ * opening chats. Errors are swallowed so transient store issues never fail the daemon hook.
+ */
+export async function catchupTurnEnded(
+  event: PluginHookPayload<"agent.turn.after">,
+  context: PluginHookContext,
+  options: { file?: string; nowMs?: number } = {},
+): Promise<void> {
+  if (event.agent.background) return;
+  const key = `agent:${event.agent.id}`;
+  const nowMs = options.nowMs ?? Date.now();
+
+  try {
+    if (event.outcome.kind === "failed") {
+      const text = cleanReceiptText(event.outcome.error.message) ?? "Turn failed";
+      await recordCatchupReceipt(
+        key,
+        { text, at: nowMs, source: "status", turnId: event.turnId },
+        { file: options.file, nowMs },
+      );
+      return;
+    }
+
+    if (event.outcome.kind === "canceled") {
+      const text = cleanReceiptText(event.outcome.reason) ?? "Turn canceled";
+      await recordCatchupReceipt(
+        key,
+        { text, at: nowMs, source: "status", turnId: event.turnId },
+        { file: options.file, nowMs },
+      );
+      return;
+    }
+
+    const extracted = await fetchAgentTailReceipt(context.paseo, event.agent.id, event.turnId);
+    if (!extracted) return;
+    await recordCatchupReceipt(
+      key,
+      { text: extracted.text, at: nowMs, source: extracted.source, turnId: event.turnId },
+      { file: options.file, nowMs },
+    );
+  } catch {
+    // Best-effort hook: preserve unreadable/corrupt store on disk without crashing daemon hook.
+  }
+}
+
+// Track recent backfill attempts with bounded size and expiry so missing/empty agents
+// aren't re-fetched on every poll and memory stays bounded over the daemon's lifetime.
+const attemptedBackfill = new Map<string, number>();
+export const BACKFILL_RETRY_COOLDOWN_MS = 60_000;
+
+function pruneAttemptedBackfill(nowMs: number): void {
+  for (const [id, ts] of attemptedBackfill.entries()) {
+    if (nowMs - ts >= BACKFILL_RETRY_COOLDOWN_MS) {
+      attemptedBackfill.delete(id);
+    }
+  }
+  while (attemptedBackfill.size > MAX_ATTEMPTED_BACKFILL) {
+    const oldest = attemptedBackfill.keys().next().value;
+    if (oldest === undefined) break;
+    attemptedBackfill.delete(oldest);
+  }
+}
+
+export function clearAttemptedBackfillForTest(): void {
+  attemptedBackfill.clear();
+}
+
+export async function catchupStateHandler(
+  input: { agentIds?: string[] },
+  { paseo }: PluginHandlerContext,
+  options: { file?: string; nowMs?: number } = {},
+): Promise<CatchupState> {
+  const file = options.file ?? resolveCatchupStateFile();
+  const nowMs = options.nowMs ?? Date.now();
+  let state = await readCatchupStateFile(file);
+
+  const requested = input.agentIds ?? [];
+  if (requested.length > 0 && paseo) {
+    pruneAttemptedBackfill(nowMs);
+    const missing: string[] = [];
+    for (const agentId of requested) {
+      if (missing.length >= MAX_BACKFILL_PER_CALL) break;
+      const key = `agent:${agentId}`;
+      if (state.receipts[key]) continue;
+      const lastAttempt = attemptedBackfill.get(agentId) ?? 0;
+      if (nowMs - lastAttempt < BACKFILL_RETRY_COOLDOWN_MS) continue;
+      attemptedBackfill.set(agentId, nowMs);
+      missing.push(agentId);
+    }
+    pruneAttemptedBackfill(nowMs);
+
+    if (missing.length > 0) {
+      const results = await Promise.all(
+        missing.map(async (agentId) => ({
+          agentId,
+          extracted: await fetchAgentTailReceipt(paseo, agentId, null),
+        })),
+      );
+      const found = results.filter(
+        (row): row is { agentId: string; extracted: { text: string; source: "excerpt" | "status" } } =>
+          row.extracted !== null,
+      );
+      if (found.length > 0) {
+        state = await serializeWrite(file, async () => {
+          const current = await readCatchupStateFile(file);
+          const nextReceipts = { ...current.receipts };
+          for (const { agentId, extracted } of found) {
+            const key = `agent:${agentId}`;
+            if (!nextReceipts[key]) {
+              nextReceipts[key] = {
+                text: extracted.text,
+                at: nowMs,
+                source: extracted.source,
+                turnId: null,
+              };
+            }
+          }
+          const next = pruneCatchupState(
+            {
+              checked: current.checked,
+              receipts: nextReceipts,
+              updatedAt: nowMs,
+            },
+            nowMs,
+          );
+          await writeCatchupStateFile(file, next);
+          return next;
+        });
+      }
+    }
+  }
+
+  return state;
+}
+
+export async function catchupCheckHandler(
+  input: { key: string; checkedAtMs?: number },
+): Promise<{ key: string; checkedAtMs: number }> {
+  return markCatchupChecked(input.key, input.checkedAtMs);
+}
+
+export async function catchupUncheckHandler(
+  input: { key: string },
+): Promise<{ key: string }> {
+  return unmarkCatchupChecked(input.key);
+}

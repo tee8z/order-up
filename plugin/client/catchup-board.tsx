@@ -1,0 +1,921 @@
+// Reusable mobile-first Catch-up & desktop 4-column Swim-lane Board component.
+// Consumes the domain-agnostic CatchupBoardModel so both Order Up (`Now`) and
+// Ghost Kitchen (top-level Board with personas + non-software channels) render
+// the exact same layout and interaction model.
+
+import { useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import {
+  CATCHUP_BUCKETS,
+  type CatchupBucket,
+  type CatchupCard,
+  type CatchupGroupBy,
+} from "../shared/catchup";
+import {
+  BUCKET_META,
+  groupCatchupCards,
+  type CatchupBoardModel,
+  type CatchupLane,
+} from "./catchup-view";
+import { HEAT_LAMP_TINT, passBrassText } from "./pass-ui";
+
+type Colors = PluginScreenProps["theme"]["colors"];
+type PhoneFilter = "catchup" | CatchupBucket;
+
+export type CatchupBoardCallbacks = {
+  readonly onOpenAgent?: (agentId: string, card: CatchupCard) => void;
+  readonly onOpenTask?: (issueId: number) => void;
+  readonly onOpenHistory?: (runId: string) => void;
+  readonly onOpenUrl?: (url: string) => void;
+  readonly onCheck?: (card: CatchupCard) => void;
+  readonly onUncheck?: (card: CatchupCard) => void;
+  readonly onRetry?: (runId: string) => void;
+  readonly onApprovePass?: (runId: string, head: string) => void;
+  readonly onDismissEscalation?: (fingerprint: string) => void;
+  readonly onOpenBuilder?: () => void;
+  readonly onOpenHealth?: (project?: string) => void;
+  readonly checkingKey?: string | null;
+  readonly retryingRunId?: string | null;
+  readonly approvingRunId?: string | null;
+  readonly dismissingFingerprint?: string | null;
+};
+
+function toneColor(
+  tone: "danger" | "warning" | "accent" | "success" | "muted",
+  c: Colors,
+): string {
+  switch (tone) {
+    case "danger":
+      return c.statusDanger;
+    case "warning":
+      return c.statusWarning;
+    case "accent":
+      return c.accent;
+    case "success":
+      return c.statusSuccess;
+    default:
+      return c.foregroundMuted;
+  }
+}
+
+function CardActionButton({
+  label,
+  onPress,
+  c,
+  tone = "subtle",
+  disabled = false,
+  a11y,
+}: {
+  label: string;
+  onPress: () => void;
+  c: Colors;
+  tone?: "primary" | "subtle" | "success" | "warning";
+  disabled?: boolean;
+  a11y?: string;
+}) {
+  const bg =
+    tone === "primary"
+      ? c.accent
+      : tone === "success"
+        ? c.surface2
+        : tone === "warning"
+          ? c.statusWarning
+          : "transparent";
+  const fg =
+    tone === "primary" || tone === "warning"
+      ? c.accentForeground
+      : tone === "success"
+        ? c.statusSuccess
+        : c.foreground;
+  const borderColor =
+    tone === "primary"
+      ? c.accent
+      : tone === "warning"
+        ? c.statusWarning
+        : tone === "success"
+          ? c.statusSuccess
+          : c.border;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={a11y ?? label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        minHeight: 44,
+        minWidth: 44,
+        justifyContent: "center",
+        alignItems: "center",
+        paddingHorizontal: 11,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor,
+        backgroundColor: bg,
+        marginRight: 6,
+        marginTop: 6,
+        opacity: disabled ? 0.48 : pressed ? 0.72 : 1,
+      })}
+    >
+      <Text
+        accessible={false}
+        style={{
+          color: fg,
+          fontSize: 12,
+          fontWeight: tone === "primary" || tone === "warning" || tone === "success" ? "700" : "600",
+        }}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function ActorChip({ card, c }: { card: CatchupCard; c: Colors }) {
+  if (!card.actor) return null;
+  const isPersona = card.actor.kind === "persona";
+  const parts = [card.actor.name, card.actor.role, card.actor.badge].filter(Boolean);
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        backgroundColor: isPersona ? c.surface2 : "transparent",
+        borderWidth: isPersona ? 1 : 0,
+        borderColor: isPersona ? c.border : "transparent",
+        borderRadius: 6,
+        paddingHorizontal: isPersona ? 6 : 0,
+        paddingVertical: isPersona ? 1 : 0,
+        marginRight: 6,
+        maxWidth: "100%",
+      }}
+    >
+      <Text
+        numberOfLines={1}
+        style={{
+          color: isPersona ? c.foreground : c.foregroundMuted,
+          fontSize: 11.5,
+          fontWeight: isPersona ? "700" : "600",
+          flexShrink: 1,
+        }}
+      >
+        {parts.join(" · ")}
+      </Text>
+    </View>
+  );
+}
+
+function CatchupCardView({
+  card,
+  compact,
+  showContainer,
+  c,
+  callbacks,
+}: {
+  card: CatchupCard;
+  compact: boolean;
+  showContainer: boolean;
+  c: Colors;
+  callbacks: CatchupBoardCallbacks;
+}) {
+  const accent = toneColor(card.statusTone, c);
+  const borderLeftColor =
+    card.bucket === "needs_you"
+      ? accent
+      : card.bucket === "ready_to_check"
+        ? c.statusWarning
+        : card.bucket === "in_progress"
+          ? c.accent
+          : c.statusSuccess;
+  const cardBg =
+    card.bucket === "needs_you" || (card.bucket === "ready_to_check" && card.unseen)
+      ? HEAT_LAMP_TINT
+      : c.surface1;
+
+  const isChecking = callbacks.checkingKey === card.key;
+  const isRetrying = Boolean(card.runId && callbacks.retryingRunId === card.runId);
+  const isApproving = Boolean(card.runId && callbacks.approvingRunId === card.runId);
+  const isDismissing = Boolean(
+    card.watcherFingerprint && callbacks.dismissingFingerprint === card.watcherFingerprint,
+  );
+
+  const canOpenAgent = Boolean(card.agentId && callbacks.onOpenAgent);
+  const canOpenTask = Boolean(card.issueId && callbacks.onOpenTask);
+  const canOpenHistory = Boolean(card.hasHistory && card.runId && callbacks.onOpenHistory);
+
+  return (
+    <View
+      testID={`catchup-card-${card.key}`}
+      style={{
+        backgroundColor: cardBg,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: c.border,
+        borderLeftWidth: 4,
+        borderLeftColor,
+        padding: compact ? 12 : 11,
+        marginBottom: 8,
+      }}
+    >
+      {/* Row 1: Unseen dot + Persona/Station + Container + Age */}
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          marginBottom: 4,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            flexShrink: 1,
+            marginRight: 6,
+          }}
+        >
+          {card.unseen && (
+            <Text
+              accessibilityLabel="Unseen update"
+              style={{ color: borderLeftColor, fontSize: 11, fontWeight: "800", marginRight: 5 }}
+            >
+              ●
+            </Text>
+          )}
+          <ActorChip card={card} c={c} />
+          {showContainer && (
+            <Text
+              numberOfLines={1}
+              style={{ color: c.foregroundMuted, fontSize: 11.5, fontWeight: "600", marginRight: 6 }}
+            >
+              {card.containerLabel}
+            </Text>
+          )}
+          {!!card.context && (
+            <Text
+              numberOfLines={1}
+              style={{ color: c.foregroundMuted, fontSize: 11, flexShrink: 1 }}
+            >
+              {card.context}
+            </Text>
+          )}
+        </View>
+        {!!card.ageText && (
+          <Text
+            style={{
+              color: c.foregroundMuted,
+              fontSize: 11,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {card.ageText}
+          </Text>
+        )}
+      </View>
+
+      {/* Row 2: Title */}
+      <Text
+        numberOfLines={2}
+        style={{
+          color: c.foreground,
+          fontSize: compact ? 14.5 : 13.5,
+          fontWeight: "700",
+          lineHeight: compact ? 19 : 18,
+        }}
+      >
+        {card.title}
+      </Text>
+      {!!card.subtitle && (
+        <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 1 }}>
+          {card.subtitle}
+        </Text>
+      )}
+
+      {/* Row 3: Structured status micro-line */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 4 }}>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: accent,
+            fontSize: 11.5,
+            fontWeight: "700",
+            marginRight: 8,
+          }}
+        >
+          {card.statusLine}
+        </Text>
+        {!!card.confidence && (
+          <Text
+            numberOfLines={1}
+            style={{
+              color: toneColor(card.confidence.tone, c),
+              fontSize: 11,
+              fontWeight: "600",
+            }}
+          >
+            {card.confidence.label}
+          </Text>
+        )}
+      </View>
+
+      {/* Row 4: 1-2 line plain-text receipt / delta */}
+      {!!card.receipt && (
+        <Text
+          numberOfLines={2}
+          style={{
+            color: card.bucket === "done_today" ? c.foregroundMuted : c.foreground,
+            fontSize: 12.5,
+            lineHeight: 17,
+            marginTop: 4,
+            opacity: card.bucket === "done_today" ? 0.85 : 0.92,
+          }}
+        >
+          {card.receipt}
+        </Text>
+      )}
+
+      {/* Row 5: Thumb-friendly actions */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 2 }}>
+        {canOpenAgent && (
+          <CardActionButton
+            label={card.bucket === "needs_you" ? "Open thread" : "Open"}
+            tone={card.bucket === "needs_you" ? "primary" : "subtle"}
+            c={c}
+            a11y={`Open thread for ${card.title}`}
+            onPress={() => callbacks.onOpenAgent!(card.agentId!, card)}
+          />
+        )}
+        {card.action === "approve_pass" && card.runId && card.passHead && callbacks.onApprovePass && (
+          <CardActionButton
+            label={isApproving ? "Submitting…" : "Approve head"}
+            tone="primary"
+            disabled={isApproving}
+            c={c}
+            a11y={`Approve ${card.title}`}
+            onPress={() => callbacks.onApprovePass!(card.runId!, card.passHead!)}
+          />
+        )}
+        {card.action === "retry" && card.runId && callbacks.onRetry && (
+          <CardActionButton
+            label={isRetrying ? "Retrying…" : "Retry"}
+            tone="warning"
+            disabled={isRetrying}
+            c={c}
+            a11y={`Retry ${card.title}`}
+            onPress={() => callbacks.onRetry!(card.runId!)}
+          />
+        )}
+        {card.canCheck && callbacks.onCheck && (
+          <CardActionButton
+            label={isChecking ? "Saving…" : "✓ Checked"}
+            tone="success"
+            disabled={isChecking}
+            c={c}
+            a11y={`Mark ${card.title} checked`}
+            onPress={() => callbacks.onCheck!(card)}
+          />
+        )}
+        {card.bucket === "done_today" && card.checkedAtMs !== null && callbacks.onUncheck && (
+          <CardActionButton
+            label={isChecking ? "Saving…" : "Reopen"}
+            tone="subtle"
+            disabled={isChecking}
+            c={c}
+            a11y={`Move ${card.title} back to Ready to check`}
+            onPress={() => callbacks.onUncheck!(card)}
+          />
+        )}
+        {card.prUrl && callbacks.onOpenUrl && (
+          <CardActionButton
+            label="PR ↗"
+            tone="subtle"
+            c={c}
+            a11y={`Open pull request for ${card.title}`}
+            onPress={() => callbacks.onOpenUrl!(card.prUrl!)}
+          />
+        )}
+        {card.artifactUrl && callbacks.onOpenUrl && (
+          <CardActionButton
+            label="Open link ↗"
+            tone="subtle"
+            c={c}
+            a11y={`Open artifact for ${card.title}`}
+            onPress={() => callbacks.onOpenUrl!(card.artifactUrl!)}
+          />
+        )}
+        {!canOpenAgent && canOpenTask && (
+          <CardActionButton
+            label="View task"
+            tone="subtle"
+            c={c}
+            a11y={`Open task for ${card.title}`}
+            onPress={() => callbacks.onOpenTask!(card.issueId!)}
+          />
+        )}
+        {!canOpenAgent && !canOpenTask && canOpenHistory && (
+          <CardActionButton
+            label="History"
+            tone="subtle"
+            c={c}
+            a11y={`Open run history for ${card.title}`}
+            onPress={() => callbacks.onOpenHistory!(card.runId!)}
+          />
+        )}
+        {card.watcherFingerprint && callbacks.onDismissEscalation && (
+          <CardActionButton
+            label={isDismissing ? "Dismissing…" : "Dismiss"}
+            tone="subtle"
+            disabled={isDismissing}
+            c={c}
+            a11y={`Dismiss escalation for ${card.title}`}
+            onPress={() => callbacks.onDismissEscalation!(card.watcherFingerprint!)}
+          />
+        )}
+      </View>
+    </View>
+  );
+}
+
+function DesktopColumns({
+  byBucket,
+  showContainer,
+  c,
+  callbacks,
+}: {
+  byBucket: Readonly<Record<CatchupBucket, readonly CatchupCard[]>>;
+  showContainer: boolean;
+  c: Colors;
+  callbacks: CatchupBoardCallbacks;
+}) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
+      {CATCHUP_BUCKETS.map((bucket, idx) => {
+        const meta = BUCKET_META[bucket];
+        const items = byBucket[bucket];
+        const tone = toneColor(meta.tone, c);
+        return (
+          <View
+            key={bucket}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              marginLeft: idx === 0 ? 0 : 10,
+              backgroundColor: c.surface0,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: c.border,
+              padding: 8,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: 4,
+                paddingBottom: 8,
+                marginBottom: 6,
+                borderBottomWidth: 2,
+                borderBottomColor: tone,
+              }}
+            >
+              <Text
+                accessibilityRole="header"
+                style={{ color: c.foreground, fontSize: 12, fontWeight: "800", letterSpacing: 0.4 }}
+              >
+                {meta.label.toUpperCase()}
+              </Text>
+              <Text
+                style={{
+                  color: items.length > 0 ? tone : c.foregroundMuted,
+                  fontSize: 12,
+                  fontWeight: "800",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {items.length}
+              </Text>
+            </View>
+            {items.length === 0 ? (
+              <Text style={{ color: c.foregroundMuted, fontSize: 12, padding: 6 }}>
+                {meta.emptyText}
+              </Text>
+            ) : (
+              items.map((card) => (
+                <CatchupCardView
+                  key={card.key}
+                  card={card}
+                  compact={false}
+                  showContainer={showContainer}
+                  c={c}
+                  callbacks={callbacks}
+                />
+              ))
+            )}
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+function LaneBlock({
+  lane,
+  compact,
+  phoneFilter,
+  c,
+  callbacks,
+}: {
+  lane: CatchupLane;
+  compact: boolean;
+  phoneFilter: PhoneFilter;
+  c: Colors;
+  callbacks: CatchupBoardCallbacks;
+}) {
+  const [collapsed, setCollapsed] = useState(false);
+  const showHeader = lane.kind !== "priority";
+  const showContainerOnCard = lane.kind !== "container";
+  const brass = passBrassText(c);
+
+  const phoneCards =
+    phoneFilter === "catchup"
+      ? [
+          ...lane.byBucket.needs_you,
+          ...lane.byBucket.ready_to_check,
+          ...lane.byBucket.in_progress,
+        ]
+      : lane.byBucket[phoneFilter];
+
+  if (compact && phoneCards.length === 0 && showHeader) {
+    return null;
+  }
+
+  return (
+    <View style={{ marginBottom: 16 }}>
+      {showHeader && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: !collapsed }}
+          accessibilityLabel={`${collapsed ? "Expand" : "Collapse"} ${lane.label} swim lane`}
+          onPress={() => setCollapsed((prev) => !prev)}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            marginBottom: collapsed ? 0 : 8,
+            borderRadius: 8,
+            backgroundColor: c.surface1,
+            borderWidth: 1,
+            borderColor: c.border,
+            opacity: pressed ? 0.72 : 1,
+          })}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 1, marginRight: 8 }}>
+            <Text style={{ color: brass, fontSize: 12, fontWeight: "800", marginRight: 6 }}>
+              {collapsed ? "▸" : "▾"}
+            </Text>
+            <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13.5, fontWeight: "700" }}>
+              {lane.label}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+            {lane.counts.needs_you > 0 && (
+              <Text style={{ color: c.statusDanger, fontSize: 11.5, fontWeight: "700", marginLeft: 8, fontVariant: ["tabular-nums"] }}>
+                {lane.counts.needs_you} needs you
+              </Text>
+            )}
+            {lane.counts.ready_to_check > 0 && (
+              <Text style={{ color: c.statusWarning, fontSize: 11.5, fontWeight: "700", marginLeft: 8, fontVariant: ["tabular-nums"] }}>
+                {lane.counts.ready_to_check} check
+              </Text>
+            )}
+            {lane.counts.in_progress > 0 && (
+              <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "700", marginLeft: 8, fontVariant: ["tabular-nums"] }}>
+                {lane.counts.in_progress} active
+              </Text>
+            )}
+            {lane.counts.done_today > 0 && (
+              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontWeight: "600", marginLeft: 8, fontVariant: ["tabular-nums"] }}>
+                {lane.counts.done_today} done
+              </Text>
+            )}
+          </View>
+        </Pressable>
+      )}
+
+      {!collapsed &&
+        (compact ? (
+          phoneFilter === "catchup" && !showHeader ? (
+            <>
+              {(["needs_you", "ready_to_check", "in_progress"] as const).map((bucket) => {
+                const items = lane.byBucket[bucket];
+                if (items.length === 0) return null;
+                const meta = BUCKET_META[bucket];
+                const tone = toneColor(meta.tone, c);
+                return (
+                  <View key={bucket} style={{ marginBottom: 14 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        marginBottom: 6,
+                      }}
+                    >
+                      <Text
+                        accessibilityRole="header"
+                        style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "800", letterSpacing: 0.7 }}
+                      >
+                        <Text style={{ color: tone }}>● </Text>
+                        {meta.label.toUpperCase()}
+                      </Text>
+                      <Text style={{ color: tone, fontSize: 12, fontWeight: "800", fontVariant: ["tabular-nums"] }}>
+                        {items.length}
+                      </Text>
+                    </View>
+                    {items.map((card) => (
+                      <CatchupCardView
+                        key={card.key}
+                        card={card}
+                        compact
+                        showContainer={showContainerOnCard}
+                        c={c}
+                        callbacks={callbacks}
+                      />
+                    ))}
+                  </View>
+                );
+              })}
+            </>
+          ) : (
+            phoneCards.map((card) => (
+              <CatchupCardView
+                key={card.key}
+                card={card}
+                compact
+                showContainer={showContainerOnCard}
+                c={c}
+                callbacks={callbacks}
+              />
+            ))
+          )
+        ) : (
+          <DesktopColumns
+            byBucket={lane.byBucket}
+            showContainer={showContainerOnCard}
+            c={c}
+            callbacks={callbacks}
+          />
+        ))}
+    </View>
+  );
+}
+
+export function CatchupBoard({
+  model,
+  compact,
+  loading,
+  errorText,
+  c,
+  callbacks,
+  containerGroupLabel = "By project",
+}: {
+  model: CatchupBoardModel;
+  compact: boolean;
+  loading?: boolean;
+  errorText?: string | null;
+  c: Colors;
+  callbacks: CatchupBoardCallbacks;
+  containerGroupLabel?: string;
+}) {
+  const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>("catchup");
+  const [userGroupBy, setUserGroupBy] = useState<CatchupGroupBy | null>(null);
+
+  const defaultGroupBy: CatchupGroupBy = compact ? "priority" : "container";
+  const effectiveGroupBy: CatchupGroupBy =
+    userGroupBy === null
+      ? defaultGroupBy
+      : userGroupBy === "actor" && !model.hasPersonaActors
+        ? defaultGroupBy
+        : userGroupBy;
+
+  const lanes = useMemo(
+    () => groupCatchupCards(model.cards, effectiveGroupBy),
+    [model.cards, effectiveGroupBy],
+  );
+
+  const groupChoices: ReadonlyArray<{ readonly id: CatchupGroupBy; readonly label: string }> = [
+    { id: "priority", label: compact ? "Priority" : "Flat" },
+    { id: "container", label: containerGroupLabel },
+    ...(model.hasPersonaActors ? [{ id: "actor" as const, label: "By persona" }] : []),
+  ];
+
+  const phonePills: ReadonlyArray<{
+    readonly id: PhoneFilter;
+    readonly label: string;
+    readonly count: number;
+    readonly tone: "danger" | "warning" | "accent" | "success" | "muted";
+  }> = [
+    { id: "catchup", label: "Catch up", count: model.catchupCount, tone: "accent" },
+    { id: "needs_you", label: "Needs you", count: model.counts.needs_you, tone: "danger" },
+    { id: "ready_to_check", label: "Check", count: model.counts.ready_to_check, tone: "warning" },
+    { id: "in_progress", label: "Active", count: model.counts.in_progress, tone: "accent" },
+    { id: "done_today", label: "Done", count: model.counts.done_today, tone: "success" },
+  ];
+
+  const visibleCount = compact
+    ? phoneFilter === "catchup"
+      ? model.catchupCount
+      : model.counts[phoneFilter]
+    : model.cards.length;
+
+  return (
+    <View testID="catchup-board">
+      {/* Control strip: mobile bucket pills + swim-lane grouping toggle */}
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          marginBottom: 10,
+        }}
+      >
+        {compact ? (
+          <View
+            accessibilityRole="tablist"
+            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}
+          >
+            {phonePills.map((pill) => {
+              const selected = phoneFilter === pill.id;
+              const pillTone = pill.count > 0 ? toneColor(pill.tone, c) : c.foregroundMuted;
+              return (
+                <Pressable
+                  key={pill.id}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={`${pill.label}, ${pill.count}`}
+                  onPress={() => setPhoneFilter(pill.id)}
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    justifyContent: "center",
+                    paddingHorizontal: 11,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: selected ? c.accent : c.border,
+                    backgroundColor: selected ? c.surface2 : c.surface1,
+                    marginRight: 6,
+                    marginBottom: 6,
+                    opacity: pressed ? 0.72 : 1,
+                  })}
+                >
+                  <Text
+                    accessible={false}
+                    style={{
+                      color: selected ? c.foreground : c.foregroundMuted,
+                      fontSize: 12.5,
+                      fontWeight: selected ? "700" : "600",
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {pill.label}{" "}
+                    <Text style={{ color: selected ? pillTone : c.foregroundMuted }}>
+                      {pill.count}
+                    </Text>
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700", marginRight: 10, fontVariant: ["tabular-nums"] }}>
+              <Text style={{ color: model.counts.needs_you > 0 ? c.statusDanger : c.foregroundMuted }}>
+                {model.counts.needs_you} needs you
+              </Text>
+              {" · "}
+              <Text style={{ color: model.counts.ready_to_check > 0 ? c.statusWarning : c.foregroundMuted }}>
+                {model.counts.ready_to_check} ready to check
+              </Text>
+              {" · "}
+              <Text style={{ color: model.counts.in_progress > 0 ? c.accent : c.foregroundMuted }}>
+                {model.counts.in_progress} active
+              </Text>
+              {" · "}
+              <Text style={{ color: model.counts.done_today > 0 ? c.statusSuccess : c.foregroundMuted }}>
+                {model.counts.done_today} done today
+              </Text>
+            </Text>
+          </View>
+        )}
+
+        {/* Group-by swim lane toggle */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
+          {groupChoices.map((choice) => {
+            const selected = effectiveGroupBy === choice.id;
+            return (
+              <Pressable
+                key={choice.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                accessibilityLabel={`Group board ${choice.label}`}
+                onPress={() => setUserGroupBy(choice.id)}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  justifyContent: "center",
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: selected ? c.accent : c.border,
+                  backgroundColor: selected ? c.surface2 : "transparent",
+                  marginRight: 6,
+                  marginBottom: 4,
+                  opacity: pressed ? 0.72 : 1,
+                })}
+              >
+                <Text
+                  accessible={false}
+                  style={{
+                    color: selected ? c.foreground : c.foregroundMuted,
+                    fontSize: 12,
+                    fontWeight: selected ? "700" : "500",
+                  }}
+                >
+                  {choice.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {loading && model.cards.length === 0 ? (
+        <View
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 10,
+            padding: 14,
+            borderWidth: 1,
+            borderColor: c.border,
+          }}
+        >
+          <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Loading catch-up board…</Text>
+        </View>
+      ) : errorText && model.cards.length === 0 ? (
+        <View
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 10,
+            padding: 14,
+            borderWidth: 1,
+            borderColor: c.border,
+          }}
+        >
+          <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{errorText}</Text>
+        </View>
+      ) : visibleCount === 0 ? (
+        <View
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 10,
+            padding: 16,
+            borderWidth: 1,
+            borderColor: c.border,
+            borderLeftWidth: 4,
+            borderLeftColor: c.statusSuccess,
+          }}
+        >
+          <Text style={{ color: c.statusSuccess, fontSize: 15, fontWeight: "700" }}>
+            ✓ All caught up
+          </Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 3 }}>
+            {compact && phoneFilter === "catchup" && model.counts.done_today > 0
+              ? `Nothing waiting or active. ${model.counts.done_today} wrapped up today under Done.`
+              : compact && phoneFilter !== "catchup"
+                ? BUCKET_META[phoneFilter].emptyText
+                : "No active threads, unseen completions, or changes today."}
+          </Text>
+        </View>
+      ) : (
+        lanes.map((lane) => (
+          <LaneBlock
+            key={lane.key}
+            lane={lane}
+            compact={compact}
+            phoneFilter={phoneFilter}
+            c={c}
+            callbacks={callbacks}
+          />
+        ))
+      )}
+    </View>
+  );
+}

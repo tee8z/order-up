@@ -28,9 +28,10 @@ import { contributeRunCards } from "./client/run-card";
 function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) {
   const hosts = useHosts();
   const hostInfo = useHostInfo(host.id);
+  const embedded = hostInfo.data?.embeddedInGhostKitchen === true;
   const board = useRpc(orderUpBoard);
   const shown = useQuery({queryKey:["order-up.board", host.id], queryFn:() => board({}),
-    refetchInterval:30000});
+    enabled:!embedded, refetchInterval:30000});
   const builder = useBuilderLive(host.id);
   const candidateGroups = useAgents({
     hosts:[host.id],
@@ -52,6 +53,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
         serverId:host.id,
       })
     : null;
+  if (embedded) return null;
   return <SidebarRow icon="LayoutDashboard"
     active={currentScreen?.screenId === "order-up"}
     label={orderUpRowLabel(count, pulse, alias)}

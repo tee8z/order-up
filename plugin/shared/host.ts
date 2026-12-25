@@ -59,6 +59,8 @@ export const hostInfoSchema = z.object({
   webUrl: externalUrlSchema.nullable(),
   boardUrl: externalUrlSchema.nullable(),
   fleetEnabled: z.boolean().default(false),
+  /** True when hosted alongside Ghost Kitchen, which owns the single top-level sidebar entry. */
+  embeddedInGhostKitchen: z.boolean().default(false),
 });
 
 export type HostInfo = z.infer<typeof hostInfoSchema>;
