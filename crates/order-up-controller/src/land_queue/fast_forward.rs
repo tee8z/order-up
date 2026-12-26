@@ -95,7 +95,17 @@ pub(super) async fn prepare(
     cancel: CancellationToken,
 ) -> Result<AdvanceOutcome> {
     authorize(deps, profile, entry).await?;
-    let head = git_queue::squash(deps, profile, repo, remote, base, source).await?;
+    let verified_by = git_queue::verified_by_trailer_for_land_entry(&deps.db, entry, source).await;
+    let head = git_queue::squash(
+        deps,
+        profile,
+        repo,
+        remote,
+        base,
+        source,
+        Some(&verified_by),
+    )
+    .await?;
     if !transition(
         deps,
         entry,

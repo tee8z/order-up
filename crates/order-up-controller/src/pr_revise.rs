@@ -184,6 +184,7 @@ mod tests {
             files_truncated: false,
             all_commits_signed: None,
             unresolved_review_threads: None,
+            squash_commit_body: None,
         }
     }
 

@@ -1478,6 +1478,7 @@ struct MockGitHub {
     landing_prs: Mutex<BTreeMap<u64, LandingPrInfo>>,
     merged_prs: Mutex<Vec<(u64, String)>>,
     merge_methods: Mutex<Vec<PrMergeMethod>>,
+    merge_bodies: Mutex<Vec<Option<String>>>,
     comments: Mutex<Vec<(u64, String)>>,
     base_updates: Mutex<Vec<(u64, String)>>,
     ready_prs: Mutex<Vec<(u64, String)>>,
@@ -1517,6 +1518,7 @@ impl MockGitHub {
             landing_prs: Mutex::new(BTreeMap::new()),
             merged_prs: Mutex::new(Vec::new()),
             merge_methods: Mutex::new(Vec::new()),
+            merge_bodies: Mutex::new(Vec::new()),
             comments: Mutex::new(Vec::new()),
             base_updates: Mutex::new(Vec::new()),
             ready_prs: Mutex::new(Vec::new()),
@@ -1706,6 +1708,7 @@ impl GitHub for MockGitHub {
                 files_truncated: false,
                 all_commits_signed: Some(true),
                 unresolved_review_threads: Some(0),
+                squash_commit_body: None,
             });
         Ok(url)
     }
@@ -1838,6 +1841,7 @@ impl GitHub for MockGitHub {
         number: u64,
         expected_head: &str,
         method: PrMergeMethod,
+        commit_body: Option<&str>,
     ) -> AdapterResult<()> {
         self.merge_attempts.fetch_add(1, Ordering::SeqCst);
         let scripted = self.merge_script.lock().unwrap().pop_front();
@@ -1847,6 +1851,10 @@ impl GitHub for MockGitHub {
             }
         }
         self.merge_methods.lock().unwrap().push(method);
+        self.merge_bodies
+            .lock()
+            .unwrap()
+            .push(commit_body.map(ToOwned::to_owned));
         let bare = self.bare_repo_for(repository);
         let mut prs = self.landing_prs.lock().unwrap();
         let pr = prs
@@ -4193,6 +4201,7 @@ fn register_open_pr(gh: &MockGitHub, number: u64, branch: &str, head_oid: &str) 
         files_truncated: false,
         all_commits_signed: Some(true),
         unresolved_review_threads: Some(0),
+        squash_commit_body: None,
     };
     gh.landing_prs.lock().unwrap().insert(number, info.clone());
     info
@@ -4456,6 +4465,14 @@ async fn land_queue_rebases_verifies_and_merges_pr() {
     let merged = h.github.merged_prs.lock().unwrap().clone();
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].0, 101);
+    let merge_bodies = h.github.merge_bodies.lock().unwrap().clone();
+    assert_eq!(merge_bodies.len(), 1);
+    assert!(
+        merge_bodies[0]
+            .as_deref()
+            .is_some_and(|b| b.contains("Verified-by: ")),
+        "squash forge merge must attach a Verified-by trailer: {merge_bodies:?}"
+    );
     let rebased_sha = &merged[0].1;
     assert_ne!(rebased_sha, &pr_head, "PR must be rebased onto moved main");
     // Rebased commit's parent must be `moved_main`.
@@ -9637,6 +9654,11 @@ auto_open_pr = false
     assert_eq!(
         *h.github.merge_methods.lock().unwrap(),
         vec![PrMergeMethod::Rebase]
+    );
+    assert_eq!(
+        *h.github.merge_bodies.lock().unwrap(),
+        vec![None],
+        "rebase merges must not pass a Verified-by commit body"
     );
     let rebased_head = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/pr-202"]);
     let rebased_body = git_stdout(&h.bare_repo, &["show", "-s", "--format=%B", &rebased_head]);

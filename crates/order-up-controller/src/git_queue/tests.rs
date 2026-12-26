@@ -266,6 +266,10 @@ async fn moving_base_rebuilds_then_lands_only_the_verified_signed_squash() {
     let commit = run(&f.bare, &["cat-file", "commit", "main"]);
     assert!(commit.contains("gpgsig -----BEGIN SSH SIGNATURE-----"));
     assert!(commit.contains("Co-authored-by: Alice <alice@example.org>"));
+    assert!(
+        commit.lines().any(|l| l == "Verified-by: verification"),
+        "landed signed squash commit must carry a Verified-by trailer:\n{commit}"
+    );
     assert_eq!(
         *f.verifier.calls.lock().unwrap(),
         [(first.candidate.unwrap(), f.base.clone()), (landed, moved)]
@@ -1108,5 +1112,138 @@ async fn git_queue_bisects_failing_batch_isolates_culprit_and_lands_good_branche
     assert!(main_files.contains("feature"));
     assert!(main_files.contains("good.txt"));
     assert!(!main_files.contains("bad.txt"));
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn verified_by_trailer_includes_recorded_stages_and_reviewer_family() {
+    let f = Fixture::new(false).await;
+    let entry = f.deps.db.git_queue().await.unwrap().pop().unwrap();
+    let proof = entry.request.parse_review_receipt().unwrap();
+
+    // Record quick verification stages, a passing verification receipt, and an independent review.
+    f.deps
+        .db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: proof.run_id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "quick".to_owned(),
+            head: Some(f.head.clone()),
+            started: "2026-12-25T00:00:00Z".to_owned(),
+            finished: Some("2026-12-25T00:00:05Z".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(
+                json!({
+                    "stages": ["fmt", "clippy"],
+                    "skipped_stages": [],
+                })
+                .to_string(),
+            ),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+    f.deps
+        .db
+        .record_verification_receipt(order_up_db::RecordVerificationReceiptRequest {
+            target_id: "demo".to_owned(),
+            repository: "example/demo".to_owned(),
+            base_sha: f.base.clone(),
+            commit_sha: f.head.clone(),
+            tree_sha: run(&f.seed, &["rev-parse", "HEAD^{tree}"]),
+            policy_hash: "policy".to_owned(),
+            profile_hash: proof.profile_hash.clone(),
+            tier: order_up_core::land_queue::VerificationTier::Pr,
+            source: order_up_core::land_queue::VerificationReceiptSource::Pipeline,
+            patch_id: None,
+            changed_paths: vec!["feature".to_owned()],
+            passed_stages: vec!["test".to_owned()],
+            scope_json: "{}".to_owned(),
+            run_id: Some(proof.run_id.clone()),
+            pr_number: None,
+        })
+        .await
+        .unwrap();
+    f.deps
+        .db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: proof.run_id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "review".to_owned(),
+            head: Some(f.head.clone()),
+            started: "2026-12-25T00:00:06Z".to_owned(),
+            finished: Some("2026-12-25T00:00:10Z".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(
+                json!({
+                    "reviewer": { "provider": "claude", "model": "claude-sonnet-4" }
+                })
+                .to_string(),
+            ),
+            reviewer_provider: Some("claude".to_owned()),
+        })
+        .await
+        .unwrap();
+
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    f.advance(State::Landing).await;
+    f.advance(State::Merged).await;
+
+    let commit = run(&f.bare, &["cat-file", "commit", "main"]);
+    assert!(
+        commit
+            .lines()
+            .any(|l| l == "Verified-by: fmt,clippy,test,review(anthropic)"),
+        "expected exact Verified-by trailer in landed commit:\n{commit}"
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn verified_by_trailer_never_borrows_unrelated_commit_receipts() {
+    let f = Fixture::new(false).await;
+    let entry = f.deps.db.git_queue().await.unwrap().pop().unwrap();
+    let proof = entry.request.parse_review_receipt().unwrap();
+
+    // Seed a verification receipt for a DIFFERENT commit in the same repository.
+    f.deps
+        .db
+        .record_verification_receipt(order_up_db::RecordVerificationReceiptRequest {
+            target_id: "demo".to_owned(),
+            repository: "example/demo".to_owned(),
+            base_sha: f.base.clone(),
+            commit_sha: "f".repeat(40),
+            tree_sha: "e".repeat(40),
+            policy_hash: "policy".to_owned(),
+            profile_hash: proof.profile_hash.clone(),
+            tier: order_up_core::land_queue::VerificationTier::Pr,
+            source: order_up_core::land_queue::VerificationReceiptSource::Pipeline,
+            patch_id: None,
+            changed_paths: vec!["other".to_owned()],
+            passed_stages: vec!["borrowed_stage".to_owned()],
+            scope_json: "{}".to_owned(),
+            run_id: None,
+            pr_number: None,
+        })
+        .await
+        .unwrap();
+
+    f.advance(State::Building).await;
+    f.advance(State::Verifying).await;
+    f.advance(State::Landing).await;
+    f.advance(State::Merged).await;
+
+    let commit = run(&f.bare, &["cat-file", "commit", "main"]);
+    assert!(
+        !commit.contains("borrowed_stage"),
+        "must never borrow another commit's verification stages:\n{commit}"
+    );
+    assert!(
+        commit.lines().any(|l| l == "Verified-by: verification"),
+        "expected fallback Verified-by trailer:\n{commit}"
+    );
     f.stop().await;
 }

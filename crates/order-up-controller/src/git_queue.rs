@@ -11,10 +11,11 @@ use anyhow::{bail, ensure, Context, Result};
 use order_up_adapters::command::{CommandRunner, CommandSpec};
 use order_up_core::config::{ProjectRegistry, RuntimeMode, TargetProfile};
 use order_up_core::git_queue::{
-    bisect_batch, git_coalesce_decision, plan_git_batch, AuthorizedLanding, BatchReceiptInfo,
-    CoalesceDecision, GitQueueEntry, GitQueueState as State, GitVerificationReceipt,
+    bisect_batch, extract_reviewer_families, format_verified_by_trailer, git_coalesce_decision,
+    plan_git_batch, AuthorizedLanding, BatchReceiptInfo, CoalesceDecision, GitQueueEntry,
+    GitQueueState as State, GitVerificationReceipt,
 };
-use order_up_core::land_queue::scrub_secrets;
+use order_up_core::land_queue::{scrub_secrets, LandQueueEntry};
 use order_up_db::OrderUpWriteDb;
 use tokio_util::sync::CancellationToken;
 
@@ -165,6 +166,227 @@ async fn fetch_head(
     Ok(head)
 }
 
+fn json_string_array(val: Option<&serde_json::Value>) -> Vec<String> {
+    val.and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) struct VerifiedByQuery<'a> {
+    pub run_id: Option<&'a str>,
+    pub attempt: Option<i64>,
+    pub head: &'a str,
+    pub repository: &'a str,
+    pub pr_number: Option<u64>,
+    pub review_detail: Option<&'a serde_json::Value>,
+    pub fallback: &'a str,
+}
+
+async fn collect_verified_by_evidence(
+    db: &OrderUpWriteDb,
+    q: &VerifiedByQuery<'_>,
+) -> (Vec<String>, Vec<String>) {
+    let mut quick_stages: Vec<String> = Vec::new();
+    let mut full_stages: Vec<String> = Vec::new();
+    let mut reviewer_families: Vec<String> = Vec::new();
+
+    if let Some(detail) = q.review_detail {
+        reviewer_families.extend(extract_reviewer_families(detail));
+    }
+
+    if let Some(run_id) = q.run_id {
+        let resolved_attempt = match q.attempt {
+            Some(a) => Some(a),
+            None => db
+                .read_handle()
+                .run_by_id(run_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.attempt),
+        };
+        if let Some(att) = resolved_attempt {
+            if let Ok(records) = db.pr_evidence_records(run_id, att, q.head).await {
+                let quick_passed = records
+                    .rounds
+                    .iter()
+                    .rev()
+                    .find(|r| r.kind == "quick")
+                    .is_some_and(|r| r.outcome.as_deref() == Some("pass"));
+                let full_passed = records
+                    .rounds
+                    .iter()
+                    .rev()
+                    .find(|r| r.kind == "full")
+                    .is_some_and(|r| r.outcome.as_deref() == Some("pass"));
+
+                if let Some(vi) = records
+                    .verifier_inputs
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                {
+                    let is_remote_ci = vi.get("runtime").and_then(serde_json::Value::as_str)
+                        == Some("remote")
+                        && vi.get("remote_verifier") != Some(&serde_json::json!("sandbox"));
+                    if is_remote_ci {
+                        if full_passed {
+                            full_stages.push("remote-ci".to_owned());
+                        }
+                    } else {
+                        if quick_passed {
+                            quick_stages.extend(json_string_array(vi.get("quick_stages")));
+                        }
+                        if full_passed {
+                            full_stages.extend(json_string_array(vi.get("stages")));
+                        }
+                    }
+                }
+                // Check quick round independently of full stages, requiring outcome == "pass".
+                if quick_stages.is_empty() {
+                    if let Some(qr) = records
+                        .rounds
+                        .iter()
+                        .rev()
+                        .find(|r| r.kind == "quick" && r.outcome.as_deref() == Some("pass"))
+                    {
+                        if let Some(order_up_core::rounds::RoundDetail::Quick(detail)) =
+                            qr.detail.as_deref().and_then(|raw| {
+                                order_up_core::rounds::RoundDetail::parse_for_kind("quick", raw)
+                                    .ok()
+                            })
+                        {
+                            quick_stages.extend(detail.stages);
+                        }
+                    }
+                }
+                if reviewer_families.is_empty() {
+                    if let Some(rev) = records
+                        .rounds
+                        .iter()
+                        .rev()
+                        .find(|r| r.kind == "review" && r.outcome.as_deref() == Some("pass"))
+                    {
+                        if let Some(val) = rev
+                            .detail
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        {
+                            reviewer_families.extend(extract_reviewer_families(&val));
+                        }
+                        if reviewer_families.is_empty() {
+                            if let Some(prov) = rev.reviewer_provider.as_deref() {
+                                let fam =
+                                    order_up_core::autonomy::infer_model_family(prov, "", None);
+                                if fam != "unknown" {
+                                    reviewer_families.push(fam);
+                                } else {
+                                    reviewer_families.push(prov.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if reviewer_families.is_empty() {
+                if let Ok(Some(raw)) = db.passing_review_detail(run_id, att, q.head).await {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        reviewer_families.extend(extract_reviewer_families(&val));
+                    }
+                }
+            }
+        }
+    }
+
+    // Only consult verification_receipts when full_stages are still empty, and strictly
+    // require an exact `commit_sha == q.head` match so we never borrow another commit's proof.
+    if full_stages.is_empty() {
+        if let Ok(receipts) = db
+            .read_handle()
+            .list_verification_receipts(Some(q.repository), None, q.pr_number, 10)
+            .await
+        {
+            if let Some(receipt) = receipts
+                .iter()
+                .find(|r| r.commit_sha == q.head && !r.passed_stages.is_empty())
+            {
+                full_stages.extend(receipt.passed_stages.iter().cloned());
+            }
+        }
+    }
+
+    let mut stages = quick_stages;
+    stages.extend(full_stages);
+    (stages, reviewer_families)
+}
+
+/// Collect a bounded, secret-free `Verified-by:` trailer from persisted run evidence,
+/// verification receipts, and independent review details. Best-effort: never blocks landing.
+pub(crate) async fn verified_by_trailer_for_run(
+    db: &OrderUpWriteDb,
+    q: VerifiedByQuery<'_>,
+) -> String {
+    let (stages, reviewer_families) = collect_verified_by_evidence(db, &q).await;
+    format_verified_by_trailer(&stages, &reviewer_families, q.fallback)
+}
+
+pub(crate) async fn verified_by_trailer_for_land_entry(
+    db: &OrderUpWriteDb,
+    entry: &LandQueueEntry,
+    head: &str,
+) -> String {
+    let fallback = if entry.run_id.is_some() {
+        "verification"
+    } else {
+        "land-queue"
+    };
+    let lookup_head = if entry.run_id.is_some() {
+        entry.queued_head.as_str()
+    } else {
+        head
+    };
+    let (mut stages, mut reviewer_families) = collect_verified_by_evidence(
+        db,
+        &VerifiedByQuery {
+            run_id: entry.run_id.as_deref(),
+            attempt: None,
+            head: lookup_head,
+            repository: &entry.repository,
+            pr_number: Some(entry.pr_number),
+            review_detail: None,
+            fallback,
+        },
+    )
+    .await;
+    // Also check exact-head receipts on the rebased/landed head when the queued head
+    // had no recorded stage list (even if reviewer_families was already found).
+    if lookup_head != head && stages.is_empty() {
+        let (rebased_stages, rebased_reviewers) = collect_verified_by_evidence(
+            db,
+            &VerifiedByQuery {
+                run_id: entry.run_id.as_deref(),
+                attempt: None,
+                head,
+                repository: &entry.repository,
+                pr_number: Some(entry.pr_number),
+                review_detail: None,
+                fallback,
+            },
+        )
+        .await;
+        stages = rebased_stages;
+        if reviewer_families.is_empty() {
+            reviewer_families = rebased_reviewers;
+        }
+    }
+    format_verified_by_trailer(&stages, &reviewer_families, fallback)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn squash(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
@@ -172,6 +394,7 @@ pub(crate) async fn squash(
     remote: &str,
     base: &str,
     head: &str,
+    verified_by: Option<&str>,
 ) -> Result<String> {
     let runner = deps.runner.as_ref();
     let key = deps
@@ -221,6 +444,14 @@ pub(crate) async fn squash(
     let mut message = format!("{title}\n\nCo-authored-by: {name} <{email}>\n");
     if profile.signoff {
         message.push_str("Signed-off-by: Order Up <order-up@localhost>\n");
+    }
+    if let Some(trailer) = verified_by.map(str::trim).filter(|t| !t.is_empty()) {
+        ensure!(
+            !trailer.contains(['\r', '\n']) && trailer.starts_with("Verified-by: "),
+            "Invalid Verified-by trailer"
+        );
+        message.push_str(trailer);
+        message.push('\n');
     }
     let email_setting = runner
         .run(git(repo, &["config", "--get", "user.email"]))
@@ -446,7 +677,31 @@ async fn step(
         if head != req.source_head {
             return Ok(State::Stale);
         }
-        entry.candidate = Some(squash(deps, profile, repo, &remote, &base, &head).await?);
+        let verified_by = verified_by_trailer_for_run(
+            &deps.db,
+            VerifiedByQuery {
+                run_id: Some(&proof.run_id),
+                attempt: proof.attempt_i64().ok(),
+                head: &head,
+                repository: &profile.repository,
+                pr_number: None,
+                review_detail: proof.detail.as_ref(),
+                fallback: "verification",
+            },
+        )
+        .await;
+        entry.candidate = Some(
+            squash(
+                deps,
+                profile,
+                repo,
+                &remote,
+                &base,
+                &head,
+                Some(&verified_by),
+            )
+            .await?,
+        );
         entry.base = Some(base);
         entry.message = None;
         return Ok(State::Verifying);
@@ -1009,7 +1264,35 @@ async fn run_git_batch_inner(
                 let _ = advance_git_path(&deps.db, &mut entry, &[State::Stale]).await?;
                 continue;
             }
-            match squash(deps, profile, &repo, &remote, &cur_base, &head).await {
+            let verified_by = match entry.request.parse_review_receipt() {
+                Ok(proof) => {
+                    verified_by_trailer_for_run(
+                        &deps.db,
+                        VerifiedByQuery {
+                            run_id: Some(&proof.run_id),
+                            attempt: proof.attempt_i64().ok(),
+                            head: &head,
+                            repository: &profile.repository,
+                            pr_number: None,
+                            review_detail: proof.detail.as_ref(),
+                            fallback: "verification",
+                        },
+                    )
+                    .await
+                }
+                Err(_) => format_verified_by_trailer(&[], &[], "verification"),
+            };
+            match squash(
+                deps,
+                profile,
+                &repo,
+                &remote,
+                &cur_base,
+                &head,
+                Some(&verified_by),
+            )
+            .await
+            {
                 Ok(candidate) => {
                     let parent_base = cur_base.clone();
                     cur_base = candidate.clone();
