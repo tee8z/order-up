@@ -18,10 +18,12 @@ function fmtRatio(value: number | null | undefined, suffix = ""): string {
 export function VerifiedAutonomyPanel({
   report,
   headingPrefix = "VERIFIED AUTONOMY",
+  scopeLabel = "EVAL",
   c,
 }: {
   report: VerifiedAutonomyReport | null | undefined;
   headingPrefix?: string;
+  scopeLabel?: string;
   c: Colors;
 }) {
   if (!report) return null;
@@ -59,8 +61,8 @@ export function VerifiedAutonomyPanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.6 }}
         >
-          <Text style={{ color: passBrassText(c) }}>{headingPrefix}</Text> · {report.window_days}D FLEET
-          EVAL
+          <Text style={{ color: passBrassText(c) }}>{headingPrefix}</Text> · {report.window_days}D{" "}
+          {scopeLabel}
         </Text>
         <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
           {m.verified_merged_runs}/{m.terminal_runs} verified merged

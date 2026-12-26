@@ -16,7 +16,6 @@ import {
   type BuilderRecentGate,
   type BuilderStaleGate,
   type BuilderSummary,
-  type BuilderWitnessAlert,
 } from "../shared/builder-board";
 import {
   isSpeculativeLaneActive,
@@ -37,7 +36,7 @@ import {
   type FastRunsResult,
 } from "../shared/ops-api";
 import { signalSpec, type AndonSignal } from "./andon-view";
-import { buildWorkInMotion, formatObservedTime, type WorkInMotionRow } from "./plugin-views";
+import { buildWorkInMotion, formatObservedTime } from "./plugin-views";
 import { formatProviderModel } from "./provider-format";
 import {
   BridgeBurner,
@@ -837,444 +836,6 @@ function RecentGateRow({
   );
 }
 
-function WitnessStrip({
-  alerts,
-  liveAgentIds,
-  openAgent,
-  openHealth,
-  c,
-}: {
-  alerts: readonly BuilderWitnessAlert[];
-  liveAgentIds: ReadonlySet<string>;
-  openAgent?: (id: string) => void;
-  openHealth?: (project?: string) => void;
-  c: Colors;
-}) {
-  if (alerts.length === 0) return null;
-  const hasSevere = alerts.some((a) => a.kind === "thrashing" || a.kind === "hung");
-  const borderCol = hasSevere ? c.statusDanger : c.statusWarning;
-  return (
-    <View
-      style={{
-        backgroundColor: hasSevere ? c.surface1 : HEAT_LAMP_TINT,
-        borderRadius: 12,
-        padding: 12,
-        borderWidth: 1,
-        borderColor: borderCol,
-        borderLeftWidth: 4,
-        borderLeftColor: borderCol,
-        marginBottom: 14,
-      }}
-    >
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: 8,
-        }}
-      >
-        <Text
-          accessibilityRole="header"
-          style={{ color: borderCol, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
-        >
-          WITNESS · AGENTS NEEDING A LOOK ({alerts.length})
-        </Text>
-        {openHealth && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Inspect all agents in Health"
-            onPress={() => openHealth()}
-            style={({ pressed }) => ({
-              minHeight: 44,
-              justifyContent: "center",
-              paddingHorizontal: 8,
-              opacity: pressed ? 0.72 : 1,
-            })}
-          >
-            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Open Health ›</Text>
-          </Pressable>
-        )}
-      </View>
-      {alerts.map((alert, idx) => {
-        const severe = alert.kind === "thrashing" || alert.kind === "hung";
-        const tone = severe ? c.statusDanger : c.statusWarning;
-        const badge =
-          alert.kind === "thrashing"
-            ? "■ THRASHING"
-            : alert.kind === "hung"
-              ? "■ HUNG"
-              : "! LONG TURN";
-        const repoLabel = alert.project ? alert.project.split("/").pop() : null;
-        const canOpen = Boolean(openAgent && liveAgentIds.has(alert.agentId));
-        return (
-          <View
-            key={`witness:${alert.agentId}`}
-            style={{
-              borderTopWidth: idx === 0 ? 0 : 1,
-              borderTopColor: c.border,
-              paddingTop: idx === 0 ? 0 : 8,
-              marginTop: idx === 0 ? 0 : 8,
-              flexDirection: "row",
-              flexWrap: "wrap",
-              justifyContent: "space-between",
-              alignItems: "center",
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 180, marginRight: 8 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-                <View
-                  style={{
-                    paddingHorizontal: 6,
-                    paddingVertical: 1,
-                    borderRadius: 5,
-                    borderWidth: 1,
-                    borderColor: tone,
-                    backgroundColor: c.surface2,
-                    marginRight: 6,
-                  }}
-                >
-                  <Text style={{ color: tone, fontSize: 10.5, fontWeight: "700" }}>{badge}</Text>
-                </View>
-                {!!repoLabel && (
-                  <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700", marginRight: 6 }}>
-                    {repoLabel}
-                  </Text>
-                )}
-                <Text style={{ color: c.foreground, fontSize: 12.5, flexShrink: 1 }} numberOfLines={1}>
-                  {alert.title}
-                </Text>
-              </View>
-              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
-                {alert.summary}
-                {alert.model ? ` · ${alert.model}` : ""}
-              </Text>
-            </View>
-            <View style={{ flexDirection: "row", alignItems: "center", marginTop: 4 }}>
-              {canOpen && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Open chat for ${alert.title}`}
-                  onPress={() => openAgent!(alert.agentId)}
-                  style={({ pressed }) => ({
-                    minHeight: 44,
-                    minWidth: 44,
-                    justifyContent: "center",
-                    alignItems: "center",
-                    paddingHorizontal: 12,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: c.border,
-                    backgroundColor: c.surface2,
-                    marginRight: openHealth ? 8 : 0,
-                    opacity: pressed ? 0.72 : 1,
-                  })}
-                >
-                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Chat ↗</Text>
-                </Pressable>
-              )}
-              {openHealth && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Inspect ${alert.project ?? "kitchen"} in Health`}
-                  onPress={() => openHealth(alert.project ?? undefined)}
-                  style={({ pressed }) => ({
-                    minHeight: 44,
-                    minWidth: 44,
-                    justifyContent: "center",
-                    alignItems: "center",
-                    paddingHorizontal: 12,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: c.border,
-                    backgroundColor: c.surface2,
-                    opacity: pressed ? 0.72 : 1,
-                  })}
-                >
-                  <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                    Health ›
-                  </Text>
-                </Pressable>
-              )}
-            </View>
-          </View>
-        );
-      })}
-    </View>
-  );
-}
-
-function WorkInMotionStrip({
-  rows,
-  witnessAlerts,
-  liveAgentIds,
-  openAgent,
-  c,
-}: {
-  rows: readonly WorkInMotionRow[];
-  witnessAlerts: readonly BuilderWitnessAlert[];
-  liveAgentIds: ReadonlySet<string>;
-  openAgent?: (id: string) => void;
-  c: Colors;
-}) {
-  if (rows.length === 0) return null;
-  const witnessByAgent = new Map<string, BuilderWitnessAlert>();
-  for (const alert of witnessAlerts) {
-    if (!witnessByAgent.has(alert.agentId)) {
-      witnessByAgent.set(alert.agentId, alert);
-    }
-  }
-  return (
-    <View
-      style={{
-        backgroundColor: c.surface0,
-        borderRadius: 12,
-        padding: 12,
-        borderWidth: 1,
-        borderColor: c.border,
-        marginBottom: 14,
-      }}
-    >
-      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-        <Text
-          accessibilityRole="header"
-          style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
-        >
-          <Text style={{ color: passBrassText(c) }}>ACTIVE TICKETS</Text> · WORK IN MOTION ({rows.length})
-        </Text>
-        <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>Tap a live row to open chat · ↩︎ fail re-preps</Text>
-      </View>
-      {rows.map((row) => {
-        const canOpen = Boolean(row.agentId && openAgent && liveAgentIds.has(row.agentId));
-        const inGate = Boolean(row.gateLabel);
-        const inQueue = row.queuePosition !== null;
-        const gateColor = row.exclusive ? exclusiveAccent(c) : c.accent;
-        const codingReturned = row.inCoding && row.refiredFromGate && !inGate && !inQueue;
-        const repoLabel = row.project ? row.project.split("/").pop() : row.place;
-        const codingDur = duration(row.codingMinutes);
-        const queueDur = duration(row.queueMinutes);
-        const gateDur = duration(row.gateMinutes);
-        const providerLabel = formatProviderModel(row.provider, row.model);
-        const rowWitness = row.agentId ? witnessByAgent.get(row.agentId) ?? null : null;
-        const witnessSevere =
-          rowWitness != null && (rowWitness.kind === "thrashing" || rowWitness.kind === "hung");
-        const witnessLabel = !rowWitness
-          ? null
-          : rowWitness.kind === "thrashing"
-            ? rowWitness.failStreak > 0
-              ? `■ ${rowWitness.failStreak} fails in a row`
-              : "■ Thrashing"
-            : rowWitness.kind === "hung"
-              ? "■ hung (124)"
-              : `! ${duration(rowWitness.minutes) || "25m+"} no gate`;
-        const content = (
-          <View
-            style={{
-              backgroundColor: codingReturned ? HEAT_LAMP_TINT : c.surface1,
-              borderRadius: 9,
-              padding: 10,
-              marginBottom: 6,
-              borderWidth: 1,
-              borderColor: witnessSevere
-                ? c.statusDanger
-                : codingReturned || rowWitness
-                  ? c.statusWarning
-                  : c.border,
-              borderLeftWidth: 3,
-              borderLeftColor: witnessSevere
-                ? c.statusDanger
-                : inGate
-                  ? gateColor
-                  : inQueue
-                    ? c.statusWarning
-                    : codingReturned || rowWitness
-                      ? c.statusWarning
-                      : signalColor(row.signal, c),
-            }}
-          >
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", flex: 1, marginRight: 8 }}>
-                {!!row.issueRef && (
-                  <Text style={{ color: c.foreground, fontSize: 11, fontWeight: "700", marginRight: 6 }}>
-                    {row.issueRef}
-                  </Text>
-                )}
-                {!!repoLabel && (
-                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700", marginRight: 6 }}>
-                    {repoLabel}
-                  </Text>
-                )}
-                <Text style={{ color: c.foreground, fontSize: 13, flexShrink: 1 }} numberOfLines={1}>
-                  {row.title}
-                </Text>
-                {!!providerLabel && (
-                  <View
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1,
-                      borderRadius: 5,
-                      borderWidth: 1,
-                      borderColor: c.border,
-                      backgroundColor: c.surface2,
-                      marginLeft: 6,
-                    }}
-                  >
-                    <Text style={{ color: c.foreground, fontSize: 10.5, fontWeight: "600" }} numberOfLines={1}>
-                      {providerLabel}
-                    </Text>
-                  </View>
-                )}
-                {witnessLabel && (
-                  <View
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1,
-                      borderRadius: 5,
-                      borderWidth: 1,
-                      borderColor: witnessSevere ? c.statusDanger : c.statusWarning,
-                      backgroundColor: c.surface2,
-                      marginLeft: 6,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: witnessSevere ? c.statusDanger : c.statusWarning,
-                        fontSize: 10.5,
-                        fontWeight: "700",
-                      }}
-                    >
-                      {witnessLabel}
-                    </Text>
-                  </View>
-                )}
-              </View>
-              {canOpen && (
-                <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Chat ↗</Text>
-              )}
-            </View>
-            {row.refiredFromGate && (
-              <Text style={{ color: codingReturned ? c.statusWarning : passBrassText(c), fontSize: 11, fontWeight: "700", marginTop: 4 }}>
-                {codingReturned
-                  ? `↩︎ Sent back from gate${row.lastFailedGateOutcome ? ` (${row.lastFailedGateOutcome})` : ""} · back in Coding`
-                  : `↩︎ Retrying after gate fail${row.lastFailedGateOutcome ? ` (${row.lastFailedGateOutcome})` : ""}`}
-              </Text>
-            )}
-            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: "700",
-                  color: codingReturned
-                    ? c.statusWarning
-                    : row.inCoding
-                      ? signalColor(row.signal, c)
-                      : c.statusSuccess,
-                }}
-              >
-                {codingReturned
-                  ? `↩︎ Coding${codingDur ? ` ${codingDur}` : ""}`
-                  : row.inCoding
-                    ? `${signalSpec(row.signal).symbol} Coding${codingDur ? ` ${codingDur}` : ""}`
-                    : "✓ Coding"}
-              </Text>
-              <Text style={{ color: inQueue || inGate ? c.accent : c.border, fontSize: 11, marginHorizontal: 6 }}>→</Text>
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: inQueue ? "700" : "600",
-                  color: inQueue
-                    ? row.exclusive && !row.queueBlocked
-                      ? exclusiveAccent(c)
-                      : c.statusWarning
-                    : inGate
-                      ? c.statusSuccess
-                      : c.foregroundMuted,
-                }}
-              >
-                {inQueue
-                  ? `▽ #${row.queuePosition}${row.exclusive ? " whole" : ""}${queueDur ? ` ${queueDur}` : ""}`
-                  : inGate
-                    ? `✓ Queue${row.queueMinutes != null && row.queueMinutes >= 0.25 && queueDur ? ` ${queueDur}` : ""}`
-                    : "· Queue"}
-              </Text>
-              <Text
-                style={{
-                  color: row.queueBlocked ? c.statusWarning : inGate ? gateColor : c.border,
-                  fontSize: 11,
-                  marginHorizontal: 6,
-                }}
-              >
-                {row.queueBlocked ? "⊘" : "→"}
-              </Text>
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: inGate ? "700" : "600",
-                  color: inGate ? gateColor : row.queueBlocked ? c.statusWarning : c.foregroundMuted,
-                }}
-              >
-                {inGate ? `▶ ${row.gateLabel}${gateDur ? ` ${gateDur}` : ""}` : "· Gate"}
-              </Text>
-              <Text
-                style={{
-                  color: row.refiredFromGate ? c.statusWarning : c.border,
-                  fontSize: 11,
-                  fontWeight: row.refiredFromGate ? "700" : "500",
-                  marginLeft: 6,
-                }}
-              >
-                ↩︎
-              </Text>
-              {row.phases.length > 0 && (
-                <View
-                  accessible
-                  accessibilityLabel={`Phases: ${row.phases.map((p) => `${p.title} ${p.state}`).join(", ")}`}
-                  style={{ flexDirection: "row", alignItems: "center", marginLeft: 10 }}
-                >
-                  {row.phases.map((p, idx) => (
-                    <View
-                      key={`${p.title}:${idx}`}
-                      style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: 4,
-                        marginRight: 3,
-                        backgroundColor:
-                          p.state === "done"
-                            ? c.statusSuccess
-                            : p.state === "running"
-                              ? c.accent
-                              : p.state === "failed"
-                                ? c.statusDanger
-                                : c.border,
-                      }}
-                    />
-                  ))}
-                </View>
-              )}
-            </View>
-          </View>
-        );
-        if (canOpen) {
-          return (
-            <Pressable
-              key={row.key}
-              accessibilityRole="button"
-              accessibilityLabel={`Open chat for ${row.title}`}
-              onPress={() => openAgent!(row.agentId!)}
-              style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
-            >
-              {content}
-            </Pressable>
-          );
-        }
-        return <View key={row.key}>{content}</View>;
-      })}
-    </View>
-  );
-}
-
 function LandQueueFailureCardView({
   card,
   c,
@@ -1568,14 +1129,6 @@ function ManagedRunsPanel({
             <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
         </View>
-      )}
-
-      {/* Only explains hidden run actions; it says nothing about run history. */}
-      {!canMutate && access.reason !== "loading" && shownRuns.length > 0 && (
-        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginBottom: 8 }}>
-          Run actions unavailable · {access.label}
-          {access.detail ? ` (${access.detail})` : ""}
-        </Text>
       )}
 
       {shownRuns.length === 0 ? (
@@ -2189,6 +1742,7 @@ export function BuilderLanes({
   onRefresh: () => void;
   c: Colors;
 }) {
+  const [showHistory, setShowHistory] = useState(false);
   const askLandQueue = useRpc(orderUpLandQueue);
   const askRuns = useRpc(orderUpRuns);
   const landQueueQuery = useQuery<LandQueueSnapshot>({
@@ -2591,44 +2145,44 @@ export function BuilderLanes({
             )}
           </View>
         </View>
-        <View
-          style={{
-            marginTop: 8,
-            paddingTop: 6,
-            paddingHorizontal: 8,
-            paddingBottom: 4,
-            borderTopWidth: 1,
-            borderStyle: "dashed",
-            borderColor: refireHot ? c.statusWarning : c.border,
-            borderRadius: 6,
-            backgroundColor: refireHot ? HEAT_LAMP_TINT : "transparent",
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-          }}
-        >
-          <Text
+        {refireHot && (
+          <View
             style={{
-              color: refireHot ? c.statusWarning : brassText,
-              fontSize: 11,
-              fontWeight: "700",
-              marginRight: 6,
+              marginTop: 8,
+              paddingTop: 6,
+              paddingHorizontal: 8,
+              paddingBottom: 4,
+              borderTopWidth: 1,
+              borderStyle: "dashed",
+              borderColor: c.statusWarning,
+              borderRadius: 6,
+              backgroundColor: HEAT_LAMP_TINT,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
             }}
           >
-            ↩︎ REFIRE LOOP
-          </Text>
-          <Text style={{ color: refireHot ? c.foreground : c.foregroundMuted, fontSize: 11, flexShrink: 1 }}>
-            {refireHot
-              ? [
-                  refiredInCodingCount > 0 ? `${refiredInCodingCount} back in Coding` : "",
-                  refiredRetryingCount > 0 ? `${refiredRetryingCount} re-gating` : "",
-                  failedCount > 0 ? `${failedCount} failed gate${failedCount === 1 ? "" : "s"}` : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · ") + " · returns to 01 PREP"
-              : "Failed gate or review sends ticket back to 01 PREP · Coding"}
-          </Text>
-        </View>
+            <Text
+              style={{
+                color: c.statusWarning,
+                fontSize: 11,
+                fontWeight: "700",
+                marginRight: 6,
+              }}
+            >
+              ↩︎ REFIRE LOOP
+            </Text>
+            <Text style={{ color: c.foreground, fontSize: 11, flexShrink: 1 }}>
+              {[
+                refiredInCodingCount > 0 ? `${refiredInCodingCount} back in Coding` : "",
+                refiredRetryingCount > 0 ? `${refiredRetryingCount} re-gating` : "",
+                failedCount > 0 ? `${failedCount} failed gate${failedCount === 1 ? "" : "s"}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ") + " · returns to 01 PREP"}
+            </Text>
+          </View>
+        )}
       </View>
 
       {builder.detailsOmitted && (
@@ -2636,22 +2190,6 @@ export function BuilderLanes({
           Only totals are available. Worker details exceeded the snapshot size limit.
         </Text>
       )}
-
-      <WitnessStrip
-        alerts={builder.witnessAlerts}
-        liveAgentIds={liveAgentIds}
-        openAgent={openAgent}
-        openHealth={openHealth}
-        c={c}
-      />
-
-      <WorkInMotionStrip
-        rows={motionRows}
-        witnessAlerts={builder.witnessAlerts}
-        liveAgentIds={liveAgentIds}
-        openAgent={openAgent}
-        c={c}
-      />
 
       {builder.detailsOmitted && !builder.remote ? null : builder.remote ? (
         <RemoteFloor key={hostId} first={builder.remote} hostId={hostId} c={c} />
@@ -2809,43 +2347,68 @@ export function BuilderLanes({
               />
             ))}
 
-          {shared && (
-            <View style={{ flexDirection: compact ? "column" : "row", flexWrap: "wrap" }}>
-              {shared.slots.map((slot, idx) => (
-                <GateSlotCard
-                  key={`slot-${idx + 1}`}
-                  label={`Slot ${idx + 1}`}
-                  item={slot}
-                  blocked={builder.gateBlocked}
-                  remGb={remGb}
-                  remJobs={remJobs}
-                  compact={compact}
-                  liveAgentIds={liveAgentIds}
-                  openAgent={openAgent}
-                  c={c}
-                />
-              ))}
-            </View>
-          )}
+          {shared && (() => {
+            const occupiedSlots = shared.slots
+              .map((slot, idx) => ({ slot, idx }))
+              .filter(({ slot }) => slot !== null);
+            const freeCount = shared.slots.length - occupiedSlots.length;
+            return (
+              <View>
+                {occupiedSlots.length > 0 ? (
+                  <View style={{ flexDirection: compact ? "column" : "row", flexWrap: "wrap" }}>
+                    {occupiedSlots.map(({ slot, idx }) => (
+                      <GateSlotCard
+                        key={`slot-${idx + 1}`}
+                        label={`Slot ${idx + 1}`}
+                        item={slot}
+                        blocked={builder.gateBlocked}
+                        remGb={remGb}
+                        remJobs={remJobs}
+                        compact={compact}
+                        liveAgentIds={liveAgentIds}
+                        openAgent={openAgent}
+                        c={c}
+                      />
+                    ))}
+                  </View>
+                ) : builder.gateBlocked ? (
+                  <Text
+                    accessibilityRole="alert"
+                    style={{ color: c.statusWarning, fontSize: 12.5, fontWeight: "700", paddingVertical: 4 }}
+                  >
+                    BLOCKED · {shared.slots.length} burners held ({gb(remGb)} GiB · {remJobs} jobs)
+                  </Text>
+                ) : (
+                  <Text style={{ color: c.foregroundMuted, fontSize: 12.5, paddingVertical: 4 }}>
+                    All {shared.slots.length} burners open ({gb(remGb)} GiB · {remJobs} jobs available)
+                  </Text>
+                )}
+                {occupiedSlots.length > 0 && freeCount > 0 && (
+                  <Text
+                    style={{
+                      color: builder.gateBlocked ? c.statusWarning : c.foregroundMuted,
+                      fontSize: 11.5,
+                      fontWeight: builder.gateBlocked ? "700" : "400",
+                      marginTop: 2,
+                    }}
+                  >
+                    {builder.gateBlocked
+                      ? `BLOCKED · ${freeCount} ${freeCount === 1 ? "burner" : "burners"} held (${gb(remGb)} GiB · ${remJobs} jobs)`
+                      : `${freeCount} open ${freeCount === 1 ? "burner" : "burners"} (${gb(remGb)} GiB · ${remJobs} jobs free)`}
+                  </Text>
+                )}
+              </View>
+            );
+          })()}
         </View>
       </View>
 
       )}
 
-      {/* The Pass (shown when active or recently dequeued PRs exist) */}
+      {/* 04 The Pass (shown when active or recently dequeued PRs exist) */}
       <LandQueuePanel snapshot={landQueueQuery.data} openUrl={openUrl} c={c} />
 
-      {/* Managed Runs & Recent History (fast /api/v1/runs) */}
-      <ManagedRunsPanel
-        hostId={hostId}
-        runsData={runsQuery.data}
-        isLoading={runsQuery.isLoading}
-        openAgent={openAgent}
-        openUrl={openUrl}
-        c={c}
-      />
-
-      {/* Stale / Stopped Gates */}
+      {/* Stale / Stopped Gates (abnormalities stay visible above collapsed history) */}
       {builder.staleGates.length > 0 && (
         <View style={{ marginBottom: 16 }}>
           <Text
@@ -2866,78 +2429,128 @@ export function BuilderLanes({
         </View>
       )}
 
-      {/* Recently Ended */}
-      {builder.recentGates.length > 0 && (
+      {/* Collapsed History Drawer: Managed Runs + Recently Ended Gates (keeps floor clean by default) */}
+      {(builder.recentGates.length > 0 || (runsQuery.data?.total_runs ?? 0) > 0) && (
         <View style={{ marginBottom: 12 }}>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
-            <Text
-              accessibilityRole="header"
-              style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 10 }}
-            >
-              04 · <Text style={{ color: brassText }}>PLATED</Text> · RECENTLY ENDED ({builder.recentGates.length})
-            </Text>
-            {builder.repeatFailures.map((rf) =>
-              openHealth ? (
-                <Pressable
-                  key={rf.project}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Inspect ${rf.project} repeat failures in Health`}
-                  onPress={() => openHealth(rf.project)}
-                  style={({ pressed }) => ({
-                    minHeight: 44,
-                    justifyContent: "center",
-                    paddingHorizontal: 12,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: c.statusDanger,
-                    marginRight: 8,
-                    marginBottom: 4,
-                    opacity: pressed ? 0.72 : 1,
-                  })}
-                >
-                  <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "700" }}>
-                    ■ {rf.project} ×{rf.count} ›
-                  </Text>
-                </Pressable>
-              ) : (
-                <View
-                  key={rf.project}
-                  style={{
-                    paddingHorizontal: 7,
-                    paddingVertical: 2,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: c.statusDanger,
-                    marginRight: 6,
-                  }}
-                >
-                  <Text style={{ color: c.statusDanger, fontSize: 11, fontWeight: "700" }}>
-                    ■ {rf.project} ×{rf.count}
-                  </Text>
-                </View>
-              ),
-            )}
-          </View>
-          <View
-            style={{
-              backgroundColor: c.surface1,
-              borderRadius: 10,
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showHistory }}
+            accessibilityLabel={`${showHistory ? "Hide" : "Show"} builder history and managed runs`}
+            onPress={() => setShowHistory((prev) => !prev)}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              alignItems: "center",
               paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 10,
               borderWidth: 1,
               borderColor: c.border,
-            }}
+              backgroundColor: c.surface1,
+              marginBottom: showHistory ? 12 : 0,
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
-            {builder.recentGates.map((gate, idx) => (
-              <RecentGateRow
-                key={`recent:${gate.project}:${gate.title}:${idx}`}
-                gate={gate}
-                first={idx === 0}
-                liveAgentIds={liveAgentIds}
+            <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>
+              {showHistory ? "▾" : "▸"} History & Managed Runs
+              <Text style={{ color: c.foregroundMuted, fontWeight: "500" }}>
+                {" · "}
+                {runsQuery.data?.active_runs ?? 0} active runs · {builder.recentGates.length} recent gates
+              </Text>
+            </Text>
+            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
+              {showHistory ? "Hide" : "Show"}
+            </Text>
+          </Pressable>
+
+          {showHistory && (
+            <>
+              <ManagedRunsPanel
+                hostId={hostId}
+                runsData={runsQuery.data}
+                isLoading={runsQuery.isLoading}
                 openAgent={openAgent}
+                openUrl={openUrl}
                 c={c}
               />
-            ))}
-          </View>
+
+              {builder.recentGates.length > 0 && (
+                <View style={{ marginBottom: 12 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
+                    <Text
+                      accessibilityRole="header"
+                      style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 10 }}
+                    >
+                      <Text style={{ color: brassText }}>PLATED</Text> · RECENTLY ENDED ({builder.recentGates.length})
+                    </Text>
+                    {builder.repeatFailures.map((rf) =>
+                      openHealth ? (
+                        <Pressable
+                          key={rf.project}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Inspect ${rf.project} repeat failures in Health`}
+                          onPress={() => openHealth(rf.project)}
+                          style={({ pressed }) => ({
+                            minHeight: 44,
+                            justifyContent: "center",
+                            paddingHorizontal: 12,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: c.statusDanger,
+                            marginRight: 8,
+                            marginBottom: 4,
+                            opacity: pressed ? 0.72 : 1,
+                          })}
+                        >
+                          <Text style={{ color: c.statusDanger, fontSize: 12, fontWeight: "700" }}>
+                            ■ {rf.project} ×{rf.count} ›
+                          </Text>
+                        </Pressable>
+                      ) : (
+                        <View
+                          key={rf.project}
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: c.statusDanger,
+                            marginRight: 6,
+                          }}
+                        >
+                          <Text style={{ color: c.statusDanger, fontSize: 11, fontWeight: "700" }}>
+                            ■ {rf.project} ×{rf.count}
+                          </Text>
+                        </View>
+                      ),
+                    )}
+                  </View>
+                  <View
+                    style={{
+                      backgroundColor: c.surface1,
+                      borderRadius: 10,
+                      paddingHorizontal: 12,
+                      borderWidth: 1,
+                      borderColor: c.border,
+                    }}
+                  >
+                    {builder.recentGates.map((gate, idx) => (
+                      <RecentGateRow
+                        key={`recent:${gate.project}:${gate.title}:${idx}`}
+                        gate={gate}
+                        first={idx === 0}
+                        liveAgentIds={liveAgentIds}
+                        openAgent={openAgent}
+                        c={c}
+                      />
+                    ))}
+                  </View>
+                </View>
+              )}
+            </>
+          )}
         </View>
       )}
     </View>

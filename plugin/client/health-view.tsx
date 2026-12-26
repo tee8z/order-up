@@ -6,7 +6,6 @@ import {
   formatHealthMinutes,
   formatHealthPct,
   orderUpHealth,
-  type AgentHealthRow,
   type BuilderHealthReport,
   type HealthWindowHours,
   type ModelHealthRow,
@@ -23,8 +22,7 @@ import {
   type TestHealthReport,
 } from "../shared/test-health";
 import { EXCLUSIVE_TINT, HEAT_LAMP_TINT, PassButton, exclusiveAccent, passBrassText } from "./pass-ui";
-import { formatProviderModel } from "./provider-format";
-import { AutomationSchedulePanel, SelfCorrectionPanel } from "./self-correction-panel";
+import { SelfCorrectionPanel } from "./self-correction-panel";
 
 type Colors = PluginScreenProps["theme"]["colors"];
 
@@ -271,147 +269,6 @@ function WaitCausesPanel({ causes, c }: { causes: readonly WaitCauseStat[]; c: C
           </View>
         );
       })}
-    </View>
-  );
-}
-
-function isArchivedStatus(status: string): boolean {
-  return status === "archived" || status === "ended" || status === "closed";
-}
-
-function AgentRowCard({
-  agent,
-  liveAgentIds,
-  openAgent,
-  c,
-}: {
-  agent: AgentHealthRow;
-  liveAgentIds: ReadonlySet<string>;
-  openAgent?: (id: string) => void;
-  c: Colors;
-}) {
-  const archived = isArchivedStatus(agent.status);
-  const canOpen = Boolean(openAgent && (liveAgentIds.has(agent.agentId) || !archived));
-  const severe = !archived && (agent.status === "error" || agent.failStreak >= 3 || agent.hung > 0);
-  const stuck = !archived && Boolean(agent.stuckReason);
-  const borderCol = severe ? c.statusDanger : stuck ? c.statusWarning : c.border;
-
-  return (
-    <View
-      style={{
-        backgroundColor: stuck ? HEAT_LAMP_TINT : c.surface1,
-        borderRadius: 9,
-        padding: 10,
-        marginBottom: 7,
-        borderWidth: 1,
-        borderColor: borderCol,
-        borderLeftWidth: 3,
-        borderLeftColor: severe
-          ? c.statusDanger
-          : stuck
-            ? c.statusWarning
-            : archived
-              ? c.border
-              : c.statusSuccess,
-      }}
-    >
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-        <View style={{ flex: 1, marginRight: 8 }}>
-          <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700" }} numberOfLines={1}>
-            {agent.title}
-          </Text>
-          <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 1 }} numberOfLines={1}>
-            {[
-              agent.project ? agent.project.split("/").pop() : null,
-              formatProviderModel(agent.provider, agent.model),
-              agent.status,
-              agent.lastGateTitle ? `last: ${agent.lastGateTitle}` : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </Text>
-        </View>
-        {canOpen && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Open chat for ${agent.title}`}
-            hitSlop={4}
-            onPress={() => openAgent!(agent.agentId)}
-            style={({ pressed }) => ({
-              minHeight: 44,
-              minWidth: 44,
-              justifyContent: "center",
-              alignItems: "center",
-              paddingHorizontal: 12,
-              borderRadius: 7,
-              backgroundColor: c.surface2,
-              borderWidth: 1,
-              borderColor: c.border,
-              opacity: pressed ? 0.72 : 1,
-            })}
-          >
-            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Chat ↗</Text>
-          </Pressable>
-        )}
-      </View>
-
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", marginTop: 6 }}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginRight: 8 }}>
-          {agent.stuckReason && !archived ? (
-            <Text
-              style={{
-                color: severe ? c.statusDanger : c.statusWarning,
-                fontSize: 11.5,
-                fontWeight: "700",
-                marginRight: 10,
-              }}
-            >
-              {severe ? "■ " : "! "}
-              {agent.stuckReason}
-            </Text>
-          ) : archived ? (
-            <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontWeight: "600", marginRight: 10 }}>
-              · {agent.status === "ended" ? "Ended" : agent.status === "closed" ? "Closed" : "Archived"}
-            </Text>
-          ) : (
-            <Text style={{ color: c.statusSuccess, fontSize: 11.5, fontWeight: "600", marginRight: 10 }}>
-              ✓ Nominal
-            </Text>
-          )}
-          {agent.recentOutcomes.length > 0 && (
-            <View
-              accessible
-              accessibilityLabel={`Recent gate outcomes: ${agent.recentOutcomes.join(", ")}`}
-              style={{ flexDirection: "row", alignItems: "center", marginRight: 8 }}
-            >
-              {agent.recentOutcomes.map((o, idx) => (
-                <View
-                  key={`${agent.agentId}:o:${idx}`}
-                  style={{
-                    width: 7,
-                    height: 9,
-                    borderRadius: 2,
-                    marginRight: 2,
-                    backgroundColor:
-                      o === "ok"
-                        ? c.statusSuccess
-                        : o === "fail" || o === "hung"
-                          ? c.statusDanger
-                          : c.foregroundMuted,
-                  }}
-                />
-              ))}
-            </View>
-          )}
-        </View>
-        <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-          {agent.gates > 0
-            ? `${agent.passed}✓ ${agent.failed}✗ · wait ${formatHealthMinutes(agent.totalWaitMinutes)} · run ${formatHealthMinutes(agent.totalRunMinutes)}`
-            : agent.lastActivityMinutes != null
-              ? `active ${formatHealthMinutes(agent.lastActivityMinutes)}`
-              : "no gates yet"}
-        </Text>
-      </View>
     </View>
   );
 }
@@ -705,7 +562,7 @@ function TestHealthPanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 8 }}
         >
-          06 · <Text style={{ color: passBrassText(c) }}>TESTS</Text> · TEST HEALTH ({windowDays}D)
+          05 · <Text style={{ color: passBrassText(c) }}>TESTS</Text> · TEST HEALTH ({windowDays}D)
         </Text>
         {report?.reachable && (
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
@@ -795,7 +652,6 @@ export function HealthView({
   c: Colors;
 }) {
   const [hours, setHours] = useState<HealthWindowHours>(48);
-  const [agentScope, setAgentScope] = useState<"active" | "all">("active");
   const ask = useRpc(orderUpHealth);
   const askTests = useRpc(orderUpTestsHealth);
   const query = useQuery<BuilderHealthReport>({
@@ -985,7 +841,6 @@ export function HealthView({
           openEvals={openEvals}
           c={c}
         />
-        <AutomationSchedulePanel hostId={hostId} compact={compact} c={c} />
       </View>
     );
   }
@@ -1008,9 +863,6 @@ export function HealthView({
     );
   };
 
-  const projectAgents = data.agents.filter((a) => matchesProject(a.project));
-  const activeAgents = projectAgents.filter((a) => !isArchivedStatus(a.status));
-  const visibleAgents = agentScope === "active" ? activeAgents : projectAgents;
   const visibleTimeline = data.timeline.filter((s) => matchesProject(s.project));
 
   const effTone =
@@ -1130,116 +982,7 @@ export function HealthView({
         <SwimlaneGantt spans={visibleTimeline} timelineHours={data.timelineHours} c={c} />
       </View>
 
-      {/* 03 Stuck & High-Friction Agents */}
-      <View
-        style={{
-          backgroundColor: c.surface0,
-          borderRadius: 12,
-          padding: 12,
-          borderWidth: 1,
-          borderColor: c.border,
-          marginBottom: 14,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: 8,
-          }}
-        >
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginRight: 8 }}>
-            <Text
-              accessibilityRole="header"
-              style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, marginRight: 10 }}
-            >
-              03 · <Text style={{ color: brassText }}>WITNESS</Text> · AGENTS ({visibleAgents.length})
-            </Text>
-            <View accessibilityRole="tablist" style={{ flexDirection: "row", alignItems: "center" }}>
-              {(
-                [
-                  { id: "active", label: `Active (${activeAgents.length})` },
-                  { id: "all", label: `All (${projectAgents.length})` },
-                ] as const
-              ).map((opt) => {
-                const selected = agentScope === opt.id;
-                return (
-                  <Pressable
-                    key={opt.id}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected }}
-                    onPress={() => setAgentScope(opt.id)}
-                    style={({ pressed }) => ({
-                      minHeight: 44,
-                      minWidth: 44,
-                      justifyContent: "center",
-                      alignItems: "center",
-                      paddingHorizontal: 12,
-                      borderRadius: 6,
-                      marginRight: 6,
-                      backgroundColor: selected ? c.surface2 : "transparent",
-                      borderWidth: 1,
-                      borderColor: selected ? c.accent : c.border,
-                      opacity: pressed ? 0.72 : 1,
-                    })}
-                  >
-                    <Text
-                      style={{
-                        color: selected ? c.foreground : c.foregroundMuted,
-                        fontSize: 12,
-                        fontWeight: selected ? "700" : "500",
-                      }}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-          <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>Ranked by live stuck / rework friction</Text>
-        </View>
-        {visibleAgents.length === 0 ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-            <Text style={{ color: c.foregroundMuted, fontSize: 12.5, marginRight: 8 }}>
-              {agentScope === "active" && projectAgents.length > 0
-                ? `No active agents${projectFilter ? ` for ${projectFilter}` : ""} right now.`
-                : `No agent runs recorded${projectFilter ? ` for ${projectFilter}` : ""} in this window.`}
-            </Text>
-            {agentScope === "active" && projectAgents.length > 0 && (
-              <Pressable
-                accessibilityRole="button"
-                hitSlop={4}
-                onPress={() => setAgentScope("all")}
-                style={({ pressed }) => ({
-                  minHeight: 44,
-                  justifyContent: "center",
-                  paddingHorizontal: 8,
-                  opacity: pressed ? 0.72 : 1,
-                })}
-              >
-                <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "700" }}>
-                  Show archived ({projectAgents.length}) ›
-                </Text>
-              </Pressable>
-            )}
-          </View>
-        ) : (
-          visibleAgents.map((agent) => (
-            <AgentRowCard
-              key={agent.agentId}
-              agent={agent}
-              liveAgentIds={liveAgentIds}
-              openAgent={openAgent}
-              c={c}
-            />
-          ))
-        )}
-      </View>
-
-      {/* 04 Models & Providers + 05 Projects & Unmeasured Offenders */}
+      {/* 03 Models & Providers + 04 Projects & Unmeasured Offenders (pure Kaizen; live agents live on Now/Builder) */}
       <View style={{ flexDirection: compact ? "column" : "row", alignItems: "flex-start" }}>
         <View
           style={{
@@ -1259,7 +1002,7 @@ export function HealthView({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
             >
-              04 · <Text style={{ color: brassText }}>HARNESS</Text> · MODELS & PROVIDERS
+              03 · <Text style={{ color: brassText }}>HARNESS</Text> · MODELS & PROVIDERS
             </Text>
             {openEvals && (
               <Pressable
@@ -1302,7 +1045,7 @@ export function HealthView({
               accessibilityRole="header"
               style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
             >
-              05 · <Text style={{ color: brassText }}>REPOS</Text> · SLOWDOWNS & OFFENDERS
+              04 · <Text style={{ color: brassText }}>REPOS</Text> · SLOWDOWNS & OFFENDERS
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>Tap repo to filter</Text>
           </View>
@@ -1336,7 +1079,7 @@ export function HealthView({
         c={c}
       />
 
-      {/* 07 Self-Correction & Learning (work_lessons, repeat violations, Advisor rescues) */}
+      {/* 06 Self-Correction & Learning (Automation & Schedule moved to Providers) */}
       <SelfCorrectionPanel
         hostId={hostId}
         compact={compact}
@@ -1344,9 +1087,6 @@ export function HealthView({
         openEvals={openEvals}
         c={c}
       />
-
-      {/* 08 Automation & Schedule (Weekday Triage + Builder Watcher via fast /api/v1/schedule) */}
-      <AutomationSchedulePanel hostId={hostId} compact={compact} c={c} />
     </View>
   );
 }
