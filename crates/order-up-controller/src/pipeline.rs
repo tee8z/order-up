@@ -3824,8 +3824,50 @@ impl PipelineContext {
             .await?
         {
             let rev: ReviewRevisionContext = serde_json::from_str(&raw)?;
-            if !is_remote && !self.apply_prior_revision_patch(&run.id, &rev, &repo).await {
-                bail!("Could not restore the reviewed candidate for revision. Check the base and original attempt.");
+            if !is_remote {
+                if !self.apply_prior_revision_patch(&run.id, &rev, &repo).await {
+                    bail!("Could not restore the reviewed candidate for revision. Check the base and original attempt.");
+                }
+                let snapshot = crate::checkpoints::capture_worktree_start_snapshot(
+                    self.runner.as_ref(),
+                    &repo,
+                    &self.inputs_dir,
+                    &run.id,
+                    run.attempt,
+                    &base,
+                )
+                .await;
+                let (status, target, digest) = match snapshot {
+                    Some((start_tree, start_patch)) => (
+                        "restored",
+                        start_patch.map(|p| format!("patch:{}", p.to_string_lossy())),
+                        Some(start_tree),
+                    ),
+                    None => ("restore_baseline_unknown", None, None),
+                };
+                self.db
+                    .append_attempt_events(
+                        run.id.clone(),
+                        run.attempt,
+                        vec![RecordAttemptEventRequest {
+                            ts: None,
+                            source: "controller".to_owned(),
+                            kind: "checkpoint".to_owned(),
+                            tool_name: Some("recover".to_owned()),
+                            target,
+                            status: Some(status.to_owned()),
+                            summary: format!(
+                                "Restored prior review-revision candidate from attempt {} onto clean checkout (baseline={status}).",
+                                previous_attempt
+                            ),
+                            digest,
+                            source_event_id: format!(
+                                "checkpoint:recover:{}:review_revision",
+                                run.attempt
+                            ),
+                        }],
+                    )
+                    .await?;
             }
             format_review_revision_section(&rev, !is_remote, is_remote)
         } else {
@@ -3839,8 +3881,52 @@ impl PipelineContext {
             {
                 let ctx: LandConflictContext = serde_json::from_str(&raw)?;
                 let prior_patch_applied = if !is_remote {
-                    self.apply_land_conflict_patch(&ctx, &remote_url, &repo)
-                        .await
+                    let applied = self
+                        .apply_land_conflict_patch(&ctx, &remote_url, &repo)
+                        .await;
+                    if applied {
+                        let snapshot = crate::checkpoints::capture_worktree_start_snapshot(
+                            self.runner.as_ref(),
+                            &repo,
+                            &self.inputs_dir,
+                            &run.id,
+                            run.attempt,
+                            &base,
+                        )
+                        .await;
+                        let (status, target, digest) = match snapshot {
+                            Some((start_tree, start_patch)) => (
+                                "restored",
+                                start_patch.map(|p| format!("patch:{}", p.to_string_lossy())),
+                                Some(start_tree),
+                            ),
+                            None => ("restore_baseline_unknown", None, None),
+                        };
+                        self.db
+                            .append_attempt_events(
+                                run.id.clone(),
+                                run.attempt,
+                                vec![RecordAttemptEventRequest {
+                                    ts: None,
+                                    source: "controller".to_owned(),
+                                    kind: "checkpoint".to_owned(),
+                                    tool_name: Some("recover".to_owned()),
+                                    target,
+                                    status: Some(status.to_owned()),
+                                    summary: format!(
+                                        "Restored prior land-conflict patch from attempt {} onto clean checkout (baseline={status}).",
+                                        previous_attempt
+                                    ),
+                                    digest,
+                                    source_event_id: format!(
+                                        "checkpoint:recover:{}:land_conflict",
+                                        run.attempt
+                                    ),
+                                }],
+                            )
+                            .await?;
+                    }
+                    applied
                 } else {
                     false
                 };
@@ -3983,7 +4069,7 @@ impl PipelineContext {
                             let brief =
                                 crate::checkpoints::format_recovery_brief(&outcome, &prior_events);
                             extra_context.push_str(&brief);
-                            let _ = self
+                            let recover_res = self
                                 .db
                                 .append_attempt_events(
                                     run.id.clone(),
@@ -4025,6 +4111,9 @@ impl PipelineContext {
                                     }],
                                 )
                                 .await;
+                            if outcome.workspace_restored {
+                                recover_res?;
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -4122,56 +4211,209 @@ impl PipelineContext {
             }
         }
 
-        // Explicit retry Replan Brief (`LAB-176`): when a persisted StepPlan exists on
-        // retry (`attempt > 1`), compare planned vs. actual touched files (scope drift),
-        // track completed vs. remaining steps, persist a `replan` round + ledger note,
+        // Explicit retry Replan Brief (`LAB-176`, `OUOSS-40`): on retry (`attempt > 1`),
+        // compare planned/fenced vs. actual touched files (scope drift & fence breaches),
+        // track completed vs. remaining steps, synthesize structured DEAD ENDS and FENCE
+        // paths from prior failures/loops/reviews, persist a `replan` round + ledger note,
         // and inject the bounded Replan Brief into the coder prompt.
-        if run.attempt > 1 {
+        if run.attempt > 1 && previous_attempt > 0 {
             let recon_rounds = self
                 .db
                 .rounds_for_run_kind(&run.id, "recon")
                 .await
                 .unwrap_or_default();
-            if let Some(step_plan) = crate::advisor::extract_latest_step_plan(&recon_rounds) {
+            let step_plan_opt = crate::advisor::extract_latest_step_plan(&recon_rounds);
+            let mut verification_rounds = self
+                .db
+                .rounds_for_run_kind(&run.id, "quick")
+                .await
+                .unwrap_or_default();
+            verification_rounds.extend(
+                self.db
+                    .rounds_for_run_kind(&run.id, "full")
+                    .await
+                    .unwrap_or_default(),
+            );
+            let review_rounds = self
+                .db
+                .rounds_for_run_kind(&run.id, "review")
+                .await
+                .unwrap_or_default();
+            let prior_replan_rounds = self
+                .db
+                .rounds_for_run_kind(&run.id, "replan")
+                .await
+                .unwrap_or_default();
+            let prior_attempt_replans: Vec<_> = prior_replan_rounds
+                .into_iter()
+                .filter(|r| r.attempt == previous_attempt)
+                .collect();
+            let prior_fence_paths =
+                crate::checkpoints::extract_latest_replan(&prior_attempt_replans)
+                    .map(|r| r.fence_paths)
+                    .unwrap_or_default();
+            let prior_events = self
+                .db
+                .list_attempt_events(&run.id, None, 500)
+                .await
+                .unwrap_or_default();
+            let (dead_ends, failure_scoped_files) =
+                crate::checkpoints::collect_replan_dead_ends_and_failure_files(
+                    &verification_rounds,
+                    &review_rounds,
+                    &prior_events,
+                );
+            let should_emit_replan = step_plan_opt.is_some()
+                || !dead_ends.is_empty()
+                || !failure_scoped_files.is_empty()
+                || !prior_fence_paths.is_empty();
+            if should_emit_replan {
+                let step_plan = step_plan_opt.unwrap_or_default();
                 let prior_cp = self
                     .db
                     .latest_run_checkpoint(&run.id, Some(previous_attempt))
                     .await
                     .ok()
                     .flatten();
-                let (completed_steps, touched_files, cp_last_error, cp_next_step) =
-                    if let Some(ref cp) = prior_cp {
-                        let progress =
-                            serde_json::from_str::<crate::checkpoints::CheckpointProgress>(
-                                &cp.progress_json,
-                            )
-                            .unwrap_or_default();
-                        (
-                            progress.completed_steps,
-                            cp.changed_paths.clone(),
-                            progress.last_error,
-                            progress.next_step,
-                        )
-                    } else {
-                        (Vec::new(), Vec::new(), None, None)
-                    };
+                let (
+                    completed_steps,
+                    touched_files,
+                    cp_last_error,
+                    cp_next_step,
+                    cp_attempt_changed_paths,
+                ) = if let Some(ref cp) = prior_cp {
+                    let progress = serde_json::from_str::<crate::checkpoints::CheckpointProgress>(
+                        &cp.progress_json,
+                    )
+                    .unwrap_or_default();
+                    (
+                        progress.completed_steps,
+                        cp.changed_paths.clone(),
+                        progress.last_error,
+                        progress.next_step,
+                        progress.attempt_changed_paths,
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), None, None, None)
+                };
+                // Isolate edits made during `previous_attempt` from files restored from
+                // earlier attempts. Prefer `progress.attempt_changed_paths` persisted at
+                // checkpoint capture time; for legacy checkpoints, reconstruct against the
+                // previous attempt's own `cp.base_sha` and treat any read error or
+                // unavailable exact delta as `None` (unknown baseline, suppressing false
+                // fence breaches rather than falling back to cumulative paths or subtraction).
+                let prior_attempt_edited_files: Option<Vec<String>> = match prior_cp.as_ref() {
+                    Some(cp) if cp.attempt == previous_attempt => {
+                        if let Some(paths) = cp_attempt_changed_paths {
+                            Some(paths)
+                        } else {
+                            let cp_base = if cp.base_sha.is_empty() {
+                                base.as_str()
+                            } else {
+                                cp.base_sha.as_str()
+                            };
+                            match self
+                                .db
+                                .latest_attempt_recover_event(&run.id, previous_attempt)
+                                .await
+                            {
+                                Err(_) => None,
+                                Ok(None) => Some(cp.changed_paths.clone()),
+                                Ok(Some(recover)) => match recover.status.as_deref() {
+                                    Some("metadata_only") => Some(cp.changed_paths.clone()),
+                                    Some("restored") => {
+                                        let from_digest = match recover
+                                            .digest
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            Some(start_tree) => {
+                                                crate::checkpoints::diff_start_tree_against_checkpoint_in_repo(
+                                                    self.runner.as_ref(),
+                                                    &repo,
+                                                    cp_base,
+                                                    start_tree,
+                                                    cp,
+                                                )
+                                                .await
+                                            }
+                                            None => None,
+                                        };
+                                        if from_digest.is_some() {
+                                            from_digest
+                                        } else if let Some(patch_str) = recover
+                                            .target
+                                            .as_deref()
+                                            .and_then(|t| t.strip_prefix("patch:"))
+                                        {
+                                            crate::checkpoints::diff_start_patch_against_checkpoint_in_repo(
+                                                self.runner.as_ref(),
+                                                &repo,
+                                                cp_base,
+                                                std::path::Path::new(patch_str),
+                                                cp,
+                                            )
+                                            .await
+                                        } else if let Some(cp_id) =
+                                            recover.target.as_deref().filter(|s| !s.is_empty())
+                                        {
+                                            let exact_cp = self
+                                                .db
+                                                .list_run_checkpoints(&run.id, 32)
+                                                .await
+                                                .ok()
+                                                .and_then(|cps| {
+                                                    cps.into_iter().find(|c| c.id == cp_id)
+                                                });
+                                            match exact_cp {
+                                                Some(earlier) => {
+                                                    crate::checkpoints::diff_checkpoint_patches_in_repo(
+                                                        self.runner.as_ref(),
+                                                        &repo,
+                                                        cp_base,
+                                                        &earlier,
+                                                        cp,
+                                                    )
+                                                    .await
+                                                }
+                                                None => None,
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                },
+                            }
+                        }
+                    }
+                    // No checkpoint recorded for `previous_attempt`: do not attribute an older
+                    // attempt's checkpoint to `previous_attempt`'s fence.
+                    _ => Some(Vec::new()),
+                };
                 let advisor_focus = crate::advisor::latest_advisor_next_step(&advisor_rounds);
                 let revised_focus = advisor_focus.or(cp_next_step);
                 let prior_failure = cp_last_error
                     .or_else(|| (!run.summary.trim().is_empty()).then(|| run.summary.clone()));
-                let replan = crate::checkpoints::build_replan_summary(
+                let replan = crate::checkpoints::build_replan_summary_with_fences(
                     run.attempt,
                     &step_plan,
                     &completed_steps,
                     &touched_files,
+                    prior_attempt_edited_files.as_deref(),
                     prior_failure.as_deref(),
                     revised_focus.as_deref(),
+                    &dead_ends,
+                    &failure_scoped_files,
+                    &prior_fence_paths,
                 );
                 extra_context.push_str(&crate::checkpoints::format_replan_brief(
                     &replan, &step_plan,
                 ));
                 let stamp = format_utc_seconds(self.db.now());
-                let outcome = if replan.scope_drift_detected {
+                let outcome = if !replan.fence_breach_files.is_empty() {
+                    "fence_breach"
+                } else if replan.scope_drift_detected {
                     "scope_drift"
                 } else {
                     "replanned"

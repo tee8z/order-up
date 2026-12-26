@@ -2368,6 +2368,16 @@ impl OrderUpWriteDb {
             .await
     }
 
+    pub async fn latest_attempt_recover_event(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> order_up_core::Result<Option<crate::harness::AttemptEventRow>> {
+        self.read_handle()
+            .latest_attempt_recover_event(run_id, attempt)
+            .await
+    }
+
     pub async fn latest_run_checkpoint(
         &self,
         run_id: &str,

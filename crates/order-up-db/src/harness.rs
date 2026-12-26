@@ -446,6 +446,46 @@ pub async fn list_attempt_events(
     Ok(out)
 }
 
+/// Returns the latest controller recovery checkpoint event (`kind = 'checkpoint'`,
+/// `tool_name = 'recover'`) recorded for `(run_id, attempt)`, independent of how
+/// many subsequent tool events occurred in the attempt (`OUOSS-40`).
+pub async fn latest_attempt_recover_event(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+) -> Result<Option<AttemptEventRow>> {
+    if !has_table(conn, "attempt_events").await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT run_id, attempt, seq, ts, source, kind, tool_name, target, status, summary, digest, source_event_id
+         FROM attempt_events
+         WHERE run_id = ? AND attempt = ? AND source = 'controller' AND kind = 'checkpoint' AND tool_name = 'recover'
+         ORDER BY seq DESC
+         LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    Ok(row.map(|r| AttemptEventRow {
+        run_id: r.get("run_id"),
+        attempt: r.get("attempt"),
+        seq: r.get("seq"),
+        ts: r.get("ts"),
+        source: r.get("source"),
+        kind: r.get("kind"),
+        tool_name: r.get("tool_name"),
+        target: r.get("target"),
+        status: r.get("status"),
+        summary: r.get("summary"),
+        digest: r.get("digest"),
+        source_event_id: r.get("source_event_id"),
+    }))
+}
+
 /// Inserts a new checkpoint row for `(run_id, attempt)` with monotonic `seq`.
 /// Returns `Ok(None)` on pre-0013 databases.
 pub async fn record_run_checkpoint(
