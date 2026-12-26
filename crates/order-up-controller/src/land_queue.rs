@@ -98,6 +98,8 @@ pub struct LandQueueDeps {
     pub inputs_dir: Arc<Path>,
     pub enforce_signing: bool,
     pub worktree_hygiene: Arc<WorktreeHygieneRuntime>,
+    /// Raw attempt bound for conflict recovery (`crate::cook::attempt_ceiling`).
+    pub attempt_ceiling: order_up_core::model::AttemptCeiling,
 }
 
 /// Summary of one Land Queue tick across all enrolled repositories.
@@ -7692,6 +7694,7 @@ async fn try_queue_land_conflict_recovery(
             detail_json,
             summary,
             outbox_notice,
+            ceiling: deps.attempt_ceiling,
         })
         .await
     {

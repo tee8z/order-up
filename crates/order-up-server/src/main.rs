@@ -534,9 +534,16 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
             .filter(|envs| !envs.is_empty())
             .unwrap_or_else(|| vec!["staging".to_owned(), "production".to_owned()]);
     }
+    // Match the controller's retry eligibility: the controller's local runtime
+    // launches cook sessions, which accept a bounded raw attempt.
     let limits = controller_config
         .as_ref()
-        .map(|cfg| cfg.limits)
+        .map(|cfg| order_up_core::config::Limits {
+            attempt_ceiling: order_up_core::model::AttemptCeiling::for_local_cook(
+                !cfg.is_remote_runtime(),
+            ),
+            ..cfg.limits
+        })
         .unwrap_or_default();
     let instance_owner = controller_config
         .as_ref()
@@ -586,13 +593,16 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
         let (wdb, writer) = OrderUpWriteDb::open_with_options(open_options, Some(observer))
             .await
             .map_err(|e| format!("cannot open {} read-write: {e:#}", db_path.display()))?;
-        let rdb = wdb.read_handle();
+        let rdb = wdb
+            .read_handle()
+            .with_attempt_ceiling(limits.attempt_ceiling);
         (rdb, Some(wdb), Some(writer))
     } else {
         let ro = sole_writer::ReadOnlyDatabase::open(&db_path, reader_connections)
             .await
             .map_err(|e| format!("cannot open {} read-only: {e}", db_path.display()))?;
-        let rdb = OrderUpReadDb::new(ro, order_up_db::OrderUpReadStore);
+        let rdb = OrderUpReadDb::new(ro, order_up_db::OrderUpReadStore)
+            .with_attempt_ceiling(limits.attempt_ceiling);
         (rdb, None, None)
     };
 

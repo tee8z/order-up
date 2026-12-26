@@ -24,7 +24,10 @@ pub fn identity(request: &Value) -> Result<(String, i64)> {
         .get("attempt")
         .and_then(json_strict_int)
         .ok_or_else(|| anyhow!("Invalid attempt"))?;
-    ensure!((1..=3).contains(&attempt), "Invalid attempt");
+    ensure!(
+        (1..=order_up_core::model::LOCAL_COOK_MAX_ATTEMPT).contains(&attempt),
+        "Invalid attempt"
+    );
     Ok((run, attempt))
 }
 

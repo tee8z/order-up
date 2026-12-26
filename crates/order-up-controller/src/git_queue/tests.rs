@@ -206,6 +206,7 @@ impl Fixture {
             inputs_dir: Arc::from(root.join("inputs")),
             enforce_signing: true,
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
+            attempt_ceiling: Default::default(),
         };
         Self {
             deps,

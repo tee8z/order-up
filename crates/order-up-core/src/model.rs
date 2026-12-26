@@ -309,6 +309,54 @@ pub struct RunRow {
 /// Stable prefix persisted in run summaries for hosted review transport failures.
 pub const REVIEW_INTERRUPTED: &str = "Hosted review interrupted: ";
 
+/// Highest raw attempt a local cook launcher accepts. Each attempt owns a
+/// separate sandbox directory, so the bound applies to the raw counter, not to
+/// the retry budget that excludes setup and review revision rounds.
+pub const LOCAL_COOK_MAX_ATTEMPT: i64 = 3;
+
+/// Upper bound on the raw `runs.attempt` counter for the active runtime.
+/// Every writer that sets `attempt = attempt + 1` checks it before it writes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptCeiling {
+    /// Remote and hosted coders name sessions without a raw attempt bound.
+    #[default]
+    Unbounded,
+    /// Local cook sessions accept raw attempts `1..=LOCAL_COOK_MAX_ATTEMPT`.
+    LocalCook,
+}
+
+impl AttemptCeiling {
+    pub fn for_local_cook(local_cook: bool) -> Self {
+        if local_cook {
+            Self::LocalCook
+        } else {
+            Self::Unbounded
+        }
+    }
+
+    pub fn cap(self) -> Option<i64> {
+        match self {
+            Self::Unbounded => None,
+            Self::LocalCook => Some(LOCAL_COOK_MAX_ATTEMPT),
+        }
+    }
+
+    /// True when a writer may move the raw counter from `attempt` to `attempt + 1`.
+    pub fn admits_next(self, attempt: i64) -> bool {
+        !matches!(self.cap(), Some(cap) if attempt >= cap)
+    }
+
+    /// Operator-facing refusal for a run at `attempt`, or `None` when the
+    /// next attempt is admitted.
+    pub fn refusal(self, attempt: i64) -> Option<String> {
+        let cap = self.cap().filter(|_| !self.admits_next(attempt))?;
+        Some(format!(
+            "Local cook runs are limited to {cap} attempts (this run is at attempt {attempt}). Queue a fresh run after reviewing this one."
+        ))
+    }
+}
+
 /// Snapshot for retry decisions in the board and watcher. The writer
 /// rechecks the same limits inside its transaction.
 #[derive(Default)]
@@ -342,12 +390,13 @@ impl RetryBudgets {
         self.counts.get(id).copied().unwrap_or_default()
     }
     pub fn allows(&self, run: &RunRow) -> bool {
-        self.for_run(&run.id).allows(
-            run.effective_attempt(),
-            run.is_setup_attempt(),
-            self.limits.max_attempts as i64,
-            self.limits.max_setup_failures,
-        )
+        self.limits.attempt_ceiling.admits_next(run.attempt)
+            && self.for_run(&run.id).allows(
+                run.effective_attempt(),
+                run.is_setup_attempt(),
+                self.limits.max_attempts as i64,
+                self.limits.max_setup_failures,
+            )
     }
     pub fn displayed_attempt(&self, run: &RunRow) -> i64 {
         self.for_run(&run.id)
@@ -389,6 +438,15 @@ impl RunRow {
                 != Some(crate::lessons::PR_REVIEW_TASK)
             && (self.summary.starts_with("Invalid structured review:")
                 || self.summary.starts_with(REVIEW_INTERRUPTED))
+    }
+
+    /// Retry on a retained review rechecks the same attempt without a coder, so
+    /// no attempt budget or ceiling applies. `Some(true)` means that resume is
+    /// safe; `Some(false)` means review pickup is uncertain and the owner must
+    /// inspect first; `None` means Retry starts a new attempt instead.
+    pub fn retained_review_resume(&self) -> Option<bool> {
+        self.retained_review_interruption()
+            .then(|| !self.review_pickup_uncertain())
     }
 
     pub fn review_pickup_uncertain(&self) -> bool {

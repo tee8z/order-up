@@ -334,13 +334,14 @@ fn project_label_from_target(name: &str, fallback_key: &str) -> String {
 fn attention_action(run: &RunRow, budgets: &crate::model::RetryBudgets) -> &'static str {
     match run.stage.as_str() {
         "ready" => "publish",
-        "needs_you" | "failed" | "interrupted" => {
-            if budgets.allows(run) {
-                "retry"
-            } else {
-                "queue"
-            }
-        }
+        // Match the Retry RPC and run card: a retained review resumes its
+        // attempt, uncertain pickup needs inspection, otherwise budgets decide.
+        "needs_you" | "failed" | "interrupted" => match run.retained_review_resume() {
+            Some(true) => "retry",
+            Some(false) => "open",
+            None if budgets.allows(run) => "retry",
+            None => "queue",
+        },
         _ => "open",
     }
 }
@@ -632,6 +633,126 @@ mod tests {
         run.agent_id = Some("worker".into());
         budgets.limits.max_attempts = 2;
         assert_eq!(attention_action(&run, &budgets), "retry");
+    }
+
+    #[test]
+    fn attention_matches_retry_rpc_for_retained_reviews() {
+        use crate::model::{AttemptCeiling, RetryBudgets, REVIEW_INTERRUPTED};
+
+        // Raw 3 after two revisions with a retained head: no new coder fits the
+        // cook, but Retry resumes the review at the same attempt.
+        let mut run = sample_run("r", "issue", "demo", "needs_you");
+        run.agent_id = Some("worker".into());
+        run.head = Some("a".repeat(40));
+        run.tree = Some("b".repeat(40));
+        run.base = Some("c".repeat(40));
+        run.pr_url = Some("https://example.invalid/pull/7".into());
+        run.summary = "Invalid structured review: missing verdict".into();
+        run.attempt = 3;
+        let mut budgets = RetryBudgets::default();
+        budgets.counts.entry(run.id.clone()).or_default().revisions = 2;
+        for ceiling in [AttemptCeiling::LocalCook, AttemptCeiling::Unbounded] {
+            budgets.limits.attempt_ceiling = ceiling;
+            assert_eq!(run.retained_review_resume(), Some(true));
+            assert!(
+                !budgets.can_retry(&run),
+                "no new coder from a retained review"
+            );
+            assert_eq!(attention_action(&run, &budgets), "retry", "{ceiling:?}");
+        }
+
+        // Raw 2 with spare budget but uncertain pickup: inspect, never retry.
+        run.attempt = 2;
+        budgets.counts.entry(run.id.clone()).or_default().revisions = 1;
+        for summary in [
+            format!("{REVIEW_INTERRUPTED}worker pickup unconfirmed."),
+            "Invalid structured review: unknown field `agentId`".to_owned(),
+        ] {
+            run.summary = summary;
+            for ceiling in [AttemptCeiling::LocalCook, AttemptCeiling::Unbounded] {
+                budgets.limits.attempt_ceiling = ceiling;
+                assert!(budgets.allows(&run), "budget alone would allow");
+                assert_eq!(run.retained_review_resume(), Some(false));
+                assert_eq!(attention_action(&run, &budgets), "open", "{}", run.summary);
+            }
+        }
+
+        // Without a retained PR the budget and ceiling decide as before.
+        run.pr_url = None;
+        assert_eq!(run.retained_review_resume(), None);
+        assert_eq!(attention_action(&run, &budgets), "retry");
+        run.attempt = 3;
+        budgets.limits.attempt_ceiling = AttemptCeiling::LocalCook;
+        assert_eq!(attention_action(&run, &budgets), "queue");
+    }
+
+    #[test]
+    fn local_cook_ceiling_bounds_raw_attempts_after_uncounted_rounds() {
+        use crate::model::{AttemptCeiling, RetryBudgets, LOCAL_COOK_MAX_ATTEMPT};
+
+        assert_eq!(AttemptCeiling::default(), AttemptCeiling::Unbounded);
+        assert_eq!(
+            AttemptCeiling::for_local_cook(false),
+            AttemptCeiling::Unbounded
+        );
+        assert_eq!(
+            AttemptCeiling::for_local_cook(true),
+            AttemptCeiling::LocalCook
+        );
+        assert_eq!(
+            AttemptCeiling::LocalCook.cap(),
+            Some(LOCAL_COOK_MAX_ATTEMPT)
+        );
+        for attempt in 0..LOCAL_COOK_MAX_ATTEMPT {
+            assert!(AttemptCeiling::LocalCook.admits_next(attempt), "{attempt}");
+            assert_eq!(AttemptCeiling::LocalCook.refusal(attempt), None);
+        }
+        for attempt in [LOCAL_COOK_MAX_ATTEMPT, LOCAL_COOK_MAX_ATTEMPT + 1] {
+            assert!(!AttemptCeiling::LocalCook.admits_next(attempt));
+            let refusal = AttemptCeiling::LocalCook.refusal(attempt).unwrap();
+            assert!(refusal.contains("limited to 3 attempts"), "{refusal}");
+            assert!(refusal.contains(&format!("attempt {attempt}")), "{refusal}");
+            assert!(AttemptCeiling::Unbounded.admits_next(attempt));
+            assert_eq!(AttemptCeiling::Unbounded.refusal(attempt), None);
+        }
+
+        // Two review revisions leave one counted attempt, so the budget alone
+        // would offer a fourth raw attempt that no cook session can start.
+        let mut run = sample_run("r", "issue", "demo", "needs_you");
+        run.agent_id = Some("worker".into());
+        run.head = Some("a".repeat(40));
+        run.attempt = 3;
+        let mut budgets = RetryBudgets::default();
+        budgets.counts.entry(run.id.clone()).or_default().revisions = 2;
+        assert!(budgets.can_retry(&run), "remote runtimes keep the budget");
+        assert_eq!(attention_action(&run, &budgets), "retry");
+        budgets.limits.attempt_ceiling = AttemptCeiling::LocalCook;
+        assert!(!budgets.can_retry(&run));
+        assert_eq!(attention_action(&run, &budgets), "queue");
+        assert_eq!(budgets.label(&run), "fix round 2/3");
+        run.attempt = 2;
+        assert!(budgets.can_retry(&run), "attempt 3 still fits the cook");
+
+        // Setup failures spend a raw attempt too.
+        let mut setup = sample_run("s", "issue", "demo", "failed");
+        setup.attempt = 3;
+        let mut budgets = RetryBudgets::default();
+        budgets.limits.max_setup_failures = 10;
+        budgets.counts.entry(setup.id.clone()).or_default().setup = 2;
+        assert!(budgets.can_retry(&setup));
+        budgets.limits.attempt_ceiling = AttemptCeiling::LocalCook;
+        assert!(!budgets.can_retry(&setup));
+
+        // The ceiling is runtime state: config never sets or exposes it.
+        let limits: crate::config::Limits =
+            serde_json::from_str(r#"{"attempt_ceiling":"local_cook"}"#).unwrap();
+        assert_eq!(limits.attempt_ceiling, AttemptCeiling::Unbounded);
+        let encoded = serde_json::to_value(crate::config::Limits {
+            attempt_ceiling: AttemptCeiling::LocalCook,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(encoded.get("attempt_ceiling").is_none(), "{encoded}");
     }
 
     #[test]

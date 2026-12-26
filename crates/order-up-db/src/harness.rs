@@ -827,6 +827,8 @@ pub struct QueueAutoRecoveryRequest {
     pub max_auto_recoveries: i64,
     pub detail_json: String,
     pub summary: String,
+    #[serde(default)]
+    pub ceiling: order_up_core::model::AttemptCeiling,
 }
 
 /// Atomically transitions a `coding` run into `queued` (`attempt + 1`) when
@@ -866,6 +868,7 @@ pub async fn queue_auto_recovery(
         || cancel != 0
         || feedback_parent.is_some()
         || !stage_id.is_empty()
+        || !req.ceiling.admits_next(attempt)
         || !counts.allows(
             attempt,
             setup,

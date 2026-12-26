@@ -730,6 +730,12 @@ fn default_nightly_interval_secs() -> u64 {
 }
 
 impl ControllerConfig {
+    /// A Buzz relay or the remote runtime runs coders in hosted sandboxes, never in
+    /// local cook sessions.
+    pub fn is_remote_runtime(&self) -> bool {
+        self.buzz.is_some() || self.runtime == RuntimeMode::Remote
+    }
+
     pub(crate) fn source_remote(&self, target_id: &str, profile: &TargetProfile) -> String {
         if profile.uses_git_queue() {
             return profile.git_remote();

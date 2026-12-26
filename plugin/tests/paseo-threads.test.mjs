@@ -16,6 +16,7 @@ const {
   presentRunSnapshot,
   presentResumedPr,
   resolvePlainReplyTarget,
+  resolveRunCardActions,
   resolveRunCardReplyUi,
 } = await import("../shared/paseo-threads.ts");
 const { noticeLabel, noticeTone } = await import("../client/run-notice-label.ts");
@@ -1463,4 +1464,21 @@ test("Verify only lists reviewers whose work overlapped checking", () => {
   assert.ok(verify.steps.includes("Reviewer · parallel · done"));
   assert.ok(!verify.steps.includes("Reviewer · sequential · running"));
   assert.ok(review.steps.includes("Reviewer · sequential · running"));
+});
+
+test("run card retry follows server next_actions, not stage or attempt", () => {
+  // A local cook run at the attempt ceiling stays in needs_you with no
+  // question; the server withholds `retry`, so the card must not offer it.
+  const capped = makeSnapshot({ stage: "needs_you", attempt: 3, next_actions: ["cancel"] });
+  assert.deepEqual(resolveRunCardActions(capped, false), { canRetry: false, canCancel: true });
+
+  const retryable = makeSnapshot({
+    stage: "needs_you",
+    attempt: 2,
+    next_actions: ["retry", "cancel"],
+  });
+  assert.deepEqual(resolveRunCardActions(retryable, false), { canRetry: true, canCancel: true });
+  assert.deepEqual(resolveRunCardActions(retryable, true), { canRetry: false, canCancel: false });
+  assert.deepEqual(resolveRunCardActions(null, false), { canRetry: false, canCancel: false });
+  assert.deepEqual(resolveRunCardActions(undefined, false), { canRetry: false, canCancel: false });
 });

@@ -18,7 +18,7 @@ use uuid::Uuid;
 use order_up_core::actor::CONTROLLER_ACTOR;
 use order_up_core::amendments::canonical_json;
 use order_up_core::format_utc_seconds;
-use order_up_core::model::RunRow;
+use order_up_core::model::{AttemptCeiling, RunRow};
 use order_up_core::stations::soft_rows;
 use order_up_core::{OrderUpError, Result};
 
@@ -296,6 +296,20 @@ pub struct QueueReviewRevisionRequest {
     pub reviewer_provider: Option<String>,
     pub summary: String,
     pub outbox_notice: String,
+    #[serde(default)]
+    pub ceiling: AttemptCeiling,
+}
+
+/// Result of [`ControllerStore::queue_review_revision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueReviewRevisionOutcome {
+    /// The revision round is recorded and the run is queued at `attempt + 1`.
+    Queued,
+    /// The run is eligible, but the runtime cannot start `attempt + 1`.
+    /// Nothing was written.
+    AttemptCeiling { attempt: i64, cap: i64 },
+    /// Caps or preconditions prevent an automatic revision. Nothing was written.
+    Skipped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +324,8 @@ pub struct QueueLandConflictRecoveryRequest {
     pub detail_json: String,
     pub summary: String,
     pub outbox_notice: String,
+    #[serde(default)]
+    pub ceiling: AttemptCeiling,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1410,6 +1426,7 @@ impl ControllerStore {
         run_id: &str,
         max_attempts: i64,
         max_setup_failures: u32,
+        ceiling: AttemptCeiling,
         expected_profile_hash: &str,
         expected_fingerprint: &str,
         now: OffsetDateTime,
@@ -1428,6 +1445,9 @@ impl ControllerStore {
             return Err(OrderUpError::InvalidInput(
                 "Each feedback round keeps its own attempt. Inspect the unchanged or superseded PR before starting new work.".to_owned(),
             ));
+        }
+        if let Some(refusal) = ceiling.refusal(run.attempt) {
+            return Err(OrderUpError::InvalidInput(refusal));
         }
         let setup = run.is_setup_attempt();
         let retries = retry_counts(&mut *conn, run_id).await?;
@@ -1511,16 +1531,16 @@ impl ControllerStore {
     }
 
     /// Atomically queue one bounded coder revision round when independent review
-    /// returns `verdict = "changes"`. Returns `Ok(true)` if the revision round was
-    /// queued, or `Ok(false)` if caps/preconditions prevent automatic bouncing.
+    /// returns `verdict = "changes"`. The raw attempt ceiling is checked after
+    /// every other precondition and before any write.
     pub async fn queue_review_revision(
         &self,
         conn: &mut SqliteConnection,
         req: &QueueReviewRevisionRequest,
         now: OffsetDateTime,
-    ) -> Result<bool> {
+    ) -> Result<QueueReviewRevisionOutcome> {
         let Some(run) = self.read.run_by_id(conn, &req.run_id).await? else {
-            return Ok(false);
+            return Ok(QueueReviewRevisionOutcome::Skipped);
         };
         if run.stage != "reviewing"
             || run.attempt != req.from_attempt
@@ -1529,14 +1549,14 @@ impl ControllerStore {
             || run.feedback_parent.is_some()
             || !run.stage_id.is_empty()
         {
-            return Ok(false);
+            return Ok(QueueReviewRevisionOutcome::Skipped);
         }
         // A PR resumed for verification alone must return changes to its owner.
         let resumed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM rounds WHERE run_id = ? AND attempt = ? AND kind = 'pr_resume')",
         ).bind(&req.run_id).bind(req.from_attempt).fetch_one(&mut *conn).await.map_err(db_err)?;
         if resumed {
-            return Ok(false);
+            return Ok(QueueReviewRevisionOutcome::Skipped);
         }
         let prior_revisions: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM rounds WHERE run_id = ? AND kind = 'review_revision'",
@@ -1546,7 +1566,17 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
         if prior_revisions >= req.max_revisions {
-            return Ok(false);
+            return Ok(QueueReviewRevisionOutcome::Skipped);
+        }
+        if let Some(cap) = req
+            .ceiling
+            .cap()
+            .filter(|_| !req.ceiling.admits_next(run.attempt))
+        {
+            return Ok(QueueReviewRevisionOutcome::AttemptCeiling {
+                attempt: run.attempt,
+                cap,
+            });
         }
 
         let stamp = format_utc_seconds(now);
@@ -1581,7 +1611,7 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
         if updated.rows_affected() == 0 {
-            return Ok(false);
+            return Ok(QueueReviewRevisionOutcome::Skipped);
         }
 
         let _ =
@@ -1599,7 +1629,7 @@ impl ControllerStore {
         .await?;
 
         if run.issue_id <= 0 {
-            return Ok(true);
+            return Ok(QueueReviewRevisionOutcome::Queued);
         }
         let marker = format!(
             "kitchen:{}:{}:review_revision",
@@ -1615,7 +1645,7 @@ impl ControllerStore {
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
-        Ok(true)
+        Ok(QueueReviewRevisionOutcome::Queued)
     }
 
     /// Atomically queue one bounded, strike-free conflict-resolution attempt for a
@@ -1679,6 +1709,9 @@ impl ControllerStore {
             >= req.max_attempts.saturating_add(req.max_recoveries)
         {
             return Ok(QueueLandConflictOutcome::Skipped("attempt_cap"));
+        }
+        if !req.ceiling.admits_next(run.attempt) {
+            return Ok(QueueLandConflictOutcome::Skipped("attempt_ceiling"));
         }
 
         let stamp = format_utc_seconds(now);

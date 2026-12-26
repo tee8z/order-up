@@ -3437,6 +3437,7 @@ mod tests {
                 max_auto_recoveries: 1,
                 detail_json: "{}".to_owned(),
                 summary: "auto-recover 1".to_owned(),
+                ceiling: Default::default(),
             })
             .await
             .unwrap();
@@ -3461,6 +3462,7 @@ mod tests {
                 max_auto_recoveries: 1,
                 detail_json: "{}".to_owned(),
                 summary: "auto-recover 2".to_owned(),
+                ceiling: Default::default(),
             })
             .await
             .unwrap();

@@ -718,6 +718,14 @@ pub struct LaunchEvalRequest {
 }
 
 impl Controller {
+    fn attempt_ceiling(&self) -> order_up_core::model::AttemptCeiling {
+        crate::cook::attempt_ceiling(&self.deps.config, self.deps.paseo.as_ref())
+    }
+
+    fn retry_limits(&self) -> order_up_core::config::Limits {
+        crate::cook::retry_limits(&self.deps.config, self.deps.paseo.as_ref())
+    }
+
     pub fn owner(&self) -> &str {
         &self.deps.config.owner
     }
@@ -1171,6 +1179,7 @@ impl Controller {
             inputs_dir: Arc::clone(&self.deps.inputs_dir),
             enforce_signing: self.deps.enforce_signing,
             worktree_hygiene: Arc::clone(&self.worktree_hygiene),
+            attempt_ceiling: self.attempt_ceiling(),
         }
     }
 
@@ -3848,7 +3857,7 @@ impl Controller {
             &runs,
             &registry,
             &self.deps.config.owner,
-            &self.deps.db.retry_budgets(self.deps.config.limits).await?,
+            &self.deps.db.retry_budgets(self.retry_limits()).await?,
             &self.deps.config.report_project,
             now,
         );
@@ -4459,6 +4468,7 @@ impl Controller {
                         run.id.clone(),
                         self.deps.config.limits.max_attempts as i64,
                         self.deps.config.limits.max_setup_failures,
+                        self.attempt_ceiling(),
                         profile.digest(),
                         fingerprint,
                     )
@@ -5874,7 +5884,7 @@ impl Controller {
         if runs.is_empty() {
             return Ok(Vec::new());
         }
-        let budgets = self.deps.db.retry_budgets(self.deps.config.limits).await?;
+        let budgets = self.deps.db.retry_budgets(self.retry_limits()).await?;
         let mut questions = if runs.iter().any(|run| run.stage == "needs_you") {
             order_up_db::paseo_threads::inbox_questions(self.deps.db.readers(), self.owner())
                 .await?
@@ -8998,7 +9008,7 @@ impl Controller {
         let mut planned_cooldowns: BTreeSet<String> = BTreeSet::new();
         let mut new_cooldowns: BTreeMap<String, String> = BTreeMap::new();
         let mut new_remediation_stamps: Vec<String> = Vec::new();
-        let budgets = self.deps.db.retry_budgets(self.deps.config.limits).await?;
+        let budgets = self.deps.db.retry_budgets(self.retry_limits()).await?;
         for rem in &verdict.remediations {
             match validate_remediation(
                 rem,
@@ -9320,6 +9330,7 @@ impl Controller {
                         run.id.clone(),
                         self.deps.config.limits.max_attempts as i64,
                         self.deps.config.limits.max_setup_failures,
+                        self.attempt_ceiling(),
                         profile.digest(),
                         issue_fingerprint(&issue),
                     )

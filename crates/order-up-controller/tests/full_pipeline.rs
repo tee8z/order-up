@@ -8740,6 +8740,7 @@ async fn land_queue_exec_error_retry_accounting_fails_closed_when_settings_write
         inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
+        attempt_ceiling: Default::default(),
     };
     let registry = h.controller.config().load_registry();
 
@@ -9171,6 +9172,7 @@ async fn land_queue_merge_persistence_failure_does_not_dequeue_merged_pr() {
         inputs_dir: Arc::from(h.state_dir.join("inputs")),
         enforce_signing: false,
         worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
+        attempt_ceiling: Default::default(),
     };
     let registry = h.controller.config().load_registry();
 
@@ -14002,8 +14004,15 @@ async fn missing_checkout_and_uncertain_mention_use_different_budgets() {
             usize::from(mentioned)
         );
         let result =
-            h.db.queue_retry(id, 1, 3, run.profile_hash, run.fingerprint)
-                .await;
+            h.db.queue_retry(
+                id,
+                1,
+                3,
+                Default::default(),
+                run.profile_hash,
+                run.fingerprint,
+            )
+            .await;
         if mentioned {
             assert!(result
                 .unwrap_err()
@@ -14173,13 +14182,222 @@ async fn remote_setup_failure_survives_restart() {
             continue;
         }
         assert!(failed.is_setup_attempt());
-        h.db.queue_retry(id.clone(), 1, 2, failed.profile_hash, failed.fingerprint)
-            .await
-            .unwrap();
+        h.db.queue_retry(
+            id.clone(),
+            1,
+            2,
+            Default::default(),
+            failed.profile_hash,
+            failed.fingerprint,
+        )
+        .await
+        .unwrap();
         let h = restart(h).await;
         assert_eq!(h.db.retry_counts(&id).await.unwrap().setup, 1);
         close_writer(h.writer).await;
     }
+}
+
+#[tokio::test]
+async fn local_cook_attempt_ceiling_keeps_reviewed_candidate_without_writes() {
+    use order_up_core::model::AttemptCeiling;
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate(&h.state_dir);
+    for _ in 0..3 {
+        h.paseo.push_verdict(json!({"verdict":"changes","findings":[{"severity":"major","file":"src/lib.rs","line":7,"summary":"Missing edge-case check."}],"test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":"Tests intact."},"within_task_scope":true}));
+    }
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap().to_owned();
+    for _ in 0..24 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        if matches!(run.stage.as_str(), "needs_you" | "failed") {
+            break;
+        }
+    }
+
+    // Review requested changes at raw attempt 3. A fourth cook directory does
+    // not exist, so the run stops with its reviewed candidate intact.
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(run.stage, "needs_you", "{}", run.summary);
+    assert_eq!(run.attempt, 3, "{}", run.summary);
+    assert!(run.head.is_some() && run.tree.is_some() && run.agent_id.is_some());
+    assert!(
+        run.summary.starts_with(
+            "The independent review needs attention.\nLocal cook runs are limited to 3 attempts and this run is at attempt 3"
+        ),
+        "{}",
+        run.summary
+    );
+    assert!(
+        run.summary.contains("Missing edge-case check."),
+        "{}",
+        run.summary
+    );
+    assert!(
+        !run.summary.contains("Invalid cook attempt"),
+        "{}",
+        run.summary
+    );
+    let revisions =
+        h.db.rounds_for_run_kind(&id, "review_revision")
+            .await
+            .unwrap();
+    assert_eq!(revisions.len(), 2, "no third revision round is recorded");
+    let checkpoint =
+        h.db.latest_run_checkpoint(&id, Some(3))
+            .await
+            .unwrap()
+            .expect("the capped review keeps a checkpoint");
+    assert_eq!(checkpoint.attempt, 3);
+    assert_eq!(checkpoint.trigger, "review_revision");
+    assert!(run.summary.contains(&checkpoint.id), "{}", run.summary);
+    // The summary names the checkpoint without promising recovery; it cites the
+    // reviewed head only when the stored metadata matches the reviewed tree.
+    assert!(
+        !run.summary.contains("keeps this candidate"),
+        "{}",
+        run.summary
+    );
+    assert_eq!(
+        run.summary.contains("Its metadata names reviewed head"),
+        checkpoint.head_sha == run.head && checkpoint.tree_sha == run.tree,
+        "{} / {checkpoint:?}",
+        run.summary
+    );
+
+    // Two uncounted revision rounds leave budget, but the board offers no retry.
+    let snapshot = h
+        .controller
+        .handle_rpc(json!({"action":"snapshot"}))
+        .await
+        .unwrap();
+    let row = snapshot["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(row["canRetry"], false, "{row}");
+
+    // The Retry RPC refuses before its transaction writes anything.
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"retry","run_id": id}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("limited to 3 attempts"), "{err:#}");
+    let after = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(after, run);
+    let err =
+        h.db.queue_retry(
+            id.clone(),
+            3,
+            3,
+            AttemptCeiling::LocalCook,
+            run.profile_hash.clone(),
+            run.fingerprint.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("limited to 3 attempts"), "{err}");
+    assert_eq!(
+        h.db.read_handle().run_by_id(&id).await.unwrap().unwrap(),
+        run
+    );
+
+    // Auto-recovery refuses at the ceiling without recording a round.
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        stage: Some("coding".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let auto = |ceiling| order_up_db::QueueAutoRecoveryRequest {
+        run_id: id.clone(),
+        from_attempt: 3,
+        max_attempts: 3,
+        max_auto_recoveries: 1,
+        setup_limit: None,
+        detail_json: "{}".into(),
+        summary: "Retry coding".into(),
+        ceiling,
+    };
+    assert!(!h
+        .db
+        .queue_auto_recovery(auto(AttemptCeiling::LocalCook))
+        .await
+        .unwrap());
+    assert!(h
+        .db
+        .rounds_for_run_kind(&id, "auto_recovery")
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Conflict recovery refuses at the ceiling; the same request without it queues.
+    let url = "https://example.org/pull/1".to_owned();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        stage: Some("pr_open".into()),
+        pr_url: Some(url.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let conflict = |ceiling| order_up_db::QueueLandConflictRecoveryRequest {
+        run_id: id.clone(),
+        pr_url: url.clone(),
+        target_id: run.target_id.clone(),
+        profile_hash: run.profile_hash.clone(),
+        from_head: "a".repeat(40),
+        max_attempts: 3,
+        max_recoveries: 1,
+        detail_json: "{}".into(),
+        summary: "Recover conflict".into(),
+        outbox_notice: "retry".into(),
+        ceiling,
+    };
+    let refused =
+        h.db.queue_land_conflict_recovery(conflict(AttemptCeiling::LocalCook))
+            .await
+            .unwrap();
+    assert_eq!(
+        refused,
+        order_up_db::QueueLandConflictOutcome::Skipped("attempt_ceiling")
+    );
+    let held = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!((held.stage.as_str(), held.attempt), ("pr_open", 3));
+    assert!(h
+        .db
+        .rounds_for_run_kind(&id, "land_conflict")
+        .await
+        .unwrap()
+        .is_empty());
+    let queued =
+        h.db.queue_land_conflict_recovery(conflict(AttemptCeiling::Unbounded))
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            queued,
+            order_up_db::QueueLandConflictOutcome::Queued {
+                from_attempt: 3,
+                ..
+            }
+        ),
+        "{queued:?}"
+    );
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]
@@ -14218,7 +14436,8 @@ async fn review_rounds_preserve_recovery_and_findings() {
                 max_auto_recoveries: 1,
                 setup_limit: None,
                 detail_json: "{}".into(),
-                summary: "Retry coding".into()
+                summary: "Retry coding".into(),
+                ceiling: Default::default(),
             })
             .await
             .unwrap());
@@ -14255,6 +14474,7 @@ async fn review_rounds_preserve_recovery_and_findings() {
                 detail_json: "{}".into(),
                 summary: "Recover conflict".into(),
                 outbox_notice: "retry".into(),
+                ceiling: Default::default(),
             })
             .await
             .unwrap();
@@ -14297,8 +14517,15 @@ async fn setup_failures_have_a_separate_bounded_budget() {
             assert_eq!(row.attempt, attempt);
             assert_eq!(row.agent_id.is_some(), start_coder && attempt == 3);
             let result =
-                h.db.queue_retry(id.clone(), 1, 3, row.profile_hash, row.fingerprint)
-                    .await;
+                h.db.queue_retry(
+                    id.clone(),
+                    1,
+                    3,
+                    Default::default(),
+                    row.profile_hash,
+                    row.fingerprint,
+                )
+                .await;
             if attempt < 3 {
                 result.unwrap();
             } else {
@@ -14322,6 +14549,404 @@ async fn setup_failures_have_a_separate_bounded_budget() {
         }
         close_writer(h.writer).await;
     }
+}
+
+/// Rows, counters, rounds and checkpoints compared before and after a refused write.
+async fn ceiling_state(
+    h: &TestHarness,
+    id: &str,
+) -> (
+    order_up_core::model::RunRow,
+    (i64, i64),
+    Vec<String>,
+    Vec<order_up_db::RunCheckpointRow>,
+) {
+    let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    let counts = h.db.retry_counts(id).await.unwrap();
+    let mut rounds = Vec::new();
+    for kind in [
+        "setup_retry",
+        "review_revision",
+        "auto_recovery",
+        "land_conflict",
+        "quick",
+        "review",
+        "pr_resume",
+    ] {
+        for round in h.db.rounds_for_run_kind(id, kind).await.unwrap() {
+            rounds.push(format!("{kind}: {round:?}"));
+        }
+    }
+    let checkpoints = h.db.list_run_checkpoints(id, 100).await.unwrap();
+    (run, (counts.setup, counts.revisions), rounds, checkpoints)
+}
+
+#[tokio::test]
+async fn local_cook_ceiling_refuses_setup_rows_without_mutation() {
+    use order_up_core::model::AttemptCeiling;
+
+    // Controller limits leave attempt and setup budget, so only the cap refuses.
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.limits.max_attempts = 5;
+            cfg.limits.max_setup_failures = 5;
+        },
+    )
+    .await;
+    h.paseo.isolate(&h.state_dir);
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap().to_owned();
+    let fail = |summary: &str| RecordRunEventRequest {
+        run_id: id.clone(),
+        stage: "failed".into(),
+        summary: summary.into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    };
+    // Spare budget everywhere: only the local cook ceiling can refuse.
+    let retry = |ceiling| {
+        let id = id.clone();
+        let db = h.db.clone();
+        async move {
+            let row = db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+            db.queue_retry(id, 5, 5, ceiling, row.profile_hash, row.fingerprint)
+                .await
+        }
+    };
+    let can_retry = || async {
+        let snapshot = h
+            .controller
+            .handle_rpc(json!({"action":"snapshot"}))
+            .await
+            .unwrap();
+        snapshot["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .unwrap()["canRetry"]
+            .clone()
+    };
+
+    // Control: earlier local setup retries (1 -> 2 -> 3) are admitted.
+    for expected in [2, 3] {
+        h.db.record_run_event(fail("Setup failed")).await.unwrap();
+        assert_eq!(can_retry().await, true);
+        retry(AttemptCeiling::LocalCook).await.unwrap();
+        let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(row.attempt, expected);
+        assert!(row.is_setup_attempt());
+    }
+
+    // A prior checkpoint exists at raw 3 and must survive every refusal.
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let checkpoint: order_up_db::RecordRunCheckpointRequest = serde_json::from_value(json!({
+        "run_id": id, "attempt": 3, "trigger": "coder_error",
+        "storage_kind": "metadata_only", "base_sha": "a".repeat(40),
+        "profile_hash": run.profile_hash, "fingerprint": run.fingerprint,
+        "changed_paths": [], "progress_json": "{}", "verification_status": "pending",
+    }))
+    .unwrap();
+    assert!(h
+        .db
+        .record_run_checkpoint(checkpoint)
+        .await
+        .unwrap()
+        .is_some());
+
+    for raw in [3, 4] {
+        h.db.record_run_event(fail("Setup failed")).await.unwrap();
+        assert_eq!(can_retry().await, false, "raw {raw}");
+        let before = ceiling_state(&h, &id).await;
+        assert_eq!(before.0.attempt, raw);
+        assert!(before.0.is_setup_attempt());
+        assert!(before.1 .0 + 1 < 5, "setup budget remains: {:?}", before.1);
+        assert_eq!(before.3.len(), 1);
+
+        let err = retry(AttemptCeiling::LocalCook)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("limited to 3 attempts"), "{err}");
+        assert_eq!(
+            ceiling_state(&h, &id).await,
+            before,
+            "queue_retry raw {raw}"
+        );
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":"retry","run_id": id}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("limited to 3 attempts"), "{err:#}");
+        assert_eq!(ceiling_state(&h, &id).await, before, "retry RPC raw {raw}");
+
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            stage: Some("coding".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let coding = ceiling_state(&h, &id).await;
+        let auto = |ceiling| order_up_db::QueueAutoRecoveryRequest {
+            run_id: id.clone(),
+            from_attempt: raw,
+            max_attempts: 5,
+            max_auto_recoveries: 1,
+            setup_limit: Some(5),
+            detail_json: "{}".into(),
+            summary: "Retry setup".into(),
+            ceiling,
+        };
+        assert!(!h
+            .db
+            .queue_auto_recovery(auto(AttemptCeiling::LocalCook))
+            .await
+            .unwrap());
+        assert_eq!(
+            ceiling_state(&h, &id).await,
+            coding,
+            "auto-recovery raw {raw}"
+        );
+
+        if raw == 3 {
+            // Reach the already-invalid raw 4 through the unbounded writer.
+            h.db.record_run_event(fail("Setup failed")).await.unwrap();
+            retry(AttemptCeiling::Unbounded).await.unwrap();
+        } else {
+            // The same request without the ceiling still queues: only the cap refused.
+            assert!(h
+                .db
+                .queue_auto_recovery(auto(AttemptCeiling::Unbounded))
+                .await
+                .unwrap());
+        }
+    }
+
+    close_writer(h.writer).await;
+}
+
+/// Stored `needsYou.action` for one run, built exactly as the controller's
+/// board refresh does, with the local cook ceiling applied.
+async fn stored_needs_you_action(h: &TestHarness, id: &str) -> String {
+    let mut limits = h.controller.config().limits;
+    limits.attempt_ceiling = order_up_core::model::AttemptCeiling::LocalCook;
+    let runs = h.db.read_handle().all_runs().await.unwrap();
+    let registry = h.controller.config().load_registry();
+    let board = order_up_core::workstreams::build_stored_board(
+        &runs,
+        &registry,
+        &h.controller.config().owner,
+        &h.db.retry_budgets(limits).await.unwrap(),
+        &h.controller.config().report_project,
+        time::OffsetDateTime::now_utc(),
+    );
+    let entry = board
+        .needs_you
+        .iter()
+        .find(|entry| entry["runId"] == id)
+        .unwrap_or_else(|| panic!("{id} missing from needsYou: {:?}", board.needs_you));
+    entry["action"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn local_cook_ceiling_keeps_retained_review_resume_and_refuses_uncertain_pickup() {
+    use order_up_core::model::AttemptCeiling;
+
+    // Same retained draft fixture as `check_pr_resume`, with controller
+    // limits of 5/5 so only the local cook ceiling can refuse a new coder.
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            let path = cfg.projects_file.as_ref().unwrap();
+            let mut text = std::fs::read_to_string(path).unwrap();
+            text.push_str("merge='review'");
+            std::fs::write(path, text).unwrap();
+            cfg.limits.max_attempts = 5;
+            cfg.limits.max_setup_failures = 5;
+        },
+    )
+    .await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let branch = "order-up/retained";
+    let head = push_file_commit(
+        &h.bare_repo,
+        branch,
+        Some(&base),
+        "tests/ok.rs",
+        "#[test] fn ok() {}",
+        "test: cover retained draft at the ceiling",
+    );
+    let mut draft = register_open_pr(&h.github, 77, branch, &head);
+    draft.is_draft = true;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(77, draft.clone());
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: head.clone(),
+            branch: branch.into(),
+            pr_url: Some(draft.url.clone()),
+        });
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &id, "verification_queued", 10).await;
+    assert_eq!(stage, "verification_queued", "{summary}");
+    let published = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(published.attempt, 1);
+    assert_eq!(published.head.as_deref(), Some(head.as_str()));
+    let tree = published.tree.clone().expect("published tree");
+    let local_cook = || {
+        let mut limits = h.controller.config().limits;
+        limits.attempt_ceiling = AttemptCeiling::LocalCook;
+        limits
+    };
+    let can_retry = || async {
+        let snapshot = h
+            .controller
+            .handle_rpc(json!({"action":"snapshot"}))
+            .await
+            .unwrap();
+        snapshot["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .unwrap()["canRetry"]
+            .clone()
+    };
+    // Real review revision writes move the run to the next raw attempt and
+    // clear head/tree/agent; `retain` restores the retained review state.
+    let revise = |from_attempt: i64| order_up_db::QueueReviewRevisionRequest {
+        run_id: id.clone(),
+        from_attempt,
+        from_head: head.clone(),
+        max_revisions: 3,
+        detail_json: "{}".into(),
+        reviewer_provider: None,
+        summary: "Review requested changes.".into(),
+        outbox_notice: "revision".into(),
+        ceiling: AttemptCeiling::LocalCook,
+    };
+    let reviewing = || order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        stage: Some("reviewing".into()),
+        head: Some(head.clone()),
+        ..Default::default()
+    };
+    let retain = |summary: &str| order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        stage: Some("needs_you".into()),
+        head: Some(head.clone()),
+        tree: Some(tree.clone()),
+        agent_id: Some(Uuid::new_v4().to_string()),
+        summary: Some(summary.into()),
+        ..Default::default()
+    };
+    let quick_pass = |attempt: i64| order_up_db::RecordRoundRequest {
+        run_id: id.clone(),
+        attempt,
+        round: 1,
+        kind: "quick".into(),
+        head: Some(head.clone()),
+        started: published.updated.clone(),
+        finished: Some(published.updated.clone()),
+        outcome: Some("pass".into()),
+        detail: None,
+        reviewer_provider: None,
+    };
+
+    h.db.update_run_fields(reviewing()).await.unwrap();
+    assert_eq!(
+        h.db.queue_review_revision(revise(1)).await.unwrap(),
+        order_up_db::QueueReviewRevisionOutcome::Queued
+    );
+
+    // Raw 2 with spare budget and uncertain pickup (current and legacy
+    // summaries): the board offers open, not retry, and Retry writes nothing.
+    h.db.record_round(quick_pass(2)).await.unwrap();
+    for summary in [
+        "Hosted review interrupted: worker pickup unconfirmed.",
+        "Invalid structured review: unknown field `agentId`",
+    ] {
+        h.db.update_run_fields(retain(summary)).await.unwrap();
+        let before = ceiling_state(&h, &id).await;
+        assert_eq!(before.0.attempt, 2, "{summary}");
+        assert_eq!(before.0.retained_review_resume(), Some(false), "{summary}");
+        let budgets = h.db.retry_budgets(local_cook()).await.unwrap();
+        assert!(budgets.allows(&before.0), "spare budget: {summary}");
+        assert_eq!(stored_needs_you_action(&h, &id).await, "open", "{summary}");
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":"retry","run_id": id}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Review delivery is uncertain"),
+            "{err:#}"
+        );
+        assert_eq!(ceiling_state(&h, &id).await, before, "{summary}");
+    }
+
+    h.db.update_run_fields(reviewing()).await.unwrap();
+    assert_eq!(
+        h.db.queue_review_revision(revise(2)).await.unwrap(),
+        order_up_db::QueueReviewRevisionOutcome::Queued
+    );
+
+    // Raw 3 after two revisions with a valid retained head: no new coder fits
+    // under the ceiling, but the board and the actual Retry RPC resume the
+    // review at exactly attempt 3.
+    h.db.update_run_fields(retain("Invalid structured review: missing verdict"))
+        .await
+        .unwrap();
+    h.db.record_round(quick_pass(3)).await.unwrap();
+    let held = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(held.attempt, 3);
+    assert_eq!(held.retained_review_resume(), Some(true));
+    assert_eq!(h.db.retry_counts(&id).await.unwrap().revisions, 2);
+    let budgets = h.db.retry_budgets(local_cook()).await.unwrap();
+    assert!(!budgets.can_retry(&held), "no new coder at the ceiling");
+    assert_eq!(can_retry().await, json!(false));
+    assert_eq!(stored_needs_you_action(&h, &id).await, "retry");
+    let resumed = h
+        .controller
+        .handle_rpc(json!({"action":"retry","run_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(resumed["status"], "verification_queued", "{resumed}");
+    let current = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(current.attempt, 3, "resume never bumps the attempt");
+    assert_eq!(current.head, held.head);
+    assert_eq!(current.agent_id, held.agent_id);
+    let resumes = h.db.rounds_for_run_kind(&id, "pr_resume").await.unwrap();
+    assert_eq!(resumes.len(), 1, "{resumes:?}");
+    assert_eq!(resumes[0].attempt, 3);
+    assert_eq!(h.db.retry_counts(&id).await.unwrap().revisions, 2);
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]

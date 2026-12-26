@@ -6,7 +6,7 @@
 //! questions and final outcomes once in conversation history, and routes replies
 //! strictly through [`answer_run_question`].
 
-use order_up_core::model::RunRow;
+use order_up_core::model::{AttemptCeiling, RunRow};
 use order_up_core::{format_utc_seconds, OrderUpError, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
@@ -1376,7 +1376,11 @@ pub async fn answered_questions_for_run(
     rows.iter().map(question_from_row).collect()
 }
 
-fn derive_next_actions(run: &RunRow, pending_question: Option<&RunQuestion>) -> Vec<String> {
+fn derive_next_actions(
+    run: &RunRow,
+    pending_question: Option<&RunQuestion>,
+    ceiling: AttemptCeiling,
+) -> Vec<String> {
     let mut actions = Vec::new();
     if pending_question.is_some() {
         actions.push("reply".to_owned());
@@ -1385,9 +1389,14 @@ fn derive_next_actions(run: &RunRow, pending_question: Option<&RunQuestion>) -> 
         actions.push("open_pr".to_owned());
     }
     actions.push("view_attempts".to_owned());
+    // Retry of a retained review resumes the same attempt without a coder.
+    // Every other retry starts `attempt + 1`, which the runtime may not admit.
+    let retry_admitted = run
+        .retained_review_resume()
+        .unwrap_or_else(|| ceiling.admits_next(run.attempt));
     if matches!(run.stage.as_str(), "needs_you" | "failed" | "interrupted")
         && pending_question.is_none()
-        && !(run.retained_review_interruption() && run.review_pickup_uncertain())
+        && retry_admitted
     {
         actions.push("retry".to_owned());
     }
@@ -1444,8 +1453,9 @@ pub async fn run_thread_snapshot(
     conn: &mut SqliteConnection,
     run_id: &str,
     after_seq: i64,
+    ceiling: AttemptCeiling,
 ) -> Result<Option<RunThreadSnapshot>> {
-    snapshot_for_view(conn, run_id, ThreadView::Detail(after_seq)).await
+    snapshot_for_view(conn, run_id, ThreadView::Detail(after_seq), ceiling).await
 }
 
 #[derive(Clone, Copy)]
@@ -1458,6 +1468,7 @@ pub(crate) async fn snapshot_for_view(
     conn: &mut SqliteConnection,
     run_id: &str,
     view: ThreadView,
+    ceiling: AttemptCeiling,
 ) -> Result<Option<RunThreadSnapshot>> {
     let Some(binding) = binding_for_run(conn, run_id).await? else {
         return Ok(None);
@@ -1560,7 +1571,7 @@ pub(crate) async fn snapshot_for_view(
             .await
             .map_err(db_err)?;
 
-    let next_actions = derive_next_actions(&run, pending_question.as_ref());
+    let next_actions = derive_next_actions(&run, pending_question.as_ref(), ceiling);
     let mut pr_is_draft =
         run.pr_url.is_some() && !matches!(run.stage.as_str(), "merged" | "done" | "closed");
     // The watcher records a rebase in published_head, keeping the verified SHA in head.
@@ -1763,4 +1774,101 @@ pub async fn maybe_record_bound_stage_event(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_up_core::model::REVIEW_INTERRUPTED;
+
+    fn run(stage: &str, attempt: i64, summary: &str, pr_url: Option<&str>) -> RunRow {
+        serde_json::from_value(serde_json::json!({
+            "id": "r1", "issue_id": 1, "identifier": "T-1", "title": "t",
+            "stage": stage, "attempt": attempt, "created": "c", "updated": "u",
+            "summary": summary, "pr_url": pr_url, "cancel": 0, "target_id": "t",
+            "profile_hash": "p", "stage_id": "",
+        }))
+        .unwrap()
+    }
+
+    fn question() -> RunQuestion {
+        RunQuestion {
+            question_id: "q".into(),
+            run_id: "r1".into(),
+            attempt: 3,
+            worker_agent_id: None,
+            prompt: "Which branch?".into(),
+            status: "pending".into(),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            reply_id: None,
+            created: "c".into(),
+            updated: "u".into(),
+        }
+    }
+
+    fn retries(run: &RunRow, q: Option<&RunQuestion>, ceiling: AttemptCeiling) -> bool {
+        derive_next_actions(run, q, ceiling).contains(&"retry".to_owned())
+    }
+
+    #[test]
+    fn local_cook_ceiling_withholds_coder_retry_from_thread_actions() {
+        let local = AttemptCeiling::LocalCook;
+        for stage in ["needs_you", "failed", "interrupted"] {
+            assert!(
+                retries(&run(stage, 2, "boom", None), None, local),
+                "{stage} raw 2"
+            );
+            for attempt in [3, 4] {
+                let row = run(stage, attempt, "boom", None);
+                let actions = derive_next_actions(&row, None, local);
+                assert!(
+                    !actions.contains(&"retry".to_owned()),
+                    "{stage} raw {attempt}"
+                );
+                // Cancel and history stay available on a capped run.
+                assert!(actions.contains(&"view_attempts".to_owned()));
+                if stage == "needs_you" {
+                    assert!(actions.contains(&"cancel".to_owned()));
+                }
+                // Remote and non-cook runtimes keep their existing behavior.
+                assert!(
+                    retries(&row, None, AttemptCeiling::Unbounded),
+                    "{stage} unbounded"
+                );
+            }
+        }
+        let q = question();
+        let asked = derive_next_actions(&run("needs_you", 2, "boom", None), Some(&q), local);
+        assert!(asked.contains(&"reply".to_owned()));
+        assert!(!asked.contains(&"retry".to_owned()));
+    }
+
+    #[test]
+    fn retained_review_resume_survives_ceiling_but_uncertain_pickup_does_not() {
+        let pr = Some("https://example.invalid/pr/1");
+        let retained = run(
+            "needs_you",
+            3,
+            "Invalid structured review: missing verdict",
+            pr,
+        );
+        assert!(retained.retained_review_interruption());
+        assert!(retries(&retained, None, AttemptCeiling::LocalCook));
+        assert!(retries(&retained, None, AttemptCeiling::Unbounded));
+
+        let uncertain = run("needs_you", 3, &format!("{REVIEW_INTERRUPTED}lost"), pr);
+        assert!(uncertain.retained_review_interruption());
+        for ceiling in [AttemptCeiling::LocalCook, AttemptCeiling::Unbounded] {
+            assert!(!retries(&uncertain, None, ceiling));
+        }
+        let older = run(
+            "needs_you",
+            2,
+            "Invalid structured review: unknown field `agentId`",
+            pr,
+        );
+        assert!(!retries(&older, None, AttemptCeiling::Unbounded));
+    }
 }

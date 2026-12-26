@@ -18,6 +18,7 @@ import {
   orderUpThreadRunSubscribe,
   presentRunSnapshot,
   presentResumedPr,
+  resolveRunCardActions,
   runCardItemDataSchema,
   runNoticeItemDataSchema,
   type AttemptTranscript,
@@ -166,8 +167,7 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
   const displayTitle = readOnly ? title : snapshot?.title || title || "Order Up task";
   const displayTarget = snapshot?.target_id || targetId || "Order Up";
   const prUrl = snapshot?.pr_url ?? null;
-  const canRetry = !readOnly && (snapshot?.next_actions.includes("retry") ?? false);
-  const canCancel = !readOnly && (snapshot?.next_actions.includes("cancel") ?? false);
+  const { canRetry, canCancel } = resolveRunCardActions(snapshot, readOnly);
 
   const handleCancel = () => {
     if (!snapshot || actionBusy) return;
