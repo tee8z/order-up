@@ -28,6 +28,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::digest::repo_allowed;
+use crate::forge::{Forge, PrRef};
 use crate::{OrderUpError, Result};
 
 /// Schema version for persisted post-run quality score records and summaries.
@@ -80,59 +81,14 @@ pub struct PrUrlIdentity {
 /// (`<authority>/<owner>/<repo>/<pull|mr>/<n>`) from a forge PR/MR URL.
 /// Rejects embedded NULs, userinfo (`@`), empty/malformed authorities, and non-PR routes.
 pub fn extract_pr_url_canonical(raw: &str) -> Option<(PrUrlIdentity, String)> {
-    if raw.contains('\0') {
-        return None;
-    }
-    let trimmed = raw.trim();
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
-    let before_qf = without_scheme.split(['?', '#']).next()?;
-    let (host, path) = before_qf.split_once('/')?;
-    if host.is_empty()
-        || host.contains('@')
-        || host
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    let valid_part = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    };
-    let mut segs = path.split('/');
-    let owner = segs.next()?;
-    let name = segs.next()?;
-    if owner.is_empty() || name.is_empty() || !valid_part(owner) || !valid_part(name) {
-        return None;
-    }
-    let (kind, num) = match segs.next()? {
-        "pull" | "pulls" => ("pull", segs.next()?),
-        "-" => {
-            if segs.next()? != "merge_requests" {
-                return None;
-            }
-            ("mr", segs.next()?)
-        }
-        _ => return None,
-    };
-    if num.is_empty() || num.starts_with('0') || !num.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let authority = host.to_ascii_lowercase();
-    let repository = format!(
-        "{}/{}",
-        owner.to_ascii_lowercase(),
-        name.to_ascii_lowercase()
-    );
-    let canonical = format!("{authority}/{repository}/{kind}/{num}");
+    let pr = PrRef::parse(raw)?;
+    let repo = pr.repo();
     Some((
         PrUrlIdentity {
-            authority,
-            repository,
+            authority: repo.authority().as_str().to_owned(),
+            repository: repo.path().as_str().to_owned(),
         },
-        canonical,
+        pr.identity_key(),
     ))
 }
 
@@ -141,14 +97,20 @@ pub fn extract_pr_url_canonical(raw: &str) -> Option<(PrUrlIdentity, String)> {
 /// `/pulls/<n>`, or `/-/merge_requests/<n>`). Rejects embedded NULs, userinfo (`@`),
 /// empty/malformed authorities, and non-PR routes.
 pub fn extract_pr_url_identity(raw: &str) -> Option<PrUrlIdentity> {
-    extract_pr_url_canonical(raw).map(|(ident, _)| ident)
+    let pr = PrRef::parse(raw)?;
+    let repo = pr.repo();
+    Some(PrUrlIdentity {
+        authority: repo.authority().as_str().to_owned(),
+        repository: repo.path().as_str().to_owned(),
+    })
 }
 
 /// Extracts the normalized lowercase `<owner>/<repo>` repository slug from a forge
 /// PR/MR URL (`https://<host>/<owner>/<repo>/pull/<n>`, `/pulls/<n>`, or
 /// `/-/merge_requests/<n>`). Returns `None` if the URL cannot be parsed cleanly.
 pub fn extract_pr_url_repository(raw: &str) -> Option<String> {
-    extract_pr_url_identity(raw).map(|ident| ident.repository)
+    let pr = PrRef::parse(raw)?;
+    Some(pr.repo().path().as_str().to_owned())
 }
 
 /// Extracts the trusted lowercase forge authority (`host[:port]`) from a configured Git
@@ -156,58 +118,8 @@ pub fn extract_pr_url_repository(raw: &str) -> Option<String> {
 /// Returns `None` for local filesystem paths, `file://` URLs, non-default SSH ports, or
 /// unparseable remotes so callers fail closed and require durable run provenance.
 pub fn extract_remote_forge_authority(raw: &str) -> Option<String> {
-    if raw.contains('\0') {
-        return None;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let clean_host = |authority: &str, allow_port: bool| -> Option<String> {
-        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        if host.is_empty()
-            || host.contains('@')
-            || host
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
-            return None;
-        }
-        if !allow_port && host.contains(':') {
-            // Allow stripping default SSH port `:22` only; fail closed on custom SSH ports
-            // since web PR URLs do not share an arbitrary SSH port.
-            if let Some(stripped) = host.strip_suffix(":22") {
-                if stripped.is_empty() || stripped.contains(':') {
-                    return None;
-                }
-                return Some(stripped.to_ascii_lowercase());
-            }
-            return None;
-        }
-        Some(host.to_ascii_lowercase())
-    };
-    if let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-    {
-        let before_qf = rest.split(['?', '#']).next()?;
-        let (authority, _path) = before_qf.split_once('/')?;
-        return clean_host(authority, true);
-    }
-    if let Some(rest) = trimmed.strip_prefix("ssh://") {
-        let before_qf = rest.split(['?', '#']).next()?;
-        let (authority, _path) = before_qf.split_once('/')?;
-        return clean_host(authority, false);
-    }
-    if trimmed.contains("://") || trimmed.starts_with('/') || trimmed.starts_with('.') {
-        return None;
-    }
-    if let Some((lhs, path)) = trimmed.split_once(':') {
-        if !lhs.is_empty() && !lhs.contains('/') && !path.is_empty() {
-            return clean_host(lhs, false);
-        }
-    }
-    None
+    let forge = Forge::from_git_remote(raw);
+    forge.authority().map(ToString::to_string)
 }
 
 /// Maximum number of declarative rubrics per target.
@@ -1037,11 +949,7 @@ pub fn resolve_scoped_repository_identities(
         if repo_lc.is_empty() {
             continue;
         }
-        let auth_lc = profile
-            .trusted_forge_authority()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
+        let auth_lc = profile.forge().to_column().to_owned();
         slug_authorities.entry(repo_lc).or_default().insert(auth_lc);
     }
 
@@ -1092,19 +1000,19 @@ pub fn resolve_scoped_repository_identities(
 ///
 /// - When `provenance` (`run_provenance`) is present, uses `(repo, forge_authority)`. If
 ///   `forge_authority` is non-empty (web forge) and `pr_url` is also non-empty, requires
-///   `extract_pr_url_identity(pr_url)` to agree on both repository and authority.
-/// - When `provenance` is absent (e.g. legacy pre-0031 run), falls back to
-///   `extract_pr_url_identity(pr_url)` if `pr_url` is a valid forge PR/MR URL.
+///   [`PrRef::parse`] to agree on both repository and authority.
+/// - When `provenance` is absent (e.g. legacy pre-0031 run), falls back to the identity
+///   [`PrRef::parse`] reads out of `pr_url`.
 /// - Returns `None` when neither source establishes a consistent identity (failing closed
 ///   so scoped reports exclude ambiguous or unprovenanced historical runs).
 pub fn resolve_run_scoped_identity(
     provenance: Option<&(String, String)>,
     pr_url: Option<&str>,
 ) -> Option<(String, String)> {
-    let pr_ident = pr_url
+    let parsed_pr = pr_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(extract_pr_url_identity);
+        .map(PrRef::parse);
 
     if let Some((prov_repo, prov_auth)) = provenance {
         let repo_lc = prov_repo.trim().to_ascii_lowercase();
@@ -1113,9 +1021,10 @@ pub fn resolve_run_scoped_identity(
         }
         let auth_lc = prov_auth.trim().to_ascii_lowercase();
         if !auth_lc.is_empty() {
-            if let Some(maybe_ident) = pr_ident {
-                let ident = maybe_ident?;
-                if ident.repository != repo_lc || ident.authority != auth_lc {
+            if let Some(maybe_pr) = parsed_pr {
+                let pr = maybe_pr?;
+                let repo = pr.repo();
+                if repo.path().as_str() != repo_lc || repo.authority().as_str() != auth_lc {
                     return None;
                 }
             }
@@ -1123,8 +1032,12 @@ pub fn resolve_run_scoped_identity(
         return Some((repo_lc, auth_lc));
     }
 
-    let ident = pr_ident??;
-    Some((ident.repository, ident.authority))
+    let pr = parsed_pr??;
+    let repo = pr.repo();
+    Some((
+        repo.path().as_str().to_owned(),
+        repo.authority().as_str().to_owned(),
+    ))
 }
 
 /// Persisted post-run quality score row shared across local SQLite, HTTP APIs,
