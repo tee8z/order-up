@@ -37,7 +37,9 @@ use uuid::Uuid;
 use order_up_adapters::command::CommandRunner;
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
-use order_up_adapters::github::{GitHub, LandingPrInfo, PrMergeMethod, PullRequestState};
+use order_up_adapters::github::{
+    parse_pr_url, GitHub, LandingPrInfo, PrMergeMethod, PullRequestState,
+};
 use order_up_adapters::verifier::{
     VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
@@ -55,7 +57,7 @@ use order_up_core::land_queue::{
     LandQueueState, ParentPrState, SpeculativeLaneOutcome, SpeculativeLaneState, StackDecision,
     VerificationReceiptSource, VerificationTier, MAX_CONFLICT_RECOVERIES,
 };
-use order_up_core::lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK};
+use order_up_core::lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK, SKILL_CONSOLIDATE_TASK};
 use order_up_core::test_health::{
     decide_flaky_retry, extract_failing_tests_from_log, FlakyRetryDecision, TestHealthStatus,
 };
@@ -743,11 +745,8 @@ async fn process_target_land_queue(
                             .await
                             .unwrap_or(false)
                         {
-                            clear_batch_waiting_receipt(deps, in_progress.id).await;
+                            clear_entry_transient_state(&deps.db, in_progress.id).await;
                         }
-                        clear_exec_error_count(deps, in_progress.id).await;
-                        clear_pending_push_head(deps, in_progress.id).await;
-                        merge_recovery::clear(deps, in_progress.id).await;
                         report.merged += 1;
                         return report;
                     }
@@ -774,14 +773,11 @@ async fn process_target_land_queue(
                             true,
                         )
                         .await;
-                        clear_batch_waiting_receipt(deps, in_progress.id).await;
+                        clear_entry_transient_state(&deps.db, in_progress.id).await;
                         let _ = deps
                             .db
                             .invalidate_speculative_lanes_for_entry(in_progress.id, reason)
                             .await;
-                        clear_exec_error_count(deps, in_progress.id).await;
-                        clear_pending_push_head(deps, in_progress.id).await;
-                        merge_recovery::clear(deps, in_progress.id).await;
                         report.dequeued += 1;
                         return report;
                     }
@@ -910,9 +906,9 @@ async fn process_target_land_queue(
 
     // 4. Optional speculative parallel landing lanes (`land_speculative_lanes` >= 2, no upper
     //    ceiling; defaults to 4 in remote mode and 1 on single-host builders).
-    //    Resumed stack children (`stack_base`) never join batches or trains: they land
-    //    serially so their stack boundary is handled by the single-entry path.
-    let plannable = into_plannable_entries(entries);
+    //    Resumed stack children (`stack_base`) and `skill-consolidate` PRs never join batches
+    //    or speculative trains: they land strictly serially as singletons.
+    let plannable = filter_plannable_entries(deps, entries).await;
     // A speculative or combined tip cannot supply an Actions check for each published SHA.
     let named_check = deps.config.required_actions_checks(profile).is_some();
     let spec_lanes = if named_check {
@@ -1149,6 +1145,37 @@ fn pending_push_setting_key(entry_id: i64) -> String {
     format!("land_pending_push:{entry_id}")
 }
 
+fn controller_heads_setting_key(entry_id: i64) -> String {
+    format!("land_controller_heads:{entry_id}")
+}
+
+/// Bounded controller-owned head history across all permitted base advances
+/// (`merge_recovery::MAX_BASE_ADVANCES`) plus initial / recovery headroom.
+const MAX_CONTROLLER_HEAD_HISTORY: usize = merge_recovery::MAX_BASE_ADVANCES as usize + 3;
+
+fn skill_verification_binding_key(entry_id: i64) -> String {
+    format!("land_skill_verification_binding:{entry_id}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SkillConsolidateVerificationBinding {
+    run_id: String,
+    attempt: i64,
+    base_sha: String,
+    verified_head: String,
+    profile_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SkillAdmissionOutcome {
+    Valid,
+    RequeueForBaseDrift {
+        verified_base: String,
+        live_base: String,
+    },
+    Refuse(String),
+}
+
 async fn load_pending_push_head(deps: &LandQueueDeps, entry_id: i64) -> Option<String> {
     deps.db
         .setting_value(&pending_push_setting_key(entry_id))
@@ -1173,15 +1200,88 @@ async fn clear_pending_push_head(deps: &LandQueueDeps, entry_id: i64) {
         .await;
 }
 
-/// Remove transient per-entry Land Queue settings (`land_exec_errors:{id}`,
-/// `land_pending_push:{id}`, and `land_batch_waiting_receipt:{id}`) when an entry
-/// is cancelled externally.
+async fn load_controller_heads(deps: &LandQueueDeps, entry_id: i64) -> Result<Vec<String>> {
+    let Some(value) = deps
+        .db
+        .setting_value(&controller_heads_setting_key(entry_id))
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut heads = Vec::new();
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(sha) = item.as_str().filter(|s| is_full_hex_sha(s)) {
+                    if !heads.iter().any(|h| h == sha) {
+                        heads.push(sha.to_owned());
+                    }
+                }
+            }
+        }
+        serde_json::Value::String(sha) if is_full_hex_sha(&sha) => {
+            heads.push(sha);
+        }
+        _ => {}
+    }
+    Ok(heads)
+}
+
+async fn record_controller_head(deps: &LandQueueDeps, entry_id: i64, head: &str) -> Result<()> {
+    if !is_full_hex_sha(head) {
+        return Ok(());
+    }
+    let mut heads = load_controller_heads(deps, entry_id).await?;
+    if !heads.iter().any(|h| h == head) {
+        heads.push(head.to_owned());
+        if heads.len() > MAX_CONTROLLER_HEAD_HISTORY {
+            let overflow = heads.len() - MAX_CONTROLLER_HEAD_HISTORY;
+            heads.drain(0..overflow);
+        }
+    }
+    deps.db
+        .set_setting(controller_heads_setting_key(entry_id), json!(heads))
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to persist controller head history: {err}"))
+}
+
+async fn store_skill_verification_binding(
+    deps: &LandQueueDeps,
+    entry_id: i64,
+    binding: &SkillConsolidateVerificationBinding,
+) -> Result<()> {
+    let encoded = serde_json::to_value(binding)?;
+    deps.db
+        .set_setting(skill_verification_binding_key(entry_id), encoded)
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to persist skill verification binding: {err}"))
+}
+
+async fn clear_skill_verification_binding(deps: &LandQueueDeps, entry_id: i64) {
+    let _ = deps
+        .db
+        .delete_setting(skill_verification_binding_key(entry_id))
+        .await;
+}
+
+/// Remove all transient per-entry Land Queue settings (`land_exec_errors:{id}`,
+/// `land_pending_push:{id}`, `land_controller_heads:{id}`,
+/// `land_skill_verification_binding:{id}`, `land_batch_waiting_receipt:{id}`,
+/// `land_merge_recovery:{id}`, and `land_fast_forward:{id}`) when an entry
+/// reaches a terminal state (merged, dequeued, or cancelled).
 pub(crate) async fn clear_entry_transient_state(db: &OrderUpWriteDb, entry_id: i64) {
     let _ = db.delete_setting(exec_error_setting_key(entry_id)).await;
     let _ = db.delete_setting(pending_push_setting_key(entry_id)).await;
-    let _ = db.delete_setting(batch_waiting_receipt_key(entry_id)).await;
     let _ = db
-        .delete_setting(format!("land_merge_recovery:{entry_id}"))
+        .delete_setting(controller_heads_setting_key(entry_id))
+        .await;
+    let _ = db
+        .delete_setting(skill_verification_binding_key(entry_id))
+        .await;
+    let _ = db.delete_setting(batch_waiting_receipt_key(entry_id)).await;
+    merge_recovery::clear(db, entry_id).await;
+    let _ = db
+        .delete_setting(format!("land_fast_forward:{entry_id}"))
         .await;
 }
 
@@ -1942,7 +2042,7 @@ async fn validate_waiting_pr_info(
                 true,
             )
             .await;
-            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_entry_transient_state(&deps.db, entry.id).await;
             let _ = deps
                 .db
                 .invalidate_speculative_lanes_for_entry(
@@ -1950,9 +2050,6 @@ async fn validate_waiting_pr_info(
                     "PR merged into non-target base branch.".to_owned(),
                 )
                 .await;
-            clear_exec_error_count(deps, entry.id).await;
-            clear_pending_push_head(deps, entry.id).await;
-            merge_recovery::clear(deps, entry.id).await;
             return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
         }
         if let Err(err) = deps
@@ -1977,13 +2074,11 @@ async fn validate_waiting_pr_info(
             );
             return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Waiting));
         }
-        clear_batch_waiting_receipt(deps, entry.id).await;
+        clear_entry_transient_state(&deps.db, entry.id).await;
         let _ = deps
             .db
             .invalidate_speculative_lanes_for_entry(entry.id, "PR merged on GitHub.".to_owned())
             .await;
-        clear_exec_error_count(deps, entry.id).await;
-        clear_pending_push_head(deps, entry.id).await;
         return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Merged));
     }
     if info.state == PullRequestState::Closed {
@@ -2261,9 +2356,6 @@ async fn land_on_forge(
                 );
                 return Ok(AdvanceOutcome::Waiting);
             }
-            clear_batch_waiting_receipt(deps, entry.id).await;
-            clear_exec_error_count(deps, entry.id).await;
-            clear_pending_push_head(deps, entry.id).await;
             if let Ok(recovery) = merge_recovery::load(deps, entry.id).await {
                 if recovery.retries + recovery.advances > 0 {
                     merge_recovery::emit_event(
@@ -2281,7 +2373,7 @@ async fn land_on_forge(
                     .await;
                 }
             }
-            merge_recovery::clear(deps, entry.id).await;
+            clear_entry_transient_state(&deps.db, entry.id).await;
             Ok(AdvanceOutcome::Merged)
         }
         typestate::MergeExecutionOutcome::Uncertain(uncertain) => {
@@ -2349,14 +2441,11 @@ async fn reconcile_uncertain_merge(
                 );
                 return AdvanceOutcome::Waiting;
             }
-            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_entry_transient_state(&deps.db, entry.id).await;
             let _ = deps
                 .db
                 .invalidate_speculative_lanes_for_entry(entry.id, "PR merged on GitHub.".to_owned())
                 .await;
-            clear_exec_error_count(deps, entry.id).await;
-            clear_pending_push_head(deps, entry.id).await;
-            merge_recovery::clear(deps, entry.id).await;
             AdvanceOutcome::Merged
         }
         typestate::ReconciledMergeOutcome::ExternallyMergedDifferentCandidate(mismatch) => {
@@ -2385,14 +2474,11 @@ async fn reconcile_uncertain_merge(
                 true,
             )
             .await;
-            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_entry_transient_state(&deps.db, entry.id).await;
             let _ = deps
                 .db
                 .invalidate_speculative_lanes_for_entry(entry.id, reason)
                 .await;
-            clear_exec_error_count(deps, entry.id).await;
-            clear_pending_push_head(deps, entry.id).await;
-            merge_recovery::clear(deps, entry.id).await;
             AdvanceOutcome::Dequeued
         }
         typestate::ReconciledMergeOutcome::Closed(recovery)
@@ -2708,7 +2794,8 @@ async fn hold_waiting(
     state: LandQueueState,
     reason: String,
 ) -> bool {
-    deps.db
+    let updated = deps
+        .db
         .update_land_queue_state(UpdateLandQueueStateRequest {
             id: entry.id,
             state,
@@ -2724,7 +2811,13 @@ async fn hold_waiting(
             failure_card: None,
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(false);
+    // Clear any prior skill verification binding ONLY AFTER the `Queued` transition is
+    // durably persisted so a failed transition never leaves a waiting entry unguarded.
+    if updated && state == LandQueueState::Queued {
+        clear_skill_verification_binding(deps, entry.id).await;
+    }
+    updated
 }
 
 async fn exhaust_merge(
@@ -2808,7 +2901,7 @@ async fn process_single_entry(
                 true,
             )
             .await;
-            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_entry_transient_state(&deps.db, entry.id).await;
             let _ = deps
                 .db
                 .invalidate_speculative_lanes_for_entry(
@@ -2816,9 +2909,6 @@ async fn process_single_entry(
                     "PR merged into non-target base branch.".to_owned(),
                 )
                 .await;
-            clear_exec_error_count(deps, entry.id).await;
-            clear_pending_push_head(deps, entry.id).await;
-            merge_recovery::clear(deps, entry.id).await;
             return Ok(AdvanceOutcome::Dequeued);
         }
         if let Err(err) = deps
@@ -2843,8 +2933,7 @@ async fn process_single_entry(
             );
             return Ok(AdvanceOutcome::Waiting);
         }
-        clear_exec_error_count(deps, entry.id).await;
-        clear_pending_push_head(deps, entry.id).await;
+        clear_entry_transient_state(&deps.db, entry.id).await;
         return Ok(AdvanceOutcome::Merged);
     }
     if info.state == PullRequestState::Closed {
@@ -3166,10 +3255,11 @@ async fn process_single_entry(
                     if !still_active {
                         return Ok(AdvanceOutcome::Waiting);
                     }
-                    // Record the intended push SHA durably BEFORE pushing so an ambiguous
-                    // `force_push_lease` failure (e.g., disconnect after remote ref update)
-                    // is recognized on the retry tick rather than dequeued as `PushedAfterQueue`.
+                    // Record the intended push SHA and the immediately preceding controller-owned
+                    // head durably BEFORE pushing so an ambiguous `force_push_lease` failure or a
+                    // successive rebase after `pr_watch` updates `published_head` stays recognized.
                     store_pending_push_head(deps, entry.id, &new_head).await?;
+                    record_controller_head(deps, entry.id, &pr_head).await?;
                     deps.git
                         .force_push_lease(&work_dir, &new_head, &entry.branch, &pr_head)
                         .await?;
@@ -3246,11 +3336,24 @@ async fn process_single_entry(
     .await?;
     let profile_hash = profile.digest();
 
+    // Classify live protected verification-policy paths BEFORE every promotion route
+    // (speculative lanes, unified verification receipts, and delta-carry receipts).
+    // Protected changes (including trusted `skill-consolidate` PRs) must always run
+    // fresh verification and never promote speculative or prior receipt passes.
+    let diff_paths_for_receipt = deps
+        .git
+        .diff_name_only(&work_dir, &latest_base, &active_head)
+        .await?;
+    let has_protected_paths =
+        !crate::integrity::protected_paths(&diff_paths_for_receipt).is_empty();
+
     // Cryptographic fail-closed speculative lane promotion: if a previously `Passed`
     // speculative lane verified the exact same git tree SHA and `.order-up.toml` policy
-    // digest for this `(entry_id, queued_head)`, promote directly without re-running verification.
+    // digest for this `(entry_id, queued_head)` and touches no protected paths, promote
+    // directly without re-running verification.
     if let Ok(Some(spec_lane)) = deps.db.latest_passed_speculative_lane(entry.id).await {
-        if deps.config.can_reuse_verification()
+        if !has_protected_paths
+            && deps.config.can_reuse_verification()
             && can_promote_speculative_lane(&spec_lane, entry, &actual_tree, &current_policy.hash)
         {
             let still_active = deps
@@ -3330,13 +3433,17 @@ async fn process_single_entry(
             )
             .await;
         } else {
+            let invalidation_reason = if has_protected_paths {
+                "Diff touches protected verification-policy paths; re-verifying fresh."
+            } else {
+                "Base branch or verification policy drifted before promotion; re-verifying."
+            };
             let _ = deps
                 .db
                 .update_speculative_lane_state(
                     spec_lane.id,
                     SpeculativeLaneState::Invalidated,
-                    "Base branch or verification policy drifted before promotion; re-verifying."
-                        .to_owned(),
+                    invalidation_reason.to_owned(),
                 )
                 .await;
         }
@@ -3348,12 +3455,6 @@ async fn process_single_entry(
     // tree_sha, policy_hash, profile_hash)` at `Pr` or `Full` tier, and the diff touches
     // no protected verification-policy paths, promote immediately without re-running
     // the verifier from scratch.
-    let diff_paths_for_receipt = deps
-        .git
-        .diff_name_only(&work_dir, &latest_base, &active_head)
-        .await?;
-    let has_protected_paths =
-        !crate::integrity::protected_paths(&diff_paths_for_receipt).is_empty();
     // A tree-equivalent pass can come from another SHA or an earlier forge-CI configuration.
     if !has_protected_paths && deps.config.can_reuse_verification() {
         if let Ok(Some(receipt)) = deps
@@ -3898,6 +3999,7 @@ async fn process_batch(
                         failure_card: None,
                     })
                     .await?;
+                clear_entry_transient_state(&deps.db, entry.id).await;
                 report.merged += 1;
                 continue;
             }
@@ -4357,6 +4459,7 @@ async fn process_batch(
                                 failure_card: None,
                             })
                             .await?;
+                        clear_entry_transient_state(&deps.db, member.entry.id).await;
                         report.merged += 1;
                         prev_expected_tree = member.expected_tree.clone();
                         continue;
@@ -5347,6 +5450,27 @@ async fn verify_land_commit(
         if watch.is_cancelled() {
             break Ok(LandVerifyResult::Cancelled);
         }
+        // Trusted `skill-consolidate` runs land strictly as singletons after verifying
+        // authoritative DB provenance, live PR identity, and exact reviewed content
+        // reconstruction across clean rebases. Re-evaluate before every attempt so
+        // concurrent watcher updates, supersession, or cancellations are caught.
+        let skill_binding = match resolve_trusted_skill_consolidate_task_kind(
+            deps,
+            profile,
+            entry,
+            watched_ids,
+            watch_mode,
+            reviewed,
+            work_dir,
+            base,
+            head,
+        )
+        .await
+        {
+            Ok(binding) => binding,
+            Err(err) => break Err(err),
+        };
+        let task_kind = skill_binding.as_ref().map(|_| SKILL_CONSOLIDATE_TASK);
         let result = match run_land_policies(reviewed, |pass| {
             let pass_span =
                 tracing::info_span!("land.verify_pass", entry_id = entry.id, pass = ?pass);
@@ -5359,6 +5483,7 @@ async fn verify_land_commit(
                     pr_number: Some(entry.pr_number),
                     run_id: entry.run_id.as_deref(),
                     batch: entry.batch_id.is_some(),
+                    task_kind,
                 },
                 work_dir,
                 base,
@@ -5387,6 +5512,64 @@ async fn verify_land_commit(
             ..
         } = result
         else {
+            if matches!(result, LandVerifyResult::Passed { .. }) {
+                if watch.is_cancelled() {
+                    break Ok(LandVerifyResult::Cancelled);
+                }
+                if let Some(initial_binding) = skill_binding.as_ref() {
+                    // Revalidate authoritative run, PR, and content bindings before
+                    // consuming a `skill-consolidate` pass and persist the verified
+                    // binding so `WaitingChecks` merge admission revalidates it too.
+                    match resolve_trusted_skill_consolidate_task_kind(
+                        deps,
+                        profile,
+                        entry,
+                        watched_ids,
+                        watch_mode,
+                        reviewed,
+                        work_dir,
+                        base,
+                        head,
+                    )
+                    .await
+                    {
+                        Ok(Some(fresh_binding))
+                            if fresh_binding.run_id == initial_binding.run_id
+                                && fresh_binding.attempt == initial_binding.attempt
+                                && fresh_binding.verified_head == head =>
+                        {
+                            if let Err(err) =
+                                store_skill_verification_binding(deps, entry.id, &fresh_binding)
+                                    .await
+                            {
+                                break Err(err);
+                            }
+                        }
+                        Ok(_) => {
+                            clear_skill_verification_binding(deps, entry.id).await;
+                            let terminal = match deps.db.get_land_queue_entry(entry.id).await {
+                                Ok(current) => current.is_none_or(|e| !e.state.is_active()),
+                                Err(err) => break Err(err.into()),
+                            };
+                            if terminal {
+                                break Ok(LandVerifyResult::Cancelled);
+                            }
+                            break Err(anyhow::Error::new(AdapterError::refused(
+                                None,
+                                "Verification policy changes require manual review: skill-consolidate provenance or PR head changed during verification",
+                            )));
+                        }
+                        Err(err) => break Err(err),
+                    }
+                } else if is_singleton_non_stacked_verification(
+                    entry,
+                    watched_ids,
+                    watch_mode,
+                    reviewed,
+                ) {
+                    clear_skill_verification_binding(deps, entry.id).await;
+                }
+            }
             if matches!(result, LandVerifyResult::Passed { .. }) && !recovered.is_empty() {
                 let observed_at = format_utc_seconds(deps.db.now());
                 let records = recovered
@@ -5473,6 +5656,685 @@ pub(crate) struct LandVerification<'a> {
     pub pr_number: Option<u64>,
     pub run_id: Option<&'a str>,
     pub batch: bool,
+    pub task_kind: Option<&'a str>,
+}
+
+fn is_full_hex_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_singleton_non_stacked_verification(
+    entry: &LandQueueEntry,
+    watched_ids: &[i64],
+    watch_mode: CancelWatchMode,
+    reviewed: bool,
+) -> bool {
+    !reviewed
+        && matches!(watch_mode, CancelWatchMode::AllTerminal)
+        && watched_ids == [entry.id]
+        && entry.batch_id.is_none()
+        && entry.depends_on_pr.is_none()
+        && entry.stack_base.is_none()
+}
+
+async fn load_reviewed_commit_tree(
+    deps: &LandQueueDeps,
+    work_dir: &Path,
+    run_id: &str,
+    attempt: i64,
+    run_base: &str,
+    run_head: &str,
+) -> Option<String> {
+    let head_tree_spec = format!("{run_head}^{{tree}}");
+    let base_commit_spec = format!("{run_base}^{{commit}}");
+    if let (Ok(tree), Ok(_)) = (
+        deps.git.rev_parse(work_dir, &head_tree_spec).await,
+        deps.git.rev_parse(work_dir, &base_commit_spec).await,
+    ) {
+        if is_full_hex_sha(&tree) {
+            return Some(tree);
+        }
+    }
+    if attempt <= 0
+        || run_id.is_empty()
+        || run_id == "."
+        || run_id.contains('/')
+        || run_id.contains('\\')
+        || run_id.contains("..")
+    {
+        return None;
+    }
+    let bundle_path = deps
+        .inputs_dir
+        .join(format!("{run_id}-{attempt}-candidate.bundle"));
+    if !bundle_path.is_file() {
+        return None;
+    }
+    deps.git.unbundle(work_dir, &bundle_path).await.ok()?;
+    deps.git.rev_parse(work_dir, &base_commit_spec).await.ok()?;
+    let tree = deps.git.rev_parse(work_dir, &head_tree_spec).await.ok()?;
+    is_full_hex_sha(&tree).then_some(tree)
+}
+
+/// Fail-closed check resolving `Ok(Some("skill-consolidate"))` for singleton Land Queue
+/// fresh verification ONLY when authoritative DB provenance, live same-repository GitHub
+/// PR identity, and exact byte-for-byte reviewed tree reconstruction match the reviewed
+/// `skill-consolidate` run across clean rebases.
+///
+/// Any unlinked PR, non-`skill-consolidate` run (including `bootstrap-verification`),
+/// batch/speculative/stacked entry, stale or mismatched target/repo/PR/branch/profile/head,
+/// cross-repository PR, superseded or competing run on the canonical PR, missing passing
+/// review identity, missing reconstruction bundle, whitespace or content drift, or
+/// disallowed path/mode returns `Ok(None)` (`Ordinary` policy). Transient DB or GitHub
+/// lookup failures propagate as `Err` rather than silently downgrading to a permanent
+/// policy refusal.
+fn is_fresh_independent_review_detail(detail: Option<&str>) -> bool {
+    let Some(raw) = detail.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    !obj.contains_key("carried_review_from_head")
+        && !obj.contains_key("carried_review_from_attempt")
+        && !obj.contains_key("prior_review_detail")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_trusted_skill_consolidate_task_kind(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    watched_ids: &[i64],
+    watch_mode: CancelWatchMode,
+    reviewed: bool,
+    work_dir: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Option<SkillConsolidateVerificationBinding>> {
+    // 1. Strictly singleton, non-reviewed-policy, non-batch, non-speculative, non-stacked.
+    if !is_singleton_non_stacked_verification(entry, watched_ids, watch_mode, reviewed) {
+        return Ok(None);
+    }
+
+    // Re-read authoritative queue entry from DB so concurrent cancellation,
+    // dequeue, or metadata drift is observed before and after verification.
+    let Some(live_entry) = deps.db.get_land_queue_entry(entry.id).await? else {
+        return Ok(None);
+    };
+    if !live_entry.state.is_active()
+        || live_entry.target_id != entry.target_id
+        || !live_entry
+            .repository
+            .eq_ignore_ascii_case(&profile.repository)
+        || live_entry.pr_number != entry.pr_number
+        || live_entry.branch != entry.branch
+        || live_entry.base_branch != profile.branch
+        || live_entry.queued_head != entry.queued_head
+        || live_entry.run_id != entry.run_id
+        || live_entry.batch_id.is_some()
+        || live_entry.depends_on_pr.is_some()
+        || live_entry.stack_base.is_some()
+    {
+        return Ok(None);
+    }
+
+    // 2. Trusted DB-linked run provenance: strictly `skill-consolidate` only.
+    let Some(run_id) = live_entry.run_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(run) = deps.db.read_handle().run_by_id(run_id).await? else {
+        return Ok(None);
+    };
+    if run_task_kind(run.task_spec.as_deref()).as_deref() != Some(SKILL_CONSOLIDATE_TASK) {
+        return Ok(None);
+    }
+    if let Some(raw_spec) = run.task_spec.as_deref() {
+        if let Ok(spec) = serde_json::from_str::<serde_json::Value>(raw_spec) {
+            if let Some(spec_target) = spec.get("inputs").and_then(|i| i.get("target_id")) {
+                if spec_target.as_str() != Some(run.target_id.as_str()) {
+                    tracing::warn!(
+                        entry_id = live_entry.id,
+                        run_id = %run.id,
+                        "order-up land queue: refusing skill-consolidate task_kind (task_spec target_id mismatch)"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    // 3. Active, clean, uncancelled, non-stage, non-feedback `pr_open` run matching target & policy.
+    if run.stage != "pr_open"
+        || run.is_cancelled()
+        || !run.stage_id.is_empty()
+        || run.feedback_parent.is_some()
+        || run.target_id != live_entry.target_id
+        || run.profile_hash != profile.digest()
+    {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            stage = %run.stage,
+            "order-up land queue: refusing skill-consolidate task_kind (run state, target, or profile_hash mismatch)"
+        );
+        return Ok(None);
+    }
+
+    // 4. Exact repository, canonical PR identity, base branch, and published branch binding.
+    if live_entry.branch.is_empty()
+        || live_entry.base_branch != profile.branch
+        || !live_entry
+            .repository
+            .eq_ignore_ascii_case(&profile.repository)
+        || run.published_branch.as_deref() != Some(live_entry.branch.as_str())
+    {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            "order-up land queue: refusing skill-consolidate task_kind (repository or branch mismatch)"
+        );
+        return Ok(None);
+    }
+    let Some(run_pr_url) = run.pr_url.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Ok((entry_repo, entry_pr_num)) = parse_pr_url(&live_entry.pr_url) else {
+        return Ok(None);
+    };
+    let Ok((run_repo, run_pr_num)) = parse_pr_url(run_pr_url) else {
+        return Ok(None);
+    };
+    if entry_pr_num != live_entry.pr_number
+        || run_pr_num != live_entry.pr_number
+        || !entry_repo.eq_ignore_ascii_case(&profile.repository)
+        || !run_repo.eq_ignore_ascii_case(&profile.repository)
+    {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            pr = live_entry.pr_number,
+            "order-up land queue: refusing skill-consolidate task_kind (PR binding mismatch)"
+        );
+        return Ok(None);
+    }
+
+    // 5. Unambiguous canonical PR binding: newest run for `(repository, pr_number)` and
+    //    zero competing non-cancelled `pr_open` runs.
+    let pr_runs = deps
+        .db
+        .read_handle()
+        .runs_for_canonical_pr(&profile.repository, live_entry.pr_number)
+        .await?;
+    let Some(newest_run) = pr_runs.first() else {
+        return Ok(None);
+    };
+    if newest_run.id != run.id {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            latest_run_id = %newest_run.id,
+            "order-up land queue: refusing skill-consolidate task_kind (run superseded on canonical PR)"
+        );
+        return Ok(None);
+    }
+    let competing_open = pr_runs
+        .iter()
+        .any(|other| other.id != run.id && other.stage == "pr_open" && !other.is_cancelled());
+    if competing_open {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            pr = live_entry.pr_number,
+            "order-up land queue: refusing skill-consolidate task_kind (ambiguous competing pr_open run)"
+        );
+        return Ok(None);
+    }
+
+    // 5b. Live GitHub PR verification across ALL landing strategies (Squash, Merge,
+    //     FastForward): require open non-draft same-repository PR with exact head/base
+    //     branch names and expected live head OID.
+    let live_pr = deps
+        .github
+        .inspect_pr_for_landing(&profile.repository, live_entry.pr_number)
+        .await?;
+    let Ok((live_repo, live_pr_num)) = parse_pr_url(&live_pr.url) else {
+        return Ok(None);
+    };
+    let expected_live_pr_head = if profile.merge.land == LandStrategy::FastForward {
+        entry
+            .rebased_head
+            .as_deref()
+            .unwrap_or(&live_entry.queued_head)
+    } else {
+        head
+    };
+    if live_pr.state != PullRequestState::Open
+        || live_pr.is_draft
+        || live_pr.is_cross_repository != Some(false)
+        || live_pr.head_ref_name != live_entry.branch
+        || live_pr.base_ref_name != profile.branch
+        || live_pr_num != live_entry.pr_number
+        || !live_repo.eq_ignore_ascii_case(&profile.repository)
+        || live_pr.head_ref_oid != expected_live_pr_head
+    {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            pr = live_entry.pr_number,
+            is_cross_repository = ?live_pr.is_cross_repository,
+            live_head_branch = %live_pr.head_ref_name,
+            expected_branch = %live_entry.branch,
+            live_head_oid = %live_pr.head_ref_oid,
+            expected_live_pr_head,
+            "order-up land queue: refusing skill-consolidate task_kind (live PR identity or head mismatch)"
+        );
+        return Ok(None);
+    }
+
+    // 6. Published head binding: reject stale or drifted entries whose tracked head
+    //    disagrees with `run.published_head`.
+    let Some(run_head) = run.head.as_deref().filter(|s| is_full_hex_sha(s)) else {
+        return Ok(None);
+    };
+    let Some(run_base) = run.base.as_deref().filter(|s| is_full_hex_sha(s)) else {
+        return Ok(None);
+    };
+    let Some(run_tree) = run.tree.as_deref().filter(|s| is_full_hex_sha(s)) else {
+        return Ok(None);
+    };
+    let Some(published_head) = run.published_head.as_deref().filter(|s| is_full_hex_sha(s)) else {
+        return Ok(None);
+    };
+    let controller_heads = load_controller_heads(deps, live_entry.id).await?;
+    let head_matches_published = published_head == expected_live_pr_head
+        || published_head == live_entry.queued_head
+        || published_head == head
+        || entry.rebased_head.as_deref() == Some(published_head)
+        || controller_heads.iter().any(|h| h == published_head);
+    if !head_matches_published {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            published_head,
+            queued_head = %live_entry.queued_head,
+            controller_heads = ?controller_heads,
+            head,
+            "order-up land queue: refusing skill-consolidate task_kind (published_head mismatch)"
+        );
+        return Ok(None);
+    }
+
+    // 7. Exact byte-for-byte reviewed content binding through rebase:
+    //    - Require a fresh (non-carried) independent review identity on `run_head`.
+    //    - Unrebased (`base == run_base`): candidate tree must equal DB-recorded `run.tree`.
+    //    - Rebased (`base != run_base`): load the reviewed commit (from repo or candidate
+    //      bundle), verify its tree equals `run.tree`, verify `run_base` is an ancestor of
+    //      both `base` and `run_head`, reconstruct the conflict-free 3-way merge tree onto
+    //      `base`, and require exact tree SHA equality with the candidate.
+    let Some(identity) = deps
+        .db
+        .change_identity_for_head(&run.id, run.attempt, run_head)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !identity.review_passed
+        || !is_fresh_independent_review_detail(identity.review_detail.as_deref())
+        || identity.head != run_head
+        || identity.base != run_base
+        || identity.patch_id.is_empty()
+        || identity.changed_paths.is_empty()
+    {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            review_passed = identity.review_passed,
+            "order-up land queue: refusing skill-consolidate task_kind (missing fresh independent reviewed identity)"
+        );
+        return Ok(None);
+    }
+    if let Some(entry_patch) = live_entry.patch_id.as_deref().filter(|s| !s.is_empty()) {
+        if entry_patch != identity.patch_id {
+            tracing::warn!(
+                entry_id = live_entry.id,
+                run_id = %run.id,
+                "order-up land queue: refusing skill-consolidate task_kind (entry patch_id mismatch)"
+            );
+            return Ok(None);
+        }
+    }
+    let Ok(live_tree) = deps
+        .git
+        .rev_parse(work_dir, &format!("{head}^{{tree}}"))
+        .await
+    else {
+        return Ok(None);
+    };
+    if !is_full_hex_sha(&live_tree) {
+        return Ok(None);
+    }
+    if base == run_base {
+        if live_tree != run_tree {
+            tracing::warn!(
+                entry_id = live_entry.id,
+                run_id = %run.id,
+                "order-up land queue: refusing skill-consolidate task_kind (unrebased tree mismatch)"
+            );
+            return Ok(None);
+        }
+    } else {
+        let Some(reviewed_commit_tree) =
+            load_reviewed_commit_tree(deps, work_dir, &run.id, run.attempt, run_base, run_head)
+                .await
+        else {
+            tracing::warn!(
+                entry_id = live_entry.id,
+                run_id = %run.id,
+                "order-up land queue: refusing skill-consolidate task_kind (reviewed commit unavailable for exact tree reconstruction)"
+            );
+            return Ok(None);
+        };
+        if reviewed_commit_tree != run_tree {
+            tracing::warn!(
+                entry_id = live_entry.id,
+                run_id = %run.id,
+                "order-up land queue: refusing skill-consolidate task_kind (reviewed commit tree disagrees with DB run.tree)"
+            );
+            return Ok(None);
+        }
+        if deps.git.is_ancestor(work_dir, run_base, base).await.ok() != Some(true)
+            || deps
+                .git
+                .is_ancestor(work_dir, run_base, run_head)
+                .await
+                .ok()
+                != Some(true)
+        {
+            tracing::warn!(
+                entry_id = live_entry.id,
+                run_id = %run.id,
+                "order-up land queue: refusing skill-consolidate task_kind (base ancestry mismatch)"
+            );
+            return Ok(None);
+        }
+        let Some(reconstructed_tree) = deps
+            .git
+            .merge_tree_clean(work_dir, run_base, base, run_head)
+            .await
+            .ok()
+            .flatten()
+        else {
+            tracing::warn!(
+                entry_id = live_entry.id,
+                run_id = %run.id,
+                "order-up land queue: refusing skill-consolidate task_kind (exact 3-way reconstruction conflicted or failed)"
+            );
+            return Ok(None);
+        };
+        if live_tree != reconstructed_tree {
+            tracing::warn!(
+                entry_id = live_entry.id,
+                run_id = %run.id,
+                live_tree = %live_tree,
+                reconstructed_tree = %reconstructed_tree,
+                "order-up land queue: refusing skill-consolidate task_kind (rebased candidate tree differs from reconstructed reviewed tree)"
+            );
+            return Ok(None);
+        }
+    }
+
+    let Ok(live_patch_id) = deps.git.patch_id(work_dir, base, head).await else {
+        return Ok(None);
+    };
+    if live_patch_id.is_empty() || live_patch_id != identity.patch_id {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            "order-up land queue: refusing skill-consolidate task_kind (candidate patch_id differs from reviewed content)"
+        );
+        return Ok(None);
+    }
+    let Ok(raw_entries) =
+        crate::integrity::diff_raw_entries(deps.runner.as_ref(), work_dir, base, head).await
+    else {
+        return Ok(None);
+    };
+    if raw_entries.is_empty() {
+        return Ok(None);
+    }
+    if !crate::integrity::protected_diff_entries_for_task(
+        &raw_entries,
+        Some(SKILL_CONSOLIDATE_TASK),
+    )
+    .is_empty()
+    {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            "order-up land queue: refusing skill-consolidate task_kind (disallowed path or file mode)"
+        );
+        return Ok(None);
+    }
+    let live_paths: BTreeSet<&str> = raw_entries.iter().map(|e| e.path.as_str()).collect();
+    let reviewed_paths: BTreeSet<&str> =
+        identity.changed_paths.iter().map(String::as_str).collect();
+    if live_paths != reviewed_paths {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            run_id = %run.id,
+            "order-up land queue: refusing skill-consolidate task_kind (candidate changed paths differ from reviewed content)"
+        );
+        return Ok(None);
+    }
+
+    Ok(Some(SkillConsolidateVerificationBinding {
+        run_id: run.id,
+        attempt: run.attempt,
+        base_sha: base.to_owned(),
+        verified_head: head.to_owned(),
+        profile_hash: profile.digest(),
+    }))
+}
+
+/// Revalidate a persisted `skill-consolidate` verification binding immediately before
+/// merge admission (covering `WaitingChecks` across `Manual`/`Auto` and `FastForward`/
+/// `Squash`/`Merge`). Checks authoritative run/PR/review provenance AND (for Forge
+/// merges) verifies that the live target branch tip still matches `binding.base_sha`
+/// (requeueing for fresh verification on base drift).
+pub(super) async fn revalidate_skill_consolidate_for_merge_admission(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    verified_head: &str,
+    live_info: &LandingPrInfo,
+) -> Result<SkillAdmissionOutcome> {
+    let Some(raw_binding) = deps
+        .db
+        .setting_value(&skill_verification_binding_key(entry.id))
+        .await?
+    else {
+        return Ok(SkillAdmissionOutcome::Valid);
+    };
+    let Ok(binding) = serde_json::from_value::<SkillConsolidateVerificationBinding>(raw_binding)
+    else {
+        return Ok(SkillAdmissionOutcome::Refuse(
+            "POLICY_REFUSAL: corrupt skill-consolidate verification binding before merge."
+                .to_owned(),
+        ));
+    };
+
+    let refuse = |detail: &str| -> Result<SkillAdmissionOutcome> {
+        tracing::warn!(
+            entry_id = entry.id,
+            run_id = %binding.run_id,
+            pr = entry.pr_number,
+            detail,
+            "order-up land queue: refusing skill-consolidate merge admission after provenance drift"
+        );
+        Ok(SkillAdmissionOutcome::Refuse(format!(
+            "POLICY_REFUSAL: Verification policy changes require manual review ({detail})."
+        )))
+    };
+
+    let Some(live_entry) = deps.db.get_land_queue_entry(entry.id).await? else {
+        return refuse("queue entry missing");
+    };
+    let profile_hash = profile.digest();
+    if !live_entry.state.is_active()
+        || live_entry.target_id != entry.target_id
+        || !live_entry
+            .repository
+            .eq_ignore_ascii_case(&profile.repository)
+        || live_entry.pr_number != entry.pr_number
+        || live_entry.branch != entry.branch
+        || live_entry.base_branch != profile.branch
+        || live_entry.queued_head != entry.queued_head
+        || live_entry.run_id.as_deref() != Some(binding.run_id.as_str())
+        || live_entry.batch_id.is_some()
+        || live_entry.depends_on_pr.is_some()
+        || live_entry.stack_base.is_some()
+        || binding.profile_hash != profile_hash
+        || binding.verified_head != verified_head
+    {
+        return refuse("queue entry, verified head, or target profile drifted while waiting");
+    }
+
+    let Some(run) = deps.db.read_handle().run_by_id(&binding.run_id).await? else {
+        return refuse("linked skill-consolidate run missing");
+    };
+    if run.attempt != binding.attempt
+        || run_task_kind(run.task_spec.as_deref()).as_deref() != Some(SKILL_CONSOLIDATE_TASK)
+        || run.stage != "pr_open"
+        || run.is_cancelled()
+        || !run.stage_id.is_empty()
+        || run.feedback_parent.is_some()
+        || run.target_id != live_entry.target_id
+        || run.profile_hash != profile_hash
+        || run.published_branch.as_deref() != Some(live_entry.branch.as_str())
+    {
+        return refuse("linked skill-consolidate run state changed while waiting");
+    }
+    if let Some(raw_spec) = run.task_spec.as_deref() {
+        if let Ok(spec) = serde_json::from_str::<serde_json::Value>(raw_spec) {
+            if let Some(spec_target) = spec.get("inputs").and_then(|i| i.get("target_id")) {
+                if spec_target.as_str() != Some(run.target_id.as_str()) {
+                    return refuse("task_spec target_id mismatch");
+                }
+            }
+        }
+    }
+
+    let pr_runs = deps
+        .db
+        .read_handle()
+        .runs_for_canonical_pr(&profile.repository, live_entry.pr_number)
+        .await?;
+    if pr_runs.first().map(|r| r.id.as_str()) != Some(run.id.as_str()) {
+        return refuse("linked skill-consolidate run was superseded on canonical PR while waiting");
+    }
+    if pr_runs
+        .iter()
+        .any(|other| other.id != run.id && other.stage == "pr_open" && !other.is_cancelled())
+    {
+        return refuse("competing pr_open run appeared on canonical PR while waiting");
+    }
+
+    let Ok((live_repo, live_pr_num)) = parse_pr_url(&live_info.url) else {
+        return refuse("malformed live PR URL");
+    };
+    // At post-publication admission (for BOTH FastForward and Forge strategies), the
+    // live PR head on GitHub MUST equal the exact verified candidate SHA.
+    if live_info.state != PullRequestState::Open
+        || live_info.is_draft
+        || live_info.is_cross_repository != Some(false)
+        || live_info.head_ref_name != live_entry.branch
+        || live_info.base_ref_name != profile.branch
+        || live_pr_num != live_entry.pr_number
+        || !live_repo.eq_ignore_ascii_case(&profile.repository)
+        || live_info.head_ref_oid != binding.verified_head
+    {
+        return refuse("live PR metadata or head changed while waiting");
+    }
+
+    let Some(run_head) = run.head.as_deref().filter(|s| is_full_hex_sha(s)) else {
+        return refuse("missing run head");
+    };
+    let Some(run_base) = run.base.as_deref().filter(|s| is_full_hex_sha(s)) else {
+        return refuse("missing run base");
+    };
+    let Some(published_head) = run.published_head.as_deref().filter(|s| is_full_hex_sha(s)) else {
+        return refuse("missing published_head");
+    };
+    let controller_heads = load_controller_heads(deps, live_entry.id).await?;
+    let head_matches_published = published_head == binding.verified_head
+        || published_head == live_entry.queued_head
+        || entry.rebased_head.as_deref() == Some(published_head)
+        || controller_heads.iter().any(|h| h == published_head);
+    if !head_matches_published {
+        return refuse("run published_head drifted while waiting");
+    }
+
+    let Some(identity) = deps
+        .db
+        .change_identity_for_head(&run.id, run.attempt, run_head)
+        .await?
+    else {
+        return refuse("reviewed change identity missing");
+    };
+    if !identity.review_passed
+        || !is_fresh_independent_review_detail(identity.review_detail.as_deref())
+        || identity.head != run_head
+        || identity.base != run_base
+        || identity.patch_id.is_empty()
+        || identity.changed_paths.is_empty()
+    {
+        return refuse("reviewed change identity no longer fresh and passing");
+    }
+
+    // For Forge merges, verify the live target branch tip still equals the verified base
+    // SHA; if the target branch moved while waiting for checks, return to `Queued` so the
+    // PR rebases and runs fresh verification on the new base. (FastForward enforces the
+    // same base check inside `fast_forward::land`.)
+    if profile.merge.land != LandStrategy::FastForward {
+        let remote_url = deps
+            .config
+            .repositories
+            .get(&entry.target_id)
+            .cloned()
+            .unwrap_or_else(|| format!("https://github.com/{}.git", profile.repository));
+        let dir = tempfile::tempdir()?;
+        let check_repo = dir.path().join("base-check");
+        deps.git
+            .prepare_checkout(
+                &deps.config.state,
+                &entry.target_id,
+                &profile.repository,
+                &profile.branch,
+                &remote_url,
+                &check_repo,
+            )
+            .await?;
+        let live_base = deps.git.rev_parse(&check_repo, "HEAD").await?;
+        if live_base != binding.base_sha {
+            tracing::info!(
+                entry_id = entry.id,
+                pr = entry.pr_number,
+                verified_base = %binding.base_sha,
+                live_base = %live_base,
+                "order-up land queue: target base moved while skill-consolidate PR waited for checks; requeuing for fresh verification"
+            );
+            return Ok(SkillAdmissionOutcome::RequeueForBaseDrift {
+                verified_base: binding.base_sha,
+                live_base,
+            });
+        }
+    }
+
+    Ok(SkillAdmissionOutcome::Valid)
 }
 
 pub(crate) async fn verify_git_candidate(
@@ -5632,6 +6494,15 @@ async fn verify_land_commit_once(
             head,
             policy_rev,
             "verifying reviewed policy"
+        );
+    } else if !entry.batch && entry.task_kind == Some(SKILL_CONSOLIDATE_TASK) {
+        payload.insert("task_kind".into(), json!(SKILL_CONSOLIDATE_TASK));
+        tracing::info!(
+            pr = ?entry.pr_number,
+            run_id = ?entry.run_id,
+            base,
+            head,
+            "verifying trusted skill-consolidate land candidate"
         );
     }
     payload.insert("run_id".into(), json!(land_uuid));
@@ -5972,19 +6843,84 @@ fn stage_retry_command(
     retry_command_for_stage(repository, &argv, cwd, &env)
 }
 
-/// Entries eligible for batch/train planning. Resumed stack children (`stack_base`) land
-/// serially: if one heads the queue it is planned alone, otherwise they are excluded.
-fn into_plannable_entries(mut entries: Vec<LandQueueEntry>) -> Vec<LandQueueEntry> {
-    if let Some(pos) = entries
-        .iter()
-        .position(|e| e.state == LandQueueState::Queued)
-    {
-        if entries[pos].stack_base.is_some() {
-            return vec![entries.swap_remove(pos)];
+/// Whether a queued entry must land strictly alone as a FIFO barrier (never combined
+/// into a batch or speculative train):
+/// - resumed stack children (`stack_base`) and explicit stack dependents (`depends_on_pr`),
+/// - linked `skill-consolidate` runs, and
+/// - any linked entry whose run record cannot be resolved (`Ok(None)` or DB `Err`),
+///   failing closed rather than treating an unresolved linked run as ordinary.
+async fn entry_must_land_alone(deps: &LandQueueDeps, entry: &LandQueueEntry) -> bool {
+    if entry.stack_base.is_some() || entry.depends_on_pr.is_some() {
+        return true;
+    }
+    let Some(run_id) = entry.run_id.as_deref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match deps.db.read_handle().run_by_id(run_id).await {
+        Ok(Some(run)) => {
+            run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK)
+        }
+        Ok(None) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                run_id,
+                "order-up land queue: linked run missing during planning; isolating entry"
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                run_id,
+                error = %err,
+                "order-up land queue: linked run lookup failed during planning; isolating entry"
+            );
+            true
         }
     }
-    entries.retain(|e| e.stack_base.is_none());
-    entries
+}
+
+/// Select the FIFO prefix of `entries` eligible for batch/train planning.
+///
+/// Any `Queued` entry flagged by `must_land_alone` acts as a strict FIFO barrier:
+/// - if it is the first `Queued` entry, it is planned alone (preserving any leading
+///   non-`Queued` entries so in-flight state remains visible to the planner);
+/// - if it appears after an ordinary `Queued` entry, planning stops immediately before
+///   it so later entries never jump ahead of stacked children, `skill-consolidate` runs,
+///   or unresolved linked entries.
+fn select_plannable_entries(
+    entries: Vec<LandQueueEntry>,
+    mut must_land_alone: impl FnMut(&LandQueueEntry) -> bool,
+) -> Vec<LandQueueEntry> {
+    let mut out = Vec::with_capacity(entries.len());
+    let mut seen_queued = false;
+    for entry in entries {
+        if entry.state == LandQueueState::Queued {
+            if must_land_alone(&entry) {
+                if !seen_queued {
+                    out.push(entry);
+                }
+                break;
+            }
+            seen_queued = true;
+        }
+        out.push(entry);
+    }
+    out
+}
+
+async fn filter_plannable_entries(
+    deps: &LandQueueDeps,
+    entries: Vec<LandQueueEntry>,
+) -> Vec<LandQueueEntry> {
+    let mut isolated_ids = BTreeSet::new();
+    for entry in &entries {
+        if entry.state == LandQueueState::Queued && entry_must_land_alone(deps, entry).await {
+            isolated_ids.insert(entry.id);
+            break;
+        }
+    }
+    select_plannable_entries(entries, |entry| isolated_ids.contains(&entry.id))
 }
 
 /// Rebase upstream for `entry`: the parent head it was stacked on when it is a resumed
@@ -6158,6 +7094,7 @@ async fn resume_stack_child(
                     failure_card: None,
                 })
                 .await?;
+            clear_entry_transient_state(&deps.db, child.id).await;
             return Ok(true);
         }
         PullRequestState::Closed => {
@@ -6319,10 +7256,7 @@ async fn dequeue_entry_with_card(
         .await
         .unwrap_or(false);
     if updated {
-        clear_exec_error_count(deps, entry.id).await;
-        clear_pending_push_head(deps, entry.id).await;
-        clear_batch_waiting_receipt(deps, entry.id).await;
-        merge_recovery::clear(deps, entry.id).await;
+        clear_entry_transient_state(&deps.db, entry.id).await;
         let _ = deps
             .db
             .invalidate_speculative_lanes_for_entry(entry.id, format!("Dequeued: {reason}"))
@@ -6937,6 +7871,7 @@ async fn process_speculative_train(
                     failure_card: None,
                 })
                 .await?;
+            clear_entry_transient_state(&deps.db, entry.id).await;
             report.merged += 1;
             continue;
         }
@@ -8257,24 +9192,57 @@ mod stack_plan_tests {
     }
 
     #[test]
-    fn stack_child_is_excluded_from_planning_when_not_first() {
-        let v = into_plannable_entries(vec![entry(1, None), entry(2, Some("a")), entry(3, None)]);
-        assert_eq!(
-            v.iter().map(|e| e.pr_number).collect::<Vec<_>>(),
-            vec![1, 3]
+    fn stack_child_stops_planning_when_not_first() {
+        let v = select_plannable_entries(
+            vec![entry(1, None), entry(2, Some("a")), entry(3, None)],
+            |e| e.stack_base.is_some() || e.depends_on_pr.is_some(),
         );
+        assert_eq!(v.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![1]);
     }
 
     #[test]
     fn stack_child_at_head_is_planned_alone() {
-        let v = into_plannable_entries(vec![entry(2, Some("a")), entry(1, None), entry(3, None)]);
+        let v = select_plannable_entries(
+            vec![entry(2, Some("a")), entry(1, None), entry(3, None)],
+            |e| e.stack_base.is_some() || e.depends_on_pr.is_some(),
+        );
         assert_eq!(v.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
     fn plain_queue_is_unchanged() {
-        let v = into_plannable_entries(vec![entry(1, None), entry(3, None)]);
+        let v = select_plannable_entries(vec![entry(1, None), entry(3, None)], |e| {
+            e.stack_base.is_some() || e.depends_on_pr.is_some()
+        });
         assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn planning_barrier_isolates_leading_trailing_and_preserves_in_flight_entries() {
+        // Leading isolated entry (e.g. skill-consolidate or unresolved linked run) lands alone.
+        let v1 = select_plannable_entries(
+            vec![entry(10, None), entry(11, None), entry(12, None)],
+            |e| e.pr_number == 10,
+        );
+        assert_eq!(v1.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![10]);
+
+        // Trailing isolated entry stops planning so later PRs never jump ahead of it.
+        let v2 = select_plannable_entries(
+            vec![entry(10, None), entry(11, None), entry(12, None)],
+            |e| e.pr_number == 11,
+        );
+        assert_eq!(v2.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![10]);
+
+        // Leading non-Queued (in-flight) entry is preserved ahead of an isolated queued entry.
+        let mut in_flight = entry(9, None);
+        in_flight.state = LandQueueState::Verifying;
+        let v3 = select_plannable_entries(vec![in_flight, entry(10, None), entry(11, None)], |e| {
+            e.pr_number == 10
+        });
+        assert_eq!(
+            v3.iter().map(|e| e.pr_number).collect::<Vec<_>>(),
+            vec![9, 10]
+        );
     }
 
     #[test]
@@ -9045,5 +10013,86 @@ deployment = "None"
                 observed_base_branch: "release/v2".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn skill_consolidate_singleton_guard_rejects_batch_speculative_stack_and_policy_review() {
+        let base_entry = LandQueueEntry {
+            id: 42,
+            target_id: "demo".to_owned(),
+            repository: "owner/repo".to_owned(),
+            pr_number: 274,
+            pr_url: "https://github.com/owner/repo/pull/274".to_owned(),
+            branch: "order-up/skills-01".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: "a".repeat(40),
+            rebased_head: None,
+            patch_id: None,
+            run_id: Some("run-1".to_owned()),
+            state: LandQueueState::Verifying,
+            reason: String::new(),
+            failing_checks: Vec::new(),
+            failure_card: None,
+            batch_id: None,
+            queued_by: "owner".to_owned(),
+            queued_at: "2026-01-01T00:00:00+00:00".to_owned(),
+            updated_at: "2026-01-01T00:00:00+00:00".to_owned(),
+            depends_on_pr: None,
+            stack_base: None,
+        };
+        assert!(is_singleton_non_stacked_verification(
+            &base_entry,
+            &[42],
+            CancelWatchMode::AllTerminal,
+            false,
+        ));
+        assert!(!is_singleton_non_stacked_verification(
+            &base_entry,
+            &[42, 43],
+            CancelWatchMode::AllTerminal,
+            false,
+        ));
+        assert!(!is_singleton_non_stacked_verification(
+            &base_entry,
+            &[42],
+            CancelWatchMode::AnyTerminal,
+            false,
+        ));
+        assert!(!is_singleton_non_stacked_verification(
+            &base_entry,
+            &[42],
+            CancelWatchMode::AllTerminal,
+            true,
+        ));
+        let batched = LandQueueEntry {
+            batch_id: Some("b1".to_owned()),
+            ..base_entry.clone()
+        };
+        assert!(!is_singleton_non_stacked_verification(
+            &batched,
+            &[42],
+            CancelWatchMode::AllTerminal,
+            false,
+        ));
+        let stacked_dep = LandQueueEntry {
+            depends_on_pr: Some(273),
+            ..base_entry.clone()
+        };
+        assert!(!is_singleton_non_stacked_verification(
+            &stacked_dep,
+            &[42],
+            CancelWatchMode::AllTerminal,
+            false,
+        ));
+        let stacked_base = LandQueueEntry {
+            stack_base: Some("b".repeat(40)),
+            ..base_entry
+        };
+        assert!(!is_singleton_non_stacked_verification(
+            &stacked_base,
+            &[42],
+            CancelWatchMode::AllTerminal,
+            false,
+        ));
     }
 }

@@ -1053,6 +1053,7 @@ struct MockVerifier {
     requests: Mutex<Vec<VerifierRequest>>,
     task_kinds: Mutex<Vec<Option<String>>>,
     suppress_phase_evidence: bool,
+    enforce_integrity_policy: bool,
 }
 
 impl MockVerifier {
@@ -1080,7 +1081,14 @@ impl MockVerifier {
             requests: Mutex::new(Vec::new()),
             task_kinds: Mutex::new(Vec::new()),
             suppress_phase_evidence: false,
+            enforce_integrity_policy: false,
         }
+    }
+
+    fn enforcing_integrity_policy() -> Self {
+        let mut v = Self::new(true);
+        v.enforce_integrity_policy = true;
+        v
     }
 
     fn blocking_until_cancelled(started: Arc<tokio::sync::Notify>) -> Self {
@@ -1305,6 +1313,54 @@ impl Verifier for MockVerifier {
         if let Some(msg) = self.error_calls.lock().unwrap().get(&call_num).cloned() {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             return Err(AdapterError::unavailable(msg));
+        }
+        if self.enforce_integrity_policy {
+            let task_kind = request.payload.get("task_kind").and_then(Value::as_str);
+            let bp = bundle_path
+                .as_deref()
+                .expect("enforcing MockVerifier requires payload.bundle");
+            let base_sha = request
+                .payload
+                .get("base")
+                .and_then(Value::as_str)
+                .expect("enforcing MockVerifier requires payload.base");
+            let tmp = TempDir::new().unwrap();
+            git_cmd(tmp.path(), &["init", "-q"]);
+            git_cmd(tmp.path(), &["bundle", "unbundle", bp]);
+            let raw_out = Command::new("git")
+                .current_dir(tmp.path())
+                .args([
+                    "diff",
+                    "--raw",
+                    "--no-renames",
+                    "-z",
+                    base_sha,
+                    &request.head,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                raw_out.status.success(),
+                "mock verifier diff --raw failed: {}",
+                String::from_utf8_lossy(&raw_out.stderr)
+            );
+            let entries = order_up_controller::integrity::parse_git_diff_raw_z(
+                &String::from_utf8_lossy(&raw_out.stdout),
+            )
+            .unwrap();
+            let violations = order_up_controller::integrity::protected_diff_entries_for_task(
+                &entries, task_kind,
+            );
+            if !violations.is_empty() {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                return Err(AdapterError::refused(
+                    None,
+                    format!(
+                        "Verification policy changes require manual review: {}",
+                        violations.join(", ")
+                    ),
+                ));
+            }
         }
 
         let fail_on_file = self
@@ -23038,6 +23094,2352 @@ mod repair_event_tests {
             Outcome::Skipped
         );
         assert!(nightly_fix_runs(&h).await.is_empty());
+        close_writer(h.writer).await;
+    }
+}
+
+mod lab_492_skill_consolidate_land_queue {
+    use super::*;
+
+    fn push_multi_file_commit(
+        bare: &Path,
+        branch: &str,
+        from_ref: Option<&str>,
+        files: &[(&str, &str, Option<u32>)],
+        symlink_files: &[(&str, &str)],
+        message: &str,
+    ) -> (String, String, String) {
+        let tmp = TempDir::new().unwrap();
+        let clone = tmp.path().join("work");
+        git_cmd(
+            tmp.path(),
+            &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+        );
+        if let Some(base) = from_ref {
+            git_cmd(&clone, &["checkout", "-B", branch, base]);
+        } else {
+            git_cmd(&clone, &["checkout", branch]);
+        }
+        let base_sha = git_stdout(&clone, &["rev-parse", "HEAD"]);
+        for &(rel_path, content, mode) in files {
+            let full = clone.join(rel_path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&full, content).unwrap();
+            if let Some(unix_mode) = mode {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(unix_mode))
+                        .unwrap();
+                }
+            }
+            git_cmd(&clone, &["add", rel_path]);
+        }
+        for &(rel_path, target) in symlink_files {
+            let full = clone.join(rel_path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &full).unwrap();
+            git_cmd(&clone, &["add", rel_path]);
+        }
+        git_cmd(&clone, &["commit", "-m", message]);
+        let head_sha = git_stdout(&clone, &["rev-parse", "HEAD"]);
+        let tree_sha = git_stdout(&clone, &["rev-parse", "HEAD^{tree}"]);
+        let patch_id = compute_patch_id(&clone, &base_sha, &head_sha);
+        let refspec = format!("+HEAD:refs/heads/{branch}");
+        git_cmd(bare, &["fetch", clone.to_str().unwrap(), &refspec]);
+        (head_sha, tree_sha, patch_id)
+    }
+
+    fn compute_patch_id(repo: &Path, base: &str, head: &str) -> String {
+        let diff = std::process::Command::new("git")
+            .args([
+                "-C",
+                repo.to_str().unwrap(),
+                "diff",
+                "--no-ext-diff",
+                "--binary",
+                &format!("{base}..{head}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(diff.status.success());
+        let mut child = std::process::Command::new("git")
+            .args(["patch-id", "--stable"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&diff.stdout)
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn rebase_branch_in_bare(bare: &Path, branch: &str, onto_ref: &str) -> String {
+        let tmp = TempDir::new().unwrap();
+        let clone = tmp.path().join("work");
+        git_cmd(
+            tmp.path(),
+            &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+        );
+        git_cmd(&clone, &["checkout", branch]);
+        git_cmd(&clone, &["rebase", onto_ref]);
+        let new_sha = git_stdout(&clone, &["rev-parse", "HEAD"]);
+        let refspec = format!("+HEAD:refs/heads/{branch}");
+        git_cmd(bare, &["fetch", clone.to_str().unwrap(), &refspec]);
+        new_sha
+    }
+
+    fn push_rename_commit(
+        bare: &Path,
+        branch: &str,
+        from_ref: Option<&str>,
+        old_path: &str,
+        new_path: &str,
+        message: &str,
+    ) -> (String, String, String) {
+        let tmp = TempDir::new().unwrap();
+        let clone = tmp.path().join("work");
+        git_cmd(
+            tmp.path(),
+            &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+        );
+        if let Some(base) = from_ref {
+            git_cmd(&clone, &["checkout", "-B", branch, base]);
+        } else {
+            git_cmd(&clone, &["checkout", branch]);
+        }
+        let base_sha = git_stdout(&clone, &["rev-parse", "HEAD"]);
+        let dst = clone.join(new_path);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        git_cmd(&clone, &["mv", old_path, new_path]);
+        git_cmd(&clone, &["commit", "-m", message]);
+        let head_sha = git_stdout(&clone, &["rev-parse", "HEAD"]);
+        let tree_sha = git_stdout(&clone, &["rev-parse", "HEAD^{tree}"]);
+        let patch_id = compute_patch_id(&clone, &base_sha, &head_sha);
+        let refspec = format!("+HEAD:refs/heads/{branch}");
+        git_cmd(bare, &["fetch", clone.to_str().unwrap(), &refspec]);
+        (head_sha, tree_sha, patch_id)
+    }
+
+    fn write_candidate_bundle(
+        bare: &Path,
+        inputs_dir: &Path,
+        run_id: &str,
+        attempt: i64,
+        commit_sha: &str,
+    ) -> std::path::PathBuf {
+        std::fs::create_dir_all(inputs_dir).unwrap();
+        let dest = inputs_dir.join(format!("{run_id}-{attempt}-candidate.bundle"));
+        let tmp_ref = format!("refs/tmp/bundle-{}", Uuid::new_v4());
+        git_cmd(bare, &["update-ref", &tmp_ref, commit_sha]);
+        git_cmd(
+            bare,
+            &["bundle", "create", dest.to_str().unwrap(), &tmp_ref],
+        );
+        git_cmd(bare, &["update-ref", "-d", &tmp_ref]);
+        dest
+    }
+
+    async fn setup_policy_harness() -> TestHarness {
+        setup_harness_with_land_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::enforcing_integrity_policy(),
+            None,
+            1,
+            1,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_linked_run_with_pr_url(
+        h: &TestHarness,
+        pr_url: &str,
+        pr_number: u64,
+        branch: &str,
+        base_sha: &str,
+        head_sha: &str,
+        tree_sha: &str,
+        published_head: Option<&str>,
+        patch_id: &str,
+        changed_paths: &[&str],
+        task_spec: Option<Value>,
+        stage: &str,
+        profile_hash_override: Option<String>,
+        review_passed: bool,
+        with_bundle: bool,
+    ) -> String {
+        let profile_hash = profile_hash_override
+            .unwrap_or_else(|| h.controller.config().load_registry().targets["demo"].digest());
+        static NEXT_ISSUE_ID: std::sync::atomic::AtomicI64 =
+            std::sync::atomic::AtomicI64::new(91_000);
+        let issue_id = NEXT_ISSUE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let run =
+            h.db.insert_run(order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id,
+                identifier: format!("SKILLS-{issue_id}"),
+                title: format!("Consolidate skills #{pr_number}"),
+                instructions: "Consolidate lessons".into(),
+                fingerprint: format!("skills-fp-{pr_number}-{}", Uuid::new_v4()),
+                target_id: "demo".into(),
+                profile_hash,
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: task_spec.map(|v| v.to_string()),
+                feedback_parent: None,
+                attach_kind: Some("upkeep".into()),
+                initial_stage: stage.into(),
+                initial_summary: "Published".into(),
+            })
+            .await
+            .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run.run_id.clone(),
+            base: Some(base_sha.to_owned()),
+            head: Some(head_sha.to_owned()),
+            tree: Some(tree_sha.to_owned()),
+            pr_url: Some(pr_url.to_owned()),
+            published_head: published_head.map(ToOwned::to_owned),
+            published_branch: Some(branch.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let row =
+            h.db.read_handle()
+                .run_by_id(&run.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        if with_bundle {
+            write_candidate_bundle(
+                &h.bare_repo,
+                &h.state_dir.join("inputs"),
+                &run.run_id,
+                row.attempt,
+                head_sha,
+            );
+        }
+        h.db.record_change_identity(order_up_db::RecordChangeIdentityRequest {
+            run_id: run.run_id.clone(),
+            attempt: row.attempt,
+            head: head_sha.to_owned(),
+            base: base_sha.to_owned(),
+            patch_id: patch_id.to_owned(),
+            changed_paths: changed_paths.iter().map(|s| (*s).to_owned()).collect(),
+            recorded_at: "2026-12-26T12:00:00+00:00".into(),
+        })
+        .await
+        .unwrap();
+        if review_passed {
+            h.db.mark_change_identity_reviewed(order_up_db::MarkChangeIdentityReviewedRequest {
+                run_id: run.run_id.clone(),
+                attempt: row.attempt,
+                head: head_sha.to_owned(),
+                review_detail: r#"{"verdict":"pass"}"#.into(),
+            })
+            .await
+            .unwrap();
+        }
+        run.run_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_linked_run(
+        h: &TestHarness,
+        pr_number: u64,
+        branch: &str,
+        base_sha: &str,
+        head_sha: &str,
+        tree_sha: &str,
+        published_head: Option<&str>,
+        patch_id: &str,
+        changed_paths: &[&str],
+        task_spec: Option<Value>,
+        stage: &str,
+        profile_hash_override: Option<String>,
+        review_passed: bool,
+    ) -> String {
+        let url = format!("https://github.com/example/demo/pull/{pr_number}");
+        seed_linked_run_with_pr_url(
+            h,
+            &url,
+            pr_number,
+            branch,
+            base_sha,
+            head_sha,
+            tree_sha,
+            published_head,
+            patch_id,
+            changed_paths,
+            task_spec,
+            stage,
+            profile_hash_override,
+            review_passed,
+            true,
+        )
+        .await
+    }
+
+    fn skill_task_spec(target_id: &str) -> Value {
+        json!({
+            "inputs": {
+                "kind": order_up_core::lessons::SKILL_CONSOLIDATE_TASK,
+                "target_id": target_id,
+                "lesson_ids": ["lesson-1"],
+            }
+        })
+    }
+
+    async fn assert_refused_as_ordinary(h: &TestHarness, pr_number: u64, label: &str) {
+        let kinds = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds.is_empty() && kinds.iter().all(Option::is_none),
+            "case `{label}` must pass task_kind=None (Ordinary), got {kinds:?}"
+        );
+        let entry = land_entry(h, pr_number).await;
+        assert_eq!(
+            entry.state,
+            LandQueueState::Dequeued,
+            "case `{label}` must be dequeued by policy refusal, reason={}",
+            entry.reason
+        );
+        assert!(
+            entry.reason.contains("POLICY_REFUSAL"),
+            "case `{label}` must record POLICY_REFUSAL, got: {}",
+            entry.reason
+        );
+        let receipts =
+            h.db.read_handle()
+                .list_verification_receipts(Some("example/demo"), None, Some(pr_number), 10)
+                .await
+                .unwrap();
+        assert!(
+            receipts.is_empty(),
+            "case `{label}` must not persist reusable receipts: {receipts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn land_queue_propagates_skill_consolidate_task_kind_across_clean_rebase_requeue_and_rename(
+    ) {
+        // Case A: Fresh skill-consolidate PR rebased cleanly onto moved main with real
+        // IntegrityTaskPolicy enforcement in the verifier.
+        let h = setup_policy_harness().await;
+        let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-01d83c40";
+        let (pr_head, pr_tree, patch_id) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&initial_main),
+            &[
+                ("AGENTS.md", "# Guidance\nKeep gates clean.\n", None),
+                (
+                    ".agents/skills/fleet-learning/SKILL.md",
+                    "# Fleet Learning\nThresholds.\n",
+                    None,
+                ),
+            ],
+            &[],
+            "feat: consolidate Orderup skills",
+        );
+        seed_linked_run(
+            &h,
+            274,
+            branch,
+            &initial_main,
+            &pr_head,
+            &pr_tree,
+            Some(&pr_head),
+            &patch_id,
+            &["AGENTS.md", ".agents/skills/fleet-learning/SKILL.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+
+        // Advance main in a disjoint file so Land Queue must rebase and re-verify fresh.
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "NOTES_MAIN.md",
+            "main moved\n",
+            "docs: advance main",
+        );
+        register_open_pr(&h.github, 274, branch, &pr_head);
+        queue_pr(&h, 274).await;
+
+        let report = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report.land_merged, 1);
+        assert_eq!(report.land_dequeued, 0);
+        assert_eq!(land_entry(&h, 274).await.state, LandQueueState::Merged);
+        let kinds = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds.is_empty()
+                && kinds
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK)),
+            "expected skill-consolidate on every verifier phase, got {kinds:?}"
+        );
+        // Fresh verification must NOT persist reusable receipts for protected paths.
+        let receipts =
+            h.db.read_handle()
+                .list_verification_receipts(Some("example/demo"), None, Some(274), 10)
+                .await
+                .unwrap();
+        assert!(
+            receipts.is_empty(),
+            "protected skill-consolidate diff must not write reusable receipts: {receipts:?}"
+        );
+        close_writer(h.writer).await;
+
+        // Case B: Already-rebased PR requeued (exact mirror of #274 at 808b9932 where
+        // run.head is no longer on the remote PR branch and must be reconstructed from
+        // the saved candidate bundle onto moved main via exact 3-way merge-tree).
+        let h2 = setup_policy_harness().await;
+        let base0 = git_stdout(&h2.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch2 = "order-up/skills-requeue";
+        let (orig_head, orig_tree, orig_patch_id) = push_multi_file_commit(
+            &h2.bare_repo,
+            branch2,
+            Some(&base0),
+            &[
+                ("AGENTS.md", "# Guidance\nRule 1.\n", None),
+                (
+                    ".agents/skills/coder-shadow-scoring/SKILL.md",
+                    "# Shadow Scoring\n",
+                    None,
+                ),
+            ],
+            &[],
+            "feat: consolidate skills v1",
+        );
+        let mid_main = push_file_commit(
+            &h2.bare_repo,
+            "main",
+            None,
+            "MID_MAIN.md",
+            "mid\n",
+            "docs: mid main",
+        );
+        let rebased_v1 = rebase_branch_in_bare(&h2.bare_repo, branch2, &mid_main);
+        assert_ne!(rebased_v1, orig_head);
+        push_file_commit(
+            &h2.bare_repo,
+            "main",
+            None,
+            "LATEST_MAIN.md",
+            "latest\n",
+            "docs: latest main",
+        );
+        seed_linked_run(
+            &h2,
+            275,
+            branch2,
+            &base0,
+            &orig_head,
+            &orig_tree,
+            Some(&rebased_v1),
+            &orig_patch_id,
+            &["AGENTS.md", ".agents/skills/coder-shadow-scoring/SKILL.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h2.github, 275, branch2, &rebased_v1);
+        queue_pr(&h2, 275).await;
+
+        let report2 = h2
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report2.land_merged, 1);
+        assert_eq!(land_entry(&h2, 275).await.state, LandQueueState::Merged);
+        let kinds2 = h2.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds2.is_empty()
+                && kinds2
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK)),
+            "requeued already-rebased skill-consolidate PR must keep task_kind across second rebase: {kinds2:?}"
+        );
+        let receipts2 = h2
+            .db
+            .read_handle()
+            .list_verification_receipts(Some("example/demo"), None, Some(275), 10)
+            .await
+            .unwrap();
+        assert!(receipts2.is_empty());
+        close_writer(h2.writer).await;
+
+        // Case C: Reviewed skill file rename across clean rebase succeeds with real policy.
+        let h3 = setup_policy_harness().await;
+        let base_with_old_skill = push_multi_file_commit(
+            &h3.bare_repo,
+            "main",
+            None,
+            &[(".agents/skills/old-name/SKILL.md", "# Old Skill\n", None)],
+            &[],
+            "chore: add initial skill",
+        )
+        .0;
+        let branch3 = "order-up/skills-rename";
+        let (rename_head, rename_tree, rename_patch) = push_rename_commit(
+            &h3.bare_repo,
+            branch3,
+            Some(&base_with_old_skill),
+            ".agents/skills/old-name/SKILL.md",
+            ".agents/skills/new-name/SKILL.md",
+            "refactor: rename skill",
+        );
+        seed_linked_run(
+            &h3,
+            276,
+            branch3,
+            &base_with_old_skill,
+            &rename_head,
+            &rename_tree,
+            Some(&rename_head),
+            &rename_patch,
+            &[
+                ".agents/skills/old-name/SKILL.md",
+                ".agents/skills/new-name/SKILL.md",
+            ],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        push_file_commit(
+            &h3.bare_repo,
+            "main",
+            None,
+            "RENAME_MAIN.md",
+            "main moved\n",
+            "docs: advance main",
+        );
+        register_open_pr(&h3.github, 276, branch3, &rename_head);
+        queue_pr(&h3, 276).await;
+
+        let report3 = h3
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(report3.land_merged, 1);
+        assert_eq!(land_entry(&h3, 276).await.state, LandQueueState::Merged);
+        let kinds3 = h3.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds3.is_empty()
+                && kinds3
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK)),
+            "reviewed skill rename must preserve skill-consolidate task_kind: {kinds3:?}"
+        );
+        close_writer(h3.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_refuses_skill_consolidate_task_kind_for_unlinked_and_excluded_task_kinds() {
+        // 1. Unlinked manual PR touching AGENTS.md (e.g. Ghost Kitchen #234) -> Ordinary + POLICY_REFUSAL.
+        let h = setup_policy_harness().await;
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let (pr_head, _, _) = push_multi_file_commit(
+            &h.bare_repo,
+            "docs/manual-agents",
+            Some(&base),
+            &[("AGENTS.md", "# Manual edit\n", None)],
+            &[],
+            "docs: manual agents edit",
+        );
+        register_open_pr(&h.github, 234, "docs/manual-agents", &pr_head);
+        queue_pr(&h, 234).await;
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h, 234, "unlinked_manual_pr").await;
+        close_writer(h.writer).await;
+
+        // 2. Every excluded task kind (including bootstrap-verification) -> NEVER propagated.
+        let excluded_kinds: &[(&str, u64)] = &[
+            (order_up_core::lessons::BOOTSTRAP_VERIFICATION_TASK, 235),
+            ("implement", 236),
+            ("pr-revise", 237),
+            ("regression-fix", 238),
+            ("friction-upkeep", 239),
+        ];
+        for &(kind, pr_num) in excluded_kinds {
+            let h2 = setup_policy_harness().await;
+            let base2 = git_stdout(&h2.bare_repo, &["rev-parse", "refs/heads/main"]);
+            let branch = format!("order-up/excluded-{pr_num}");
+            let (b_head, b_tree, b_patch) = push_multi_file_commit(
+                &h2.bare_repo,
+                &branch,
+                Some(&base2),
+                &[(".agents/skills/boot/SKILL.md", "# Boot\n", None)],
+                &[],
+                "chore: excluded task kind",
+            );
+            seed_linked_run(
+                &h2,
+                pr_num,
+                &branch,
+                &base2,
+                &b_head,
+                &b_tree,
+                Some(&b_head),
+                &b_patch,
+                &[".agents/skills/boot/SKILL.md"],
+                Some(json!({
+                    "inputs": {
+                        "kind": kind,
+                        "target_id": "demo",
+                    }
+                })),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            register_open_pr(&h2.github, pr_num, &branch, &b_head);
+            queue_pr(&h2, pr_num).await;
+            h2.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_refused_as_ordinary(&h2, pr_num, kind).await;
+            close_writer(h2.writer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn land_queue_refuses_skill_consolidate_task_kind_on_tampered_content_and_disallowed_paths_or_modes(
+    ) {
+        // 1. Tampered content after review, with REAL `pr_watch::watch_open_prs` updating
+        //    `run.published_head` to the tampered tip before Land Queue verifies.
+        let h = setup_policy_harness().await;
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-tampered";
+        let (reviewed_head, reviewed_tree, reviewed_patch) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base),
+            &[("AGENTS.md", "# Reviewed guidance\n", None)],
+            &[],
+            "feat: reviewed skills",
+        );
+        let run_id = seed_linked_run(
+            &h,
+            280,
+            branch,
+            &base,
+            &reviewed_head,
+            &reviewed_tree,
+            Some(&reviewed_head),
+            &reviewed_patch,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        let (tampered_head, _, _) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base),
+            &[("AGENTS.md", "# Tampered unreviewed guidance\n", None)],
+            &[],
+            "feat: tampered skills",
+        );
+        register_open_pr(&h.github, 280, branch, &tampered_head);
+        *h.github.head_sha.lock().unwrap() = tampered_head.clone();
+        order_up_controller::pr_watch::watch_open_prs(
+            &h.db,
+            h.github.as_ref(),
+            h.tracker.as_ref(),
+            &h.controller.config().load_registry(),
+            &h.controller.config().owner,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        let watched_run =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            watched_run.published_head.as_deref(),
+            Some(tampered_head.as_str()),
+            "pr_watch must persist the tampered head into published_head"
+        );
+        queue_pr(&h, 280).await;
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h, 280, "tampered_after_real_pr_watch").await;
+        close_writer(h.writer).await;
+
+        // 2. Whitespace-only tampering across rebase: same `git patch-id --stable`, different
+        //    reconstructed tree SHA -> must fail closed via exact merge-tree verification.
+        let h_ws = setup_policy_harness().await;
+        let base_ws = git_stdout(&h_ws.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch_ws = "order-up/skills-whitespace";
+        let (orig_ws_head, orig_ws_tree, orig_ws_patch) = push_multi_file_commit(
+            &h_ws.bare_repo,
+            branch_ws,
+            Some(&base_ws),
+            &[("AGENTS.md", "# Guidance\nKeep gates clean.\n", None)],
+            &[],
+            "feat: reviewed guidance",
+        );
+        let run_ws_id = seed_linked_run(
+            &h_ws,
+            284,
+            branch_ws,
+            &base_ws,
+            &orig_ws_head,
+            &orig_ws_tree,
+            Some(&orig_ws_head),
+            &orig_ws_patch,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        let moved_ws_main = push_file_commit(
+            &h_ws.bare_repo,
+            "main",
+            None,
+            "WS_MAIN.md",
+            "main moved\n",
+            "docs: move main",
+        );
+        let (ws_tampered_head, _, ws_tampered_patch) = push_multi_file_commit(
+            &h_ws.bare_repo,
+            branch_ws,
+            Some(&moved_ws_main),
+            &[("AGENTS.md", "# Guidance   \nKeep gates clean.   \n", None)],
+            &[],
+            "feat: whitespace-tampered rebase",
+        );
+        assert_eq!(
+            ws_tampered_patch, orig_ws_patch,
+            "fixture must produce an identical git patch-id --stable so tree reconstruction is proven"
+        );
+        register_open_pr(&h_ws.github, 284, branch_ws, &ws_tampered_head);
+        *h_ws.github.head_sha.lock().unwrap() = ws_tampered_head.clone();
+        order_up_controller::pr_watch::watch_open_prs(
+            &h_ws.db,
+            h_ws.github.as_ref(),
+            h_ws.tracker.as_ref(),
+            &h_ws.controller.config().load_registry(),
+            &h_ws.controller.config().owner,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            h_ws.db
+                .read_handle()
+                .run_by_id(&run_ws_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .published_head
+                .as_deref(),
+            Some(ws_tampered_head.as_str())
+        );
+        queue_pr(&h_ws, 284).await;
+        h_ws.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h_ws, 284, "whitespace_tampered_rebased").await;
+        close_writer(h_ws.writer).await;
+
+        // 3. Missing candidate bundle on an already-rebased PR where `run.head` is no longer
+        //    present in the repo -> exact reconstruction unavailable -> fails closed.
+        let h_nobundle = setup_policy_harness().await;
+        let base_nb = git_stdout(&h_nobundle.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch_nb = "order-up/skills-missing-bundle";
+        let (orig_nb_head, orig_nb_tree, orig_nb_patch) = push_multi_file_commit(
+            &h_nobundle.bare_repo,
+            branch_nb,
+            Some(&base_nb),
+            &[("AGENTS.md", "# Missing bundle test\n", None)],
+            &[],
+            "feat: missing bundle",
+        );
+        let mid_nb_main = push_file_commit(
+            &h_nobundle.bare_repo,
+            "main",
+            None,
+            "NB_MAIN.md",
+            "mid\n",
+            "docs: mid main",
+        );
+        let rebased_nb = rebase_branch_in_bare(&h_nobundle.bare_repo, branch_nb, &mid_nb_main);
+        seed_linked_run_with_pr_url(
+            &h_nobundle,
+            "https://github.com/example/demo/pull/285",
+            285,
+            branch_nb,
+            &base_nb,
+            &orig_nb_head,
+            &orig_nb_tree,
+            Some(&rebased_nb),
+            &orig_nb_patch,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+            false, // omit candidate bundle
+        )
+        .await;
+        register_open_pr(&h_nobundle.github, 285, branch_nb, &rebased_nb);
+        queue_pr(&h_nobundle, 285).await;
+        h_nobundle
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h_nobundle, 285, "missing_candidate_bundle").await;
+        close_writer(h_nobundle.writer).await;
+
+        // 4. Unreviewed skill file rename -> fails closed.
+        let h_ren = setup_policy_harness().await;
+        let base_ren = git_stdout(&h_ren.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch_ren = "order-up/skills-unreviewed-rename";
+        let (rev_ren_head, rev_ren_tree, rev_ren_patch) = push_multi_file_commit(
+            &h_ren.bare_repo,
+            branch_ren,
+            Some(&base_ren),
+            &[(".agents/skills/a/SKILL.md", "# Skill A\n", None)],
+            &[],
+            "feat: add skill A",
+        );
+        let (unrev_ren_head, _, _) = push_multi_file_commit(
+            &h_ren.bare_repo,
+            branch_ren,
+            Some(&base_ren),
+            &[(".agents/skills/b/SKILL.md", "# Skill A\n", None)],
+            &[],
+            "feat: unreviewed rename to B",
+        );
+        seed_linked_run(
+            &h_ren,
+            286,
+            branch_ren,
+            &base_ren,
+            &rev_ren_head,
+            &rev_ren_tree,
+            Some(&unrev_ren_head),
+            &rev_ren_patch,
+            &[".agents/skills/a/SKILL.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h_ren.github, 286, branch_ren, &unrev_ren_head);
+        queue_pr(&h_ren, 286).await;
+        h_ren
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h_ren, 286, "unreviewed_skill_rename").await;
+        close_writer(h_ren.writer).await;
+
+        // 5. Disallowed path (.order-up.toml) -> fails closed even with matching change_identity.
+        let h2 = setup_policy_harness().await;
+        let base2 = git_stdout(&h2.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch2 = "order-up/skills-bad-path";
+        let (bad_head, bad_tree, bad_patch) = push_multi_file_commit(
+            &h2.bare_repo,
+            branch2,
+            Some(&base2),
+            &[
+                ("AGENTS.md", "# Guidance\n", None),
+                (".order-up.toml", "# tampered policy\n", None),
+            ],
+            &[],
+            "feat: bad path",
+        );
+        seed_linked_run(
+            &h2,
+            281,
+            branch2,
+            &base2,
+            &bad_head,
+            &bad_tree,
+            Some(&bad_head),
+            &bad_patch,
+            &["AGENTS.md", ".order-up.toml"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h2.github, 281, branch2, &bad_head);
+        queue_pr(&h2, 281).await;
+        h2.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h2, 281, "disallowed_path").await;
+        close_writer(h2.writer).await;
+
+        // 6. Disallowed executable mode (100755) on AGENTS.md -> fails closed.
+        let h3 = setup_policy_harness().await;
+        let base3 = git_stdout(&h3.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch3 = "order-up/skills-exec-mode";
+        let (exec_head, exec_tree, exec_patch) = push_multi_file_commit(
+            &h3.bare_repo,
+            branch3,
+            Some(&base3),
+            &[("AGENTS.md", "# Executable guidance\n", Some(0o755))],
+            &[],
+            "feat: exec mode",
+        );
+        seed_linked_run(
+            &h3,
+            282,
+            branch3,
+            &base3,
+            &exec_head,
+            &exec_tree,
+            Some(&exec_head),
+            &exec_patch,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h3.github, 282, branch3, &exec_head);
+        queue_pr(&h3, 282).await;
+        h3.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h3, 282, "executable_mode").await;
+        close_writer(h3.writer).await;
+
+        // 7. Disallowed symlink mode (120000) under .agents/skills/ -> fails closed.
+        let h4 = setup_policy_harness().await;
+        let base4 = git_stdout(&h4.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch4 = "order-up/skills-symlink";
+        let (sym_head, sym_tree, sym_patch) = push_multi_file_commit(
+            &h4.bare_repo,
+            branch4,
+            Some(&base4),
+            &[],
+            &[(".agents/skills/evil/SKILL.md", "/etc/passwd")],
+            "feat: symlink mode",
+        );
+        seed_linked_run(
+            &h4,
+            283,
+            branch4,
+            &base4,
+            &sym_head,
+            &sym_tree,
+            Some(&sym_head),
+            &sym_patch,
+            &[".agents/skills/evil/SKILL.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h4.github, 283, branch4, &sym_head);
+        queue_pr(&h4, 283).await;
+        h4.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_refused_as_ordinary(&h4, 283, "symlink_mode").await;
+        close_writer(h4.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_refuses_skill_consolidate_task_kind_on_stale_mismatched_or_ambiguous_bindings(
+    ) {
+        let cases: &[(&str, u64)] = &[
+            ("unreviewed_identity", 290),
+            ("carried_review_identity", 301),
+            ("stale_profile_hash", 291),
+            ("mismatched_spec_target", 292),
+            ("wrong_branch", 293),
+            ("stale_published_head", 294),
+            ("cancelled_run", 295),
+            ("non_pr_open_stage", 296),
+            ("ambiguous_competing_pr_open", 297),
+            ("normalized_url_supersession", 298),
+            ("fork_cross_repository", 299),
+            ("live_head_branch_renamed", 300),
+        ];
+
+        for &(label, pr_num) in cases {
+            let h = setup_policy_harness().await;
+            let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+            let branch = format!("order-up/skills-{pr_num}");
+            let (head, tree, patch_id) = push_multi_file_commit(
+                &h.bare_repo,
+                &branch,
+                Some(&base),
+                &[("AGENTS.md", "# Guidance\n", None)],
+                &[],
+                "feat: skills",
+            );
+            let spec = if label == "mismatched_spec_target" {
+                skill_task_spec("other-target")
+            } else {
+                skill_task_spec("demo")
+            };
+            let run_branch = if label == "wrong_branch" {
+                "order-up/skills-other"
+            } else {
+                branch.as_str()
+            };
+            let stale_sha = "f".repeat(40);
+            let pub_head = if label == "stale_published_head" {
+                Some(stale_sha.as_str())
+            } else {
+                Some(head.as_str())
+            };
+            let profile_override = (label == "stale_profile_hash").then(|| "0".repeat(64));
+            let review_passed = label != "unreviewed_identity";
+            let stage = match label {
+                "cancelled_run" => "cancelled",
+                "non_pr_open_stage" => "needs_you",
+                _ => "pr_open",
+            };
+
+            let first_run_id = seed_linked_run(
+                &h,
+                pr_num,
+                run_branch,
+                &base,
+                &head,
+                &tree,
+                pub_head,
+                &patch_id,
+                &["AGENTS.md"],
+                Some(spec),
+                stage,
+                profile_override,
+                review_passed,
+            )
+            .await;
+
+            if label == "carried_review_identity" {
+                let row =
+                    h.db.read_handle()
+                        .run_by_id(&first_run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                h.db.mark_change_identity_reviewed(
+                    order_up_db::MarkChangeIdentityReviewedRequest {
+                        run_id: first_run_id.clone(),
+                        attempt: row.attempt,
+                        head: head.clone(),
+                        review_detail: json!({
+                            "assignment_version": 1,
+                            "role": "review",
+                            "carried_review_from_head": "1".repeat(40),
+                            "carried_review_from_attempt": 1,
+                            "patch_id": patch_id,
+                            "prior_review_detail": "{\"verdict\":\"pass\"}",
+                        })
+                        .to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+
+            if label == "ambiguous_competing_pr_open" {
+                seed_linked_run(
+                    &h,
+                    pr_num,
+                    &branch,
+                    &base,
+                    &head,
+                    &tree,
+                    Some(&head),
+                    &patch_id,
+                    &["AGENTS.md"],
+                    Some(skill_task_spec("demo")),
+                    "pr_open",
+                    None,
+                    true,
+                )
+                .await;
+            }
+
+            if label == "normalized_url_supersession" {
+                // Newer non-skill run linked to the SAME canonical PR using mixed-case repo
+                // and trailing slash: must supersede `first_run_id` even when the queue entry
+                // was explicitly bound to `first_run_id`.
+                let variant_url = format!("https://github.com/EXAMPLE/Demo/pull/{pr_num}/");
+                seed_linked_run_with_pr_url(
+                    &h,
+                    &variant_url,
+                    pr_num,
+                    &branch,
+                    &base,
+                    &head,
+                    &tree,
+                    Some(&head),
+                    &patch_id,
+                    &["AGENTS.md"],
+                    Some(json!({"inputs": {"kind": "implement", "target_id": "demo"}})),
+                    "done",
+                    None,
+                    true,
+                    false,
+                )
+                .await;
+            }
+
+            register_open_pr(&h.github, pr_num, &branch, &head);
+            if label == "fork_cross_repository" {
+                h.github
+                    .landing_prs
+                    .lock()
+                    .unwrap()
+                    .get_mut(&pr_num)
+                    .unwrap()
+                    .is_cross_repository = Some(true);
+            }
+
+            if label == "normalized_url_supersession" {
+                // Force queue entry to reference the superseded first_run_id directly so
+                // canonical supersession in `resolve_trusted_skill_consolidate_task_kind`
+                // is exercised even if enqueue happened before the newer run arrived.
+                h.db.enqueue_land_pr(order_up_db::EnqueueLandRequest {
+                    repository: "example/demo".into(),
+                    target_id: "demo".into(),
+                    pr_number: pr_num,
+                    pr_url: format!("https://github.com/example/demo/pull/{pr_num}"),
+                    branch: branch.clone(),
+                    base_branch: "main".into(),
+                    queued_head: head.clone(),
+                    patch_id: None,
+                    run_id: Some(first_run_id),
+                    queued_by: "owner".into(),
+                    depends_on_pr: None,
+                })
+                .await
+                .unwrap();
+            } else {
+                queue_pr(&h, pr_num).await;
+            }
+
+            if label == "live_head_branch_renamed" {
+                // Rename live PR branch on GitHub after enqueue (Squash strategy allows
+                // advance_entry through; skill-consolidate resolver must still refuse).
+                let renamed_branch = "order-up/skills-renamed-live";
+                git_cmd(
+                    &h.bare_repo,
+                    &["update-ref", &format!("refs/heads/{renamed_branch}"), &head],
+                );
+                h.github
+                    .landing_prs
+                    .lock()
+                    .unwrap()
+                    .get_mut(&pr_num)
+                    .unwrap()
+                    .head_ref_name = renamed_branch.to_owned();
+            }
+
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_refused_as_ordinary(&h, pr_num, label).await;
+            close_writer(h.writer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn land_queue_isolates_skill_consolidate_from_mixed_batches_and_speculative_lanes() {
+        // Order 1 (batch_size=2): [ordinary PR #310, skill-consolidate PR #311].
+        let h = setup_harness_with_land_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::enforcing_integrity_policy(),
+            None,
+            2,
+            1,
+        )
+        .await;
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let ord_head = push_file_commit(
+            &h.bare_repo,
+            "feat/ordinary-310",
+            Some(&base),
+            "src/ordinary.rs",
+            "pub fn ord() {}\n",
+            "feat: ordinary",
+        );
+        let skill_branch = "order-up/skills-311";
+        let (skill_head, skill_tree, skill_patch) = push_multi_file_commit(
+            &h.bare_repo,
+            skill_branch,
+            Some(&base),
+            &[("AGENTS.md", "# Guidance 311\n", None)],
+            &[],
+            "feat: skills 311",
+        );
+        seed_linked_run(
+            &h,
+            311,
+            skill_branch,
+            &base,
+            &skill_head,
+            &skill_tree,
+            Some(&skill_head),
+            &skill_patch,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h.github, 310, "feat/ordinary-310", &ord_head);
+        register_open_pr(&h.github, 311, skill_branch, &skill_head);
+        queue_pr(&h, 310).await;
+        queue_pr(&h, 311).await;
+
+        let r1 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r1.land_merged, 1, "ordinary PR must land alone first");
+        assert_eq!(land_entry(&h, 310).await.state, LandQueueState::Merged);
+        assert_eq!(land_entry(&h, 311).await.state, LandQueueState::Queued);
+        let kinds_t1 = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(!kinds_t1.is_empty() && kinds_t1.iter().all(Option::is_none));
+        h.verifier.task_kinds.lock().unwrap().clear();
+
+        let r2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r2.land_merged, 1, "skill PR must land alone second");
+        assert_eq!(land_entry(&h, 311).await.state, LandQueueState::Merged);
+        let kinds_t2 = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds_t2.is_empty()
+                && kinds_t2
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK))
+        );
+        assert!(h
+            .db
+            .read_handle()
+            .list_verification_receipts(Some("example/demo"), None, Some(311), 10)
+            .await
+            .unwrap()
+            .is_empty());
+        close_writer(h.writer).await;
+
+        // Order 2 (speculative_lanes=2): [skill-consolidate PR #312, ordinary PR #313] AND
+        // Order 3 (speculative_lanes=2): [ordinary PR #314, skill-consolidate PR #315].
+        // Neither may form a speculative train across the skill-consolidate barrier.
+        for (skill_first, skill_pr, ord_pr) in [(true, 312u64, 313u64), (false, 315u64, 314u64)] {
+            let hs = setup_harness_with_land_config(
+                CoderBehavior::AddFeatureAndTest,
+                MockVerifier::enforcing_integrity_policy(),
+                None,
+                1,
+                2,
+            )
+            .await;
+            let base_s = git_stdout(&hs.bare_repo, &["rev-parse", "refs/heads/main"]);
+            let sb = format!("order-up/skills-{skill_pr}");
+            let (sh, st, sp) = push_multi_file_commit(
+                &hs.bare_repo,
+                &sb,
+                Some(&base_s),
+                &[("AGENTS.md", "# Guidance spec\n", None)],
+                &[],
+                "feat: skills spec",
+            );
+            let ob = format!("feat/ordinary-{ord_pr}");
+            let oh = push_file_commit(
+                &hs.bare_repo,
+                &ob,
+                Some(&base_s),
+                "src/spec_ord.rs",
+                "pub fn spec_ord() {}\n",
+                "feat: spec ordinary",
+            );
+            seed_linked_run(
+                &hs,
+                skill_pr,
+                &sb,
+                &base_s,
+                &sh,
+                &st,
+                Some(&sh),
+                &sp,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            register_open_pr(&hs.github, skill_pr, &sb, &sh);
+            register_open_pr(&hs.github, ord_pr, &ob, &oh);
+            if skill_first {
+                queue_pr(&hs, skill_pr).await;
+                queue_pr(&hs, ord_pr).await;
+            } else {
+                queue_pr(&hs, ord_pr).await;
+                queue_pr(&hs, skill_pr).await;
+            }
+
+            let rt1 = hs
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(rt1.land_merged, 1);
+            let lanes = hs
+                .db
+                .read_handle()
+                .list_speculative_lanes(Some("example/demo"), None, false, 20)
+                .await
+                .unwrap();
+            assert!(
+                lanes.is_empty(),
+                "skill-consolidate barrier must prevent speculative train scheduling: {lanes:?}"
+            );
+            if skill_first {
+                assert_eq!(
+                    land_entry(&hs, skill_pr).await.state,
+                    LandQueueState::Merged
+                );
+                assert_eq!(land_entry(&hs, ord_pr).await.state, LandQueueState::Queued);
+            } else {
+                assert_eq!(land_entry(&hs, ord_pr).await.state, LandQueueState::Merged);
+                assert_eq!(
+                    land_entry(&hs, skill_pr).await.state,
+                    LandQueueState::Queued
+                );
+            }
+            hs.verifier.task_kinds.lock().unwrap().clear();
+
+            let rt2 = hs
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(rt2.land_merged, 1);
+            assert_eq!(
+                land_entry(&hs, skill_pr).await.state,
+                LandQueueState::Merged
+            );
+            assert_eq!(land_entry(&hs, ord_pr).await.state, LandQueueState::Merged);
+            close_writer(hs.writer).await;
+        }
+
+        // Protected-path speculative lane promotion guard: even if a matching Passed
+        // speculative lane exists in DB for a protected-path PR, advance_entry MUST
+        // invalidate it and run fresh verification (never promoting speculative reuse).
+        let hp = setup_policy_harness().await;
+        let base_p = git_stdout(&hp.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch_p = "order-up/skills-spec-promo";
+        let (head_p, tree_p, patch_p) = push_multi_file_commit(
+            &hp.bare_repo,
+            branch_p,
+            Some(&base_p),
+            &[("AGENTS.md", "# No speculative reuse\n", None)],
+            &[],
+            "feat: skills no spec promo",
+        );
+        seed_linked_run(
+            &hp,
+            316,
+            branch_p,
+            &base_p,
+            &head_p,
+            &tree_p,
+            Some(&head_p),
+            &patch_p,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&hp.github, 316, branch_p, &head_p);
+        queue_pr(&hp, 316).await;
+        let entry_p = land_entry(&hp, 316).await;
+        let manifest_policy_hash = order_up_controller::stages::plan_from_repo_with_fallback(
+            &TokioCommandRunner::new(),
+            &hp.bare_repo,
+            &base_p,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .hash;
+        hp.db
+            .update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+                id: entry_p.id,
+                state: LandQueueState::Verifying,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some("seeding speculative lane".into()),
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            })
+            .await
+            .unwrap();
+        let lane_id = hp
+            .db
+            .record_speculative_lane(order_up_db::RecordSpeculativeLaneRequest {
+                train_id: "train-316".into(),
+                entry_id: entry_p.id,
+                repository: "example/demo".into(),
+                pr_number: 316,
+                lane_index: 1,
+                base_sha: base_p.clone(),
+                queued_head: head_p.clone(),
+                speculative_head: head_p.clone(),
+                speculative_tree: tree_p.clone(),
+                policy_hash: manifest_policy_hash,
+                predecessor_entry_ids: Vec::new(),
+                detail: "pre-seeded passed speculative lane".into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        hp.db
+            .update_speculative_lane_state(lane_id, SpeculativeLaneState::Passed, "passed".into())
+            .await
+            .unwrap();
+        hp.db
+            .update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+                id: entry_p.id,
+                state: LandQueueState::Queued,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some("ready for speculative promotion check".into()),
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            })
+            .await
+            .unwrap();
+
+        let rp = hp
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(rp.land_merged, 1);
+        assert!(
+            !hp.verifier.calls.lock().unwrap().is_empty(),
+            "protected-path PR must run fresh verification instead of promoting speculative lane"
+        );
+        let lanes_after = hp
+            .db
+            .read_handle()
+            .list_speculative_lanes(Some("example/demo"), Some("train-316"), false, 10)
+            .await
+            .unwrap();
+        assert_eq!(lanes_after.len(), 1);
+        assert_eq!(
+            lanes_after[0].state,
+            SpeculativeLaneState::Invalidated,
+            "speculative lane for protected paths must be invalidated, not promoted"
+        );
+        close_writer(hp.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_revalidates_skill_consolidate_provenance_before_consuming_pass() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let h = setup_harness_with_land_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::enforcing_integrity_policy()
+                .with_verification_gate(Arc::clone(&started), Arc::clone(&release)),
+            None,
+            1,
+            1,
+        )
+        .await;
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-toctou";
+        let (head, tree, patch_id) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base),
+            &[("AGENTS.md", "# TOCTOU test\n", None)],
+            &[],
+            "feat: toctou skills",
+        );
+        let run_id = seed_linked_run(
+            &h,
+            320,
+            branch,
+            &base,
+            &head,
+            &tree,
+            Some(&head),
+            &patch_id,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h.github, 320, branch, &head);
+        queue_pr(&h, 320).await;
+
+        let (report, ()) = tokio::join!(
+            async {
+                h.controller
+                    .run_tick(CancellationToken::new(), true)
+                    .await
+                    .unwrap()
+            },
+            async {
+                // Wait until the verifier is actively inside `Verification` with `skill-consolidate`.
+                tokio::time::timeout(Duration::from_secs(10), started.notified())
+                    .await
+                    .expect("verifier must start verification phase");
+                // Mutate authoritative provenance mid-flight (move run out of `pr_open`), then let verifier pass.
+                h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                    run_id: run_id.clone(),
+                    stage: Some("cancelled".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                release.notify_one();
+            }
+        );
+        assert_eq!(report.land_merged, 0, "drifted pass must never merge");
+        assert_eq!(report.land_dequeued, 1, "drifted pass must dequeue");
+        let entry = land_entry(&h, 320).await;
+        assert_eq!(entry.state, LandQueueState::Dequeued);
+        assert!(
+            entry.reason.contains("POLICY_REFUSAL"),
+            "expected POLICY_REFUSAL on mid-verification drift, got: {}",
+            entry.reason
+        );
+        assert!(
+            h.github.statuses.lock().unwrap().is_empty(),
+            "must never post green commit status after rejected pass"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_preserves_skill_consolidate_across_three_base_advances_with_watcher() {
+        let h = setup_policy_harness().await;
+        let base0 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-three-advances";
+        let (h0, tree0, patch0) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base0),
+            &[("AGENTS.md", "# Three base advances\n", None)],
+            &[],
+            "feat: skills three advances",
+        );
+        let run_id = seed_linked_run(
+            &h,
+            321,
+            branch,
+            &base0,
+            &h0,
+            &tree0,
+            Some(&h0),
+            &patch0,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h.github, 321, branch, &h0);
+        // First base advance + two BaseMoved merge refusals force three rebase cycles.
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "ADV1.md",
+            "advance 1\n",
+            "docs: base advance 1",
+        );
+        for _ in 0..2 {
+            h.github
+                .merge_script
+                .lock()
+                .unwrap()
+                .push_back(Box::new(|| {
+                    Some(AdapterError::conflict(
+                        Some(409),
+                        "Base branch was modified. Review and try the merge again.",
+                    ))
+                }));
+        }
+        queue_pr(&h, 321).await;
+
+        let r1 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r1.land_merged, 0);
+        assert_eq!(r1.land_dequeued, 0);
+        let entry1 = land_entry(&h, 321).await;
+        assert_eq!(entry1.state, LandQueueState::Queued);
+        let h1 = entry1
+            .rebased_head
+            .clone()
+            .expect("first rebase must persist rebased_head H1");
+        assert_ne!(h1, h0);
+
+        // Real `pr_watch` observes H1 on GitHub and updates `run.published_head = H1`.
+        *h.github.head_sha.lock().unwrap() = h1.clone();
+        order_up_controller::pr_watch::watch_open_prs(
+            &h.db,
+            h.github.as_ref(),
+            h.tracker.as_ref(),
+            &h.controller.config().load_registry(),
+            &h.controller.config().owner,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .published_head
+                .as_deref(),
+            Some(h1.as_str())
+        );
+
+        // Second base advance produces H2 (still hits BaseMoved); `published_head` stays H1.
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "ADV2.md",
+            "advance 2\n",
+            "docs: base advance 2",
+        );
+        h.verifier.task_kinds.lock().unwrap().clear();
+        let r2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r2.land_merged, 0);
+        assert_eq!(r2.land_dequeued, 0);
+        let entry2 = land_entry(&h, 321).await;
+        assert_eq!(entry2.state, LandQueueState::Queued);
+        let h2 = entry2
+            .rebased_head
+            .clone()
+            .expect("second rebase must persist rebased_head H2");
+        assert_ne!(h2, h1);
+        let kinds2 = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds2.is_empty()
+                && kinds2
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK))
+        );
+
+        // Third base advance produces H3 while `queued_head` is H0, `published_head` is still
+        // intermediate H1, and `entry.rebased_head` is H2. Bounded controller-head history
+        // must still recognize H1, propagate `skill-consolidate`, merge, and clean up settings.
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "ADV3.md",
+            "advance 3\n",
+            "docs: base advance 3",
+        );
+        h.verifier.task_kinds.lock().unwrap().clear();
+        let r3 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r3.land_merged, 1, "third rebase cycle must merge cleanly");
+        assert_eq!(r3.land_dequeued, 0);
+        let final_entry = land_entry(&h, 321).await;
+        assert_eq!(final_entry.state, LandQueueState::Merged);
+        let kinds3 = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds3.is_empty()
+                && kinds3
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK)),
+            "third rebase with earlier watcher published_head H1 must keep skill-consolidate: {kinds3:?}"
+        );
+        assert!(
+            h.db.setting_value(&format!("land_controller_heads:{}", final_entry.id))
+                .await
+                .unwrap()
+                .is_none(),
+            "terminal Merged state must clean up land_controller_heads"
+        );
+        assert!(
+            h.db.setting_value(&format!(
+                "land_skill_verification_binding:{}",
+                final_entry.id
+            ))
+            .await
+            .unwrap()
+            .is_none(),
+            "terminal Merged state must clean up land_skill_verification_binding"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_refuses_skill_consolidate_merge_when_provenance_drifts_during_waiting_checks(
+    ) {
+        // Default target profile uses MergeMode::Manual; prove WaitingChecks merge admission
+        // revalidates the persisted skill-consolidate binding even in Manual mode.
+        let h = setup_policy_harness().await;
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-wait-drift";
+        let (head, tree, patch_id) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base),
+            &[("AGENTS.md", "# WaitingChecks drift\n", None)],
+            &[],
+            "feat: skills waiting checks drift",
+        );
+        let run_id = seed_linked_run(
+            &h,
+            322,
+            branch,
+            &base,
+            &head,
+            &tree,
+            Some(&head),
+            &patch_id,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h.github, 322, branch, &head);
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&322)
+            .unwrap()
+            .checks
+            .pending = 1;
+        queue_pr(&h, 322).await;
+
+        // Tick 1: verifies with skill-consolidate and parks in WaitingChecks while CI is pending.
+        let r1 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r1.land_merged, 0);
+        assert_eq!(r1.land_dequeued, 0);
+        assert_eq!(
+            land_entry(&h, 322).await.state,
+            LandQueueState::WaitingChecks
+        );
+        assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 0);
+
+        // While waiting for checks, cancel the linked run and finish CI green.
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run_id.clone(),
+            stage: Some("cancelled".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&322)
+            .unwrap()
+            .checks
+            .pending = 0;
+
+        // Tick 2: merge admission must detect the drifted binding and refuse before calling merge_pr.
+        let r2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.land_merged, 0,
+            "drifted waiting skill PR must never merge"
+        );
+        assert_eq!(r2.land_dequeued, 1, "drifted waiting skill PR must dequeue");
+        assert_eq!(
+            h.github.merge_attempts.load(Ordering::SeqCst),
+            0,
+            "merge_pr must never be invoked when skill provenance drifted during WaitingChecks"
+        );
+        let entry2 = land_entry(&h, 322).await;
+        assert_eq!(entry2.state, LandQueueState::Dequeued);
+        assert!(
+            entry2.reason.contains("POLICY_REFUSAL"),
+            "expected POLICY_REFUSAL on WaitingChecks drift, got: {}",
+            entry2.reason
+        );
+        assert!(
+            h.db.setting_value(&format!("land_skill_verification_binding:{}", entry2.id))
+                .await
+                .unwrap()
+                .is_none(),
+            "terminal Dequeued state must clean up land_skill_verification_binding"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_requeues_waiting_skill_consolidate_when_base_moves_before_merge() {
+        let h = setup_policy_harness().await;
+        let base0 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-wait-base-drift";
+        let (head, tree, patch_id) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base0),
+            &[("AGENTS.md", "# Waiting base drift\n", None)],
+            &[],
+            "feat: skills waiting base drift",
+        );
+        seed_linked_run(
+            &h,
+            323,
+            branch,
+            &base0,
+            &head,
+            &tree,
+            Some(&head),
+            &patch_id,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h.github, 323, branch, &head);
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&323)
+            .unwrap()
+            .checks
+            .pending = 1;
+        queue_pr(&h, 323).await;
+
+        // Tick 1: verifies on base0 and waits for pending checks.
+        let r1 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r1.land_merged, 0);
+        assert_eq!(
+            land_entry(&h, 323).await.state,
+            LandQueueState::WaitingChecks
+        );
+
+        // While waiting, target `main` advances and CI turns green.
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "WAIT_BASE_MOVED.md",
+            "moved while waiting\n",
+            "docs: move main while waiting",
+        );
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&323)
+            .unwrap()
+            .checks
+            .pending = 0;
+
+        // Tick 2: Forge admission must detect base drift vs persisted `binding.base_sha`,
+        // refuse to merge stale verification, and return the entry to `Queued`.
+        let r2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r2.land_merged, 0, "stale base must never merge");
+        assert_eq!(r2.land_dequeued, 0);
+        assert_eq!(
+            h.github.merge_attempts.load(Ordering::SeqCst),
+            0,
+            "merge_pr must not be called when target base moved while waiting"
+        );
+        let entry_requeued = land_entry(&h, 323).await;
+        assert_eq!(entry_requeued.state, LandQueueState::Queued);
+        assert!(
+            h.db.setting_value(&format!(
+                "land_skill_verification_binding:{}",
+                entry_requeued.id
+            ))
+            .await
+            .unwrap()
+            .is_none(),
+            "old verification binding must be cleared after transitioning back to Queued"
+        );
+
+        // Tick 3: rebases onto moved main, re-verifies fresh with skill-consolidate, and merges.
+        h.verifier.task_kinds.lock().unwrap().clear();
+        let r3 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r3.land_merged, 1);
+        assert_eq!(land_entry(&h, 323).await.state, LandQueueState::Merged);
+        assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 1);
+        let kinds3 = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds3.is_empty()
+                && kinds3
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK))
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_propagates_skill_consolidate_on_fast_forward_rebase_and_merge() {
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::enforcing_integrity_policy(),
+            None,
+            1,
+            1,
+            0,
+            |config| {
+                let path = config.projects_file.as_ref().unwrap();
+                let mut text = std::fs::read_to_string(path).unwrap();
+                text.push_str("land = 'fast-forward'\n");
+                std::fs::write(path, text).unwrap();
+                std::fs::create_dir_all(&config.state).unwrap();
+                let key = config.state.join("ff-sign-key");
+                assert!(Command::new("ssh-keygen")
+                    .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                    .arg(&key)
+                    .status()
+                    .unwrap()
+                    .success());
+                config.signing_key = Some(key);
+            },
+        )
+        .await;
+        let base0 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-ff";
+        let (source_head, source_tree, source_patch) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base0),
+            &[("AGENTS.md", "# Fast-forward skill guidance\n", None)],
+            &[],
+            "feat: skills fast-forward",
+        );
+        seed_linked_run(
+            &h,
+            324,
+            branch,
+            &base0,
+            &source_head,
+            &source_tree,
+            Some(&source_head),
+            &source_patch,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        // Move main so fast_forward::prepare builds a NEW candidate commit (`head != source_head`).
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "FF_MAIN.md",
+            "ff base moved\n",
+            "docs: move main for ff",
+        );
+        register_open_pr(&h.github, 324, branch, &source_head);
+        queue_pr(&h, 324).await;
+
+        // Tick 1: fast_forward::prepare verifies the rebased candidate with skill-consolidate,
+        // publishes the new candidate SHA to the PR branch, and enters WaitingChecks.
+        let r1 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r1.land_merged, 0);
+        let entry1 = land_entry(&h, 324).await;
+        assert_eq!(
+            r1.land_dequeued, 0,
+            "fast-forward tick 1 unexpectedly dequeued: {}",
+            entry1.reason
+        );
+        assert_eq!(entry1.state, LandQueueState::WaitingChecks);
+        let published_ff_head = entry1
+            .rebased_head
+            .clone()
+            .expect("fast-forward prepare must persist published candidate head");
+        assert_ne!(
+            published_ff_head, source_head,
+            "fast-forward candidate must differ from pre-rebase source head"
+        );
+        let kinds1 = h.verifier.task_kinds.lock().unwrap().clone();
+        assert!(
+            !kinds1.is_empty()
+                && kinds1
+                    .iter()
+                    .all(|k| k.as_deref() == Some(order_up_core::lessons::SKILL_CONSOLIDATE_TASK)),
+            "fast-forward verification must propagate skill-consolidate: {kinds1:?}"
+        );
+
+        // Tick 2: WaitingChecks admission must accept the published verified candidate SHA
+        // (even though `published_ff_head != source_head` and `run.published_head` is still
+        // `source_head`), fast-forward `main` to `published_ff_head`, and clean up settings.
+        let r2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.land_merged, 1,
+            "fast-forward admission must land verified skill PR"
+        );
+        assert_eq!(r2.land_dequeued, 0);
+        let entry2 = land_entry(&h, 324).await;
+        assert_eq!(entry2.state, LandQueueState::Merged);
+        assert_eq!(
+            git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+            published_ff_head,
+            "main must fast-forward to exact verified candidate SHA"
+        );
+        assert!(
+            h.db.setting_value(&format!("land_skill_verification_binding:{}", entry2.id))
+                .await
+                .unwrap()
+                .is_none(),
+            "terminal fast-forward merge must clean up land_skill_verification_binding"
+        );
+        assert!(
+            h.db.setting_value(&format!("land_controller_heads:{}", entry2.id))
+                .await
+                .unwrap()
+                .is_none(),
+            "terminal fast-forward merge must clean up land_controller_heads"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_exhausts_repeated_waiting_skill_consolidate_base_drift_at_limit() {
+        let h = setup_policy_harness().await;
+        let base0 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-drift-exhaust";
+        let (head, tree, patch_id) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base0),
+            &[("AGENTS.md", "# Bounded drift exhaustion\n", None)],
+            &[],
+            "feat: skills bounded drift",
+        );
+        seed_linked_run(
+            &h,
+            325,
+            branch,
+            &base0,
+            &head,
+            &tree,
+            Some(&head),
+            &patch_id,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h.github, 325, branch, &head);
+        queue_pr(&h, 325).await;
+
+        // Repeat admission-time base drift `MAX_BASE_ADVANCES + 1` (6) times:
+        // first 5 must requeue via bounded recovery accounting; the 6th must exhaust and dequeue.
+        for cycle in 1..=6u32 {
+            h.github
+                .landing_prs
+                .lock()
+                .unwrap()
+                .get_mut(&325)
+                .unwrap()
+                .checks
+                .pending = 1;
+            let r_wait = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(r_wait.land_merged, 0);
+            assert_eq!(r_wait.land_dequeued, 0);
+            assert_eq!(
+                land_entry(&h, 325).await.state,
+                LandQueueState::WaitingChecks,
+                "cycle {cycle}: must park in WaitingChecks"
+            );
+
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                &format!("EXHAUST_DRIFT_{cycle}.md"),
+                &format!("drift {cycle}\n"),
+                &format!("docs: drift {cycle}"),
+            );
+            h.github
+                .landing_prs
+                .lock()
+                .unwrap()
+                .get_mut(&325)
+                .unwrap()
+                .checks
+                .pending = 0;
+
+            let r_adm = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(r_adm.land_merged, 0);
+            assert_eq!(h.github.merge_attempts.load(Ordering::SeqCst), 0);
+            let e = land_entry(&h, 325).await;
+            if cycle <= 5 {
+                assert_eq!(
+                    e.state,
+                    LandQueueState::Queued,
+                    "cycle {cycle}/5 must requeue under MAX_BASE_ADVANCES budget: {}",
+                    e.reason
+                );
+                assert_eq!(r_adm.land_dequeued, 0);
+            } else {
+                assert_eq!(
+                    e.state,
+                    LandQueueState::Dequeued,
+                    "cycle 6 must exhaust MAX_BASE_ADVANCES and dequeue: {}",
+                    e.reason
+                );
+                assert_eq!(r_adm.land_dequeued, 1);
+                assert!(
+                    h.db.setting_value(&format!("land_skill_verification_binding:{}", e.id))
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "exhausted dequeue must clean up land_skill_verification_binding"
+                );
+                assert!(
+                    h.db.setting_value(&format!("land_controller_heads:{}", e.id))
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "exhausted dequeue must clean up land_controller_heads"
+                );
+            }
+        }
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_cleans_transient_state_when_skill_pr_merged_externally() {
+        let h = setup_policy_harness().await;
+        let base0 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let branch = "order-up/skills-external-merge";
+        let (h0, tree0, patch0) = push_multi_file_commit(
+            &h.bare_repo,
+            branch,
+            Some(&base0),
+            &[("AGENTS.md", "# External merge cleanup\n", None)],
+            &[],
+            "feat: skills external merge",
+        );
+        seed_linked_run(
+            &h,
+            326,
+            branch,
+            &base0,
+            &h0,
+            &tree0,
+            Some(&h0),
+            &patch0,
+            &["AGENTS.md"],
+            Some(skill_task_spec("demo")),
+            "pr_open",
+            None,
+            true,
+        )
+        .await;
+        register_open_pr(&h.github, 326, branch, &h0);
+        // Move main + trigger BaseMoved once so `land_controller_heads` is populated and
+        // entry sits in `Queued`, then mark the PR as already merged externally on GitHub.
+        push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "EXT_MAIN.md",
+            "ext main\n",
+            "docs: ext main",
+        );
+        h.github
+            .merge_script
+            .lock()
+            .unwrap()
+            .push_back(Box::new(|| {
+                Some(AdapterError::conflict(
+                    Some(409),
+                    "Base branch was modified. Review and try the merge again.",
+                ))
+            }));
+        queue_pr(&h, 326).await;
+
+        let r1 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r1.land_merged, 0);
+        let e1 = land_entry(&h, 326).await;
+        assert_eq!(e1.state, LandQueueState::Queued);
+        assert!(
+            h.db.setting_value(&format!("land_controller_heads:{}", e1.id))
+                .await
+                .unwrap()
+                .is_some(),
+            "controller head history must be populated after first rebase"
+        );
+
+        // Mark PR as already merged externally on GitHub and tick `advance_entry`.
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&326)
+            .unwrap()
+            .state = PullRequestState::Merged;
+        let r2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r2.land_merged, 1);
+        let e2 = land_entry(&h, 326).await;
+        assert_eq!(e2.state, LandQueueState::Merged);
+        assert!(
+            h.db.setting_value(&format!("land_controller_heads:{}", e2.id))
+                .await
+                .unwrap()
+                .is_none(),
+            "externally merged PR must clean up land_controller_heads"
+        );
+        assert!(
+            h.db.setting_value(&format!("land_skill_verification_binding:{}", e2.id))
+                .await
+                .unwrap()
+                .is_none(),
+            "externally merged PR must clean up land_skill_verification_binding"
+        );
         close_writer(h.writer).await;
     }
 }

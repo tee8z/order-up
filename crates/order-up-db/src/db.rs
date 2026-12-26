@@ -1311,15 +1311,22 @@ impl OrderUpReadDb {
         self.store.runs_for_issue(&mut conn, issue_id).await
     }
 
-    /// Return the newest run ID linked to `pr_url`, if any.
-    pub async fn latest_run_id_for_pr_url(&self, pr_url: &str) -> Result<Option<String>> {
+    /// Return all runs linked to the canonical GitHub PR `(repository, pr_number)`,
+    /// ordered newest-first (`created DESC, rowid DESC`).
+    pub async fn runs_for_canonical_pr(
+        &self,
+        repository: &str,
+        pr_number: u64,
+    ) -> Result<Vec<RunRow>> {
         let mut conn = self
             .db
             .readers()
             .acquire()
             .await
             .map_err(|e| OrderUpError::Database(e.to_string()))?;
-        self.store.latest_run_id_for_pr_url(&mut conn, pr_url).await
+        self.store
+            .runs_for_canonical_pr(&mut conn, repository, pr_number)
+            .await
     }
 
     /// Delivery ledger for a set of issue refs (`delivery_times.py::read_ledger`).
@@ -2093,6 +2100,26 @@ mod active_runs_tests {
                 "2026-01-03T00:00:00Z",
                 Some("https://github.com/example/repo/pull/8"),
             ),
+            // Mixed-case repository + trailing slash for the same canonical PR #7,
+            // plus distinct PR #70 and distinct repository PR #7 that must be excluded.
+            (
+                "run-variant-case",
+                43i64,
+                "2026-01-04T00:00:00Z",
+                Some("https://github.com/EXAMPLE/Repo/pull/7/"),
+            ),
+            (
+                "run-other-num",
+                44i64,
+                "2026-01-05T00:00:00Z",
+                Some("https://github.com/example/repo/pull/70"),
+            ),
+            (
+                "run-other-repo",
+                45i64,
+                "2026-01-05T00:00:00Z",
+                Some("https://github.com/other/repo/pull/7"),
+            ),
         ];
         for (id, issue_id, created, pr_url) in seed {
             sqlx::query(
@@ -2132,19 +2159,28 @@ mod active_runs_tests {
         );
         assert!(rdb.runs_for_issue(999).await.unwrap().is_empty());
 
+        let canonical_ids: Vec<String> = rdb
+            .runs_for_canonical_pr("Example/Repo", 7)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
         assert_eq!(
-            rdb.latest_run_id_for_pr_url("https://github.com/example/repo/pull/7")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("run-new-tie")
+            canonical_ids,
+            vec![
+                "run-variant-case",
+                "run-new-tie",
+                "run-new",
+                "run-old",
+                "run-oldest-inserted-last"
+            ]
         );
-        assert_eq!(
-            rdb.latest_run_id_for_pr_url("https://github.com/example/repo/pull/999")
-                .await
-                .unwrap(),
-            None
-        );
+        assert!(rdb
+            .runs_for_canonical_pr("example/repo", 999)
+            .await
+            .unwrap()
+            .is_empty());
 
         // Verify SQLite uses the dedicated lookup indexes in reverse order without
         // scanning `runs` or materializing a temp B-tree for `ORDER BY`.
@@ -2168,7 +2204,7 @@ mod active_runs_tests {
         );
 
         let pr_details: Vec<String> = sqlx::query(
-            "EXPLAIN QUERY PLAN SELECT id FROM runs WHERE pr_url = ? AND pr_url IS NOT NULL ORDER BY created DESC, rowid DESC LIMIT 1",
+            "EXPLAIN QUERY PLAN SELECT * FROM runs WHERE lower(rtrim(pr_url, '/')) = ? AND pr_url IS NOT NULL ORDER BY created DESC, rowid DESC",
         )
         .bind("https://github.com/example/repo/pull/7")
         .fetch_all(rdb.readers())
@@ -2179,10 +2215,10 @@ mod active_runs_tests {
         .collect();
         let pr_joined = pr_details.join(" | ");
         assert!(
-            pr_joined.contains("idx_runs_pr_url_created")
+            pr_joined.contains("idx_runs_canonical_pr_url_created")
                 && !pr_joined.contains("SCAN runs")
                 && !pr_joined.contains("TEMP B-TREE"),
-            "unexpected query plan for latest_run_id_for_pr_url: {pr_joined}"
+            "unexpected query plan for runs_for_canonical_pr: {pr_joined}"
         );
         rdb.close().await;
     }
