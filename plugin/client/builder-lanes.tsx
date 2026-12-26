@@ -1,4 +1,5 @@
 import { attemptLabel, retryAllowed } from "./flow-view";
+import { BrigadeRoleStrip } from "./role-swimlane-view";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
@@ -698,7 +699,7 @@ function CodingCard({
 
       <PhaseTrail phases={unit.phases} c={c} />
 
-      {unit.agents.length > 0 && (
+      {unit.agents.length === 1 ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 2 }}>
           {unit.agents.map((agent) => {
             const provModel = formatProviderModel(agent.provider, agent.model);
@@ -714,7 +715,9 @@ function CodingCard({
             );
           })}
         </View>
-      )}
+      ) : unit.agents.length >= 2 ? (
+        <BrigadeRoleStrip unit={unit} openAgent={openAgent} c={c} />
+      ) : null}
     </View>
   );
 }

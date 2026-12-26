@@ -41,6 +41,7 @@ import {
 } from "./pass-ui";
 import {DEFAULT_ORDER_UP_TAB, formatObservedTime, parseOrderUpTab, visibleOrderUpTabs, type OrderUpTab} from "./plugin-views";
 import {ProvidersView} from "./providers-view";
+import {AttemptSwimlane} from "./role-swimlane-view";
 import {useBuilderLive} from "./use-builder-live";
 import {useHostInfo} from "./use-host-info";
 
@@ -90,12 +91,7 @@ function AttemptCard({attempt, c, openAgent}:{attempt:Attempt;
         {runStageLabel(attempt.outcome)}{spent ? " · " + spent : ""}{attempt.current ? " · latest" : ""}</Text>
     </View>
     {!!attempt.summary && <Text selectable style={{color:c.foregroundMuted, marginTop:4}}>{attempt.summary}</Text>}
-    {attempt.steps.map((step, index) => <View key={step.stage + index}
-        style={{flexDirection:"row", flexWrap:"wrap", marginTop:4}}>
-      <Text style={{color:c.foregroundMuted, fontSize:12, minWidth:112, marginRight:10, fontVariant:["tabular-nums"]}}>
-        {step.at ?? "not recorded"}</Text>
-      <Text style={{color:c.foreground, fontSize:12, flexShrink:1}}>{runStageLabel(step.stage)}</Text>
-    </View>)}
+    <AttemptSwimlane attempt={attempt} c={c}/>
     {!!attempt.pr && <Text selectable style={{color:c.accent, marginTop:6}}>{attempt.pr}</Text>}
     {openAgent && attempt.agentIds.map((id, index) => <ActionButton key={id}
       label={attempt.agentIds.length === 1 ? "Open thread" : "Open thread " + (index + 1)}
