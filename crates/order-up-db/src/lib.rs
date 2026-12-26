@@ -17,6 +17,7 @@ pub mod autonomy;
 pub mod builder;
 pub mod buzz_builds;
 pub mod buzz_intents;
+pub mod coder_friction;
 pub mod coder_history;
 pub mod coder_shadow;
 pub mod controller_events;
@@ -46,6 +47,10 @@ pub mod trace;
 pub mod write_db;
 pub mod write_store;
 
+pub use coder_friction::{
+    friction_fingerprint, summarize_clusters, CoderFrictionRow, FrictionClusterSummary,
+    RecordCoderFrictionRequest,
+};
 pub use controller_store::{
     verifier_identity, AbandonPublicationRequest, AbandonedPublicationRow,
     BrowserReviewCheckRequest, BrowserReviewReplyRequest, ClaimPublicationRequest,

@@ -72,6 +72,7 @@ Advisor consultations enforce a separate `{summary, guidance, risks, recommended
 The coding agent communicates two structured signals back to the controller without needing a separate chat protocol:
 
 - **Assumption disclosures (`order-up-assumptions` fenced block)**: parsed only from the assigned coder's final reply and capped in size ([paseo.rs](../crates/order-up-adapters/src/paseo.rs)). Generic JSON blocks in example code or tool output are ignored.
+- **Friction complaints (`order-up-friction` fenced block)**: optional array of up to two bounded repo/tooling complaints (`kind`, `summary`, `repro`, `cost`, optional `path`) parsed from the assigned coder's final reply. Malformed or oversized blocks are ignored and never fail the run; stored complaints are treated as untrusted hypotheses, fingerprinted by `(kind, path)` (or normalized keywords when pathless), and marked corroborated only when reported across at least two independent runs within the recent inspection window (`GET /api/v1/friction`, up to 500 recent complaints).
 - **Owner escalations (`NEEDS_OWNER:`)**: when a coder hits conflicting requirements or missing access, it ends its reply with `NEEDS_OWNER:` plus the decision and options. Order Up halts the attempt before verification and surfaces the question in **Calls**.
 
 Once the owner answers, the resolved decision is attached as structured context on the next attempt and checked via `decisions_honored` during independent review.

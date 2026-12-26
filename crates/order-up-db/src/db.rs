@@ -637,6 +637,34 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads recent coder friction complaints and their corroborated clusters inside
+    /// one consistent read-only SQLite snapshot. Clusters are aggregated over up to 500
+    /// recent matching complaints while `complaints` is capped to `limit`.
+    pub async fn coder_friction_report(
+        &self,
+        target_id: Option<&str>,
+        unconsolidated_only: bool,
+        limit: i64,
+    ) -> Result<(
+        Vec<crate::coder_friction::FrictionClusterSummary>,
+        Vec<crate::coder_friction::CoderFrictionRow>,
+    )> {
+        let mut snap = self.acquire_snapshot().await?;
+        let window_rows = crate::coder_friction::list_complaints(
+            snap.conn(),
+            target_id,
+            unconsolidated_only,
+            500,
+        )
+        .await;
+        snap.rollback().await;
+        let mut rows = window_rows?;
+        let clusters = crate::coder_friction::summarize_clusters(&rows);
+        let cap = limit.clamp(1, 500) as usize;
+        rows.truncate(cap);
+        Ok((clusters, rows))
+    }
+
     /// Reads unconsolidated work lessons (ordered explicitness-first in SQL) and
     /// their summary inside one consistent read-only SQLite snapshot and renders
     /// a structured, bounded consolidation brief.

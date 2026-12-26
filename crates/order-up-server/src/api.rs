@@ -2476,6 +2476,52 @@ pub async fn review_checks(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CoderFrictionQuery {
+    pub target: Option<String>,
+    pub unconsolidated: Option<bool>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct CoderFrictionResponse {
+    clusters: Vec<order_up_db::FrictionClusterSummary>,
+    complaints: Vec<order_up_db::CoderFrictionRow>,
+}
+
+/// `GET /api/friction` (and `/api/v1/friction`) — read-only inspection of bounded
+/// `order-up-friction` complaints and corroborated clusters across runs.
+pub async fn coder_friction(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<CoderFrictionQuery>,
+) -> Response {
+    let target = query
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if target.is_some_and(|t| t.len() > 128) {
+        return api_error(
+            &state,
+            OrderUpError::InvalidInput("target query exceeds 128 bytes".to_owned()),
+        );
+    }
+    let unconsolidated = query.unconsolidated.unwrap_or(false);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    match state
+        .db
+        .coder_friction_report(target, unconsolidated, limit)
+        .await
+    {
+        Ok((clusters, complaints)) => json_ok(CoderFrictionResponse {
+            clusters,
+            complaints,
+        }),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ConsolidationBriefQuery {
     pub area: Option<String>,
     pub target: Option<String>,
