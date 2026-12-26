@@ -1380,6 +1380,17 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn prune_expired_coder_friction(
+        &self,
+        target_id: String,
+        retention_days: u32,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        crate::coder_friction::prune_expired_uncorroborated(conn, &target_id, retention_days, now)
+            .await
+            .map_err(OrderWriteError::Domain)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn record_phase_telemetry(
         &self,
         entries: Vec<RecordPhaseTelemetryRequest>,

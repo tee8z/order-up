@@ -147,6 +147,42 @@ pub async fn mark_consolidated(
     Ok(res.rows_affected())
 }
 
+/// Delete unconsolidated, uncorroborated coder friction complaints older than
+/// `retention_days` for `target_id`.
+///
+/// Corroborated clusters (fingerprints with >= 2 distinct unconsolidated `run_id`s for
+/// `target_id`) and already-consolidated rows are preserved. No-ops cleanly on pre-0039 DBs.
+pub async fn prune_expired_uncorroborated(
+    conn: &mut SqliteConnection,
+    target_id: &str,
+    retention_days: u32,
+    now: OffsetDateTime,
+) -> Result<u64> {
+    if !has_table(conn).await? {
+        return Ok(0);
+    }
+    let cutoff = format_utc_seconds(now - time::Duration::days(i64::from(retention_days.max(1))));
+    let res = sqlx::query(
+        "DELETE FROM coder_friction_complaints
+         WHERE target_id = ?1
+           AND consolidated_at IS NULL
+           AND created_at < ?2
+           AND fingerprint NOT IN (
+               SELECT fingerprint
+               FROM coder_friction_complaints
+               WHERE target_id = ?1 AND consolidated_at IS NULL
+               GROUP BY fingerprint
+               HAVING COUNT(DISTINCT run_id) >= 2
+           )",
+    )
+    .bind(target_id)
+    .bind(&cutoff)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected())
+}
+
 /// Insert bounded friction complaints idempotently per `(run_id, attempt, fingerprint)`.
 /// No-ops cleanly on pre-0039 databases.
 pub async fn record_complaints(
@@ -561,5 +597,147 @@ mod tests {
 
         // Re-apply 0039 cleanly.
         crate::migrations::MIGRATOR.run(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prune_expired_uncorroborated_deletes_only_old_single_run_complaints() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("prune-friction.sqlite3");
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        crate::migrations::MIGRATOR.run(&pool).await.unwrap();
+
+        let now = OffsetDateTime::now_utc();
+        let old = now - time::Duration::days(35);
+        let recent = now - time::Duration::days(5);
+        let mut conn = pool.acquire().await.unwrap();
+
+        // 1. Old uncorroborated single-run complaint -> SHOULD BE PRUNED.
+        record_complaints(
+            &mut conn,
+            &[RecordCoderFrictionRequest {
+                run_id: "r-old-single".into(),
+                attempt: 1,
+                target_id: "demo".into(),
+                area: None,
+                kind: "stale_docs".into(),
+                summary: "old single-run doc typo".into(),
+                repro: "read README".into(),
+                cost: "1m".into(),
+                path: Some("docs/old.md".into()),
+                run_outcome: Some("review".into()),
+                had_tool_errors: false,
+            }],
+            old,
+        )
+        .await
+        .unwrap();
+
+        // 2. Recent uncorroborated single-run complaint -> MUST SURVIVE.
+        record_complaints(
+            &mut conn,
+            &[RecordCoderFrictionRequest {
+                run_id: "r-recent-single".into(),
+                attempt: 1,
+                target_id: "demo".into(),
+                area: None,
+                kind: "stale_docs".into(),
+                summary: "recent doc typo".into(),
+                repro: "read README".into(),
+                cost: "1m".into(),
+                path: Some("docs/recent.md".into()),
+                run_outcome: Some("review".into()),
+                had_tool_errors: false,
+            }],
+            recent,
+        )
+        .await
+        .unwrap();
+
+        // 3. Corroborated cluster with one old row + one recent row -> BOTH MUST SURVIVE.
+        record_complaints(
+            &mut conn,
+            &[RecordCoderFrictionRequest {
+                run_id: "r-corr-1".into(),
+                attempt: 1,
+                target_id: "demo".into(),
+                area: None,
+                kind: "broken_script".into(),
+                summary: "setup script fails".into(),
+                repro: "./scripts/dev.sh".into(),
+                cost: "3m".into(),
+                path: Some("scripts/dev.sh".into()),
+                run_outcome: Some("review".into()),
+                had_tool_errors: true,
+            }],
+            old,
+        )
+        .await
+        .unwrap();
+        record_complaints(
+            &mut conn,
+            &[RecordCoderFrictionRequest {
+                run_id: "r-corr-2".into(),
+                attempt: 1,
+                target_id: "demo".into(),
+                area: None,
+                kind: "broken_script".into(),
+                summary: "dev script exits nonzero".into(),
+                repro: "./scripts/dev.sh".into(),
+                cost: "2m".into(),
+                path: Some("scripts/dev.sh".into()),
+                run_outcome: Some("review".into()),
+                had_tool_errors: false,
+            }],
+            recent,
+        )
+        .await
+        .unwrap();
+
+        // 4. Old consolidated complaint -> MUST SURVIVE (audit history).
+        record_complaints(
+            &mut conn,
+            &[RecordCoderFrictionRequest {
+                run_id: "r-old-cons".into(),
+                attempt: 1,
+                target_id: "demo".into(),
+                area: None,
+                kind: "flaky_test".into(),
+                summary: "consolidated flake".into(),
+                repro: "cargo test".into(),
+                cost: "2m".into(),
+                path: Some("tests/cons.rs".into()),
+                run_outcome: Some("review".into()),
+                had_tool_errors: false,
+            }],
+            old,
+        )
+        .await
+        .unwrap();
+        let cons_fp =
+            friction_fingerprint("flaky_test", Some("tests/cons.rs"), "consolidated flake");
+        mark_consolidated(&mut conn, "demo", &cons_fp, "run:r-fix", old)
+            .await
+            .unwrap();
+
+        let pruned = prune_expired_uncorroborated(&mut conn, "demo", 30, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            pruned, 1,
+            "only the old uncorroborated row should be pruned"
+        );
+
+        let remaining = list_complaints(&mut conn, Some("demo"), false, 50)
+            .await
+            .unwrap();
+        let remaining_runs: BTreeSet<&str> = remaining.iter().map(|r| r.run_id.as_str()).collect();
+        assert!(!remaining_runs.contains("r-old-single"));
+        assert!(remaining_runs.contains("r-recent-single"));
+        assert!(remaining_runs.contains("r-corr-1"));
+        assert!(remaining_runs.contains("r-corr-2"));
+        assert!(remaining_runs.contains("r-old-cons"));
     }
 }

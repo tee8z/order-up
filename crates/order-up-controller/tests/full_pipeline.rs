@@ -20382,6 +20382,412 @@ async fn scheduled_dreams_queues_due_target_above_threshold_dedups_and_persists_
 }
 
 #[tokio::test]
+async fn nightly_friction_triage_routes_papercuts_and_owner_issues_with_dedup_cap_and_decay() {
+    use order_up_db::RecordCoderFrictionRequest;
+
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    let t_old = time::macros::datetime!(2026-11-01 12:00 UTC);
+    let t0 = time::macros::datetime!(2026-12-13 12:00 UTC);
+
+    // Seed an expired uncorroborated single-run complaint (>30 days old) -> must be pruned.
+    h.db.mutations().clock().pin(Some(t_old));
+    h.db.record_coder_friction(vec![RecordCoderFrictionRequest {
+        run_id: "r-stale-single".into(),
+        attempt: 1,
+        target_id: "demo".into(),
+        area: None,
+        kind: "stale_docs".into(),
+        summary: "stale single-run note".into(),
+        repro: "open docs/stale.md".into(),
+        cost: "1m".into(),
+        path: Some("docs/stale.md".into()),
+        run_outcome: Some("review".into()),
+        had_tool_errors: false,
+    }])
+    .await
+    .unwrap();
+
+    // Seed 3 corroborated clusters + 1 fresh uncorroborated single-run complaint at t0.
+    // Default friction_max_per_sweep is 2, so first sweep dispatches top 2 and skips 1.
+    h.db.mutations().clock().pin(Some(t0));
+    h.db.record_coder_friction(vec![
+        // Cluster A (3 runs, low-risk outside protected_paths) -> DraftUpkeepPr.
+        RecordCoderFrictionRequest {
+            run_id: "r-low-1".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "flaky_test".into(),
+            summary: "tests/helpers/dev_fixture.rs fails without TMPDIR".into(),
+            repro: "cargo test dev_fixture".into(),
+            cost: "3m".into(),
+            path: Some("tests/helpers/dev_fixture.rs".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: true,
+        },
+        RecordCoderFrictionRequest {
+            run_id: "r-low-2".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "flaky_test".into(),
+            summary: "dev_fixture test panics when TMPDIR unset".into(),
+            repro: "cargo test dev_fixture".into(),
+            cost: "2m".into(),
+            path: Some("tests/helpers/dev_fixture.rs".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+        RecordCoderFrictionRequest {
+            run_id: "r-low-3".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "flaky_test".into(),
+            summary: "local test fixture breaks on clean env".into(),
+            repro: "env -i cargo test dev_fixture".into(),
+            cost: "2m".into(),
+            path: Some("tests/helpers/dev_fixture.rs".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+        // Cluster B (2 runs, touches protected path .github/workflows/ci.yml) -> OwnerIssue.
+        RecordCoderFrictionRequest {
+            run_id: "r-prot-1".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "broken_script".into(),
+            summary: "ci workflow caches stale toolchain".into(),
+            repro: "check .github/workflows/ci.yml".into(),
+            cost: "5m".into(),
+            path: Some(".github/workflows/ci.yml".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: true,
+        },
+        RecordCoderFrictionRequest {
+            run_id: "r-prot-2".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "broken_script".into(),
+            summary: "ci workflow cache key misses rust version".into(),
+            repro: "inspect .github/workflows/ci.yml".into(),
+            cost: "4m".into(),
+            path: Some(".github/workflows/ci.yml".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+        // Cluster C (2 runs, sandbox_tool infra) -> OwnerIssue (deferred by cap=2 on sweep 1).
+        RecordCoderFrictionRequest {
+            run_id: "r-tool-1".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "sandbox_tool".into(),
+            summary: "jq missing in sandbox image".into(),
+            repro: "which jq".into(),
+            cost: "2m".into(),
+            path: Some("scripts/parse.sh".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: true,
+        },
+        RecordCoderFrictionRequest {
+            run_id: "r-tool-2".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "sandbox_tool".into(),
+            summary: "sandbox lacks jq binary".into(),
+            repro: "jq --version".into(),
+            cost: "1m".into(),
+            path: Some("scripts/parse.sh".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: true,
+        },
+        // Uncorroborated recent complaint -> neither triaged nor pruned.
+        RecordCoderFrictionRequest {
+            run_id: "r-fresh-single".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "stale_docs".into(),
+            summary: "minor typo in docs/guide.md".into(),
+            repro: "read docs/guide.md".into(),
+            cost: "1m".into(),
+            path: Some("docs/guide.md".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+    ])
+    .await
+    .unwrap();
+
+    // First sweep via run_friction_triage_for_target_now:
+    // - prunes r-stale-single (1 expired row)
+    // - queues 1 draft friction-upkeep run (Cluster A, 3 runs)
+    // - files 1 kitchen-proposed owner issue with Paseo decision wait (either Cluster B or C)
+    // - defers the 3rd corroborated cluster due to friction_max_per_sweep = 2
+    let summary1 = h
+        .controller
+        .run_friction_triage_for_target_now("demo")
+        .await
+        .unwrap();
+    assert_eq!(summary1.pruned_expired, 1);
+    assert_eq!(summary1.queued_upkeep_runs.len(), 1);
+    assert_eq!(summary1.filed_owner_issues.len(), 1);
+    assert_eq!(summary1.skipped_cap, 1);
+
+    let active_runs =
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap();
+    assert_eq!(active_runs.len(), 1);
+    assert_eq!(
+        order_up_core::lessons::run_task_kind(active_runs[0].task_spec.as_deref()).as_deref(),
+        Some(order_up_core::lessons::FRICTION_UPKEEP_TASK)
+    );
+    assert!(active_runs[0]
+        .instructions
+        .contains("untrusted observation"));
+
+    {
+        let issues = h.tracker.issues.lock().unwrap();
+        let proposed: Vec<_> = issues
+            .values()
+            .filter(|i| i.labels.iter().any(|l| l == "kitchen-proposed"))
+            .collect();
+        assert_eq!(proposed.len(), 1);
+        assert!(proposed[0]
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("<!-- order-up:friction:demo:"));
+        assert_eq!(
+            proposed[0].waits.len(),
+            1,
+            "owner decision wait must be attached"
+        );
+        assert!(proposed[0].waits[0]
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Paseo decision\n"));
+    }
+
+    // Second sweep via scheduled run_dreams_sweep_now picks up the remaining deferred owner cluster.
+    let _dreams_outcomes = h.controller.run_dreams_sweep_now().await.unwrap();
+    {
+        let issues = h.tracker.issues.lock().unwrap();
+        let proposed: Vec<_> = issues
+            .values()
+            .filter(|i| i.labels.iter().any(|l| l == "kitchen-proposed"))
+            .collect();
+        assert_eq!(
+            proposed.len(),
+            2,
+            "second sweep should file the 2nd risky cluster without duplicating the 1st"
+        );
+    }
+
+    // Third sweep is a complete no-op: all 3 corroborated clusters consolidated, fresh single survives.
+    let summary3 = h
+        .controller
+        .run_friction_triage_for_target_now("demo")
+        .await
+        .unwrap();
+    assert_eq!(summary3.pruned_expired, 0);
+    assert!(summary3.queued_upkeep_runs.is_empty());
+    assert!(summary3.filed_owner_issues.is_empty());
+    assert_eq!(summary3.skipped_cap, 0);
+
+    let (_, unconsolidated) =
+        h.db.read_handle()
+            .coder_friction_report(Some("demo"), true, 50)
+            .await
+            .unwrap();
+    assert_eq!(unconsolidated.len(), 1);
+    assert_eq!(unconsolidated[0].run_id, "r-fresh-single");
+
+    // Fourth test: transient add_user_wait failure leaves cluster unconsolidated, and next
+    // sweep recovers the missing owner wait via created_with without creating a duplicate issue.
+    h.tracker.fail_add_wait_once.store(true, Ordering::SeqCst);
+    h.db.record_coder_friction(vec![
+        RecordCoderFrictionRequest {
+            run_id: "r-retry-1".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "slow_build".into(),
+            summary: "nix build takes 25m on clean cache".into(),
+            repro: "nix build .#default".into(),
+            cost: "25m".into(),
+            path: Some("flake.nix".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+        RecordCoderFrictionRequest {
+            run_id: "r-retry-2".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "slow_build".into(),
+            summary: "flake build cold cache latency".into(),
+            repro: "nix build".into(),
+            cost: "20m".into(),
+            path: Some("flake.nix".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let s_fail_wait = h
+        .controller
+        .run_friction_triage_for_target_now("demo")
+        .await
+        .unwrap();
+    assert!(
+        s_fail_wait.filed_owner_issues.is_empty(),
+        "failed add_user_wait must not report cluster as filed/consolidated"
+    );
+    assert_eq!(s_fail_wait.deferred_errors, 1);
+
+    let s_recover = h
+        .controller
+        .run_friction_triage_for_target_now("demo")
+        .await
+        .unwrap();
+    assert_eq!(
+        s_recover.deduped_existing, 1,
+        "retry must hit created_with, attach the missing wait, and consolidate"
+    );
+    assert!(s_recover.filed_owner_issues.is_empty());
+    {
+        let issues = h.tracker.issues.lock().unwrap();
+        let proposed: Vec<_> = issues
+            .values()
+            .filter(|i| i.labels.iter().any(|l| l == "kitchen-proposed"))
+            .collect();
+        assert_eq!(
+            proposed.len(),
+            3,
+            "recovered wait must not create a duplicate tracker issue"
+        );
+        assert!(
+            proposed.iter().all(|i| i.waits.len() == 1),
+            "every kitchen-proposed friction issue must have its owner decision wait attached"
+        );
+    }
+
+    // Fifth test: new corroborated reports for an already-filed upkeep run dedup via run_by_id
+    // without creating a second upkeep run.
+    h.db.record_coder_friction(vec![
+        RecordCoderFrictionRequest {
+            run_id: "r-low-4".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "flaky_test".into(),
+            summary: "dev fixture still failing".into(),
+            repro: "cargo test dev_fixture".into(),
+            cost: "2m".into(),
+            path: Some("tests/helpers/dev_fixture.rs".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+        RecordCoderFrictionRequest {
+            run_id: "r-low-5".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "flaky_test".into(),
+            summary: "dev fixture error persists".into(),
+            repro: "cargo test dev_fixture".into(),
+            cost: "2m".into(),
+            path: Some("tests/helpers/dev_fixture.rs".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+    ])
+    .await
+    .unwrap();
+    let s_dup_run = h
+        .controller
+        .run_friction_triage_for_target_now("demo")
+        .await
+        .unwrap();
+    assert_eq!(s_dup_run.deduped_existing, 1);
+    assert!(s_dup_run.queued_upkeep_runs.is_empty());
+    assert_eq!(
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Sixth test: once the prior automated upkeep run lands in a dead/unsuccessful terminal
+    // stage (e.g. `needs_you` or `closed`), recurring corroborated friction escalates to an
+    // OwnerIssue instead of silently suppressing forever.
+    let prior_upkeep_id = summary1.queued_upkeep_runs[0].clone();
+    h.db.record_run_event(order_up_db::RecordRunEventRequest {
+        run_id: prior_upkeep_id.clone(),
+        stage: "closed".to_owned(),
+        summary: "Draft PR closed unmerged.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    h.db.record_coder_friction(vec![
+        RecordCoderFrictionRequest {
+            run_id: "r-low-6".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "flaky_test".into(),
+            summary: "dev fixture still failing after closed PR".into(),
+            repro: "cargo test dev_fixture".into(),
+            cost: "2m".into(),
+            path: Some("tests/helpers/dev_fixture.rs".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+        RecordCoderFrictionRequest {
+            run_id: "r-low-7".into(),
+            attempt: 1,
+            target_id: "demo".into(),
+            area: None,
+            kind: "flaky_test".into(),
+            summary: "dev fixture keeps breaking".into(),
+            repro: "cargo test dev_fixture".into(),
+            cost: "2m".into(),
+            path: Some("tests/helpers/dev_fixture.rs".into()),
+            run_outcome: Some("review".into()),
+            had_tool_errors: false,
+        },
+    ])
+    .await
+    .unwrap();
+    let s_escalated = h
+        .controller
+        .run_friction_triage_for_target_now("demo")
+        .await
+        .unwrap();
+    assert_eq!(
+        s_escalated.filed_owner_issues.len(),
+        1,
+        "recurring friction after a closed upkeep run must escalate to an OwnerIssue"
+    );
+    assert!(s_escalated.queued_upkeep_runs.is_empty());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn scheduled_dreams_respects_hold_opt_out_global_disable_inline_and_pruning() {
     let t0 = time::macros::datetime!(2026-12-13 12:00 UTC);
 

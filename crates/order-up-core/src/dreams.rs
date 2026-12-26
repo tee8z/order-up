@@ -36,6 +36,22 @@ pub const MAX_DREAMS_OUTCOME_CHARS: usize = 128;
 /// check errors: 5m -> 15m -> 1h (further capped by the target's `interval_secs`).
 pub const DREAMS_ERROR_BACKOFF_SECS: &[i64] = &[300, 900, 3_600];
 
+/// Default setting for nightly coder friction triage during scheduled dreams sweeps.
+pub const DEFAULT_FRICTION_TRIAGE_ENABLED: bool = true;
+
+/// Default maximum corroborated friction clusters triaged (upkeep PR or owner issue)
+/// per target per nightly dreams sweep.
+pub const DEFAULT_FRICTION_MAX_PER_SWEEP: u32 = 2;
+
+/// Upper bound accepted for `friction_max_per_sweep`.
+pub const MAX_FRICTION_MAX_PER_SWEEP: u32 = 10;
+
+/// Default retention window (days) before uncorroborated coder friction complaints expire.
+pub const DEFAULT_FRICTION_RETENTION_DAYS: u32 = 30;
+
+/// Upper bound accepted for `friction_retention_days`.
+pub const MAX_FRICTION_RETENTION_DAYS: u32 = 365;
+
 const fn default_dreams_enabled() -> bool {
     true
 }
@@ -52,16 +68,30 @@ const fn default_dreams_lesson_limit() -> i64 {
     DEFAULT_DREAMS_LESSON_LIMIT
 }
 
+const fn default_friction_triage_enabled() -> bool {
+    DEFAULT_FRICTION_TRIAGE_ENABLED
+}
+
+const fn default_friction_max_per_sweep() -> u32 {
+    DEFAULT_FRICTION_MAX_PER_SWEEP
+}
+
+const fn default_friction_retention_days() -> u32 {
+    DEFAULT_FRICTION_RETENTION_DAYS
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
-/// Per-target scheduled dreams (`skill-consolidate`) configuration in `projects.toml`.
+/// Per-target scheduled dreams (`skill-consolidate` + nightly friction triage) configuration
+/// in `projects.toml`.
 ///
 /// Enabled by default on every enrolled target (24h cadence, minimum 3 unconsolidated
-/// lessons, up to 100 lessons per consolidation brief). Opt out per target with
-/// `[targets.<id>.dreams] enabled = false` or globally via controller config
-/// `dreams_scheduler_enabled = false`.
+/// lessons, up to 100 lessons per consolidation brief, plus nightly coder friction triage
+/// capped at 2 corroborated clusters per sweep with 30-day uncorroborated decay). Opt out
+/// per target with `[targets.<id>.dreams] enabled = false` (or `friction_triage = false`)
+/// or globally via controller config `dreams_scheduler_enabled = false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetDreamsConfig {
@@ -73,6 +103,12 @@ pub struct TargetDreamsConfig {
     pub min_unconsolidated_lessons: u64,
     #[serde(default = "default_dreams_lesson_limit")]
     pub limit: i64,
+    #[serde(default = "default_friction_triage_enabled")]
+    pub friction_triage: bool,
+    #[serde(default = "default_friction_max_per_sweep")]
+    pub friction_max_per_sweep: u32,
+    #[serde(default = "default_friction_retention_days")]
+    pub friction_retention_days: u32,
 }
 
 impl Default for TargetDreamsConfig {
@@ -82,6 +118,9 @@ impl Default for TargetDreamsConfig {
             interval_secs: default_dreams_interval_secs(),
             min_unconsolidated_lessons: default_dreams_min_lessons(),
             limit: default_dreams_lesson_limit(),
+            friction_triage: default_friction_triage_enabled(),
+            friction_max_per_sweep: default_friction_max_per_sweep(),
+            friction_retention_days: default_friction_retention_days(),
         }
     }
 }
@@ -102,6 +141,16 @@ impl TargetDreamsConfig {
         if !(1..=MAX_DREAMS_LESSON_LIMIT).contains(&self.limit) {
             return Err(OrderUpError::Config(format!(
                 "dreams.limit must be between 1 and {MAX_DREAMS_LESSON_LIMIT}"
+            )));
+        }
+        if !(1..=MAX_FRICTION_MAX_PER_SWEEP).contains(&self.friction_max_per_sweep) {
+            return Err(OrderUpError::Config(format!(
+                "dreams.friction_max_per_sweep must be between 1 and {MAX_FRICTION_MAX_PER_SWEEP}"
+            )));
+        }
+        if !(1..=MAX_FRICTION_RETENTION_DAYS).contains(&self.friction_retention_days) {
+            return Err(OrderUpError::Config(format!(
+                "dreams.friction_retention_days must be between 1 and {MAX_FRICTION_RETENTION_DAYS}"
             )));
         }
         Ok(())
@@ -309,6 +358,25 @@ mod tests {
                 ..Default::default()
             };
             ok.validate().unwrap();
+        }
+
+        // friction_max_per_sweep out of 1..=10 is rejected.
+        assert!(cfg.friction_triage);
+        assert_eq!(cfg.friction_max_per_sweep, DEFAULT_FRICTION_MAX_PER_SWEEP);
+        assert_eq!(cfg.friction_retention_days, DEFAULT_FRICTION_RETENTION_DAYS);
+        for bad_cap in [0, MAX_FRICTION_MAX_PER_SWEEP + 1] {
+            let bad = TargetDreamsConfig {
+                friction_max_per_sweep: bad_cap,
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err());
+        }
+        for bad_days in [0, MAX_FRICTION_RETENTION_DAYS + 1] {
+            let bad = TargetDreamsConfig {
+                friction_retention_days: bad_days,
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err());
         }
     }
 

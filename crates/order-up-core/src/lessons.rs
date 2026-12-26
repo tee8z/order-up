@@ -22,6 +22,10 @@ pub const REGRESSION_FIX_TASK: &str = "regression-fix";
 /// Task kind identifier for repo-local verification bootstrapping (`.order-up.toml` + `.agents/skills/`).
 pub const BOOTSTRAP_VERIFICATION_TASK: &str = "bootstrap-verification";
 
+/// Task kind identifier for nightly low-risk coder friction upkeep runs (OUOSS-38).
+/// Always opens a draft PR strictly outside `protected_paths`.
+pub const FRICTION_UPKEEP_TASK: &str = "friction-upkeep";
+
 /// Task kind identifier for read-only independent pull request review runs
 /// (no coding agent, no branch push, and no commit SHA required).
 pub const PR_REVIEW_TASK: &str = "pr-review";
@@ -429,6 +433,25 @@ pub fn skill_consolidate_repeat_rules(task_spec: Option<&str>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Extracts `inputs.fingerprint` from a `friction-upkeep` `runs.task_spec` payload.
+pub fn friction_upkeep_fingerprint(task_spec: Option<&str>) -> Option<String> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(FRICTION_UPKEEP_TASK) {
+        return None;
+    }
+    inputs
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// Extracts `inputs.{workspace, test, report}` from a `regression-fix` `runs.task_spec` payload.
@@ -1504,6 +1527,23 @@ mod tests {
         assert!(skill_consolidate_lesson_ids(Some(&other_spec)).is_empty());
         assert!(skill_consolidate_repeat_rules(Some(&other_spec)).is_empty());
         assert!(regression_fix_inputs(Some(&other_spec)).is_none());
+        assert!(friction_upkeep_fingerprint(Some(&other_spec)).is_none());
+
+        let friction_spec = serde_json::json!({
+            "inputs": {
+                "kind": FRICTION_UPKEEP_TASK,
+                "fingerprint": "deadbeef1234567890abcdef"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            run_task_kind(Some(&friction_spec)).as_deref(),
+            Some(FRICTION_UPKEEP_TASK)
+        );
+        assert_eq!(
+            friction_upkeep_fingerprint(Some(&friction_spec)).as_deref(),
+            Some("deadbeef1234567890abcdef")
+        );
 
         let reg_spec = serde_json::json!({
             "inputs": {

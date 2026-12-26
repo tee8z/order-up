@@ -152,3 +152,23 @@ npx skills add tee8z/agent-skills --skill rust-backend-engineering --skill pr-re
 ```
 
 Omit `--global` to install skills into the repository's `.agents/skills/` directory so your team can review and customize them. Add `--global` to install them once on a builder host.
+
+## Nightly friction triage
+
+During each scheduled dreams sweep, Order Up also triages unconsolidated `order-up-friction` complaints recorded across coding sessions:
+
+1. **Decay:** Uncorroborated single-run complaints older than `friction_retention_days` (default `30`) are pruned automatically while corroborated clusters and consolidated audit history remain intact.
+2. **Corroboration:** Only clusters reported by at least 2 independent runs (`distinct_runs >= 2`) are eligible for action.
+3. **Risk-aware routing** (capped at `friction_max_per_sweep`, default `2` per target per sweep):
+   - **Low-risk repo papercuts** (`stale_docs`, `broken_script`, or `flaky_test` with repository-relative paths strictly outside `protected_paths`) queue a deduped `friction-upkeep` run (`upkeep` kind) that stays a **draft PR** for human review after normal verification and independent review. If an earlier automated upkeep run for the same fingerprint failed or was cancelled, recurring friction escalates to an owner issue instead of silently suppressing or looping.
+   - **Risky, protected-path, or infrastructure friction** (`sandbox_tool`, `slow_build`, `unclear_spec`, `other`, pathless complaints, targets using git-queue without draft PRs, or any path touching `protected_paths`) files a single deduped `kitchen-proposed` issue with an owner decision wait instead of opening a PR.
+4. **Consolidation:** Every triaged or already-deduped cluster is marked consolidated and linked to the resulting upkeep run or tracker issue so it is not re-queued on subsequent sweeps.
+
+Configure or opt out per target under `[targets.<id>.dreams]` in `projects.toml`:
+
+```toml
+[targets.example.dreams]
+friction_triage = true        # set false to disable nightly friction triage (decay still runs)
+friction_max_per_sweep = 2    # 1..=10 corroborated clusters triaged per sweep
+friction_retention_days = 30  # 1..=365 days before uncorroborated complaints expire
+```
