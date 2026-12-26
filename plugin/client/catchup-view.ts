@@ -9,9 +9,11 @@
 import type { BuilderSummary } from "../shared/builder-board";
 import {
   CATCHUP_BUCKETS,
+  buildCardWatermarkId,
   cleanReceiptText,
   deriveCardTiming,
   formatDurationCompact,
+  isWatermarkChecked,
   sanitizeCatchupBlocks,
   sanitizeCatchupSourceContext,
   scrubCatchupText,
@@ -25,7 +27,7 @@ import {
   type CatchupSourceContext,
   type CatchupState,
 } from "../shared/catchup";
-import { sanitizeExternalUrl } from "../shared/host";
+import { sanitizeNonLoopbackExternalUrl } from "../shared/host";
 import type { OrderUpBoard, Workstream } from "../shared/workstreams";
 import type {
   AndonAgentInput,
@@ -223,7 +225,7 @@ function resolveBuilderActiveStartMs(
 function firstPrUrl(prs: readonly string[] | null | undefined): string | null {
   if (!prs) return null;
   for (const pr of prs) {
-    const safe = sanitizeExternalUrl(pr);
+    const safe = sanitizeNonLoopbackExternalUrl(pr);
     if (safe) return safe;
   }
   return null;
@@ -256,23 +258,28 @@ function lookupReceipt(
   return null;
 }
 
-// Checkable Order Up cards do not carry revisioned blocks today (only non-dismissable
-// `needs_you` and Pass `approve_pass` cards emit blocks); Ghost Kitchen Slice 3 folds
-// `blockWatermarkSegment(blocks)` into its own `observeThreadWatermark` key.
-function lookupCheckedAt(
+function lookupCheckedState(
   state: CatchupState | null | undefined,
   keys: readonly (string | null | undefined)[],
-): number | null {
-  if (!state) return null;
+): { checkedAtMs: number | null; checkedWatermarkId: string | null } {
+  if (!state) return { checkedAtMs: null, checkedWatermarkId: null };
   let latest: number | null = null;
+  let winningKey: string | null = null;
   for (const key of keys) {
     if (!key) continue;
     const ts = state.checked[key];
     if (typeof ts === "number" && Number.isFinite(ts)) {
-      latest = latest === null ? ts : Math.max(latest, ts);
+      if (latest === null || ts > latest) {
+        latest = ts;
+        winningKey = key;
+      }
     }
   }
-  return latest;
+  const wm = winningKey ? state.watermarks?.[winningKey] : undefined;
+  return {
+    checkedAtMs: latest,
+    checkedWatermarkId: typeof wm === "string" && wm.length > 0 ? wm : null,
+  };
 }
 
 function lookupCheckedAckAt(
@@ -399,7 +406,7 @@ export function buildCatchupBoard(input: {
     ]);
     const isFinishedTurn = item.kind === "agent" && item.badgeLabel === "FINISHED";
     const activityMs = Math.max(item.sortTimeMs, receiptEntry?.at ?? 0);
-    const checkedAtMs = lookupCheckedAt(catchupState, [
+    const { checkedAtMs, checkedWatermarkId } = lookupCheckedState(catchupState, [
       item.key,
       item.agentId ? `agent:${item.agentId}` : null,
     ]);
@@ -410,12 +417,21 @@ export function buildCatchupBoard(input: {
       : item.projectKey;
 
     if (isFinishedTurn) {
-      const checked = checkedAtMs !== null && (activityMs === 0 || activityMs <= checkedAtMs);
+      const watermarkId = buildCardWatermarkId({
+        activityMs,
+        turnId: receiptEntry?.turnId ?? null,
+      });
+      const checked = isWatermarkChecked({
+        activityMs,
+        checkedAtMs,
+        watermarkId,
+        checkedWatermarkId,
+      });
       const ackAtMs = lookupCheckedAckAt(catchupState, [
         item.key,
         item.agentId ? `agent:${item.agentId}` : null,
       ]);
-      if (checked && Math.max(activityMs, checkedAtMs, ackAtMs ?? 0) < dayStartMs) {
+      if (checked && checkedAtMs !== null && Math.max(activityMs, checkedAtMs, ackAtMs ?? 0) < dayStartMs) {
         continue;
       }
       const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
@@ -435,6 +451,7 @@ export function buildCatchupBoard(input: {
         receipt: receiptEntry?.text ?? item.reason,
         receiptSource: receiptEntry?.source ?? "status",
         activityMs,
+        watermarkId,
         workStartedAtMs,
         waitingSinceMs: activityMs > 0 ? activityMs : null,
         ageText: formatAgeMs(activityMs, nowMs) ?? item.ageText,
@@ -721,19 +738,26 @@ export function buildCatchupBoard(input: {
     const key = uniqueKey(
       `workstream:${row.issueRef ?? row.runId ?? `${projectKey}:${row.title}`}`,
     );
-    const checkedAtMs = lookupCheckedAt(catchupState, [key, row.runId ? `run:${row.runId}` : null]);
+    const { checkedAtMs, checkedWatermarkId } = lookupCheckedState(catchupState, [key]);
 
     if (stage === "review" || stage === "pr") {
       if (row.issueRef) coveredIssueRefs.add(row.issueRef);
       if (row.runId) coveredRunIds.add(row.runId);
-      const checked = checkedAtMs !== null && (movedMs === 0 || movedMs <= checkedAtMs);
-      const ackAtMs = lookupCheckedAckAt(catchupState, [
-        key,
-        row.runId ? `run:${row.runId}` : null,
-      ]);
-      const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
-      if (checked && Math.max(movedMs, checkedAtMs, ackAtMs ?? 0) < dayStartMs) continue;
       const prTag = prShortLabel(prUrl);
+      const watermarkId = buildCardWatermarkId({
+        activityMs: movedMs,
+        stage,
+        prTag,
+      });
+      const checked = isWatermarkChecked({
+        activityMs: movedMs,
+        checkedAtMs,
+        watermarkId,
+        checkedWatermarkId,
+      });
+      const ackAtMs = lookupCheckedAckAt(catchupState, [key]);
+      const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
+      if (checked && checkedAtMs !== null && Math.max(movedMs, checkedAtMs, ackAtMs ?? 0) < dayStartMs) continue;
       cards.push({
         key,
         bucket,
@@ -749,6 +773,7 @@ export function buildCatchupBoard(input: {
         receipt: prUrl ? "Pull request open and awaiting review or merge." : "Workstream waiting in review.",
         receiptSource: "status",
         activityMs: movedMs,
+        watermarkId,
         workStartedAtMs: null,
         waitingSinceMs: movedMs > 0 ? movedMs : null,
         ageText: formatAgeMs(movedMs, nowMs),
@@ -844,8 +869,17 @@ export function buildCatchupBoard(input: {
       agent.title?.trim() ||
       ws?.name?.trim() ||
       "Untitled thread";
-    const checkedAtMs = lookupCheckedAt(catchupState, [key]);
-    const checked = checkedAtMs !== null && activityMs <= checkedAtMs;
+    const { checkedAtMs, checkedWatermarkId } = lookupCheckedState(catchupState, [key]);
+    const watermarkId = buildCardWatermarkId({
+      activityMs,
+      turnId: receiptEntry?.turnId ?? null,
+    });
+    const checked = isWatermarkChecked({
+      activityMs,
+      checkedAtMs,
+      watermarkId,
+      checkedWatermarkId,
+    });
     const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
 
     cards.push({
@@ -863,6 +897,7 @@ export function buildCatchupBoard(input: {
       receipt: receiptEntry?.text ?? null,
       receiptSource: receiptEntry?.source ?? null,
       activityMs,
+      watermarkId,
       workStartedAtMs: null,
       waitingSinceMs: activityMs > 0 ? activityMs : null,
       ageText: formatAgeMs(activityMs, nowMs),

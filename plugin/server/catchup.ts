@@ -9,6 +9,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import {
   MAX_KEY_LEN,
+  MAX_WATERMARK_LEN,
   catchupStateSchema,
   cleanReceiptText,
   type CatchupReceipt,
@@ -47,6 +48,7 @@ function pruneRecord<T>(
 export function pruneCatchupState(state: CatchupState, nowMs = Date.now()): CatchupState {
   const cutoff = nowMs - RETENTION_MS;
   const ackMap = state.checkedAck ?? {};
+  const wmMap = state.watermarks ?? {};
   const retainedCheckedEntries = Object.entries(state.checked)
     .filter(([key, ts]) => {
       if (key.length === 0 || key.length > MAX_KEY_LEN) return false;
@@ -60,15 +62,21 @@ export function pruneCatchupState(state: CatchupState, nowMs = Date.now()): Catc
     .slice(0, MAX_STORE_ENTRIES);
   const checked = Object.fromEntries(retainedCheckedEntries);
   const checkedAckEntries: [string, number][] = [];
+  const watermarkEntries: [string, string][] = [];
   for (const [key] of retainedCheckedEntries) {
     const ack = ackMap[key];
     if (typeof ack === "number" && Number.isFinite(ack) && ack >= 0) {
       checkedAckEntries.push([key, Math.floor(ack)]);
     }
+    const wm = wmMap[key];
+    if (typeof wm === "string" && wm.length > 0 && wm.length <= MAX_WATERMARK_LEN) {
+      watermarkEntries.push([key, wm]);
+    }
   }
   return {
     checked,
     ...(checkedAckEntries.length > 0 ? { checkedAck: Object.fromEntries(checkedAckEntries) } : {}),
+    ...(watermarkEntries.length > 0 ? { watermarks: Object.fromEntries(watermarkEntries) } : {}),
     receipts: pruneRecord(state.receipts, (r) => r.at, nowMs),
     updatedAt: state.updatedAt,
   };
@@ -187,6 +195,7 @@ export async function recordCatchupReceipt(
       {
         checked: current.checked,
         checkedAck: current.checkedAck,
+        watermarks: current.watermarks,
         receipts: { ...current.receipts, [key]: receipt },
         updatedAt: nowMs,
       },
@@ -197,11 +206,23 @@ export async function recordCatchupReceipt(
   });
 }
 
+function normalizeWatermarkId(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, MAX_WATERMARK_LEN);
+}
+
 export async function markCatchupChecked(
   key: string,
   checkedAtMs?: number,
-  options: { file?: string; nowMs?: number } = {},
-): Promise<{ key: string; checkedAtMs: number; acknowledgedAtMs: number }> {
+  options: { file?: string; nowMs?: number; watermarkId?: string | null } = {},
+): Promise<{
+  key: string;
+  checkedAtMs: number;
+  acknowledgedAtMs: number;
+  watermarkId: string | null;
+}> {
   const file = options.file ?? resolveCatchupStateFile();
   const nowMs = options.nowMs ?? Date.now();
   const safeNow = Math.max(0, Math.floor(nowMs));
@@ -209,25 +230,41 @@ export async function markCatchupChecked(
     typeof checkedAtMs === "number" && Number.isFinite(checkedAtMs) && checkedAtMs > 0
       ? Math.min(Math.floor(checkedAtMs), safeNow)
       : safeNow;
+  const incomingWm = normalizeWatermarkId(options.watermarkId);
   const effective = await serializeWrite(file, async () => {
     const current = await readCatchupStateFile(file);
-    const prev = Math.min(current.checked[key] ?? 0, safeNow);
+    // Preserve already-persisted monotonic timestamps without clamping them backward on clock rollback.
+    const prev = current.checked[key] ?? 0;
     const nextTs = Math.max(prev, targetTs);
-    const prevAck = Math.min(current.checkedAck?.[key] ?? 0, safeNow);
+    const prevAck = current.checkedAck?.[key] ?? 0;
     const nextAck = Math.max(prevAck, safeNow);
+    const nextWatermarks: Record<string, string> = { ...(current.watermarks ?? {}) };
+    if (targetTs > prev) {
+      if (incomingWm) nextWatermarks[key] = incomingWm;
+      else delete nextWatermarks[key];
+    } else if (targetTs === prev && incomingWm) {
+      nextWatermarks[key] = incomingWm;
+    }
+    const effectiveWm = nextWatermarks[key] ?? null;
     const next = pruneCatchupState(
       {
         checked: { ...current.checked, [key]: nextTs },
         checkedAck: { ...(current.checkedAck ?? {}), [key]: nextAck },
+        ...(Object.keys(nextWatermarks).length > 0 ? { watermarks: nextWatermarks } : {}),
         receipts: current.receipts,
         updatedAt: safeNow,
       },
       safeNow,
     );
     await writeCatchupStateFile(file, next);
-    return { checkedAtMs: nextTs, acknowledgedAtMs: nextAck };
+    return { checkedAtMs: nextTs, acknowledgedAtMs: nextAck, watermarkId: effectiveWm };
   });
-  return { key, checkedAtMs: effective.checkedAtMs, acknowledgedAtMs: effective.acknowledgedAtMs };
+  return {
+    key,
+    checkedAtMs: effective.checkedAtMs,
+    acknowledgedAtMs: effective.acknowledgedAtMs,
+    watermarkId: effective.watermarkId,
+  };
 }
 
 export async function unmarkCatchupChecked(
@@ -240,15 +277,19 @@ export async function unmarkCatchupChecked(
     const current = await readCatchupStateFile(file);
     const hasChecked = key in current.checked;
     const hasAck = Boolean(current.checkedAck && key in current.checkedAck);
-    if (!hasChecked && !hasAck) return;
+    const hasWm = Boolean(current.watermarks && key in current.watermarks);
+    if (!hasChecked && !hasAck && !hasWm) return;
     const checked = { ...current.checked };
     delete checked[key];
     const checkedAck = current.checkedAck ? { ...current.checkedAck } : undefined;
     if (checkedAck) delete checkedAck[key];
+    const watermarks = current.watermarks ? { ...current.watermarks } : undefined;
+    if (watermarks) delete watermarks[key];
     const next = pruneCatchupState(
       {
         checked,
         checkedAck,
+        watermarks,
         receipts: current.receipts,
         updatedAt: nowMs,
       },
@@ -407,6 +448,7 @@ export async function catchupStateHandler(
             {
               checked: current.checked,
               checkedAck: current.checkedAck,
+              watermarks: current.watermarks,
               receipts: nextReceipts,
               updatedAt: nowMs,
             },
@@ -423,9 +465,14 @@ export async function catchupStateHandler(
 }
 
 export async function catchupCheckHandler(
-  input: { key: string; checkedAtMs?: number },
-): Promise<{ key: string; checkedAtMs: number; acknowledgedAtMs: number }> {
-  return markCatchupChecked(input.key, input.checkedAtMs);
+  input: { key: string; checkedAtMs?: number; watermarkId?: string | null },
+): Promise<{
+  key: string;
+  checkedAtMs: number;
+  acknowledgedAtMs: number;
+  watermarkId: string | null;
+}> {
+  return markCatchupChecked(input.key, input.checkedAtMs, { watermarkId: input.watermarkId });
 }
 
 export async function catchupUncheckHandler(
