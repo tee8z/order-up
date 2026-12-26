@@ -22,12 +22,14 @@ import {
 export type CatchupCheckInput = {
   readonly key: string;
   readonly checkedAtMs?: number;
+  readonly watermarkId?: string | null;
 };
 
 export type CatchupCheckOutput = {
   readonly key: string;
   readonly checkedAtMs: number;
   readonly acknowledgedAtMs?: number;
+  readonly watermarkId?: string | null;
 };
 
 export type CatchupUncheckInput = {
@@ -59,14 +61,22 @@ export type CatchupStore = {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => CatchupStoreSnapshot;
   readonly refresh: () => Promise<boolean>;
-  readonly check: (card: Pick<CatchupCard, "key" | "activityMs" | "blocks">) => Promise<boolean>;
+  readonly check: (
+    card: Pick<CatchupCard, "key" | "activityMs" | "blocks" | "watermarkId">,
+  ) => Promise<boolean>;
   readonly uncheck: (card: Pick<CatchupCard, "key">) => Promise<boolean>;
   readonly activate: () => void;
   readonly dispose: () => void;
 };
 
 type OptimisticEntry =
-  | { readonly opId: number; readonly kind: "check"; readonly checkedAtMs: number; readonly ackAtMs: number }
+  | {
+      readonly opId: number;
+      readonly kind: "check";
+      readonly checkedAtMs: number;
+      readonly ackAtMs: number;
+      readonly watermarkId: string | null;
+    }
   | { readonly opId: number; readonly kind: "uncheck" };
 
 const FALLBACK_ERROR_MESSAGE = "Unexpected catch-up state error.";
@@ -145,21 +155,31 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     }
     const checked: Record<string, number> = { ...(committed?.checked ?? {}) };
     const checkedAck: Record<string, number> = { ...(committed?.checkedAck ?? {}) };
+    const watermarks: Record<string, string> = { ...(committed?.watermarks ?? {}) };
     let updatedAt = committed?.updatedAt ?? 0;
     for (const [key, entry] of optimisticByKey.entries()) {
       if (entry.kind === "check") {
-        const nextTs = Math.max(checked[key] ?? 0, entry.checkedAtMs);
+        const prevTs = checked[key] ?? 0;
+        const nextTs = Math.max(prevTs, entry.checkedAtMs);
         checked[key] = nextTs;
         checkedAck[key] = Math.max(checkedAck[key] ?? 0, entry.ackAtMs);
+        if (entry.checkedAtMs > prevTs) {
+          if (entry.watermarkId) watermarks[key] = entry.watermarkId;
+          else delete watermarks[key];
+        } else if (entry.checkedAtMs === prevTs && entry.watermarkId) {
+          watermarks[key] = entry.watermarkId;
+        }
         if (entry.ackAtMs > updatedAt) updatedAt = entry.ackAtMs;
       } else {
         delete checked[key];
         delete checkedAck[key];
+        delete watermarks[key];
       }
     }
     return {
       checked,
       ...(Object.keys(checkedAck).length > 0 ? { checkedAck } : {}),
+      ...(Object.keys(watermarks).length > 0 ? { watermarks } : {}),
       receipts: committed?.receipts ?? {},
       updatedAt,
     };
@@ -238,6 +258,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
 
       const mergedChecked: Record<string, number> = { ...polled.checked };
       const mergedAck: Record<string, number> = { ...(polled.checkedAck ?? {}) };
+      const mergedWatermarks: Record<string, string> = { ...(polled.watermarks ?? {}) };
       for (const [key, gen] of committedGenByKey.entries()) {
         if (gen <= startGen) continue;
         if (committed && key in committed.checked) {
@@ -247,15 +268,22 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
           } else {
             delete mergedAck[key];
           }
+          if (committed.watermarks && key in committed.watermarks) {
+            mergedWatermarks[key] = committed.watermarks[key];
+          } else {
+            delete mergedWatermarks[key];
+          }
         } else {
           delete mergedChecked[key];
           delete mergedAck[key];
+          delete mergedWatermarks[key];
         }
       }
 
       committed = {
         checked: mergedChecked,
         ...(Object.keys(mergedAck).length > 0 ? { checkedAck: mergedAck } : {}),
+        ...(Object.keys(mergedWatermarks).length > 0 ? { watermarks: mergedWatermarks } : {}),
         receipts: { ...polled.receipts },
         updatedAt: Math.max(polled.updatedAt, committed?.updatedAt ?? 0),
       };
@@ -278,18 +306,30 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     }
   }
 
-  function check(card: Pick<CatchupCard, "key" | "activityMs" | "blocks">): Promise<boolean> {
+  function check(
+    card: Pick<CatchupCard, "key" | "activityMs" | "blocks" | "watermarkId">,
+  ): Promise<boolean> {
     if (!active || !card.key || hasBlockingBlock(card.blocks)) {
       return Promise.resolve(false);
     }
     const key = card.key;
     const requestedTs = resolveCheckTimestamp(card);
+    const requestedWm =
+      typeof card.watermarkId === "string" && card.watermarkId.trim().length > 0
+        ? card.watermarkId.trim()
+        : null;
     const ackAtMs = Math.max(1, Math.floor(now()));
     const optimisticTs = requestedTs ?? ackAtMs;
     const opId = ++nextOpId;
 
     incrementPending(key);
-    optimisticByKey.set(key, { opId, kind: "check", checkedAtMs: optimisticTs, ackAtMs });
+    optimisticByKey.set(key, {
+      opId,
+      kind: "check",
+      checkedAtMs: optimisticTs,
+      ackAtMs,
+      watermarkId: requestedWm,
+    });
     emit();
 
     return enqueueKey(key, async () => {
@@ -301,9 +341,12 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
         return false;
       }
       try {
-        const result = await options.checkRpc(
-          requestedTs !== undefined ? { key, checkedAtMs: requestedTs } : { key },
-        );
+        const payload: CatchupCheckInput = {
+          key,
+          ...(requestedTs !== undefined ? { checkedAtMs: requestedTs } : {}),
+          ...(requestedWm !== null ? { watermarkId: requestedWm } : {}),
+        };
+        const result = await options.checkRpc(payload);
         const gen = ++globalGen;
         committedGenByKey.set(key, gen);
         const effectiveTs = Math.max(0, Math.floor(result.checkedAtMs));
@@ -311,9 +354,17 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
           0,
           Math.floor(result.acknowledgedAtMs ?? Math.max(effectiveTs, now())),
         );
+        const nextWatermarks: Record<string, string> = { ...(committed?.watermarks ?? {}) };
+        const effectiveWm =
+          typeof result.watermarkId === "string" && result.watermarkId.trim().length > 0
+            ? result.watermarkId.trim()
+            : null;
+        if (effectiveWm) nextWatermarks[key] = effectiveWm;
+        else if (result.watermarkId === null) delete nextWatermarks[key];
         committed = {
           checked: { ...(committed?.checked ?? {}), [key]: effectiveTs },
           checkedAck: { ...(committed?.checkedAck ?? {}), [key]: effectiveAck },
+          ...(Object.keys(nextWatermarks).length > 0 ? { watermarks: nextWatermarks } : {}),
           receipts: committed?.receipts ?? {},
           updatedAt: Math.max(committed?.updatedAt ?? 0, effectiveAck),
         };
@@ -364,9 +415,12 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
         delete nextChecked[key];
         const nextAck = { ...(committed?.checkedAck ?? {}) };
         delete nextAck[key];
+        const nextWatermarks = { ...(committed?.watermarks ?? {}) };
+        delete nextWatermarks[key];
         committed = {
           checked: nextChecked,
           ...(Object.keys(nextAck).length > 0 ? { checkedAck: nextAck } : {}),
+          ...(Object.keys(nextWatermarks).length > 0 ? { watermarks: nextWatermarks } : {}),
           receipts: committed?.receipts ?? {},
           updatedAt: Math.max(committed?.updatedAt ?? 0, Math.max(0, Math.floor(now()))),
         };

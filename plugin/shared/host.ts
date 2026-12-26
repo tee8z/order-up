@@ -18,6 +18,25 @@ export function normalizeHostAlias(raw: string | null | undefined): string | nul
   return clipped || null;
 }
 
+/** True when a hostname refers to a loopback / unspecified local address. */
+export function isLoopbackHost(hostname: string | null | undefined): boolean {
+  if (typeof hostname !== "string" || !hostname) return false;
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  return (
+    lower === "localhost" ||
+    lower.endsWith(".localhost") ||
+    lower === "::1" ||
+    lower === "0:0:0:0:0:0:0:1" ||
+    lower === "0.0.0.0" ||
+    lower === "::" ||
+    /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(lower) ||
+    /^::ffff:127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(lower) ||
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(lower) ||
+    /^::ffff:0(?:\.0){3}$/.test(lower) ||
+    /^::ffff:0:0$/.test(lower)
+  );
+}
+
 /** Accepts only credential-free `http:` / `https:` URLs; returns normalized string or `null`. */
 export function sanitizeExternalUrl(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
@@ -32,6 +51,19 @@ export function sanitizeExternalUrl(raw: string | null | undefined): string | nu
     ) {
       return null;
     }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Accepts only credential-free, non-loopback `http:` / `https:` URLs for untrusted card links. */
+export function sanitizeNonLoopbackExternalUrl(raw: string | null | undefined): string | null {
+  const safe = sanitizeExternalUrl(raw);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    if (isLoopbackHost(parsed.hostname)) return null;
     return parsed.toString();
   } catch {
     return null;

@@ -12,18 +12,22 @@ const {
   MAX_BLOCKS_PER_CARD,
   MAX_SHOW_ROWS_PER_BLOCK,
   blockWatermarkSegment,
+  buildCardWatermarkId,
   cleanReceiptText,
   deriveCardTiming,
   extractActorMetadata,
   extractChannelLabelMetadata,
   formatDurationCompact,
   hasBlockingBlock,
+  isWatermarkChecked,
   resolveAskBlockActionTarget,
   resolveBlockActionOwnership,
   resolveUnstickBlockActionTarget,
   sanitizeCatchupBlocks,
   sanitizeCatchupSourceContext,
+  scrubCatchupText,
 } = await import("../shared/catchup.ts");
+const { isLoopbackHost, sanitizeNonLoopbackExternalUrl } = await import("../shared/host.ts");
 const {
   BACKFILL_RETRY_COOLDOWN_MS,
   MAX_STORE_ENTRIES,
@@ -2196,4 +2200,188 @@ test("queued waitingGates never render as running, and running agents with omitt
   const queuedTiming = deriveCardTiming(queuedCard, NOW);
   assert.equal(queuedTiming.isStalled, false);
   assert.doesNotMatch(queuedTiming.label ?? "", /^running\b/);
+});
+
+test("LAB-494 parity: stricter secret/loopback/bidi sanitization and composite watermarkId same-second resurface", async () => {
+  // 1. Loopback URLs are rejected in sourceOfTruth & unstick blocks, while public HTTPS passes.
+  assert.equal(isLoopbackHost("localhost"), true);
+  assert.equal(isLoopbackHost("127.0.0.1"), true);
+  assert.equal(isLoopbackHost("[::1]"), true);
+  assert.equal(isLoopbackHost("::ffff:127.0.0.1"), true);
+  assert.equal(isLoopbackHost("github.com"), false);
+  assert.equal(sanitizeNonLoopbackExternalUrl("http://127.0.0.1:8741/admin"), null);
+  assert.equal(sanitizeNonLoopbackExternalUrl("http://localhost:3000/"), null);
+  assert.equal(sanitizeNonLoopbackExternalUrl("https://github.com/tee8z/order-up/pull/280"), "https://github.com/tee8z/order-up/pull/280");
+
+  // 2. Stricter secret/path/bidi/hex-author/query-string scrubbing matches Ghost Kitchen.
+  const scrubbed = scrubCatchupText(
+    'Leaked nsec1abcdefghijklmnopqrstuvwx github_pat_1234567890abcdef1234 xoxb-1234567890-abcdef /nix/store/abc/secret.key \u202eoverride password=abc&def https://api.example.com/v1?token=sec,ret;123&password="pw,456"&ok=1',
+  );
+  assert.doesNotMatch(scrubbed, /nsec1|github_pat_|xoxb-|\/nix\/store|\u202e|abc&def|&def|sec,ret|ret;123|pw,456/);
+  assert.match(scrubbed, /&ok=1/);
+
+  // Distinct turn IDs differing only in repeated punctuation (`turn--1` vs `turn-1`) never collide.
+  assert.notEqual(
+    buildCardWatermarkId({ activityMs: NOW, turnId: "turn--1" }),
+    buildCardWatermarkId({ activityMs: NOW, turnId: "turn-1" }),
+  );
+
+  // Long (>48-char) distinct turn IDs sharing a 60-char prefix never collide in buildCardWatermarkId.
+  const sharedPrefix = "turn-".padEnd(60, "a");
+  const wmLong1 = buildCardWatermarkId({ activityMs: NOW, turnId: `${sharedPrefix}-1` });
+  const wmLong2 = buildCardWatermarkId({ activityMs: NOW, turnId: `${sharedPrefix}-2` });
+  assert.ok(wmLong1 && wmLong2 && wmLong1 !== wmLong2);
+  // Overflowing (>160-char) composite watermarks hash deterministically without prefix collision.
+  const wmOverflow1 = buildCardWatermarkId({
+    activityMs: NOW,
+    turnId: "t".repeat(120) + "-1",
+    stage: "review",
+    prTag: "PR #283",
+    blocks: [{ id: "block-evidence-1", revision: 1, type: "show", variant: "note", rows: [{ label: "k", value: "v" }] }],
+  });
+  const wmOverflow2 = buildCardWatermarkId({
+    activityMs: NOW,
+    turnId: "t".repeat(120) + "-2",
+    stage: "review",
+    prTag: "PR #283",
+    blocks: [{ id: "block-evidence-1", revision: 1, type: "show", variant: "note", rows: [{ label: "k", value: "v" }] }],
+  });
+  assert.ok(wmOverflow1 && wmOverflow2 && wmOverflow1.length <= 160 && wmOverflow2.length <= 160);
+  assert.notEqual(wmOverflow1, wmOverflow2);
+
+  const hex64 = "a".repeat(64);
+  const src = sanitizeCatchupSourceContext({
+    kind: "thread",
+    label: "Ops",
+    author: hex64,
+    excerpt: "See http://localhost:8080/secret and github_pat_1234567890abcdef1234",
+    url: "http://127.0.0.1:8080/internal",
+  });
+  assert.ok(src);
+  assert.equal(src.author, null);
+  assert.equal(src.url, null);
+  assert.doesNotMatch(src.excerpt, /github_pat_/);
+
+  const blocks = sanitizeCatchupBlocks([
+    {
+      id: "unstick-loopback",
+      revision: 1,
+      type: "unstick",
+      kind: "access",
+      prompt: "Check local daemon",
+      actionLabel: "Open",
+      url: "http://[::1]:8741/debug",
+    },
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].type, "unstick" && blocks[0].url === null ? "unstick" : "fail");
+
+  // 3. Composite watermarkId same-second resurface (server + store + board model).
+  const dir = await mkdtemp(join(tmpdir(), "ou-lab494-wm-"));
+  const file = join(dir, "catchup-state.json");
+  try {
+    const sameSecMs = NOW - 60_000;
+    const wmTurn1 = buildCardWatermarkId({ activityMs: sameSecMs, turnId: "turn-1" });
+    const wmTurn2 = buildCardWatermarkId({ activityMs: sameSecMs, turnId: "turn-2" });
+    assert.ok(wmTurn1 && wmTurn2 && wmTurn1 !== wmTurn2);
+    assert.equal(
+      isWatermarkChecked({ activityMs: sameSecMs, checkedAtMs: sameSecMs, watermarkId: wmTurn1, checkedWatermarkId: wmTurn1 }),
+      true,
+    );
+    assert.equal(
+      isWatermarkChecked({ activityMs: sameSecMs, checkedAtMs: sameSecMs, watermarkId: wmTurn2, checkedWatermarkId: wmTurn1 }),
+      false,
+    );
+    // Legacy entries without stored watermark remain backward-compatible.
+    assert.equal(
+      isWatermarkChecked({ activityMs: sameSecMs, checkedAtMs: sameSecMs, watermarkId: wmTurn2, checkedWatermarkId: null }),
+      true,
+    );
+
+    // Persists watermarkId on check, preserves on receipt write, clears on uncheck.
+    const checked = await markCatchupChecked("agent:wm-1", sameSecMs, {
+      file,
+      nowMs: NOW,
+      watermarkId: wmTurn1,
+    });
+    assert.equal(checked.watermarkId, wmTurn1);
+
+    const stateAfterCheck = await readCatchupStateFile(file);
+    assert.equal(stateAfterCheck.watermarks?.["agent:wm-1"], wmTurn1);
+
+    const projects = [{ id: "p1", displayName: "order-up", rootPath: "/repo/order-up" }];
+    const workspaces = [
+      {
+        id: "ws1",
+        projectId: "p1",
+        projectDisplayName: "order-up",
+        directory: "/repo/order-up",
+        name: "order-up",
+        title: "Same-second turns",
+        branch: "main",
+        indicator: null,
+      },
+    ];
+    const agents = [
+      {
+        id: "wm-1",
+        workspaceId: "ws1",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "idle",
+        requiresAttention: true,
+        attentionReason: "finished",
+        backgroundWorkCount: 0,
+        title: "Same-second turns",
+        cwd: "/repo/order-up",
+        lastActivityAt: new Date(sameSecMs).toISOString(),
+        runId: null,
+        issueRef: null,
+        projectLabel: "order-up",
+        orderUpTitle: null,
+        isRunWorker: false,
+        actor: null,
+        channelLabel: null,
+      },
+    ];
+    const andon = buildAndonBoard({ projects, workspaces, agents, board: null, builder: null, nowMs: NOW });
+
+    // Turn 1 matches checked watermark -> stays in done_today.
+    const modelTurn1 = buildCatchupBoard({
+      andon,
+      agents,
+      workspaces,
+      board: null,
+      builder: null,
+      catchupState: {
+        ...stateAfterCheck,
+        receipts: { "agent:wm-1": { text: "Turn 1 done", at: sameSecMs, source: "excerpt", turnId: "turn-1" } },
+      },
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    assert.equal(modelTurn1.cards.find((c) => c.key === "agent:wm-1")?.bucket, "done_today");
+
+    // Turn 2 finishes in the EXACT same second (`sameSecMs`) -> resurfaces to ready_to_check!
+    const modelTurn2 = buildCatchupBoard({
+      andon,
+      agents,
+      workspaces,
+      board: null,
+      builder: null,
+      catchupState: {
+        ...stateAfterCheck,
+        receipts: { "agent:wm-1": { text: "Turn 2 done", at: sameSecMs, source: "excerpt", turnId: "turn-2" } },
+      },
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    assert.equal(modelTurn2.cards.find((c) => c.key === "agent:wm-1")?.bucket, "ready_to_check");
+
+    await unmarkCatchupChecked("agent:wm-1", { file, nowMs: NOW + 1_000 });
+    const afterUncheck = await readCatchupStateFile(file);
+    assert.equal(afterUncheck.watermarks?.["agent:wm-1"], undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { sanitizeExternalUrl } from "./host";
+import { sanitizeExternalUrl, sanitizeNonLoopbackExternalUrl } from "./host";
 
 export const CATCHUP_BUCKETS = [
   "needs_you",
@@ -36,6 +36,7 @@ export type CatchupBlockTone = (typeof CATCHUP_BLOCK_TONES)[number];
 
 export const MAX_RECEIPT_LEN = 220;
 export const MAX_KEY_LEN = 180;
+export const MAX_WATERMARK_LEN = 160;
 export const MAX_SOURCE_EXCERPT_LEN = 240;
 export const MAX_BLOCK_TEXT_LEN = 160;
 export const MAX_BLOCK_ID_LEN = 64;
@@ -55,6 +56,8 @@ export const catchupStateSchema = z.object({
   checked: z.record(z.string().max(MAX_KEY_LEN), z.number().int().nonnegative()),
   /** Optional server-stamped acknowledgment wall-clock (when the operator clicked Checked). */
   checkedAck: z.record(z.string().max(MAX_KEY_LEN), z.number().int().nonnegative()).optional(),
+  /** Optional deterministic per-key watermarks so same-second turn/block updates resurface. */
+  watermarks: z.record(z.string().max(MAX_KEY_LEN), z.string().max(MAX_WATERMARK_LEN)).optional(),
   receipts: z.record(z.string().max(MAX_KEY_LEN), catchupReceiptSchema),
   updatedAt: z.number().int().nonnegative(),
 });
@@ -73,11 +76,13 @@ export const orderUpCatchupCheck = defineRpc({
   input: z.object({
     key: z.string().min(1).max(MAX_KEY_LEN),
     checkedAtMs: z.number().int().nonnegative().optional(),
+    watermarkId: z.string().max(MAX_WATERMARK_LEN).nullable().optional(),
   }),
   output: z.object({
     key: z.string(),
     checkedAtMs: z.number().int().nonnegative(),
     acknowledgedAtMs: z.number().int().nonnegative().optional(),
+    watermarkId: z.string().max(MAX_WATERMARK_LEN).nullable().optional(),
   }),
 });
 
@@ -171,6 +176,8 @@ export type CatchupCard = {
   readonly receipt: string | null;
   readonly receiptSource: CatchupReceiptSource | null;
   readonly activityMs: number;
+  /** Optional bounded deterministic watermark ID for same-second resurface parity. */
+  readonly watermarkId?: string | null;
   /** Optional timestamp (epoch ms) when agent/run work started for Process-vs-Wait timing. */
   readonly workStartedAtMs?: number | null;
   /** Optional timestamp (epoch ms) when item entered human wait (`needs_you` / `ready_to_check`). */
@@ -197,7 +204,9 @@ export type CatchupCard = {
   readonly blocks?: readonly CatchupBlock[] | null;
 };
 
-const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+// Strip C0/C1 controls (except \t, \n, \r needed for line parsing) and Unicode format/bidi overrides (`\p{Cf}`).
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu;
+const HEX64 = /^[0-9a-f]{64}$/i;
 
 /**
  * Normalizes raw assistant/summary text into a clean 1-2 line plain-text receipt.
@@ -303,20 +312,33 @@ export function extractChannelLabelMetadata(
   return raw.startsWith("#") ? raw : `#${raw}`;
 }
 
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/g,
-  /\bsk-[A-Za-z0-9_-]{16,}/g,
-  /\b(?:password|passwd|secret|api_key|apikey|token)\s*[:=]\s*\S+/gi,
-  /(?:\/home\/[^\s/]+|\/Users\/[^\s/]+|\/run\/secrets)\/[^\s,;)]+/g,
-];
-
+/**
+ * Redacts common secret tokens (`Bearer`, `gh*`, `github_pat_*`, `sk-*`, `nsec1*`, `xox*`),
+ * quoted/unquoted/JSON key-value credentials, host filesystem paths, control/bidi characters,
+ * and long raw hex hashes from catch-up text (parity with Ghost Kitchen `scrubCatchupText`).
+ */
 export function scrubCatchupText(raw: string): string {
-  let out = raw;
-  for (const pat of SECRET_PATTERNS) {
-    out = out.replace(pat, "[redacted]");
-  }
-  return out;
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(CONTROL_CHARS, " ")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(
+      /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-)?[A-Za-z0-9_-]{16,}|nsec1[0-9a-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])/g,
+      "[redacted]",
+    )
+    .replace(
+      /([?&])((?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|private[_-]?key)=)(?:"[^"\r\n]*(?:"|(?=\r?\n|$))|'[^'\r\n]*(?:'|(?=\r?\n|$))|`[^`\r\n]*(?:`|(?=\r?\n|$))|[^\s&#'"`}\])]+)/gi,
+      "$1$2[redacted]",
+    )
+    .replace(
+      /(^|[\s{,(;])((?:--?)?["']?(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"\r\n]*(?:"|(?=\r?\n|$))|'[^'\r\n]*(?:'|(?=\r?\n|$))|`[^`\r\n]*(?:`|(?=\r?\n|$))|[^\s,;'"`}\])]+)/gi,
+      "$1$2[redacted]",
+    )
+    .replace(
+      /(^|[\s(`"'=:,])(?:\/(?:Users|home|var|tmp|etc|opt|srv|root|private|nix|run\/secrets)\/[^\s)`"',;]+|[A-Za-z]:\\[^\s)`"',;]+)/g,
+      "$1[path]",
+    )
+    .replace(/\b[0-9a-f]{20,}\b/gi, (hash) => `${hash.slice(0, 8)}…`);
 }
 
 function cleanBlockId(raw: unknown): string | null {
@@ -363,12 +385,14 @@ export function sanitizeCatchupSourceContext(
   const excerpt = cleanReceiptText(raw.excerpt ?? "", MAX_SOURCE_EXCERPT_LEN);
   if (!label || !excerpt) return null;
   const author =
-    typeof raw.author === "string" ? cleanShortString(scrubCatchupText(raw.author), 48) : null;
+    typeof raw.author === "string" && !HEX64.test(raw.author.trim())
+      ? cleanShortString(scrubCatchupText(raw.author), 48)
+      : null;
   const timestamp =
     typeof raw.timestamp === "string"
       ? cleanShortString(scrubCatchupText(raw.timestamp), 32)
       : null;
-  const url = sanitizeExternalUrl(raw.url);
+  const url = sanitizeNonLoopbackExternalUrl(raw.url);
   return { kind, label, author, timestamp, excerpt, url };
 }
 
@@ -430,7 +454,7 @@ export function sanitizeCatchupBlocks(
       const prompt = cleanReceiptText(item.prompt ?? "", MAX_BLOCK_TEXT_LEN);
       const actionLabel = cleanShortString(scrubCatchupText(item.actionLabel ?? ""), 32);
       if (!prompt || !actionLabel) continue;
-      const url = sanitizeExternalUrl(item.url);
+      const url = sanitizeNonLoopbackExternalUrl(item.url);
       seenIds.add(id);
       out.push({ id, revision, updatedAtMs, type: "unstick", kind, prompt, actionLabel, url });
     }
@@ -469,6 +493,109 @@ export function blockWatermarkSegment(
     total += sep + piece.length;
   }
   return parts.length > 0 ? parts.join(",") : null;
+}
+
+const SAFE_WATERMARK_TOKEN_RE = /^[A-Za-z0-9_.:/-]+$/;
+
+function encodeWatermarkPart(raw: string | null | undefined, maxLen: number): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= maxLen && SAFE_WATERMARK_TOKEN_RE.test(trimmed)) {
+    return trimmed;
+  }
+  // Lossless deterministic digest when raw input contains reserved characters or exceeds length.
+  return `h:${deterministicHash16(trimmed)}`;
+}
+
+function deterministicHash16(text: string): string {
+  // Two independent 32-bit FNV-1a lanes (pure JS, Node + React Native + Web) -> 16 hex chars.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * Builds a bounded deterministic card watermark (`<= MAX_WATERMARK_LEN`) from stable
+ * turn/stage/PR/block identities so same-second transitions resurface cleanly even when
+ * timestamps fall in the same second or turn IDs are up to 128 characters.
+ */
+export function buildCardWatermarkId(input: {
+  readonly activityMs: number;
+  readonly turnId?: string | null;
+  readonly stage?: string | null;
+  readonly prTag?: string | null;
+  readonly blocks?: readonly CatchupBlock[] | null;
+}): string | null {
+  const parts: string[] = [];
+  const rawParts: string[] = [];
+  const secs = Number.isFinite(input.activityMs) && input.activityMs > 0 ? Math.floor(input.activityMs / 1000) : 0;
+  if (secs > 0) {
+    parts.push(`t:${secs}`);
+    rawParts.push(`t:${secs}`);
+  }
+  const turn = encodeWatermarkPart(input.turnId, 128);
+  if (turn) {
+    parts.push(`turn:${turn}`);
+    rawParts.push(`turn:${input.turnId!.trim()}`);
+  }
+  const stage = encodeWatermarkPart(input.stage, 24);
+  if (stage) {
+    parts.push(`s:${stage}`);
+    rawParts.push(`s:${input.stage!.trim()}`);
+  }
+  const pr = encodeWatermarkPart(input.prTag, 24);
+  if (pr) {
+    parts.push(`pr:${pr}`);
+    rawParts.push(`pr:${input.prTag!.trim()}`);
+  }
+  const blockSeg = blockWatermarkSegment(input.blocks, 64);
+  if (blockSeg) {
+    parts.push(`b:${blockSeg}`);
+    rawParts.push(`b:${blockSeg}`);
+  }
+  if (parts.length === 0) return null;
+  const joined = parts.join("|");
+  if (joined.length <= MAX_WATERMARK_LEN) return joined;
+  const digest = deterministicHash16(rawParts.join("\u001f"));
+  return secs > 0 ? `t:${secs}|h:${digest}` : `h:${digest}`;
+}
+
+/**
+ * Evaluates whether a card remains checked under timestamp + composite `watermarkId` parity.
+ * Backward compatible with legacy timestamp-only entries (`checkedWatermarkId == null`).
+ */
+export function isWatermarkChecked(params: {
+  readonly activityMs: number;
+  readonly checkedAtMs: number | null;
+  readonly watermarkId?: string | null;
+  readonly checkedWatermarkId?: string | null;
+}): boolean {
+  const { activityMs, checkedAtMs, watermarkId, checkedWatermarkId } = params;
+  if (checkedAtMs === null) return false;
+  if (activityMs === 0) {
+    if (watermarkId && checkedWatermarkId && watermarkId !== checkedWatermarkId) {
+      return false;
+    }
+    return true;
+  }
+  if (activityMs > checkedAtMs) return false;
+  if (
+    activityMs === checkedAtMs &&
+    watermarkId &&
+    checkedWatermarkId &&
+    watermarkId !== checkedWatermarkId
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export type CatchupAskActionTarget = "approve_pass" | "retry" | "open_agent" | null;
