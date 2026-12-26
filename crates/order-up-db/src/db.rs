@@ -107,6 +107,9 @@ impl ReadBackend {
 pub struct OrderUpReadDb {
     db: ReadBackend,
     store: OrderUpReadStore,
+    /// Raw attempt bound of the controller runtime this process serves. It
+    /// gates the coder `retry` thread action ([`Self::with_attempt_ceiling`]).
+    attempt_ceiling: order_up_core::model::AttemptCeiling,
 }
 
 impl OrderUpReadDb {
@@ -116,6 +119,7 @@ impl OrderUpReadDb {
         Ok(Self {
             db: ReadBackend::ReadOnly(db),
             store: OrderUpReadStore,
+            attempt_ceiling: Default::default(),
         })
     }
 
@@ -124,6 +128,7 @@ impl OrderUpReadDb {
         Self {
             db: ReadBackend::ReadOnly(db),
             store,
+            attempt_ceiling: Default::default(),
         }
     }
 
@@ -132,7 +137,15 @@ impl OrderUpReadDb {
         Self {
             db: ReadBackend::ReadWrite(db),
             store,
+            attempt_ceiling: Default::default(),
         }
+    }
+
+    /// Applies the trusted runtime ceiling from controller configuration. A
+    /// handle without it serves remote-runtime actions.
+    pub fn with_attempt_ceiling(mut self, ceiling: order_up_core::model::AttemptCeiling) -> Self {
+        self.attempt_ceiling = ceiling;
+        self
     }
 
     /// Executes a raw readiness ping on the dedicated 1-connection health pool.
@@ -1737,7 +1750,13 @@ impl OrderUpReadDb {
         after_seq: i64,
     ) -> Result<Option<crate::paseo_threads::RunThreadSnapshot>> {
         let mut snap = self.acquire_snapshot().await?;
-        let res = crate::paseo_threads::run_thread_snapshot(snap.conn(), run_id, after_seq).await;
+        let res = crate::paseo_threads::run_thread_snapshot(
+            snap.conn(),
+            run_id,
+            after_seq,
+            self.attempt_ceiling,
+        )
+        .await;
         snap.rollback().await;
         res
     }
@@ -1790,8 +1809,13 @@ impl OrderUpReadDb {
             .await?;
             let mut out = Vec::with_capacity(bindings.len());
             for b in bindings {
-                if let Some(item) =
-                    crate::paseo_threads::snapshot_for_view(snap.conn(), &b.run_id, view).await?
+                if let Some(item) = crate::paseo_threads::snapshot_for_view(
+                    snap.conn(),
+                    &b.run_id,
+                    view,
+                    self.attempt_ceiling,
+                )
+                .await?
                 {
                     out.push(item);
                 }

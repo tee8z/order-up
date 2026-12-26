@@ -194,6 +194,19 @@ export function resolveRunCardReplyUi(input: {
   return "inline";
 }
 
+/**
+ * Card controls come only from the server's `next_actions`. The server omits
+ * `retry` when the controller runtime cannot start another attempt, so the
+ * card never infers retry eligibility from the stage or attempt.
+ */
+export function resolveRunCardActions(
+  snapshot: Pick<RunThreadSnapshot, "next_actions"> | null | undefined,
+  readOnly?: boolean,
+): { canRetry: boolean; canCancel: boolean } {
+  const actions = readOnly ? [] : (snapshot?.next_actions ?? []);
+  return { canRetry: actions.includes("retry"), canCancel: actions.includes("cancel") };
+}
+
 export const orderUpThreadRunSnapshot = defineRpc({
   name: "order-up.thread.run.snapshot",
   input: z.object({

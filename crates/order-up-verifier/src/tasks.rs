@@ -2035,7 +2035,9 @@ pub async fn execute_cargo_task(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("Invalid task attempt or revision"))?;
     ensure!(
-        (1..=3).contains(&attempt) && hex40_re().is_match(base) && hex40_re().is_match(head),
+        (1..=order_up_core::model::LOCAL_COOK_MAX_ATTEMPT).contains(&attempt)
+            && hex40_re().is_match(base)
+            && hex40_re().is_match(head),
         "Invalid task attempt or revision"
     );
 

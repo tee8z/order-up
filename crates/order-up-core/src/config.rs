@@ -59,6 +59,10 @@ pub struct Limits {
     pub max_attempts: u64,
     #[serde(default = "default_max_setup_failures")]
     pub max_setup_failures: u32,
+    /// Raw attempt bound of the active coder runtime. The controller and
+    /// server derive it at startup; it never comes from `config.json`.
+    #[serde(skip)]
+    pub attempt_ceiling: crate::model::AttemptCeiling,
 }
 
 // Hardware (pod/host memory and cluster autoscaling) bounds concurrent coders;
@@ -86,6 +90,7 @@ impl Default for Limits {
             max_open_prs: unlimited(),
             max_attempts: default_max_attempts(),
             max_setup_failures: default_max_setup_failures(),
+            attempt_ceiling: crate::model::AttemptCeiling::Unbounded,
         }
     }
 }

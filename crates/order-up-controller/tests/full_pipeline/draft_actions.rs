@@ -248,6 +248,7 @@ async fn replacement_waits_for_merge_and_preserves_unrelated_attention() {
         retry.clone(),
         10,
         3,
+        Default::default(),
         stopped.profile_hash,
         stopped.fingerprint,
     )

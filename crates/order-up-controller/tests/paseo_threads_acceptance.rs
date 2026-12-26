@@ -1382,6 +1382,84 @@ async fn worker_cards_stop_showing_a_lost_coder_as_running_across_retry() {
 }
 
 #[tokio::test]
+async fn local_cook_read_handle_withholds_thread_retry_at_the_attempt_ceiling() {
+    let tmp = TempDir::new().unwrap();
+    let paseo = Arc::new(RecordingPaseo::default());
+    let chat = Uuid::new_v4();
+    paseo.register_chat(chat, "wks_shared", false);
+    let (controller, db, _writer) = setup_controller(&tmp, paseo).await;
+    let origin = controller
+        .verify_live_paseo_origin(VerifiedPaseoOrigin {
+            owner: "tee8z".into(),
+            server_id: "srv_lab_001".into(),
+            conversation_agent_id: chat.to_string(),
+            workspace_id: Some("wks_shared".into()),
+            submission_id: "sub-ceiling".into(),
+        })
+        .await
+        .unwrap();
+    let queued = enqueue_bound(
+        &controller,
+        "Cap local retries",
+        "Stop at the ceiling.",
+        &origin,
+    )
+    .await;
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let stage = |name: &str| RecordRunEventRequest {
+        run_id: run_id.clone(),
+        stage: name.into(),
+        summary: "Update worker state".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    };
+    let remote = db.read_handle();
+    let local = db
+        .read_handle()
+        .with_attempt_ceiling(order_up_core::model::AttemptCeiling::LocalCook);
+    let retry_offered = |read: &order_up_db::OrderUpReadDb| {
+        let read = read.clone();
+        let run_id = run_id.clone();
+        async move {
+            let card = read.run_thread_snapshot(&run_id, 0).await.unwrap().unwrap();
+            (
+                card.attempt,
+                card.next_actions.contains(&"retry".to_owned()),
+            )
+        }
+    };
+
+    for name in ["preparing", "coding", "needs_you"] {
+        db.record_run_event(stage(name)).await.unwrap();
+    }
+    for expected in [2, 3] {
+        // Below the ceiling both handles offer the coder retry.
+        assert!(retry_offered(&local).await.1);
+        controller
+            .handle_rpc(json!({"action":"retry", "run_id":run_id}))
+            .await
+            .unwrap();
+        for name in ["preparing", "coding", "needs_you"] {
+            db.record_run_event(stage(name)).await.unwrap();
+        }
+        assert_eq!(retry_offered(&remote).await.0, expected);
+    }
+
+    // Raw attempt 3 with no question: only the local cook handle withholds retry.
+    assert_eq!(retry_offered(&local).await, (3, false));
+    assert_eq!(retry_offered(&remote).await, (3, true));
+    // The board/delivery list uses the same trusted ceiling as the detail view.
+    let chat = chat.to_string();
+    let cards = local
+        .run_thread_snapshots_for_server(Some("srv_lab_001"), Some(&chat), 10)
+        .await
+        .unwrap();
+    let card = cards.iter().find(|card| card.run_id == run_id).unwrap();
+    assert!(!card.next_actions.contains(&"retry".to_owned()));
+}
+
+#[tokio::test]
 async fn optional_share_allows_verification_and_retains_late_feedback_without_relaunch() {
     use order_up_controller::rpc::{ControllerRpcRequest, TrustedRpcOrigin};
     let tmp = TempDir::new().unwrap();

@@ -37,15 +37,15 @@ use crate::controller_store::{
     InsertRunRequest, MarkChangeIdentityReviewedRequest, MarkOutboxSentRequest, OfferTickOutcome,
     OutboxRow, PendingCoderCleanupRow, PhaseActivityRequest, PrFlakeCheckRequest,
     PrFlakeProposalRow, PublicationClaimRow, QueueLandConflictOutcome,
-    QueueLandConflictRecoveryRequest, QueueReviewRevisionRequest, RecordChangeIdentityRequest,
-    RecordCodingSessionRequest, RecordDeliveryRolloutRequest, RecordDeploymentRequest,
-    RecordPhaseTelemetryRequest, RecordRoundRequest, RecordRunEventRequest,
-    RecordSessionUsageRequest, RecordSpeculativeLaneRequest, RecordTerminalPrRequest,
-    RecordTestOutcomeRequest, RecordVerificationReceiptRequest, RecordVerifierExecutionRequest,
-    RecordWorkLessonRequest, RecoveryOutcome, ReserveAdvisorRoundOutcome,
-    ReserveAdvisorRoundRequest, RoundRow, StationTickOutcome, UpdateLandQueueStateRequest,
-    UpdateRunFieldsRequest, UpsertDeliveryPrRequest, UpsertPrCiObservationRequest,
-    UpsertPrOwnerFeedbackRequest,
+    QueueLandConflictRecoveryRequest, QueueReviewRevisionOutcome, QueueReviewRevisionRequest,
+    RecordChangeIdentityRequest, RecordCodingSessionRequest, RecordDeliveryRolloutRequest,
+    RecordDeploymentRequest, RecordPhaseTelemetryRequest, RecordRoundRequest,
+    RecordRunEventRequest, RecordSessionUsageRequest, RecordSpeculativeLaneRequest,
+    RecordTerminalPrRequest, RecordTestOutcomeRequest, RecordVerificationReceiptRequest,
+    RecordVerifierExecutionRequest, RecordWorkLessonRequest, RecoveryOutcome,
+    ReserveAdvisorRoundOutcome, ReserveAdvisorRoundRequest, RoundRow, StationTickOutcome,
+    UpdateLandQueueStateRequest, UpdateRunFieldsRequest, UpsertDeliveryPrRequest,
+    UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
 };
 use crate::db::OrderUpReadDb;
 use crate::durable_splits::{DurableSplitCommand, OrderUpDurableCommands};
@@ -522,6 +522,7 @@ impl OrderUpWriteDb {
         run_id: String,
         max_attempts: i64,
         max_setup_failures: u32,
+        ceiling: order_up_core::model::AttemptCeiling,
         expected_profile_hash: String,
         expected_fingerprint: String,
     ) -> std::result::Result<(), OrderWriteError> {
@@ -531,6 +532,7 @@ impl OrderUpWriteDb {
                 &run_id,
                 max_attempts,
                 max_setup_failures,
+                ceiling,
                 &expected_profile_hash,
                 &expected_fingerprint,
                 now,
@@ -542,7 +544,7 @@ impl OrderUpWriteDb {
     pub async fn queue_review_revision(
         &self,
         req: QueueReviewRevisionRequest,
-    ) -> std::result::Result<bool, OrderWriteError> {
+    ) -> std::result::Result<QueueReviewRevisionOutcome, OrderWriteError> {
         self.controller.queue_review_revision(conn, &req, now).await
     }
 

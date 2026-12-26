@@ -11,6 +11,30 @@ use uuid::Uuid;
 
 const MAX_PATCH: u64 = 8 * 1024 * 1024;
 
+/// Raw attempt bound for retry, review revision, conflict recovery and
+/// auto-recovery writers. Local cook sessions exist only when the runtime is
+/// local and the Paseo adapter exposes a cook launcher (`Session::new`).
+pub(crate) fn attempt_ceiling(
+    config: &crate::config::ControllerConfig,
+    paseo: &dyn order_up_adapters::paseo::Paseo,
+) -> order_up_core::model::AttemptCeiling {
+    order_up_core::model::AttemptCeiling::for_local_cook(
+        !config.is_remote_runtime() && paseo.cook_launcher().is_some(),
+    )
+}
+
+/// Retry limits with the runtime attempt ceiling applied, for board and
+/// watcher eligibility.
+pub(crate) fn retry_limits(
+    config: &crate::config::ControllerConfig,
+    paseo: &dyn order_up_adapters::paseo::Paseo,
+) -> order_up_core::config::Limits {
+    order_up_core::config::Limits {
+        attempt_ceiling: attempt_ceiling(config, paseo),
+        ..config.limits
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Role {
     Implement,
@@ -33,7 +57,10 @@ impl Session {
         role: Role,
         session: Uuid,
     ) -> Result<Self> {
-        ensure!((1..=3).contains(&attempt), "Invalid cook attempt {attempt}");
+        ensure!(
+            (1..=order_up_core::model::LOCAL_COOK_MAX_ATTEMPT).contains(&attempt),
+            "Invalid cook attempt {attempt}"
+        );
         let path = launcher
             .root
             .join(run.to_string())

@@ -56,11 +56,12 @@ use order_up_db::controller_store::OwnerDecision;
 use order_up_db::{
     verifier_identity, ClaimPublicationRequest, CompleteLandConflictRecoveryRequest,
     CompletePublicationRequest, EnqueueLandRequest, MarkChangeIdentityReviewedRequest,
-    OrderUpWriteDb, QueueAutoRecoveryRequest, QueueReviewRevisionRequest,
-    RecordAttemptEventRequest, RecordChangeIdentityRequest, RecordCodingSessionRequest,
-    RecordRoundRequest, RecordRunEventRequest, RecordSessionUsageRequest, RecordTestOutcomeRequest,
-    RecordVerificationReceiptRequest, RecordVerifierExecutionRequest,
-    RecordVerifierStageReceiptRequest, RecordWorkLessonRequest, UpdateRunFieldsRequest,
+    OrderUpWriteDb, QueueAutoRecoveryRequest, QueueReviewRevisionOutcome,
+    QueueReviewRevisionRequest, RecordAttemptEventRequest, RecordChangeIdentityRequest,
+    RecordCodingSessionRequest, RecordRoundRequest, RecordRunEventRequest,
+    RecordSessionUsageRequest, RecordTestOutcomeRequest, RecordVerificationReceiptRequest,
+    RecordVerifierExecutionRequest, RecordVerifierStageReceiptRequest, RecordWorkLessonRequest,
+    UpdateRunFieldsRequest,
 };
 
 use crate::config::{AgentActor, AgentPolicy, ControllerConfig};
@@ -1902,8 +1903,11 @@ impl PipelineContext {
     }
 
     pub(crate) fn is_remote_runtime(&self) -> bool {
-        self.config.buzz.is_some()
-            || self.config.runtime == order_up_core::config::RuntimeMode::Remote
+        self.config.is_remote_runtime()
+    }
+
+    pub(crate) fn attempt_ceiling(&self) -> order_up_core::model::AttemptCeiling {
+        crate::cook::attempt_ceiling(&self.config, self.paseo.as_ref())
     }
 
     pub(crate) async fn ingest_coder_attempt_events(
@@ -2155,6 +2159,7 @@ impl PipelineContext {
                     .then_some(self.config.limits.max_setup_failures),
                 detail_json,
                 summary,
+                ceiling: self.attempt_ceiling(),
             })
             .await
         {
@@ -9816,23 +9821,64 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             executed.reviewer.provider,
                             &head[..head.len().min(8)]
                         ),
+                        ceiling: self.attempt_ceiling(),
                     })
                     .await?;
-                if queued {
-                    let _ = self
-                        .capture_checkpoint_best_effort(
-                            run,
-                            repo,
-                            base,
-                            "review_revision",
-                            None,
-                            None,
-                            None,
-                            Some(&findings_summary),
-                            false,
-                        )
-                        .await;
-                    return Ok(());
+                match queued {
+                    QueueReviewRevisionOutcome::Queued => {
+                        let _ = self
+                            .capture_checkpoint_best_effort(
+                                run,
+                                repo,
+                                base,
+                                "review_revision",
+                                None,
+                                None,
+                                None,
+                                Some(&findings_summary),
+                                false,
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                    QueueReviewRevisionOutcome::AttemptCeiling { attempt, cap } => {
+                        // Record the reviewed candidate at this attempt for inspection.
+                        // A metadata-only checkpoint cannot restore files, so the
+                        // summary names the checkpoint without promising recovery.
+                        let checkpoint = self
+                            .capture_checkpoint_best_effort(
+                                run,
+                                repo,
+                                base,
+                                "review_revision",
+                                None,
+                                None,
+                                None,
+                                Some(&findings_summary),
+                                false,
+                            )
+                            .await;
+                        let recorded = match checkpoint.as_deref() {
+                            Some(id) => self
+                                .db
+                                .latest_run_checkpoint(&run.id, Some(run.attempt))
+                                .await
+                                .ok()
+                                .flatten()
+                                .filter(|cp| cp.id == id),
+                            None => None,
+                        };
+                        let kept = ceiling_checkpoint_note(
+                            checkpoint.as_deref(),
+                            recorded.as_ref(),
+                            head,
+                            tree,
+                        );
+                        bail!(
+                            "The independent review needs attention.\nLocal cook runs are limited to {cap} attempts and this run is at attempt {attempt}, so no revision round was queued.{kept} Queue a fresh run to apply these findings.\n{findings_summary}"
+                        );
+                    }
+                    QueueReviewRevisionOutcome::Skipped => {}
                 }
             }
 
@@ -11665,6 +11711,33 @@ fn is_github_read_only_err(err: &order_up_adapters::AdapterError) -> bool {
         || msg.contains("resource not accessible by personal access token")
 }
 
+/// Summary note for the checkpoint captured when the local cook ceiling stops a
+/// review revision. The checkpoint ID is neutral: a `metadata_only` row holds no
+/// patch, and restore verification runs later, so the note never promises that
+/// the candidate can be recovered. It cites the reviewed head only when the
+/// stored metadata names exactly the reviewed head and tree.
+fn ceiling_checkpoint_note(
+    checkpoint_id: Option<&str>,
+    recorded: Option<&order_up_db::RunCheckpointRow>,
+    head: &str,
+    tree: &str,
+) -> String {
+    let Some(id) = checkpoint_id else {
+        return String::new();
+    };
+    let mut note = format!(" Checkpoint `{id}` was recorded for this attempt.");
+    if let Some(cp) = recorded.filter(|cp| {
+        cp.id == id && cp.head_sha.as_deref() == Some(head) && cp.tree_sha.as_deref() == Some(tree)
+    }) {
+        note.push_str(&format!(
+            " Its metadata names reviewed head `{}` ({}).",
+            &head[..head.len().min(8)],
+            cp.storage_kind
+        ));
+    }
+    note
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12503,6 +12576,69 @@ diff --git a/src/lib.rs b/src/lib.rs
                 "sandbox_template=rust@sha256:abc",
             );
             assert_eq!(actual, expected);
+        }
+    }
+
+    fn ceiling_checkpoint(
+        storage_kind: &str,
+        head: Option<&str>,
+        tree: Option<&str>,
+    ) -> order_up_db::RunCheckpointRow {
+        serde_json::from_value(serde_json::json!({
+            "id": "cp-1", "run_id": "r1", "attempt": 3, "seq": 1,
+            "created_at": "c", "trigger": "review_revision",
+            "storage_kind": storage_kind, "base_sha": "base",
+            "head_sha": head, "tree_sha": tree, "profile_hash": "p",
+            "fingerprint": "f", "changed_paths": [], "progress_json": "{}",
+            "verification_status": "pending",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ceiling_checkpoint_note_names_checkpoint_without_promising_recovery() {
+        let head = "0123456789abcdef";
+        let tree = "fedcba9876543210";
+        assert_eq!(ceiling_checkpoint_note(None, None, head, tree), "");
+
+        // Metadata-only with stale or missing head/tree: neutral ID only.
+        for cp in [
+            ceiling_checkpoint("metadata_only", None, None),
+            ceiling_checkpoint("metadata_only", Some("other"), Some(tree)),
+            ceiling_checkpoint("local_patch", Some(head), Some("other")),
+        ] {
+            let note = ceiling_checkpoint_note(Some("cp-1"), Some(&cp), head, tree);
+            assert_eq!(note, " Checkpoint `cp-1` was recorded for this attempt.");
+        }
+        // Lookup failure still reports the captured ID neutrally.
+        assert_eq!(
+            ceiling_checkpoint_note(Some("cp-1"), None, head, tree),
+            " Checkpoint `cp-1` was recorded for this attempt."
+        );
+        // A different checkpoint row never lends its metadata to this ID.
+        let other = ceiling_checkpoint("local_patch", Some(head), Some(tree));
+        assert_eq!(
+            ceiling_checkpoint_note(Some("cp-2"), Some(&other), head, tree),
+            " Checkpoint `cp-2` was recorded for this attempt."
+        );
+
+        // Exact reviewed head and tree: cite the head and storage, still no promise.
+        for kind in ["metadata_only", "local_patch"] {
+            let cp = ceiling_checkpoint(kind, Some(head), Some(tree));
+            let note = ceiling_checkpoint_note(Some("cp-1"), Some(&cp), head, tree);
+            assert_eq!(
+                note,
+                format!(" Checkpoint `cp-1` was recorded for this attempt. Its metadata names reviewed head `01234567` ({kind}).")
+            );
+        }
+        for cp in [
+            ceiling_checkpoint("metadata_only", Some(head), Some(tree)),
+            ceiling_checkpoint("local_patch", Some(head), Some(tree)),
+        ] {
+            let note = ceiling_checkpoint_note(Some("cp-1"), Some(&cp), head, tree).to_lowercase();
+            for promise in ["keeps", "restor", "recover"] {
+                assert!(!note.contains(promise), "{note}");
+            }
         }
     }
 }
