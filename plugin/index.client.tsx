@@ -6,8 +6,6 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { OrderUpScreen } from "./client/board";
 import { OrderUpSidebar } from "./client/order-up-sidebar";
 import { AgentWorkstream, WorkspaceStage } from "./client/agent-panel";
-import { Workstreams } from "./client/workstreams";
-import { InboxScreen } from "./client/inbox";
 import { orderUpBoard } from "./shared/workstreams";
 import { builderPulse } from "./shared/builder-board";
 import {
@@ -108,9 +106,6 @@ export default function contribute(client: PluginClientContext) {
       registerSidebarRow(null, null);
     });
 
-  // The roadmap keeps its screen, reached from order up, without a second entry.
-  client.addScreen({id:"workstreams", title:"order up · Roadmap", Component:Workstreams});
-  client.addScreen({id:"inbox", title:"order up · Inbox", Component:InboxScreen});
   // Beside an agent's chat, and on the sidebar row of the workspace it works in.
   client.addAgentPanel({id:"order-up-workstream", title:"order up", icon:"LayoutDashboard",
     Component:AgentWorkstream});
