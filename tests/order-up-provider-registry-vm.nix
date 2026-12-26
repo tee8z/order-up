@@ -102,7 +102,7 @@ in pkgs.testers.runNixOSTest {
         assert spec["command"] == ["/run/current-system/sw/bin/order-up-cook-" + name]
         assert spec["paseoTools"] == {"enabled": False} and "WebSearch" in spec["disallowedTools"]
         assert len(spec["models"]) == 2
-    assert overrides["kitchen-codex"]["options"]["web_search"] == "disabled"
+    assert overrides["kitchen-codex"]["options"] == {"web_search": "disabled", "approval_policy": "never"}
     before = machine.succeed("systemctl show paseo -p MainPID --value; stat -c '%i %y' " + settings)
     machine.succeed("systemctl restart order-up-cook-providers.service")
     assert machine.succeed("systemctl show paseo -p MainPID --value; stat -c '%i %y' " + settings) == before

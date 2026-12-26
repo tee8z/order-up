@@ -11,6 +11,7 @@ let
 
   managedCodex = pkgs.writeText "order-up-codex-config.toml" ''
     sandbox_mode = "workspace-write"
+    approval_policy = "never"
     tool_output_token_limit = 6000
     model_auto_compact_token_limit = 200000
     model_verbosity = "low"
