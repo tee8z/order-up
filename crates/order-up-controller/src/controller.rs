@@ -44,9 +44,9 @@ use order_up_core::dreams::{
 use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
-    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, ConsolidationBrief,
-    BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK, PR_REVISE_TASK, REGRESSION_FIX_TASK,
-    SKILL_CONSOLIDATE_TASK,
+    friction_upkeep_fingerprint, rule_promotions, run_task_kind, skill_consolidate_lesson_ids,
+    ConsolidationBrief, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK,
+    PR_REVISE_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::workstreams::PaseoDecisionChat;
 use order_up_core::{format_utc_seconds, OrderUpError};
@@ -1872,6 +1872,20 @@ impl Controller {
             Vec::with_capacity(due_targets.len());
 
         for (target_id, dreams_cfg) in due_targets {
+            if let Err(err) = self
+                .triage_coder_friction_for_target(
+                    &target_id,
+                    &registry.targets[&target_id],
+                    &dreams_cfg,
+                )
+                .await
+            {
+                tracing::warn!(
+                    target = %target_id,
+                    error = %err,
+                    "order-up-controller: nightly coder friction triage failed for target"
+                );
+            }
             match self
                 .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
                     area: None,
@@ -1987,6 +2001,393 @@ impl Controller {
             .or_else(|| Some(now_secs.saturating_add(DEFAULT_DREAMS_INTERVAL_SECS as i64)));
         self.lock_tick_state().next_dreams_check_unix = next_due;
         Ok(outcomes)
+    }
+
+    /// Execute nightly coder friction triage for a single enrolled target (used by
+    /// deterministic tests and on-demand inspection).
+    pub async fn run_friction_triage_for_target_now(
+        &self,
+        target_id: &str,
+    ) -> Result<crate::friction_triage::FrictionTriageSummary> {
+        Self::ensure_direct_queue_allowed()?;
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+        self.triage_coder_friction_for_target(target_id, profile, &profile.dreams)
+            .await
+    }
+
+    /// Prune expired uncorroborated coder friction complaints and triage corroborated
+    /// clusters for one target into either bounded draft `upkeep` runs or deduped
+    /// `kitchen-proposed` owner-decision issues (OUOSS-38).
+    async fn triage_coder_friction_for_target(
+        &self,
+        target_id: &str,
+        profile: &order_up_core::config::TargetProfile,
+        dreams_cfg: &order_up_core::config::TargetDreamsConfig,
+    ) -> Result<crate::friction_triage::FrictionTriageSummary> {
+        use crate::friction_triage::{
+            classify_friction_cluster, friction_issue_source, friction_upkeep_run_uuid,
+            render_owner_decision_note, render_owner_issue_description, render_owner_issue_title,
+            render_upkeep_instructions, render_upkeep_title, FrictionRoute, FrictionTriageSummary,
+        };
+
+        let pruned_expired = self
+            .deps
+            .db
+            .prune_expired_coder_friction(target_id.to_owned(), dreams_cfg.friction_retention_days)
+            .await?;
+        let mut summary = FrictionTriageSummary {
+            target_id: target_id.to_owned(),
+            pruned_expired,
+            ..Default::default()
+        };
+        if !dreams_cfg.friction_triage {
+            return Ok(summary);
+        }
+
+        let (clusters, rows) = self
+            .deps
+            .db
+            .read_handle()
+            .coder_friction_report(Some(target_id), true, 500)
+            .await?;
+        let corroborated: Vec<_> = clusters.into_iter().filter(|c| c.corroborated).collect();
+        if corroborated.is_empty() {
+            return Ok(summary);
+        }
+
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        let active_friction_runs: std::collections::BTreeMap<String, String> = active_runs
+            .into_iter()
+            .filter(|r| r.target_id == target_id)
+            .filter_map(|r| {
+                friction_upkeep_fingerprint(r.task_spec.as_deref()).map(|fp| (fp, r.id))
+            })
+            .collect();
+
+        let cap = dreams_cfg.friction_max_per_sweep;
+        let mut dispatched = 0u32;
+        let mut cached_project_id: Option<Option<i64>> = None;
+
+        for cluster in &corroborated {
+            let matching_rows: Vec<&order_up_db::CoderFrictionRow> = rows
+                .iter()
+                .filter(|r| r.fingerprint == cluster.fingerprint)
+                .collect();
+            let route = match classify_friction_cluster(cluster) {
+                FrictionRoute::DraftUpkeepPr if profile.uses_git_queue() => {
+                    FrictionRoute::OwnerIssue {
+                        reason: "target uses git-queue without draft PRs; owner review required"
+                            .to_owned(),
+                    }
+                }
+                FrictionRoute::DraftUpkeepPr => {
+                    let run_uuid = friction_upkeep_run_uuid(target_id, &cluster.fingerprint);
+                    let run_uuid_str = run_uuid.to_string();
+                    if let Some(existing_id) = active_friction_runs.get(&cluster.fingerprint) {
+                        let _ = self
+                            .deps
+                            .db
+                            .mark_coder_friction_consolidated(
+                                target_id.to_owned(),
+                                cluster.fingerprint.clone(),
+                                format!("run:{existing_id}"),
+                            )
+                            .await?;
+                        summary.deduped_existing += 1;
+                        continue;
+                    }
+                    if let Some(prior) = self.deps.db.read_handle().run_by_id(&run_uuid_str).await?
+                    {
+                        let prior_active_or_succeeded = ACTIVE_STAGES
+                            .contains(&prior.stage.as_str())
+                            || matches!(prior.stage.as_str(), "done" | "merged");
+                        if !prior_active_or_succeeded {
+                            FrictionRoute::OwnerIssue {
+                                reason: format!(
+                                    "previous automated upkeep run `{}` ended in `{}`; owner review required",
+                                    prior.id, prior.stage
+                                ),
+                            }
+                        } else {
+                            let _ = self
+                                .deps
+                                .db
+                                .mark_coder_friction_consolidated(
+                                    target_id.to_owned(),
+                                    cluster.fingerprint.clone(),
+                                    format!("run:{}", prior.id),
+                                )
+                                .await?;
+                            summary.deduped_existing += 1;
+                            continue;
+                        }
+                    } else {
+                        FrictionRoute::DraftUpkeepPr
+                    }
+                }
+                other => other,
+            };
+
+            if dispatched >= cap {
+                summary.skipped_cap += 1;
+                continue;
+            }
+
+            match route {
+                FrictionRoute::DraftUpkeepPr => {
+                    let run_uuid = friction_upkeep_run_uuid(target_id, &cluster.fingerprint);
+                    let run_uuid_str = run_uuid.to_string();
+                    let title = render_upkeep_title(target_id, cluster);
+                    let instructions =
+                        render_upkeep_instructions(target_id, cluster, &matching_rows);
+                    let task_spec = serde_json::to_string(&json!({
+                        "inputs": {
+                            "kind": FRICTION_UPKEEP_TASK,
+                            "target_id": target_id,
+                            "fingerprint": cluster.fingerprint,
+                            "friction_kind": cluster.kind,
+                            "paths": cluster.paths,
+                        }
+                    }))?;
+                    let ids = TrackerlessIds {
+                        prefix: "FRIC",
+                        run: run_uuid,
+                        issue: run_uuid,
+                    };
+                    match self
+                        .enqueue_trackerless_run(
+                            target_id,
+                            title,
+                            instructions,
+                            None,
+                            ids,
+                            Some("upkeep".to_owned()),
+                            Some(task_spec),
+                            format!(
+                                "Queued nightly friction upkeep draft PR for `{target_id}` (`{}` across {} runs).",
+                                cluster.fingerprint, cluster.distinct_runs
+                            ),
+                        )
+                        .await
+                    {
+                        Ok((outcome, _)) => {
+                            let _ = self
+                                .deps
+                                .db
+                                .mark_coder_friction_consolidated(
+                                    target_id.to_owned(),
+                                    cluster.fingerprint.clone(),
+                                    format!("run:{}", outcome.run_id),
+                                )
+                                .await?;
+                            summary.queued_upkeep_runs.push(outcome.run_id);
+                            dispatched += 1;
+                        }
+                        Err(err)
+                            if matches!(
+                                err.downcast_ref::<OrderWriteError>(),
+                                Some(OrderWriteError::Domain(OrderUpError::Conflict(_)))
+                            ) =>
+                        {
+                            let _ = self
+                                .deps
+                                .db
+                                .mark_coder_friction_consolidated(
+                                    target_id.to_owned(),
+                                    cluster.fingerprint.clone(),
+                                    format!("run:{run_uuid_str}"),
+                                )
+                                .await?;
+                            summary.deduped_existing += 1;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                FrictionRoute::OwnerIssue { reason } => {
+                    let project_id = match cached_project_id {
+                        Some(pid) => pid,
+                        None => {
+                            let resolved = if profile.project.trim().is_empty() {
+                                None
+                            } else {
+                                match self.deps.tracker.projects().await {
+                                    Ok(projects) => projects
+                                        .into_iter()
+                                        .find(|p| p.identifier == profile.project)
+                                        .map(|p| p.id),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            target = %target_id,
+                                            error = %err,
+                                            "order-up-controller: failed to list tracker projects during friction triage"
+                                        );
+                                        summary.deferred_errors += 1;
+                                        continue;
+                                    }
+                                }
+                            };
+                            cached_project_id = Some(resolved);
+                            resolved
+                        }
+                    };
+                    let Some(project_id) = project_id else {
+                        tracing::warn!(
+                            target = %target_id,
+                            project = %profile.project,
+                            fingerprint = %cluster.fingerprint,
+                            "order-up-controller: skipping owner friction issue because target tracker project was not found"
+                        );
+                        summary.deferred_errors += 1;
+                        continue;
+                    };
+
+                    let source = friction_issue_source(target_id, &cluster.fingerprint);
+                    let marker = format!("<!-- {source} -->");
+                    let title = render_owner_issue_title(target_id, cluster);
+                    let existing = match self
+                        .deps
+                        .tracker
+                        .created_with(project_id, &source, &title, &marker)
+                        .await
+                    {
+                        Ok(found) => found,
+                        Err(err) => {
+                            tracing::warn!(
+                                target = %target_id,
+                                fingerprint = %cluster.fingerprint,
+                                error = %err,
+                                "order-up-controller: tracker dedup lookup failed for friction cluster; deferring"
+                            );
+                            summary.deferred_errors += 1;
+                            continue;
+                        }
+                    };
+                    let owner = self.deps.config.owner.trim();
+                    if let Some(found) = existing.first() {
+                        // Lific increments `seq` on both adding and clearing a wait (see
+                        // `controller::discovery::resume_decision`). Only recover a missing
+                        // initial owner decision wait while `seq <= 1` on backlog so an
+                        // owner-cleared wait (`seq >= 2`) is never reopened.
+                        if !owner.is_empty()
+                            && found.status == "backlog"
+                            && found.waits.is_empty()
+                            && found.seq.is_none_or(|s| s <= 1)
+                        {
+                            let note = render_owner_decision_note(target_id, cluster, &reason);
+                            if let Err(err) = self
+                                .deps
+                                .tracker
+                                .add_user_wait(found.id, owner, &note)
+                                .await
+                            {
+                                tracing::warn!(
+                                    target = %target_id,
+                                    issue = %found.identifier,
+                                    error = %err,
+                                    "order-up-controller: retry of owner decision wait failed; keeping cluster unconsolidated"
+                                );
+                                summary.deferred_errors += 1;
+                                continue;
+                            }
+                        }
+                        let _ = self
+                            .deps
+                            .db
+                            .mark_coder_friction_consolidated(
+                                target_id.to_owned(),
+                                cluster.fingerprint.clone(),
+                                format!("issue:{}", found.identifier),
+                            )
+                            .await?;
+                        summary.deduped_existing += 1;
+                        continue;
+                    }
+                    let description = render_owner_issue_description(
+                        target_id,
+                        cluster,
+                        &matching_rows,
+                        &reason,
+                        &source,
+                    );
+                    let issue = match self
+                        .deps
+                        .tracker
+                        .create_issue(&CreateIssueRequest {
+                            project_id,
+                            title,
+                            description,
+                            source,
+                            labels: vec!["kitchen-proposed".to_owned()],
+                        })
+                        .await
+                    {
+                        Ok(created) => created,
+                        Err(err) => {
+                            tracing::warn!(
+                                target = %target_id,
+                                fingerprint = %cluster.fingerprint,
+                                error = %err,
+                                "order-up-controller: failed to create owner friction issue; deferring"
+                            );
+                            summary.deferred_errors += 1;
+                            continue;
+                        }
+                    };
+                    if !owner.is_empty() {
+                        let note = render_owner_decision_note(target_id, cluster, &reason);
+                        if let Err(err) = self
+                            .deps
+                            .tracker
+                            .add_user_wait(issue.id, owner, &note)
+                            .await
+                        {
+                            tracing::warn!(
+                                target = %target_id,
+                                issue = %issue.identifier,
+                                error = %err,
+                                "order-up-controller: failed to attach owner decision wait; leaving cluster unconsolidated for retry"
+                            );
+                            summary.deferred_errors += 1;
+                            dispatched += 1;
+                            continue;
+                        }
+                    }
+                    let _ = self
+                        .deps
+                        .db
+                        .mark_coder_friction_consolidated(
+                            target_id.to_owned(),
+                            cluster.fingerprint.clone(),
+                            format!("issue:{}", issue.identifier),
+                        )
+                        .await?;
+                    summary.filed_owner_issues.push(issue.identifier);
+                    dispatched += 1;
+                }
+            }
+        }
+
+        if summary.pruned_expired > 0
+            || !summary.queued_upkeep_runs.is_empty()
+            || !summary.filed_owner_issues.is_empty()
+            || summary.deferred_errors > 0
+        {
+            tracing::info!(
+                target = %target_id,
+                pruned_expired = summary.pruned_expired,
+                queued_upkeep = summary.queued_upkeep_runs.len(),
+                filed_issues = summary.filed_owner_issues.len(),
+                deduped = summary.deduped_existing,
+                skipped_cap = summary.skipped_cap,
+                deferred_errors = summary.deferred_errors,
+                "order-up-controller: completed nightly coder friction triage for target"
+            );
+        }
+        Ok(summary)
     }
 
     /// Await all currently spawned background land-queue tasks cleanly (used by deterministic tests).

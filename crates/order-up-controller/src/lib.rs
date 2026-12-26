@@ -22,6 +22,7 @@ pub mod delivery_forecasts;
 mod exit_interviews;
 pub mod fanout;
 mod fleet_learning;
+pub mod friction_triage;
 pub mod git_queue;
 pub mod job_events;
 pub mod land_dry_run;
@@ -68,6 +69,7 @@ pub use fanout::{
     run_fanout, run_fanout_with_control, FanoutControl, FanoutOutcome, FanoutResult, FanoutUnit,
     UnitOutcome, DEFAULT_TEARDOWN_GRACE,
 };
+pub use friction_triage::{FrictionRoute, FrictionTriageSummary};
 pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJobBindStore};
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
 pub use order_up_adapters::cluster;

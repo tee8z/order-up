@@ -44,7 +44,8 @@ use order_up_core::land_queue::{
 use order_up_core::lessons::{
     pr_review_inputs, pr_revise_inputs, regression_fix_inputs, run_task_kind,
     skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, PrReviseInputs,
-    BOOTSTRAP_VERIFICATION_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK,
+    SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::test_health::{
@@ -3619,6 +3620,7 @@ impl PipelineContext {
         let task_kind = match kind.as_deref() {
             Some(
                 k @ (BOOTSTRAP_VERIFICATION_TASK
+                | FRICTION_UPKEEP_TASK
                 | REGRESSION_FIX_TASK
                 | SKILL_CONSOLIDATE_TASK
                 | order_up_core::lessons::PR_REVISE_TASK
@@ -9607,7 +9609,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         if !profile.auto_open_pr || profile.uses_git_queue() {
             return Ok(false);
         }
-        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK) {
+        if matches!(
+            run_task_kind(run.task_spec.as_deref()).as_deref(),
+            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK)
+        ) {
             return Ok(false);
         }
         if self.db.buzz_review(&run.id).await?.is_some() {
@@ -9637,6 +9642,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
             Some(BOOTSTRAP_VERIFICATION_TASK) => format!(
                 "\n\nOrderup verification bootstrap draft PR for `{}`. Review `.order-up.toml` and `.agents/skills/` carefully and run a manual verification trial before merging — drafted commands are statically validated and never auto-executed or auto-landed.",
+                run.target_id
+            ),
+            Some(FRICTION_UPKEEP_TASK) => format!(
+                "\n\nOrderup nightly friction upkeep draft PR for `{}` addressing a corroborated low-risk repository papercut strictly outside protected paths. Review the diff and verification evidence before promoting or merging.",
                 run.target_id
             ),
             _ => String::new(),
@@ -10164,9 +10173,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
-        let is_bootstrap_task =
-            run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
-        let auto_promote = profile.auto_open_pr && !named_review && !is_bootstrap_task;
+        let task_kind = run_task_kind(run.task_spec.as_deref());
+        let is_bootstrap_task = task_kind.as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
+        let is_draft_only_task = matches!(
+            task_kind.as_deref(),
+            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK)
+        );
+        let auto_promote = profile.auto_open_pr && !named_review && !is_draft_only_task;
 
         let (pr_url, promotion) = if let Some(found) = existing {
             if found.state != PullRequestState::Open {
