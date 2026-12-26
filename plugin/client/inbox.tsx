@@ -1,324 +1,35 @@
-import { attemptLabel, retryAllowed } from "./flow-view";
 import { InboxFeedback, ShareFeedback } from "./feedback";
 import { combinePages, currentShareChat, previewKey, shareControls, shareGroups, type Preview } from "./share-digest";
 import { DeliveryPanel } from "./delivery";
 import { useAgents, useRpc, type AgentRef, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { ExternalLink, Markdown } from "@getpaseo/plugin/client/ui";
+import { Markdown } from "@getpaseo/plugin/client/ui";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { kitchenRpc, type Digest, type Issue, type Run } from "../shared/contracts";
+import { kitchenRpc, type Digest, type Run } from "../shared/contracts";
 import { orderUpSnapshot } from "../shared/decisions";
 import { MaintenanceForm } from "./maintenance";
-import { AgentChip } from "./agent-chip";
-import { decodeAgents, encodeAgentGroup } from "./andon-view";
-import { agentsOf, rank, runOf, working, type Grouped } from "./board-view";
+import { rank, runOf, working, type Grouped } from "./board-view";
+import { ago, currentRuns, laneOf, readAt, taskGroups } from "./inbox-view";
 import {
-  formatProviderModel,
-  independenceLabel,
-  interactiveProviderStatus,
-  providerDisplayName,
-  providerFamilyLabel,
-  providerLiveStatusSpec,
-  providerModelSummary,
-  type LiveStatusTone,
-} from "./provider-format";
-import {
-  ago,
-  currentRuns,
-  filterCatalogModels,
-  formatScheduleTime,
-  isValidScheduleTime,
-  laneOf,
-  MODEL_ID,
-  readAt,
-  runTone,
-  slugFamily,
-  taskGroups,
-  type RunTone,
-} from "./inbox-view";
-import {
-  ChitDivider,
-  HEAT_LAMP_TINT,
-  PASS_BRASS,
-  PassClocheMark,
-  PassRailRule,
-  PassTag,
-  passBrassText,
-} from "./pass-ui";
+  InboxIssueCard,
+  InboxRunCard,
+  PillButton,
+  STAGE_NAME,
+  SectionEyebrow,
+  StatusPill,
+} from "./inbox-cards";
+import { ChitDivider, HEAT_LAMP_TINT, passBrassText } from "./pass-ui";
 import type { RpcInput } from "@getpaseo/plugin";
 import { currentChat, currentRunChat, inboxStatus, ownerInbox, type OwnerCard } from "./owner-inbox";
 import { openPaseoAgent } from "./web";
 
-type Colors = PluginScreenProps["theme"]["colors"];
-
-const stageName: Record<string, string> = {
-  queued: "Queued",
-  preparing: "Preparing",
-  coding: "Building the change",
-  packaging: "Saving candidate",
-  verification_queued: "Waiting for verification",
-  review_queued: "Waiting for review",
-  checking: "Running checks",
-  reviewing: "Sous Chef review",
-  ready: "Ready for review",
-  publish_queued: "Preparing pull request",
-  publishing: "Publishing draft",
-  publication_attention: "Checking publication",
-  publication_retry: "Retrying publication",
-  pr_open: "Pull request open",
-  merged: "Pull request merged",
-  closed: "Pull request closed",
-  needs_you: "Needs you",
-  failed: "Checks failed",
-  interrupted: "Interrupted",
-  cancelled: "Stopped",
-  done: "Complete",
-  claiming: "Queuing",
-};
 const fleetPreparation: Record<string, string> = {
   linked: "No implementation run",
   creating: "Creation unconfirmed",
   linking: "Link pending",
   rejected: "Creation rejected",
 };
-function toneColor(tone: RunTone, c: Colors): string {
-  switch (tone) {
-    case "danger":
-      return c.statusDanger;
-    case "warning":
-      return c.statusWarning;
-    case "accent":
-      return c.accent;
-    case "success":
-      return c.statusSuccess;
-    default:
-      return c.foregroundMuted;
-  }
-}
-
-function liveToneColor(tone: LiveStatusTone, c: Colors): string {
-  switch (tone) {
-    case "success":
-      return c.statusSuccess;
-    case "warning":
-      return c.statusWarning;
-    case "danger":
-      return c.statusDanger;
-    default:
-      return c.foregroundMuted;
-  }
-}
-
-function SectionEyebrow({
-  num,
-  accent,
-  tail,
-  right,
-  c,
-}: {
-  num?: string;
-  accent: string;
-  tail?: string;
-  right?: ReactNode;
-  c: Colors;
-}) {
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        flexWrap: "wrap",
-        justifyContent: "space-between",
-        alignItems: "center",
-        marginBottom: 8,
-      }}
-    >
-      <Text
-        accessibilityRole="header"
-        style={{
-          color: c.foregroundMuted,
-          fontSize: 11,
-          fontWeight: "700",
-          letterSpacing: 0.8,
-          marginRight: 8,
-        }}
-      >
-        {num ? `${num} · ` : ""}
-        <Text style={{ color: passBrassText(c) }}>{accent}</Text>
-        {tail ? ` · ${tail}` : ""}
-      </Text>
-      {right}
-    </View>
-  );
-}
-
-function StatusPill({
-  label,
-  color,
-  tint,
-  c,
-}: {
-  label: string;
-  color: string;
-  tint?: string;
-  c: Colors;
-}) {
-  return (
-    <View
-      style={{
-        paddingHorizontal: 7,
-        paddingVertical: 2,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: color,
-        backgroundColor: tint ?? c.surface2,
-        alignSelf: "flex-start",
-      }}
-    >
-      <Text style={{ color, fontSize: 11, fontWeight: "700" }}>{label}</Text>
-    </View>
-  );
-}
-
-function SummaryTile({
-  eyebrow,
-  value,
-  sub,
-  toneColor: topColor,
-  tint,
-  compact,
-  action,
-  c,
-}: {
-  eyebrow: string;
-  value: string;
-  sub: string;
-  toneColor: string;
-  tint?: string;
-  compact: boolean;
-  action?: ReactNode;
-  c: Colors;
-}) {
-  return (
-    <View
-      style={{
-        flex: 1,
-        minWidth: compact ? "92%" : 220,
-        backgroundColor: tint ?? c.surface1,
-        borderRadius: 10,
-        padding: 12,
-        marginRight: 8,
-        marginBottom: 8,
-        borderWidth: 1,
-        borderTopWidth: 3,
-        borderColor: c.border,
-        borderTopColor: topColor,
-        justifyContent: "space-between",
-      }}
-    >
-      <View>
-        <Text
-          style={{
-            color: c.foregroundMuted,
-            fontSize: 10.5,
-            fontWeight: "700",
-            letterSpacing: 0.6,
-          }}
-        >
-          {eyebrow}
-        </Text>
-        <Text style={{ color: c.foreground, fontSize: 18, fontWeight: "800", marginTop: 3 }}>
-          {value}
-        </Text>
-        <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 3 }}>{sub}</Text>
-      </View>
-      {action ? <View style={{ marginTop: 4 }}>{action}</View> : null}
-    </View>
-  );
-}
-
-function PillButton({
-  label,
-  onPress,
-  disabled = false,
-  tone = "subtle",
-  selected = false,
-  c,
-  a11y,
-}: {
-  label: string;
-  onPress: () => void;
-  disabled?: boolean;
-  tone?: "primary" | "attention" | "danger" | "subtle" | "ghost";
-  selected?: boolean;
-  c: Colors;
-  a11y?: string;
-}) {
-  const borderColor = selected
-    ? c.accent
-    : tone === "primary"
-      ? c.accent
-      : tone === "attention"
-        ? c.statusWarning
-        : tone === "danger"
-          ? c.statusDanger
-          : c.border;
-  const backgroundColor = selected
-    ? c.surface2
-    : tone === "primary"
-      ? c.accent
-      : tone === "attention"
-        ? HEAT_LAMP_TINT
-        : tone === "ghost"
-          ? "transparent"
-          : c.surface2;
-  const textColor = selected
-    ? c.foreground
-    : tone === "primary"
-      ? c.accentForeground
-      : tone === "attention"
-        ? c.statusWarning
-        : tone === "danger"
-          ? c.statusDanger
-          : tone === "ghost"
-            ? c.foregroundMuted
-            : c.foreground;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={a11y ?? label}
-      accessibilityState={{ disabled, selected: selected || undefined }}
-      disabled={disabled}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        alignSelf: "flex-start",
-        minHeight: 44,
-        minWidth: 44,
-        justifyContent: "center",
-        alignItems: "center",
-        paddingHorizontal: 14,
-        paddingVertical: 8,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor,
-        backgroundColor,
-        opacity: disabled ? 0.5 : pressed ? 0.78 : 1,
-        marginRight: 8,
-        marginTop: 6,
-      })}
-    >
-      <Text
-        style={{
-          color: textColor,
-          fontSize: 12.5,
-          fontWeight: selected || tone === "primary" || tone === "attention" ? "700" : "600",
-        }}
-      >
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
 
 // only: the tabs to offer, when another screen hosts these controls and supplies its
 // own heading. openIssue: the task to open on arrival, so one board can hand off to it.
@@ -362,13 +73,7 @@ function HostInbox({
   const [editTitle, setEditTitle] = useState("");
   const [editDescription, setEditDescription] = useState("");
   const [targetId, setTargetId] = useState("");
-  const [hour, setHour] = useState("09");
-  const [minute, setMinute] = useState("00");
-  const [scheduleDirty, setScheduleDirty] = useState(false);
-  const [modelQuery, setModelQuery] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState("");
-  // Tickets whose earlier runs the owner asked to see. Collapsed by default.
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   // Scope caches to this host: never display another daemon's inbox after switching hosts.
   const key = ["lific-kitchen", host.id];
   const snapshot = useQuery({
@@ -409,10 +114,6 @@ function HostInbox({
         setChosenProject(undefined);
       }
       await cache.invalidateQueries({ queryKey: key });
-      if (input.action === "schedule") setScheduleDirty(false);
-      if (input.action === "builder_watcher") {
-        await cache.invalidateQueries({ queryKey: ["order-up.board", host.id] });
-      }
     },
     onError: async (error) => {
       setNotice(error.message);
@@ -427,29 +128,13 @@ function HostInbox({
     orderBy: (left, right) => rank(left) - rank(right),
     groupBy: runOf,
   }) as Grouped<AgentRef>;
-  // Live non-closed active agents on this host, used by Ops -> Providers to show which
-  // providers and models are actively running on the builder right now.
-  const liveAgentGroups = useAgents({
-    hosts: [host.id],
-    where: (agent) => agent.status !== "closed" && working(agent),
-    orderBy: (left, right) => rank(left) - rank(right),
-    groupBy: encodeAgentGroup,
-  });
-  const liveActiveAgents = decodeAgents(liveAgentGroups);
 
   const data = snapshot.data;
-  useEffect(() => {
-    if (!data?.schedule || scheduleDirty) return;
-    setHour(String(data.schedule.hour).padStart(2, "0"));
-    setMinute(String(data.schedule.minute).padStart(2, "0"));
-  }, [data?.schedule?.hour, data?.schedule?.minute, scheduleDirty]);
-
-  const prefs = data?.agents;
   const runs = data?.runs ?? [];
   const issues = data?.issues ?? [];
   const now = Date.now();
   // One card per ticket. A superseded attempt is history, not something to act on.
-  const { current, earlier } = currentRuns(runs);
+  const { current } = currentRuns(runs);
   const inbox = ownerInbox(issues, current);
   const complete = !!(data?.inbox && data.issues && data.runs) && !snapshot.error && !snapshot.isPaused;
   const [questionKey, setQuestionKey] = useState<string>();
@@ -551,591 +236,62 @@ function HostInbox({
     fontSize: 13.5,
   };
 
-  function ActionBtn({
-    label,
-    onPress,
-    disabled = false,
-    tone = "subtle",
-    selected: isSelected = false,
-    a11y,
-  }: {
-    label: string;
-    onPress: () => void;
-    disabled?: boolean;
-    tone?: "primary" | "attention" | "danger" | "subtle" | "ghost";
-    selected?: boolean;
-    a11y?: string;
-  }) {
-    return (
-      <PillButton
-        label={label}
-        onPress={onPress}
-        disabled={disabled || mutation.isPending}
-        tone={tone}
-        selected={isSelected}
-        c={c}
-        a11y={a11y}
-      />
-    );
-  }
-
   const act = (input: RpcInput<typeof kitchenRpc>) => {
     setNotice("");
     mutation.mutate(input);
   };
-  function changeProvider(
-    operation: "enable" | "disable" | "prefer" | "coder" | "reviewer",
-    provider: string | null,
-  ) {
-    if (prefs) act({ action: "agents", operation, provider, revision: prefs.revision });
-  }
-  function chooseModel(provider: string, model: string | null) {
-    if (prefs) act({ action: "agents", operation: "model", provider, model, revision: prefs.revision });
-  }
+  const selectIssue = (issueId: number) => {
+    setSelected(issueId);
+    setEditSeq(null);
+    setNotice("");
+  };
+  const openingDecisionKey =
+    openDecision.isPending && openDecision.variables?.wait
+      ? `${openDecision.variables.issue.id}/${openDecision.variables.wait.id}`
+      : null;
+  const openingRunId = openRunDecision.isPending ? openRunDecision.variables?.id ?? null : null;
+  const renderRunCard = (run: Run, showHeading = true) => (
+    <InboxRunCard
+      key={run.id}
+      run={run}
+      showHeading={showHeading}
+      selected={selected}
+      now={now}
+      hostId={host.id}
+      complete={complete}
+      busy={mutation.isPending}
+      hasTarget={Boolean(data?.targets?.some((t) => t.id === run.target_id))}
+      openingRunId={openingRunId}
+      c={c}
+      navigation={navigation}
+      onSelectIssue={selectIssue}
+      onOpenRunDecision={(targetRun) => openRunDecision.mutate(targetRun)}
+      onAct={act}
+    />
+  );
 
-  function moved(updated: string, created: string) {
-    const since = ago(updated, now);
-    const started = new Date(created);
-    return [
-      since && "Moved " + since,
-      !Number.isNaN(started.getTime()) &&
-        "started " +
-          started.toLocaleString([], {
-            month: "short",
-            day: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  }
-
-  function RunCard({ run, showHeading = true }: { run: Run; showHeading?: boolean }) {
-    const tone = runTone(run.stage);
-    const accent = toneColor(tone, c);
-    const isWarm = tone === "warning";
-    const coderBadge = formatProviderModel(run.coder_provider, run.coder_model);
-    const reviewerBadge = formatProviderModel(run.reviewer_provider, run.reviewer_model);
-    const stageText =
-      run.feedback_parent && run.stage === "publishing"
-        ? "Updating existing branch"
-        : stageName[run.stage] || run.stage;
-    const tagParts = [
-      run.feedback_parent ? "PR follow-up" : null,
-      attemptLabel(run),
-      run.stage_id ? `${run.stage_id} stage` : run.task_kind ? run.task_kind : null,
-    ].filter(Boolean);
-
-    return (
-      <View
-        style={{
-          ...card,
-          backgroundColor: isWarm ? HEAT_LAMP_TINT : c.surface1,
-          borderColor: tone === "danger" || tone === "warning" ? accent : c.border,
-          borderLeftWidth: 4,
-          borderLeftColor: accent,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              alignItems: "center",
-              flex: 1,
-              marginRight: 8,
-            }}
-          >
-            <View style={{ marginRight: 8, marginBottom: 2 }}>
-              <StatusPill label={stageText} color={accent} c={c} />
-            </View>
-            {showHeading && (
-              <Text
-                style={{
-                  color: c.foreground,
-                  fontSize: 12.5,
-                  fontWeight: "700",
-                  marginRight: 6,
-                }}
-              >
-                {run.identifier}
-              </Text>
-            )}
-            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-              {tagParts.join(" · ")}
-            </Text>
-          </View>
-          <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-            {moved(run.updated, run.created)}
-          </Text>
-        </View>
-
-        <ChitDivider marginVertical={7} />
-
-        {showHeading && (
-          <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "700" }}>{run.title}</Text>
-        )}
-        {(coderBadge || reviewerBadge) && (
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
-            {coderBadge && (
-              <View style={{ marginRight: 6, marginBottom: 4 }}>
-                <StatusPill label={`Line Cook · ${coderBadge}`} color={c.accent} c={c} />
-              </View>
-            )}
-            {reviewerBadge && (
-              <View style={{ marginRight: 6, marginBottom: 4 }}>
-                <StatusPill label={`Sous Chef · ${reviewerBadge}`} color={c.statusSuccess} c={c} />
-              </View>
-            )}
-          </View>
-        )}
-        {run.inbox_question && (
-          <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 8 }}>
-            {run.inbox_question.worker_agent_id ? `Worker ${run.inbox_question.worker_agent_id.slice(0, 8)}` : "Requester unavailable"}
-            {" · "}{ago(run.inbox_question.created, now) || "Request time unavailable"}
-            {run.inbox_question.parent_unavailable && " · Original chat unavailable"}
-          </Text>
-        )}
-        {!!run.summary && (
-          <Text
-            selectable
-            style={{
-              color: showHeading ? c.foregroundMuted : c.foreground,
-              fontSize: 13,
-              marginTop: showHeading ? 4 : 0,
-            }}
-          >
-            {run.summary}
-          </Text>
-        )}
-
-        {(run.head || run.published_head || run.pr_url) && (
-          <View
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              alignItems: "center",
-              marginTop: 8,
-              paddingTop: 8,
-              borderTopWidth: 1,
-              borderTopColor: c.border,
-            }}
-          >
-            {run.head && (
-              <Text
-                selectable
-                style={{
-                  color: c.foregroundMuted,
-                  fontFamily: "monospace",
-                  fontSize: 11.5,
-                  marginRight: 12,
-                  flexShrink: 1,
-                }}
-              >
-                {run.published_head ? "Original commit" : "Commit"} {run.head}
-              </Text>
-            )}
-            {run.published_head && (
-              <Text
-                selectable
-                style={{
-                  color: c.foregroundMuted,
-                  fontFamily: "monospace",
-                  fontSize: 11.5,
-                  marginRight: 12,
-                  flexShrink: 1,
-                }}
-              >
-                Published head {run.published_head}
-              </Text>
-            )}
-            {run.pr_url && (
-              <ExternalLink href={run.pr_url}>
-                <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "600" }}>
-                  Open draft PR ↗
-                </Text>
-              </ExternalLink>
-            )}
-          </View>
-        )}
-
-        {run.pr_url && run.ci_environment && (
-          <View
-            style={{
-              marginTop: 10,
-              padding: 10,
-              borderRadius: 8,
-              backgroundColor: c.surface0,
-              borderWidth: 1,
-              borderColor: c.border,
-              borderLeftWidth: 3,
-              borderLeftColor: c.statusWarning,
-            }}
-          >
-            <Text style={{ color: c.statusWarning, fontSize: 12, fontWeight: "700" }}>
-              CI environment needs attention
-            </Text>
-            <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
-              Last checked {new Date(run.ci_environment.observed).toLocaleString()}
-            </Text>
-            {run.ci_environment.checks.map((check) => (
-              <View key={check.url} style={{ marginTop: 6 }}>
-                <Text style={{ color: c.foreground, fontSize: 12.5 }}>{check.message}</Text>
-                <ExternalLink href={check.url}>
-                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
-                    {check.name} ↗
-                  </Text>
-                </ExternalLink>
-              </View>
-            ))}
-            {run.ci_environment.total > run.ci_environment.checks.length && (
-              <View style={{ marginTop: 6 }}>
-                <ExternalLink href={run.pr_url + "/checks"}>
-                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
-                    See all {run.ci_environment.total} affected jobs ↗
-                  </Text>
-                </ExternalLink>
-              </View>
-            )}
-          </View>
-        )}
-
-        {run.pr_url && run.owner_feedback && run.owner_feedback.total > 0 && (
-          <View
-            style={{
-              marginTop: 10,
-              padding: 10,
-              borderRadius: 8,
-              backgroundColor: c.surface0,
-              borderWidth: 1,
-              borderColor: c.border,
-              borderLeftWidth: 3,
-              borderLeftColor: c.accent,
-            }}
-          >
-            <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "700" }}>
-              Owner review feedback
-            </Text>
-            <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
-              Last checked {new Date(run.owner_feedback.observed).toLocaleString()}
-            </Text>
-            {!run.owner_feedback.reviews.length && (
-              <View style={{ marginTop: 6 }}>
-                <ExternalLink href={run.pr_url}>
-                  <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "600" }}>
-                    Read {run.owner_feedback.total} submitted reviews on GitHub ↗
-                  </Text>
-                </ExternalLink>
-              </View>
-            )}
-            {run.owner_feedback.reviews.map((review) => (
-              <View key={review.id} style={{ marginTop: 8 }}>
-                <ExternalLink href={run.pr_url + "#pullrequestreview-" + review.id}>
-                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
-                    {review.state === "CHANGES_REQUESTED" ? "Changes requested" : "Review comment"} ·{" "}
-                    {new Date(review.submitted_at).toLocaleDateString()} ↗
-                  </Text>
-                </ExternalLink>
-                {!!review.body && (
-                  <Text selectable style={{ color: c.foreground, fontSize: 12.5, marginTop: 2 }}>
-                    {review.body}
-                  </Text>
-                )}
-                {review.comments.map((comment) => (
-                  <View
-                    key={comment.id}
-                    style={{
-                      marginTop: 6,
-                      paddingLeft: 8,
-                      borderLeftWidth: 2,
-                      borderColor: c.border,
-                    }}
-                  >
-                    <ExternalLink href={run.pr_url + "#discussion_r" + comment.id}>
-                      <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
-                        {comment.path}
-                        {comment.line
-                          ? " · " +
-                            (comment.side === "LEFT"
-                              ? "base"
-                              : comment.side === "RIGHT"
-                                ? "head"
-                                : "diff") +
-                            " line " +
-                            comment.line
-                          : comment.original_line
-                            ? " · original diff line " + comment.original_line
-                            : ""}
-                      </Text>
-                    </ExternalLink>
-                    <Text selectable style={{ color: c.foreground, fontSize: 12.5 }}>
-                      {comment.body}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            ))}
-          </View>
-        )}
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 4 }}>
-          {run.inbox_question ? (
-            <ActionBtn
-              label={openRunDecision.isPending && openRunDecision.variables.id === run.id ? "Checking…" : "Open question"}
-              a11y={`Open question for ${run.identifier} in the originating conversation`}
-              disabled={!complete || openRunDecision.isPending || run.inbox_question.parent_unavailable || run.inbox_question.server_id !== host.id}
-              tone="attention"
-              onPress={() => openRunDecision.mutate(run)}
-            />
-          ) : run.agent_id && navigation && (
-            <ActionBtn
-              label="Open chat ↗"
-              tone="primary"
-              onPress={() => navigation.openAgent({ agentId: run.agent_id!, serverId: host.id })}
-            />
-          )}
-          {!selected && <ActionBtn label="View task" onPress={() => setSelected(run.issue_id)} />}
-          {run.stage === "ready" && run.head && (
-            <ActionBtn
-              label="Create draft PR for this commit"
-              tone="attention"
-              onPress={() => act({ action: "publish", run_id: run.id, head: run.head! })}
-            />
-          )}
-          {run.stage === "publication_attention" && run.head && (
-            <ActionBtn
-              label={
-                run.feedback_parent
-                  ? "Retry this signed follow-up"
-                  : "Retry publication for this commit"
-              }
-              tone="attention"
-              onPress={() => act({ action: "publish", run_id: run.id, head: run.head! })}
-            />
-          )}
-          {!run.feedback_parent && data?.targets?.some(t => t.id === run.target_id) &&
-            ["failed", "needs_you", "interrupted"].includes(run.stage) &&
-            retryAllowed(run) && (
-              <ActionBtn
-                label="Retry with latest replies"
-                tone={run.stage === "failed" ? "danger" : "attention"}
-                onPress={() => act({ action: "retry", run_id: run.id })}
-              />
-            )}
-          {[
-            "queued",
-            "preparing",
-            "coding",
-            "packaging",
-            "verification_queued",
-            "checking",
-            "review_queued",
-            "reviewing",
-            "ready",
-            "publish_queued",
-          ].includes(run.stage) && (
-            <ActionBtn
-              label={run.cancel ? "Stopping…" : "Stop run"}
-              tone="ghost"
-              disabled={!!run.cancel}
-              onPress={() => act({ action: "cancel", run_id: run.id })}
-            />
-          )}
-        </View>
-      </View>
-    );
-  }
-
-  function IssueCard({ issue, item }: { issue: Issue; item?: OwnerCard }) {
-    const wait = item?.wait;
-    const run = wait ? item?.run : runFor.get(issue.identifier);
-    const mine = agentsOf(run?.id ?? null, agents, issue.identifier);
-    const touched = ago(issue.updated_at, now);
-    const needsCall = Boolean(issue.needs_owner ?? (issue.needs_human && !issue.assignees.length));
-    const runAccent = run ? toneColor(runTone(run.stage), c) : null;
-    const leftColor = needsCall
-      ? c.statusWarning
-      : runAccent ?? (issue.status === "active" ? c.accent : c.border);
-
-    return (
-      <View
-        style={{
-          ...card,
-          backgroundColor: needsCall ? HEAT_LAMP_TINT : c.surface1,
-          borderColor: needsCall ? c.statusWarning : c.border,
-          borderLeftWidth: 4,
-          borderLeftColor: leftColor,
-        }}
-      >
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => {
-            setSelected(issue.id);
-            setEditSeq(null);
-            setNotice("");
-          }}
-          accessibilityLabel={[`${issue.identifier}: ${issue.title}`, wait?.decision_question || wait?.note].filter(Boolean).join(". ")}
-          style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
-          >
-            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-              <Text
-                style={{
-                  color: c.foreground,
-                  fontSize: 12,
-                  fontWeight: "700",
-                  marginRight: 8,
-                }}
-              >
-                {issue.identifier}
-              </Text>
-              <StatusPill
-                label={issue.status}
-                color={issue.status === "active" ? c.accent : c.foregroundMuted}
-                c={c}
-              />
-              {run && (
-                <View style={{ marginLeft: 6 }}>
-                  <StatusPill
-                    label={`${stageName[run.stage] || run.stage} · ${attemptLabel(run)}`}
-                    color={runAccent ?? c.foregroundMuted}
-                    c={c}
-                  />
-                </View>
-              )}
-            </View>
-            {!!touched && (
-              <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>updated {touched}</Text>
-            )}
-          </View>
-
-          <ChitDivider marginVertical={6} />
-
-          <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "700" }}>
-            {issue.title}
-          </Text>
-          {wait ? (
-            <Text style={{ color: c.foreground, fontSize: 15, lineHeight: 22, marginTop: 8 }}>
-              {wait.decision_question || wait.note || `Decision #${wait.id} awaiting your reply`}
-            </Text>
-          ) : issue.waits.length > 0 && (
-            <Text style={{ color: c.statusWarning, fontSize: 12.5, marginTop: 4 }}>
-              {issue.waits.map((w) => w.paseo_decision ? "Needs your call in Paseo" :
-                w.note || `Waiting for ${w.username || "a date"}`).join(" · ")}
-            </Text>
-          )}
-        </Pressable>
-        {item && wait && (
-          <View style={{ marginTop: 8 }}>
-            <Text style={{ color: c.foregroundMuted, fontSize: 13, marginBottom: 8 }}>
-              {run ? `${run.target_id} · ${attemptLabel(run)}` : `Lific · Request #${wait.id}`}
-              {" · "}{wait.created_by || "Requester unavailable"}
-              {" · "}{ago(wait.created_at, now) || "Request time unavailable"}
-              {wait.paseo_decision && !wait.paseo_agent_id ? " · Chat pending" : ""}
-            </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-              {wait.paseo_decision && wait.paseo_agent_id && (
-                <ActionBtn
-                  label={openDecision.isPending && openDecision.variables?.issue.id === issue.id && openDecision.variables?.wait?.id === wait.id ? "Checking…" : "Reply in Paseo"}
-                  a11y={`Reply to ${issue.identifier} request ${wait.id} in Paseo`}
-                  disabled={openDecision.isPending || !complete}
-                  tone="attention"
-                  onPress={() => openDecision.mutate(item)}
-                />
-              )}
-              <ActionBtn label="View task" a11y={`View ${issue.identifier} task and runs`}
-                onPress={() => setSelected(issue.id)} />
-            </View>
-          </View>
-        )}
-        {mine.map((agent) => (
-          <AgentChip
-            key={agent.key}
-            agent={agent}
-            c={c}
-            open={
-              navigation
-                ? (id) => navigation.openAgent({ agentId: id, serverId: host.id })
-                : undefined
-            }
-          />
-        ))}
-      </View>
-    );
-  }
-
-  function EarlierRuns({ lane }: { lane: string }) {
-    const older = earlier.get(lane) ?? [];
-    if (!older.length) return null;
-    const open = expanded.has(lane);
-    const toggle = () => {
-      const next = new Set(expanded);
-      if (open) next.delete(lane);
-      else next.add(lane);
-      setExpanded(next);
-    };
-    return (
-      <View style={{ marginTop: -4, marginBottom: 12 }}>
-        <ActionBtn
-          label={
-            open
-              ? "▾ Hide earlier runs"
-              : `▸ Show ${older.length} earlier ${older.length === 1 ? "run" : "runs"}`
-          }
-          tone="ghost"
-          onPress={toggle}
-        />
-        {open &&
-          older.map((run) => (
-            <View
-              key={run.id}
-              style={{
-                ...card,
-                marginTop: 6,
-                backgroundColor: c.surface0,
-                opacity: 0.85,
-              }}
-            >
-              <View
-                style={{
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                }}
-              >
-                <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600" }}>
-                  Superseded · {stageName[run.stage] || run.stage} · {attemptLabel(run)}
-                </Text>
-                <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                  {moved(run.updated, run.created)}
-                </Text>
-              </View>
-              {!!run.summary && (
-                <Text selectable style={{ color: c.foregroundMuted, fontSize: 12.5, marginTop: 6 }}>
-                  {run.summary}
-                </Text>
-              )}
-            </View>
-          ))}
-      </View>
-    );
-  }
+  const renderIssueCard = (
+    keyStr: string | number,
+    issue: (typeof issues)[number],
+    item?: OwnerCard,
+  ) => (
+    <InboxIssueCard
+      key={keyStr}
+      issue={issue}
+      item={item}
+      run={item?.wait ? item.run : runFor.get(issue.identifier)}
+      agents={agents}
+      now={now}
+      hostId={host.id}
+      complete={complete}
+      busy={mutation.isPending}
+      openingDecisionKey={openingDecisionKey}
+      c={c}
+      navigation={navigation}
+      onSelectIssue={selectIssue}
+      onOpenDecision={(ownerItem) => openDecision.mutate(ownerItem)}
+    />
+  );
 
   const selectedIssue = detail.data?.issue;
   const holds = selectedIssue?.waits.filter((w) => w.state === "holding") ?? [];
@@ -1182,53 +338,30 @@ function HostInbox({
   const targetChoice =
     choices.find((t) => t.id === targetId) ?? (choices.length === 1 ? choices[0] : undefined);
 
-  const visibleTabs = [
-    "Needs you",
-    "Tasks",
-    "Runs",
-    "Schedule",
-    ...(prefs ? ["Providers"] : []),
-    "New task",
-  ].filter((name) => !only || only.includes(name));
+  const visibleTabs = ["Needs you", "Tasks", "New task"].filter(
+    (name) => !only || only.includes(name),
+  );
 
   const controllerReady = Boolean(data?.health?.worker_ready && data?.health?.controller_live);
-  const scheduleEnabled = Boolean(data?.schedule?.enabled);
-  const configuredScheduleTime = formatScheduleTime(
-    data?.schedule?.hour ?? 9,
-    data?.schedule?.minute ?? 0,
-  );
-  const validScheduleTime = isValidScheduleTime(hour, minute);
-
-  const enrolledCount = prefs
-    ? prefs.order.filter((p) => !prefs.enrolled || prefs.enrolled.includes(p)).length
-    : 0;
 
   const content = (
     <View>
       {!only && (
         <View
           style={{
-            marginBottom: 14,
+            marginBottom: 12,
             borderBottomWidth: 1,
             borderBottomColor: c.border,
             paddingBottom: 10,
           }}
         >
-          <PassRailRule marginBottom={10} />
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-            <PassClocheMark />
-            <Text style={{ color: c.foreground, fontSize: 23, fontWeight: "800", marginRight: 8 }}>
-              order up
-            </Text>
-            <PassTag label="INBOX" c={c} />
-          </View>
-          <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 6 }}>
-            Decide what matters. Follow each change from task to verified pull request.
+          <Text style={{ color: c.foreground, fontSize: 22, fontWeight: "800" }}>
+            order up · Tasks
           </Text>
         </View>
       )}
 
-      {/* Top toolbar matching HealthView: sub-tabs left, Refresh & Back right */}
+      {/* Top toolbar: sub-tabs left, Refresh & Back right */}
       <View
         style={{
           flexDirection: "row",
@@ -1245,12 +378,7 @@ function HostInbox({
           {selected === null ? (
             visibleTabs.map((name) => {
               const isSelected = tab === name;
-              const badgeCount =
-                name === "Needs you"
-                  ? inbox.count
-                  : name === "Runs" && current.length > 0
-                    ? current.length
-                    : null;
+              const badgeCount = name === "Needs you" ? inbox.count : null;
               return (
                 <Pressable
                   key={name}
@@ -1454,7 +582,7 @@ function HostInbox({
           >
             {(snapshot.error || detail.error)?.message}
           </Text>
-          <ActionBtn
+          <PillButton c={c} disabled={mutation.isPending}
             label="Reconnect"
             tone="attention"
             onPress={() => {
@@ -1487,7 +615,7 @@ function HostInbox({
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             {notice.includes("changed") && (
-              <ActionBtn
+              <PillButton c={c} disabled={mutation.isPending}
                 label="Refresh task"
                 tone="primary"
                 onPress={() => {
@@ -1495,7 +623,7 @@ function HostInbox({
                 }}
               />
             )}
-            <ActionBtn label="Dismiss" tone="ghost" onPress={() => setNotice("")} />
+            <PillButton c={c} disabled={mutation.isPending} label="Dismiss" tone="ghost" onPress={() => setNotice("")} />
           </View>
         </View>
       )}
@@ -1528,16 +656,16 @@ function HostInbox({
                 }
                 c={c}
               />
-              {inbox.cards.filter(item => item.wait).map((item) => (
-                <IssueCard key={`${item.issue.id}/${item.wait?.id ?? "task"}`} issue={item.issue} item={item} />
-              ))}
+              {inbox.cards.filter(item => item.wait).map((item) =>
+                renderIssueCard(`${item.issue.id}/${item.wait?.id ?? "task"}`, item.issue, item),
+              )}
               {inbox.runs.filter(run => run.stage === "needs_you").map(run => {
                 const q = run.inbox_question;
                 const id = JSON.stringify([run.id, run.attempt, q]);
                 const reviewing = questionKey === id;
                 return (
                   <View key={id}>
-                    <RunCard run={run} />
+                    {renderRunCard(run)}
                     {complete && q && !q.parent_unavailable && q.server_id === host.id && (
                       <View style={{ marginBottom: 12 }}>
                         <PillButton c={c} label={reviewing ? "Close question" : "Review question"}
@@ -1551,12 +679,10 @@ function HostInbox({
                   </View>
                 );
               })}
-              {inbox.cards.filter(item => !item.wait).map((item) => (
-                <IssueCard key={item.issue.id} issue={item.issue} item={item} />
-              ))}
-              {inbox.runs.filter(run => run.stage !== "needs_you").map((run) => (
-                <RunCard key={run.id} run={run} />
-              ))}
+              {inbox.cards.filter(item => !item.wait).map((item) =>
+                renderIssueCard(item.issue.id, item.issue, item),
+              )}
+              {inbox.runs.filter(run => run.stage !== "needs_you").map((run) => renderRunCard(run))}
               {data && !data.inbox && (
                 <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>
                   Open Tasks to see named assignments on this controller version.
@@ -1663,9 +789,7 @@ function HostInbox({
                     tail={`${group.active} ACTIVE · ${group.issues.length} OPEN`}
                     c={c}
                   />
-                  {group.issues.map((issue) => (
-                    <IssueCard key={issue.id} issue={issue} />
-                  ))}
+                  {group.issues.map((issue) => renderIssueCard(issue.id, issue))}
                 </View>
               ))}
               {!snapshot.isLoading && !snapshot.error && !issues.length && (
@@ -1675,53 +799,6 @@ function HostInbox({
                   </Text>
                   <Text style={{ color: c.foregroundMuted, fontSize: 12.5, marginTop: 3 }}>
                     Create a task to start your backlog, or use Paseo chat to plan directly.
-                  </Text>
-                </View>
-              )}
-            </>
-          )}
-
-          {tab === "Runs" && (
-            <>
-              <SectionEyebrow
-                num="01"
-                accent="QUEUE"
-                tail="MANAGED RUNS"
-                right={
-                  <Text
-                    style={{
-                      color: current.length > 0 ? c.accent : c.foregroundMuted,
-                      fontSize: 12,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {current.length > 0
-                      ? `${current.length} ${current.length === 1 ? "run" : "runs"}`
-                      : "Idle"}
-                  </Text>
-                }
-                c={c}
-              />
-              {current.map((run) => (
-                <View key={run.id}>
-                  <RunCard run={run} />
-                  <EarlierRuns lane={laneOf(run)} />
-                </View>
-              ))}
-              {!snapshot.isLoading && !snapshot.error && !runs.length && (
-                <View
-                  style={{
-                    ...card,
-                    borderLeftWidth: 4,
-                    borderLeftColor: c.statusSuccess,
-                  }}
-                >
-                  <Text style={{ color: c.statusSuccess, fontSize: 14, fontWeight: "700" }}>
-                    ✓ No managed runs in queue
-                  </Text>
-                  <Text style={{ color: c.foregroundMuted, fontSize: 12.5, marginTop: 3 }}>
-                    Queued tasks appear here with their verification checks, candidate commits, and
-                    independent review results.
                   </Text>
                 </View>
               )}
@@ -1745,11 +822,11 @@ function HostInbox({
                 </Text>
                 <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 8 }}>
                   {directTargets.map(t => (
-                    <ActionBtn key={t.id} label={`${directTarget === t.id ? "• " : ""}${t.repository} (${t.id})`}
+                    <PillButton c={c} disabled={mutation.isPending} key={t.id} label={`${directTarget === t.id ? "• " : ""}${t.repository} (${t.id})`}
                       selected={directTarget === t.id} onPress={() => setDirectTarget(t.id)} />
                   ))}
                   {projects.map((p) => (
-                    <ActionBtn
+                    <PillButton c={c} disabled={mutation.isPending}
                       key={p.id}
                       label={`${project?.id === p.id ? "• " : ""}${p.name} (${p.identifier})`}
                       selected={project?.id === p.id}
@@ -1841,7 +918,7 @@ function HostInbox({
                       This host has no backlog. Select a repository, enter a title and add at least 20 characters of acceptance criteria.
                       Starting an order queues an agent that can push a branch and open a draft PR.
                     </Text>
-                    <ActionBtn tone="primary" disabled={!canStart}
+                    <PillButton c={c} tone="primary" disabled={mutation.isPending || (!canStart)}
                       label={direct ? `Start order on ${direct.repository}` : "Start direct order"}
                       onPress={() => {
                         if (direct && canStart) act({ action: "enqueue_run", target_id: direct.id, title, instructions: description });
@@ -1857,10 +934,10 @@ function HostInbox({
                       marginTop: 8,
                     }}
                   >
-                    <ActionBtn
+                    <PillButton c={c}
                       label="Save to backlog"
                       tone="primary"
-                      disabled={!project || !title.trim()}
+                      disabled={mutation.isPending || (!project || !title.trim())}
                       onPress={() => {
                         if (project) {
                           act({
@@ -1889,1182 +966,6 @@ function HostInbox({
             </>
           )}
 
-          {tab === "Providers" && prefs && (() => {
-            const activeByProvider = new Map<string, { count: number; models: string[] }>();
-            for (const liveAgent of liveActiveAgents) {
-              const key = liveAgent.provider.trim();
-              if (!key) continue;
-              const bucket = activeByProvider.get(key) ?? { count: 0, models: [] };
-              bucket.count += 1;
-              const model = liveAgent.model?.trim();
-              if (model && !bucket.models.includes(model)) {
-                bucket.models.push(model);
-              }
-              activeByProvider.set(key, bucket);
-            }
-
-            const readyOrderUpCount = prefs.order.filter((p) => {
-              const isEnrolled = !prefs.enrolled || prefs.enrolled.includes(p);
-              return isEnrolled && Boolean(prefs.provider_info?.[p]?.available);
-            }).length;
-
-            const hostInteractiveProviders = (prefs.builder_providers ?? []).filter(
-              (entry) => !entry.isolated,
-            );
-            const readyHostCount = hostInteractiveProviders.filter((entry) => entry.available).length;
-
-            const coderTileValue = prefs.effective_coder
-              ? providerDisplayName(prefs.effective_coder.provider, prefs.effective_coder.label)
-              : prefs.coder
-                ? providerDisplayName(prefs.coder, prefs.provider_info?.[prefs.coder]?.label)
-                : "Automatic";
-            const coderTileSub = prefs.effective_coder
-              ? [
-                  prefs.coder ? "Pinned" : "Automatic",
-                  prefs.effective_coder.model,
-                  prefs.effective_coder.family ? `(${prefs.effective_coder.family})` : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")
-              : prefs.effective_coder_error
-                ? prefs.effective_coder_error
-                : prefs.coder
-                  ? "Pinned override for implementation runs"
-                  : "Uses the first available enabled provider";
-            const coderTileColor = prefs.effective_coder_error
-              ? c.statusWarning
-              : prefs.coder
-                ? PASS_BRASS
-                : c.accent;
-
-            const reviewerTileValue = prefs.effective_reviewer
-              ? providerDisplayName(prefs.effective_reviewer.provider, prefs.effective_reviewer.label)
-              : prefs.reviewer
-                ? providerDisplayName(prefs.reviewer, prefs.provider_info?.[prefs.reviewer]?.label)
-                : "Automatic";
-            const reviewerInd = independenceLabel(prefs.effective_reviewer?.independence);
-            const reviewerTileSub = prefs.effective_reviewer
-              ? [
-                  prefs.reviewer ? "Pinned" : "Automatic",
-                  prefs.effective_reviewer.model,
-                  reviewerInd,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")
-              : prefs.effective_reviewer_error
-                ? prefs.effective_reviewer_error
-                : prefs.reviewer
-                  ? "Pinned override for independent review"
-                  : "Prefers a different provider family than the coder";
-            const reviewerTileColor = prefs.effective_reviewer_error
-              ? c.statusWarning
-              : prefs.reviewer
-                ? PASS_BRASS
-                : c.statusSuccess;
-
-            return (
-              <>
-                <SectionEyebrow
-                  num="01"
-                  accent="ROUTING"
-                  tail="ACTIVE ASSIGNMENTS"
-                  right={
-                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                      Applies when the next run starts
-                    </Text>
-                  }
-                  c={c}
-                />
-                <View style={{ flexDirection: "row", flexWrap: "wrap", marginRight: -8, marginBottom: 8 }}>
-                  <SummaryTile
-                    eyebrow="CODING PROVIDER"
-                    value={coderTileValue}
-                    sub={coderTileSub}
-                    toneColor={coderTileColor}
-                    tint={prefs.effective_coder_error ? HEAT_LAMP_TINT : undefined}
-                    compact={compact}
-                    c={c}
-                    action={
-                      prefs.coder ? (
-                        <ActionBtn
-                          label="Use automatic coder"
-                          tone="subtle"
-                          onPress={() => changeProvider("coder", null)}
-                        />
-                      ) : undefined
-                    }
-                  />
-                  <SummaryTile
-                    eyebrow="REVIEW PROVIDER"
-                    value={reviewerTileValue}
-                    sub={reviewerTileSub}
-                    toneColor={reviewerTileColor}
-                    tint={prefs.effective_reviewer_error ? HEAT_LAMP_TINT : undefined}
-                    compact={compact}
-                    c={c}
-                    action={
-                      prefs.reviewer ? (
-                        <ActionBtn
-                          label="Use automatic reviewer"
-                          tone="subtle"
-                          onPress={() => changeProvider("reviewer", null)}
-                        />
-                      ) : undefined
-                    }
-                  />
-                </View>
-
-                <SectionEyebrow
-                  num="02"
-                  accent="ORDER UP PROVIDERS"
-                  tail="PRIORITY & ENROLLMENT"
-                  right={
-                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                      {enrolledCount} of {prefs.order.length} enrolled
-                      {prefs.provider_info ? ` · ${readyOrderUpCount} ready on builder` : ""}
-                    </Text>
-                  }
-                  c={c}
-                />
-                <View
-                  style={{
-                    backgroundColor: c.surface1,
-                    borderRadius: 10,
-                    paddingHorizontal: 14,
-                    paddingVertical: 2,
-                    borderWidth: 1,
-                    borderColor: c.border,
-                    marginBottom: 14,
-                  }}
-                >
-                  {prefs.order.map((provider, index) => {
-                    const first = index === 0;
-                    const info = prefs.provider_info?.[provider];
-                    const pinned = prefs.pinned_models?.[provider] ?? [];
-                    const displayName = providerDisplayName(provider, info?.label);
-                    const familyText = providerFamilyLabel(info?.family, info?.adapter, pinned);
-                    const isEnrolled = !prefs.enrolled || prefs.enrolled.includes(provider);
-                    const liveSpec = providerLiveStatusSpec(info?.status, isEnrolled);
-                    const liveColor = liveToneColor(liveSpec.tone, c);
-                    const activeUsage = activeByProvider.get(provider);
-
-                    if (!isEnrolled) {
-                      return (
-                        <View
-                          key={provider}
-                          style={{
-                            borderTopWidth: first ? 0 : 1,
-                            borderTopColor: c.border,
-                            paddingVertical: 12,
-                            flexDirection: "row",
-                            flexWrap: "wrap",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                          }}
-                        >
-                          <View style={{ flexDirection: "row", alignItems: "center", marginRight: 8 }}>
-                            <Text
-                              style={{
-                                color: c.foregroundMuted,
-                                fontSize: 11.5,
-                                fontWeight: "700",
-                                width: 26,
-                              }}
-                            >
-                              #{index + 1}
-                            </Text>
-                            <View>
-                              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-                                <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "700", marginRight: 6 }}>
-                                  {displayName}
-                                </Text>
-                                {displayName !== provider && (
-                                  <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginRight: 6 }}>
-                                    {provider}
-                                  </Text>
-                                )}
-                                {familyText && (
-                                  <StatusPill label={familyText} color={c.foregroundMuted} c={c} />
-                                )}
-                              </View>
-                              <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 1 }}>
-                                No enrolled subscription on this host
-                              </Text>
-                            </View>
-                          </View>
-                          <StatusPill label="Not enrolled" color={c.foregroundMuted} c={c} />
-                        </View>
-                      );
-                    }
-
-                    const enabled = !prefs.disabled.includes(provider);
-                    const cooldown = prefs.cooldowns?.[provider];
-                    const isCatalog = Boolean(prefs.catalog_providers?.includes(provider));
-                    const selectedModel = prefs.models?.[provider] ?? null;
-                    const codingModel = info?.coding_model ?? selectedModel ?? pinned[0] ?? null;
-                    const reviewModel = info?.review_model ?? null;
-                    const query = modelQuery[provider] ?? "";
-                    const trimmed = query.trim();
-                    const choices = isCatalog
-                      ? filterCatalogModels(pinned, prefs.catalog_models?.[provider] ?? [], query)
-                      : [];
-                    const directValid =
-                      isCatalog &&
-                      trimmed.length > 0 &&
-                      MODEL_ID.test(trimmed) &&
-                      !choices.some((entry) => entry.id === trimmed);
-                    const fixedFamily = info?.adapter === "codex" || info?.adapter === "claude"
-                      ? info.family ?? null
-                      : null;
-                    const selectedFamily = selectedModel
-                      ? fixedFamily ??
-                        info?.model_families?.[selectedModel] ??
-                        slugFamily(selectedModel) ??
-                        (pinned.includes(selectedModel) ? info?.family ?? null : null)
-                      : null;
-                    const selectedUnknown = Boolean(
-                      isCatalog && selectedModel && !pinned.includes(selectedModel) && !selectedFamily,
-                    );
-                    const modelSummaryParts = [
-                      ...providerModelSummary(info, codingModel, reviewModel),
-                      info?.adapter ? `adapter: ${info.adapter}` : null,
-                    ].filter(Boolean);
-
-                    return (
-                      <View
-                        key={provider}
-                        style={{
-                          borderTopWidth: first ? 0 : 1,
-                          borderTopColor: c.border,
-                          paddingVertical: 12,
-                        }}
-                      >
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            flexWrap: "wrap",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                          }}
-                        >
-                          <View
-                            style={{
-                              flexDirection: "row",
-                              flexWrap: "wrap",
-                              alignItems: "center",
-                              marginRight: 8,
-                            }}
-                          >
-                            <Text
-                              style={{
-                                color: passBrassText(c),
-                                fontSize: 11.5,
-                                fontWeight: "800",
-                                width: 26,
-                              }}
-                            >
-                              #{index + 1}
-                            </Text>
-                            <Text
-                              style={{
-                                color: c.foreground,
-                                fontSize: 14,
-                                fontWeight: "700",
-                                marginRight: 6,
-                              }}
-                            >
-                              {displayName}
-                            </Text>
-                            {displayName !== provider && (
-                              <Text
-                                style={{
-                                  color: c.foregroundMuted,
-                                  fontSize: 11.5,
-                                  marginRight: 8,
-                                }}
-                              >
-                                {provider}
-                              </Text>
-                            )}
-                            {familyText && (
-                              <View style={{ marginRight: 6 }}>
-                                <StatusPill label={familyText} color={passBrassText(c)} c={c} />
-                              </View>
-                            )}
-                            {prefs.coder === provider && (
-                              <View style={{ marginRight: 6 }}>
-                                <StatusPill label="Line Cook" color={c.accent} c={c} />
-                              </View>
-                            )}
-                            {prefs.reviewer === provider && (
-                              <View style={{ marginRight: 6 }}>
-                                <StatusPill label="Sous Chef" color={c.statusSuccess} c={c} />
-                              </View>
-                            )}
-                            {activeUsage && (
-                              <View style={{ marginRight: 6 }}>
-                                <StatusPill
-                                  label={`${activeUsage.count} active`}
-                                  color={c.accent}
-                                  c={c}
-                                />
-                              </View>
-                            )}
-                          </View>
-                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-                            {cooldown && (
-                              <View style={{ marginRight: 6 }}>
-                                <StatusPill
-                                  label={
-                                    cooldown.reason === "quota" ? "! Quota cooldown" : "! Auth cooldown"
-                                  }
-                                  color={c.statusWarning}
-                                  tint={HEAT_LAMP_TINT}
-                                  c={c}
-                                />
-                              </View>
-                            )}
-                            {info?.status && info.status !== "unknown" && (
-                              <View style={{ marginRight: 6 }}>
-                                <StatusPill label={liveSpec.label} color={liveColor} c={c} />
-                              </View>
-                            )}
-                            <StatusPill
-                              label={enabled ? "● Enabled" : "○ Disabled"}
-                              color={enabled ? c.statusSuccess : c.foregroundMuted}
-                              c={c}
-                            />
-                          </View>
-                        </View>
-
-                        {modelSummaryParts.length > 0 && (
-                          <Text
-                            style={{
-                              color: c.foregroundMuted,
-                              fontSize: 12,
-                              marginTop: 4,
-                              paddingLeft: compact ? 0 : 26,
-                            }}
-                          >
-                            {modelSummaryParts.join(" · ")}
-                          </Text>
-                        )}
-
-                        {cooldown && (
-                          <Text
-                            style={{
-                              color: c.statusWarning,
-                              fontSize: 12,
-                              marginTop: 4,
-                              paddingLeft: compact ? 0 : 26,
-                            }}
-                          >
-                            {cooldown.reason === "quota" ? "Quota" : "Authentication"} cooldown until{" "}
-                            {new Date(cooldown.until * 1000).toLocaleString()}
-                          </Text>
-                        )}
-
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            flexWrap: "wrap",
-                            paddingLeft: compact ? 0 : 26,
-                            marginTop: 4,
-                          }}
-                        >
-                          <ActionBtn
-                            label={`${enabled ? "Disable" : "Enable"} ${displayName}`}
-                            tone={enabled ? "ghost" : "primary"}
-                            onPress={() => changeProvider(enabled ? "disable" : "enable", provider)}
-                          />
-                          {index > 0 && (
-                            <ActionBtn
-                              label={`Prefer ${displayName} first`}
-                              onPress={() => changeProvider("prefer", provider)}
-                            />
-                          )}
-                          {enabled && info?.allow_coder !== false && prefs.coder !== provider && (
-                            <ActionBtn
-                              label={`Use ${displayName} for coding`}
-                              onPress={() => changeProvider("coder", provider)}
-                            />
-                          )}
-                          {enabled && info?.allow_review !== false && prefs.reviewer !== provider && (
-                            <ActionBtn
-                              label={`Use ${displayName} for review`}
-                              onPress={() => changeProvider("reviewer", provider)}
-                            />
-                          )}
-                        </View>
-
-                        {!isCatalog && pinned.length > 1 && (
-                          <View
-                            style={{
-                              marginTop: 8,
-                              marginLeft: compact ? 0 : 26,
-                              padding: 10,
-                              borderRadius: 8,
-                              backgroundColor: c.surface0,
-                              borderWidth: 1,
-                              borderColor: c.border,
-                            }}
-                          >
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                flexWrap: "wrap",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                marginBottom: 4,
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  color: c.foregroundMuted,
-                                  fontSize: 10.5,
-                                  fontWeight: "700",
-                                  letterSpacing: 0.6,
-                                }}
-                              >
-                                PINNED MODELS
-                              </Text>
-                              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
-                                {selectedModel
-                                  ? `${selectedModel} (override)`
-                                  : `${pinned[0]} (default)`}
-                              </Text>
-                            </View>
-                            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                              {selectedModel && (
-                                <ActionBtn
-                                  label="Use default"
-                                  tone="ghost"
-                                  onPress={() => chooseModel(provider, null)}
-                                />
-                              )}
-                              {pinned.map((modelId) => {
-                                const active =
-                                  selectedModel === modelId ||
-                                  (!selectedModel && pinned[0] === modelId);
-                                const fam =
-                                  info?.model_families?.[modelId] ??
-                                  slugFamily(modelId) ??
-                                  info?.family ??
-                                  null;
-                                return (
-                                  <ActionBtn
-                                    key={modelId}
-                                    label={`${active ? "• " : ""}${modelId}${fam ? ` · ${fam}` : ""}`}
-                                    selected={active}
-                                    onPress={() =>
-                                      chooseModel(provider, modelId === pinned[0] && !selectedModel ? null : modelId)
-                                    }
-                                  />
-                                );
-                              })}
-                            </View>
-                          </View>
-                        )}
-
-                        {isCatalog && (
-                          <View
-                            style={{
-                              marginTop: 10,
-                              marginLeft: compact ? 0 : 26,
-                              padding: 10,
-                              borderRadius: 8,
-                              backgroundColor: c.surface0,
-                              borderWidth: 1,
-                              borderColor: c.border,
-                            }}
-                          >
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                flexWrap: "wrap",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                marginBottom: 6,
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  color: c.foregroundMuted,
-                                  fontSize: 10.5,
-                                  fontWeight: "700",
-                                  letterSpacing: 0.6,
-                                }}
-                              >
-                                MODEL
-                              </Text>
-                              <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
-                                {selectedModel ??
-                                  (pinned[0] ? `${pinned[0]} (pinned default)` : "Pinned default")}
-                                {selectedFamily
-                                  ? ` · family: ${selectedFamily}`
-                                  : selectedUnknown
-                                    ? " · family: unknown (no cross-family credit)"
-                                    : ""}
-                              </Text>
-                            </View>
-                            <TextInput
-                              accessibilityLabel={`Filter models for ${provider}`}
-                              placeholder="Filter catalog models or enter a model ID"
-                              placeholderTextColor={c.foregroundMuted}
-                              editable={!mutation.isPending}
-                              value={query}
-                              onChangeText={(value) =>
-                                setModelQuery((prev) => ({ ...prev, [provider]: value }))
-                              }
-                              maxLength={100}
-                              style={{ ...inputStyle, backgroundColor: c.surface1 }}
-                            />
-                            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                              {selectedModel && (
-                                <ActionBtn
-                                  label="Use pinned default"
-                                  tone="ghost"
-                                  onPress={() => chooseModel(provider, null)}
-                                />
-                              )}
-                              {directValid && (
-                                <ActionBtn
-                                  label={`Use ${trimmed}`}
-                                  tone="primary"
-                                  onPress={() => chooseModel(provider, trimmed)}
-                                />
-                              )}
-                              {choices.map((entry) => {
-                                const active =
-                                  selectedModel === entry.id ||
-                                  (!selectedModel && pinned[0] === entry.id);
-                                const fam = fixedFamily ?? info?.model_families?.[entry.id] ??
-                                  slugFamily(entry.id) ?? (pinned.includes(entry.id) ? info?.family : null);
-                                const tag =
-                                  entry.label !== entry.id
-                                    ? `${entry.label} (${entry.id})`
-                                    : entry.id;
-                                return (
-                                  <ActionBtn
-                                    key={entry.id}
-                                    label={`${active ? "• " : ""}${tag}${fam ? ` · ${fam}` : ""}`}
-                                    selected={active}
-                                    onPress={() => chooseModel(provider, entry.id)}
-                                  />
-                                );
-                              })}
-                            </View>
-                          </View>
-                        )}
-                      </View>
-                    );
-                  })}
-                </View>
-
-                {(hostInteractiveProviders.length > 0 || liveActiveAgents.length > 0) && (
-                  <>
-                    <SectionEyebrow
-                      num="03"
-                      accent="BUILDER PASEO"
-                      tail="HOOKED UP & IN USE NOW"
-                      right={
-                        <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                          {liveActiveAgents.length} active
-                          {hostInteractiveProviders.length > 0
-                            ? ` · ${readyHostCount} interactive ready`
-                            : ""}
-                        </Text>
-                      }
-                      c={c}
-                    />
-                    <View
-                      style={{
-                        backgroundColor: c.surface1,
-                        borderRadius: 10,
-                        paddingHorizontal: 14,
-                        paddingVertical: 10,
-                        borderWidth: 1,
-                        borderColor: c.border,
-                        marginBottom: 12,
-                      }}
-                    >
-                      {hostInteractiveProviders.length > 0 && (
-                        <View style={{ marginBottom: liveActiveAgents.length > 0 ? 10 : 0 }}>
-                          <Text
-                            style={{
-                              color: c.foregroundMuted,
-                              fontSize: 10.5,
-                              fontWeight: "700",
-                              letterSpacing: 0.6,
-                              marginBottom: 6,
-                            }}
-                          >
-                            INTERACTIVE PASEO PROVIDERS ON THIS HOST
-                          </Text>
-                          {hostInteractiveProviders.map((entry, idx) => {
-                            const name = providerDisplayName(entry.provider, entry.label);
-                            const fam = providerFamilyLabel(
-                              entry.provider === "antigravity" || entry.provider === "gemini"
-                                ? "google"
-                                : entry.provider === "claude"
-                                  ? "anthropic"
-                                  : entry.provider === "codex"
-                                    ? "openai"
-                                    : null,
-                              entry.provider,
-                            );
-                            const usage = activeByProvider.get(entry.provider);
-                            const spec = interactiveProviderStatus(entry, !!usage);
-                            const muted = spec.tone === "muted";
-                            return (
-                              <View
-                                key={entry.provider}
-                                style={{
-                                  borderTopWidth: idx === 0 ? 0 : 1,
-                                  borderTopColor: c.border,
-                                  paddingVertical: 8,
-                                  flexDirection: "row",
-                                  flexWrap: "wrap",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                }}
-                              >
-                                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginRight: 8 }}>
-                                  <Text style={{ color: muted ? c.foregroundMuted : c.foreground, fontSize: 13.5, fontWeight: "700", marginRight: 6 }}>
-                                    {name}
-                                  </Text>
-                                  {fam && (
-                                    <View style={{ marginRight: 6 }}>
-                                      <StatusPill label={fam} color={muted ? c.foregroundMuted : passBrassText(c)} c={c} />
-                                    </View>
-                                  )}
-                                  {usage && (
-                                    <View style={{ marginRight: 6 }}>
-                                      <StatusPill
-                                        label={`${usage.count} active${usage.models.length ? ` · ${usage.models.join(", ")}` : ""}`}
-                                        color={c.accent}
-                                        c={c}
-                                      />
-                                    </View>
-                                  )}
-                                </View>
-                                <StatusPill
-                                  label={spec.label}
-                                  color={liveToneColor(spec.tone, c)}
-                                  c={c}
-                                />
-                              </View>
-                            );
-                          })}
-                        </View>
-                      )}
-
-                      {liveActiveAgents.length > 0 && (
-                        <View
-                          style={{
-                            borderTopWidth: hostInteractiveProviders.length > 0 ? 1 : 0,
-                            borderTopColor: c.border,
-                            paddingTop: hostInteractiveProviders.length > 0 ? 10 : 0,
-                          }}
-                        >
-                          <Text
-                            style={{
-                              color: c.foregroundMuted,
-                              fontSize: 10.5,
-                              fontWeight: "700",
-                              letterSpacing: 0.6,
-                              marginBottom: 6,
-                            }}
-                          >
-                            ACTIVE WORK RIGHT NOW ({liveActiveAgents.length})
-                          </Text>
-                          {liveActiveAgents.map((liveAgent, idx) => {
-                            const provModel = formatProviderModel(
-                              liveAgent.provider,
-                              liveAgent.model,
-                            );
-                            const label =
-                              liveAgent.orderUpTitle ||
-                              liveAgent.title ||
-                              liveAgent.issueRef ||
-                              liveAgent.id.slice(0, 8);
-                            const canOpen = Boolean(navigation);
-                            return (
-                              <Pressable
-                                key={liveAgent.id}
-                                accessibilityRole={canOpen ? "button" : undefined}
-                                disabled={!canOpen}
-                                onPress={() =>
-                                  navigation?.openAgent({ agentId: liveAgent.id, serverId: host.id })
-                                }
-                                style={({ pressed }) => ({
-                                  borderTopWidth: idx === 0 ? 0 : 1,
-                                  borderTopColor: c.border,
-                                  minHeight: 44,
-                                  paddingVertical: 10,
-                                  flexDirection: "row",
-                                  flexWrap: "wrap",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  opacity: canOpen && pressed ? 0.72 : 1,
-                                })}
-                              >
-                                <View style={{ flex: 1, minWidth: compact ? 0 : 180, marginRight: 8 }}>
-                                  <Text
-                                    numberOfLines={1}
-                                    style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
-                                  >
-                                    {liveAgent.projectLabel ? `${liveAgent.projectLabel} · ` : ""}
-                                    {label}
-                                  </Text>
-                                  {liveAgent.issueRef && (
-                                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 1 }}>
-                                      {liveAgent.issueRef}
-                                    </Text>
-                                  )}
-                                </View>
-                                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-                                  {provModel && (
-                                    <View style={{ marginRight: 8 }}>
-                                      <StatusPill label={provModel} color={c.accent} c={c} />
-                                    </View>
-                                  )}
-                                  {canOpen && (
-                                    <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
-                                      Chat ↗
-                                    </Text>
-                                  )}
-                                </View>
-                              </Pressable>
-                            );
-                          })}
-                        </View>
-                      )}
-                    </View>
-                  </>
-                )}
-              </>
-            );
-          })()}
-
-          {tab === "Schedule" && (
-            <>
-              <SectionEyebrow
-                num="01"
-                accent="TRIAGE"
-                tail="WEEKDAY SCHEDULE"
-                right={
-                  <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                    America/New_York
-                  </Text>
-                }
-                c={c}
-              />
-              <View
-                style={{
-                  ...card,
-                  borderLeftWidth: 4,
-                  borderLeftColor: scheduleEnabled ? c.statusSuccess : c.border,
-                  marginBottom: 16,
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    flexWrap: "wrap",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                  }}
-                >
-                  <View style={{ flex: 1, marginRight: 8 }}>
-                    <Text style={{ color: c.foreground, fontSize: 16, fontWeight: "700" }}>
-                      Weekday triage
-                    </Text>
-                    <Text style={{ color: c.foregroundMuted, fontSize: 12.5, marginTop: 2 }}>
-                      Posts a daily decision list in this inbox. Uses no agent calls.
-                    </Text>
-                  </View>
-                  <StatusPill
-                    label={
-                      !data?.schedule && snapshot.isLoading
-                        ? "Loading…"
-                        : scheduleEnabled
-                          ? `● On · ${configuredScheduleTime} ET`
-                          : `○ Paused · ${configuredScheduleTime} ET`
-                    }
-                    color={scheduleEnabled ? c.statusSuccess : c.foregroundMuted}
-                    c={c}
-                  />
-                </View>
-
-                {!!data?.schedule?.last && (
-                  <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 6 }}>
-                    Last triage: {data.schedule.last}
-                  </Text>
-                )}
-
-                <ChitDivider marginVertical={10} />
-
-                <View
-                  style={{
-                    flexDirection: "row",
-                    flexWrap: "wrap",
-                    alignItems: "flex-end",
-                    justifyContent: "space-between",
-                  }}
-                >
-                  <View style={{ marginRight: 12, marginBottom: 4 }}>
-                    <Text
-                      style={{
-                        color: c.foregroundMuted,
-                        fontSize: 10.5,
-                        fontWeight: "700",
-                        letterSpacing: 0.6,
-                        marginBottom: 4,
-                      }}
-                    >
-                      RUN TIME (24H ET)
-                    </Text>
-                    <View style={{ flexDirection: "row", alignItems: "center" }}>
-                      <TextInput
-                        accessibilityLabel="Triage hour"
-                        value={hour}
-                        onChangeText={(value) => {
-                          setScheduleDirty(true);
-                          setHour(value);
-                        }}
-                        keyboardType="number-pad"
-                        maxLength={2}
-                        style={{
-                          ...inputStyle,
-                          width: 58,
-                          textAlign: "center",
-                          fontWeight: "700",
-                          fontSize: 15,
-                          marginVertical: 0,
-                          borderColor: validScheduleTime ? c.border : c.statusDanger,
-                        }}
-                      />
-                      <Text
-                        style={{
-                          color: c.foregroundMuted,
-                          fontSize: 16,
-                          fontWeight: "700",
-                          marginHorizontal: 6,
-                        }}
-                      >
-                        :
-                      </Text>
-                      <TextInput
-                        accessibilityLabel="Triage minute"
-                        value={minute}
-                        onChangeText={(value) => {
-                          setScheduleDirty(true);
-                          setMinute(value);
-                        }}
-                        keyboardType="number-pad"
-                        maxLength={2}
-                        style={{
-                          ...inputStyle,
-                          width: 58,
-                          textAlign: "center",
-                          fontWeight: "700",
-                          fontSize: 15,
-                          marginVertical: 0,
-                          borderColor: validScheduleTime ? c.border : c.statusDanger,
-                        }}
-                      />
-                    </View>
-                  </View>
-
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
-                    <ActionBtn
-                      label={scheduleEnabled ? "Save schedule" : "Enable weekday triage"}
-                      tone="primary"
-                      disabled={!validScheduleTime || (!data?.schedule && snapshot.isLoading)}
-                      onPress={() =>
-                        act({ action: "schedule", enabled: true, hour: +hour, minute: +minute })
-                      }
-                    />
-                    <ActionBtn
-                      label="Pause triage"
-                      tone="ghost"
-                      disabled={!scheduleEnabled}
-                      onPress={() =>
-                        act({
-                          action: "schedule",
-                          enabled: false,
-                          hour: data?.schedule?.hour ?? 9,
-                          minute: data?.schedule?.minute ?? 0,
-                        })
-                      }
-                    />
-                  </View>
-                </View>
-              </View>
-
-              {(() => {
-                const bw = data?.builder_watcher;
-                const bwEnabled = Boolean(bw?.config.enabled);
-                const bwMode = bw?.config.mode ?? "shadow";
-                const openEscalations = (bw?.active_escalations ?? []).filter((e) => !e.dismissed);
-                const latestRun = bw?.recent_runs?.[0] ?? null;
-                const tripwireMins = Math.round((bw?.config.tripwire_interval_secs ?? 300) / 60);
-                const auditHours = Math.round((bw?.config.audit_interval_secs ?? 14400) / 3600);
-                return (
-                  <>
-                    <SectionEyebrow
-                      num="02"
-                      accent="WATCHER"
-                      tail="OPTIONAL AI BUILDER REVIEW"
-                      right={
-                        <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-                          {tripwireMins}m tripwire · {auditHours}h audit
-                        </Text>
-                      }
-                      c={c}
-                    />
-                    <View
-                      style={{
-                        ...card,
-                        borderLeftWidth: 4,
-                        borderLeftColor:
-                          openEscalations.length > 0
-                            ? c.statusDanger
-                            : bwEnabled
-                              ? bwMode === "remediate"
-                                ? c.statusSuccess
-                                : PASS_BRASS
-                              : c.border,
-                        marginBottom: 16,
-                      }}
-                    >
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          flexWrap: "wrap",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                        }}
-                      >
-                        <View style={{ flex: 1, marginRight: 8 }}>
-                          <Text style={{ color: c.foreground, fontSize: 16, fontWeight: "700" }}>
-                            Builder watcher
-                          </Text>
-                          <Text style={{ color: c.foregroundMuted, fontSize: 12.5, marginTop: 2 }}>
-                            Checks builder health every {tripwireMins}m (no AI calls when healthy),
-                            runs an AI throughput review on anomalies or every {auditHours}h, files
-                            improvement issues, and escalates blockers here in Paseo.
-                          </Text>
-                        </View>
-                        <StatusPill
-                          label={
-                            !bw && snapshot.isLoading
-                              ? "Loading…"
-                              : bwEnabled
-                                ? bwMode === "remediate"
-                                  ? "● On · Active remediation"
-                                  : "● On · Shadow + escalate"
-                                : "○ Off"
-                          }
-                          color={
-                            bwEnabled
-                              ? bwMode === "remediate"
-                                ? c.statusSuccess
-                                : passBrassText(c)
-                              : c.foregroundMuted
-                          }
-                          c={c}
-                        />
-                      </View>
-
-                      {!!bw?.last_summary && (
-                        <Text style={{ color: c.foreground, fontSize: 12.5, marginTop: 8 }}>
-                          {bw.last_summary}
-                        </Text>
-                      )}
-                      {!!bw?.last_error && (
-                        <Text style={{ color: c.statusDanger, fontSize: 12, marginTop: 6 }}>
-                          Last error: {bw.last_error}
-                        </Text>
-                      )}
-                      {(bw?.last_tripwire_at || bw?.last_ai_run_at) && (
-                        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 6 }}>
-                          {bw?.last_tripwire_at ? `Tripwire: ${bw.last_tripwire_at}` : ""}
-                          {bw?.last_tripwire_at && bw?.last_ai_run_at ? "  ·  " : ""}
-                          {bw?.last_ai_run_at
-                            ? `Last AI review: ${bw.last_ai_run_at} (${bw.last_status ?? "ok"})`
-                            : ""}
-                        </Text>
-                      )}
-
-                      {openEscalations.length > 0 && (
-                        <View
-                          style={{
-                            marginTop: 10,
-                            padding: 10,
-                            borderRadius: 8,
-                            borderWidth: 1,
-                            borderColor: c.statusDanger,
-                            backgroundColor: c.surface0,
-                          }}
-                        >
-                          <Text
-                            style={{
-                              color: c.statusDanger,
-                              fontSize: 11,
-                              fontWeight: "700",
-                              letterSpacing: 0.6,
-                              marginBottom: 6,
-                            }}
-                          >
-                            ACTIVE ESCALATIONS ({openEscalations.length})
-                          </Text>
-                          {openEscalations.map((esc) => (
-                            <View
-                              key={esc.fingerprint}
-                              style={{
-                                marginBottom: 8,
-                                paddingBottom: 8,
-                                borderBottomWidth: 1,
-                                borderBottomColor: c.border,
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  color: c.foreground,
-                                  fontSize: 13,
-                                  fontWeight: "700",
-                                }}
-                              >
-                                {esc.issue_ref ? `${esc.issue_ref} · ` : ""}
-                                {esc.title}
-                              </Text>
-                              <Text
-                                style={{
-                                  color: c.foregroundMuted,
-                                  fontSize: 12,
-                                  marginTop: 2,
-                                }}
-                              >
-                                {esc.reason}
-                              </Text>
-                              <View style={{ flexDirection: "row", marginTop: 6 }}>
-                                <ActionBtn
-                                  label="Dismiss escalation"
-                                  tone="ghost"
-                                  onPress={() =>
-                                    act({
-                                      action: "builder_watcher",
-                                      operation: "dismiss_escalation",
-                                      fingerprint: esc.fingerprint,
-                                    })
-                                  }
-                                />
-                              </View>
-                            </View>
-                          ))}
-                        </View>
-                      )}
-
-                      {latestRun && latestRun.actions.length > 0 && (
-                        <View style={{ marginTop: 8 }}>
-                          <Text
-                            style={{
-                              color: c.foregroundMuted,
-                              fontSize: 11,
-                              fontWeight: "700",
-                              letterSpacing: 0.5,
-                              marginBottom: 4,
-                            }}
-                          >
-                            LATEST ACTIONS ({latestRun.mode})
-                          </Text>
-                          {latestRun.actions.slice(0, 4).map((a, idx) => (
-                            <Text
-                              key={`${a.action}-${a.target}-${idx}`}
-                              style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }}
-                            >
-                              • {a.outcome}: {a.action} ({a.target}) — {a.reason}
-                            </Text>
-                          ))}
-                        </View>
-                      )}
-
-                      <ChitDivider marginVertical={10} />
-
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-                        <ActionBtn
-                          label={bwEnabled ? "Pause watcher" : "Enable watcher"}
-                          tone={bwEnabled ? "ghost" : "primary"}
-                          onPress={() =>
-                            act({
-                              action: "builder_watcher",
-                              operation: "configure",
-                              enabled: !bwEnabled,
-                            })
-                          }
-                        />
-                        <ActionBtn
-                          label={
-                            bwMode === "shadow"
-                              ? "Switch to active remediation"
-                              : "Switch to shadow mode"
-                          }
-                          tone="ghost"
-                          onPress={() =>
-                            act({
-                              action: "builder_watcher",
-                              operation: "configure",
-                              mode: bwMode === "shadow" ? "remediate" : "shadow",
-                            })
-                          }
-                        />
-                        <ActionBtn
-                          label="Run review now"
-                          tone="ghost"
-                          onPress={() =>
-                            act({
-                              action: "builder_watcher",
-                              operation: "run_now",
-                            })
-                          }
-                        />
-                      </View>
-                    </View>
-                  </>
-                );
-              })()}
-
-              <SectionEyebrow num="03" accent="EXECUTION" tail="QUEUE POLICY" c={c} />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", marginRight: -8, marginBottom: 8 }}>
-                <SummaryTile
-                  eyebrow="CODING QUEUE"
-                  value="Parallel"
-                  sub="Coding sessions can start while the builder is busy."
-                  toneColor={c.accent}
-                  compact={compact}
-                  c={c}
-                />
-                <SummaryTile
-                  eyebrow="VERIFICATION"
-                  value="Shared slot"
-                  sub="Verification waits for an admitted builder slot."
-                  toneColor={PASS_BRASS}
-                  compact={compact}
-                  c={c}
-                />
-                <SummaryTile
-                  eyebrow="AUTO RETRIES"
-                  value="2 per run"
-                  sub="Failed or interrupted runs allow two retries."
-                  toneColor={c.statusSuccess}
-                  compact={compact}
-                  c={c}
-                />
-              </View>
-            </>
-          )}
         </>
       ) : (
         <>
@@ -3132,9 +1033,7 @@ function HostInbox({
                   />
                 )}
                 {editSeq === null &&
-                  (detail.data?.runs ?? []).map((run) => (
-                    <RunCard key={run.id} run={run} showHeading={false} />
-                  ))}
+                  (detail.data?.runs ?? []).map((run) => renderRunCard(run, false))}
 
                 {editSeq !== null ? (
                   <>
@@ -3163,10 +1062,10 @@ function HostInbox({
                       </Text>
                     )}
                     <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                      <ActionBtn
+                      <PillButton c={c}
                         label="Save task changes"
                         tone="primary"
-                        disabled={!editTitle.trim() || editSeq !== selectedIssue.seq}
+                        disabled={mutation.isPending || (!editTitle.trim() || editSeq !== selectedIssue.seq)}
                         onPress={() =>
                           act({
                             action: "edit",
@@ -3177,7 +1076,7 @@ function HostInbox({
                           })
                         }
                       />
-                      <ActionBtn
+                      <PillButton c={c} disabled={mutation.isPending}
                         label="Discard edits"
                         tone="ghost"
                         onPress={() => setEditSeq(null)}
@@ -3195,7 +1094,7 @@ function HostInbox({
                         </Text>
                       )}
                     </View>
-                    <ActionBtn
+                    <PillButton c={c} disabled={mutation.isPending}
                       label="Edit task"
                       tone="ghost"
                       onPress={() => {
@@ -3222,7 +1121,7 @@ function HostInbox({
                     </Text>
                     <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
                       {choices.map((t) => (
-                        <ActionBtn
+                        <PillButton c={c} disabled={mutation.isPending}
                           key={t.id}
                           label={`${targetChoice?.id === t.id ? "• " : ""}${t.name}`}
                           selected={targetChoice?.id === t.id}
@@ -3240,8 +1139,8 @@ function HostInbox({
 
                 <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
                   {!fleetParent && (
-                    <ActionBtn
-                      disabled={!targetChoice}
+                    <PillButton c={c}
+                      disabled={mutation.isPending || (!targetChoice)}
                       tone="primary"
                       label="Queue for implementation"
                       onPress={() =>
@@ -3254,7 +1153,7 @@ function HostInbox({
                       }
                     />
                   )}
-                  <ActionBtn
+                  <PillButton c={c} disabled={mutation.isPending}
                     label={more ? "Fewer actions" : "More actions"}
                     tone="ghost"
                     onPress={() => setMore(!more)}
@@ -3274,7 +1173,7 @@ function HostInbox({
                       {(targetChoice?.stages ?? [])
                         .filter((s) => s.runnable)
                         .map((s) => (
-                          <ActionBtn
+                          <PillButton c={c} disabled={mutation.isPending}
                             key={s.id}
                             label={`Run ${s.name}`}
                             onPress={() =>
@@ -3288,7 +1187,7 @@ function HostInbox({
                             }
                           />
                         ))}
-                      <ActionBtn
+                      <PillButton c={c} disabled={mutation.isPending}
                         label="Mark ready"
                         onPress={() =>
                           act({
@@ -3299,7 +1198,7 @@ function HostInbox({
                           })
                         }
                       />
-                      <ActionBtn
+                      <PillButton c={c} disabled={mutation.isPending}
                         label="Mark complete"
                         onPress={() =>
                           act({
@@ -3343,7 +1242,7 @@ function HostInbox({
                   {detail.data.fleet_queue_available &&
                     remaining > 0 &&
                     preparedIds.length === fleet.length && (
-                      <ActionBtn
+                      <PillButton c={c} disabled={mutation.isPending}
                         label={`Queue ${remaining} fleet ${remaining === 1 ? "task" : "tasks"}`}
                         tone="primary"
                         onPress={() =>
@@ -3358,7 +1257,7 @@ function HostInbox({
                     )}
                   {detail.data.fleet_children.map((child) => {
                     const state = child.run_stage
-                      ? stageName[child.run_stage] || child.run_stage
+                      ? STAGE_NAME[child.run_stage] || child.run_stage
                       : fleetPreparation[child.preparation] || "Pending";
                     return (
                       <View
@@ -3379,7 +1278,7 @@ function HostInbox({
                           <Text style={{ color: c.foregroundMuted }}> · {state}</Text>
                         </Text>
                         {child.issue_id != null && (
-                          <ActionBtn
+                          <PillButton c={c} disabled={mutation.isPending}
                             label={`Open ${child.issue}`}
                             onPress={() => {
                               setSelected(child.issue_id);
@@ -3415,17 +1314,17 @@ function HostInbox({
                         This controller cannot verify the recipient. Use the original decision chat.
                       </Text>
                     ) : w.paseo_agent_id ? (
-                      <ActionBtn
+                      <PillButton c={c}
                         label="Reply in Paseo"
                         a11y={`Reply to ${selectedIssue.identifier} request ${w.id} in Paseo`}
                         tone="attention"
-                        disabled={openDecision.isPending || detail.isError || detail.isPaused}
+                        disabled={mutation.isPending || (openDecision.isPending || detail.isError || detail.isPaused)}
                         onPress={() => openDecision.mutate({ issue: selectedIssue, wait: w })}
                       />
                     ) : (
-                      <ActionBtn
+                      <PillButton c={c}
                         label={decisionChat.isPending ? "Refreshing Paseo chat…" : "Refresh Paseo decision chat"}
-                        disabled={decisionChat.isPending}
+                        disabled={mutation.isPending || (decisionChat.isPending)}
                         onPress={() => decisionChat.mutate(w.id!)}
                       />
                     )
@@ -3435,7 +1334,7 @@ function HostInbox({
                         {w.note || `Waiting for ${w.username || "a date"}`}
                       </Text>
                       {w.can_clear && w.id != null && (
-                        <ActionBtn
+                        <PillButton c={c} disabled={mutation.isPending}
                           label="Clear my blocker"
                           tone="attention"
                           onPress={() =>
@@ -3469,10 +1368,10 @@ function HostInbox({
                     marginTop: 4,
                   }}
                 >
-                  <ActionBtn
+                  <PillButton c={c}
                     label={hasPaseoDecision ? "Save context" : "Send reply"}
                     tone="primary"
-                    disabled={!reply.trim()}
+                    disabled={mutation.isPending || (!reply.trim())}
                     onPress={() =>
                       act({
                         action: "reply",
