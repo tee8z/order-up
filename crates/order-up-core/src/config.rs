@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use crate::dreams::TargetDreamsConfig;
+use crate::forge::{Forge, GitHubForge};
 pub use crate::git_queue::{
     AutoMergeBounds, LandStrategy, MergeMode, MergePolicy, DEFAULT_AUTO_MERGE_EXCLUDE_PATHS,
 };
@@ -486,12 +487,13 @@ impl TargetProfile {
             .unwrap_or_else(|| format!("https://github.com/{}.git", self.repository))
     }
 
-    /// Trusted lowercase forge authority (`host[:port]`) for PR/MR URL provenance.
-    /// Defaults to `github.com` when `merge.remote` is unset (matching `git_remote()`),
-    /// extracts the configured forge host when `merge.remote` names an HTTP(S)/SSH forge,
-    /// and returns `None` when no trusted forge authority can be established (e.g. local
-    /// filesystem remotes), forcing callers to require durable run provenance.
-    pub fn trusted_forge_authority(&self) -> Option<String> {
+    /// Trusted forge this target publishes pull requests to.
+    ///
+    /// Defaults to hosted GitHub when `merge.remote` is unset (matching `git_remote()`),
+    /// classifies the configured forge host when `merge.remote` names an HTTP(S)/SSH forge,
+    /// and resolves to [`Forge::Local`] when no trusted forge authority can be established
+    /// (e.g. local filesystem remotes), forcing callers to require durable run provenance.
+    pub fn forge(&self) -> Forge {
         match self
             .merge
             .remote
@@ -499,9 +501,15 @@ impl TargetProfile {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(remote) => crate::scorers::extract_remote_forge_authority(remote),
-            None => Some("github.com".to_owned()),
+            Some(remote) => Forge::from_git_remote(remote),
+            None => Forge::GitHub(GitHubForge::dotcom()),
         }
+    }
+
+    /// Trusted lowercase forge authority (`host[:port]`) for PR/MR URL provenance, or
+    /// `None` for [`Forge::Local`] targets. Prefer [`TargetProfile::forge`].
+    pub fn trusted_forge_authority(&self) -> Option<String> {
+        self.forge().authority().map(ToString::to_string)
     }
 
     pub fn effective_status_context(&self) -> Option<&str> {
@@ -1501,5 +1509,54 @@ deployment = "Manual."
                 "unexpectedly accepted {bad}"
             );
         }
+    }
+
+    #[test]
+    fn target_profile_forge_and_trusted_forge_authority_align() {
+        let toml = r#"
+version = 2
+
+[targets.default]
+name = "Default"
+project = "DEF"
+repository = "acme/default"
+branch = "main"
+deployment = "Manual."
+
+[targets.gitlab]
+name = "GitLab"
+project = "GLB"
+repository = "acme/gitlab"
+branch = "main"
+deployment = "Manual."
+land = "fast-forward"
+remote = "https://GitLab.Example.com:8443/acme/gitlab.git"
+
+[targets.local]
+name = "Local"
+project = "LOC"
+repository = "acme/local"
+branch = "main"
+deployment = "Manual."
+land = "fast-forward"
+remote = "/srv/git/acme-local.git"
+"#;
+        let reg = ProjectRegistry::from_toml_str(toml).expect("parse registry");
+
+        let def = &reg.targets["default"];
+        assert_eq!(def.forge(), Forge::GitHub(GitHubForge::dotcom()));
+        let def_auth = def.trusted_forge_authority();
+        assert_eq!(def_auth.as_deref(), Some("github.com"));
+
+        let glb = &reg.targets["gitlab"];
+        assert!(matches!(glb.forge(), Forge::Generic(_)));
+        assert_eq!(
+            glb.trusted_forge_authority().as_deref(),
+            Some("gitlab.example.com:8443")
+        );
+
+        let loc = &reg.targets["local"];
+        assert_eq!(loc.forge(), Forge::Local);
+        assert_eq!(loc.trusted_forge_authority(), None);
     }
 }

@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::forge::{ForgeAuthority, PrRef, RepoPath};
 use crate::scorers::QualityScoreSummary;
 use serde::{Deserialize, Serialize};
 
@@ -335,21 +336,32 @@ pub struct VerifiedAutonomyAccumulator {
 }
 
 fn canonical_merged_prs(run: &RunAutonomyInput) -> Vec<String> {
+    let Some(expected_repo) = RepoPath::parse(&run.repository) else {
+        return Vec::new();
+    };
+    let expected_auth = match run.forge_authority.as_deref().map(str::trim) {
+        Some(raw) => match ForgeAuthority::parse(raw) {
+            Some(auth) => Some(auth),
+            // A run that recorded provenance but no usable authority fails closed: no
+            // merged PR URL can be attributed to it.
+            None => return Vec::new(),
+        },
+        None => None,
+    };
     let mut out = Vec::new();
     for raw in &run.merged_pr_urls {
-        let Some((ident, canonical)) = crate::scorers::extract_pr_url_canonical(raw) else {
+        let Some(pr) = PrRef::parse(raw) else {
             continue;
         };
-        if !ident.repository.eq_ignore_ascii_case(&run.repository) {
+        if pr.repo().path() != &expected_repo {
             continue;
         }
-        if let Some(expected_auth) = run.forge_authority.as_deref() {
-            let expected_auth = expected_auth.trim();
-            if expected_auth.is_empty() || !ident.authority.eq_ignore_ascii_case(expected_auth) {
+        if let Some(auth) = &expected_auth {
+            if pr.repo().authority() != auth {
                 continue;
             }
         }
-        out.push(canonical);
+        out.push(pr.identity_key());
     }
     out
 }
@@ -892,5 +904,54 @@ mod tests {
         assert_eq!(report.overall.verified_autonomy_score, None);
         assert_eq!(report.overall.first_pass_yield, None);
         assert_eq!(report.overall.unassisted_rate, None);
+    }
+
+    #[test]
+    fn canonical_merged_prs_without_authority_matches_by_repository() {
+        let mut run = sample_run();
+        run.repository = "Tee8z/Order-Up".into();
+        run.forge_authority = None;
+        run.merged_pr_urls = vec![
+            "https://github.com/tee8z/order-up/pull/1".into(),
+            "https://gitlab.example.com:8443/Tee8z/Order-Up/-/merge_requests/2".into(),
+            "https://github.com/other/order-up/pull/3".into(),
+            "not-a-pr-url".into(),
+        ];
+        assert_eq!(
+            canonical_merged_prs(&run),
+            vec![
+                "github.com/tee8z/order-up/pull/1".to_owned(),
+                "gitlab.example.com:8443/tee8z/order-up/mr/2".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn canonical_merged_prs_with_authority_enforces_host_and_fails_closed() {
+        let mut run = sample_run();
+        run.merged_pr_urls = vec![
+            "https://github.com/tee8z/order-up/pull/1".into(),
+            "https://gitlab.example.com:8443/tee8z/order-up/-/merge_requests/2".into(),
+        ];
+
+        run.forge_authority = Some(" GitLab.Example.com:8443 ".into());
+        assert_eq!(
+            canonical_merged_prs(&run),
+            vec!["gitlab.example.com:8443/tee8z/order-up/mr/2".to_owned()]
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "user@github.com",
+            "git hub.com",
+            "github.com/acme",
+        ] {
+            run.forge_authority = Some(invalid.into());
+            assert!(
+                canonical_merged_prs(&run).is_empty(),
+                "expected fail-closed for forge_authority={invalid:?}"
+            );
+        }
     }
 }

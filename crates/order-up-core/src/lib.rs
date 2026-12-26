@@ -19,6 +19,7 @@ pub mod error;
 pub mod evals;
 pub mod fleet_learning;
 pub mod flow_map;
+pub mod forge;
 pub mod git_queue;
 pub mod kinds;
 pub mod land_queue;
@@ -43,6 +44,7 @@ pub use config::{
     normalize_host_alias, Limits, OrderUpConfig, ProjectRegistry, RuntimeMode, TargetProfile,
 };
 pub use error::{OrderUpError, Result};
+pub use forge::{BranchRef, Forge, ForgeAuthority, ForgeRepo, PrRef, PrRoute, RepoPath};
 
 use time::{format_description::FormatItem, macros::format_description, OffsetDateTime, UtcOffset};
 
