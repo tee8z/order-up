@@ -156,15 +156,59 @@ static VERIFIER_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Resolve the sudoers-matching immutable store path of `order-up-expo`.
 pub fn resolve_default_verifier_argv() -> AdapterResult<Vec<String>> {
-    let resolved = std::fs::canonicalize(DEFAULT_VERIFIER_LINK)?;
-    Ok(vec![
-        DEFAULT_SUDO_BIN.to_string(),
-        "-k".to_string(),
-        "-n".to_string(),
-        "-u".to_string(),
-        "order-up-expo".to_string(),
-        resolved.to_string_lossy().into_owned(),
-    ])
+    SystemLinkCommand::system_default().resolve()
+}
+
+/// The trusted system verifier: a fixed sudo identity prefix plus the store
+/// path the system link points at when the command is resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SystemLinkCommand {
+    prefix: Vec<String>,
+    link: PathBuf,
+}
+
+impl SystemLinkCommand {
+    fn system_default() -> Self {
+        Self {
+            prefix: vec![
+                DEFAULT_SUDO_BIN.to_string(),
+                "-k".to_string(),
+                "-n".to_string(),
+                "-u".to_string(),
+                "order-up-expo".to_string(),
+            ],
+            link: PathBuf::from(DEFAULT_VERIFIER_LINK),
+        }
+    }
+
+    /// Sudoers names only the current store path, so a NixOS rebuild of the
+    /// verifier must take effect without a controller restart (LAB-482). A
+    /// missing or broken link fails closed; there is no fallback to an earlier
+    /// store path.
+    fn resolve(&self) -> AdapterResult<Vec<String>> {
+        let resolved = std::fs::canonicalize(&self.link)?;
+        let mut argv = self.prefix.clone();
+        argv.push(resolved.to_string_lossy().into_owned());
+        Ok(argv)
+    }
+}
+
+/// How [`KitchenCheckRunner`] builds the argv for each probe and run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifierCommand {
+    /// Resolved again on every invocation.
+    SystemLink(SystemLinkCommand),
+    /// Caller-supplied argv, used exactly as given.
+    Explicit(Vec<String>),
+}
+
+impl VerifierCommand {
+    fn argv(&self) -> AdapterResult<Vec<String>> {
+        match self {
+            Self::SystemLink(command) => command.resolve(),
+            Self::Explicit(argv) => Ok(argv.clone()),
+        }
+    }
 }
 
 /// Transient user systemd unit metadata attached to a wrapped verifier invocation.
@@ -1837,13 +1881,20 @@ pub trait Verifier: Send + Sync {
 /// (or a custom argv in tests).
 #[derive(Debug, Clone)]
 pub struct KitchenCheckRunner {
-    argv: Vec<String>,
+    command: VerifierCommand,
 }
 
 impl KitchenCheckRunner {
+    /// Uses the system verifier link, resolved again for each probe and run.
+    /// Construction still fails when the link does not resolve now.
     pub fn from_system_default() -> AdapterResult<Self> {
+        Self::from_system_link(SystemLinkCommand::system_default())
+    }
+
+    fn from_system_link(command: SystemLinkCommand) -> AdapterResult<Self> {
+        command.resolve()?;
         Ok(Self {
-            argv: resolve_default_verifier_argv()?,
+            command: VerifierCommand::SystemLink(command),
         })
     }
 
@@ -1851,19 +1902,23 @@ impl KitchenCheckRunner {
         if argv.is_empty() {
             return Err(AdapterError::refused(None, "Verifier argv cannot be empty"));
         }
-        Ok(Self { argv })
+        Ok(Self {
+            command: VerifierCommand::Explicit(argv),
+        })
     }
 
-    pub fn argv(&self) -> &[String] {
-        &self.argv
+    /// The argv the next probe or run would use.
+    pub fn argv(&self) -> AdapterResult<Vec<String>> {
+        self.command.argv()
     }
 }
 
 #[async_trait]
 impl Verifier for KitchenCheckRunner {
     async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>> {
-        let mut cmd = Command::new(&self.argv[0]);
-        cmd.args(&self.argv[1..])
+        let argv = self.argv()?;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1907,6 +1962,7 @@ impl Verifier for KitchenCheckRunner {
         limits: VerifierLimits,
         cancel: CancellationToken,
     ) -> AdapterResult<VerificationOutcome> {
+        let argv = self.argv()?;
         if let Some(parent) = log_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -1943,7 +1999,7 @@ impl Verifier for KitchenCheckRunner {
         };
         let stderr_stdio = Stdio::from(log_file.try_clone()?);
 
-        let invocation = resolve_verifier_run_invocation(&self.argv, limits.timeout).await;
+        let invocation = resolve_verifier_run_invocation(&argv, limits.timeout).await;
         let mut cmd = Command::new(&invocation.argv[0]);
         cmd.args(&invocation.argv[1..])
             .stdin(Stdio::piped())
@@ -1980,7 +2036,7 @@ impl Verifier for KitchenCheckRunner {
                         &mut child,
                         pid,
                         invocation.transient.as_ref(),
-                        &self.argv[0],
+                        &argv[0],
                         "failed while writing stdin",
                         AdapterError::Io(err),
                     )
@@ -1991,7 +2047,7 @@ impl Verifier for KitchenCheckRunner {
                         &mut child,
                         pid,
                         invocation.transient.as_ref(),
-                        &self.argv[0],
+                        &argv[0],
                         "was cancelled during stdin delivery",
                         AdapterError::Cancelled {
                             operation: "verification".into(),
@@ -2004,7 +2060,7 @@ impl Verifier for KitchenCheckRunner {
                         &mut child,
                         pid,
                         invocation.transient.as_ref(),
-                        &self.argv[0],
+                        &argv[0],
                         "timed out during stdin delivery",
                         AdapterError::Timeout {
                             operation: "verification".into(),
@@ -2029,7 +2085,7 @@ impl Verifier for KitchenCheckRunner {
                         &mut child,
                         pid,
                         invocation.transient.as_ref(),
-                        &self.argv[0],
+                        &argv[0],
                         "failed while waiting for process exit",
                         AdapterError::Io(err),
                     )
@@ -2040,7 +2096,7 @@ impl Verifier for KitchenCheckRunner {
                 if let Some(ref transient) = invocation.transient {
                     if !ensure_transient_unit_cleaned_up(transient, &exit).await {
                         return Err(AdapterError::CommandFailed {
-                            program: self.argv[0].clone(),
+                            program: argv[0].clone(),
                             code: exit.code(),
                             stderr_tail: format!(
                                 "Transient verifier unit `{}` could not be confirmed stopped and drained.",
@@ -2069,7 +2125,7 @@ impl Verifier for KitchenCheckRunner {
                         &mut child,
                         pid,
                         invocation.transient.as_ref(),
-                        &self.argv[0],
+                        &argv[0],
                         "failed while checking log size",
                         AdapterError::Io(err),
                     )
@@ -2081,7 +2137,7 @@ impl Verifier for KitchenCheckRunner {
                     &mut child,
                     pid,
                     invocation.transient.as_ref(),
-                    &self.argv[0],
+                    &argv[0],
                     "exceeded its log limit",
                     AdapterError::refused(
                         None,
@@ -2099,7 +2155,7 @@ impl Verifier for KitchenCheckRunner {
                     &mut child,
                     pid,
                     invocation.transient.as_ref(),
-                    &self.argv[0],
+                    &argv[0],
                     "was cancelled",
                     AdapterError::Cancelled {
                         operation: "verification".into(),
@@ -2113,7 +2169,7 @@ impl Verifier for KitchenCheckRunner {
                     &mut child,
                     pid,
                     invocation.transient.as_ref(),
-                    &self.argv[0],
+                    &argv[0],
                     "timed out",
                     AdapterError::Timeout {
                         operation: "verification".into(),
@@ -2153,7 +2209,7 @@ impl Verifier for KitchenCheckRunner {
             Ok(VerificationOutcome::Passed(None))
         } else {
             Err(AdapterError::CommandFailed {
-                program: self.argv[0].clone(),
+                program: argv[0].clone(),
                 code: status.code(),
                 stderr_tail: "Verification failed. The latest output is in this task's run log."
                     .to_string(),
@@ -4609,6 +4665,135 @@ esac
             matches!(cancel_err, AdapterError::Cancelled { .. }),
             "expected Cancelled during blocked stdin write, got {cancel_err:?}"
         );
+    }
+
+    #[test]
+    fn system_default_keeps_sudo_identity_and_trusted_link() {
+        let command = SystemLinkCommand::system_default();
+        assert_eq!(
+            command.prefix,
+            [DEFAULT_SUDO_BIN, "-k", "-n", "-u", "order-up-expo"]
+        );
+        assert_eq!(command.link, PathBuf::from(DEFAULT_VERIFIER_LINK));
+    }
+
+    #[test]
+    fn explicit_argv_is_used_verbatim_and_never_resolved() {
+        let argv = vec!["/nonexistent/verifier".to_string(), "--flag".to_string()];
+        let runner = KitchenCheckRunner::with_argv(argv.clone()).unwrap();
+        assert_eq!(runner.argv().unwrap(), argv);
+        assert!(KitchenCheckRunner::with_argv(Vec::new()).is_err());
+    }
+
+    /// LAB-482: a NixOS rebuild moves the verifier link to a new store path
+    /// without restarting the controller. Probe and run must follow the link,
+    /// and a broken link must fail closed instead of reusing the old path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_link_is_resolved_per_invocation_for_probe_and_run() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = |name: &str| {
+            let path = dir.path().join(name);
+            let body = format!(
+                "#!/bin/sh\nrequest=$(cat)\ncase \"$request\" in\n  *'\"probe\"'*) printf '{{\"verifier\":\"{name}\"}}' ;;\n  *) echo \"ran {name}\" >&2; exit 1 ;;\nesac\n"
+            );
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::canonicalize(path).unwrap()
+        };
+        let old = store("verifier-old");
+        let new = store("verifier-new");
+        let link = dir.path().join("order-up-expo");
+        // Switch the link atomically, as NixOS activation does.
+        let point_link_at = |target: &Path| {
+            let staged = dir.path().join("order-up-expo.next");
+            symlink(target, &staged).unwrap();
+            std::fs::rename(&staged, &link).unwrap();
+        };
+        point_link_at(&old);
+
+        let runner = KitchenCheckRunner::from_system_link(SystemLinkCommand {
+            prefix: vec!["sh".to_string()],
+            link: link.clone(),
+        })
+        .unwrap();
+        let req = VerifierRequest {
+            head: "a".repeat(40),
+            phase: VerifierPhase::Verification,
+            target_id: Some("order-up".to_string()),
+            expected_stages: vec!["test".to_string()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: None,
+            payload: serde_json::Map::new(),
+        };
+        let limits = || VerifierLimits {
+            timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(25),
+            ..Default::default()
+        };
+        let run_log = |name: &str| dir.path().join(format!("{name}.log"));
+
+        for (target, name) in [(&old, "verifier-old"), (&new, "verifier-new")] {
+            point_link_at(target);
+            assert_eq!(
+                runner.argv().unwrap(),
+                ["sh".to_string(), target.to_string_lossy().into_owned()]
+            );
+            let probed = runner.probe("version").await.unwrap();
+            assert_eq!(probed, Some(json!({ "verifier": name })));
+            let log = run_log(name);
+            let ran = runner
+                .run(&req, &log, limits(), CancellationToken::new())
+                .await;
+            assert!(
+                matches!(
+                    &ran,
+                    Err(AdapterError::CommandFailed { program, code: Some(1), .. })
+                        if program == "sh"
+                ),
+                "{name} run: {ran:?}"
+            );
+            let logged = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                logged.contains(&format!("ran {name}")),
+                "{name} log: {logged}"
+            );
+        }
+
+        // Fail closed: no earlier path is reused and no verifier starts.
+        async fn assert_fails_closed(
+            runner: &KitchenCheckRunner,
+            req: &VerifierRequest,
+            limits: VerifierLimits,
+            log: &Path,
+            case: &str,
+        ) {
+            assert!(runner.argv().is_err(), "{case}: argv");
+            assert!(runner.probe("version").await.is_err(), "{case}: probe");
+            let ran = runner.run(req, log, limits, CancellationToken::new()).await;
+            assert!(ran.is_err(), "{case}: run {ran:?}");
+            assert!(!log.exists(), "{case}: a verifier started");
+        }
+
+        // Dangling link: the current target is gone but the old one still exists.
+        std::fs::remove_file(&new).unwrap();
+        assert!(old.exists());
+        assert_fails_closed(&runner, &req, limits(), &run_log("dangling"), "dangling").await;
+
+        // Missing link.
+        std::fs::remove_file(&link).unwrap();
+        assert_fails_closed(&runner, &req, limits(), &run_log("missing"), "missing").await;
+        assert!(KitchenCheckRunner::from_system_link(SystemLinkCommand {
+            prefix: vec!["sh".to_string()],
+            link,
+        })
+        .is_err());
     }
 
     #[test]
