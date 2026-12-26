@@ -1579,7 +1579,8 @@ impl Drop for IsolatedReviewCheckout {
 }
 
 /// Clone `source_repo` into `<work_root>/<run_uuid>/<attempt>/review/<session_uuid>`,
-/// matching `order-up-verifier coder-launch`'s read-only (`--ro-bind-fd`) session layout.
+/// matching `order-up-verifier coder-launch`'s review session layout (a throwaway
+/// `--tmp-overlay` over the checkout, so reviewer writes never reach the host).
 pub(crate) fn prepare_isolated_review_checkout(
     run_uuid: Uuid,
     attempt: i64,

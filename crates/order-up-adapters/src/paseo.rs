@@ -2491,7 +2491,8 @@ impl PaseoCliClient {
 
     // Paseo's Codex plugin calls its workspace-write preset "auto". Only
     // translate read-only requests inside review checkouts: the cook launcher
-    // validates the session path and enforces a read-only bind mount there.
+    // validates the session path and mounts a throwaway overlay there, so
+    // reviewer writes never reach the host checkout.
     fn cook_mode<'a>(&self, provider: &str, mode: &'a str, cwd: &Path, role: &str) -> &'a str {
         if provider != "kitchen-codex" || role == "quality-scorer" {
             return mode;
