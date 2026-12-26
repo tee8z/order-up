@@ -551,6 +551,19 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads the latest controller recovery event for `(run_id, attempt)` inside a
+    /// read-only SQLite snapshot (immune to subsequent tool-event volume).
+    pub async fn latest_attempt_recover_event(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> Result<Option<crate::harness::AttemptEventRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::harness::latest_attempt_recover_event(snap.conn(), run_id, attempt).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads stage replay receipts for `(run_id, head, tree, stage_hash, phase)`.
     pub async fn list_verifier_stage_receipts(
         &self,

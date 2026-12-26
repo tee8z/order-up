@@ -966,8 +966,25 @@ fn render_run_detail(
                     p class="small mono" {
                         "Replan attempt " (rp.attempt) ": "
                         (rp.completed_step_ids.len()) "/" (rp.completed_step_ids.len() + rp.remaining_step_ids.len()) " steps completed"
-                        @if rp.scope_drift_detected {
+                        @if !rp.fence_breach_files.is_empty() {
+                            " · FENCE BREACH (" (rp.fence_breach_files.len()) " file(s): " (rp.fence_breach_files.join(", ")) ")"
+                        } @else if rp.scope_drift_detected {
                             " · SCOPE DRIFT (" (rp.unplanned_files.len()) " unplanned file(s): " (rp.unplanned_files.join(", ")) ")"
+                        }
+                    }
+                    @if !rp.fence_paths.is_empty() {
+                        p class="small mono muted" {
+                            "Retry fence: " (rp.fence_paths.join(", "))
+                        }
+                    }
+                    @if !rp.dead_ends.is_empty() {
+                        details {
+                            summary class="small muted" { "Dead ends (" (rp.dead_ends.len()) ")" }
+                            ul class="small mono" {
+                                @for dead in &rp.dead_ends {
+                                    li { (dead) }
+                                }
+                            }
                         }
                     }
                 }

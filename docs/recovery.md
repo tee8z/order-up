@@ -29,6 +29,7 @@ To observe first, add this field to the [controller configuration](../README.md#
 2. The recovery policy checks the trigger and remaining attempts. By default, it allows one automatic recovery per run.
 3. Before restoring a local patch, Order Up checks task identity, policy, protected paths, secrets, applicability and the resulting Git tree.
 4. If restoration is unsafe, the next attempt can use a recovery brief without applying the patch.
+5. On retry, when a step plan, prior failure, or prior fence exists, the Explicit Replan Brief lists chronologically deduplicated `DEAD ENDS`, narrows a retry file `FENCE` (latest failing/review files, then remaining plan targets, then planned files), and flags incremental fence breaches in the run record.
 
 Remote recovery depends on available sandbox checkpoint information. A recorded checkpoint does not guarantee a restorable checkout.
 The [recovery policy](../crates/order-up-controller/src/config.rs) also covers provider cooldowns, lost sandboxes and coder errors by default.
