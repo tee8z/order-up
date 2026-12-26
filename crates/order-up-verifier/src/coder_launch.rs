@@ -221,17 +221,13 @@ pub fn workspace_mounts(
     kept_fds.push(fd);
     kept_fds.push(metadata);
 
-    let mode = if role == "implement" && !collect {
-        "--bind-fd"
-    } else {
-        "--ro-bind-fd"
-    };
     let path_str = path.to_string_lossy().into_owned();
     let git_str = path.join(".git").to_string_lossy().into_owned();
 
     if collect {
+        // Patch collection reads the finished implement checkout only.
         return Ok(vec![
-            mode.to_owned(),
+            "--ro-bind-fd".to_owned(),
             fd.to_string(),
             path_str,
             "--ro-bind-fd".to_owned(),
@@ -240,15 +236,27 @@ pub fn workspace_mounts(
         ]);
     }
 
-    let mut mounts = vec![
-        mode.to_owned(),
-        fd.to_string(),
-        path_str,
+    // Implement sessions write the candidate directly. Review sessions get a
+    // throwaway tmpfs overlay over the checkout: the coder's own workspace
+    // sandbox needs a writable root (it creates protected mountpoints such as
+    // `.agents` inside it), but nothing a reviewer writes reaches the host
+    // checkout that the controller later gates and lands.
+    let mut mounts = if role == "implement" {
+        vec!["--bind-fd".to_owned(), fd.to_string(), path_str]
+    } else {
+        vec![
+            "--overlay-src".to_owned(),
+            format!("/proc/self/fd/{fd}"),
+            "--tmp-overlay".to_owned(),
+            path_str,
+        ]
+    };
+    mounts.extend([
         "--overlay-src".to_owned(),
         format!("/proc/self/fd/{metadata}"),
         "--tmp-overlay".to_owned(),
         git_str,
-    ];
+    ]);
     if role != "implement" {
         mounts.extend(browser_channel(metadata, path, owner, kept_fds)?);
     }
@@ -825,9 +833,13 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         let mut fds = Vec::new();
         let mounts = workspace_mounts(&work, &checkout, uid, false, &mut fds).unwrap();
-        assert_eq!(mounts[0], "--ro-bind-fd");
-        assert_eq!(mounts[2], checkout.to_string_lossy());
-        let overlay_pos = mounts.iter().position(|a| a == "--tmp-overlay").unwrap();
+        // The review checkout is a throwaway overlay, never a host bind.
+        assert_eq!(mounts[0], "--overlay-src");
+        assert_eq!(mounts[1], format!("/proc/self/fd/{}", fds[0]));
+        assert_eq!(mounts[2], "--tmp-overlay");
+        assert_eq!(mounts[3], checkout.to_string_lossy());
+        assert!(!mounts.iter().any(|a| a == "--bind-fd"));
+        let overlay_pos = mounts.iter().rposition(|a| a == "--tmp-overlay").unwrap();
         assert_eq!(mounts[overlay_pos + 1], git_dir.to_string_lossy());
         let chan_pos = mounts
             .iter()
@@ -835,6 +847,42 @@ mod tests {
             .unwrap();
         assert!(chan_pos > overlay_pos);
         assert_eq!(mounts[chan_pos - 2], "--ro-bind-fd");
+
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
+    fn workspace_mounts_binds_implement_checkout_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let rid = Uuid::new_v4().hyphenated().to_string();
+        let sess = Uuid::new_v4().hyphenated().to_string();
+        let checkout = work.join(&rid).join("1").join("implement").join(&sess);
+        let git_dir = checkout.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+
+        let mut p = work.clone();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
+        for comp in [&rid, "1", "implement", &sess, ".git"] {
+            p = p.join(comp);
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+
+        let uid = unsafe { libc::getuid() };
+        let mut fds = Vec::new();
+        let mounts = workspace_mounts(&work, &checkout, uid, false, &mut fds).unwrap();
+        assert_eq!(mounts[0], "--bind-fd");
+        assert_eq!(mounts[2], checkout.to_string_lossy());
+        assert_eq!(
+            mounts.iter().filter(|a| *a == "--tmp-overlay").count(),
+            1,
+            "only .git is overlaid for implement sessions"
+        );
+        let overlay_pos = mounts.iter().position(|a| a == "--tmp-overlay").unwrap();
+        assert_eq!(mounts[overlay_pos + 1], git_dir.to_string_lossy());
+        assert!(!mounts.iter().any(|a| a.ends_with("order-up-browser")));
 
         for fd in fds {
             unsafe { libc::close(fd) };
