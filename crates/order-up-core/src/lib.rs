@@ -35,6 +35,7 @@ pub mod sandbox;
 pub mod scorers;
 pub mod settings;
 pub mod stations;
+pub mod subscription;
 pub mod test_health;
 pub mod usage;
 pub mod workstreams;
