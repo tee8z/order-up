@@ -203,6 +203,22 @@ function lookupCheckedAt(
   return latest;
 }
 
+function lookupCheckedAckAt(
+  state: CatchupState | null | undefined,
+  keys: readonly (string | null | undefined)[],
+): number | null {
+  if (!state?.checkedAck) return null;
+  let latest: number | null = null;
+  for (const key of keys) {
+    if (!key) continue;
+    const ts = state.checkedAck[key];
+    if (typeof ts === "number" && Number.isFinite(ts)) {
+      latest = latest === null ? ts : Math.max(latest, ts);
+    }
+  }
+  return latest;
+}
+
 function isGenericAttentionReason(reason: string): boolean {
   const lower = reason.trim().toLowerCase();
   return (
@@ -322,8 +338,12 @@ export function buildCatchupBoard(input: {
       : item.projectKey;
 
     if (isFinishedTurn) {
-      const checked = checkedAtMs !== null && activityMs <= checkedAtMs;
-      if (checked && activityMs < dayStartMs) {
+      const checked = checkedAtMs !== null && (activityMs === 0 || activityMs <= checkedAtMs);
+      const ackAtMs = lookupCheckedAckAt(catchupState, [
+        item.key,
+        item.agentId ? `agent:${item.agentId}` : null,
+      ]);
+      if (checked && Math.max(activityMs, checkedAtMs, ackAtMs ?? 0) < dayStartMs) {
         continue;
       }
       const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
@@ -467,6 +487,8 @@ export function buildCatchupBoard(input: {
       action: item.action,
       passHead: null,
       hasHistory: item.hasHistory,
+      openBuilder: item.kind === "stale_gate" ? true : undefined,
+      openHealth: item.kind === "witness" ? true : undefined,
       healthProject: item.healthProject ?? null,
       watcherFingerprint: item.watcherFingerprint ?? null,
       confidence: item.confidence ?? null,
@@ -635,9 +657,13 @@ export function buildCatchupBoard(input: {
     if (stage === "review" || stage === "pr") {
       if (row.issueRef) coveredIssueRefs.add(row.issueRef);
       if (row.runId) coveredRunIds.add(row.runId);
-      const checked = checkedAtMs !== null && movedMs > 0 && movedMs <= checkedAtMs;
+      const checked = checkedAtMs !== null && (movedMs === 0 || movedMs <= checkedAtMs);
+      const ackAtMs = lookupCheckedAckAt(catchupState, [
+        key,
+        row.runId ? `run:${row.runId}` : null,
+      ]);
       const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
-      if (checked && movedMs < dayStartMs) continue;
+      if (checked && Math.max(movedMs, checkedAtMs, ackAtMs ?? 0) < dayStartMs) continue;
       const prTag = prShortLabel(prUrl);
       cards.push({
         key,

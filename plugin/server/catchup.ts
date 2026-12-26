@@ -45,8 +45,30 @@ function pruneRecord<T>(
 }
 
 export function pruneCatchupState(state: CatchupState, nowMs = Date.now()): CatchupState {
+  const cutoff = nowMs - RETENTION_MS;
+  const ackMap = state.checkedAck ?? {};
+  const retainedCheckedEntries = Object.entries(state.checked)
+    .filter(([key, ts]) => {
+      if (key.length === 0 || key.length > MAX_KEY_LEN) return false;
+      const retentionTs = Math.max(ts, ackMap[key] ?? 0);
+      return retentionTs >= cutoff;
+    })
+    .sort(
+      (a, b) =>
+        Math.max(b[1], ackMap[b[0]] ?? 0) - Math.max(a[1], ackMap[a[0]] ?? 0),
+    )
+    .slice(0, MAX_STORE_ENTRIES);
+  const checked = Object.fromEntries(retainedCheckedEntries);
+  const checkedAckEntries: [string, number][] = [];
+  for (const [key] of retainedCheckedEntries) {
+    const ack = ackMap[key];
+    if (typeof ack === "number" && Number.isFinite(ack) && ack >= 0) {
+      checkedAckEntries.push([key, Math.floor(ack)]);
+    }
+  }
   return {
-    checked: pruneRecord(state.checked, (ts) => ts, nowMs),
+    checked,
+    ...(checkedAckEntries.length > 0 ? { checkedAck: Object.fromEntries(checkedAckEntries) } : {}),
     receipts: pruneRecord(state.receipts, (r) => r.at, nowMs),
     updatedAt: state.updatedAt,
   };
@@ -164,6 +186,7 @@ export async function recordCatchupReceipt(
     const next = pruneCatchupState(
       {
         checked: current.checked,
+        checkedAck: current.checkedAck,
         receipts: { ...current.receipts, [key]: receipt },
         updatedAt: nowMs,
       },
@@ -178,28 +201,33 @@ export async function markCatchupChecked(
   key: string,
   checkedAtMs?: number,
   options: { file?: string; nowMs?: number } = {},
-): Promise<{ key: string; checkedAtMs: number }> {
+): Promise<{ key: string; checkedAtMs: number; acknowledgedAtMs: number }> {
   const file = options.file ?? resolveCatchupStateFile();
   const nowMs = options.nowMs ?? Date.now();
-  const targetTs = typeof checkedAtMs === "number" && Number.isFinite(checkedAtMs)
-    ? Math.max(0, Math.floor(checkedAtMs))
-    : nowMs;
+  const safeNow = Math.max(0, Math.floor(nowMs));
+  const targetTs =
+    typeof checkedAtMs === "number" && Number.isFinite(checkedAtMs) && checkedAtMs > 0
+      ? Math.min(Math.floor(checkedAtMs), safeNow)
+      : safeNow;
   const effective = await serializeWrite(file, async () => {
     const current = await readCatchupStateFile(file);
-    const prev = current.checked[key] ?? 0;
+    const prev = Math.min(current.checked[key] ?? 0, safeNow);
     const nextTs = Math.max(prev, targetTs);
+    const prevAck = Math.min(current.checkedAck?.[key] ?? 0, safeNow);
+    const nextAck = Math.max(prevAck, safeNow);
     const next = pruneCatchupState(
       {
         checked: { ...current.checked, [key]: nextTs },
+        checkedAck: { ...(current.checkedAck ?? {}), [key]: nextAck },
         receipts: current.receipts,
-        updatedAt: nowMs,
+        updatedAt: safeNow,
       },
-      nowMs,
+      safeNow,
     );
     await writeCatchupStateFile(file, next);
-    return nextTs;
+    return { checkedAtMs: nextTs, acknowledgedAtMs: nextAck };
   });
-  return { key, checkedAtMs: effective };
+  return { key, checkedAtMs: effective.checkedAtMs, acknowledgedAtMs: effective.acknowledgedAtMs };
 }
 
 export async function unmarkCatchupChecked(
@@ -210,12 +238,17 @@ export async function unmarkCatchupChecked(
   const nowMs = options.nowMs ?? Date.now();
   await serializeWrite(file, async () => {
     const current = await readCatchupStateFile(file);
-    if (!(key in current.checked)) return;
+    const hasChecked = key in current.checked;
+    const hasAck = Boolean(current.checkedAck && key in current.checkedAck);
+    if (!hasChecked && !hasAck) return;
     const checked = { ...current.checked };
     delete checked[key];
+    const checkedAck = current.checkedAck ? { ...current.checkedAck } : undefined;
+    if (checkedAck) delete checkedAck[key];
     const next = pruneCatchupState(
       {
         checked,
+        checkedAck,
         receipts: current.receipts,
         updatedAt: nowMs,
       },
@@ -373,6 +406,7 @@ export async function catchupStateHandler(
           const next = pruneCatchupState(
             {
               checked: current.checked,
+              checkedAck: current.checkedAck,
               receipts: nextReceipts,
               updatedAt: nowMs,
             },
@@ -390,7 +424,7 @@ export async function catchupStateHandler(
 
 export async function catchupCheckHandler(
   input: { key: string; checkedAtMs?: number },
-): Promise<{ key: string; checkedAtMs: number }> {
+): Promise<{ key: string; checkedAtMs: number; acknowledgedAtMs: number }> {
   return markCatchupChecked(input.key, input.checkedAtMs);
 }
 

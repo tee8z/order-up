@@ -53,6 +53,8 @@ export type CatchupReceipt = z.infer<typeof catchupReceiptSchema>;
 
 export const catchupStateSchema = z.object({
   checked: z.record(z.string().max(MAX_KEY_LEN), z.number().int().nonnegative()),
+  /** Optional server-stamped acknowledgment wall-clock (when the operator clicked Checked). */
+  checkedAck: z.record(z.string().max(MAX_KEY_LEN), z.number().int().nonnegative()).optional(),
   receipts: z.record(z.string().max(MAX_KEY_LEN), catchupReceiptSchema),
   updatedAt: z.number().int().nonnegative(),
 });
@@ -75,6 +77,7 @@ export const orderUpCatchupCheck = defineRpc({
   output: z.object({
     key: z.string(),
     checkedAtMs: z.number().int().nonnegative(),
+    acknowledgedAtMs: z.number().int().nonnegative().optional(),
   }),
 });
 
@@ -181,6 +184,8 @@ export type CatchupCard = {
   readonly action: CatchupCardAction | null;
   readonly passHead: string | null;
   readonly hasHistory: boolean;
+  readonly openBuilder?: boolean;
+  readonly openHealth?: boolean;
   readonly healthProject?: string | null;
   readonly watcherFingerprint?: string | null;
   readonly confidence?: { readonly tone: "success" | "warning" | "danger"; readonly label: string } | null;

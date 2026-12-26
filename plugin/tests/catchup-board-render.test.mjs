@@ -1,0 +1,679 @@
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import test from "node:test";
+
+register("./tsx-test-loader.mjs", import.meta.url);
+
+const React = await import("react");
+const { buildAndonBoard, decodeAgents, encodeAgentGroup } = await import("../client/andon-view.ts");
+const { buildCatchupBoard } = await import("../client/catchup-view.ts");
+const { createCatchupBoardActions, createCatchupStore } = await import("../client/catchup-store.ts");
+const { CatchupBoard } = await import("../client/catchup-board.tsx");
+const { builderSummary } = await import("../shared/builder-board.ts");
+
+const NOW = Date.parse("2026-12-26T10:00:00Z");
+const DAY_START = Date.parse("2026-12-26T05:00:00Z");
+
+const COLORS = {
+  surface0: "#0f1115",
+  surface1: "#161922",
+  surface2: "#1f2430",
+  border: "#2a3140",
+  foreground: "#f4f6fa",
+  foregroundMuted: "#9aa4b5",
+  accent: "#3b82f6",
+  accentForeground: "#ffffff",
+  statusDanger: "#ef4444",
+  statusWarning: "#f59e0b",
+  statusSuccess: "#22c55e",
+};
+
+/**
+ * Deterministic stateful tree renderer for CatchupBoard TSX tests.
+ * Keeps component hook state across re-renders by component path so real clicks on
+ * phone pills, swim-lane toggles, and card actions work end-to-end.
+ */
+function createRenderer(renderFn) {
+  const hookStore = new Map();
+  let lastTree = null;
+  let externalUpdates = 0;
+
+  function resolveNode(node, path) {
+    if (node === null || node === undefined || typeof node === "boolean") return null;
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) {
+      return node
+        .map((child, idx) => resolveNode(child, `${path}[${idx}]`))
+        .filter((x) => x !== null);
+    }
+    if (node.$$typeof !== "test.element") return null;
+
+    if (node.type === React.Fragment) {
+      return resolveNode(node.props?.children, `${path}.frag`);
+    }
+    if (typeof node.type === "function") {
+      const key = `${path}:${node.type.name || "anon"}:${node.key ?? ""}`;
+      if (!hookStore.has(key)) hookStore.set(key, []);
+      React.__beginRender(hookStore.get(key), () => {
+        externalUpdates += 1;
+      });
+      const rendered = node.type(node.props);
+      return resolveNode(rendered, key);
+    }
+    const rawStyle = node.props?.style;
+    const resolvedStyle = typeof rawStyle === "function" ? rawStyle({ pressed: false }) : rawStyle;
+    const children = resolveNode(node.props?.children, `${path}.${String(node.type)}`);
+    return {
+      type: String(node.type),
+      props: { ...node.props, style: resolvedStyle },
+      children: Array.isArray(children) ? children.flat(Infinity) : children === null ? [] : [children],
+    };
+  }
+
+  function render() {
+    lastTree = resolveNode(renderFn(), "root");
+    React.__flushEffects();
+    return lastTree;
+  }
+
+  function unmount() {
+    React.__cleanupAll(hookStore);
+    hookStore.clear();
+  }
+
+  return { render, unmount, getTree: () => lastTree, getExternalUpdates: () => externalUpdates };
+}
+
+function collectNodes(node, predicate, out = []) {
+  if (!node || typeof node === "string") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectNodes(child, predicate, out);
+    return out;
+  }
+  if (predicate(node)) out.push(node);
+  for (const child of node.children ?? []) collectNodes(child, predicate, out);
+  return out;
+}
+
+function nodeText(node) {
+  if (!node) return "";
+  if (typeof node === "string") return node;
+  if (Array.isArray(node)) return node.map(nodeText).join("");
+  return (node.children ?? []).map(nodeText).join("");
+}
+
+function flattenStyle(style) {
+  if (!style) return {};
+  if (Array.isArray(style)) return Object.assign({}, ...style.filter(Boolean));
+  return style;
+}
+
+function makeTypedFixtures({ includeNullMovedPr = true } = {}) {
+  const projects = [{ id: "p1", displayName: "order-up", rootPath: "/repo/order-up" }];
+  const workspaces = [
+    {
+      id: "ws-1",
+      projectId: "p1",
+      projectDisplayName: "order-up",
+      directory: "/repo/order-up",
+      name: "order-up",
+      title: "Fix catch-up state consistency",
+      branch: "feat/ouoss-48",
+      indicator: "idle",
+    },
+  ];
+  const agents = decodeAgents([
+    {
+      key: encodeAgentGroup({
+        id: "ag-fin-1",
+        workspaceId: "ws-1",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "idle",
+        requiresAttention: true,
+        attentionReason: "finished",
+        title: "Finished agent turn A",
+        cwd: "/repo/order-up",
+        lastActivityAt: new Date(NOW - 5 * 60_000).toISOString(),
+        labels: {},
+      }),
+    },
+    {
+      key: encodeAgentGroup({
+        id: "ag-fin-2",
+        workspaceId: "ws-1",
+        provider: "claude",
+        model: "claude-opus-4",
+        status: "idle",
+        requiresAttention: true,
+        attentionReason: "finished",
+        title: "Finished agent turn B",
+        cwd: "/repo/order-up",
+        lastActivityAt: new Date(NOW - 4 * 60_000).toISOString(),
+        labels: {},
+      }),
+    },
+    {
+      key: encodeAgentGroup({
+        id: "ag-stale-live",
+        workspaceId: "ws-1",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "idle",
+        requiresAttention: false,
+        attentionReason: null,
+        title: "Stale gate with live agent",
+        cwd: "/repo/order-up",
+        lastActivityAt: new Date(NOW - 10 * 60_000).toISOString(),
+        labels: {},
+      }),
+    },
+  ]);
+
+  const board = {
+    projects: [
+      {
+        key: "order-up",
+        label: "order-up",
+        repositories: ["tee8z/order-up"],
+        needsYouCount: 0,
+        workstreams: includeNullMovedPr
+          ? [
+              {
+                issueRef: "OUOSS-48",
+                issueId: 48,
+                title: "Timeless PR row",
+                status: "active",
+                stage: "pr",
+                track: {
+                  stage: "pr",
+                  index: 4,
+                  stages: ["shaping", "coding", "verifying", "review", "pr", "merged", "live"],
+                },
+                needsYou: false,
+                runId: "run-pr-48",
+                attempt: 1,
+                deployedTo: null,
+                movedAt: null,
+                prs: ["https://github.com/tee8z/order-up/pull/300"],
+                tracked: true,
+                laneRuns: [],
+              },
+            ]
+          : [],
+      },
+    ],
+    unfiled: [],
+    needsYou: [],
+    needsYouCount: 0,
+    observed: new Date(NOW).toISOString(),
+    pending: false,
+  };
+
+  const builder = builderSummary.parse({
+    reachable: true,
+    url: "http://127.0.0.1:8741/",
+    running: 0,
+    waiting: 0,
+    recentGates: [],
+    staleGates: [
+      {
+        project: "tee8z/order-up",
+        title: "Orphaned builder gate",
+        owner: "lab-job-orphan",
+        place: "gate/main",
+        minutes: 20,
+        agentId: null,
+      },
+      {
+        project: "tee8z/order-up",
+        title: "Live-agent builder gate",
+        owner: "lab-job-live",
+        place: "gate/pr",
+        minutes: 10,
+        agentId: "ag-stale-live",
+      },
+    ],
+    witnessAlerts: [
+      {
+        agentId: "ag-witness-orphan",
+        kind: "thrashing",
+        project: "order-up",
+        title: "Repeated flaky check",
+        summary: "Flaky suite in order-up",
+        model: "codex/gpt-5.4",
+        failStreak: 4,
+        minutes: 15,
+      },
+    ],
+  });
+
+  const andon = buildAndonBoard({
+    projects,
+    workspaces,
+    agents,
+    board,
+    builder,
+    nowMs: NOW,
+  });
+
+  return { projects, workspaces, agents, board, builder, andon };
+}
+
+test("OUOSS-48 TSX: Open Builder, Inspect in Health, zero duplicate buttons, and >=44px mobile/desktop tap targets", () => {
+  const { workspaces, agents, board, builder, andon } = makeTypedFixtures();
+  const model = buildCatchupBoard({
+    andon,
+    agents,
+    workspaces,
+    board,
+    builder,
+    catchupState: { checked: {}, receipts: {}, updatedAt: NOW },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+
+  let builderClicks = 0;
+  const healthProjects = [];
+  const openedAgents = [];
+
+  for (const compact of [false, true]) {
+    builderClicks = 0;
+    healthProjects.length = 0;
+    openedAgents.length = 0;
+
+    const renderer = createRenderer(() =>
+      React.createElement(CatchupBoard, {
+        model,
+        compact,
+        c: COLORS,
+        callbacks: {
+          onOpenBuilder: () => {
+            builderClicks += 1;
+          },
+          onOpenHealth: (project) => {
+            healthProjects.push(project ?? null);
+          },
+          onOpenAgent: (agentId) => {
+            openedAgents.push(agentId);
+          },
+          onCheck: () => {},
+          onUncheck: () => {},
+          onDismissEscalation: () => {},
+          onOpenUrl: () => {},
+        },
+      }),
+    );
+
+    const tree = renderer.render();
+    const pressables = collectNodes(tree, (n) => n.type === "Pressable");
+    assert.ok(pressables.length > 0);
+
+    // Every rendered Pressable must meet >= 44px touch target height, and compact mode must
+    // never emit fixed widths exceeding the 390px phone viewport.
+    for (const btn of pressables) {
+      const style = flattenStyle(btn.props.style);
+      assert.ok(
+        typeof style.minHeight === "number" && style.minHeight >= 44,
+        `compact=${compact}: Pressable "${btn.props.accessibilityLabel || nodeText(btn)}" missing minHeight>=44`,
+      );
+    }
+    if (compact) {
+      // Audit 390px compact phone layout safety:
+      // 1. No fixed width/minWidth > 390.
+      // 2. Top-level control strip, tablist, and card action rows wrap cleanly (`flexWrap: "wrap"`).
+      // 3. No horizontal flex row accumulates unwrapped fixed widths > 390.
+      const allNodes = collectNodes(tree, () => true);
+      for (const n of allNodes) {
+        const style = flattenStyle(n.props?.style);
+        if (typeof style.width === "number") {
+          assert.ok(style.width <= 390, `compact node width ${style.width} exceeds 390px phone viewport`);
+        }
+        if (typeof style.minWidth === "number") {
+          assert.ok(style.minWidth <= 390, `compact node minWidth ${style.minWidth} exceeds 390px phone viewport`);
+        }
+        if (style.flexDirection === "row" && style.flexWrap !== "wrap") {
+          const fixedSum = (n.children ?? []).reduce((sum, child) => {
+            if (!child || typeof child === "string") return sum;
+            const cs = flattenStyle(child.props?.style);
+            return sum + (typeof cs.width === "number" ? cs.width : 0);
+          }, 0);
+          assert.ok(
+            fixedSum <= 390,
+            `unwrapped compact row cumulative fixed width ${fixedSum} exceeds 390px`,
+          );
+        }
+      }
+      const tablist = collectNodes(tree, (n) => n.props?.accessibilityRole === "tablist")[0];
+      assert.ok(tablist, "compact mode must render phone filter tablist");
+      assert.equal(flattenStyle(tablist.props.style).flexWrap, "wrap");
+
+      // Every card action button meets >=44x44 tap target dimensions.
+      const cardActionBtns = collectNodes(
+        tree,
+        (n) => typeof n.props?.testID === "string" && n.props.testID.startsWith("catchup-card-"),
+      ).flatMap((card) => collectNodes(card, (n) => n.type === "Pressable"));
+      for (const btn of cardActionBtns) {
+        const style = flattenStyle(btn.props.style);
+        assert.ok(style.minHeight >= 44 && style.minWidth >= 44, "card action button must be >=44x44");
+      }
+    }
+
+    // Real Open Builder button works on stale_gate card.
+    const builderBtns = pressables.filter((n) => nodeText(n).trim() === "Open Builder");
+    assert.equal(builderBtns.length, 2, `compact=${compact}: both stale_gate cards should render Open Builder`);
+    builderBtns[0].props.onPress();
+    assert.equal(builderClicks, 1);
+
+    // Real Inspect in Health button passes card.healthProject ("order-up").
+    const healthBtns = pressables.filter((n) => nodeText(n).trim() === "Inspect in Health");
+    assert.equal(healthBtns.length, 1, `compact=${compact}: witness card should render Inspect in Health`);
+    healthBtns[0].props.onPress();
+    assert.deepEqual(healthProjects, ["order-up"]);
+
+    // Verify no card renders duplicate button labels (e.g. live-agent stale_gate must not duplicate Open thread).
+    const cardNodes = collectNodes(
+      tree,
+      (n) => typeof n.props?.testID === "string" && n.props.testID.startsWith("catchup-card-"),
+    );
+    for (const cardNode of cardNodes) {
+      const labels = collectNodes(cardNode, (n) => n.type === "Pressable").map((p) =>
+        nodeText(p).trim(),
+      );
+      assert.equal(
+        new Set(labels).size,
+        labels.length,
+        `compact=${compact}: duplicate buttons on ${cardNode.props.testID}: ${labels.join(", ")}`,
+      );
+    }
+
+    // Clicking Open thread on the live-agent stale_gate invokes onOpenAgent.
+    const openThreadBtn = pressables.find((n) => nodeText(n).trim() === "Open thread");
+    assert.ok(openThreadBtn);
+    openThreadBtn.props.onPress();
+    assert.deepEqual(openedAgents, ["ag-stale-live"]);
+  }
+});
+
+test("OUOSS-48 TSX: catch-up load errors surface banners with Retry, disable check while unavailable, and suppress false All caught up", () => {
+  const { workspaces, agents, board, builder, andon } = makeTypedFixtures();
+  const nonEmptyModel = buildCatchupBoard({
+    andon,
+    agents,
+    workspaces,
+    board,
+    builder,
+    catchupState: null,
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  const emptyModel = buildCatchupBoard({
+    andon: {
+      attention: [],
+      inFlight: [],
+      projects: [],
+      activeProjects: [],
+      clearProjects: [],
+      stoppedCount: 0,
+      decisionCount: 0,
+      movingCount: 0,
+      waitingCount: 0,
+      overallSignal: "clear",
+    },
+    agents: [],
+    workspaces: [],
+    board: null,
+    builder: null,
+    catchupState: null,
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+
+  // 1. Non-empty board with initial catchupState error + server error:
+  //    both banners visible, Retry fires callback, Checked buttons disabled, error banner flexShrink/minWidth safe.
+  let retries = 0;
+  const renderer = createRenderer(() =>
+    React.createElement(CatchupBoard, {
+      model: nonEmptyModel,
+      compact: true,
+      errorText: "Connect to order-up-server above to load kitchen workstreams.",
+      catchupErrorText: "daemon offline",
+      catchupUnavailable: true,
+      c: COLORS,
+      callbacks: {
+        onCheck: () => {},
+        onUncheck: () => {},
+        onRetryCatchup: () => {
+          retries += 1;
+        },
+      },
+    }),
+  );
+  const tree = renderer.render();
+  const catchupBanner = collectNodes(tree, (n) => n.props?.testID === "catchup-error-banner")[0];
+  assert.ok(catchupBanner, "catchup-error-banner must render even when cards exist");
+  assert.match(nodeText(catchupBanner), /Catch-up state unavailable/);
+  assert.match(nodeText(catchupBanner), /daemon offline/);
+  const bannerStyle = flattenStyle(catchupBanner.props.style);
+  assert.equal(bannerStyle.flexWrap, "wrap");
+
+  const boardBanner = collectNodes(tree, (n) => n.props?.testID === "catchup-board-error-banner")[0];
+  assert.ok(boardBanner, "errorText must remain visible when model.cards.length > 0");
+
+  const retryBtn = collectNodes(catchupBanner, (n) => n.type === "Pressable")[0];
+  assert.ok(retryBtn);
+  assert.equal(nodeText(retryBtn).trim(), "Retry");
+  retryBtn.props.onPress();
+  assert.equal(retries, 1);
+
+  const checkBtns = collectNodes(
+    tree,
+    (n) => n.type === "Pressable" && nodeText(n).trim() === "✓ Checked",
+  );
+  assert.ok(checkBtns.length >= 2);
+  for (const btn of checkBtns) {
+    assert.equal(btn.props.disabled, true, "Checked buttons must be disabled when catchupUnavailable=true");
+  }
+
+  // 2. Empty board with catchupErrorText must NOT render "✓ All caught up".
+  const emptyErrRenderer = createRenderer(() =>
+    React.createElement(CatchupBoard, {
+      model: emptyModel,
+      compact: false,
+      catchupErrorText: "RPC failed",
+      catchupUnavailable: true,
+      c: COLORS,
+      callbacks: { onRetryCatchup: () => {} },
+    }),
+  );
+  const emptyErrTree = emptyErrRenderer.render();
+  assert.equal(collectNodes(emptyErrTree, (n) => n.props?.testID === "catchup-all-caught-up").length, 0);
+  assert.equal(collectNodes(emptyErrTree, (n) => n.props?.testID === "catchup-empty-unavailable").length, 1);
+  assert.doesNotMatch(nodeText(emptyErrTree), /All caught up/);
+});
+
+test("OUOSS-48 TSX: multi-key checkingKeys and live null-movedAt check -> done_today -> Reopen button flow", async () => {
+  const { workspaces, agents, board, builder, andon } = makeTypedFixtures();
+  const checkedState = {};
+  const store = createCatchupStore({
+    fetchState: async () => ({ checked: { ...checkedState }, receipts: {}, updatedAt: NOW }),
+    checkRpc: async (input) => {
+      const ts = input.checkedAtMs ?? NOW;
+      checkedState[input.key] = ts;
+      return { key: input.key, checkedAtMs: ts };
+    },
+    uncheckRpc: async (input) => {
+      delete checkedState[input.key];
+      return { key: input.key };
+    },
+    now: () => NOW,
+  });
+  await store.refresh();
+
+  let currentBusyKeys = new Set(["agent:ag-fin-1", "agent:ag-fin-2"]);
+  const renderer = createRenderer(() => {
+    const snap = store.getSnapshot();
+    const model = buildCatchupBoard({
+      andon,
+      agents,
+      workspaces,
+      board,
+      builder,
+      catchupState: snap.state,
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    return React.createElement(CatchupBoard, {
+      model,
+      compact: false,
+      c: COLORS,
+      callbacks: {
+        onCheck: (card) => {
+          void store.check(card);
+        },
+        onUncheck: (card) => {
+          void store.uncheck(card);
+        },
+        checkingKeys: currentBusyKeys,
+      },
+    });
+  });
+
+  // Both agent cards in checkingKeys simultaneously show "Saving…" while timeless PR stays enabled.
+  let tree = renderer.render();
+  const cardA = collectNodes(tree, (n) => n.props?.testID === "catchup-card-agent:ag-fin-1")[0];
+  const cardB = collectNodes(tree, (n) => n.props?.testID === "catchup-card-agent:ag-fin-2")[0];
+  const prCardNode = collectNodes(tree, (n) => n.props?.testID === "catchup-card-workstream:OUOSS-48")[0];
+  assert.ok(cardA && cardB && prCardNode);
+
+  const btnA = collectNodes(cardA, (n) => n.type === "Pressable").find((p) => nodeText(p).includes("Saving"));
+  const btnB = collectNodes(cardB, (n) => n.type === "Pressable").find((p) => nodeText(p).includes("Saving"));
+  assert.ok(btnA?.props.disabled === true && btnB?.props.disabled === true);
+
+  // Tap ✓ Checked on the null-movedAt PR card -> commits via store -> re-renders into done_today with Reopen!
+  currentBusyKeys = new Set();
+  const prCheckBtn = collectNodes(prCardNode, (n) => n.type === "Pressable").find(
+    (p) => nodeText(p).trim() === "✓ Checked",
+  );
+  assert.ok(prCheckBtn && prCheckBtn.props.disabled === false);
+  prCheckBtn.props.onPress();
+  await new Promise((r) => setTimeout(r, 0));
+
+  tree = renderer.render();
+  const prDoneNode = collectNodes(tree, (n) => n.props?.testID === "catchup-card-workstream:OUOSS-48")[0];
+  assert.ok(prDoneNode);
+  const reopenBtn = collectNodes(prDoneNode, (n) => n.type === "Pressable").find(
+    (p) => nodeText(p).trim() === "Reopen",
+  );
+  assert.ok(reopenBtn, "checked null-movedAt PR card must render Reopen in done_today");
+
+  // Tap Reopen -> moves back to ready_to_check with ✓ Checked!
+  reopenBtn.props.onPress();
+  await new Promise((r) => setTimeout(r, 0));
+
+  tree = renderer.render();
+  const prReopenedNode = collectNodes(tree, (n) => n.props?.testID === "catchup-card-workstream:OUOSS-48")[0];
+  const checkAgainBtn = collectNodes(prReopenedNode, (n) => n.type === "Pressable").find(
+    (p) => nodeText(p).trim() === "✓ Checked",
+  );
+  assert.ok(checkAgainBtn, "reopened null-movedAt PR card must return to ready_to_check");
+  renderer.unmount();
+});
+
+test("OUOSS-48 TSX: useSyncExternalStore subscription fires on store mutations and production createCatchupBoardActions suppresses auto-check when unavailable", async () => {
+  const { workspaces, agents, board, builder, andon } = makeTypedFixtures();
+  let checkRpcCount = 0;
+  let shouldFailFetch = true;
+  const openedAgentIds = [];
+
+  const store = createCatchupStore({
+    fetchState: async () => {
+      if (shouldFailFetch) {
+        throw new Error("Request failed: offline code=ECONNREFUSED");
+      }
+      return { checked: {}, receipts: {}, updatedAt: NOW };
+    },
+    checkRpc: async (input) => {
+      checkRpcCount += 1;
+      return { key: input.key, checkedAtMs: input.checkedAtMs ?? NOW, acknowledgedAtMs: NOW };
+    },
+    uncheckRpc: async (input) => ({ key: input.key }),
+    now: () => NOW,
+  });
+
+  function Harness() {
+    React.useEffect(() => {
+      store.activate();
+      return () => store.dispose();
+    }, []);
+    const snap = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+    const unavailable = snap.loadError !== null && !snap.hasLoaded;
+    const model = buildCatchupBoard({
+      andon,
+      agents,
+      workspaces,
+      board,
+      builder,
+      catchupState: snap.state,
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    return React.createElement(CatchupBoard, {
+      model,
+      compact: true,
+      catchupErrorText: snap.loadError,
+      catchupUnavailable: unavailable,
+      catchupLoading: snap.loading,
+      c: COLORS,
+      callbacks: {
+        ...createCatchupBoardActions({
+          store,
+          catchupUnavailable: unavailable,
+          openAgent: (agentId) => openedAgentIds.push(agentId),
+        }),
+        checkingKeys: snap.busyKeys,
+      },
+    });
+  }
+
+  const renderer = createRenderer(() => React.createElement(Harness, {}));
+  renderer.render();
+  assert.equal(renderer.getExternalUpdates(), 0);
+
+  // Trigger failing initial refresh -> subscription must notify harness.
+  await store.refresh();
+  assert.ok(renderer.getExternalUpdates() >= 1);
+
+  let tree = renderer.render();
+  const finCard = collectNodes(tree, (n) => n.props?.testID === "catchup-card-agent:ag-fin-1")[0];
+  assert.ok(finCard);
+  const openBtn = collectNodes(finCard, (n) => n.type === "Pressable").find(
+    (p) => nodeText(p).trim() === "Open",
+  );
+  assert.ok(openBtn);
+  openBtn.props.onPress();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Production callback navigates to thread while suppressing auto-check when catchupUnavailable=true.
+  assert.deepEqual(openedAgentIds, ["ag-fin-1"]);
+  assert.equal(checkRpcCount, 0);
+
+  // After Retry succeeds, production callback DOES auto-check on Open for a checkable non-blocking card.
+  shouldFailFetch = false;
+  const retryBtn = collectNodes(tree, (n) => n.props?.testID === "catchup-error-banner")[0];
+  collectNodes(retryBtn, (n) => n.type === "Pressable")[0].props.onPress();
+  await new Promise((r) => setTimeout(r, 0));
+
+  tree = renderer.render();
+  const finCardAfterRetry = collectNodes(tree, (n) => n.props?.testID === "catchup-card-agent:ag-fin-1")[0];
+  const openBtnAfterRetry = collectNodes(finCardAfterRetry, (n) => n.type === "Pressable").find(
+    (p) => nodeText(p).trim() === "Open",
+  );
+  openBtnAfterRetry.props.onPress();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(openedAgentIds, ["ag-fin-1", "ag-fin-1"]);
+  assert.equal(checkRpcCount, 1);
+
+  // Cleanup runs store.dispose() and unsubscribes cleanly without affecting other renderers.
+  renderer.unmount();
+});

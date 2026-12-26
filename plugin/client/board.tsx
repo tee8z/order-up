@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState} from "react";
+import {useEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
 import {Pressable, ScrollView, Text, View} from "react-native";
 import {openExternalUrl, useAgents, useProjects, useRpc, useWorkspaces,
   type PluginClientContext, type PluginScreenProps} from "@getpaseo/plugin/client";
@@ -9,13 +9,10 @@ import {builderPulse, builderPulseA11y, builderPulseLabel, orderUpWebUrl,
 import {resolveHostDisplayAlias} from "../shared/host";
 import {kitchenRpc} from "../shared/contracts";
 import {
-  hasBlockingBlock,
   orderUpCatchupCheck,
   orderUpCatchupState,
   orderUpCatchupUncheck,
-  type CatchupCard,
   type CatchupLayout,
-  type CatchupState,
 } from "../shared/catchup";
 import {actionLabel, everyRow, marks, runStageLabel, signal, took} from "./board-view";
 import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
@@ -23,6 +20,7 @@ import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeA
   type AttentionCard, type InFlightRow, type ProjectTile} from "./andon-view";
 import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
+import {createCatchupBoardActions, createCatchupStore} from "./catchup-store";
 import {buildCatchupBoard, selectReceiptBackfillAgentIds, type GitQueueEntry} from "./catchup-view";
 import {EvalsView} from "./evals-view";
 import {FleetView} from "./fleet-view";
@@ -535,69 +533,52 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const backfillAgentIds = useMemo(() => selectReceiptBackfillAgentIds(agents, nowMs), [agents, nowMs]);
   const backfillAgentIdsRef = useRef<string[]>(backfillAgentIds);
   backfillAgentIdsRef.current = backfillAgentIds;
-  // Keep the query key stable per host so reordering agents by lastActivityAt never resets
-  // cached checked/receipt state to undefined while a refetch is in flight.
-  const catchupQueryKey = useMemo(() => ["order-up.catchup", host.id] as const, [host.id]);
-  const catchupQuery = useQuery({
-    queryKey: catchupQueryKey,
-    queryFn: () => catchupStateRpc({ agentIds: backfillAgentIdsRef.current }),
-    enabled: activeTab === "Now" && nowLayout === "board",
-    refetchInterval: 15000,
-    retry: false,
+  const catchupRpcsRef = useRef({
+    fetchState: catchupStateRpc,
+    check: catchupCheckRpc,
+    uncheck: catchupUncheckRpc,
+    onError: (message: string) => setNotice(cleanRpcError(message)),
   });
-  const checkCard = useMutation({
-    mutationFn: (card: CatchupCard) =>
-      catchupCheckRpc({ key: card.key, checkedAtMs: Math.max(card.activityMs, Date.now()) }),
-    onMutate: async (card: CatchupCard) => {
-      await cache.cancelQueries({ queryKey: catchupQueryKey });
-      const previous = cache.getQueryData<CatchupState>(catchupQueryKey);
-      const checkedAtMs = Math.max(card.activityMs, Date.now());
-      cache.setQueryData<CatchupState>(catchupQueryKey, (prev) => ({
-        checked: { ...(prev?.checked ?? {}), [card.key]: checkedAtMs },
-        receipts: prev?.receipts ?? {},
-        updatedAt: checkedAtMs,
-      }));
-      return { previous };
-    },
-    onSuccess: (result) => {
-      cache.setQueryData<CatchupState>(catchupQueryKey, (prev) =>
-        prev
-          ? {
-              ...prev,
-              checked: { ...prev.checked, [result.key]: result.checkedAtMs },
-            }
-          : prev,
-      );
-    },
-    onError: (error: Error, _card, context) => {
-      if (context?.previous !== undefined) {
-        cache.setQueryData(catchupQueryKey, context.previous);
-      }
-      setNotice(cleanRpcError(error.message));
-      void cache.invalidateQueries({ queryKey: catchupQueryKey });
-    },
-  });
-  const uncheckCard = useMutation({
-    mutationFn: (card: CatchupCard) => catchupUncheckRpc({ key: card.key }),
-    onMutate: async (card: CatchupCard) => {
-      await cache.cancelQueries({ queryKey: catchupQueryKey });
-      const previous = cache.getQueryData<CatchupState>(catchupQueryKey);
-      cache.setQueryData<CatchupState>(catchupQueryKey, (prev) => {
-        if (!prev) return prev;
-        const checked = { ...prev.checked };
-        delete checked[card.key];
-        return { ...prev, checked, updatedAt: Date.now() };
-      });
-      return { previous };
-    },
-    onError: (error: Error, _card, context) => {
-      if (context?.previous !== undefined) {
-        cache.setQueryData(catchupQueryKey, context.previous);
-      }
-      setNotice(cleanRpcError(error.message));
-      void cache.invalidateQueries({ queryKey: catchupQueryKey });
-    },
-  });
+  catchupRpcsRef.current = {
+    fetchState: catchupStateRpc,
+    check: catchupCheckRpc,
+    uncheck: catchupUncheckRpc,
+    onError: (message: string) => setNotice(cleanRpcError(message)),
+  };
+  // Keep one isolated catch-up coordinator per host so overlapping cards serialize per key,
+  // independent successes survive another card's error, and stale polls never clobber updates.
+  const catchupStore = useMemo(
+    () =>
+      createCatchupStore({
+        fetchState: () => catchupRpcsRef.current.fetchState({ agentIds: backfillAgentIdsRef.current }),
+        checkRpc: (input) => catchupRpcsRef.current.check(input),
+        uncheckRpc: (input) => catchupRpcsRef.current.uncheck(input),
+        formatError: (error) =>
+          cleanRpcError(error instanceof Error ? error.message : String(error)) ||
+          "Failed to load catch-up state.",
+        onMutationError: (message) => catchupRpcsRef.current.onError(message),
+      }),
+    [host.id],
+  );
+  useEffect(() => {
+    catchupStore.activate();
+    return () => catchupStore.dispose();
+  }, [catchupStore]);
+  const catchupSnap = useSyncExternalStore(
+    catchupStore.subscribe,
+    catchupStore.getSnapshot,
+    catchupStore.getSnapshot,
+  );
+  const catchupBoardActive = activeTab === "Now" && nowLayout === "board";
+  useEffect(() => {
+    if (!catchupBoardActive) return;
+    void catchupStore.refresh();
+    const timer = setInterval(() => {
+      void catchupStore.refresh();
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [catchupStore, catchupBoardActive]);
+  const catchupUnavailable = catchupSnap.loadError !== null && !catchupSnap.hasLoaded;
   const model = useMemo(() => buildAndonBoard({
     projects,
     workspaces,
@@ -630,10 +611,10 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     board: boardData,
     builder: builder.data,
     gitQueue: (gitQueue.data?.git_queue ?? null) as readonly GitQueueEntry[] | null,
-    catchupState: catchupQuery.data ?? null,
+    catchupState: catchupSnap.state,
     nowMs,
     projectFilter: activeFilter,
-  }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, catchupQuery.data, nowMs, activeFilter]);
+  }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, catchupSnap.state, nowMs, activeFilter]);
 
   const hostDisplay = resolveHostDisplayAlias({
     configuredAlias:hostInfo.data?.alias,
@@ -893,29 +874,25 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             compact={layout.compact}
             loading={serverLoading}
             errorText={serverError ? "Connect to order-up-server above to load kitchen workstreams." : null}
+            catchupErrorText={catchupSnap.loadError}
+            catchupUnavailable={catchupUnavailable}
+            catchupLoading={catchupSnap.loading}
             c={c}
             callbacks={{
-              onOpenAgent: openAgent
-                ? (agentId, card) => {
-                    if (card.canCheck && !hasBlockingBlock(card.blocks)) checkCard.mutate(card);
-                    openAgent(agentId);
-                  }
-                : undefined,
+              ...createCatchupBoardActions({
+                store: catchupStore,
+                catchupUnavailable,
+                openAgent,
+              }),
               onOpenTask: openTask,
               onOpenHistory: openHistoryByRun,
               onOpenUrl: openUrl,
-              onCheck: card => checkCard.mutate(card),
-              onUncheck: card => uncheckCard.mutate(card),
               onRetry: runId => retry.mutate(runId),
               onApprovePass: (runId, head) => approve.mutate({run_id: runId, head}),
               onDismissEscalation: fp => dismissEscalation.mutate(fp),
               onOpenBuilder: openBuilderTab,
               onOpenHealth: openHealthTab,
-              checkingKey: checkCard.isPending
-                ? (checkCard.variables?.key ?? null)
-                : uncheckCard.isPending
-                  ? (uncheckCard.variables?.key ?? null)
-                  : null,
+              checkingKeys: catchupSnap.busyKeys,
               retryingRunId: retry.isPending ? (retry.variables ?? null) : null,
               approvingRunId: approve.isPending ? (approve.variables?.run_id ?? null) : null,
               dismissingFingerprint: dismissEscalation.isPending ? (dismissEscalation.variables ?? null) : null,

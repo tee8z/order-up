@@ -47,6 +47,11 @@ const {
   groupCatchupCards,
   selectReceiptBackfillAgentIds,
 } = await import("../client/catchup-view.ts");
+const {
+  createCatchupStore,
+  resolveCheckTimestamp,
+} = await import("../client/catchup-store.ts");
+const { builderSummary } = await import("../shared/builder-board.ts");
 
 const NOW = Date.parse("2026-12-25T20:00:00Z");
 const DAY_START = Date.parse("2026-12-25T05:00:00Z");
@@ -1029,4 +1034,770 @@ test("resolveBlockActionOwnership prevents publish/queue fallback and duplicate 
   const noUrlCaps = { ...fullCaps, canOpenUrl: false };
   assert.equal(resolveUnstickBlockActionTarget(urlUnstick, noUrlCaps), "open_agent");
   assert.equal(resolveBlockActionOwnership([urlUnstick], noUrlCaps).handlesOpenAgent, true);
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("OUOSS-48: stale-render check sends card.activityMs (not Date.now()), server clamps clock skew, and newer reply resurfaces", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "catchup-stale-"));
+  const file = join(dir, "catchup-state.json");
+  try {
+    const tSeen = NOW - 5 * 60_000;
+    const tNewerUnseen = NOW - 2 * 60_000;
+    const tClientSkewedFuture = NOW + 15 * 60_000;
+
+    const sentInputs = [];
+    const store = createCatchupStore({
+      fetchState: async () => ({ checked: {}, receipts: {}, updatedAt: NOW }),
+      checkRpc: async (input) => {
+        sentInputs.push(input);
+        return markCatchupChecked(input.key, input.checkedAtMs, { file, nowMs: NOW });
+      },
+      uncheckRpc: async (input) => unmarkCatchupChecked(input.key, { file, nowMs: NOW }),
+      now: () => tClientSkewedFuture,
+    });
+
+    await store.refresh();
+
+    // Card rendered before the newer reply arrived: activityMs is tSeen.
+    const staleCard = { key: "agent:stale-1", activityMs: tSeen, blocks: null };
+    assert.equal(resolveCheckTimestamp(staleCard), tSeen);
+    const ok = await store.check(staleCard);
+    assert.equal(ok, true);
+    assert.deepEqual(sentInputs, [{ key: "agent:stale-1", checkedAtMs: tSeen }]);
+    assert.equal(store.getSnapshot().state?.checked["agent:stale-1"], tSeen);
+
+    // Server also clamps any skewed future timestamp from older clients to server nowMs.
+    const clamped = await markCatchupChecked("agent:skewed-1", tClientSkewedFuture, {
+      file,
+      nowMs: NOW,
+    });
+    assert.equal(clamped.checkedAtMs, NOW);
+    const persisted = await readCatchupStateFile(file);
+    assert.equal(persisted.checked["agent:skewed-1"], NOW);
+
+    // When the newer reply at tNewerUnseen (> tSeen) arrives, the card MUST resurface.
+    const agents = decodeAgents([
+      {
+        key: encodeAgentGroup({
+          id: "stale-1",
+          workspaceId: "ws-1",
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "idle",
+          requiresAttention: true,
+          attentionReason: "finished",
+          title: "Stale render check target",
+          cwd: "/repo/order-up",
+          lastActivityAt: new Date(tNewerUnseen).toISOString(),
+          labels: {},
+        }),
+      },
+    ]);
+    const andon = buildAndonBoard({
+      projects: [{ id: "p1", displayName: "order-up", rootPath: "/repo/order-up" }],
+      workspaces: [
+        {
+          id: "ws-1",
+          projectId: "p1",
+          projectDisplayName: "order-up",
+          directory: "/repo/order-up",
+          name: "order-up",
+          title: "Stale render check target",
+          branch: "feat/ouoss-48",
+          indicator: "idle",
+        },
+      ],
+      agents,
+      board: null,
+      builder: null,
+      nowMs: NOW,
+    });
+    const model = buildCatchupBoard({
+      andon,
+      agents,
+      workspaces: [
+        {
+          id: "ws-1",
+          projectId: "p1",
+          projectDisplayName: "order-up",
+          directory: "/repo/order-up",
+          name: "order-up",
+          title: "Stale render check target",
+          branch: "feat/ouoss-48",
+          indicator: "idle",
+        },
+      ],
+      board: null,
+      builder: null,
+      catchupState: store.getSnapshot().state,
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    assert.deepEqual(
+      model.byBucket.ready_to_check.map((c) => c.key),
+      ["agent:stale-1"],
+    );
+    assert.equal(model.byBucket.done_today.length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("OUOSS-48: overlapping distinct cards retain independent successes and roll back only the failed key", async () => {
+  const rpcA = deferred();
+  const rpcB = deferred();
+  const errors = [];
+
+  const store = createCatchupStore({
+    fetchState: async () => ({ checked: {}, receipts: {}, updatedAt: NOW - 10_000 }),
+    checkRpc: (input) => (input.key === "agent:a" ? rpcA.promise : rpcB.promise),
+    uncheckRpc: async (input) => ({ key: input.key }),
+    onMutationError: (message, key, op) => errors.push({ message, key, op }),
+  });
+
+  await store.refresh();
+
+  const pA = store.check({ key: "agent:a", activityMs: NOW - 30_000, blocks: null });
+  const pB = store.check({ key: "agent:b", activityMs: NOW - 20_000, blocks: null });
+
+  // Both keys are tracked concurrently in busyKeys and reflected optimistically.
+  const midSnap = store.getSnapshot();
+  assert.equal(midSnap.busyKeys.has("agent:a"), true);
+  assert.equal(midSnap.busyKeys.has("agent:b"), true);
+  assert.equal(midSnap.state?.checked["agent:a"], NOW - 30_000);
+  assert.equal(midSnap.state?.checked["agent:b"], NOW - 20_000);
+
+  // Card B succeeds first.
+  rpcB.resolve({ key: "agent:b", checkedAtMs: NOW - 20_000 });
+  assert.equal(await pB, true);
+  assert.equal(store.getSnapshot().busyKeys.has("agent:b"), false);
+  assert.equal(store.getSnapshot().busyKeys.has("agent:a"), true);
+
+  // Card A fails later -> ONLY Card A rolls back; Card B's confirmed success is retained.
+  rpcA.reject(new Error("Request failed: disk full requestType=rpc code=EIO"));
+  assert.equal(await pA, false);
+
+  const finalSnap = store.getSnapshot();
+  assert.equal(finalSnap.busyKeys.size, 0);
+  assert.equal(finalSnap.state?.checked["agent:a"], undefined);
+  assert.equal(finalSnap.state?.checked["agent:b"], NOW - 20_000);
+  assert.deepEqual(errors, [{ message: "disk full", key: "agent:a", op: "check" }]);
+});
+
+test("OUOSS-48: per-key FIFO serialization prevents out-of-order same-key races and stale polls never clobber updates", async () => {
+  const order = [];
+  const check1 = deferred();
+  const uncheck1 = deferred();
+  const stalePoll = deferred();
+  const newerPoll = deferred();
+  let pollCount = 0;
+
+  const store = createCatchupStore({
+    fetchState: () => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        return Promise.resolve({ checked: {}, receipts: {}, updatedAt: NOW - 60_000 });
+      }
+      if (pollCount === 2) return stalePoll.promise;
+      return newerPoll.promise;
+    },
+    checkRpc: (input) => {
+      order.push(`check:${input.key}`);
+      return check1.promise;
+    },
+    uncheckRpc: (input) => {
+      order.push(`uncheck:${input.key}`);
+      return uncheck1.promise;
+    },
+  });
+
+  await store.refresh();
+
+  // Start a slow poll before local mutations begin.
+  const stalePollPromise = store.refresh();
+
+  // Queue check then uncheck on the same key while check is still in flight.
+  const pCheck = store.check({ key: "agent:fifo", activityMs: NOW - 5_000, blocks: null });
+  const pUncheck = store.uncheck({ key: "agent:fifo" });
+  // Allow the queued head operation to start on the microtask queue.
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Strict FIFO: uncheckRpc must NOT run until checkRpc settles.
+  assert.deepEqual(order, ["check:agent:fifo"]);
+  // Latest optimistic intent is uncheck, and key remains busy.
+  assert.equal(store.getSnapshot().state?.checked["agent:fifo"], undefined);
+  assert.equal(store.getSnapshot().busyKeys.has("agent:fifo"), true);
+
+  // Settle check -> triggers queued uncheck.
+  check1.resolve({ key: "agent:fifo", checkedAtMs: NOW - 5_000 });
+  assert.equal(await pCheck, true);
+  // Wait microtasks for queued uncheck to start.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(order, ["check:agent:fifo", "uncheck:agent:fifo"]);
+  assert.equal(store.getSnapshot().busyKeys.has("agent:fifo"), true);
+
+  // Settle uncheck -> key becomes unchecked and idle.
+  uncheck1.resolve({ key: "agent:fifo" });
+  assert.equal(await pUncheck, true);
+  assert.equal(store.getSnapshot().busyKeys.size, 0);
+  assert.equal(store.getSnapshot().state?.checked["agent:fifo"], undefined);
+
+  // Now the earlier stale poll resolves with an old checked entry for agent:fifo AND a fresh receipt.
+  // Fencing must preserve the newer committed uncheck for agent:fifo while adopting other keys/receipts.
+  stalePoll.resolve({
+    checked: { "agent:fifo": NOW - 10_000, "agent:other": NOW - 4_000 },
+    receipts: {
+      "agent:other": { text: "Fresh receipt from poll", at: NOW - 4_000, source: "excerpt" },
+    },
+    updatedAt: NOW - 3_000,
+  });
+  assert.equal(await stalePollPromise, true);
+  assert.equal(store.getSnapshot().state?.checked["agent:fifo"], undefined);
+  assert.equal(store.getSnapshot().state?.checked["agent:other"], NOW - 4_000);
+  assert.equal(
+    store.getSnapshot().state?.receipts["agent:other"]?.text,
+    "Fresh receipt from poll",
+  );
+
+  // Out-of-order failure of an older poll after a newer poll succeeds must NOT surface loadError.
+  const olderSlowPoll = deferred();
+  const fastNewPoll = deferred();
+  let phase = 0;
+  const store2 = createCatchupStore({
+    fetchState: () => {
+      phase += 1;
+      return phase === 1 ? olderSlowPoll.promise : fastNewPoll.promise;
+    },
+    checkRpc: async (input) => ({ key: input.key, checkedAtMs: input.checkedAtMs ?? NOW }),
+    uncheckRpc: async (input) => ({ key: input.key }),
+  });
+  const pOld = store2.refresh();
+  const pNew = store2.refresh();
+  fastNewPoll.resolve({
+    checked: { "agent:fresh": NOW - 1_000 },
+    receipts: {},
+    updatedAt: NOW,
+  });
+  assert.equal(await pNew, true);
+  olderSlowPoll.reject(new Error("old poll timed out"));
+  assert.equal(await pOld, false);
+  assert.equal(store2.getSnapshot().loadError, null);
+  assert.equal(store2.getSnapshot().state?.checked["agent:fresh"], NOW - 1_000);
+
+  // Conversely, an older poll succeeding AFTER a newer poll failed must NOT clear loadError
+  // or overwrite state with stale data; and while the older poll hangs, `loading` MUST become
+  // false immediately after the newer poll fails so Retry is never stuck disabled.
+  const staleOkPoll = deferred();
+  const newerFailPoll = deferred();
+  const recoveryPoll = deferred();
+  let phase3 = 0;
+  const store3 = createCatchupStore({
+    fetchState: () => {
+      phase3 += 1;
+      if (phase3 === 1) return staleOkPoll.promise;
+      if (phase3 === 2) return newerFailPoll.promise;
+      return recoveryPoll.promise;
+    },
+    checkRpc: async (input) => ({ key: input.key, checkedAtMs: input.checkedAtMs ?? NOW }),
+    uncheckRpc: async (input) => ({ key: input.key }),
+  });
+  const pStaleOk = store3.refresh();
+  const pNewerFail = store3.refresh();
+  assert.equal(store3.getSnapshot().loading, true);
+
+  newerFailPoll.reject(new Error("Request failed: backend unreachable code=503"));
+  assert.equal(await pNewerFail, false);
+  assert.equal(store3.getSnapshot().loadError, "backend unreachable");
+  assert.equal(store3.getSnapshot().hasLoaded, false);
+  // Older poll is STILL hung, yet loading must be false so Retry is immediately enabled!
+  assert.equal(store3.getSnapshot().loading, false);
+
+  // User clicks Retry while older poll #1 is STILL hung -> poll #3 runs and recovers cleanly.
+  const pRecover = store3.refresh();
+  assert.equal(store3.getSnapshot().loading, true);
+  recoveryPoll.resolve({
+    checked: { "agent:recovered": NOW - 500 },
+    receipts: {},
+    updatedAt: NOW,
+  });
+  assert.equal(await pRecover, true);
+  assert.equal(store3.getSnapshot().loading, false);
+  assert.equal(store3.getSnapshot().loadError, null);
+  assert.equal(store3.getSnapshot().hasLoaded, true);
+  assert.equal(store3.getSnapshot().state?.checked["agent:recovered"], NOW - 500);
+
+  // Finally the ancient poll #1 resolves -> dropped cleanly without rewinding state.
+  staleOkPoll.resolve({
+    checked: { "agent:stale": NOW - 90_000 },
+    receipts: {},
+    updatedAt: NOW - 90_000,
+  });
+  assert.equal(await pStaleOk, false);
+  assert.equal(store3.getSnapshot().loadError, null);
+  assert.equal(store3.getSnapshot().state?.checked["agent:recovered"], NOW - 500);
+  assert.equal(store3.getSnapshot().state?.checked["agent:stale"], undefined);
+});
+
+test("OUOSS-48: failed catchupState reads surface loadError, preserve committed state on refresh failure, and recover on retry", async () => {
+  let attempt = 0;
+  const store = createCatchupStore({
+    fetchState: async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("Request failed: daemon offline code=ECONNREFUSED");
+      if (attempt === 2) {
+        return {
+          checked: { "agent:saved": NOW - 10_000 },
+          receipts: {
+            "agent:saved": { text: "Saved receipt", at: NOW - 15_000, source: "excerpt" },
+          },
+          updatedAt: NOW - 10_000,
+        };
+      }
+      if (attempt === 3) throw new Error("Request failed: transient timeout");
+      return {
+        checked: { "agent:saved": NOW - 10_000 },
+        receipts: {
+          "agent:saved": { text: "Saved receipt", at: NOW - 15_000, source: "excerpt" },
+        },
+        updatedAt: NOW,
+      };
+    },
+    checkRpc: async (input) => ({ key: input.key, checkedAtMs: input.checkedAtMs ?? NOW }),
+    uncheckRpc: async (input) => ({ key: input.key }),
+  });
+
+  // Initial load fails -> unavailable state with clean error message.
+  assert.equal(await store.refresh(), false);
+  assert.equal(store.getSnapshot().hasLoaded, false);
+  assert.equal(store.getSnapshot().state, null);
+  assert.equal(store.getSnapshot().loadError, "daemon offline");
+
+  // Retry succeeds -> loads saved checked state and receipts, clears error.
+  assert.equal(await store.refresh(), true);
+  assert.equal(store.getSnapshot().hasLoaded, true);
+  assert.equal(store.getSnapshot().loadError, null);
+  assert.equal(store.getSnapshot().state?.checked["agent:saved"], NOW - 10_000);
+  assert.equal(store.getSnapshot().state?.receipts["agent:saved"]?.text, "Saved receipt");
+
+  // Subsequent poll failure -> preserves committed state while exposing refresh error.
+  assert.equal(await store.refresh(), false);
+  assert.equal(store.getSnapshot().hasLoaded, true);
+  assert.equal(store.getSnapshot().loadError, "transient timeout");
+  assert.equal(store.getSnapshot().state?.checked["agent:saved"], NOW - 10_000);
+  assert.equal(store.getSnapshot().state?.receipts["agent:saved"]?.text, "Saved receipt");
+
+  // Recovery retry clears loadError again.
+  assert.equal(await store.refresh(), true);
+  assert.equal(store.getSnapshot().loadError, null);
+});
+
+test("OUOSS-48: null movedAt review/PR workstreams can be checked, stay in done_today, resurface on newer movedAt, and stale_gate/witness expose Builder/Health flags", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "catchup-null-moved-"));
+  const file = join(dir, "catchup-state.json");
+  try {
+    const makeBoard = (movedAt) => ({
+      projects: [
+        {
+          key: "order-up",
+          label: "order-up",
+          repositories: ["tee8z/order-up"],
+          needsYouCount: 0,
+          workstreams: [
+            {
+              issueRef: "OUOSS-48",
+              issueId: 48,
+              title: "Catch-up state consistency",
+              status: "active",
+              stage: "pr",
+              track: {
+                stage: "pr",
+                index: 4,
+                stages: ["shaping", "coding", "verifying", "review", "pr", "merged", "live"],
+              },
+              needsYou: false,
+              runId: "run-null-moved",
+              attempt: 1,
+              deployedTo: null,
+              movedAt,
+              prs: ["https://github.com/tee8z/order-up/pull/299"],
+              tracked: true,
+              laneRuns: [],
+            },
+          ],
+        },
+      ],
+      unfiled: [],
+      needsYou: [],
+      needsYouCount: 0,
+      observed: new Date(NOW).toISOString(),
+      pending: false,
+    });
+
+    const builder = builderSummary.parse({
+      reachable: true,
+      url: "http://127.0.0.1:8741/",
+      running: 0,
+      waiting: 0,
+      recentGates: [],
+      staleGates: [
+        {
+          project: "tee8z/order-up",
+          title: "Stale gate lock",
+          owner: "lab-job-stale",
+          place: "gate/main",
+          minutes: 14,
+          agentId: null,
+        },
+      ],
+      witnessAlerts: [
+        {
+          agentId: "ag-witness-1",
+          kind: "thrashing",
+          project: "order-up",
+          title: "Repeated verifier flake",
+          summary: "3 consecutive timeout failures in order-up",
+          model: "codex/gpt-5.4",
+          failStreak: 3,
+          minutes: 12,
+        },
+      ],
+    });
+
+    const boardNull = makeBoard(null);
+    const andon = buildAndonBoard({
+      projects: [{ id: "p1", displayName: "order-up", rootPath: "/repo/order-up" }],
+      workspaces: [],
+      agents: [],
+      board: boardNull,
+      builder,
+      nowMs: NOW,
+    });
+
+    // Unchecked null-movedAt PR sits in ready_to_check with activityMs === 0.
+    const initial = buildCatchupBoard({
+      andon,
+      agents: [],
+      workspaces: [],
+      board: boardNull,
+      builder,
+      catchupState: { checked: {}, receipts: {}, updatedAt: NOW },
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    const prCard = initial.byBucket.ready_to_check.find((c) => c.key === "workstream:OUOSS-48");
+    assert.ok(prCard);
+    assert.equal(prCard.activityMs, 0);
+    assert.equal(prCard.canCheck, true);
+    assert.equal(resolveCheckTimestamp(prCard), undefined);
+
+    // stale_gate exposes openBuilder=true and witness exposes openHealth=true + healthProject.
+    const staleCard = initial.byBucket.needs_you.find((c) => c.statusLine === "STALE GATE");
+    assert.ok(staleCard);
+    assert.equal(staleCard.openBuilder, true);
+    const witnessCard = initial.byBucket.needs_you.find((c) => c.key === "witness:ag-witness-1");
+    assert.ok(witnessCard);
+    assert.equal(witnessCard.openHealth, true);
+    assert.equal(witnessCard.healthProject, "order-up");
+
+    // Checking the null-movedAt row omits checkedAtMs -> server stamps NOW -> moves to done_today.
+    const checkedRes = await markCatchupChecked(prCard.key, resolveCheckTimestamp(prCard), {
+      file,
+      nowMs: NOW,
+    });
+    assert.equal(checkedRes.checkedAtMs, NOW);
+    assert.equal(checkedRes.acknowledgedAtMs, NOW);
+
+    const afterCheck = buildCatchupBoard({
+      andon,
+      agents: [],
+      workspaces: [],
+      board: boardNull,
+      builder,
+      catchupState: {
+        checked: { [prCard.key]: checkedRes.checkedAtMs },
+        checkedAck: { [prCard.key]: checkedRes.acknowledgedAtMs },
+        receipts: {},
+        updatedAt: NOW,
+      },
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    assert.equal(afterCheck.byBucket.ready_to_check.some((c) => c.key === prCard.key), false);
+    const doneCard = afterCheck.byBucket.done_today.find((c) => c.key === prCard.key);
+    assert.ok(doneCard);
+    assert.equal(doneCard.canCheck, false);
+    assert.equal(doneCard.checkedAtMs, NOW);
+
+    // When a newer movedAt later arrives, the card resurfaces to ready_to_check.
+    const boardMovedLater = makeBoard(new Date(NOW + 60_000).toISOString());
+    const resurfaced = buildCatchupBoard({
+      andon,
+      agents: [],
+      workspaces: [],
+      board: boardMovedLater,
+      builder,
+      catchupState: {
+        checked: { [prCard.key]: checkedRes.checkedAtMs },
+        checkedAck: { [prCard.key]: checkedRes.acknowledgedAtMs },
+        receipts: {},
+        updatedAt: NOW,
+      },
+      nowMs: NOW + 60_000,
+      localDayStartMs: DAY_START,
+    });
+    assert.equal(resurfaced.byBucket.ready_to_check.some((c) => c.key === prCard.key), true);
+
+    // Next day, the checked null-movedAt row drops cleanly from done_today.
+    const nextDay = buildCatchupBoard({
+      andon,
+      agents: [],
+      workspaces: [],
+      board: boardNull,
+      builder,
+      catchupState: {
+        checked: { [prCard.key]: checkedRes.checkedAtMs },
+        checkedAck: { [prCard.key]: checkedRes.acknowledgedAtMs },
+        receipts: {},
+        updatedAt: NOW,
+      },
+      nowMs: NOW + 24 * 60 * 60_000,
+      localDayStartMs: DAY_START + 24 * 60 * 60_000,
+    });
+    assert.equal(nextDay.byBucket.done_today.some((c) => c.key === prCard.key), false);
+    assert.equal(nextDay.byBucket.ready_to_check.some((c) => c.key === prCard.key), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("OUOSS-48: checking yesterday's or >30d-old activity persists via checkedAck, stays in done_today today, and resurfaces on newer activity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "catchup-old-ack-"));
+  const file = join(dir, "catchup-state.json");
+  try {
+    const tFortyFiveDaysAgo = NOW - 45 * 24 * 60 * 60_000;
+    const tYesterday = DAY_START - 2 * 60 * 60_000;
+    const tYesterdayNewer = DAY_START - 60 * 60_000;
+
+    // 1. Checking 45-day-old activity MUST NOT be immediately pruned by 30-day retention!
+    const oldCheck = await markCatchupChecked("agent:ancient-1", tFortyFiveDaysAgo, {
+      file,
+      nowMs: NOW,
+    });
+    assert.equal(oldCheck.checkedAtMs, tFortyFiveDaysAgo);
+    assert.equal(oldCheck.acknowledgedAtMs, NOW);
+
+    const persisted = await readCatchupStateFile(file);
+    assert.equal(persisted.checked["agent:ancient-1"], tFortyFiveDaysAgo);
+    assert.equal(persisted.checkedAck?.["agent:ancient-1"], NOW);
+
+    // Writing a receipt on another agent preserves checkedAck and does not prune ancient-1.
+    await recordCatchupReceipt(
+      "agent:other-1",
+      { text: "Unrelated receipt", at: NOW, source: "excerpt" },
+      { file, nowMs: NOW },
+    );
+    const afterReceipt = await readCatchupStateFile(file);
+    assert.equal(afterReceipt.checked["agent:ancient-1"], tFortyFiveDaysAgo);
+    assert.equal(afterReceipt.checkedAck?.["agent:ancient-1"], NOW);
+
+    // 2. Checking yesterday's finished turn + yesterday's PR today moves BOTH to done_today today
+    //    (with Reopen available), still resurfaces on newer activity from yesterday evening,
+    //    and drops cleanly tomorrow.
+    const yestAgent = decodeAgents([
+      {
+        key: encodeAgentGroup({
+          id: "yest-fin",
+          workspaceId: "ws-1",
+          provider: "codex",
+          model: "gpt-5.4",
+          status: "idle",
+          requiresAttention: true,
+          attentionReason: "finished",
+          title: "Yesterday finished turn",
+          cwd: "/repo/order-up",
+          lastActivityAt: new Date(tYesterday).toISOString(),
+          labels: {},
+        }),
+      },
+    ]);
+    const workspaces = [
+      {
+        id: "ws-1",
+        projectId: "p1",
+        projectDisplayName: "order-up",
+        directory: "/repo/order-up",
+        name: "order-up",
+        title: "Yesterday finished turn",
+        branch: "feat/yest",
+        indicator: "idle",
+      },
+    ];
+    const makeBoard = (movedAt) => ({
+      projects: [
+        {
+          key: "order-up",
+          label: "order-up",
+          repositories: ["tee8z/order-up"],
+          needsYouCount: 0,
+          workstreams: [
+            {
+              issueRef: "OUOSS-99",
+              issueId: 99,
+              title: "Yesterday PR",
+              status: "active",
+              stage: "pr",
+              track: {
+                stage: "pr",
+                index: 4,
+                stages: ["shaping", "coding", "verifying", "review", "pr", "merged", "live"],
+              },
+              needsYou: false,
+              runId: "run-yest-pr",
+              attempt: 1,
+              deployedTo: null,
+              movedAt,
+              prs: ["https://github.com/tee8z/order-up/pull/301"],
+              tracked: true,
+              laneRuns: [],
+            },
+          ],
+        },
+      ],
+      unfiled: [],
+      needsYou: [],
+      needsYouCount: 0,
+      observed: new Date(NOW).toISOString(),
+      pending: false,
+    });
+
+    await markCatchupChecked("agent:yest-fin", tYesterday, { file, nowMs: NOW });
+    await markCatchupChecked("workstream:OUOSS-99", tYesterday, { file, nowMs: NOW });
+    const stateToday = await readCatchupStateFile(file);
+
+    const boardYest = makeBoard(new Date(tYesterday).toISOString());
+    const andonYest = buildAndonBoard({
+      projects: [{ id: "p1", displayName: "order-up", rootPath: "/repo/order-up" }],
+      workspaces,
+      agents: yestAgent,
+      board: boardYest,
+      builder: null,
+      nowMs: NOW,
+    });
+    const todayModel = buildCatchupBoard({
+      andon: andonYest,
+      agents: yestAgent,
+      workspaces,
+      board: boardYest,
+      builder: null,
+      catchupState: stateToday,
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    assert.ok(todayModel.byBucket.done_today.some((c) => c.key === "agent:yest-fin"));
+    assert.ok(todayModel.byBucket.done_today.some((c) => c.key === "workstream:OUOSS-99"));
+    assert.equal(todayModel.byBucket.ready_to_check.length, 0);
+
+    // Newer activity even from yesterday evening (> tYesterday) resurfaces immediately!
+    const boardYestNewer = makeBoard(new Date(tYesterdayNewer).toISOString());
+    const resurfacedModel = buildCatchupBoard({
+      andon: andonYest,
+      agents: yestAgent,
+      workspaces,
+      board: boardYestNewer,
+      builder: null,
+      catchupState: stateToday,
+      nowMs: NOW,
+      localDayStartMs: DAY_START,
+    });
+    assert.ok(resurfacedModel.byBucket.ready_to_check.some((c) => c.key === "workstream:OUOSS-99"));
+
+    // Tomorrow, both cards acknowledged today drop cleanly from done_today.
+    const tomorrowModel = buildCatchupBoard({
+      andon: andonYest,
+      agents: yestAgent,
+      workspaces,
+      board: boardYest,
+      builder: null,
+      catchupState: stateToday,
+      nowMs: NOW + 24 * 60 * 60_000,
+      localDayStartMs: DAY_START + 24 * 60 * 60_000,
+    });
+    assert.equal(tomorrowModel.byBucket.done_today.length, 0);
+
+    // Unchecking removes both checked and checkedAck cleanly.
+    await unmarkCatchupChecked("agent:ancient-1", { file, nowMs: NOW + 1_000 });
+    const afterUncheck = await readCatchupStateFile(file);
+    assert.equal(afterUncheck.checked["agent:ancient-1"], undefined);
+    assert.equal(afterUncheck.checkedAck?.["agent:ancient-1"], undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("OUOSS-48: store enforces non-empty error fallback, snapshot identity, and dispose/activate lifecycle", async () => {
+  const rpcA = deferred();
+  const rpcB = deferred();
+  let checkCalls = 0;
+  const mutationErrors = [];
+
+  const store = createCatchupStore({
+    fetchState: async () => {
+      // Stripped to empty string by cleanRpcError -> store must still emit non-empty loadError.
+      throw new Error("Request failed: code=500");
+    },
+    checkRpc: () => {
+      checkCalls += 1;
+      return checkCalls === 1 ? rpcA.promise : rpcB.promise;
+    },
+    uncheckRpc: async (input) => ({ key: input.key }),
+    formatError: () => "   ",
+    onMutationError: (msg) => mutationErrors.push(msg),
+  });
+
+  // Snapshot identity is strictly preserved when no state changes occur.
+  const snap0 = store.getSnapshot();
+  assert.equal(Object.is(snap0, store.getSnapshot()), true);
+
+  await store.refresh();
+  const snapErr = store.getSnapshot();
+  assert.notEqual(snapErr, snap0);
+  assert.equal(snapErr.hasLoaded, false);
+  assert.ok(snapErr.loadError && snapErr.loadError.length > 0);
+  assert.equal(Object.is(snapErr, store.getSnapshot()), true);
+
+  // StrictMode / host-switch lifecycle: dispose -> activate re-enables; dispose suppresses
+  // queued follow-up RPCs and stale error notifications.
+  let listenerCalls = 0;
+  const unsub = store.subscribe(() => {
+    listenerCalls += 1;
+  });
+  store.dispose();
+  store.activate();
+  const p1 = store.check({ key: "agent:life", activityMs: NOW - 1_000, blocks: null });
+  const p2 = store.check({ key: "agent:life", activityMs: NOW, blocks: null });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(checkCalls, 1);
+
+  const callsBeforeDispose = listenerCalls;
+  store.dispose();
+  rpcA.reject(new Error("late failure after host switch"));
+  assert.equal(await p1, false);
+  assert.equal(await p2, false);
+  // Queued second op never fired after dispose, and stale error never notified UI.
+  assert.equal(checkCalls, 1);
+  assert.equal(mutationErrors.length, 0);
+  assert.equal(listenerCalls, callsBeforeDispose);
+  unsub();
 });
