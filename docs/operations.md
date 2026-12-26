@@ -529,7 +529,7 @@ Set `land`, `merge`, `auto_open_pr`, and optional `[targets.<id>.merge.auto_boun
 The defaults are `land = "forge"`, `merge = "manual"`, and `auto_open_pr = true`.
 Choose `land = "fast-forward"` for a signed Git push. Set `remote` to use plain Git without pull requests.
 Choose `merge = "review"` for immediate post-publish enrollment after independent review, or `merge = "approval"` and list the allowed `approvers`.
-Add `[targets.<id>.merge.auto_bounds]` with `enabled = true` to enforce all ten fail-closed auto-merge guardrails at enrollment and pre-merge.
+Add `[targets.<id>.merge.auto_bounds]` with `enabled = true` to enforce all eleven fail-closed auto-merge guardrails at enrollment and pre-merge.
 Omit `auto_bounds` to remain unrestricted under branch protection.
 A new head needs a new review and approval. Inspect **Calls** if signing or the remote ref check fails.
 

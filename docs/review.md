@@ -12,6 +12,7 @@ Order Up assigns the primary review to a different model family from the coder.
 For example, a coder might assume that exports expire after seven days.
 The reviewer can flag the risk to users who download monthly reports, even when the tests pass.
 [Assumption records](operations.md#inspect-assumptions) explain choices. They grant no approval and do not change the verdict.
+When `[targets.<id>.merge.auto_bounds]` is enabled, `block_irreversible_assumptions` (default `true`) keeps any PR with an `irreversible` coder or reviewer assumption open for human merge and lists it under **Limitations**.
 
 ## Add specialist reviews
 

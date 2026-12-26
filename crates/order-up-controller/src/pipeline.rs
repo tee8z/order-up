@@ -27,10 +27,10 @@ use order_up_adapters::error::AdapterError;
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
-    coder_assumptions, coder_friction, evaluate_verdict_for_review, extract_attempt_events,
-    ordered_review_schema, provider_limit_notice, summarize_agent_logs, verdict_schema_for_review,
-    CoderResumeTarget, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession,
-    Paseo, ProviderFailure, ReviewFinding, FRICTION_FIELDS,
+    coder_assumptions_with_status, coder_friction, evaluate_verdict_for_review,
+    extract_attempt_events, ordered_review_schema, provider_limit_notice, summarize_agent_logs,
+    verdict_schema_for_review, CoderResumeTarget, FindSessionQuery, LaunchCoderRequest,
+    LaunchReviewRequest, ObservedSession, Paseo, ProviderFailure, ReviewFinding, FRICTION_FIELDS,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -201,6 +201,7 @@ struct PrimaryReviewUnitSuccess {
     parsed: order_up_adapters::paseo::ReviewVerdict,
     decision: String,
     agent_id: Option<Uuid>,
+    assumptions_unverified: bool,
 }
 
 struct SecondReviewUnitSuccess {
@@ -208,6 +209,7 @@ struct SecondReviewUnitSuccess {
     level: crate::config::ReviewIndependence,
     parsed: order_up_adapters::paseo::ReviewVerdict,
     decision: String,
+    assumptions_unverified: bool,
 }
 
 enum ReviewFanoutUnitOutput {
@@ -408,6 +410,12 @@ async fn run_primary_review_unit(
         has_owner_decisions,
     ) {
         Ok((parsed, decision)) => {
+            let assumptions_unverified = raw_verdict.get("assumptions").is_some_and(|raw_a| {
+                order_up_core::assumptions::assumptions_payload_unverified_for_gate(
+                    raw_a,
+                    &parsed.assumptions,
+                )
+            });
             let Some(review_agent_id) = tracker
                 .run_cancellable(async {
                     lookup_review_agent_ids(
@@ -435,6 +443,7 @@ async fn run_primary_review_unit(
                     parsed,
                     decision,
                     agent_id: review_agent_id,
+                    assumptions_unverified,
                 },
             )))
         }
@@ -497,6 +506,12 @@ async fn run_second_review_unit(
             )));
         }
     };
+    let assumptions_unverified = raw.get("assumptions").is_some_and(|raw_a| {
+        order_up_core::assumptions::assumptions_payload_unverified_for_gate(
+            raw_a,
+            &other.assumptions,
+        )
+    });
     let Some(second_agent_id) = tracker
         .run_cancellable(async {
             lookup_review_agent_ids(
@@ -525,6 +540,7 @@ async fn run_second_review_unit(
             level,
             parsed: other,
             decision: outcome,
+            assumptions_unverified,
         },
     )))
 }
@@ -8236,25 +8252,21 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .count_failed_verification_rounds(&run.id)
             .await
             .unwrap_or(0);
-        let (coder_log_churn, mut disclosures) = match plan
+        let (coder_log_churn, mut disclosures, mut coder_assumptions_unverified) = match plan
             .coding
             .agent_id
             .as_deref()
             .and_then(|raw| Uuid::parse_str(raw).ok())
         {
-            Some(coder_agent_id) => self
-                .paseo
-                .agent_logs(coder_agent_id, 200)
-                .await
-                .ok()
-                .map(|logs| {
-                    (
-                        Some(summarize_agent_logs(&logs).1),
-                        coder_assumptions(&logs, coder_agent_id),
-                    )
-                })
-                .unwrap_or_default(),
-            None => (None, Vec::new()),
+            Some(coder_agent_id) => match self.paseo.agent_logs(coder_agent_id, 200).await {
+                Ok(logs) => {
+                    let (disclosures, unverified) =
+                        coder_assumptions_with_status(&logs, coder_agent_id);
+                    (Some(summarize_agent_logs(&logs).1), disclosures, unverified)
+                }
+                Err(_) => (None, Vec::new(), true),
+            },
+            None => (None, Vec::new(), true),
         };
         let top_tools = coder_log_churn
             .as_ref()
@@ -8891,16 +8903,24 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             Some(Ok(primary_res)) => primary_res.agent_id,
             _ => None,
         };
-        let (mut parsed, decision, primary, second_record, synthesis_report) = match primary_out {
+        let (
+            mut parsed,
+            decision,
+            primary,
+            second_record,
+            synthesis_report,
+            mut reviewer_assumptions_unverified,
+        ) = match primary_out {
             Some(Ok(primary_res)) => {
                 let mut parsed = primary_res.parsed;
                 let mut decision = primary_res.decision;
+                let primary_unverified = primary_res.assumptions_unverified;
                 let primary = json!({"decision": decision, "findings": parsed.findings});
                 let mut second_record = None;
                 if let Some(second_res_or_err) = second_out {
                     match second_res_or_err {
                         Ok(second_res) => {
-                            second_record = Some(json!({
+                            let mut rec = json!({
                                 "assignment_version": 1,
                                 "role": "second-review",
                                 "coder": plan.author,
@@ -8912,7 +8932,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     &parsed.findings,
                                     &second_res.parsed.findings,
                                 ),
-                            }));
+                            });
+                            if second_res.assumptions_unverified {
+                                rec["assumptions_unverified"] = json!(true);
+                            }
+                            second_record = Some(rec);
                             if second_res.decision == "escalate" || decision == "pass" {
                                 decision = second_res.decision;
                             }
@@ -8973,7 +8997,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 } else {
                     None
                 };
-                (parsed, decision, primary, second_record, synthesis_report)
+                (
+                    parsed,
+                    decision,
+                    primary,
+                    second_record,
+                    synthesis_report,
+                    primary_unverified,
+                )
             }
             Some(Err(primary_err)) if !fanout_outcome.promoted_early => {
                 // An uncertain sibling may still be working. Never mask it with
@@ -9012,9 +9043,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 };
                 let primary = json!({"decision": primary_decision, "findings": []});
                 let mut second_record = None;
-                let (mut parsed, mut decision) = match second_out {
+                let (mut parsed, mut decision, fallback_unverified) = match second_out {
                     Some(Ok(second_res)) => {
-                        second_record = Some(json!({
+                        let mut rec = json!({
                             "assignment_version": 1,
                             "role": "second-review",
                             "coder": plan.author,
@@ -9022,8 +9053,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             "independence": second_res.level.as_str(),
                             "decision": second_res.decision,
                             "verdict": second_res.parsed,
-                        }));
-                        (second_res.parsed, second_res.decision)
+                        });
+                        if second_res.assumptions_unverified {
+                            rec["assumptions_unverified"] = json!(true);
+                        }
+                        second_record = Some(rec);
+                        (
+                            second_res.parsed,
+                            second_res.decision,
+                            second_res.assumptions_unverified,
+                        )
                     }
                     other_second => {
                         if let Some(Err(second_err)) = other_second {
@@ -9050,6 +9089,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 efficiency: None,
                             },
                             primary_decision.to_owned(),
+                            true,
                         )
                     }
                 };
@@ -9070,7 +9110,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     decision = "escalate".to_owned();
                     parsed.verdict = decision.clone();
                 }
-                (parsed, decision, primary, second_record, synthesis_report)
+                (
+                    parsed,
+                    decision,
+                    primary,
+                    second_record,
+                    synthesis_report,
+                    fallback_unverified,
+                )
             }
         };
 
@@ -9177,6 +9224,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         .unwrap_or_default(),
                 },
             };
+            if disclosures.iter().any(|a| {
+                a.reversibility == order_up_core::assumptions::Reversibility::Irreversible
+                    && !changed_paths.contains(&a.file)
+            }) {
+                coder_assumptions_unverified = true;
+            }
+            if parsed.assumptions.iter().any(|a| {
+                a.reversibility == order_up_core::assumptions::Reversibility::Irreversible
+                    && !changed_paths.contains(&a.file)
+            }) {
+                reviewer_assumptions_unverified = true;
+            }
             disclosures.retain(|a| changed_paths.contains(&a.file));
             parsed
                 .assumptions
@@ -9200,8 +9259,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         if let Some(second) = second_record {
             review_detail["second_review"] = second;
         }
+        if reviewer_assumptions_unverified {
+            review_detail["reviewer_assumptions_unverified"] = json!(true);
+        }
         if !disclosures.is_empty() {
             review_detail["coder"]["assumptions"] = serde_json::to_value(disclosures)?;
+        }
+        if coder_assumptions_unverified {
+            review_detail["coder"]["assumptions_unverified"] = json!(true);
         }
         if !specialist_outcomes.is_empty() {
             if let Some(obj) = review_detail.as_object_mut() {
@@ -11976,6 +12041,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 parsed: sample_verdict("pass"),
                 decision: "pass".to_owned(),
                 agent_id: None,
+                assumptions_unverified: false,
             }))
         ));
         assert!(!review_unit_triggers_early_escalation(
@@ -11983,6 +12049,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 parsed: sample_verdict("changes"),
                 decision: "changes".to_owned(),
                 agent_id: None,
+                assumptions_unverified: false,
             }))
         ));
         assert!(review_unit_triggers_early_escalation(
@@ -11990,6 +12057,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 parsed: sample_verdict("escalate"),
                 decision: "escalate".to_owned(),
                 agent_id: None,
+                assumptions_unverified: false,
             }))
         ));
         assert!(!review_unit_triggers_early_escalation(
@@ -11998,6 +12066,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 level: crate::config::ReviewIndependence::OtherProvider,
                 parsed: sample_verdict("changes"),
                 decision: "changes".to_owned(),
+                assumptions_unverified: false,
             }))
         ));
         assert!(review_unit_triggers_early_escalation(
@@ -12006,6 +12075,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 level: crate::config::ReviewIndependence::OtherProvider,
                 parsed: sample_verdict("escalate"),
                 decision: "escalate".to_owned(),
+                assumptions_unverified: false,
             }))
         ));
 

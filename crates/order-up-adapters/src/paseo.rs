@@ -705,7 +705,7 @@ pub fn evaluate_verdict_for_review(
         }
     }
 
-    // Parse and bound optional advisory efficiency assessment defensively
+    // Parse and bound optional advisory assumptions defensively
     // (never errors and never modifies `escalate` or `decision`).
     if let Some(items) = raw_assumptions {
         verdict.assumptions = parse_assumptions(&items);
@@ -1929,15 +1929,50 @@ fn coder_event_summary(text: &str) -> String {
     }
 }
 
-/// Read only the named block in the assigned coder's final reply. A generic
-/// JSON block could be example code, a tool result, or a remote candidate.
-pub fn coder_assumptions(logs: &AgentLogs, expected: Uuid) -> Vec<Assumption> {
-    let Some(text) = final_assigned_coder_reply(logs, expected) else {
-        return Vec::new();
+/// Read only the named `order-up-assumptions` block in the assigned coder's final
+/// reply, returning `(assumptions, unverified)`. A generic JSON block could be
+/// example code, a tool result, or a remote candidate. Sets `unverified = true`
+/// whenever the assigned coder's final reply is missing, oversized, contains
+/// duplicate `order-up-assumptions` fences, or contains a fence that could not be
+/// parsed cleanly or dropped an `irreversible` entry.
+pub fn coder_assumptions_with_status(logs: &AgentLogs, expected: Uuid) -> (Vec<Assumption>, bool) {
+    if logs.agent_id.as_deref() != Some(expected.to_string().as_str()) {
+        return (Vec::new(), true);
+    }
+    let mut raw_reply = None;
+    for item in &logs.items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("assistant_message") => raw_reply = item.get("text").and_then(Value::as_str),
+            Some("user_message") => raw_reply = None,
+            None if item.get("from_assigned_agent") == Some(&Value::Bool(true)) => {
+                raw_reply = item.get("content").and_then(Value::as_str);
+            }
+            _ => {}
+        }
+    }
+    let Some(text) = raw_reply else {
+        return (Vec::new(), true);
     };
-    extract_fenced_json_block(text, DISCLOSURE_FENCE)
-        .map(|items| parse_assumptions(&items))
-        .unwrap_or_default()
+    if text.len() > MAX_VERDICT_BYTES || text.trim().is_empty() {
+        return (Vec::new(), true);
+    }
+    let fence_count = text
+        .lines()
+        .filter(|line| line.trim() == DISCLOSURE_FENCE)
+        .count();
+    if fence_count == 0 {
+        return (Vec::new(), false);
+    }
+    if fence_count > 1 {
+        return (Vec::new(), true);
+    }
+    let Some(items) = extract_fenced_json_block(text, DISCLOSURE_FENCE) else {
+        return (Vec::new(), true);
+    };
+    let accepted = parse_assumptions(&items);
+    let unverified =
+        order_up_core::assumptions::assumptions_payload_unverified_for_gate(&items, &accepted);
+    (accepted, unverified)
 }
 
 /// Read up to [`MAX_CODER_FRICTION_ITEMS`] bounded friction complaints from the assigned
@@ -4057,20 +4092,71 @@ mod remote_paseo_tests {
             agent_id: Some(id.to_string()),
             items: vec![json!({"type":"assistant_message", "text":text})],
         };
-        assert_eq!(coder_assumptions(&logs, id).len(), 1);
-        assert!(coder_assumptions(&logs, Uuid::new_v4()).is_empty());
+        assert_eq!(coder_assumptions_with_status(&logs, id).0.len(), 1);
+        assert!(coder_assumptions_with_status(&logs, Uuid::new_v4())
+            .0
+            .is_empty());
         let events = extract_attempt_events(&logs.items);
         assert!(!events[0].summary.contains("Private note"));
         assert!(!events[0].summary.contains("empty rows"));
         logs.items
             .push(json!({"type":"assistant_message", "text":format!("```json\n[{choice}]\n```")}));
-        assert!(coder_assumptions(&logs, id).is_empty());
+        assert!(coder_assumptions_with_status(&logs, id).0.is_empty());
         logs.items = vec![json!({"type":"user_message", "text":text})];
-        assert!(coder_assumptions(&logs, id).is_empty());
+        assert!(coder_assumptions_with_status(&logs, id).0.is_empty());
         logs.items = vec![json!({"from_assigned_agent":false,"content":text})];
-        assert!(coder_assumptions(&logs, id).is_empty());
+        assert!(coder_assumptions_with_status(&logs, id).0.is_empty());
         logs.items[0]["from_assigned_agent"] = json!(true);
-        assert_eq!(coder_assumptions(&logs, id).len(), 1);
+        assert_eq!(coder_assumptions_with_status(&logs, id).0.len(), 1);
+
+        // Missing or blank/whitespace-only coder reply fails closed (unverified = true).
+        let empty_logs = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: Vec::new(),
+        };
+        assert_eq!(
+            coder_assumptions_with_status(&empty_logs, id),
+            (Vec::new(), true)
+        );
+        for blank in ["", "   \n\t  "] {
+            let blank_logs = AgentLogs {
+                agent_id: Some(id.to_string()),
+                items: vec![json!({"type":"assistant_message", "text": blank})],
+            };
+            assert_eq!(
+                coder_assumptions_with_status(&blank_logs, id),
+                (Vec::new(), true),
+                "blank reply `{blank:?}` must fail closed"
+            );
+        }
+
+        // Clean reply without any disclosure fence is verified empty.
+        let clean_logs = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![
+                json!({"type":"assistant_message", "text":"Implemented fix and ran tests."}),
+            ],
+        };
+        assert_eq!(
+            coder_assumptions_with_status(&clean_logs, id),
+            (Vec::new(), false)
+        );
+
+        // Duplicate disclosure fences (e.g. empty first array followed by irreversible) fail closed.
+        let irrev = json!({
+            "decision":"Hard-delete rows", "basis":"Cap", "impact":"Permanent",
+            "confidence":"high", "reversibility":"irreversible", "file":"src/lib.rs", "line":9
+        });
+        let dup_text =
+            format!("```order-up-assumptions\n[]\n```\n```order-up-assumptions\n[{irrev}]\n```");
+        let dup_logs = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![json!({"type":"assistant_message", "text":dup_text})],
+        };
+        assert_eq!(
+            coder_assumptions_with_status(&dup_logs, id),
+            (Vec::new(), true)
+        );
     }
 
     #[test]

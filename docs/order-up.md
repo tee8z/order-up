@@ -68,6 +68,7 @@ The PR stays Open (Ready for review) for human merge, and Order Up records a str
 | `require_zero_human_calls` | `true` | Blocks auto-merge if the run had human intervention (`needs_you` or an order amendment). |
 | `max_merges_per_hour` | `0` (unlimited) | Optional per-repository rolling hourly cap on Land Queue merges. `0` disables the cap. |
 | `pause_on_main_red` | `true` | Circuit breaker that blocks auto-merge when base branch CI fails or its status is unavailable. |
+| `block_irreversible_assumptions` | `true` | Blocks auto-merge if the coder, primary reviewer, or second reviewer records any assumption with `reversibility = "irreversible"` (or if assumptions metadata cannot be parsed). |
 
 The default `exclude_paths` denylist blocks these sensitive paths:
 `.github/workflows/**`, `.order-up.toml`, `deploy/**`, `migrations/**`, `**/Dockerfile*`, `nix/**`, `**/auth/**`, `**/security/**`, `**/isolation*`, `**/job_binding*`, `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`, and `flake.lock`.
@@ -123,6 +124,7 @@ require_zero_unresolved_threads = true
 require_zero_human_calls = true
 max_merges_per_hour = 3
 pause_on_main_red = true
+block_irreversible_assumptions = true
 ```
 
 To rehearse bounded auto-enrollment without merging, pair this target with `"land_dry_run": true` in the controller JSON config.
