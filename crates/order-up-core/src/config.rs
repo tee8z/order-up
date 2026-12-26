@@ -1173,9 +1173,51 @@ max_files_changed = 5
         assert_eq!(bounds.max_merges_per_hour, 0);
         assert_eq!(bounds.merges_per_hour_cap(), None);
         assert!(bounds.pause_on_main_red);
+        assert!(bounds.block_irreversible_assumptions);
         assert_eq!(
             bounds.exclude_paths.len(),
             DEFAULT_AUTO_MERGE_EXCLUDE_PATHS.len()
+        );
+
+        // Digest stability: default-true `block_irreversible_assumptions` is omitted from
+        // serialized JSON so omitted, disabled, and enabled-default profiles preserve legacy digests,
+        // while explicit `block_irreversible_assumptions = false` produces a distinct digest.
+        let disabled_json = serde_json::to_value(&reg.targets["disabled"].merge).unwrap();
+        assert!(
+            disabled_json["auto_bounds"]
+                .get("block_irreversible_assumptions")
+                .is_none(),
+            "disabled default auto_bounds must not serialize default-true block_irreversible_assumptions"
+        );
+        let opt_out = ProjectRegistry::from_toml_str(
+            r#"
+version = 2
+[targets.backend]
+name = "Backend"
+project = "BACK"
+repository = "acme/backend"
+branch = "main"
+deployment = "Manual."
+[targets.backend.merge]
+land = "forge"
+mode = "review"
+[targets.backend.merge.auto_bounds]
+enabled = true
+block_irreversible_assumptions = false
+"#,
+        )
+        .unwrap();
+        assert!(
+            !opt_out.targets["backend"]
+                .merge
+                .active_auto_bounds()
+                .unwrap()
+                .block_irreversible_assumptions
+        );
+        assert_ne!(
+            backend.digest(),
+            opt_out.targets["backend"].digest(),
+            "explicit opt-out must change canonical target digest"
         );
 
         let disabled = &reg.targets["disabled"];

@@ -100,6 +100,12 @@ pub struct AutoMergeBounds {
     pub max_merges_per_hour: usize,
     #[serde(default = "default_true")]
     pub pause_on_main_red: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub block_irreversible_assumptions: bool,
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 impl Default for AutoMergeBounds {
@@ -116,6 +122,7 @@ impl Default for AutoMergeBounds {
             require_zero_human_calls: true,
             max_merges_per_hour: default_max_merges_per_hour(),
             pause_on_main_red: true,
+            block_irreversible_assumptions: true,
         }
     }
 }

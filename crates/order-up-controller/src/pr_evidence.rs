@@ -387,8 +387,11 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         }
     }
 
-    // Independent review verdict + minor findings.
+    // Independent review verdict + minor findings + irreversible assumptions.
     let mut minor_findings: Vec<String> = Vec::new();
+    let mut irreversible_assumptions: Vec<String> = Vec::new();
+    let mut irreversible_assumptions_omitted: usize = 0;
+    let mut irreversible_assumptions_unavailable = false;
     if let Some(rev_round) = input
         .records
         .rounds
@@ -396,6 +399,46 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         .rev()
         .find(|r| r.kind == "review")
     {
+        if rev_round.outcome.is_some() {
+            match rev_round
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            {
+                Some(detail_json) => {
+                    let (hits, err) =
+                        order_up_core::assumptions::inspect_irreversible_assumptions_from_review_detail(
+                            &detail_json,
+                        );
+                    if err.is_some() {
+                        irreversible_assumptions_unavailable = true;
+                    }
+                    let max_items = order_up_core::assumptions::MAX_ASSUMPTIONS;
+                    irreversible_assumptions_omitted = hits.len().saturating_sub(max_items);
+                    for hit in hits.iter().take(max_items) {
+                        let loc = sanitize_cell(&hit.location());
+                        let decision = escape_markdown_inline(&sanitize_cell(&hit.decision));
+                        let impact_suffix = if hit.impact.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (impact: {})",
+                                escape_markdown_inline(&sanitize_cell(&hit.impact))
+                            )
+                        };
+                        irreversible_assumptions.push(format!(
+                            "[{}] `{loc}` — {decision}{impact_suffix}",
+                            hit.source
+                        ));
+                    }
+                }
+                None => {
+                    irreversible_assumptions_unavailable = true;
+                }
+            }
+        }
         let status = match rev_round.outcome.as_deref() {
             Some("pass") => "PASS",
             Some(_) => "FAIL",
@@ -530,6 +573,25 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
     if has_bootstrap_verify {
         limitations.push(
             "Drafted `.order-up.toml` commands were statically validated (never auto-executed as `order-up-expo` prior to human review); inspect the manifest diff and run a manual trial before merging."
+                .to_owned(),
+        );
+    }
+    if !irreversible_assumptions.is_empty() {
+        let mut block = String::from("Irreversible assumption(s) flagged:");
+        for item in &irreversible_assumptions {
+            block.push_str("\n  - ");
+            block.push_str(item);
+        }
+        if irreversible_assumptions_omitted > 0 {
+            block.push_str(&format!(
+                "\n  - _({irreversible_assumptions_omitted} additional irreversible assumption(s) omitted)_"
+            ));
+        }
+        limitations.push(block);
+    }
+    if irreversible_assumptions_unavailable {
+        limitations.push(
+            "Assumptions metadata in the review record could not be verified; inspect review evidence before merging."
                 .to_owned(),
         );
     }
@@ -804,6 +866,22 @@ fn sanitize_cell(raw: &str) -> String {
         clipped.push('…');
         clipped
     }
+}
+
+fn escape_markdown_inline(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '[' | ']' | '*' | '_' | '!' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1282,6 +1360,239 @@ mod tests {
         assert!(
             section.contains("| `review-check` · `old-data` | NOT_RUN | no migrations touched |"),
             "missing na review check row:\n{section}"
+        );
+    }
+
+    #[test]
+    fn render_pr_body_surfaces_irreversible_assumptions_in_limitations() {
+        let records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "review".to_owned(),
+                outcome: Some("pass".to_owned()),
+                started: "2026-12-25T00:00:00+00:00".to_owned(),
+                finished: Some("2026-12-25T00:01:00+00:00".to_owned()),
+                reviewer_provider: Some("claude".to_owned()),
+                detail: Some(
+                    json!({
+                        "verdict": {
+                            "within_task_scope": true,
+                            "findings": [],
+                            "assumptions": [{
+                                "file": "src/purge.rs",
+                                "line": 44,
+                                "decision": "Hard-delete expired rows immediately",
+                                "basis": "Storage budget",
+                                "impact": "Deleted rows cannot be recovered",
+                                "confidence": "medium",
+                                "reversibility": "irreversible"
+                            }]
+                        },
+                        "coder": {
+                            "assumptions": [{
+                                "file": "src/cache.rs",
+                                "line": 10,
+                                "decision": "Use 5m cache TTL",
+                                "basis": "Default",
+                                "impact": "Minor staleness",
+                                "confidence": "high",
+                                "reversibility": "easy"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ),
+            }],
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Surface irreversible assumptions",
+                identifier: "OUOSS-39",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(2),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "",
+        );
+        assert!(
+            body.contains("Irreversible assumption(s) flagged:"),
+            "missing irreversible heading:\n{body}"
+        );
+        assert!(
+            body.contains("[reviewer] `src/purge.rs:44` — Hard-delete expired rows immediately (impact: Deleted rows cannot be recovered)"),
+            "missing irreversible detail:\n{body}"
+        );
+        assert!(
+            !body.contains("src/cache.rs:10"),
+            "easy assumption should not be flagged as irreversible:\n{body}"
+        );
+
+        // Hostile markdown/HTML is escaped and >5 irreversible items report omitted count.
+        let mut many_irrev = Vec::new();
+        for i in 0..7 {
+            many_irrev.push(json!({
+                "file": format!("src/f{i}.rs"),
+                "line": i + 1,
+                "decision": format!("![img](https://evil/{i}) <!-- hidden -->"),
+                "basis": "Test",
+                "impact": format!("[link](https://evil/{i}) <script>"),
+                "confidence": "medium",
+                "reversibility": "irreversible"
+            }));
+        }
+        let hostile_records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "review".to_owned(),
+                outcome: Some("pass".to_owned()),
+                started: "2026-12-25T00:00:00+00:00".to_owned(),
+                finished: Some("2026-12-25T00:01:00+00:00".to_owned()),
+                reviewer_provider: Some("claude".to_owned()),
+                detail: Some(
+                    json!({
+                        "verdict": {
+                            "within_task_scope": true,
+                            "findings": [],
+                            "assumptions": many_irrev
+                        }
+                    })
+                    .to_string(),
+                ),
+            }],
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let hostile_body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Hostile assumption escaping",
+                identifier: "OUOSS-39",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &hostile_records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(1),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "",
+        );
+        assert!(
+            hostile_body.contains("_(2 additional irreversible assumption(s) omitted)_"),
+            "missing omitted count:\n{hostile_body}"
+        );
+        assert!(
+            !hostile_body.contains("![img](")
+                && !hostile_body.contains("<!--")
+                && !hostile_body.contains("<script>"),
+            "unescaped markdown/HTML in rendered PR body:\n{hostile_body}"
+        );
+
+        // Missing, empty, or invalid raw detail JSON on a completed review sets unavailable warning.
+        for bad_detail in [None, Some(String::new()), Some("{not-json".to_owned())] {
+            let bad_records = PrEvidenceRecords {
+                rounds: vec![PrEvidenceRoundRow {
+                    kind: "review".to_owned(),
+                    outcome: Some("pass".to_owned()),
+                    started: "2026-12-25T00:00:00+00:00".to_owned(),
+                    finished: Some("2026-12-25T00:01:00+00:00".to_owned()),
+                    reviewer_provider: Some("claude".to_owned()),
+                    detail: bad_detail,
+                }],
+                verifier_inputs: None,
+                verifier_result: None,
+            };
+            let bad_body = render_pr_body_with_criteria(
+                &PrBodyInput {
+                    title: "Missing review detail",
+                    identifier: "OUOSS-39",
+                    head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    tree: "cccccccccccccccccccccccccccccccccccccccc",
+                    base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    deployment: "Manual.",
+                    consolidation_note: "",
+                    records: &bad_records,
+                    evidence_unavailable: false,
+                    test_integrity: None,
+                    changed_files: Some(1),
+                    unrun_trigger_stages: BTreeMap::new(),
+                    stage_matrix_counts: BTreeMap::new(),
+                },
+                "",
+            );
+            assert!(
+                bad_body
+                    .contains("Assumptions metadata in the review record could not be verified"),
+                "expected unavailable warning:\n{bad_body}"
+            );
+        }
+
+        // Mixed valid irreversible hit + unverified sibling source renders BOTH the hit and the warning.
+        let mixed_records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "review".to_owned(),
+                outcome: Some("pass".to_owned()),
+                started: "2026-12-25T00:00:00+00:00".to_owned(),
+                finished: Some("2026-12-25T00:01:00+00:00".to_owned()),
+                reviewer_provider: Some("claude".to_owned()),
+                detail: Some(
+                    json!({
+                        "verdict": {
+                            "within_task_scope": true,
+                            "findings": [],
+                            "assumptions": [{
+                                "file": "src/purge.rs",
+                                "line": 44,
+                                "decision": "Hard-delete expired rows",
+                                "basis": "Storage cap",
+                                "impact": "Irrecoverable",
+                                "confidence": "medium",
+                                "reversibility": "irreversible"
+                            }]
+                        },
+                        "coder": { "assumptions_unverified": true }
+                    })
+                    .to_string(),
+                ),
+            }],
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let mixed_body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Mixed verified hit and unverified sibling",
+                identifier: "OUOSS-39",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &mixed_records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(1),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "",
+        );
+        assert!(
+            mixed_body.contains("Irreversible assumption(s) flagged:")
+                && mixed_body.contains("[reviewer] `src/purge.rs:44`")
+                && mixed_body
+                    .contains("Assumptions metadata in the review record could not be verified"),
+            "expected both verified hit and unavailable warning:\n{mixed_body}"
         );
     }
 }

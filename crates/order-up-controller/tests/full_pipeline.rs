@@ -18440,7 +18440,7 @@ async fn review_pairing_mixed_runs_independently_and_both_must_pass() {
 }
 
 async fn landing_harness(settings: &str, raw: bool) -> TestHarness {
-    setup_harness_with_config(
+    let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
         MockVerifier::new(true),
         None,
@@ -18476,7 +18476,12 @@ schema = "approval.json"
             }
         },
     )
-    .await
+    .await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Implemented change and ran tests."
+    })];
+    h
 }
 
 async fn git_approval_harness() -> TestHarness {
@@ -19268,6 +19273,10 @@ enabled = true
     // `verify_land_policy_for_merge` catches it right before `merge_pr` and dequeues with
     // `Auto-merge skipped [pause_on_main_red]`, leaving PR Open with zero merges!
     let h2 = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h2.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Implemented feature and ran verification."
+    })];
     std::fs::write(
         h2._tmp.path().join("projects.toml"),
         r#"version = 2
@@ -19399,6 +19408,10 @@ enabled = true
 "#,
     )
     .unwrap();
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Implemented feature and ran verification."
+    })];
 
     let queued = h
         .controller
@@ -19444,6 +19457,61 @@ enabled = true
         after[0].reason
     );
 
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn auto_bounds_blocks_auto_merge_when_coder_logs_are_missing() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+"#,
+    )
+    .unwrap();
+    // Leave `agent_log_items` empty: fail-closed `block_irreversible_assumptions` must
+    // keep the PR Open for human merge instead of enrolling it in LandQueue.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(
+        summary.contains("Auto-merge skipped [block_irreversible_assumptions]"),
+        "expected fail-closed block_irreversible_assumptions routing, got: {summary}"
+    );
+    assert!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "PR with missing coder logs must not enroll into LandQueue"
+    );
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
     close_writer(h.writer).await;
 }
 

@@ -10,6 +10,7 @@ use std::path::Path;
 
 use order_up_adapters::git::{DiffFileStat, GitOps};
 use order_up_adapters::github::{CommitChecksReport, GitHub, LandingPrInfo};
+use order_up_core::assumptions::collect_irreversible_assumptions_from_review_detail;
 use order_up_core::autonomy::infer_model_family;
 use order_up_core::config::TargetProfile;
 use order_up_core::git_queue::AutoMergeBounds;
@@ -51,7 +52,7 @@ pub(crate) struct AutoMergeEvalInput<'a> {
     pub main_checks: Option<Result<&'a CommitChecksReport, &'a str>>,
 }
 
-/// Pure, fail-closed evaluator for all 10 [`AutoMergeBounds`] rules.
+/// Pure, fail-closed evaluator for all 11 [`AutoMergeBounds`] rules.
 pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> AutoMergeDecision {
     let bounds = input.bounds;
 
@@ -284,6 +285,38 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
                     format!(
                         "Auto-merge skipped [pause_on_main_red]: base branch `{}` CI status unavailable.",
                         input.profile.branch
+                    ),
+                );
+            }
+        }
+    }
+
+    // 9. Irreversible assumptions bound (undo-tier gate in code).
+    if bounds.block_irreversible_assumptions {
+        match collect_irreversible_assumptions_from_review_detail(input.review_detail) {
+            Ok(hits) if hits.is_empty() => {}
+            Ok(hits) => {
+                let first = &hits[0];
+                let extra = if hits.len() > 1 {
+                    format!(" (+{} more)", hits.len() - 1)
+                } else {
+                    String::new()
+                };
+                return AutoMergeDecision::routed(
+                    "block_irreversible_assumptions",
+                    format!(
+                        "Auto-merge skipped [block_irreversible_assumptions]: {} flagged an irreversible assumption at `{}` ({}){extra}.",
+                        first.source,
+                        first.location(),
+                        first.decision
+                    ),
+                );
+            }
+            Err(err) => {
+                return AutoMergeDecision::routed(
+                    "block_irreversible_assumptions",
+                    format!(
+                        "Auto-merge skipped [block_irreversible_assumptions]: could not verify assumptions ({err})."
                     ),
                 );
             }
@@ -733,6 +766,190 @@ mod tests {
                 ..
             }
         ));
+
+        // 11. block_irreversible_assumptions: easy/costly allowed, irreversible from reviewer/second_reviewer/coder blocks.
+        let easy_and_costly = json!({
+            "role": "review",
+            "coder": {
+                "provider": "codex",
+                "model": "gpt-5.3-codex",
+                "assumptions": [{
+                    "file": "src/lib.rs", "line": 10, "decision": "Cache for 5m",
+                    "basis": "Existing TTL", "impact": "Stale reads",
+                    "confidence": "high", "reversibility": "easy"
+                }]
+            },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" },
+            "verdict": {
+                "assumptions": [{
+                    "file": "src/util.rs", "line": 22, "decision": "Rename column",
+                    "basis": "Schema cleanup", "impact": "Needs backfill",
+                    "confidence": "medium", "reversibility": "costly"
+                }]
+            }
+        });
+        let mut inp = base_input();
+        inp.review_detail = &easy_and_costly;
+        assert_eq!(evaluate_auto_merge_bounds(&inp), AutoMergeDecision::Allowed);
+
+        let irreversible_reviewer = json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" },
+            "verdict": {
+                "assumptions": [{
+                    "file": "src/lib.rs", "line": 42, "decision": "Hard-delete expired rows",
+                    "basis": "Disk quota", "impact": "Deleted rows cannot be restored",
+                    "confidence": "medium", "reversibility": "irreversible"
+                }]
+            }
+        });
+        let mut inp = base_input();
+        inp.review_detail = &irreversible_reviewer;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "block_irreversible_assumptions",
+                ref reason,
+            } if reason.contains("reviewer") && reason.contains("src/lib.rs:42")
+        ));
+
+        let irreversible_coder = json!({
+            "role": "review",
+            "coder": {
+                "provider": "codex",
+                "model": "gpt-5.3-codex",
+                "assumptions": [{
+                    "file": "src/util.rs", "line": 7, "decision": "Drop legacy index",
+                    "basis": "Cleanup", "impact": "No rollback path",
+                    "confidence": "high", "reversibility": "irreversible"
+                }]
+            },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" }
+        });
+        let mut inp = base_input();
+        inp.review_detail = &irreversible_coder;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "block_irreversible_assumptions",
+                ref reason,
+            } if reason.contains("coder") && reason.contains("src/util.rs:7")
+        ));
+
+        let irreversible_second = json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" },
+            "second_review": {
+                "verdict": {
+                    "assumptions": [{
+                        "file": "src/lib.rs", "line": 99, "decision": "Send external webhook",
+                        "basis": "Event hook", "impact": "External side effect",
+                        "confidence": "medium", "reversibility": "irreversible"
+                    }]
+                }
+            }
+        });
+        let mut inp = base_input();
+        inp.review_detail = &irreversible_second;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "block_irreversible_assumptions",
+                ref reason,
+            } if reason.contains("second_reviewer") && reason.contains("src/lib.rs:99")
+        ));
+
+        // Fail closed on malformed assumptions metadata or unverified coder disclosures.
+        let malformed_assumptions = json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" },
+            "verdict": { "assumptions": "corrupt" }
+        });
+        let mut inp = base_input();
+        inp.review_detail = &malformed_assumptions;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "block_irreversible_assumptions",
+                ..
+            }
+        ));
+
+        let unverified_coder = json!({
+            "role": "review",
+            "coder": {
+                "provider": "codex",
+                "model": "gpt-5.3-codex",
+                "assumptions_unverified": true
+            },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" }
+        });
+        let mut inp = base_input();
+        inp.review_detail = &unverified_coder;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "block_irreversible_assumptions",
+                ..
+            }
+        ));
+
+        // Persisted sibling `reviewer_assumptions_unverified` keeps `verdict` valid for
+        // `evaluate_verdict` round-trips (as used by `git_enrollment.rs`) while still
+        // routing to human merge by default and respecting `block_irreversible_assumptions = false`.
+        let persisted_unverified_reviewer = json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "claude", "model": "claude-opus-4-6" },
+            "reviewer_assumptions_unverified": true,
+            "verdict": {
+                "verdict": "pass",
+                "findings": [],
+                "test_integrity": {
+                    "weakened": false,
+                    "hardcoded_or_special_cased": false,
+                    "notes": "ok"
+                },
+                "within_task_scope": true
+            }
+        });
+        assert_eq!(
+            order_up_adapters::paseo::evaluate_verdict(
+                &persisted_unverified_reviewer["verdict"],
+                &[]
+            )
+            .unwrap()
+            .1,
+            "pass"
+        );
+        let mut inp = base_input();
+        inp.review_detail = &persisted_unverified_reviewer;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "block_irreversible_assumptions",
+                ..
+            }
+        ));
+        let allow_unverified = AutoMergeBounds {
+            block_irreversible_assumptions: false,
+            ..bounds.clone()
+        };
+        inp.bounds = &allow_unverified;
+        assert_eq!(evaluate_auto_merge_bounds(&inp), AutoMergeDecision::Allowed);
+
+        // Opting out with `block_irreversible_assumptions = false` allows irreversible assumptions.
+        let allow_irreversible = AutoMergeBounds {
+            block_irreversible_assumptions: false,
+            ..bounds.clone()
+        };
+        let mut inp = base_input();
+        inp.bounds = &allow_irreversible;
+        inp.review_detail = &irreversible_reviewer;
+        assert_eq!(evaluate_auto_merge_bounds(&inp), AutoMergeDecision::Allowed);
     }
 
     #[test]

@@ -26,7 +26,7 @@ The target's [landing policy](order-up.md) controls admission and publication.
 With `merge = "manual"`, a person queues the change.
 With `merge = "review"`, the controller immediately enrolls newly opened PRs into the Land Queue after publication (`auto_enroll_open_pr`).
 With `merge = "approval"`, an enrolled person or agent must also approve that head.
-When `[targets.<id>.merge.auto_bounds]` has `enabled = true`, the controller enforces all ten fail-closed bounds at enrollment and before `merge_pr` (`verify_land_policy_for_merge`).
+When `[targets.<id>.merge.auto_bounds]` has `enabled = true`, the controller enforces all eleven fail-closed bounds at enrollment and before `merge_pr` (`verify_land_policy_for_merge`).
 Non-qualifying PRs stay Open for human merge with a structured reason.
 When `auto_bounds` is omitted or `enabled = false`, `merge = "review"` targets remain unrestricted under Land Queue verification and GitHub branch protection.
 The default `land = "forge"` uses the forge merge API. With `fast-forward`, Git pushes the exact verified signed candidate.
