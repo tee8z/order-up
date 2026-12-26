@@ -1341,6 +1341,17 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn record_review_check_hits(
+        &self,
+        target_id: String,
+        hits: Vec<crate::review_checks::RecordReviewCheckHit>,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::review_checks::record_hits(conn, &target_id, &hits, now)
+            .await
+            .map_err(OrderWriteError::Domain)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn record_phase_telemetry(
         &self,
         entries: Vec<RecordPhaseTelemetryRequest>,

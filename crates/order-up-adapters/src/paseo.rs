@@ -248,6 +248,16 @@ pub fn verdict_schema_with_decisions(
     browser_criteria: &[String],
     require_decisions_honored: bool,
 ) -> Value {
+    verdict_schema_for_review(browser_criteria, &[], require_decisions_honored)
+}
+
+/// Build the structured review JSON Schema with optional `browser_criteria`,
+/// base-branch diff-triggered `review_checks`, and `decisions_honored`.
+pub fn verdict_schema_for_review(
+    browser_criteria: &[String],
+    review_checks: &[String],
+    require_decisions_honored: bool,
+) -> Value {
     let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
@@ -371,6 +381,31 @@ pub fn verdict_schema_with_decisions(
             "properties": criteria_props,
         });
     }
+    if !review_checks.is_empty() {
+        let check_item = json!({
+            "type": "object",
+            "required": ["result", "proof"],
+            "additionalProperties": false,
+            "properties": {
+                "result": {"type": "string", "enum": ["pass", "fail", "na"]},
+                "proof": {"type": "string", "minLength": 1, "maxLength": 400}
+            }
+        });
+        let mut check_props = Map::new();
+        for id in review_checks {
+            check_props.insert(id.clone(), check_item.clone());
+        }
+        schema["required"]
+            .as_array_mut()
+            .expect("required is array")
+            .push(json!("review_checks"));
+        schema["properties"]["review_checks"] = json!({
+            "type": "object",
+            "required": review_checks,
+            "additionalProperties": false,
+            "properties": check_props,
+        });
+    }
     schema
 }
 
@@ -380,6 +415,17 @@ pub fn recover_verdict(
     items: &[Value],
     prompt: &str,
     browser_criteria: &[String],
+) -> AdapterResult<Value> {
+    recover_verdict_with_checks(items, prompt, browser_criteria, &[])
+}
+
+/// Recover the final structured JSON verdict from a reviewer's Paseo timeline when
+/// base-branch diff-triggered `review_checks` may be embedded in the schema.
+pub fn recover_verdict_with_checks(
+    items: &[Value],
+    prompt: &str,
+    browser_criteria: &[String],
+    review_checks: &[String],
 ) -> AdapterResult<Value> {
     let mut source: Option<&str> = None;
     let mut response: Option<&str> = None;
@@ -443,7 +489,7 @@ pub fn recover_verdict(
         (false, true, false),
         (true, true, false),
     ] {
-        let mut schema = verdict_schema_with_decisions(browser_criteria, required);
+        let mut schema = verdict_schema_for_review(browser_criteria, review_checks, required);
         if legacy {
             schema["properties"]
                 .as_object_mut()
@@ -556,6 +602,14 @@ pub struct ReviewEfficiency {
     pub suggestions: Vec<EfficiencySuggestion>,
 }
 
+/// Per-check verdict for a base-branch diff-triggered `[[review_checks]]` item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewCheckVerdict {
+    pub result: String,
+    pub proof: String,
+}
+
 /// Structured review verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -568,6 +622,8 @@ pub struct ReviewVerdict {
     pub decisions_honored: Option<bool>,
     #[serde(default)]
     pub browser_criteria: Option<BTreeMap<String, BrowserCriterionVerdict>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_checks: Option<BTreeMap<String, ReviewCheckVerdict>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efficiency: Option<ReviewEfficiency>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -590,12 +646,24 @@ pub fn evaluate_verdict(
 /// Validate a raw verdict value and compute the effective decision (`pass`,
 /// `changes`, or `escalate`), optionally requiring `decisions_honored` to be present.
 ///
-/// The optional advisory `efficiency` block is extracted and sanitized defensively
-/// before strict deserialization of the core verdict so minor schema/length quirks
-/// in advisory token-cost feedback can never abort a valid review or hold a sound diff.
+/// When re-validating persisted verdicts without the original triggered `review_checks`
+/// list, any recorded `review_checks` entries are still validated and any `"fail"` blocks
+/// a `"pass"` decision. Live review sessions should call [`evaluate_verdict_for_review`]
+/// with `Some(&expected_review_checks)` to enforce exact key coverage.
 pub fn evaluate_verdict_with_decisions(
     raw: &Value,
     browser_criteria: &[String],
+    require_decisions_honored: bool,
+) -> AdapterResult<(ReviewVerdict, String)> {
+    evaluate_verdict_for_review(raw, browser_criteria, None, require_decisions_honored)
+}
+
+/// Validate a raw verdict value with optional exact-key enforcement for base-branch
+/// diff-triggered `review_checks`.
+pub fn evaluate_verdict_for_review(
+    raw: &Value,
+    browser_criteria: &[String],
+    expected_review_checks: Option<&[String]>,
     require_decisions_honored: bool,
 ) -> AdapterResult<(ReviewVerdict, String)> {
     let mut core_raw = raw.clone();
@@ -681,6 +749,74 @@ pub fn evaluate_verdict_with_decisions(
         }
     }
 
+    let mut failed_review_checks: Vec<(String, String)> = Vec::new();
+    match expected_review_checks {
+        Some([]) if verdict.review_checks.is_some() => {
+            return Err(AdapterError::malformed(
+                "Invalid structured review: unexpected review_checks",
+            ));
+        }
+        Some([]) | None => {}
+        Some(expected_ids) => {
+            let Some(ref observed) = verdict.review_checks else {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: missing review_checks",
+                ));
+            };
+            let expected: BTreeSet<&str> = expected_ids.iter().map(String::as_str).collect();
+            let actual: BTreeSet<&str> = observed.keys().map(String::as_str).collect();
+            if expected != actual {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: review_checks key mismatch",
+                ));
+            }
+        }
+    }
+    if let Some(ref observed) = verdict.review_checks {
+        for (check_id, answer) in observed {
+            if !matches!(answer.result.as_str(), "pass" | "fail" | "na") {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: unexpected review check result",
+                ));
+            }
+            let proof = answer.proof.trim();
+            if proof.is_empty() || proof.chars().count() > 400 {
+                return Err(AdapterError::malformed(
+                    "Every review check needs a bounded proof (1..=400 chars)",
+                ));
+            }
+            if answer.result == "fail" {
+                failed_review_checks.push((check_id.clone(), proof.to_owned()));
+            }
+        }
+    }
+    // Capture whether the reviewer itself emitted any major/blocker finding BEFORE
+    // synthesizing findings for failed `review_checks`, so a reviewer-authored blocker
+    // alongside `verdict: "pass"` is never demoted from `"escalate"` to `"changes"`.
+    let has_reviewer_major_or_blocker = verdict
+        .findings
+        .iter()
+        .any(|f| matches!(f.severity.as_str(), "major" | "blocker"));
+
+    for (check_id, proof) in &failed_review_checks {
+        let already_recorded = verdict
+            .findings
+            .iter()
+            .any(|f| f.rule_ref.as_deref() == Some(check_id.as_str()));
+        if !already_recorded {
+            verdict.findings.push(ReviewFinding {
+                severity: "major".to_owned(),
+                file: ".order-up.toml".to_owned(),
+                line: 0,
+                summary: format!("Failed triggered review check `{check_id}`: {proof}"),
+                rule_ref: Some(check_id.clone()),
+                repeat_violation: false,
+                deterministic_check_candidate: false,
+                lens: None,
+            });
+        }
+    }
+
     if !verdict.within_task_scope
         || verdict.test_integrity.weakened
         || verdict.test_integrity.hardcoded_or_special_cased
@@ -690,17 +826,14 @@ pub fn evaluate_verdict_with_decisions(
     if verdict.verdict == "pass" && verdict.decisions_honored == Some(false) {
         escalate = true;
     }
-    if verdict.verdict == "pass"
-        && verdict
-            .findings
-            .iter()
-            .any(|f| matches!(f.severity.as_str(), "major" | "blocker"))
-    {
+    if verdict.verdict == "pass" && has_reviewer_major_or_blocker {
         escalate = true;
     }
 
     let decision = if escalate {
         "escalate".to_string()
+    } else if !failed_review_checks.is_empty() && verdict.verdict == "pass" {
+        "changes".to_string()
     } else {
         verdict.verdict.clone()
     };
@@ -1618,6 +1751,7 @@ pub struct ObserveReviewQuery {
     pub expected_agent_id: Option<Uuid>,
     pub prompt: String,
     pub browser_criteria: Vec<String>,
+    pub review_checks: Vec<String>,
 }
 
 /// Remote Git candidate pushed directly by a remote coding Sandbox (e.g. a Buzz
@@ -2905,7 +3039,12 @@ impl Paseo for PaseoCliClient {
                     "The review timeline belongs to a different agent".into(),
                 )));
             }
-            match recover_verdict(&logs.items, &query.prompt, &query.browser_criteria) {
+            match recover_verdict_with_checks(
+                &logs.items,
+                &query.prompt,
+                &query.browser_criteria,
+                &query.review_checks,
+            ) {
                 Ok(verdict) => recovered = Some(verdict),
                 Err(_) if self.config.remote_mode => match remote_review_result(&logs.items) {
                     Ok(verdict) => recovered = Some(verdict),
@@ -4155,5 +4294,104 @@ mod remote_paseo_tests {
         );
         assert_eq!(buzz_events[1].kind, "checkpoint");
         assert_eq!(buzz_events[1].status.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn review_checks_schema_and_verdict_enforce_keys_and_block_on_fail() {
+        let expected = vec!["auth-retry".to_owned(), "old-data".to_owned()];
+        let schema = verdict_schema_for_review(&[], &expected, false);
+        assert!(schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("review_checks")));
+        assert!(schema["properties"]["review_checks"]["properties"]["auth-retry"].is_object());
+
+        // Passing triggered checks allow pass.
+        let pass_raw = json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+            "within_task_scope": true,
+            "review_checks": {
+                "auth-retry": {"result": "pass", "proof": "verified retry flow in login.rs"},
+                "old-data": {"result": "na", "proof": "no schema files changed"}
+            }
+        });
+        let (parsed_pass, dec_pass) =
+            evaluate_verdict_for_review(&pass_raw, &[], Some(&expected), false).unwrap();
+        assert_eq!(dec_pass, "pass");
+        assert_eq!(parsed_pass.review_checks.as_ref().unwrap().len(), 2);
+
+        // Persisted re-validation without expected list still accepts passing review_checks.
+        assert_eq!(evaluate_verdict(&pass_raw, &[]).unwrap().1, "pass");
+
+        // A failing check forces "changes" and synthesizes a major finding even if reviewer wrote "pass".
+        let fail_raw = json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+            "within_task_scope": true,
+            "review_checks": {
+                "auth-retry": {"result": "fail", "proof": "second login returns 500"},
+                "old-data": {"result": "pass", "proof": "serde default present"}
+            }
+        });
+        let (parsed_fail, dec_fail) =
+            evaluate_verdict_for_review(&fail_raw, &[], Some(&expected), false).unwrap();
+        assert_eq!(dec_fail, "changes");
+        assert_eq!(parsed_fail.findings.len(), 1);
+        assert_eq!(parsed_fail.findings[0].severity, "major");
+        assert_eq!(
+            parsed_fail.findings[0].rule_ref.as_deref(),
+            Some("auth-retry")
+        );
+
+        // Missing or mismatched keys are rejected when expected checks are supplied.
+        let missing_raw = json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+            "within_task_scope": true,
+            "review_checks": {
+                "auth-retry": {"result": "pass", "proof": "ok"}
+            }
+        });
+        assert!(evaluate_verdict_for_review(&missing_raw, &[], Some(&expected), false).is_err());
+        assert!(evaluate_verdict_for_review(&pass_raw, &[], Some(&[]), false).is_err());
+
+        // Reviewer-authored blocker with matching rule_ref + verdict "pass" must still escalate!
+        let blocker_pass = json!({
+            "verdict": "pass",
+            "findings": [{
+                "severity": "blocker",
+                "file": "src/auth.rs",
+                "line": 42,
+                "summary": "auth bypass",
+                "rule_ref": "auth-retry"
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+            "within_task_scope": true,
+            "review_checks": {
+                "auth-retry": {"result": "fail", "proof": "auth bypass found"},
+                "old-data": {"result": "pass", "proof": "ok"}
+            }
+        });
+        let (_, dec_blocker) =
+            evaluate_verdict_for_review(&blocker_pass, &[], Some(&expected), false).unwrap();
+        assert_eq!(dec_blocker, "escalate");
+
+        // Verdict recovery matches embedded schema when review_checks were triggered.
+        let base_prompt = "Review the diff.";
+        let embedded = format!(
+            "{base_prompt}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
+            serde_json::to_string_pretty(&ordered_review_schema(&schema)).unwrap()
+        );
+        let items = vec![
+            json!({"type": "user_message", "text": embedded}),
+            json!({"type": "assistant_message", "text": serde_json::to_string(&pass_raw).unwrap()}),
+        ];
+        assert!(recover_verdict(&items, base_prompt, &[]).is_err());
+        let recovered = recover_verdict_with_checks(&items, base_prompt, &[], &expected).unwrap();
+        assert_eq!(recovered["verdict"], "pass");
     }
 }

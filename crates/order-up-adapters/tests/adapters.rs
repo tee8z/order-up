@@ -1492,6 +1492,7 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
             expected_agent_id: Some(agent_id),
             prompt: prompt.into(),
             browser_criteria: vec![],
+            review_checks: vec![],
         })
         .await
         .unwrap()

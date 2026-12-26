@@ -512,6 +512,106 @@ struct StagePhase {
 }
 
 /// Parsed repository stage manifest plan.
+/// Base-branch-locked, diff-triggered incident check evaluated by Sous Chef (`[[review_checks]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCheck {
+    pub id: String,
+    pub paths: Vec<String>,
+    pub check: String,
+    pub why: String,
+}
+
+/// Maximum number of `[[review_checks]]` entries allowed in a manifest.
+const MAX_REVIEW_CHECKS: usize = 64;
+/// Maximum character length of a review check's `check` or `why` text.
+const MAX_REVIEW_CHECK_TEXT_CHARS: usize = 400;
+
+fn review_check_id_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9_-]{0,63}$").expect("valid regex"))
+}
+
+fn validate_review_checks(manifest_name: &str, value: &Value) -> Result<Vec<ReviewCheck>> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| anyhow!("Unsupported {manifest_name}: review_checks must be an array"))?;
+    ensure!(
+        arr.len() <= MAX_REVIEW_CHECKS,
+        "Unsupported {manifest_name}: review_checks supports at most {MAX_REVIEW_CHECKS} entries"
+    );
+    let allowed: BTreeSet<&str> = ["id", "paths", "check", "why"].into_iter().collect();
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            anyhow!("Unsupported {manifest_name}: review_checks[{idx}] must be a table")
+        })?;
+        for key in obj.keys() {
+            ensure!(
+                allowed.contains(key.as_str()),
+                "Unsupported {manifest_name}: review_checks[{idx}] has unknown field `{key}`"
+            );
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| review_check_id_regex().is_match(s))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Unsupported {manifest_name}: review_checks[{idx}].id must match ^[a-z][a-z0-9_-]{{0,63}}$"
+                )
+            })?
+            .to_owned();
+        ensure!(
+            seen_ids.insert(id.clone()),
+            "Unsupported {manifest_name}: duplicate review_checks id `{id}`"
+        );
+        let paths_val = obj.get("paths").ok_or_else(|| {
+            anyhow!("Unsupported {manifest_name}: review_checks `{id}` requires `paths`")
+        })?;
+        let paths =
+            validate_path_globs_list(&format!("review_checks `{id}` paths"), paths_val, false)?;
+        let check = obj
+            .get("check")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.chars().count() <= MAX_REVIEW_CHECK_TEXT_CHARS
+                    && !s.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "Unsupported {manifest_name}: review_checks `{id}`.check must be 1..={MAX_REVIEW_CHECK_TEXT_CHARS} single-line chars"
+                )
+            })?
+            .to_owned();
+        let why = obj
+            .get("why")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.chars().count() <= MAX_REVIEW_CHECK_TEXT_CHARS
+                    && !s.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "Unsupported {manifest_name}: review_checks `{id}`.why must be 1..={MAX_REVIEW_CHECK_TEXT_CHARS} single-line chars"
+                )
+            })?
+            .to_owned();
+        out.push(ReviewCheck {
+            id,
+            paths,
+            check,
+            why,
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagePlan {
     pub base: Option<String>,
@@ -531,6 +631,9 @@ pub struct StagePlan {
     /// Optional `[scope]` configuration controlling blast-radius scoping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ScopeConfig>,
+    /// Optional base-branch-locked diff-triggered reviewer checks (`[[review_checks]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_checks: Vec<ReviewCheck>,
     pub hash: String,
 }
 
@@ -565,6 +668,35 @@ impl StagePlan {
         self.runnable(trigger.as_str())
     }
 
+    /// Returns base-branch `[[review_checks]]` whose path globs match at least one changed file.
+    pub fn matching_review_checks(&self, changed_paths: &[String]) -> Vec<ReviewCheck> {
+        matching_review_checks(&self.review_checks, changed_paths)
+    }
+}
+
+/// Filter `checks` to those whose `paths` globs match at least one changed file.
+pub fn matching_review_checks(
+    checks: &[ReviewCheck],
+    changed_paths: &[String],
+) -> Vec<ReviewCheck> {
+    if checks.is_empty() || changed_paths.is_empty() {
+        return Vec::new();
+    }
+    checks
+        .iter()
+        .filter(|check| {
+            check.paths.iter().any(|pat| {
+                let trimmed = pat.trim();
+                trimmed == "*"
+                    || trimmed == "**"
+                    || changed_paths.iter().any(|p| glob_match(trimmed, p))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+impl StagePlan {
     /// Returns runnable stage IDs carrying `trigger` in declaration order.
     pub fn runnable(&self, trigger: &str) -> Vec<(String, Value)> {
         self.stage_order
@@ -1651,6 +1783,26 @@ pub fn policy_digest(
     app: Option<&Value>,
     scope: Option<&ScopeConfig>,
 ) -> String {
+    policy_digest_with_review_checks(
+        stage_order,
+        phase_order,
+        criteria_order,
+        stages,
+        app,
+        scope,
+        &[],
+    )
+}
+
+pub fn policy_digest_with_review_checks(
+    stage_order: &[String],
+    phase_order: &BTreeMap<String, Vec<String>>,
+    criteria_order: &[String],
+    stages: &BTreeMap<String, Value>,
+    app: Option<&Value>,
+    scope: Option<&ScopeConfig>,
+    review_checks: &[ReviewCheck],
+) -> String {
     let quick_order: Vec<String> = stage_order
         .iter()
         .filter(|k| {
@@ -1751,6 +1903,15 @@ pub fn policy_digest(
         let mut obj = Map::new();
         obj.insert("gate".into(), declared);
         obj.insert("scope".into(), scope_json);
+        declared = Value::Object(obj);
+    }
+    if !review_checks.is_empty() {
+        let checks_json = canonicalize_value(
+            &serde_json::to_value(review_checks).expect("canonical review_checks JSON"),
+        );
+        let mut obj = Map::new();
+        obj.insert("gate".into(), declared);
+        obj.insert("review_checks".into(), checks_json);
         declared = Value::Object(obj);
     }
 
@@ -1952,6 +2113,7 @@ pub fn parse_manifest(
             stages,
             app: None,
             scope: None,
+            review_checks: Vec::new(),
             hash,
         });
     };
@@ -1970,6 +2132,7 @@ pub fn parse_manifest(
         "scope",
         "stages",
         "app",
+        "review_checks",
         "worktree",
         // Ignore landing preferences in candidate-controlled files. Only the
         // trusted target registry can change eligibility for The Pass.
@@ -1998,6 +2161,7 @@ pub fn parse_manifest(
     let mut resolved = BTreeMap::new();
     let mut inherited_app: Option<(Value, Vec<String>)> = None;
     let mut inherited_scope: Option<ScopeConfig> = None;
+    let mut inherited_review_checks: Vec<ReviewCheck> = Vec::new();
 
     let project_type = toml_val
         .get("type")
@@ -2023,6 +2187,9 @@ pub fn parse_manifest(
         }
         if let Some(app_toml) = type_toml.get("app") {
             inherited_app = Some((app_toml.to_json()?, extract_criteria_keys(app_toml)));
+        }
+        if let Some(rc_toml) = type_toml.get("review_checks") {
+            inherited_review_checks = validate_review_checks(pt, &rc_toml.to_json()?)?;
         }
         if let Some(st_tbl) = type_toml.get("stages").and_then(OrderedToml::as_table) {
             for (k, v) in st_tbl {
@@ -2110,13 +2277,30 @@ pub fn parse_manifest(
         },
     };
 
-    let hash = policy_digest(
+    let mut review_checks = inherited_review_checks;
+    if let Some(rc_toml) = toml_val.get("review_checks") {
+        let declared_checks = validate_review_checks(name, &rc_toml.to_json()?)?;
+        for check in declared_checks {
+            if let Some(existing) = review_checks.iter_mut().find(|c| c.id == check.id) {
+                *existing = check;
+            } else {
+                review_checks.push(check);
+            }
+        }
+        ensure!(
+            review_checks.len() <= MAX_REVIEW_CHECKS,
+            "Unsupported {name}: resolved review_checks exceeds {MAX_REVIEW_CHECKS}"
+        );
+    }
+
+    let hash = policy_digest_with_review_checks(
         &stage_order,
         &phase_order,
         &criteria_order,
         &resolved,
         app.as_ref(),
         scope.as_ref(),
+        &review_checks,
     );
     Ok(StagePlan {
         base,
@@ -2129,6 +2313,7 @@ pub fn parse_manifest(
         stages: resolved,
         app,
         scope,
+        review_checks,
         hash,
     })
 }
@@ -3501,5 +3686,85 @@ sandbox_template = "-BadTemplate"
         ] {
             assert_eq!(mode.to_string(), mode.as_str());
         }
+    }
+
+    #[test]
+    fn review_checks_parse_validate_match_and_affect_policy_digest() {
+        let base_doc = r#"version = 2
+[stages.test]
+name = "Test"
+trigger = ["verification"]
+argv = ["true"]
+"#;
+        let with_checks = format!(
+            r#"{base_doc}
+[[review_checks]]
+id = "auth-retry"
+paths = ["src/auth/**"]
+check = "Verify second login succeeds and wrong password returns 401"
+why = "Login broke on second try"
+
+[[review_checks]]
+id = "old-data"
+paths = ["migrations/**", "*schema*"]
+check = "Verify pre-migration rows deserialize without crashing"
+why = "Old rows lacked the new column"
+"#
+        );
+        let p_base = parse_manifest(Some(base_doc), None, Some(MANIFEST), None, None).unwrap();
+        let p_checks =
+            parse_manifest(Some(&with_checks), None, Some(MANIFEST), None, None).unwrap();
+        assert!(p_base.review_checks.is_empty());
+        assert_eq!(p_checks.review_checks.len(), 2);
+        assert_ne!(p_base.hash, p_checks.hash);
+
+        let matched = p_checks
+            .matching_review_checks(&["src/auth/login.rs".to_owned(), "README.md".to_owned()]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "auth-retry");
+
+        let matched_none = p_checks.matching_review_checks(&["README.md".to_owned()]);
+        assert!(matched_none.is_empty());
+
+        // Reject duplicate IDs, invalid IDs, and unknown fields.
+        let dup = format!(
+            r#"{base_doc}
+[[review_checks]]
+id = "dup"
+paths = ["src/**"]
+check = "one"
+why = "why1"
+
+[[review_checks]]
+id = "dup"
+paths = ["src/**"]
+check = "two"
+why = "why2"
+"#
+        );
+        assert!(parse_manifest(Some(&dup), None, Some(MANIFEST), None, None).is_err());
+
+        let bad_id = format!(
+            r#"{base_doc}
+[[review_checks]]
+id = "Bad ID!"
+paths = ["src/**"]
+check = "one"
+why = "why1"
+"#
+        );
+        assert!(parse_manifest(Some(&bad_id), None, Some(MANIFEST), None, None).is_err());
+
+        let bad_field = format!(
+            r#"{base_doc}
+[[review_checks]]
+id = "ok-id"
+paths = ["src/**"]
+check = "one"
+why = "why1"
+extra = true
+"#
+        );
+        assert!(parse_manifest(Some(&bad_field), None, Some(MANIFEST), None, None).is_err());
     }
 }

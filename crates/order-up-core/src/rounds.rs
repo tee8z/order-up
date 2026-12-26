@@ -355,6 +355,50 @@ impl ReviewFindingDetail {
     }
 }
 
+/// Per-check verdict recorded for a triggered base-branch `[[review_checks]]` item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCheckOutcomeDetail {
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub proof: String,
+}
+
+fn deserialize_opt_review_checks_tolerant<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<BTreeMap<String, ReviewCheckOutcomeDetail>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(map)) = raw else {
+        return Ok(None);
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        if let Some(obj) = v.as_object() {
+            let result = obj
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let proof = obj
+                .get("proof")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if !result.is_empty() {
+                out.insert(k, ReviewCheckOutcomeDetail { result, proof });
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
 /// `verdict` object inside a `review` round detail.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReviewVerdictDetail {
@@ -366,6 +410,12 @@ pub struct ReviewVerdictDetail {
         deserialize_with = "deserialize_opt_findings_tolerant"
     )]
     pub findings: Option<Vec<ReviewFindingDetail>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_review_checks_tolerant"
+    )]
+    pub review_checks: Option<BTreeMap<String, ReviewCheckOutcomeDetail>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
