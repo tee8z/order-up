@@ -677,3 +677,196 @@ test("OUOSS-48 TSX: useSyncExternalStore subscription fires on store mutations a
   // Cleanup runs store.dispose() and unsubscribes cleanly without affecting other renderers.
   renderer.unmount();
 });
+
+test("OUOSS-53 TSX: Andon time pulse, 2px hairline split bar, progressive aging, deduplicated SourceOfTruth, and thin List mode", () => {
+  const twoDaysAgo = NOW - 48 * 3_600_000;
+  const freshWait = NOW - 8 * 60_000;
+  const model = {
+    cards: [
+      {
+        key: "run:overdue-work",
+        bucket: "needs_you",
+        priority: 1,
+        containerKey: "order-up",
+        containerLabel: "order-up",
+        actor: { name: "Order Up", badge: "codex", kind: "station" },
+        title: "Overdue review decision",
+        subtitle: null,
+        context: "OUOSS-53",
+        statusLine: "Decision needed",
+        statusTone: "warning",
+        receipt: "Choose layout mode.",
+        receiptSource: "status",
+        activityMs: twoDaysAgo,
+        workStartedAtMs: twoDaysAgo - 38 * 60_000,
+        waitingSinceMs: twoDaysAgo,
+        ageText: "2d ago",
+        unseen: true,
+        canCheck: false,
+        checkedAtMs: null,
+        agentId: "ag-overdue",
+        runId: "run-overdue",
+        issueRef: "OUOSS-53",
+        issueId: 53,
+        prUrl: null,
+        artifactUrl: null,
+        action: "decide",
+        passHead: null,
+        hasHistory: true,
+        sourceOfTruth: {
+          kind: "issue",
+          label: "Decision needed",
+          author: "Order Up",
+          timestamp: "2d ago",
+          excerpt: "Choose layout mode.",
+          url: null,
+        },
+        blocks: null,
+      },
+      {
+        key: "agent:fresh-check",
+        bucket: "ready_to_check",
+        priority: 10,
+        containerKey: "order-up",
+        containerLabel: "order-up",
+        actor: { name: "Codex", kind: "runtime" },
+        title: "Fresh finished turn",
+        subtitle: null,
+        context: null,
+        statusLine: "Finished turn",
+        statusTone: "warning",
+        receipt: "All tests pass.",
+        receiptSource: "status",
+        activityMs: freshWait,
+        workStartedAtMs: null,
+        waitingSinceMs: freshWait,
+        ageText: "8m ago",
+        unseen: true,
+        canCheck: true,
+        checkedAtMs: null,
+        agentId: "ag-fresh",
+        runId: null,
+        issueRef: null,
+        issueId: null,
+        prUrl: null,
+        artifactUrl: null,
+        action: null,
+        passHead: null,
+        hasHistory: false,
+      },
+      {
+        key: "agent:done-1",
+        bucket: "done_today",
+        priority: 20,
+        containerKey: "order-up",
+        containerLabel: "order-up",
+        actor: { name: "Claude", kind: "runtime" },
+        title: "Checked earlier",
+        subtitle: null,
+        context: null,
+        statusLine: "Checked · Finished turn",
+        statusTone: "success",
+        receipt: "Shipped cleanly.",
+        receiptSource: "status",
+        activityMs: NOW - 60 * 60_000,
+        workStartedAtMs: NOW - 90 * 60_000,
+        waitingSinceMs: NOW - 60 * 60_000,
+        ageText: "1h ago",
+        unseen: false,
+        canCheck: false,
+        checkedAtMs: NOW - 45 * 60_000,
+        agentId: "ag-done",
+        runId: null,
+        issueRef: null,
+        issueId: null,
+        prUrl: null,
+        artifactUrl: null,
+        action: null,
+        passHead: null,
+        hasHistory: false,
+      },
+    ],
+    byBucket: { needs_you: [], ready_to_check: [], in_progress: [], done_today: [] },
+    counts: { needs_you: 1, ready_to_check: 1, in_progress: 0, done_today: 1 },
+    catchupCount: 2,
+    unseenCount: 2,
+    hasPersonaActors: false,
+    nowMs: NOW,
+    stoppedCount: 0,
+    waitingCount: 2,
+    oldestWaiting: { bucket: "needs_you", waitMs: 48 * 3_600_000, agingTier: "overdue", label: "2d" },
+    stalledActiveCount: 0,
+  };
+  model.byBucket.needs_you.push(model.cards[0]);
+  model.byBucket.ready_to_check.push(model.cards[1]);
+  model.byBucket.done_today.push(model.cards[2]);
+
+  // 1. Desktop Board: Andon time pulse + 2px hairline split bar on overdue card + calm fresh card + SourceOfTruth dedupe.
+  let layoutMode = "board";
+  const desktopRenderer = createRenderer(() =>
+    React.createElement(CatchupBoard, {
+      model,
+      compact: false,
+      layout: layoutMode,
+      onLayoutChange: (next) => {
+        layoutMode = next;
+      },
+      c: COLORS,
+      callbacks: { onOpenAgent: () => {}, onCheck: () => {}, onUncheck: () => {} },
+    }),
+  );
+  let tree = desktopRenderer.render();
+  const pulseNode = collectNodes(tree, (n) => n.props?.testID === "catchup-andon-pulse")[0];
+  assert.ok(pulseNode);
+  assert.ok(nodeText(pulseNode).includes("Pass: 2 waiting"));
+  assert.ok(nodeText(pulseNode).includes("oldest 2d"));
+
+  const overdueCard = collectNodes(tree, (n) => n.props?.testID === "catchup-card-run:overdue-work")[0];
+  assert.ok(overdueCard);
+  assert.equal(flattenStyle(overdueCard.props.style).borderColor, COLORS.statusDanger);
+  const overdueTiming = collectNodes(overdueCard, (n) => n.props?.testID === "catchup-card-timing")[0];
+  assert.equal(nodeText(overdueTiming), "38m work · waiting 2d");
+  const timingBar = collectNodes(overdueCard, (n) => n.props?.testID === "catchup-timing-bar")[0];
+  assert.ok(timingBar, "waiting card where waitMs > workMs must render 2px hairline bar");
+
+  // SourceOfTruth header must omit all 3 repeated tokens (Decision needed, Order Up, 2d ago).
+  const sourceBox = collectNodes(overdueCard, (n) => n.props?.testID === "catchup-source-of-truth")[0];
+  assert.ok(sourceBox);
+  assert.equal(nodeText(sourceBox).trim(), "Choose layout mode.");
+
+  // Fresh ready_to_check card stays calm (surface1 + neutral border + no hairline bar).
+  const freshCard = collectNodes(tree, (n) => n.props?.testID === "catchup-card-agent:fresh-check")[0];
+  assert.ok(freshCard);
+  assert.equal(flattenStyle(freshCard.props.style).backgroundColor, COLORS.surface1);
+  assert.equal(flattenStyle(freshCard.props.style).borderColor, COLORS.border);
+  assert.equal(collectNodes(freshCard, (n) => n.props?.testID === "catchup-timing-bar").length, 0);
+
+  // 2. Switching to List layout renders thin single-column ListSections with Done today collapsed by default.
+  const listBtn = collectNodes(tree, (n) => n.type === "Pressable").find(
+    (p) => p.props?.accessibilityLabel === "List layout",
+  );
+  assert.ok(listBtn);
+  listBtn.props.onPress();
+  assert.equal(layoutMode, "list");
+  tree = desktopRenderer.render();
+  const listSections = collectNodes(tree, (n) => n.props?.testID === "catchup-list-sections")[0];
+  assert.ok(listSections);
+  assert.equal(
+    collectNodes(listSections, (n) => n.props?.testID === "catchup-card-agent:done-1").length,
+    0,
+    "Done today stays collapsed by default in List layout",
+  );
+  const showDoneBtn = collectNodes(listSections, (n) => n.type === "Pressable").find((p) =>
+    nodeText(p).includes("Done today (1)"),
+  );
+  assert.ok(showDoneBtn);
+  assert.ok(flattenStyle(showDoneBtn.props.style).minHeight >= 44);
+  showDoneBtn.props.onPress();
+  tree = desktopRenderer.render();
+  assert.equal(
+    collectNodes(tree, (n) => n.props?.testID === "catchup-card-agent:done-1").length,
+    1,
+    "Tapping Done today expands checked items in List layout",
+  );
+  desktopRenderer.unmount();
+});

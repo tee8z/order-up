@@ -171,6 +171,10 @@ export type CatchupCard = {
   readonly receipt: string | null;
   readonly receiptSource: CatchupReceiptSource | null;
   readonly activityMs: number;
+  /** Optional timestamp (epoch ms) when agent/run work started for Process-vs-Wait timing. */
+  readonly workStartedAtMs?: number | null;
+  /** Optional timestamp (epoch ms) when item entered human wait (`needs_you` / `ready_to_check`). */
+  readonly waitingSinceMs?: number | null;
   readonly ageText: string | null;
   readonly unseen: boolean;
   readonly canCheck: boolean;
@@ -542,4 +546,199 @@ export function resolveBlockActionOwnership(
     }
   }
   return { handlesOpenAgent, handlesApprovePass, handlesRetry };
+}
+
+export type CatchupAgingTier = "fresh" | "warming" | "overdue" | "stalled" | "quiet";
+
+export type CatchupCardTiming = {
+  readonly workMs: number | null;
+  readonly waitMs: number | null;
+  readonly activeMs: number | null;
+  readonly silenceMs: number | null;
+  readonly agingTier: CatchupAgingTier;
+  readonly label: string | null;
+  /** Ratio `waitMs / (workMs + waitMs)` in (0.5, 1) when waiting exceeds work on waiting cards. */
+  readonly waitRatio: number | null;
+  readonly isStalled: boolean;
+};
+
+/** Standard-work (takt) thresholds for progressive Andon aging and Jidoka stall detection. */
+export const CATCHUP_AGING_THRESHOLDS = {
+  needsYouWarmingMs: 30 * 60_000,
+  needsYouOverdueMs: 4 * 60 * 60_000,
+  readyWarmingMs: 2 * 60 * 60_000,
+  readyOverdueMs: 12 * 60 * 60_000,
+  inProgressStalledMs: 20 * 60_000,
+} as const;
+
+export function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "<1m";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 1) return "<1m";
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+function validPositiveMs(ts: number | null | undefined): number | null {
+  return typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : null;
+}
+
+/**
+ * Pure Toyota Value-Stream (Process Time vs. Wait Time) and Andon aging derivation.
+ * Keeps normal work quiet, makes waiting waste legible in one phrase, and flags
+ * silent in-progress work (Jidoka) without adding extra rows or charts.
+ */
+export function deriveCardTiming(
+  card: Pick<
+    CatchupCard,
+    "bucket" | "activityMs" | "workStartedAtMs" | "waitingSinceMs" | "checkedAtMs" | "ageText"
+  > & {
+    readonly statusLine?: string | null;
+    readonly statusTone?: CatchupCard["statusTone"];
+  },
+  nowMs: number,
+): CatchupCardTiming {
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : 0;
+  const activity = validPositiveMs(card.activityMs);
+  const workStart = validPositiveMs(card.workStartedAtMs);
+  const waitStart = validPositiveMs(card.waitingSinceMs) ?? activity;
+  const checkedAt = validPositiveMs(card.checkedAtMs);
+
+  if (card.bucket === "needs_you" || card.bucket === "ready_to_check") {
+    const waitMs = waitStart !== null && safeNow >= waitStart ? safeNow - waitStart : null;
+    const workMs =
+      workStart !== null && waitStart !== null && waitStart > workStart
+        ? waitStart - workStart
+        : null;
+
+    let agingTier: CatchupAgingTier = "fresh";
+    if (waitMs !== null) {
+      if (card.bucket === "needs_you") {
+        if (waitMs >= CATCHUP_AGING_THRESHOLDS.needsYouOverdueMs) agingTier = "overdue";
+        else if (waitMs >= CATCHUP_AGING_THRESHOLDS.needsYouWarmingMs) agingTier = "warming";
+      } else {
+        if (waitMs >= CATCHUP_AGING_THRESHOLDS.readyOverdueMs) agingTier = "overdue";
+        else if (waitMs >= CATCHUP_AGING_THRESHOLDS.readyWarmingMs) agingTier = "warming";
+      }
+    }
+
+    const waitText =
+      waitMs === null
+        ? null
+        : waitMs < 60_000
+          ? "waiting now"
+          : `waiting ${formatDurationCompact(waitMs)}`;
+    let label: string | null;
+    if (workMs !== null && workMs >= 60_000 && waitText) {
+      label = `${formatDurationCompact(workMs)} work · ${waitText}`;
+    } else if (waitText) {
+      label = waitText;
+    } else {
+      label = card.ageText && card.ageText !== "Pass" ? card.ageText : null;
+    }
+
+    const waitRatio =
+      workMs !== null && workMs > 0 && waitMs !== null && waitMs > workMs
+        ? waitMs / (workMs + waitMs)
+        : null;
+
+    return {
+      workMs,
+      waitMs,
+      activeMs: null,
+      silenceMs: null,
+      agingTier,
+      label,
+      waitRatio,
+      isStalled: false,
+    };
+  }
+
+  if (card.bucket === "in_progress") {
+    const isQueuedOnly =
+      workStart === null &&
+      (card.statusTone === "muted" || /\b(?:queued|waiting)\b/i.test(card.statusLine ?? ""));
+    const activeMs =
+      !isQueuedOnly && workStart !== null && safeNow >= workStart ? safeNow - workStart : null;
+    const silenceMs = activity !== null && safeNow >= activity ? safeNow - activity : null;
+    const isStalled =
+      !isQueuedOnly &&
+      silenceMs !== null &&
+      silenceMs >= CATCHUP_AGING_THRESHOLDS.inProgressStalledMs;
+    const agingTier: CatchupAgingTier = isStalled ? "stalled" : "quiet";
+
+    let label: string | null = null;
+    if (isQueuedOnly) {
+      if (card.ageText) {
+        const cleaned = card.ageText.replace(/\s+ago$/i, "").trim();
+        label = cleaned && cleaned !== "now" ? (cleaned.startsWith("queued") ? cleaned : `queued ${cleaned}`) : "queued";
+      } else if (silenceMs !== null) {
+        label = silenceMs < 60_000 ? "queued now" : `queued ${formatDurationCompact(silenceMs)}`;
+      }
+    } else if (isStalled && silenceMs !== null) {
+      label =
+        activeMs !== null && activeMs > silenceMs + 60_000
+          ? `running ${formatDurationCompact(activeMs)} · quiet ${formatDurationCompact(silenceMs)}`
+          : `quiet ${formatDurationCompact(silenceMs)}`;
+    } else if (activeMs !== null) {
+      label = `running ${formatDurationCompact(activeMs)}`;
+    } else if (card.ageText) {
+      const cleaned = card.ageText.replace(/\s+ago$/i, "").trim();
+      if (cleaned && cleaned !== "now") {
+        label = cleaned.startsWith("running") ? cleaned : `running ${cleaned}`;
+      } else {
+        label = cleaned || null;
+      }
+    }
+
+    return {
+      workMs: null,
+      waitMs: null,
+      activeMs,
+      silenceMs,
+      agingTier,
+      label,
+      waitRatio: null,
+      isStalled,
+    };
+  }
+
+  // `done_today` stays calm and quiet.
+  const endTs = waitStart ?? activity;
+  const workMs =
+    workStart !== null && endTs !== null && endTs > workStart ? endTs - workStart : null;
+  const waitMs =
+    validPositiveMs(card.waitingSinceMs) !== null &&
+    checkedAt !== null &&
+    checkedAt > card.waitingSinceMs!
+      ? checkedAt - card.waitingSinceMs!
+      : null;
+
+  let label: string | null = null;
+  if (workMs !== null && workMs >= 60_000 && waitMs !== null && waitMs >= 60_000) {
+    label = `done · ${formatDurationCompact(workMs)} work, waited ${formatDurationCompact(waitMs)}`;
+  } else if (workMs !== null && workMs >= 60_000) {
+    label = `done · ${formatDurationCompact(workMs)} work`;
+  } else {
+    const refTs = checkedAt ?? activity;
+    if (refTs !== null && safeNow >= refTs) {
+      const age = safeNow - refTs;
+      label = age < 60_000 ? "done now" : `done ${formatDurationCompact(age)} ago`;
+    } else {
+      label = card.ageText ?? null;
+    }
+  }
+
+  return {
+    workMs,
+    waitMs,
+    activeMs: null,
+    silenceMs: null,
+    agingTier: "quiet",
+    label,
+    waitRatio: null,
+    isStalled: false,
+  };
 }

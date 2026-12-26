@@ -8,6 +8,7 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import {
   CATCHUP_BUCKETS,
+  deriveCardTiming,
   hasBlockingBlock,
   resolveAskBlockActionTarget,
   resolveBlockActionOwnership,
@@ -15,10 +16,12 @@ import {
   sanitizeCatchupBlocks,
   sanitizeCatchupSourceContext,
   type CatchupActionCapabilities,
+  type CatchupAgingTier,
   type CatchupBlock,
   type CatchupBucket,
   type CatchupCard,
   type CatchupGroupBy,
+  type CatchupLayout,
   type CatchupSourceContext,
 } from "../shared/catchup";
 import {
@@ -180,17 +183,34 @@ function ActorChip({ card, c }: { card: CatchupCard; c: Colors }) {
 
 function SourceOfTruthBox({
   source,
-  cardPrUrl,
+  card,
+  timingLabel,
   c,
   onOpenUrl,
 }: {
   source: CatchupSourceContext;
-  cardPrUrl: string | null;
+  card: CatchupCard;
+  timingLabel: string | null;
   c: Colors;
   onOpenUrl?: (url: string) => void;
 }) {
-  const metaParts = [source.label, source.author, source.timestamp].filter(Boolean);
-  const showSourceLink = Boolean(source.url && source.url !== cardPrUrl && onOpenUrl);
+  const norm = (s: string | null | undefined) => (s ?? "").trim().toLowerCase();
+  const labelDup =
+    norm(source.label) === norm(card.statusLine) || norm(source.label) === norm(card.actor?.name);
+  const authorDup =
+    norm(source.author) === norm(card.actor?.name) ||
+    norm(source.author) === norm(card.containerLabel);
+  const tsDup =
+    !source.timestamp ||
+    source.timestamp === "Pass" ||
+    norm(source.timestamp) === norm(card.ageText) ||
+    norm(source.timestamp) === norm(timingLabel);
+  const metaParts = [
+    labelDup ? null : source.label,
+    authorDup ? null : source.author,
+    tsDup ? null : source.timestamp,
+  ].filter(Boolean);
+  const showSourceLink = Boolean(source.url && source.url !== card.prUrl && onOpenUrl);
   return (
     <View
       testID="catchup-source-of-truth"
@@ -206,27 +226,29 @@ function SourceOfTruthBox({
         backgroundColor: c.surface2,
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          marginBottom: 2,
-        }}
-      >
-        <Text
-          numberOfLines={1}
+      {metaParts.length > 0 && (
+        <View
           style={{
-            color: c.foregroundMuted,
-            fontSize: 10.5,
-            fontWeight: "700",
-            flexShrink: 1,
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginBottom: 2,
           }}
         >
-          {metaParts.join(" · ")}
-        </Text>
-      </View>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: c.foregroundMuted,
+              fontSize: 10.5,
+              fontWeight: "700",
+              flexShrink: 1,
+            }}
+          >
+            {metaParts.join(" · ")}
+          </Text>
+        </View>
+      )}
       <Text
         numberOfLines={3}
         style={{
@@ -445,8 +467,23 @@ function CatchupBlockList({
   );
 }
 
+function agingLabelColor(
+  tier: CatchupAgingTier,
+  bucket: CatchupBucket,
+  c: Colors,
+): string {
+  if (tier === "overdue") {
+    return bucket === "needs_you" ? c.statusDanger : c.statusWarning;
+  }
+  if (tier === "warming" || tier === "stalled") {
+    return passBrassText(c);
+  }
+  return c.foregroundMuted;
+}
+
 function CatchupCardView({
   card,
+  nowMs,
   compact,
   showContainer,
   catchupUnavailable,
@@ -454,6 +491,7 @@ function CatchupCardView({
   callbacks,
 }: {
   card: CatchupCard;
+  nowMs: number;
   compact: boolean;
   showContainer: boolean;
   catchupUnavailable: boolean;
@@ -461,18 +499,33 @@ function CatchupCardView({
   callbacks: CatchupBoardCallbacks;
 }) {
   const accent = toneColor(card.statusTone, c);
+  const timing = deriveCardTiming(card, nowMs);
   const borderLeftColor =
     card.bucket === "needs_you"
       ? accent
       : card.bucket === "ready_to_check"
         ? c.statusWarning
         : card.bucket === "in_progress"
-          ? c.accent
+          ? timing.isStalled
+            ? c.statusWarning
+            : c.accent
           : c.statusSuccess;
+  // Progressive Andon heat lamp: fresh waiting cards stay calm; warming/overdue/stalled
+  // or stopped lines step up visibly without adding noise to healthy items.
+  const isStopped = card.bucket === "needs_you" && card.statusTone === "danger";
   const cardBg =
-    card.bucket === "needs_you" || (card.bucket === "ready_to_check" && card.unseen)
+    isStopped ||
+    timing.agingTier === "warming" ||
+    timing.agingTier === "overdue" ||
+    timing.agingTier === "stalled"
       ? HEAT_LAMP_TINT
       : c.surface1;
+  const cardBorderColor =
+    timing.agingTier === "overdue"
+      ? card.bucket === "needs_you"
+        ? c.statusDanger
+        : c.statusWarning
+      : c.border;
 
   const isChecking = Boolean(
     callbacks.checkingKeys?.has(card.key) || callbacks.checkingKey === card.key,
@@ -511,7 +564,7 @@ function CatchupCardView({
         backgroundColor: cardBg,
         borderRadius: 10,
         borderWidth: 1,
-        borderColor: c.border,
+        borderColor: cardBorderColor,
         borderLeftWidth: 4,
         borderLeftColor,
         padding: compact ? 12 : 11,
@@ -563,15 +616,22 @@ function CatchupCardView({
             </Text>
           )}
         </View>
-        {!!card.ageText && (
+        {!!timing.label && (
           <Text
+            testID="catchup-card-timing"
             style={{
-              color: c.foregroundMuted,
+              color: agingLabelColor(timing.agingTier, card.bucket, c),
               fontSize: 11,
+              fontWeight:
+                timing.agingTier === "overdue" ||
+                timing.agingTier === "warming" ||
+                timing.agingTier === "stalled"
+                  ? "700"
+                  : "500",
               fontVariant: ["tabular-nums"],
             }}
           >
-            {card.ageText}
+            {timing.label}
           </Text>
         )}
       </View>
@@ -625,7 +685,8 @@ function CatchupCardView({
       {sourceOfTruth ? (
         <SourceOfTruthBox
           source={sourceOfTruth}
-          cardPrUrl={card.prUrl}
+          card={card}
+          timingLabel={timing.label}
           c={c}
           onOpenUrl={callbacks.onOpenUrl}
         />
@@ -787,18 +848,53 @@ function CatchupCardView({
           />
         )}
       </View>
+
+      {/* Optional 2px Process-vs-Wait hairline (rendered only when waiting exceeds work). */}
+      {timing.waitRatio !== null && (
+        <View
+          testID="catchup-timing-bar"
+          accessibilityLabel={`Work versus wait split: ${timing.label ?? "waiting exceeds work"}`}
+          style={{
+            flexDirection: "row",
+            height: 2,
+            borderRadius: 1,
+            overflow: "hidden",
+            marginTop: 8,
+            backgroundColor: c.surface2,
+          }}
+        >
+          <View
+            style={{
+              flex: Math.max(0.05, 1 - timing.waitRatio),
+              backgroundColor: c.accent,
+              opacity: 0.7,
+            }}
+          />
+          <View
+            style={{
+              flex: timing.waitRatio,
+              backgroundColor:
+                timing.agingTier === "overdue" && card.bucket === "needs_you"
+                  ? c.statusDanger
+                  : c.statusWarning,
+            }}
+          />
+        </View>
+      )}
     </View>
   );
 }
 
 function DesktopColumns({
   byBucket,
+  nowMs,
   showContainer,
   catchupUnavailable,
   c,
   callbacks,
 }: {
   byBucket: Readonly<Record<CatchupBucket, readonly CatchupCard[]>>;
+  nowMs: number;
   showContainer: boolean;
   catchupUnavailable: boolean;
   c: Colors;
@@ -862,6 +958,7 @@ function DesktopColumns({
                 <CatchupCardView
                   key={card.key}
                   card={card}
+                  nowMs={nowMs}
                   compact={false}
                   showContainer={showContainer}
                   catchupUnavailable={catchupUnavailable}
@@ -877,8 +974,120 @@ function DesktopColumns({
   );
 }
 
+function ListSections({
+  byBucket,
+  nowMs,
+  showContainer,
+  catchupUnavailable,
+  c,
+  callbacks,
+}: {
+  byBucket: Readonly<Record<CatchupBucket, readonly CatchupCard[]>>;
+  nowMs: number;
+  showContainer: boolean;
+  catchupUnavailable: boolean;
+  c: Colors;
+  callbacks: CatchupBoardCallbacks;
+}) {
+  const [showDone, setShowDone] = useState(false);
+  const activeBuckets = (["needs_you", "ready_to_check", "in_progress"] as const).filter(
+    (bucket) => byBucket[bucket].length > 0,
+  );
+  const doneItems = byBucket.done_today;
+
+  return (
+    <View testID="catchup-list-sections">
+      {activeBuckets.map((bucket) => {
+        const items = byBucket[bucket];
+        const meta = BUCKET_META[bucket];
+        const tone = toneColor(meta.tone, c);
+        return (
+          <View key={bucket} style={{ marginBottom: 14 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginBottom: 6,
+              }}
+            >
+              <Text
+                accessibilityRole="header"
+                style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "800", letterSpacing: 0.7 }}
+              >
+                <Text style={{ color: tone }}>● </Text>
+                {meta.label.toUpperCase()}
+              </Text>
+              <Text style={{ color: tone, fontSize: 12, fontWeight: "800", fontVariant: ["tabular-nums"] }}>
+                {items.length}
+              </Text>
+            </View>
+            {items.map((card) => (
+              <CatchupCardView
+                key={card.key}
+                card={card}
+                nowMs={nowMs}
+                compact
+                showContainer={showContainer}
+                catchupUnavailable={catchupUnavailable}
+                c={c}
+                callbacks={callbacks}
+              />
+            ))}
+          </View>
+        );
+      })}
+      {doneItems.length > 0 && (
+        <View style={{ marginBottom: 8 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showDone }}
+            accessibilityLabel={`${showDone ? "Hide" : "Show"} ${doneItems.length} done today`}
+            onPress={() => setShowDone((prev) => !prev)}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: c.border,
+              backgroundColor: c.surface1,
+              marginBottom: showDone ? 8 : 0,
+              opacity: pressed ? 0.72 : 1,
+            })}
+          >
+            <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700" }}>
+              {showDone ? "▾" : "▸"} Done today ({doneItems.length})
+            </Text>
+            <Text style={{ color: c.statusSuccess, fontSize: 11.5, fontWeight: "600" }}>
+              {showDone ? "Hide" : "Show"}
+            </Text>
+          </Pressable>
+          {showDone &&
+            doneItems.map((card) => (
+              <CatchupCardView
+                key={card.key}
+                card={card}
+                nowMs={nowMs}
+                compact
+                showContainer={showContainer}
+                catchupUnavailable={catchupUnavailable}
+                c={c}
+                callbacks={callbacks}
+              />
+            ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
 function LaneBlock({
   lane,
+  nowMs,
+  layout,
   compact,
   phoneFilter,
   catchupUnavailable,
@@ -886,6 +1095,8 @@ function LaneBlock({
   callbacks,
 }: {
   lane: CatchupLane;
+  nowMs: number;
+  layout: CatchupLayout;
   compact: boolean;
   phoneFilter: PhoneFilter;
   catchupUnavailable: boolean;
@@ -1001,6 +1212,7 @@ function LaneBlock({
                       <CatchupCardView
                         key={card.key}
                         card={card}
+                        nowMs={nowMs}
                         compact
                         showContainer={showContainerOnCard}
                         catchupUnavailable={catchupUnavailable}
@@ -1017,6 +1229,7 @@ function LaneBlock({
               <CatchupCardView
                 key={card.key}
                 card={card}
+                nowMs={nowMs}
                 compact
                 showContainer={showContainerOnCard}
                 catchupUnavailable={catchupUnavailable}
@@ -1025,9 +1238,19 @@ function LaneBlock({
               />
             ))
           )
+        ) : layout === "list" ? (
+          <ListSections
+            byBucket={lane.byBucket}
+            nowMs={nowMs}
+            showContainer={showContainerOnCard}
+            catchupUnavailable={catchupUnavailable}
+            c={c}
+            callbacks={callbacks}
+          />
         ) : (
           <DesktopColumns
             byBucket={lane.byBucket}
+            nowMs={nowMs}
             showContainer={showContainerOnCard}
             catchupUnavailable={catchupUnavailable}
             c={c}
@@ -1041,6 +1264,8 @@ function LaneBlock({
 export function CatchupBoard({
   model,
   compact,
+  layout = "board",
+  onLayoutChange,
   loading,
   errorText,
   catchupErrorText,
@@ -1052,6 +1277,8 @@ export function CatchupBoard({
 }: {
   model: CatchupBoardModel;
   compact: boolean;
+  layout?: CatchupLayout;
+  onLayoutChange?: (next: CatchupLayout) => void;
   loading?: boolean;
   errorText?: string | null;
   catchupErrorText?: string | null;
@@ -1064,7 +1291,7 @@ export function CatchupBoard({
   const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>("catchup");
   const [userGroupBy, setUserGroupBy] = useState<CatchupGroupBy | null>(null);
 
-  const defaultGroupBy: CatchupGroupBy = compact ? "priority" : "container";
+  const defaultGroupBy: CatchupGroupBy = compact || layout === "list" ? "priority" : "container";
   const effectiveGroupBy: CatchupGroupBy =
     userGroupBy === null
       ? defaultGroupBy
@@ -1102,9 +1329,17 @@ export function CatchupBoard({
       : model.counts[phoneFilter]
     : model.cards.length;
 
+  const showMobilePulse =
+    compact &&
+    ((model.oldestWaiting !== null && model.oldestWaiting.agingTier !== "fresh") ||
+      model.stalledActiveCount > 0);
+  const oldestColor = model.oldestWaiting
+    ? agingLabelColor(model.oldestWaiting.agingTier, model.oldestWaiting.bucket, c)
+    : c.foregroundMuted;
+
   return (
     <View testID="catchup-board">
-      {/* Control strip: mobile bucket pills + swim-lane grouping toggle */}
+      {/* Control strip: mobile bucket pills or desktop Andon pulse + grouping & Board|List toggle */}
       <View
         style={{
           flexDirection: "row",
@@ -1115,74 +1350,148 @@ export function CatchupBoard({
         }}
       >
         {compact ? (
-          <View
-            accessibilityRole="tablist"
-            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}
-          >
-            {phonePills.map((pill) => {
-              const selected = phoneFilter === pill.id;
-              const pillTone = pill.count > 0 ? toneColor(pill.tone, c) : c.foregroundMuted;
-              return (
-                <Pressable
-                  key={pill.id}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected }}
-                  accessibilityLabel={`${pill.label}, ${pill.count}`}
-                  onPress={() => setPhoneFilter(pill.id)}
-                  style={({ pressed }) => ({
-                    minHeight: 44,
-                    justifyContent: "center",
-                    paddingHorizontal: 11,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: selected ? c.accent : c.border,
-                    backgroundColor: selected ? c.surface2 : c.surface1,
-                    marginRight: 6,
-                    marginBottom: 6,
-                    opacity: pressed ? 0.72 : 1,
-                  })}
-                >
-                  <Text
-                    accessible={false}
-                    style={{
-                      color: selected ? c.foreground : c.foregroundMuted,
-                      fontSize: 12.5,
-                      fontWeight: selected ? "700" : "600",
-                      fontVariant: ["tabular-nums"],
-                    }}
+          <View style={{ flexShrink: 1 }}>
+            <View
+              accessibilityRole="tablist"
+              style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}
+            >
+              {phonePills.map((pill) => {
+                const selected = phoneFilter === pill.id;
+                const pillTone = pill.count > 0 ? toneColor(pill.tone, c) : c.foregroundMuted;
+                return (
+                  <Pressable
+                    key={pill.id}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`${pill.label}, ${pill.count}`}
+                    onPress={() => setPhoneFilter(pill.id)}
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      justifyContent: "center",
+                      paddingHorizontal: 11,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: selected ? c.accent : c.border,
+                      backgroundColor: selected ? c.surface2 : c.surface1,
+                      marginRight: 6,
+                      marginBottom: 6,
+                      opacity: pressed ? 0.72 : 1,
+                    })}
                   >
-                    {pill.label}{" "}
-                    <Text style={{ color: selected ? pillTone : c.foregroundMuted }}>
-                      {pill.count}
+                    <Text
+                      accessible={false}
+                      style={{
+                        color: selected ? c.foreground : c.foregroundMuted,
+                        fontSize: 12.5,
+                        fontWeight: selected ? "700" : "600",
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {pill.label}{" "}
+                      <Text style={{ color: selected ? pillTone : c.foregroundMuted }}>
+                        {pill.count}
+                      </Text>
                     </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {showMobilePulse && (
+              <Text
+                testID="catchup-mobile-pulse"
+                style={{
+                  color: c.foregroundMuted,
+                  fontSize: 11.5,
+                  marginBottom: 4,
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {model.oldestWaiting && model.oldestWaiting.agingTier !== "fresh" && (
+                  <Text style={{ color: oldestColor, fontWeight: "700" }}>
+                    Oldest waiting: {model.oldestWaiting.label}
                   </Text>
-                </Pressable>
-              );
-            })}
+                )}
+                {model.oldestWaiting &&
+                  model.oldestWaiting.agingTier !== "fresh" &&
+                  model.stalledActiveCount > 0 &&
+                  " · "}
+                {model.stalledActiveCount > 0 && (
+                  <Text style={{ color: passBrassText(c), fontWeight: "700" }}>
+                    {model.stalledActiveCount} stalled active
+                  </Text>
+                )}
+              </Text>
+            )}
           </View>
         ) : (
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
-            <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700", marginRight: 10, fontVariant: ["tabular-nums"] }}>
-              <Text style={{ color: model.counts.needs_you > 0 ? c.statusDanger : c.foregroundMuted }}>
-                {model.counts.needs_you} needs you
-              </Text>
-              {" · "}
-              <Text style={{ color: model.counts.ready_to_check > 0 ? c.statusWarning : c.foregroundMuted }}>
-                {model.counts.ready_to_check} ready to check
-              </Text>
-              {" · "}
-              <Text style={{ color: model.counts.in_progress > 0 ? c.accent : c.foregroundMuted }}>
-                {model.counts.in_progress} active
-              </Text>
-              {" · "}
-              <Text style={{ color: model.counts.done_today > 0 ? c.statusSuccess : c.foregroundMuted }}>
-                {model.counts.done_today} done today
-              </Text>
+            <Text
+              testID="catchup-andon-pulse"
+              style={{
+                color: c.foregroundMuted,
+                fontSize: 12,
+                fontWeight: "600",
+                marginRight: 10,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {model.waitingCount > 0 ? (
+                <>
+                  <Text
+                    style={{
+                      color: model.counts.needs_you > 0 ? c.statusDanger : c.statusWarning,
+                      fontWeight: "700",
+                    }}
+                  >
+                    Pass: {model.waitingCount} waiting
+                  </Text>
+                  {model.oldestWaiting && (
+                    <>
+                      {" · "}
+                      <Text
+                        style={{
+                          color: oldestColor,
+                          fontWeight: model.oldestWaiting.agingTier === "fresh" ? "600" : "700",
+                        }}
+                      >
+                        oldest {model.oldestWaiting.label}
+                      </Text>
+                    </>
+                  )}
+                  {model.counts.in_progress > 0 && ` · ${model.counts.in_progress} moving`}
+                  {model.stalledActiveCount > 0 && (
+                    <>
+                      {" · "}
+                      <Text style={{ color: passBrassText(c), fontWeight: "700" }}>
+                        {model.stalledActiveCount} quiet
+                      </Text>
+                    </>
+                  )}
+                </>
+              ) : loading ? (
+                <Text style={{ color: c.foregroundMuted, fontWeight: "600" }}>Loading…</Text>
+              ) : errorText ? (
+                <Text style={{ color: c.statusDanger, fontWeight: "700" }}>! Server unreachable</Text>
+              ) : (
+                <>
+                  <Text style={{ color: c.statusSuccess, fontWeight: "700" }}>✓ Pass clear</Text>
+                  {model.counts.in_progress > 0 && ` · ${model.counts.in_progress} moving`}
+                  {model.stalledActiveCount > 0 && (
+                    <>
+                      {" · "}
+                      <Text style={{ color: passBrassText(c), fontWeight: "700" }}>
+                        {model.stalledActiveCount} quiet
+                      </Text>
+                    </>
+                  )}
+                  {model.counts.done_today > 0 && ` · ${model.counts.done_today} done today`}
+                </>
+              )}
             </Text>
           </View>
         )}
 
-        {/* Group-by swim lane toggle */}
+        {/* Group-by swim lane + optional Board | List toggle */}
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
           {groupChoices.map((choice) => {
             const selected = effectiveGroupBy === choice.id;
@@ -1219,6 +1528,52 @@ export function CatchupBoard({
               </Pressable>
             );
           })}
+          {onLayoutChange && !compact && (
+            <View style={{ flexDirection: "row", alignItems: "center", marginLeft: 4 }}>
+              {(
+                [
+                  ["board", "Board"],
+                  ["list", "List"],
+                ] as const
+              ).map(([mode, label]) => {
+                const selected = layout === mode;
+                return (
+                  <Pressable
+                    key={mode}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`${label} layout`}
+                    onPress={() => onLayoutChange(mode)}
+                    style={({ pressed }) => ({
+                      minHeight: 44,
+                      minWidth: 44,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: selected ? c.accent : c.border,
+                      backgroundColor: selected ? c.surface2 : "transparent",
+                      marginRight: 6,
+                      marginBottom: 4,
+                      opacity: pressed ? 0.72 : 1,
+                    })}
+                  >
+                    <Text
+                      accessible={false}
+                      style={{
+                        color: selected ? c.foreground : c.foregroundMuted,
+                        fontSize: 12,
+                        fontWeight: selected ? "700" : "500",
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
         </View>
       </View>
 
@@ -1366,6 +1721,8 @@ export function CatchupBoard({
           <LaneBlock
             key={lane.key}
             lane={lane}
+            nowMs={model.nowMs}
+            layout={layout}
             compact={compact}
             phoneFilter={phoneFilter}
             catchupUnavailable={catchupUnavailable}
