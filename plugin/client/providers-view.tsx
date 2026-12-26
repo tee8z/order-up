@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   useAgents,
@@ -22,8 +22,8 @@ import {
 import { decodeAgents, encodeAgentGroup } from "./andon-view";
 import { rank, working } from "./board-view";
 import { ChitDivider, HEAT_LAMP_TINT, passBrassText } from "./pass-ui";
+import { AutomationSchedulePanel } from "./self-correction-panel";
 import {
-  cleanActiveSessionTitle,
   formatProviderModel,
   independenceLabel,
   interactiveProviderStatus,
@@ -503,21 +503,21 @@ export function ProvidersView({
     return map;
   }, [liveActiveAgents]);
 
+  let providersBody: ReactNode;
   if (providersQuery.isLoading && !data) {
-    return (
-      <Text style={{ color: c.foregroundMuted, fontSize: 14 }}>
+    providersBody = (
+      <Text style={{ color: c.foregroundMuted, fontSize: 14, marginBottom: 16 }}>
         Loading providers & routing assignments…
       </Text>
     );
-  }
-
-  if (!data || !data.reachable || !prefs) {
-    return (
+  } else if (!data || !data.reachable || !prefs) {
+    providersBody = (
       <View
         style={{
           backgroundColor: c.surface1,
           borderRadius: 10,
           padding: 14,
+          marginBottom: 16,
           borderWidth: 1,
           borderColor: c.statusWarning,
           borderLeftWidth: 4,
@@ -539,49 +539,48 @@ export function ProvidersView({
         />
       </View>
     );
-  }
+  } else {
+    const readOnly = data.read_only !== false || data.health?.controller_live !== true;
+    const disabledSet = new Set(prefs.disabled);
+    const enrolledSet = new Set(prefs.enrolled ?? prefs.order);
+    const catalogSet = new Set(prefs.catalog_providers ?? []);
+    const hostInteractiveProviders: BuilderProviderEntry[] = (prefs.builder_providers ?? []).filter(
+      (entry) => !entry.isolated,
+    );
+    const readyHostCount = hostInteractiveProviders.filter((e) => e.available).length;
+    const nowUnix = Date.now() / 1000;
 
-  const readOnly = data.read_only !== false || data.health?.controller_live !== true;
-  const disabledSet = new Set(prefs.disabled);
-  const enrolledSet = new Set(prefs.enrolled ?? prefs.order);
-  const catalogSet = new Set(prefs.catalog_providers ?? []);
-  const hostInteractiveProviders: BuilderProviderEntry[] = (prefs.builder_providers ?? []).filter(
-    (entry) => !entry.isolated,
-  );
-  const readyHostCount = hostInteractiveProviders.filter((e) => e.available).length;
-  const nowUnix = Date.now() / 1000;
+    const advisorPolicyNote = prefs.advisor_policy
+      ? prefs.advisor_policy.enabled
+        ? `max ${prefs.advisor_policy.max_calls} calls${prefs.advisor_policy.checkpoints.length ? ` · ${prefs.advisor_policy.checkpoints.join(", ")}` : ""}`
+        : "Disabled in policy"
+      : null;
+    const reconPolicyNote = prefs.recon_policy
+      ? prefs.recon_policy.enabled
+        ? "Recon active before planning"
+        : "Disabled in policy"
+      : null;
 
-  const advisorPolicyNote = prefs.advisor_policy
-    ? prefs.advisor_policy.enabled
-      ? `max ${prefs.advisor_policy.max_calls} calls${prefs.advisor_policy.checkpoints.length ? ` · ${prefs.advisor_policy.checkpoints.join(", ")}` : ""}`
-      : "Disabled in policy"
-    : null;
-  const reconPolicyNote = prefs.recon_policy
-    ? prefs.recon_policy.enabled
-      ? "Recon active before planning"
-      : "Disabled in policy"
-    : null;
+    const sendOp = (
+      operation:
+        | "enable"
+        | "disable"
+        | "prefer"
+        | "coder"
+        | "reviewer"
+        | "advisor"
+        | "recon"
+        | "model"
+        | "review_model",
+      provider: string | null,
+      model?: string | null,
+    ) => {
+      setNotice("");
+      mutateAgent.mutate({ operation, provider, model, revision: prefs.revision });
+    };
 
-  const sendOp = (
-    operation:
-      | "enable"
-      | "disable"
-      | "prefer"
-      | "coder"
-      | "reviewer"
-      | "advisor"
-      | "recon"
-      | "model"
-      | "review_model",
-    provider: string | null,
-    model?: string | null,
-  ) => {
-    setNotice("");
-    mutateAgent.mutate({ operation, provider, model, revision: prefs.revision });
-  };
-
-  return (
-    <View>
+    providersBody = (
+      <View>
       {/* Toolbar */}
       <View
         style={{
@@ -1133,8 +1132,8 @@ export function ProvidersView({
         Adding another provider or account later? Configure and sign it in on the builder host (order-up-cook-login or Paseo Settings → Providers), then tap Refresh to enroll and route it here.
       </Text>
 
-      {/* 03 Builder Paseo Host Providers & Active Work */}
-      {(hostInteractiveProviders.length > 0 || liveActiveAgents.length > 0) && (
+      {/* 03 Builder Paseo Host Providers (Setup only; live sessions belong on Now/Builder) */}
+      {hostInteractiveProviders.length > 0 && (
         <View style={{ marginTop: 8 }}>
           <View
             style={{
@@ -1154,14 +1153,10 @@ export function ProvidersView({
                 letterSpacing: 0.8,
               }}
             >
-              03 · <Text style={{ color: passBrassText(c) }}>BUILDER PASEO</Text> · HOST PROVIDERS &
-              SESSIONS
+              03 · <Text style={{ color: passBrassText(c) }}>BUILDER PASEO</Text> · HOST PROVIDERS
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
-              {liveActiveAgents.length} active
-              {hostInteractiveProviders.length > 0
-                ? ` · ${readyHostCount}/${hostInteractiveProviders.length} ready`
-                : ""}
+              {readyHostCount}/{hostInteractiveProviders.length} ready
             </Text>
           </View>
 
@@ -1175,19 +1170,18 @@ export function ProvidersView({
               borderColor: c.border,
             }}
           >
-            {hostInteractiveProviders.length > 0 && (
-              <View style={{ marginBottom: liveActiveAgents.length > 0 ? 10 : 0 }}>
-                <Text
-                  style={{
-                    color: c.foregroundMuted,
-                    fontSize: 10.5,
-                    fontWeight: "700",
-                    letterSpacing: 0.6,
-                    marginBottom: 6,
-                  }}
-                >
-                  INTERACTIVE PASEO PROVIDERS ON THIS HOST
-                </Text>
+            <View>
+              <Text
+                style={{
+                  color: c.foregroundMuted,
+                  fontSize: 10.5,
+                  fontWeight: "700",
+                  letterSpacing: 0.6,
+                  marginBottom: 6,
+                }}
+              >
+                INTERACTIVE PASEO PROVIDERS ON THIS HOST
+              </Text>
                 {hostInteractiveProviders.map((entry, idx) => {
                   const name = normalizedProviderDisplayName(entry.provider, entry.label);
                   const fam = providerFamilyLabel(
@@ -1265,100 +1259,25 @@ export function ProvidersView({
                     </View>
                   );
                 })}
-              </View>
-            )}
-
-            {liveActiveAgents.length > 0 && (
-              <View>
-                {hostInteractiveProviders.length > 0 && <ChitDivider marginVertical={8} />}
-                <Text
-                  style={{
-                    color: c.foregroundMuted,
-                    fontSize: 10.5,
-                    fontWeight: "700",
-                    letterSpacing: 0.6,
-                    marginBottom: 6,
-                  }}
-                >
-                  ACTIVE WORK RIGHT NOW ({liveActiveAgents.length})
-                </Text>
-                {liveActiveAgents.map((liveAgent, idx) => {
-                  const provModel = formatProviderModel(liveAgent.provider, liveAgent.model);
-                  const title = cleanActiveSessionTitle(
-                    liveAgent.orderUpTitle,
-                    liveAgent.title,
-                    liveAgent.issueRef,
-                    liveAgent.id,
-                  );
-                  const canOpen = Boolean(openAgent);
-                  const statusTone =
-                    liveAgent.status === "error"
-                      ? c.statusDanger
-                      : liveAgent.requiresAttention
-                        ? c.statusWarning
-                        : c.accent;
-                  return (
-                    <Pressable
-                      key={liveAgent.id}
-                      accessibilityRole={canOpen ? "button" : undefined}
-                      disabled={!canOpen}
-                      onPress={() => openAgent?.(liveAgent.id)}
-                      style={({ pressed }) => ({
-                        minHeight: 44,
-                        borderTopWidth: idx === 0 ? 0 : 1,
-                        borderTopColor: c.border,
-                        paddingVertical: 8,
-                        flexDirection: "row",
-                        flexWrap: "wrap",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        opacity: canOpen && pressed ? 0.72 : 1,
-                      })}
-                    >
-                      <View style={{ flex: 1, minWidth: compact ? 0 : 180, marginRight: 8 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center" }}>
-                          <Text
-                            style={{
-                              color: statusTone,
-                              fontSize: 11,
-                              fontWeight: "800",
-                              marginRight: 6,
-                            }}
-                          >
-                            {liveAgent.status === "error"
-                              ? "■"
-                              : liveAgent.requiresAttention
-                                ? "!"
-                                : "▶"}
-                          </Text>
-                          <Text
-                            numberOfLines={1}
-                            style={{ color: c.foreground, fontSize: 13, fontWeight: "600", flex: 1 }}
-                          >
-                            {liveAgent.projectLabel ? `${liveAgent.projectLabel} · ` : ""}
-                            {title}
-                          </Text>
-                        </View>
-                        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
-                          {[liveAgent.issueRef, liveAgent.status].filter(Boolean).join(" · ")}
-                        </Text>
-                      </View>
-                      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-                        {provModel && <StatusPill label={provModel} color={c.accent} c={c} />}
-                        {canOpen && (
-                          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
-                            Chat ↗
-                          </Text>
-                        )}
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            )}
+            </View>
           </View>
         </View>
       )}
+      </View>
+    );
+  }
+
+  return (
+    <View>
+      {providersBody}
+      {/* Stable sibling slot so AutomationSchedulePanel never unmounts across provider failure/recovery */}
+      <AutomationSchedulePanel
+        key="automation-schedule"
+        hostId={hostId}
+        compact={compact}
+        sectionNum={data && data.reachable && prefs ? "04" : "02"}
+        c={c}
+      />
     </View>
   );
 }

@@ -298,7 +298,7 @@ export function SelfCorrectionPanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
         >
-          07 · <Text style={{ color: passBrassText(c) }}>SELF-CORRECTION</Text> · LESSONS, REPEAT
+          06 · <Text style={{ color: passBrassText(c) }}>SELF-CORRECTION</Text> · LESSONS, REPEAT
           VIOLATIONS & ADVISOR
         </Text>
         {openEvals && (
@@ -755,10 +755,12 @@ export function SelfCorrectionPanel({
 export function AutomationSchedulePanel({
   hostId,
   compact,
+  sectionNum = "04",
   c,
 }: {
   hostId: string;
   compact: boolean;
+  sectionNum?: string;
   c: Colors;
 }) {
   const askSchedule = useRpc(orderUpSchedule);
@@ -848,7 +850,7 @@ export function AutomationSchedulePanel({
           accessibilityRole="header"
           style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
         >
-          08 · <Text style={{ color: passBrassText(c) }}>AUTOMATION</Text> · SCHEDULE & BUILDER WATCHER
+          {sectionNum} · <Text style={{ color: passBrassText(c) }}>AUTOMATION</Text> · SCHEDULE & BUILDER WATCHER
         </Text>
         {data && (
           <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>

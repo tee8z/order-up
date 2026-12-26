@@ -422,6 +422,7 @@ export function EvalsView({
   const cache = useQueryClient();
 
   const [days, setDays] = useState<number>(14);
+  const [showCatalog, setShowCatalog] = useState(false);
   const [kindFilter, setKindFilter] = useState<"all" | EvalKind>("all");
   const [showReviewerCases, setShowReviewerCases] = useState(false);
   const [expandedSuite, setExpandedSuite] = useState<Record<string, boolean>>({});
@@ -1173,7 +1174,7 @@ export function EvalsView({
         )}
       </View>
 
-      {/* 02 Self-explaining Eval Catalog ("What are these evals?") */}
+      {/* 02 Self-explaining Eval Catalog (collapsed by default so Scorecard flows into History) */}
       <View
         style={{
           backgroundColor: c.surface0,
@@ -1184,19 +1185,40 @@ export function EvalsView({
           marginBottom: 16,
         }}
       >
-        <Text
-          accessibilityRole="header"
-          style={{
-            color: c.foregroundMuted,
-            fontSize: 11,
-            fontWeight: "700",
-            letterSpacing: 0.8,
-            marginBottom: 8,
-          }}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: showCatalog }}
+          accessibilityLabel={`${showCatalog ? "Hide" : "Show"} eval catalog`}
+          onPress={() => setShowCatalog((prev) => !prev)}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            flexDirection: "row",
+            flexWrap: "wrap",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: showCatalog ? 8 : 0,
+            opacity: pressed ? 0.72 : 1,
+          })}
         >
-          02 · <Text style={{ color: brassText }}>CATALOG</Text> · WHAT THESE EVALS TEST
-        </Text>
+          <Text
+            accessibilityRole="header"
+            style={{
+              color: c.foregroundMuted,
+              fontSize: 11,
+              fontWeight: "700",
+              letterSpacing: 0.8,
+            }}
+          >
+            {showCatalog ? "▾" : "▸"} 02 · <Text style={{ color: brassText }}>CATALOG</Text> · WHAT
+            THESE EVALS TEST
+          </Text>
+          <Text style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
+            {showCatalog ? "Hide catalog" : "Show catalog"}
+          </Text>
+        </Pressable>
 
+        {showCatalog && (
+          <>
         {/* Sous Chef Eval Suite */}
         {reviewerCatalog && (
           <View
@@ -1530,6 +1552,8 @@ export function EvalsView({
               </View>
             );
           })
+        )}
+          </>
         )}
       </View>
 

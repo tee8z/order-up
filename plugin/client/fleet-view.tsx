@@ -130,7 +130,7 @@ export function FleetView(props: FleetProps) {
 
 function FleetHost(props: FleetProps) {
   const { c } = props;
-  const [tab, setTab] = useState<"Today" | "Delivery">("Today");
+  const [tab, setTab] = useState<"Today" | "Analytics" | "Delivery">("Today");
   const [day, setDay] = useState(() => fleetDay());
   useEffect(() => {
     // A quiet fleet may send no new snapshot overnight.
@@ -140,8 +140,8 @@ function FleetHost(props: FleetProps) {
 
   return (
     <View>
-      <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 6, marginBottom: 12 }}>
-        {(["Today", "Delivery"] as const).map(name => (
+      <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+        {(["Today", "Analytics", "Delivery"] as const).map(name => (
           <Pressable key={name} accessibilityRole="tab" accessibilityState={{ selected: tab === name }}
             onPress={() => setTab(name)} style={({ pressed }) => ({
               minHeight: 44, justifyContent: "center", paddingHorizontal: 16, borderRadius: 8,
@@ -155,7 +155,55 @@ function FleetHost(props: FleetProps) {
           </Pressable>
         ))}
       </View>
-      {tab === "Today" ? <TodayView {...props} day={day} /> : <FleetDeliveryView {...props} day={day} />}
+      {tab === "Today" ? (
+        <TodayView {...props} day={day} />
+      ) : tab === "Analytics" ? (
+        <FleetAnalyticsTab {...props} day={day} />
+      ) : (
+        <FleetDeliveryView {...props} day={day} />
+      )}
+    </View>
+  );
+}
+
+function FleetAnalyticsTab({ hostId, compact, c, day }: FleetProps & { day: FleetDay }) {
+  const live = useFleetLive(hostId);
+  const snap = live.data;
+  const coverage = snap ? fleetCoverage(snap, day) : "offline";
+  const available = coverage !== "offline";
+  if (live.isLoading && !snap) {
+    return <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Loading fleet analytics…</Text>;
+  }
+  if (!available || !snap) {
+    return (
+      <View style={{ backgroundColor: c.surface1, borderRadius: 10, padding: 13, borderWidth: 1, borderColor: c.border }}>
+        <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5 }}>
+          Fleet analytics unavailable while fleet snapshot is offline.
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <View>
+      {coverage === "partial" && (
+        <View
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 10,
+            padding: 11,
+            marginBottom: 12,
+            borderWidth: 1,
+            borderColor: c.statusWarning,
+            borderLeftWidth: 4,
+            borderLeftColor: c.statusWarning,
+          }}
+        >
+          <Text accessibilityRole="alert" style={{ color: c.statusWarning, fontSize: 12.5, fontWeight: "600" }}>
+            Partial data · Some fleet hosts are unavailable or lagging; analytics totals may be incomplete.
+          </Text>
+        </View>
+      )}
+      <FleetAnalytics hostId={hostId} compact={compact} c={c} snap={snap} />
     </View>
   );
 }
@@ -302,8 +350,6 @@ function TodayView({ hostId, compact, openUrl, c, day }: FleetProps & { day: Fle
           </View>
         </View>
       )}
-
-      {available && snap && <FleetAnalytics hostId={hostId} compact={compact} c={c} snap={snap} />}
     </View>
   );
 }
@@ -611,6 +657,7 @@ function FleetAnalytics({ hostId, compact, c, snap }: Omit<FleetProps, "openUrl"
             <VerifiedAutonomyPanel
               report={analytics.data.autonomy}
               headingPrefix="FLEET AUTONOMY"
+              scopeLabel="FLEET EVAL"
               c={c}
             />
 
