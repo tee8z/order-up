@@ -8,12 +8,15 @@ import test from "node:test";
 register("./ts-resolve.mjs", import.meta.url);
 
 const {
+  CATCHUP_AGING_THRESHOLDS,
   MAX_BLOCKS_PER_CARD,
   MAX_SHOW_ROWS_PER_BLOCK,
   blockWatermarkSegment,
   cleanReceiptText,
+  deriveCardTiming,
   extractActorMetadata,
   extractChannelLabelMetadata,
+  formatDurationCompact,
   hasBlockingBlock,
   resolveAskBlockActionTarget,
   resolveBlockActionOwnership,
@@ -44,8 +47,10 @@ const {
 } = await import("../client/andon-view.ts");
 const {
   buildCatchupBoard,
+  filterCatchupBoardModel,
   groupCatchupCards,
   selectReceiptBackfillAgentIds,
+  summarizeCatchupProjects,
 } = await import("../client/catchup-view.ts");
 const {
   createCatchupStore,
@@ -1800,4 +1805,395 @@ test("OUOSS-48: store enforces non-empty error fallback, snapshot identity, and 
   assert.equal(mutationErrors.length, 0);
   assert.equal(listenerCalls, callsBeforeDispose);
   unsub();
+});
+
+test("OUOSS-53: deriveCardTiming computes Process-vs-Wait labels, aging tiers, Jidoka stall, and waitRatio", () => {
+  assert.equal(formatDurationCompact(30_000), "<1m");
+  assert.equal(formatDurationCompact(38 * 60_000), "38m");
+  assert.equal(formatDurationCompact(6 * 3_600_000), "6h");
+  assert.equal(formatDurationCompact(48 * 3_600_000), "2d");
+
+  // Waiting card where work finished in 38m and sat waiting 2d -> overdue + hairline waitRatio.
+  const twoDaysAgo = NOW - 48 * 3_600_000;
+  const overdueReady = deriveCardTiming(
+    {
+      bucket: "ready_to_check",
+      activityMs: twoDaysAgo,
+      workStartedAtMs: twoDaysAgo - 38 * 60_000,
+      waitingSinceMs: twoDaysAgo,
+      checkedAtMs: null,
+      ageText: "2d ago",
+    },
+    NOW,
+  );
+  assert.equal(overdueReady.agingTier, "overdue");
+  assert.equal(overdueReady.label, "38m work · waiting 2d");
+  assert.ok(overdueReady.waitRatio !== null && overdueReady.waitRatio > 0.98);
+
+  // Fresh needs_you (<30m) stays fresh; warming (30m..4h) escalates; overdue (>=4h) escalates.
+  const freshNeeds = deriveCardTiming(
+    {
+      bucket: "needs_you",
+      activityMs: NOW - 10 * 60_000,
+      workStartedAtMs: NOW - 50 * 60_000,
+      waitingSinceMs: NOW - 10 * 60_000,
+      checkedAtMs: null,
+      ageText: "10m ago",
+    },
+    NOW,
+  );
+  assert.equal(freshNeeds.agingTier, "fresh");
+  assert.equal(freshNeeds.label, "40m work · waiting 10m");
+  assert.equal(freshNeeds.waitRatio, null, "waitRatio omitted when workMs >= waitMs");
+
+  const warmingNeeds = deriveCardTiming(
+    {
+      bucket: "needs_you",
+      activityMs: NOW - CATCHUP_AGING_THRESHOLDS.needsYouWarmingMs,
+      workStartedAtMs: null,
+      waitingSinceMs: NOW - CATCHUP_AGING_THRESHOLDS.needsYouWarmingMs,
+      checkedAtMs: null,
+      ageText: "30m ago",
+    },
+    NOW,
+  );
+  assert.equal(warmingNeeds.agingTier, "warming");
+  assert.equal(warmingNeeds.label, "waiting 30m");
+  assert.equal(warmingNeeds.waitRatio, null);
+
+  // Pass card with missing timestamps never falls back to literal "Pass".
+  const untimedPass = deriveCardTiming(
+    {
+      bucket: "ready_to_check",
+      activityMs: 0,
+      workStartedAtMs: null,
+      waitingSinceMs: null,
+      checkedAtMs: null,
+      ageText: "Pass",
+    },
+    NOW,
+  );
+  assert.equal(untimedPass.label, null);
+  assert.equal(untimedPass.agingTier, "fresh");
+
+  // Active card: quiet while moving, Jidoka stalled after >=20m silence.
+  const moving = deriveCardTiming(
+    {
+      bucket: "in_progress",
+      activityMs: NOW - 5 * 60_000,
+      workStartedAtMs: NOW - 22 * 60_000,
+      waitingSinceMs: null,
+      checkedAtMs: null,
+      ageText: "22m",
+    },
+    NOW,
+  );
+  assert.equal(moving.agingTier, "quiet");
+  assert.equal(moving.isStalled, false);
+  assert.equal(moving.label, "running 22m");
+
+  const stalled = deriveCardTiming(
+    {
+      bucket: "in_progress",
+      activityMs: NOW - 25 * 60_000,
+      workStartedAtMs: NOW - 70 * 60_000,
+      waitingSinceMs: null,
+      checkedAtMs: null,
+      ageText: "70m",
+    },
+    NOW,
+  );
+  assert.equal(stalled.agingTier, "stalled");
+  assert.equal(stalled.isStalled, true);
+  assert.equal(stalled.label, "running 1h · quiet 25m");
+
+  // Done card stays quiet and formats work + wait when available.
+  const done = deriveCardTiming(
+    {
+      bucket: "done_today",
+      activityMs: NOW - 30 * 60_000,
+      workStartedAtMs: NOW - 68 * 60_000,
+      waitingSinceMs: NOW - 30 * 60_000,
+      checkedAtMs: NOW - 16 * 60_000,
+      ageText: "30m ago",
+    },
+    NOW,
+  );
+  assert.equal(done.agingTier, "quiet");
+  assert.equal(done.label, "done · 38m work, waited 14m");
+});
+
+test("OUOSS-53: FIFO ordering at the Pass, unified project filter counts, and no duplicate needs_you evidence show block", () => {
+  const projects = [
+    { id: "p1", displayName: "order-up", rootPath: "/repo/order-up" },
+    { id: "p2", displayName: "trupe", rootPath: "/repo/trupe" },
+  ];
+  const workspaces = [
+    { id: "ws1", projectId: "p1", projectDisplayName: "order-up", directory: "/repo/order-up", name: "order-up", title: "Older wait", branch: "main", indicator: null },
+    { id: "ws2", projectId: "p1", projectDisplayName: "order-up", directory: "/repo/order-up", name: "order-up", title: "Newer wait", branch: "main", indicator: null },
+    { id: "ws3", projectId: "p2", projectDisplayName: "trupe", directory: "/repo/trupe", name: "trupe", title: "Trupe check", branch: "main", indicator: null },
+  ];
+  const agents = [
+    {
+      id: "ag-old-fin",
+      workspaceId: "ws1",
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      backgroundWorkCount: 0,
+      title: "Older finished turn",
+      cwd: "/repo/order-up",
+      lastActivityAt: new Date(NOW - 5 * 3_600_000).toISOString(),
+      runId: null,
+      issueRef: null,
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: false,
+      actor: null,
+      channelLabel: null,
+    },
+    {
+      id: "ag-new-fin",
+      workspaceId: "ws2",
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      backgroundWorkCount: 0,
+      title: "Newer finished turn",
+      cwd: "/repo/order-up",
+      lastActivityAt: new Date(NOW - 10 * 60_000).toISOString(),
+      runId: null,
+      issueRef: null,
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: false,
+      actor: null,
+      channelLabel: null,
+    },
+    {
+      id: "ag-trupe-fin",
+      workspaceId: "ws3",
+      provider: "claude",
+      model: "claude-opus-4-6",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      backgroundWorkCount: 0,
+      title: "Trupe finished turn",
+      cwd: "/repo/trupe",
+      lastActivityAt: new Date(NOW - 30 * 60_000).toISOString(),
+      runId: null,
+      issueRef: null,
+      projectLabel: "trupe",
+      orderUpTitle: null,
+      isRunWorker: false,
+      actor: null,
+      channelLabel: null,
+    },
+    {
+      id: "ag-perm",
+      workspaceId: "ws1",
+      provider: "claude",
+      model: "claude-opus-4-6",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "permission",
+      backgroundWorkCount: 0,
+      title: "Permission blocker",
+      cwd: "/repo/order-up",
+      lastActivityAt: new Date(NOW - 45 * 60_000).toISOString(),
+      runId: null,
+      issueRef: "OUOSS-53",
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: false,
+      actor: null,
+      channelLabel: null,
+    },
+  ];
+
+  const andon = buildAndonBoard({ projects, workspaces, agents, board: null, builder: null, nowMs: NOW });
+  const unfiltered = buildCatchupBoard({
+    andon,
+    agents,
+    workspaces,
+    board: null,
+    builder: null,
+    catchupState: { checked: {}, receipts: {}, updatedAt: NOW },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+
+  // FIFO ordering inside ready_to_check: 5h-old turn comes BEFORE 30m and 10m turns.
+  assert.deepEqual(
+    unfiltered.byBucket.ready_to_check.map((c) => c.key),
+    ["agent:ag-old-fin", "agent:ag-trupe-fin", "agent:ag-new-fin"],
+  );
+  assert.equal(unfiltered.waitingCount, 4);
+  assert.equal(unfiltered.oldestWaiting?.label, "5h");
+  assert.equal(unfiltered.oldestWaiting?.bucket, "ready_to_check");
+  assert.equal(unfiltered.oldestWaiting?.agingTier, "warming");
+
+  // needs_you card no longer synthesizes a redundant Target/Signal show block.
+  const permCard = unfiltered.byBucket.needs_you.find((c) => c.key === "agent:ag-perm");
+  assert.ok(permCard);
+  assert.equal(permCard.blocks?.some((b) => b.type === "show" && b.id === "evidence"), false);
+
+  // Project summary + filter derive directly from CatchupBoardModel and drop when checked.
+  const summariesBefore = summarizeCatchupProjects(unfiltered);
+  assert.equal(summariesBefore.length, 2);
+  const trupeOnly = filterCatchupBoardModel(unfiltered, "trupe");
+  assert.equal(trupeOnly.counts.ready_to_check, 1);
+  assert.equal(trupeOnly.waitingCount, 1);
+
+  // Checking off Trupe's finished turn immediately clears it from waitingCount and project summaries.
+  const afterCheck = buildCatchupBoard({
+    andon,
+    agents,
+    workspaces,
+    board: null,
+    builder: null,
+    catchupState: {
+      checked: { "agent:ag-trupe-fin": NOW },
+      checkedAck: { "agent:ag-trupe-fin": NOW },
+      receipts: {},
+      updatedAt: NOW,
+    },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  assert.equal(afterCheck.waitingCount, 3);
+  assert.equal(summarizeCatchupProjects(afterCheck).length, 1);
+});
+
+test("queued waitingGates never render as running, and running agents with omitted lastActivityAt never falsely stall on stale receipts", () => {
+  const projects = [{ id: "p1", displayName: "order-up", rootPath: "/repo/order-up" }];
+  const workspaces = [
+    {
+      id: "ws1",
+      projectId: "p1",
+      projectDisplayName: "order-up",
+      directory: "/repo/order-up",
+      name: "order-up",
+      title: "Fresh coding turn",
+      branch: "main",
+      indicator: null,
+    },
+  ];
+  const agents = [
+    {
+      id: "ag-running",
+      workspaceId: "ws1",
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      backgroundWorkCount: 0,
+      title: "Fresh coding turn",
+      cwd: "/repo/order-up",
+      // encodeAgentGroup intentionally omits lastActivityAt while running
+      lastActivityAt: undefined,
+      runId: null,
+      issueRef: "OUOSS-99",
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: false,
+      actor: null,
+      channelLabel: null,
+    },
+    {
+      id: "ag-queued",
+      workspaceId: "ws1",
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "idle",
+      requiresAttention: false,
+      attentionReason: null,
+      backgroundWorkCount: 0,
+      title: "Queued plugin check",
+      cwd: "/repo/order-up",
+      lastActivityAt: new Date(NOW - 12 * 60_000).toISOString(),
+      runId: "run-queued-1",
+      issueRef: "OUOSS-98",
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: true,
+      actor: null,
+      channelLabel: null,
+    },
+  ];
+  const builder = {
+    reachable: true,
+    checkedAt: NOW,
+    url: "http://127.0.0.1:8741",
+    gateBlocked: false,
+    reservation: null,
+    layout: { mode: "shared", slots: [null, null], remainingGb: 20, remainingJobs: 8 },
+    codingUnits: [],
+    activeUnits: [
+      {
+        key: "queued:order-up:plugin",
+        station: "queued",
+        title: "Queued plugin check",
+        project: "order-up",
+        issueRef: "OUOSS-98",
+        agentIds: ["ag-queued"],
+        minutes: 12,
+        queuePosition: 1,
+        waitReason: "Waiting for capacity",
+      },
+    ],
+    waitingGates: [
+      {
+        title: "Queued plugin check",
+        project: "order-up",
+        stage: "plugin",
+        run: "run-queued-1",
+        issueRef: "OUOSS-98",
+        agentId: "ag-queued",
+        minutes: 12,
+        exclusive: false,
+        queued: true,
+      },
+    ],
+    staleGates: [],
+    recentGates: [],
+    summary: { running: 0, waiting: 1, stale: 0, coding: 0, exclusive: false },
+  };
+  const andon = buildAndonBoard({ projects, workspaces, agents, board: null, builder, nowMs: NOW });
+  const model = buildCatchupBoard({
+    andon,
+    agents,
+    workspaces,
+    board: null,
+    builder,
+    catchupState: {
+      checked: {},
+      receipts: {
+        // Prior-turn receipt from 45m ago must NOT make a newly started running turn look stalled.
+        "agent:ag-running": { text: "Previous turn summary", at: NOW - 45 * 60_000, source: "summary" },
+      },
+      updatedAt: NOW,
+    },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+
+  const runningCard = model.byBucket.in_progress.find((c) => c.agentId === "ag-running");
+  assert.ok(runningCard);
+  const runningTiming = deriveCardTiming(runningCard, NOW);
+  assert.equal(runningTiming.isStalled, false);
+  assert.equal(runningTiming.agingTier, "quiet");
+
+  const queuedCard = model.byBucket.in_progress.find((c) => c.runId === "run-queued-1");
+  assert.ok(queuedCard);
+  assert.equal(queuedCard.workStartedAtMs, null);
+  const queuedTiming = deriveCardTiming(queuedCard, NOW);
+  assert.equal(queuedTiming.isStalled, false);
+  assert.doesNotMatch(queuedTiming.label ?? "", /^running\b/);
 });

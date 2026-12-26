@@ -10,16 +10,18 @@ import type { BuilderSummary } from "../shared/builder-board";
 import {
   CATCHUP_BUCKETS,
   cleanReceiptText,
+  deriveCardTiming,
+  formatDurationCompact,
   sanitizeCatchupBlocks,
   sanitizeCatchupSourceContext,
   scrubCatchupText,
   type CatchupActor,
+  type CatchupAgingTier,
   type CatchupBlock,
   type CatchupBucket,
   type CatchupCard,
   type CatchupGroupBy,
   type CatchupReceipt,
-  type CatchupShowRow,
   type CatchupSourceContext,
   type CatchupState,
 } from "../shared/catchup";
@@ -57,6 +59,23 @@ export type CatchupLane = {
   readonly attentionCount: number;
 };
 
+export type CatchupOldestWaiting = {
+  readonly bucket: "needs_you" | "ready_to_check";
+  readonly waitMs: number;
+  readonly agingTier: CatchupAgingTier;
+  readonly label: string;
+};
+
+export type CatchupProjectSummary = {
+  readonly key: string;
+  readonly label: string;
+  readonly stoppedCount: number;
+  readonly needsYouCount: number;
+  readonly readyToCheckCount: number;
+  readonly inProgressCount: number;
+  readonly waitingCount: number;
+};
+
 export type CatchupBoardModel = {
   readonly cards: readonly CatchupCard[];
   readonly byBucket: Readonly<Record<CatchupBucket, readonly CatchupCard[]>>;
@@ -64,6 +83,11 @@ export type CatchupBoardModel = {
   readonly catchupCount: number;
   readonly unseenCount: number;
   readonly hasPersonaActors: boolean;
+  readonly nowMs: number;
+  readonly stoppedCount: number;
+  readonly waitingCount: number;
+  readonly oldestWaiting: CatchupOldestWaiting | null;
+  readonly stalledActiveCount: number;
 };
 
 export const BUCKET_META: Readonly<
@@ -146,6 +170,54 @@ function parseIsoMs(raw: string | null | undefined): number {
   if (!raw) return 0;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function resolveRecentGateWorkStartMs(
+  builder: BuilderSummary | null | undefined,
+  agentId: string | null,
+  endMs: number,
+): number | null {
+  if (!builder?.reachable || !agentId || endMs <= 0) return null;
+  for (const gate of builder.recentGates ?? []) {
+    if (gate.agentId === agentId && gate.ranMinutes != null && Number.isFinite(gate.ranMinutes) && gate.ranMinutes > 0) {
+      return Math.max(0, endMs - Math.round(gate.ranMinutes) * 60_000);
+    }
+  }
+  return null;
+}
+
+function resolveBuilderActiveStartMs(
+  builder: BuilderSummary | null | undefined,
+  agentId: string | null,
+  runId: string | null,
+  issueRef: string | null,
+  nowMs: number,
+): number | null {
+  if (!builder?.reachable) return null;
+  for (const unit of builder.codingUnits ?? []) {
+    const matches =
+      (agentId && unit.agents.some((a) => a.id === agentId)) ||
+      (issueRef && unit.issueRef === issueRef);
+    if (matches && typeof unit.minutes === "number" && Number.isFinite(unit.minutes) && unit.minutes >= 0) {
+      return Math.max(0, nowMs - Math.round(unit.minutes) * 60_000);
+    }
+  }
+  const activeGateItems =
+    builder.layout?.mode === "exclusive"
+      ? builder.layout.items
+      : builder.layout?.mode === "shared"
+        ? builder.layout.slots.filter((s): s is NonNullable<typeof s> => Boolean(s))
+        : [];
+  for (const item of activeGateItems) {
+    const matches =
+      (agentId && item.agentId === agentId) ||
+      (runId && item.run === runId) ||
+      (issueRef && item.issueRef === issueRef);
+    if (matches && typeof item.minutes === "number" && Number.isFinite(item.minutes) && item.minutes >= 0) {
+      return Math.max(0, nowMs - Math.round(item.minutes) * 60_000);
+    }
+  }
+  return null;
 }
 
 function firstPrUrl(prs: readonly string[] | null | undefined): string | null {
@@ -347,6 +419,7 @@ export function buildCatchupBoard(input: {
         continue;
       }
       const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
+      const workStartedAtMs = resolveRecentGateWorkStartMs(builder, item.agentId, activityMs);
       cards.push({
         key: item.key,
         bucket,
@@ -362,7 +435,9 @@ export function buildCatchupBoard(input: {
         receipt: receiptEntry?.text ?? item.reason,
         receiptSource: receiptEntry?.source ?? "status",
         activityMs,
-        ageText: item.ageText ?? formatAgeMs(activityMs, nowMs),
+        workStartedAtMs,
+        waitingSinceMs: activityMs > 0 ? activityMs : null,
+        ageText: formatAgeMs(activityMs, nowMs) ?? item.ageText,
         unseen: !checked,
         canCheck: !checked,
         checkedAtMs,
@@ -384,7 +459,7 @@ export function buildCatchupBoard(input: {
 
     const useExcerpt = Boolean(receiptEntry?.text && isGenericAttentionReason(item.reason));
     const actor = buildRuntimeActor(linkedAgent, item.meta, item.kind === "run" ? "Order Up" : null);
-    const effectiveAge = item.ageText ?? formatAgeMs(activityMs, nowMs);
+    const effectiveAge = formatAgeMs(activityMs, nowMs) ?? item.ageText;
     const rawExcerpt = useExcerpt ? receiptEntry!.text : item.reason;
     const excerptText = cleanReceiptText(rawExcerpt) ?? scrubCatchupText(rawExcerpt);
     const sourceKind =
@@ -401,29 +476,7 @@ export function buildCatchupBoard(input: {
       excerpt: excerptText,
       url: prUrl,
     });
-    const showRows: CatchupShowRow[] = [];
-    if (item.context) {
-      showRows.push({ label: "Target", value: item.context, tone: "muted" });
-    }
-    if (item.confidence) {
-      showRows.push({
-        label: "Signal",
-        value: item.confidence.label,
-        tone: item.confidence.tone,
-      });
-    }
     const rawBlocks: CatchupBlock[] = [];
-    if (showRows.length > 0) {
-      rawBlocks.push({
-        id: "evidence",
-        revision: 1,
-        updatedAtMs: activityMs || null,
-        type: "show",
-        variant: "evidence",
-        title: null,
-        rows: showRows,
-      });
-    }
     if (item.action === "retry" && item.runId) {
       rawBlocks.push({
         id: "action-retry",
@@ -474,6 +527,8 @@ export function buildCatchupBoard(input: {
       receipt: excerptText,
       receiptSource: useExcerpt ? receiptEntry!.source : "status",
       activityMs,
+      workStartedAtMs: resolveRecentGateWorkStartMs(builder, item.agentId, activityMs),
+      waitingSinceMs: activityMs > 0 ? activityMs : null,
       ageText: effectiveAge,
       unseen: true,
       canCheck: false,
@@ -520,7 +575,7 @@ export function buildCatchupBoard(input: {
           kind: "pr",
           label: "The Pass",
           author: row.target,
-          timestamp: formatAgeMs(passActivityMs, nowMs) ?? "Pass",
+          timestamp: formatAgeMs(passActivityMs, nowMs),
           excerpt: receipt,
           url: prUrl,
         })
@@ -566,7 +621,9 @@ export function buildCatchupBoard(input: {
       receipt,
       receiptSource: "status",
       activityMs: passActivityMs,
-      ageText: formatAgeMs(passActivityMs, nowMs) ?? "Pass",
+      workStartedAtMs: null,
+      waitingSinceMs: passActivityMs > 0 ? passActivityMs : null,
+      ageText: formatAgeMs(passActivityMs, nowMs),
       unseen: passNeedsAction,
       canCheck: false,
       checkedAtMs: null,
@@ -606,6 +663,19 @@ export function buildCatchupBoard(input: {
       ? `channel:${normalizeProjectKey(linkedAgent.channelLabel)}`
       : row.projectKey;
 
+    const linkedActivityMs = linkedAgent?.lastActivityAt ? parseIsoMs(linkedAgent.lastActivityAt) : 0;
+    // `encodeAgentGroup` omits ticking `lastActivityAt` while a Paseo agent is actively running
+    // or initializing to prevent streaming render churn; never fall back to an older prior-turn
+    // receipt timestamp or a newly started turn will falsely appear stalled.
+    const inFlightActivityMs =
+      linkedAgent?.status === "running" || linkedAgent?.status === "initializing"
+        ? linkedActivityMs
+        : Math.max(linkedActivityMs, receiptEntry?.at ?? 0);
+    const inFlightWorkStartMs =
+      row.signal === "moving"
+        ? resolveBuilderActiveStartMs(builder, row.agentId, row.runId, row.issueRef, nowMs)
+        : null;
+
     cards.push({
       key: row.key,
       bucket: "in_progress",
@@ -620,10 +690,9 @@ export function buildCatchupBoard(input: {
       statusTone: row.witness?.tone === "danger" ? "danger" : row.signal === "moving" ? "accent" : "muted",
       receipt: row.detail ?? receiptEntry?.text ?? null,
       receiptSource: row.detail ? "status" : receiptEntry?.source ?? null,
-      activityMs: Math.max(
-        linkedAgent?.lastActivityAt ? parseIsoMs(linkedAgent.lastActivityAt) : 0,
-        receiptEntry?.at ?? 0,
-      ),
+      activityMs: inFlightActivityMs,
+      workStartedAtMs: inFlightWorkStartMs,
+      waitingSinceMs: null,
       ageText: row.ageText,
       unseen: false,
       canCheck: false,
@@ -680,6 +749,8 @@ export function buildCatchupBoard(input: {
         receipt: prUrl ? "Pull request open and awaiting review or merge." : "Workstream waiting in review.",
         receiptSource: "status",
         activityMs: movedMs,
+        workStartedAtMs: null,
+        waitingSinceMs: movedMs > 0 ? movedMs : null,
         ageText: formatAgeMs(movedMs, nowMs),
         unseen: !checked,
         canCheck: !checked,
@@ -725,6 +796,8 @@ export function buildCatchupBoard(input: {
             : "Completed today.",
         receiptSource: "status",
         activityMs: movedMs,
+        workStartedAtMs: null,
+        waitingSinceMs: null,
         ageText: formatAgeMs(movedMs, nowMs),
         unseen: false,
         canCheck: false,
@@ -790,6 +863,8 @@ export function buildCatchupBoard(input: {
       receipt: receiptEntry?.text ?? null,
       receiptSource: receiptEntry?.source ?? null,
       activityMs,
+      workStartedAtMs: null,
+      waitingSinceMs: activityMs > 0 ? activityMs : null,
       ageText: formatAgeMs(activityMs, nowMs),
       unseen: !checked,
       canCheck: !checked,
@@ -834,6 +909,11 @@ export function buildCatchupBoard(input: {
         receipt: gate.outcome || (gate.ok ? "Verification gate passed." : "Verification gate failed."),
         receiptSource: "status",
         activityMs: endedMs,
+        workStartedAtMs:
+          gate.ranMinutes != null && Number.isFinite(gate.ranMinutes) && gate.ranMinutes > 0
+            ? Math.max(0, endedMs - Math.round(gate.ranMinutes) * 60_000)
+            : null,
+        waitingSinceMs: null,
         ageText: formatAgeMs(endedMs, nowMs),
         unseen: false,
         canCheck: false,
@@ -851,12 +931,35 @@ export function buildCatchupBoard(input: {
     }
   }
 
-  // Sort deterministically: priority ascending, then newest activity first, then title.
+  // Deterministic Toyota Pass ordering:
+  // - Waiting buckets (`needs_you`, `ready_to_check`): urgency priority first, then FIFO (oldest waiting first).
+  // - Active (`in_progress`): Jidoka stalled items first, then priority, then newest activity.
+  // - Done (`done_today`): priority, then newest activity first.
+  const timingByKey = new Map<string, ReturnType<typeof deriveCardTiming>>();
+  for (const card of cards) {
+    timingByKey.set(card.key, deriveCardTiming(card, nowMs));
+  }
+
   cards.sort((a, b) => {
     const bucketDiff = CATCHUP_BUCKETS.indexOf(a.bucket) - CATCHUP_BUCKETS.indexOf(b.bucket);
     if (bucketDiff !== 0) return bucketDiff;
+
+    if (a.bucket === "in_progress") {
+      const aStalled = timingByKey.get(a.key)?.isStalled ? 0 : 1;
+      const bStalled = timingByKey.get(b.key)?.isStalled ? 0 : 1;
+      if (aStalled !== bStalled) return aStalled - bStalled;
+    }
+
     if (a.priority !== b.priority) return a.priority - b.priority;
-    if (b.activityMs !== a.activityMs) return b.activityMs - a.activityMs;
+
+    if (a.bucket === "needs_you" || a.bucket === "ready_to_check") {
+      const aWait = timingByKey.get(a.key)?.waitMs ?? -1;
+      const bWait = timingByKey.get(b.key)?.waitMs ?? -1;
+      if (bWait !== aWait) return bWait - aWait;
+    } else if (b.activityMs !== a.activityMs) {
+      return b.activityMs - a.activityMs;
+    }
+
     return a.title.localeCompare(b.title);
   });
 
@@ -877,6 +980,27 @@ export function buildCatchupBoard(input: {
     done_today: byBucket.done_today.length,
   };
 
+  let oldestWaiting: CatchupOldestWaiting | null = null;
+  for (const card of [...byBucket.needs_you, ...byBucket.ready_to_check]) {
+    const timing = timingByKey.get(card.key);
+    if (!timing || timing.waitMs === null) continue;
+    if (!oldestWaiting || timing.waitMs > oldestWaiting.waitMs) {
+      oldestWaiting = {
+        bucket: card.bucket as "needs_you" | "ready_to_check",
+        waitMs: timing.waitMs,
+        agingTier: timing.agingTier,
+        label: timing.waitMs < 60_000 ? "now" : formatDurationCompact(timing.waitMs),
+      };
+    }
+  }
+
+  let stalledActiveCount = 0;
+  for (const card of byBucket.in_progress) {
+    if (timingByKey.get(card.key)?.isStalled) stalledActiveCount += 1;
+  }
+
+  const stoppedCount = byBucket.needs_you.filter((c) => c.statusTone === "danger").length;
+
   return {
     cards,
     byBucket,
@@ -884,7 +1008,130 @@ export function buildCatchupBoard(input: {
     catchupCount: counts.needs_you + counts.ready_to_check + counts.in_progress,
     unseenCount: cards.filter((c) => c.unseen).length,
     hasPersonaActors: cards.some((c) => c.actor?.kind === "persona"),
+    nowMs,
+    stoppedCount,
+    waitingCount: counts.needs_you + counts.ready_to_check,
+    oldestWaiting,
+    stalledActiveCount,
   };
+}
+
+/**
+ * Filters a built CatchupBoardModel to a single container key without re-running
+ * full board assembly, keeping header/filter/board counts strictly unified.
+ */
+export function filterCatchupBoardModel(
+  model: CatchupBoardModel,
+  containerKey: string | null,
+): CatchupBoardModel {
+  if (!containerKey) return model;
+  const cards = model.cards.filter((c) => c.containerKey === containerKey);
+  const byBucket: Record<CatchupBucket, CatchupCard[]> = {
+    needs_you: [],
+    ready_to_check: [],
+    in_progress: [],
+    done_today: [],
+  };
+  for (const card of cards) byBucket[card.bucket].push(card);
+  const counts: Record<CatchupBucket, number> = {
+    needs_you: byBucket.needs_you.length,
+    ready_to_check: byBucket.ready_to_check.length,
+    in_progress: byBucket.in_progress.length,
+    done_today: byBucket.done_today.length,
+  };
+  let oldestWaiting: CatchupOldestWaiting | null = null;
+  for (const card of [...byBucket.needs_you, ...byBucket.ready_to_check]) {
+    const timing = deriveCardTiming(card, model.nowMs);
+    if (timing.waitMs === null) continue;
+    if (!oldestWaiting || timing.waitMs > oldestWaiting.waitMs) {
+      oldestWaiting = {
+        bucket: card.bucket as "needs_you" | "ready_to_check",
+        waitMs: timing.waitMs,
+        agingTier: timing.agingTier,
+        label: timing.waitMs < 60_000 ? "now" : formatDurationCompact(timing.waitMs),
+      };
+    }
+  }
+  let stalledActiveCount = 0;
+  for (const card of byBucket.in_progress) {
+    if (deriveCardTiming(card, model.nowMs).isStalled) stalledActiveCount += 1;
+  }
+  const stoppedCount = byBucket.needs_you.filter((c) => c.statusTone === "danger").length;
+  return {
+    cards,
+    byBucket,
+    counts,
+    catchupCount: counts.needs_you + counts.ready_to_check + counts.in_progress,
+    unseenCount: cards.filter((c) => c.unseen).length,
+    hasPersonaActors: cards.some((c) => c.actor?.kind === "persona"),
+    nowMs: model.nowMs,
+    stoppedCount,
+    waitingCount: counts.needs_you + counts.ready_to_check,
+    oldestWaiting,
+    stalledActiveCount,
+  };
+}
+
+/**
+ * Summarizes active/waiting containers directly from a CatchupBoardModel so the
+ * Now project filter strip shares one exact source of truth with the board.
+ */
+export function summarizeCatchupProjects(
+  model: Pick<CatchupBoardModel, "cards">,
+): readonly CatchupProjectSummary[] {
+  const map = new Map<
+    string,
+    {
+      label: string;
+      stoppedCount: number;
+      needsYouCount: number;
+      readyToCheckCount: number;
+      inProgressCount: number;
+    }
+  >();
+  for (const card of model.cards) {
+    if (card.bucket === "done_today") continue;
+    let entry = map.get(card.containerKey);
+    if (!entry) {
+      entry = {
+        label: card.containerLabel,
+        stoppedCount: 0,
+        needsYouCount: 0,
+        readyToCheckCount: 0,
+        inProgressCount: 0,
+      };
+      map.set(card.containerKey, entry);
+    }
+    if (card.bucket === "needs_you") {
+      entry.needsYouCount += 1;
+      if (card.statusTone === "danger") entry.stoppedCount += 1;
+    } else if (card.bucket === "ready_to_check") {
+      entry.readyToCheckCount += 1;
+    } else if (card.bucket === "in_progress") {
+      entry.inProgressCount += 1;
+    }
+  }
+  const out: CatchupProjectSummary[] = [];
+  for (const [key, entry] of map.entries()) {
+    out.push({
+      key,
+      label: entry.label,
+      stoppedCount: entry.stoppedCount,
+      needsYouCount: entry.needsYouCount,
+      readyToCheckCount: entry.readyToCheckCount,
+      inProgressCount: entry.inProgressCount,
+      waitingCount: entry.needsYouCount + entry.readyToCheckCount,
+    });
+  }
+  out.sort(
+    (a, b) =>
+      b.stoppedCount - a.stoppedCount ||
+      b.needsYouCount - a.needsYouCount ||
+      b.readyToCheckCount - a.readyToCheckCount ||
+      b.inProgressCount - a.inProgressCount ||
+      a.label.localeCompare(b.label),
+  );
+  return out;
 }
 
 /**
