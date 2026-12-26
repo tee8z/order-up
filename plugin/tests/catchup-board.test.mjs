@@ -8,9 +8,18 @@ import test from "node:test";
 register("./ts-resolve.mjs", import.meta.url);
 
 const {
+  MAX_BLOCKS_PER_CARD,
+  MAX_SHOW_ROWS_PER_BLOCK,
+  blockWatermarkSegment,
   cleanReceiptText,
   extractActorMetadata,
   extractChannelLabelMetadata,
+  hasBlockingBlock,
+  resolveAskBlockActionTarget,
+  resolveBlockActionOwnership,
+  resolveUnstickBlockActionTarget,
+  sanitizeCatchupBlocks,
+  sanitizeCatchupSourceContext,
 } = await import("../shared/catchup.ts");
 const {
   BACKFILL_RETRY_COOLDOWN_MS,
@@ -697,6 +706,327 @@ test("Pass entries deduplicate linked review workstreams and recent gates keep s
   assert.equal(m1.byBucket.ready_to_check.length, 1);
   assert.equal(m1.byBucket.ready_to_check[0].action, "approve_pass");
   assert.equal(m1.byBucket.ready_to_check[0].activityMs, NOW - 5 * 60_000);
+  // Actionable Pass card populates inline source-of-truth and Show + single Ask block.
+  assert.equal(m1.byBucket.ready_to_check[0].sourceOfTruth?.kind, "pr");
+  assert.equal(m1.byBucket.ready_to_check[0].blocks?.length, 2);
+  assert.equal(m1.byBucket.ready_to_check[0].blocks?.[0].type, "show");
+  assert.equal(m1.byBucket.ready_to_check[0].blocks?.[1].type, "ask");
+  assert.equal(m1.byBucket.ready_to_check[0].canCheck, false);
   // Gate key is stable (does not embed array index).
   assert.equal(m1.byBucket.done_today[0].key, "gate:order-up:quick:plugin");
+});
+
+test("sanitizeCatchupSourceContext and sanitizeCatchupBlocks enforce single-Ask, URL hygiene, scrubbing, and watermarks", () => {
+  // Source of truth scrubs secrets & host paths and rejects unsafe/credentialed URLs.
+  const src = sanitizeCatchupSourceContext({
+    kind: "slack",
+    label: "Slack #ops",
+    author: "Alice",
+    timestamp: "2m ago",
+    excerpt: "Failed with Bearer secretToken12345 reading /home/alice/secrets.env",
+    url: "https://user:pass@example.com/private",
+  });
+  assert.ok(src);
+  assert.equal(src.kind, "slack");
+  assert.ok(!src.excerpt.includes("secretToken12345"));
+  assert.ok(!src.excerpt.includes("/home/alice"));
+  assert.equal(src.url, null);
+
+  const validSrc = sanitizeCatchupSourceContext({
+    kind: "pr",
+    label: "PR #269",
+    excerpt: "Reviewer flagged an irreversible row deletion.",
+    url: "https://github.com/tee8z/order-up/pull/269",
+  });
+  assert.equal(validSrc?.url, "https://github.com/tee8z/order-up/pull/269");
+
+  // Blocks enforce max 1 ask, dedupe IDs, positive integer revisions, and sanitized URLs.
+  const blocks = sanitizeCatchupBlocks([
+    {
+      id: "evidence",
+      revision: 2.9,
+      type: "show",
+      variant: "evidence",
+      title: "Checks",
+      rows: [{ label: "Stage", value: "quick/test failed with ghp_1234567890abcdef1234", tone: "danger" }],
+    },
+    {
+      id: "ask-1",
+      revision: 3,
+      type: "ask",
+      prompt: "Approve this head?",
+      actionLabel: "Approve head",
+      actionKind: "approve_pass",
+    },
+    {
+      id: "ask-2",
+      revision: 1,
+      type: "ask",
+      prompt: "Competing second ask should be dropped",
+      actionLabel: "Retry",
+      actionKind: "retry",
+    },
+    {
+      id: "unstick-1",
+      revision: 1,
+      type: "unstick",
+      kind: "permission",
+      prompt: "Approve shell command in thread",
+      actionLabel: "Open thread",
+      url: "javascript:alert(1)",
+    },
+  ]);
+
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks.filter((b) => b.type === "ask").length, 1);
+  assert.equal(blocks[0].revision, 2);
+  assert.ok(blocks[0].type === "show" && !blocks[0].rows[0].value.includes("ghp_"));
+  assert.equal(blocks[2].type, "unstick");
+  if (blocks[2].type === "unstick") {
+    assert.equal(blocks[2].url, null);
+  }
+  assert.equal(hasBlockingBlock(blocks), true);
+  assert.equal(hasBlockingBlock([blocks[0]]), false);
+
+  // Deterministic bounded watermark segment supports same-second resurfacing.
+  assert.equal(blockWatermarkSegment(blocks), "evidence@2,ask-1@3,unstick-1@1");
+  const clipped = blockWatermarkSegment(blocks, 16);
+  assert.ok(clipped && clipped.length <= 16);
+  assert.notEqual(
+    blockWatermarkSegment([{ ...blocks[0], revision: 2 }]),
+    blockWatermarkSegment([{ ...blocks[0], revision: 3 }]),
+  );
+
+  // cleanReceiptText scrubs secrets and host paths symmetrically with sourceOfTruth.
+  const scrubbedReceipt = cleanReceiptText("Error with Bearer tok_987654321 in /home/bob/key.pem");
+  assert.ok(scrubbedReceipt && !scrubbedReceipt.includes("tok_987654321") && !scrubbedReceipt.includes("/home/bob"));
+
+  // Caps: MAX_BLOCKS_PER_CARD (5 valid blocks -> 4) and MAX_SHOW_ROWS_PER_BLOCK (5 rows -> 4).
+  const cappedBlocks = sanitizeCatchupBlocks([
+    {
+      id: "s1",
+      revision: 1,
+      type: "show",
+      variant: "metric",
+      rows: [
+        { label: "r1", value: "v1" },
+        { label: "r2", value: "v2" },
+        { label: "r3", value: "v3" },
+        { label: "r4", value: "v4" },
+        { label: "r5", value: "v5" },
+      ],
+    },
+    { id: "s2", revision: 1, type: "show", variant: "note", rows: [{ label: "k", value: "v" }] },
+    { id: "s3", revision: 1, type: "show", variant: "note", rows: [{ label: "k", value: "v" }] },
+    { id: "s4", revision: 1, type: "show", variant: "note", rows: [{ label: "k", value: "v" }] },
+    { id: "s5", revision: 1, type: "show", variant: "note", rows: [{ label: "k", value: "v" }] },
+  ]);
+  assert.equal(cappedBlocks.length, MAX_BLOCKS_PER_CARD);
+  assert.equal(cappedBlocks[0].type, "show");
+  if (cappedBlocks[0].type === "show") {
+    assert.equal(cappedBlocks[0].rows.length, MAX_SHOW_ROWS_PER_BLOCK);
+  }
+});
+
+test("buildCatchupBoard populates needs_you blocks for retry, unstick-agent, and ask-decide without mislabeled retry", () => {
+  const andon = {
+    attention: [
+      {
+        key: "run:retry-ok",
+        kind: "run",
+        signal: "stopped",
+        priority: 1,
+        projectKey: "order-up",
+        projectLabel: "order-up",
+        title: "Retryable failed run",
+        subtitle: null,
+        context: "OUOSS-39",
+        badgeLabel: "Checks failed",
+        reason: "Verification stage quick/test failed with Bearer secretToken99999.",
+        meta: null,
+        ageText: "3m ago",
+        sortTimeMs: NOW - 3 * 60_000,
+        agentId: "ag-retry",
+        runId: "run-123",
+        issueRef: "OUOSS-39",
+        issueId: 39,
+        action: "retry",
+        hasHistory: true,
+      },
+      {
+        key: "run:retry-no-runid",
+        kind: "run",
+        signal: "stopped",
+        priority: 2,
+        projectKey: "order-up",
+        projectLabel: "order-up",
+        title: "Retry action missing runId",
+        subtitle: null,
+        context: "OUOSS-40",
+        badgeLabel: "Checks failed",
+        reason: "Checks failed.",
+        meta: null,
+        ageText: "4m ago",
+        sortTimeMs: NOW - 4 * 60_000,
+        agentId: "ag-norun",
+        runId: null,
+        issueRef: "OUOSS-40",
+        issueId: 40,
+        action: "retry",
+        hasHistory: false,
+      },
+      {
+        key: "agent:perm-1",
+        kind: "agent",
+        signal: "decision",
+        priority: 0,
+        projectKey: "order-up",
+        projectLabel: "order-up",
+        title: "Needs shell permission",
+        subtitle: null,
+        context: "order-up",
+        badgeLabel: "Permission needed",
+        reason: "Approve running cargo test.",
+        meta: null,
+        ageText: "1m ago",
+        sortTimeMs: NOW - 60_000,
+        agentId: "perm-1",
+        runId: null,
+        issueRef: null,
+        issueId: null,
+        action: null,
+        hasHistory: false,
+      },
+      {
+        key: "run:decide-1",
+        kind: "run",
+        signal: "decision",
+        priority: 1,
+        projectKey: "order-up",
+        projectLabel: "order-up",
+        title: "Needs owner decision",
+        subtitle: null,
+        context: "OUOSS-41",
+        badgeLabel: "Decision needed",
+        reason: "Choose Option A or Option B.",
+        meta: null,
+        ageText: "2m ago",
+        sortTimeMs: NOW - 2 * 60_000,
+        agentId: "ag-decide",
+        runId: "run-456",
+        issueRef: "OUOSS-41",
+        issueId: 41,
+        action: "decide",
+        hasHistory: true,
+      },
+    ],
+    inFlight: [],
+    projects: [],
+    needsYouCount: 4,
+    movingCount: 0,
+    waitingCount: 0,
+    overallSignal: "stopped",
+  };
+
+  const model = buildCatchupBoard({
+    andon,
+    agents: [],
+    workspaces: [],
+    board: null,
+    builder: null,
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+
+  const byKey = new Map(model.byBucket.needs_you.map((c) => [c.key, c]));
+
+  const retryCard = byKey.get("run:retry-ok");
+  assert.ok(retryCard?.sourceOfTruth);
+  assert.ok(!retryCard.receipt?.includes("secretToken99999"));
+  assert.ok(!retryCard.sourceOfTruth.excerpt.includes("secretToken99999"));
+  const retryAsk = retryCard.blocks?.find((b) => b.type === "ask");
+  assert.equal(retryAsk?.type, "ask");
+  if (retryAsk?.type === "ask") {
+    assert.equal(retryAsk.actionKind, "retry");
+  }
+
+  // Missing runId must NOT emit a mislabeled retry Ask; falls back to decide/Open thread.
+  const noRunCard = byKey.get("run:retry-no-runid");
+  const noRunAsk = noRunCard?.blocks?.find((b) => b.type === "ask");
+  assert.ok(noRunAsk && noRunAsk.type === "ask" && noRunAsk.actionKind === "decide");
+
+  const permCard = byKey.get("agent:perm-1");
+  const unstick = permCard?.blocks?.find((b) => b.type === "unstick");
+  assert.ok(unstick && unstick.type === "unstick" && unstick.kind === "permission");
+
+  const decideCard = byKey.get("run:decide-1");
+  const decideAsk = decideCard?.blocks?.find((b) => b.type === "ask");
+  assert.ok(decideAsk && decideAsk.type === "ask" && decideAsk.actionKind === "decide");
+});
+
+test("resolveBlockActionOwnership prevents publish/queue fallback and duplicate Open thread", () => {
+  const fullCaps = {
+    canOpenAgent: true,
+    canApprovePass: true,
+    canRetry: true,
+    canOpenUrl: true,
+  };
+
+  // publish and queue Ask blocks have no dedicated inline RPC handler and must NOT fall back to open_agent.
+  const publishAsk = {
+    id: "ask-pub",
+    revision: 1,
+    updatedAtMs: 1,
+    type: "ask",
+    prompt: "Publish release?",
+    actionLabel: "Publish",
+    actionKind: "publish",
+    tone: "primary",
+  };
+  const queueAsk = {
+    ...publishAsk,
+    id: "ask-queue",
+    actionLabel: "Queue",
+    actionKind: "queue",
+  };
+  assert.equal(resolveAskBlockActionTarget(publishAsk, fullCaps), null);
+  assert.equal(resolveAskBlockActionTarget(queueAsk, fullCaps), null);
+  assert.deepEqual(resolveBlockActionOwnership([publishAsk], fullCaps), {
+    handlesOpenAgent: false,
+    handlesApprovePass: false,
+    handlesRetry: false,
+  });
+
+  // Two unstick blocks (first has URL, second has null URL) -> handlesOpenAgent must be true so Row 5 does not duplicate.
+  const urlUnstick = {
+    id: "u1",
+    revision: 1,
+    updatedAtMs: 1,
+    type: "unstick",
+    kind: "credential",
+    prompt: "Re-authenticate.",
+    actionLabel: "Sign in",
+    url: "https://example.com/auth",
+  };
+  const threadUnstick = {
+    id: "u2",
+    revision: 1,
+    updatedAtMs: 2,
+    type: "unstick",
+    kind: "permission",
+    prompt: "Approve shell command.",
+    actionLabel: "Open thread",
+    url: null,
+  };
+  assert.equal(resolveUnstickBlockActionTarget(urlUnstick, fullCaps), "open_url");
+  assert.equal(resolveUnstickBlockActionTarget(threadUnstick, fullCaps), "open_agent");
+  assert.equal(
+    resolveBlockActionOwnership([urlUnstick, threadUnstick], fullCaps).handlesOpenAgent,
+    true,
+  );
+
+  // URL unstick without onOpenUrl falls back to open_agent and must claim handlesOpenAgent to prevent duplicate Row 5 Open thread.
+  const noUrlCaps = { ...fullCaps, canOpenUrl: false };
+  assert.equal(resolveUnstickBlockActionTarget(urlUnstick, noUrlCaps), "open_agent");
+  assert.equal(resolveBlockActionOwnership([urlUnstick], noUrlCaps).handlesOpenAgent, true);
 });

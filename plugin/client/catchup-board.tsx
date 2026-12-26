@@ -8,9 +8,18 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import {
   CATCHUP_BUCKETS,
+  hasBlockingBlock,
+  resolveAskBlockActionTarget,
+  resolveBlockActionOwnership,
+  resolveUnstickBlockActionTarget,
+  sanitizeCatchupBlocks,
+  sanitizeCatchupSourceContext,
+  type CatchupActionCapabilities,
+  type CatchupBlock,
   type CatchupBucket,
   type CatchupCard,
   type CatchupGroupBy,
+  type CatchupSourceContext,
 } from "../shared/catchup";
 import {
   BUCKET_META,
@@ -167,6 +176,273 @@ function ActorChip({ card, c }: { card: CatchupCard; c: Colors }) {
   );
 }
 
+function SourceOfTruthBox({
+  source,
+  cardPrUrl,
+  c,
+  onOpenUrl,
+}: {
+  source: CatchupSourceContext;
+  cardPrUrl: string | null;
+  c: Colors;
+  onOpenUrl?: (url: string) => void;
+}) {
+  const metaParts = [source.label, source.author, source.timestamp].filter(Boolean);
+  const showSourceLink = Boolean(source.url && source.url !== cardPrUrl && onOpenUrl);
+  return (
+    <View
+      testID="catchup-source-of-truth"
+      style={{
+        marginTop: 6,
+        paddingHorizontal: 9,
+        paddingVertical: 7,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: c.border,
+        borderLeftWidth: 3,
+        borderLeftColor: c.foregroundMuted,
+        backgroundColor: c.surface2,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          marginBottom: 2,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            color: c.foregroundMuted,
+            fontSize: 10.5,
+            fontWeight: "700",
+            flexShrink: 1,
+          }}
+        >
+          {metaParts.join(" · ")}
+        </Text>
+      </View>
+      <Text
+        numberOfLines={3}
+        style={{
+          color: c.foreground,
+          fontSize: 12,
+          lineHeight: 16.5,
+        }}
+      >
+        {source.excerpt}
+      </Text>
+      {showSourceLink && (
+        <View style={{ flexDirection: "row", marginTop: 2 }}>
+          <CardActionButton
+            label="Source ↗"
+            tone="subtle"
+            c={c}
+            a11y={`Open source context: ${source.label}`}
+            onPress={() => onOpenUrl!(source.url!)}
+          />
+        </View>
+      )}
+    </View>
+  );
+}
+
+function CatchupBlockList({
+  blocks,
+  card,
+  c,
+  callbacks,
+  caps,
+  isRetrying,
+  isApproving,
+}: {
+  blocks: readonly CatchupBlock[];
+  card: CatchupCard;
+  c: Colors;
+  callbacks: CatchupBoardCallbacks;
+  caps: CatchupActionCapabilities;
+  isRetrying: boolean;
+  isApproving: boolean;
+}) {
+  if (blocks.length === 0) return null;
+  let openAgentRendered = false;
+  return (
+    <View testID="catchup-blocks" style={{ marginTop: 6 }}>
+      {blocks.map((block) => {
+        if (block.type === "show") {
+          return (
+            <View
+              key={`${block.id}@${block.revision}`}
+              style={{
+                backgroundColor: c.surface2,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: c.border,
+                paddingHorizontal: 9,
+                paddingVertical: 6,
+                marginBottom: 5,
+              }}
+            >
+              {!!block.title && (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: c.foregroundMuted,
+                    fontSize: 10.5,
+                    fontWeight: "700",
+                    marginBottom: 3,
+                  }}
+                >
+                  {block.title}
+                </Text>
+              )}
+              {block.rows.map((row, idx) => (
+                <View
+                  key={`${row.label}-${idx}`}
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingVertical: 1.5,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: c.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: "600",
+                      marginRight: 8,
+                      flexShrink: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {row.label}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: row.tone ? toneColor(row.tone, c) : c.foreground,
+                      fontSize: 11.5,
+                      fontWeight: "700",
+                      flexShrink: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {row.value}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          );
+        }
+
+        if (block.type === "ask") {
+          const askTarget = resolveAskBlockActionTarget(block, caps);
+          let onAskPress: (() => void) | null = null;
+          if (askTarget === "approve_pass") {
+            onAskPress = () => callbacks.onApprovePass!(card.runId!, card.passHead!);
+          } else if (askTarget === "retry") {
+            onAskPress = () => callbacks.onRetry!(card.runId!);
+          } else if (askTarget === "open_agent" && !openAgentRendered) {
+            openAgentRendered = true;
+            onAskPress = () => callbacks.onOpenAgent!(card.agentId!, card);
+          }
+          const busy =
+            (block.actionKind === "approve_pass" && isApproving) ||
+            (block.actionKind === "retry" && isRetrying);
+          const label =
+            block.actionKind === "approve_pass" && isApproving
+              ? "Submitting…"
+              : block.actionKind === "retry" && isRetrying
+                ? "Retrying…"
+                : block.actionLabel;
+          return (
+            <View
+              key={`${block.id}@${block.revision}`}
+              testID={`catchup-ask-${block.id}`}
+              style={{
+                backgroundColor: c.surface2,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: block.tone === "warning" ? c.statusWarning : c.accent,
+                paddingHorizontal: 9,
+                paddingVertical: 7,
+                marginBottom: 5,
+              }}
+            >
+              <Text
+                numberOfLines={3}
+                style={{ color: c.foreground, fontSize: 12, lineHeight: 16.5, fontWeight: "600" }}
+              >
+                {block.prompt}
+              </Text>
+              {onAskPress && (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 2 }}>
+                  <CardActionButton
+                    label={label}
+                    tone={block.tone ?? "primary"}
+                    disabled={busy}
+                    c={c}
+                    a11y={`${block.actionLabel} for ${card.title}`}
+                    onPress={onAskPress}
+                  />
+                </View>
+              )}
+            </View>
+          );
+        }
+
+        const unstickTarget = resolveUnstickBlockActionTarget(block, caps);
+        let onUnstickPress: (() => void) | null = null;
+        if (unstickTarget === "open_url") {
+          onUnstickPress = () => callbacks.onOpenUrl!(block.url!);
+        } else if (unstickTarget === "open_agent" && !openAgentRendered) {
+          openAgentRendered = true;
+          onUnstickPress = () => callbacks.onOpenAgent!(card.agentId!, card);
+        }
+        return (
+          <View
+            key={`${block.id}@${block.revision}`}
+            testID={`catchup-unstick-${block.id}`}
+            style={{
+              backgroundColor: c.surface2,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: c.statusWarning,
+              paddingHorizontal: 9,
+              paddingVertical: 7,
+              marginBottom: 5,
+            }}
+          >
+            <Text
+              numberOfLines={3}
+              style={{ color: c.foreground, fontSize: 12, lineHeight: 16.5, fontWeight: "600" }}
+            >
+              {block.prompt}
+            </Text>
+            {onUnstickPress && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 2 }}>
+                <CardActionButton
+                  label={block.actionLabel}
+                  tone="warning"
+                  c={c}
+                  a11y={`${block.actionLabel} to unstick ${card.title}`}
+                  onPress={onUnstickPress}
+                />
+              </View>
+            )}
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
 function CatchupCardView({
   card,
   compact,
@@ -204,6 +480,22 @@ function CatchupCardView({
   const canOpenAgent = Boolean(card.agentId && callbacks.onOpenAgent);
   const canOpenTask = Boolean(card.issueId && callbacks.onOpenTask);
   const canOpenHistory = Boolean(card.hasHistory && card.runId && callbacks.onOpenHistory);
+  const actionCaps: CatchupActionCapabilities = {
+    canOpenAgent,
+    canApprovePass: Boolean(card.runId && card.passHead && callbacks.onApprovePass),
+    canRetry: Boolean(card.runId && callbacks.onRetry),
+    canOpenUrl: Boolean(callbacks.onOpenUrl),
+  };
+
+  const sourceOfTruth = sanitizeCatchupSourceContext(card.sourceOfTruth);
+  const blocks = sanitizeCatchupBlocks(card.blocks);
+  const hasBlocking = hasBlockingBlock(blocks);
+  const {
+    handlesOpenAgent: blockHandlesOpenAgent,
+    handlesApprovePass: blockHandlesApprovePass,
+    handlesRetry: blockHandlesRetry,
+  } = resolveBlockActionOwnership(blocks, actionCaps);
+  const allowCheck = card.canCheck && !hasBlocking;
 
   return (
     <View
@@ -322,25 +614,47 @@ function CatchupCardView({
         )}
       </View>
 
-      {/* Row 4: 1-2 line plain-text receipt / delta */}
-      {!!card.receipt && (
-        <Text
-          numberOfLines={2}
-          style={{
-            color: card.bucket === "done_today" ? c.foregroundMuted : c.foreground,
-            fontSize: 12.5,
-            lineHeight: 17,
-            marginTop: 4,
-            opacity: card.bucket === "done_today" ? 0.85 : 0.92,
-          }}
-        >
-          {card.receipt}
-        </Text>
+      {/* Row 4: Inline Source of Truth OR 1-2 line plain-text receipt */}
+      {sourceOfTruth ? (
+        <SourceOfTruthBox
+          source={sourceOfTruth}
+          cardPrUrl={card.prUrl}
+          c={c}
+          onOpenUrl={callbacks.onOpenUrl}
+        />
+      ) : (
+        !!card.receipt && (
+          <Text
+            numberOfLines={2}
+            style={{
+              color: card.bucket === "done_today" ? c.foregroundMuted : c.foreground,
+              fontSize: 12.5,
+              lineHeight: 17,
+              marginTop: 4,
+              opacity: card.bucket === "done_today" ? 0.85 : 0.92,
+            }}
+          >
+            {card.receipt}
+          </Text>
+        )
+      )}
+
+      {/* Typed visual blocks: Show / Ask (max 1) / Unstick */}
+      {blocks.length > 0 && (
+        <CatchupBlockList
+          blocks={blocks}
+          card={card}
+          c={c}
+          callbacks={callbacks}
+          caps={actionCaps}
+          isRetrying={isRetrying}
+          isApproving={isApproving}
+        />
       )}
 
       {/* Row 5: Thumb-friendly actions */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 2 }}>
-        {canOpenAgent && (
+        {canOpenAgent && !blockHandlesOpenAgent && (
           <CardActionButton
             label={card.bucket === "needs_you" ? "Open thread" : "Open"}
             tone={card.bucket === "needs_you" ? "primary" : "subtle"}
@@ -349,17 +663,21 @@ function CatchupCardView({
             onPress={() => callbacks.onOpenAgent!(card.agentId!, card)}
           />
         )}
-        {card.action === "approve_pass" && card.runId && card.passHead && callbacks.onApprovePass && (
-          <CardActionButton
-            label={isApproving ? "Submitting…" : "Approve head"}
-            tone="primary"
-            disabled={isApproving}
-            c={c}
-            a11y={`Approve ${card.title}`}
-            onPress={() => callbacks.onApprovePass!(card.runId!, card.passHead!)}
-          />
-        )}
-        {card.action === "retry" && card.runId && callbacks.onRetry && (
+        {card.action === "approve_pass" &&
+          !blockHandlesApprovePass &&
+          card.runId &&
+          card.passHead &&
+          callbacks.onApprovePass && (
+            <CardActionButton
+              label={isApproving ? "Submitting…" : "Approve head"}
+              tone="primary"
+              disabled={isApproving}
+              c={c}
+              a11y={`Approve ${card.title}`}
+              onPress={() => callbacks.onApprovePass!(card.runId!, card.passHead!)}
+            />
+          )}
+        {card.action === "retry" && !blockHandlesRetry && card.runId && callbacks.onRetry && (
           <CardActionButton
             label={isRetrying ? "Retrying…" : "Retry"}
             tone="warning"
@@ -369,7 +687,7 @@ function CatchupCardView({
             onPress={() => callbacks.onRetry!(card.runId!)}
           />
         )}
-        {card.canCheck && callbacks.onCheck && (
+        {allowCheck && callbacks.onCheck && (
           <CardActionButton
             label={isChecking ? "Saving…" : "✓ Checked"}
             tone="success"

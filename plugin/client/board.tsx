@@ -9,6 +9,7 @@ import {builderPulse, builderPulseA11y, builderPulseLabel, orderUpWebUrl,
 import {resolveHostDisplayAlias} from "../shared/host";
 import {kitchenRpc} from "../shared/contracts";
 import {
+  hasBlockingBlock,
   orderUpCatchupCheck,
   orderUpCatchupState,
   orderUpCatchupUncheck,
@@ -896,7 +897,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             callbacks={{
               onOpenAgent: openAgent
                 ? (agentId, card) => {
-                    if (card.canCheck) checkCard.mutate(card);
+                    if (card.canCheck && !hasBlockingBlock(card.blocks)) checkCard.mutate(card);
                     openAgent(agentId);
                   }
                 : undefined,

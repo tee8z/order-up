@@ -19,8 +19,29 @@ export type CatchupGroupBy = (typeof CATCHUP_GROUP_BY)[number];
 export const CATCHUP_RECEIPT_SOURCES = ["llm", "summary", "excerpt", "status"] as const;
 export type CatchupReceiptSource = (typeof CATCHUP_RECEIPT_SOURCES)[number];
 
+export const CATCHUP_SOURCE_KINDS = [
+  "thread",
+  "issue",
+  "pr",
+  "review",
+  "email",
+  "slack",
+  "check",
+  "event",
+] as const;
+export type CatchupSourceKind = (typeof CATCHUP_SOURCE_KINDS)[number];
+
+export const CATCHUP_BLOCK_TONES = ["danger", "warning", "accent", "success", "muted"] as const;
+export type CatchupBlockTone = (typeof CATCHUP_BLOCK_TONES)[number];
+
 export const MAX_RECEIPT_LEN = 220;
 export const MAX_KEY_LEN = 180;
+export const MAX_SOURCE_EXCERPT_LEN = 240;
+export const MAX_BLOCK_TEXT_LEN = 160;
+export const MAX_BLOCK_ID_LEN = 64;
+export const MAX_BLOCKS_PER_CARD = 4;
+export const MAX_SHOW_ROWS_PER_BLOCK = 4;
+export const MAX_WATERMARK_SEGMENT_LEN = 96;
 
 export const catchupReceiptSchema = z.object({
   text: z.string().min(1).max(MAX_RECEIPT_LEN + 8),
@@ -77,6 +98,61 @@ export type CatchupActor = {
 
 export type CatchupCardAction = "retry" | "queue" | "publish" | "decide" | "open" | "approve_pass";
 
+/**
+ * Plain-data inline "source of truth" excerpt shown right beside a decision or draft
+ * so the operator can verify what the agent is responding to without hopping apps.
+ */
+export type CatchupSourceContext = {
+  readonly kind: CatchupSourceKind;
+  readonly label: string;
+  readonly author?: string | null;
+  readonly timestamp?: string | null;
+  readonly excerpt: string;
+  readonly url?: string | null;
+};
+
+export type CatchupBlockBase = {
+  /** Stable identifier within the card (<= 64 chars) for watermark folding. */
+  readonly id: string;
+  /** Monotonic integer revision (>= 1) so same-second updates resurface cleanly. */
+  readonly revision: number;
+  readonly updatedAtMs?: number | null;
+};
+
+export type CatchupShowRow = {
+  readonly label: string;
+  readonly value: string;
+  readonly tone?: CatchupBlockTone;
+};
+
+/** Visual context block (diff/metric/schedule/evidence/note) shown before acting. */
+export type CatchupShowBlock = CatchupBlockBase & {
+  readonly type: "show";
+  readonly variant: "diff" | "metric" | "schedule" | "evidence" | "note";
+  readonly title?: string | null;
+  readonly rows: readonly CatchupShowRow[];
+};
+
+/** Single-action decision/confirmation block (strictly at most one per card). */
+export type CatchupAskBlock = CatchupBlockBase & {
+  readonly type: "ask";
+  readonly prompt: string;
+  readonly actionLabel: string;
+  readonly actionKind: CatchupCardAction;
+  readonly tone?: "primary" | "warning" | "subtle";
+};
+
+/** Targeted unstick prompt (permission, credential, decision, or missing access). */
+export type CatchupUnstickBlock = CatchupBlockBase & {
+  readonly type: "unstick";
+  readonly kind: "permission" | "credential" | "decision" | "access";
+  readonly prompt: string;
+  readonly actionLabel: string;
+  readonly url?: string | null;
+};
+
+export type CatchupBlock = CatchupShowBlock | CatchupAskBlock | CatchupUnstickBlock;
+
 export type CatchupCard = {
   readonly key: string;
   readonly bucket: CatchupBucket;
@@ -108,6 +184,8 @@ export type CatchupCard = {
   readonly healthProject?: string | null;
   readonly watcherFingerprint?: string | null;
   readonly confidence?: { readonly tone: "success" | "warning" | "danger"; readonly label: string } | null;
+  readonly sourceOfTruth?: CatchupSourceContext | null;
+  readonly blocks?: readonly CatchupBlock[] | null;
 };
 
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
@@ -118,7 +196,7 @@ const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
  */
 export function cleanReceiptText(raw: string | null | undefined, maxLen = MAX_RECEIPT_LEN): string | null {
   if (typeof raw !== "string") return null;
-  const withoutControls = raw.replace(CONTROL_CHARS, " ").trim();
+  const withoutControls = scrubCatchupText(raw.replace(CONTROL_CHARS, " ")).trim();
   if (!withoutControls) return null;
 
   // Replace fenced code blocks with a concise marker so raw code doesn't flood mobile cards.
@@ -214,4 +292,249 @@ export function extractChannelLabelMetadata(
     cleanShortString(metadata["buzz-channels.channel_name"], 48);
   if (!raw) return null;
   return raw.startsWith("#") ? raw : `#${raw}`;
+}
+
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/g,
+  /\bsk-[A-Za-z0-9_-]{16,}/g,
+  /\b(?:password|passwd|secret|api_key|apikey|token)\s*[:=]\s*\S+/gi,
+  /(?:\/home\/[^\s/]+|\/Users\/[^\s/]+|\/run\/secrets)\/[^\s,;)]+/g,
+];
+
+export function scrubCatchupText(raw: string): string {
+  let out = raw;
+  for (const pat of SECRET_PATTERNS) {
+    out = out.replace(pat, "[redacted]");
+  }
+  return out;
+}
+
+function cleanBlockId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[^A-Za-z0-9_.:/-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, MAX_BLOCK_ID_LEN);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function cleanRevision(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+    return Math.min(999_999, Math.floor(raw));
+  }
+  return 1;
+}
+
+function cleanOptionalTimestampMs(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw);
+  }
+  return null;
+}
+
+const VALID_SOURCE_KINDS = new Set<string>(CATCHUP_SOURCE_KINDS);
+const VALID_BLOCK_TONES = new Set<string>(CATCHUP_BLOCK_TONES);
+const VALID_SHOW_VARIANTS = new Set<string>(["diff", "metric", "schedule", "evidence", "note"]);
+const VALID_ASK_ACTIONS = new Set<string>(["retry", "queue", "publish", "decide", "open", "approve_pass"]);
+const VALID_UNSTICK_KINDS = new Set<string>(["permission", "credential", "decision", "access"]);
+
+/**
+ * Sanitizes and bounds an inline "source of truth" context excerpt.
+ * Rejects non-http(s) / credentialed URLs and scrubs tokens/secrets/host paths.
+ */
+export function sanitizeCatchupSourceContext(
+  raw: CatchupSourceContext | null | undefined,
+): CatchupSourceContext | null {
+  if (!raw || typeof raw !== "object") return null;
+  const kind: CatchupSourceKind = VALID_SOURCE_KINDS.has(raw.kind) ? raw.kind : "event";
+  const label = cleanShortString(scrubCatchupText(raw.label ?? ""), 48);
+  const excerpt = cleanReceiptText(raw.excerpt ?? "", MAX_SOURCE_EXCERPT_LEN);
+  if (!label || !excerpt) return null;
+  const author =
+    typeof raw.author === "string" ? cleanShortString(scrubCatchupText(raw.author), 48) : null;
+  const timestamp =
+    typeof raw.timestamp === "string"
+      ? cleanShortString(scrubCatchupText(raw.timestamp), 32)
+      : null;
+  const url = sanitizeExternalUrl(raw.url);
+  return { kind, label, author, timestamp, excerpt, url };
+}
+
+/**
+ * Sanitizes a card's typed visual block list and enforces the core UX invariants:
+ * - Plain-data JSON-safe values only, scrubbed and length-capped.
+ * - Strictly at most ONE `ask` block per card (extra `ask` blocks are dropped).
+ * - At most `MAX_BLOCKS_PER_CARD` blocks total; every URL passes `sanitizeExternalUrl`.
+ */
+export function sanitizeCatchupBlocks(
+  raw: readonly CatchupBlock[] | null | undefined,
+): readonly CatchupBlock[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: CatchupBlock[] = [];
+  const seenIds = new Set<string>();
+  let hasAsk = false;
+
+  for (const item of raw) {
+    if (out.length >= MAX_BLOCKS_PER_CARD) break;
+    if (!item || typeof item !== "object") continue;
+    const id = cleanBlockId(item.id);
+    if (!id || seenIds.has(id)) continue;
+    const revision = cleanRevision(item.revision);
+    const updatedAtMs = cleanOptionalTimestampMs(item.updatedAtMs);
+
+    if (item.type === "show") {
+      const variant = VALID_SHOW_VARIANTS.has(item.variant) ? item.variant : "note";
+      const title =
+        typeof item.title === "string" ? cleanShortString(scrubCatchupText(item.title), 64) : null;
+      const rows: CatchupShowRow[] = [];
+      for (const r of Array.isArray(item.rows) ? item.rows : []) {
+        if (rows.length >= MAX_SHOW_ROWS_PER_BLOCK) break;
+        if (!r || typeof r !== "object") continue;
+        const label = cleanShortString(scrubCatchupText(r.label ?? ""), 36);
+        const value = cleanShortString(scrubCatchupText(r.value ?? ""), MAX_BLOCK_TEXT_LEN);
+        if (!label || !value) continue;
+        const tone = r.tone && VALID_BLOCK_TONES.has(r.tone) ? r.tone : undefined;
+        rows.push(tone ? { label, value, tone } : { label, value });
+      }
+      if (rows.length === 0) continue;
+      seenIds.add(id);
+      out.push({ id, revision, updatedAtMs, type: "show", variant, title, rows });
+    } else if (item.type === "ask") {
+      // Enforce strictly one Ask block per card so users never face competing asks.
+      if (hasAsk) continue;
+      const prompt = cleanReceiptText(item.prompt ?? "", MAX_BLOCK_TEXT_LEN);
+      const actionLabel = cleanShortString(scrubCatchupText(item.actionLabel ?? ""), 32);
+      const actionKind = VALID_ASK_ACTIONS.has(item.actionKind) ? item.actionKind : null;
+      if (!prompt || !actionLabel || !actionKind) continue;
+      const tone =
+        item.tone === "primary" || item.tone === "warning" || item.tone === "subtle"
+          ? item.tone
+          : "primary";
+      hasAsk = true;
+      seenIds.add(id);
+      out.push({ id, revision, updatedAtMs, type: "ask", prompt, actionLabel, actionKind, tone });
+    } else if (item.type === "unstick") {
+      const kind = VALID_UNSTICK_KINDS.has(item.kind) ? item.kind : "decision";
+      const prompt = cleanReceiptText(item.prompt ?? "", MAX_BLOCK_TEXT_LEN);
+      const actionLabel = cleanShortString(scrubCatchupText(item.actionLabel ?? ""), 32);
+      if (!prompt || !actionLabel) continue;
+      const url = sanitizeExternalUrl(item.url);
+      seenIds.add(id);
+      out.push({ id, revision, updatedAtMs, type: "unstick", kind, prompt, actionLabel, url });
+    }
+  }
+  return out;
+}
+
+/**
+ * True when any `ask` or `unstick` block is present on the card.
+ * Cards with blocking blocks must stay non-dismissable (`canCheck: false`).
+ */
+export function hasBlockingBlock(blocks: readonly CatchupBlock[] | null | undefined): boolean {
+  if (!Array.isArray(blocks) || blocks.length === 0) return false;
+  return blocks.some((b) => b.type === "ask" || b.type === "unstick");
+}
+
+/**
+ * Builds a bounded deterministic watermark segment (`id@rev,...`, <= `maxLen` chars)
+ * from sanitized blocks so same-second block updates resurface in watermark trackers
+ * (including Ghost Kitchen's `observeThreadWatermark`, which bounds `watermarkId <= 160`).
+ */
+export function blockWatermarkSegment(
+  blocks: readonly CatchupBlock[] | null | undefined,
+  maxLen = MAX_WATERMARK_SEGMENT_LEN,
+): string | null {
+  if (!Array.isArray(blocks) || blocks.length === 0) return null;
+  const parts: string[] = [];
+  let total = 0;
+  for (const b of blocks) {
+    const id = cleanBlockId(b.id);
+    if (!id) continue;
+    const piece = `${id}@${cleanRevision(b.revision)}`;
+    const sep = parts.length > 0 ? 1 : 0;
+    if (total + sep + piece.length > maxLen) break;
+    parts.push(piece);
+    total += sep + piece.length;
+  }
+  return parts.length > 0 ? parts.join(",") : null;
+}
+
+export type CatchupAskActionTarget = "approve_pass" | "retry" | "open_agent" | null;
+export type CatchupUnstickActionTarget = "open_url" | "open_agent" | null;
+
+export type CatchupActionCapabilities = {
+  readonly canOpenAgent: boolean;
+  readonly canApprovePass: boolean;
+  readonly canRetry: boolean;
+  readonly canOpenUrl: boolean;
+};
+
+/**
+ * Resolves the concrete interactive handler for an `ask` block given the card's
+ * available callbacks. Only `decide` and `open` map to `open_agent`; `publish`
+ * and `queue` have no dedicated inline RPC handler on CatchupBoardCallbacks and
+ * must not fall back to `open_agent` with a misleading button label.
+ */
+export function resolveAskBlockActionTarget(
+  block: CatchupAskBlock,
+  caps: CatchupActionCapabilities,
+): CatchupAskActionTarget {
+  if (block.actionKind === "approve_pass") {
+    return caps.canApprovePass ? "approve_pass" : null;
+  }
+  if (block.actionKind === "retry") {
+    return caps.canRetry ? "retry" : null;
+  }
+  if (block.actionKind === "decide" || block.actionKind === "open") {
+    return caps.canOpenAgent ? "open_agent" : null;
+  }
+  return null;
+}
+
+/**
+ * Resolves the concrete interactive handler for an `unstick` block: prefers
+ * opening its sanitized external URL when `canOpenUrl` is available, otherwise
+ * falls back to opening the agent thread when `canOpenAgent` is available.
+ */
+export function resolveUnstickBlockActionTarget(
+  block: CatchupUnstickBlock,
+  caps: CatchupActionCapabilities,
+): CatchupUnstickActionTarget {
+  if (block.url && caps.canOpenUrl) return "open_url";
+  if (caps.canOpenAgent) return "open_agent";
+  return null;
+}
+
+/**
+ * Computes which Row-5 card actions are already handled by sanitized `blocks`
+ * so the card never renders duplicate buttons (e.g. duplicate "Open thread"
+ * when an `unstick` block lacks a URL or lacks an `onOpenUrl` callback).
+ */
+export function resolveBlockActionOwnership(
+  blocks: readonly CatchupBlock[],
+  caps: CatchupActionCapabilities,
+): {
+  readonly handlesOpenAgent: boolean;
+  readonly handlesApprovePass: boolean;
+  readonly handlesRetry: boolean;
+} {
+  let handlesOpenAgent = false;
+  let handlesApprovePass = false;
+  let handlesRetry = false;
+  for (const block of blocks) {
+    if (block.type === "ask") {
+      const target = resolveAskBlockActionTarget(block, caps);
+      if (target === "open_agent") handlesOpenAgent = true;
+      else if (target === "approve_pass") handlesApprovePass = true;
+      else if (target === "retry") handlesRetry = true;
+    } else if (block.type === "unstick") {
+      if (resolveUnstickBlockActionTarget(block, caps) === "open_agent") {
+        handlesOpenAgent = true;
+      }
+    }
+  }
+  return { handlesOpenAgent, handlesApprovePass, handlesRetry };
 }

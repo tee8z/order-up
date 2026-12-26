@@ -22,7 +22,7 @@ See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fle
 
 ## Daily workflow
 
-1. Open **Now** to triage blockers, review finished threads, and track active work across projects. **Now** opens in **Board** layout by default; switch to **List** for the classic Andon view. Mark a finished item **✓ Checked** to move it to **Done today** until newer activity arrives.
+1. Open **Now** to triage blockers, review finished threads, and track active work across projects. **Now** opens in **Board** layout by default; switch to **List** for the classic Andon view. In **Board** layout, blocking cards display an inline source-of-truth excerpt and typed visual blocks (`Show`, at most one `Ask`, or `Unstick`) so you can verify context before acting. Mark a finished item **✓ Checked** to move it to **Done today** until newer activity arrives.
 2. Use **+ New task** to create work. Check the target and branch before submitting.
 3. Follow the Kitchen Brigade in **Builder**. The Pass shows queued pull requests and recent failures.
 4. Use **Health** to investigate repeated failures. Compare results in **Evals** before changing **Providers**.

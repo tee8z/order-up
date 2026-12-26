@@ -9,11 +9,18 @@
 import type { BuilderSummary } from "../shared/builder-board";
 import {
   CATCHUP_BUCKETS,
+  cleanReceiptText,
+  sanitizeCatchupBlocks,
+  sanitizeCatchupSourceContext,
+  scrubCatchupText,
   type CatchupActor,
+  type CatchupBlock,
   type CatchupBucket,
   type CatchupCard,
   type CatchupGroupBy,
   type CatchupReceipt,
+  type CatchupShowRow,
+  type CatchupSourceContext,
   type CatchupState,
 } from "../shared/catchup";
 import { sanitizeExternalUrl } from "../shared/host";
@@ -177,6 +184,9 @@ function lookupReceipt(
   return null;
 }
 
+// Checkable Order Up cards do not carry revisioned blocks today (only non-dismissable
+// `needs_you` and Pass `approve_pass` cards emit blocks); Ghost Kitchen Slice 3 folds
+// `blockWatermarkSegment(blocks)` into its own `observeThreadWatermark` key.
 function lookupCheckedAt(
   state: CatchupState | null | undefined,
   keys: readonly (string | null | undefined)[],
@@ -353,22 +363,98 @@ export function buildCatchupBoard(input: {
     }
 
     const useExcerpt = Boolean(receiptEntry?.text && isGenericAttentionReason(item.reason));
+    const actor = buildRuntimeActor(linkedAgent, item.meta, item.kind === "run" ? "Order Up" : null);
+    const effectiveAge = item.ageText ?? formatAgeMs(activityMs, nowMs);
+    const rawExcerpt = useExcerpt ? receiptEntry!.text : item.reason;
+    const excerptText = cleanReceiptText(rawExcerpt) ?? scrubCatchupText(rawExcerpt);
+    const sourceKind =
+      item.kind === "agent"
+        ? "thread"
+        : item.kind === "stale_gate" || item.kind === "witness"
+          ? "check"
+          : "issue";
+    const sourceOfTruth: CatchupSourceContext | null = sanitizeCatchupSourceContext({
+      kind: sourceKind,
+      label: item.badgeLabel,
+      author: actor?.name ?? null,
+      timestamp: effectiveAge,
+      excerpt: excerptText,
+      url: prUrl,
+    });
+    const showRows: CatchupShowRow[] = [];
+    if (item.context) {
+      showRows.push({ label: "Target", value: item.context, tone: "muted" });
+    }
+    if (item.confidence) {
+      showRows.push({
+        label: "Signal",
+        value: item.confidence.label,
+        tone: item.confidence.tone,
+      });
+    }
+    const rawBlocks: CatchupBlock[] = [];
+    if (showRows.length > 0) {
+      rawBlocks.push({
+        id: "evidence",
+        revision: 1,
+        updatedAtMs: activityMs || null,
+        type: "show",
+        variant: "evidence",
+        title: null,
+        rows: showRows,
+      });
+    }
+    if (item.action === "retry" && item.runId) {
+      rawBlocks.push({
+        id: "action-retry",
+        revision: 1,
+        updatedAtMs: activityMs || null,
+        type: "ask",
+        prompt: "Review the failure above and retry when ready.",
+        actionLabel: "Retry",
+        actionKind: "retry",
+        tone: "warning",
+      });
+    } else if (item.kind === "agent" && item.agentId) {
+      rawBlocks.push({
+        id: "unstick-agent",
+        revision: 1,
+        updatedAtMs: activityMs || null,
+        type: "unstick",
+        kind: item.badgeLabel.toLowerCase().includes("permission") ? "permission" : "decision",
+        prompt: "Agent is paused waiting for your response in this thread.",
+        actionLabel: "Open thread",
+        url: null,
+      });
+    } else if (item.agentId) {
+      rawBlocks.push({
+        id: "ask-decide",
+        revision: 1,
+        updatedAtMs: activityMs || null,
+        type: "ask",
+        prompt: "Your call is needed before work can continue.",
+        actionLabel: "Open thread",
+        actionKind: item.action === "open" ? "open" : "decide",
+        tone: "primary",
+      });
+    }
+    const blocks = sanitizeCatchupBlocks(rawBlocks);
     cards.push({
       key: item.key,
       bucket: "needs_you",
       priority: item.priority,
       containerKey,
       containerLabel,
-      actor: buildRuntimeActor(linkedAgent, item.meta, item.kind === "run" ? "Order Up" : null),
+      actor,
       title: item.title,
       subtitle: item.subtitle,
       context: item.context,
       statusLine: item.badgeLabel,
       statusTone: item.signal === "stopped" ? "danger" : "warning",
-      receipt: useExcerpt ? receiptEntry!.text : item.reason,
+      receipt: excerptText,
       receiptSource: useExcerpt ? receiptEntry!.source : "status",
       activityMs,
-      ageText: item.ageText ?? formatAgeMs(activityMs, nowMs),
+      ageText: effectiveAge,
       unseen: true,
       canCheck: false,
       checkedAtMs: null,
@@ -384,6 +470,8 @@ export function buildCatchupBoard(input: {
       healthProject: item.healthProject ?? null,
       watcherFingerprint: item.watcherFingerprint ?? null,
       confidence: item.confidence ?? null,
+      sourceOfTruth,
+      blocks: blocks.length > 0 ? blocks : null,
     });
   }
 
@@ -404,10 +492,47 @@ export function buildCatchupBoard(input: {
       row.message?.trim() ||
       `${row.source_ref} → ${row.target_ref} · ${row.source_head.slice(0, 12)}`;
     const passActivityMs = parseIsoMs(linkedWs?.row.movedAt);
+    const passNeedsAction = Boolean(row.can_approve || row.can_enqueue);
+    const passSourceOfTruth = passNeedsAction
+      ? sanitizeCatchupSourceContext({
+          kind: "pr",
+          label: "The Pass",
+          author: row.target,
+          timestamp: formatAgeMs(passActivityMs, nowMs) ?? "Pass",
+          excerpt: receipt,
+          url: prUrl,
+        })
+      : null;
+    const passBlocks = passNeedsAction
+      ? sanitizeCatchupBlocks([
+          {
+            id: "pass-summary",
+            revision: 1,
+            updatedAtMs: passActivityMs || null,
+            type: "show",
+            variant: "evidence",
+            title: null,
+            rows: [
+              { label: "Branch", value: `${row.source_ref} → ${row.target_ref}`, tone: "muted" },
+              { label: "Head", value: row.source_head.slice(0, 12), tone: "accent" },
+            ],
+          },
+          {
+            id: "pass-approve",
+            revision: 1,
+            updatedAtMs: passActivityMs || null,
+            type: "ask",
+            prompt: "Verified head is ready for landing approval.",
+            actionLabel: "Approve head",
+            actionKind: "approve_pass",
+            tone: "primary",
+          },
+        ])
+      : [];
     cards.push({
       key: uniqueKey(`pass:${row.id ?? row.run_id ?? `${row.target}:${row.source_head}`}`),
       bucket: "ready_to_check",
-      priority: row.can_approve || row.can_enqueue ? 0 : 2,
+      priority: passNeedsAction ? 0 : 2,
       containerKey: linkedWs?.projectKey ?? projKey,
       containerLabel: linkedWs?.projectLabel ?? row.target,
       actor: { name: "The Pass", badge: row.state, kind: "station" },
@@ -415,12 +540,12 @@ export function buildCatchupBoard(input: {
       subtitle: null,
       context: linkedWs?.row.issueRef ?? row.source_head.slice(0, 12),
       statusLine,
-      statusTone: row.can_approve || row.can_enqueue ? "warning" : "accent",
+      statusTone: passNeedsAction ? "warning" : "accent",
       receipt,
       receiptSource: "status",
       activityMs: passActivityMs,
       ageText: formatAgeMs(passActivityMs, nowMs) ?? "Pass",
-      unseen: Boolean(row.can_approve || row.can_enqueue),
+      unseen: passNeedsAction,
       canCheck: false,
       checkedAtMs: null,
       agentId: null,
@@ -429,9 +554,11 @@ export function buildCatchupBoard(input: {
       issueId: linkedWs?.row.issueId ?? null,
       prUrl,
       artifactUrl: null,
-      action: row.can_approve || row.can_enqueue ? "approve_pass" : null,
+      action: passNeedsAction ? "approve_pass" : null,
       passHead: row.source_head,
       hasHistory: Boolean(linkedWs?.row.issueRef),
+      sourceOfTruth: passSourceOfTruth,
+      blocks: passBlocks.length > 0 ? passBlocks : null,
     });
   }
 
