@@ -199,8 +199,8 @@ pub(crate) async fn store(
         .map_err(|e| anyhow::anyhow!("failed to persist merge recovery state: {e}"))
 }
 
-pub(crate) async fn clear(deps: &LandQueueDeps, entry_id: i64) {
-    let _ = deps.db.delete_setting(key(entry_id)).await;
+pub(crate) async fn clear(db: &order_up_db::OrderUpWriteDb, entry_id: i64) {
+    let _ = db.delete_setting(key(entry_id)).await;
 }
 
 /// Authorized Paseo recoveries already spent on this entry; survives dequeue and merge.

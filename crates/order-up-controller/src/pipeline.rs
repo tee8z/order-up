@@ -8228,14 +8228,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .targets
             .get(&run.target_id)
             .cloned();
-        let exact_review = target.as_ref().is_some_and(|profile| {
-            profile.uses_git_queue()
-                || (profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
-                    && !profile
-                        .merge
-                        .active_auto_bounds()
-                        .is_some_and(|b| b.allow_carried_review))
-        });
+        let is_skill_consolidate =
+            run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK);
+        let exact_review = is_skill_consolidate
+            || target.as_ref().is_some_and(|profile| {
+                profile.uses_git_queue()
+                    || (profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
+                        && !profile
+                            .merge
+                            .active_auto_bounds()
+                            .is_some_and(|b| b.allow_carried_review))
+            });
         // A carried verdict does not attest to the exact head being landed.
         if let Some(current_id) = identity.as_ref().filter(|_| !exact_review) {
             if let Ok(Some(prior_rev)) = self

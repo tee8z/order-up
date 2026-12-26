@@ -32,7 +32,7 @@ async fn transition(
 }
 
 async fn recheck(deps: &LandQueueDeps, entry: &LandQueueEntry) -> Result<AdvanceOutcome> {
-    transition(
+    let updated = transition(
         deps,
         entry,
         LandQueueState::Queued,
@@ -40,6 +40,9 @@ async fn recheck(deps: &LandQueueDeps, entry: &LandQueueEntry) -> Result<Advance
         "Target moved. Rebuilding and re-verifying the fast-forward candidate.",
     )
     .await?;
+    if updated {
+        clear_skill_verification_binding(deps, entry.id).await;
+    }
     Ok(AdvanceOutcome::Requeued)
 }
 
@@ -186,6 +189,7 @@ pub(super) async fn prepare(
         )
         .await?;
     store_pending_push_head(deps, entry.id, &head).await?;
+    record_controller_head(deps, entry.id, source).await?;
     candidate
         .push_head(&entry.base_branch, &entry.branch)
         .await?;
@@ -395,7 +399,6 @@ pub(super) async fn land(
         "Fast-forwarded to the verified SHA.",
     )
     .await?;
-    clear_exec_error_count(deps, entry.id).await;
-    let _ = deps.db.delete_setting(proof_key(entry.id)).await;
+    clear_entry_transient_state(&deps.db, entry.id).await;
     Ok(AdvanceOutcome::Merged)
 }

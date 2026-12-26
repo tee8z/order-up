@@ -289,6 +289,49 @@ pub(super) async fn advance_waiting_checks(
         }
     }
 
+    // Revalidate any persisted `skill-consolidate` verification binding immediately
+    // before merge admission (covering BOTH `FastForward` and `Squash`/`Merge` in
+    // `Manual` and `Auto` modes) so cancellation, supersession, base drift, or
+    // head/PR drift during `WaitingChecks` can never land a stale or invalid skill PR.
+    match revalidate_skill_consolidate_for_merge_admission(
+        deps,
+        profile,
+        entry,
+        &verified_head,
+        &live_info,
+    )
+    .await?
+    {
+        SkillAdmissionOutcome::Valid => {}
+        SkillAdmissionOutcome::RequeueForBaseDrift {
+            verified_base,
+            live_base,
+        } => {
+            let err = anyhow::Error::new(AdapterError::conflict(
+                Some(409),
+                format!(
+                    "Base branch was modified from `{}` to `{}` while waiting for checks.",
+                    short(&verified_base),
+                    short(&live_base),
+                ),
+            ));
+            return Ok(handle_merge_refusal(deps, profile, entry, &verified_head, err).await);
+        }
+        SkillAdmissionOutcome::Refuse(reason) => {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                reason.clone(),
+                Vec::new(),
+                true,
+            )
+            .await;
+            merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
+    }
+
     if profile.merge.land == LandStrategy::FastForward {
         let checks = FastForwardChecks {
             profile,

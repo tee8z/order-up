@@ -8297,10 +8297,11 @@ impl Controller {
             .deps
             .db
             .read_handle()
-            .latest_run_id_for_pr_url(&info.url)
-            .await
-            .ok()
-            .flatten();
+            .runs_for_canonical_pr(&profile.repository, pr_number)
+            .await?
+            .into_iter()
+            .next()
+            .map(|r| r.id);
 
         let queued_by = request
             .queued_by

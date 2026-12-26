@@ -1152,4 +1152,16 @@ impl GitOps {
         std::fs::rename(&staging, &dest)?;
         Ok(dest)
     }
+
+    /// Unpack objects from a local git bundle into `repo`'s object database
+    /// without creating or updating any local refs.
+    pub async fn unbundle(&self, repo: &Path, bundle_path: &Path) -> AdapterResult<()> {
+        self.run_git(
+            repo,
+            &["bundle", "unbundle", &bundle_path.to_string_lossy()],
+            Duration::from_secs(120),
+        )
+        .await?;
+        Ok(())
+    }
 }

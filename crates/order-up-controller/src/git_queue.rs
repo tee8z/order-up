@@ -552,6 +552,7 @@ async fn verify(
         pr_number: None,
         run_id: Some(proof.run_id.as_str()),
         batch: false,
+        task_kind: None,
     };
     match verify_git_candidate(deps, profile, context, repo, base, head, cancel).await? {
         LandVerifyResult::Passed {
@@ -1336,6 +1337,7 @@ async fn run_git_batch_inner(
             pr_number: None,
             run_id: Some(proof.run_id.as_str()),
             batch: is_batch,
+            task_kind: None,
         };
         let verify_res =
             if deps.config.runtime == RuntimeMode::Remote && !deps.config.sandbox_verification() {
