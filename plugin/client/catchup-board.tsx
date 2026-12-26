@@ -44,7 +44,9 @@ export type CatchupBoardCallbacks = {
   readonly onDismissEscalation?: (fingerprint: string) => void;
   readonly onOpenBuilder?: () => void;
   readonly onOpenHealth?: (project?: string) => void;
+  readonly onRetryCatchup?: () => void;
   readonly checkingKey?: string | null;
+  readonly checkingKeys?: ReadonlySet<string> | null;
   readonly retryingRunId?: string | null;
   readonly approvingRunId?: string | null;
   readonly dismissingFingerprint?: string | null;
@@ -447,12 +449,14 @@ function CatchupCardView({
   card,
   compact,
   showContainer,
+  catchupUnavailable,
   c,
   callbacks,
 }: {
   card: CatchupCard;
   compact: boolean;
   showContainer: boolean;
+  catchupUnavailable: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
 }) {
@@ -470,7 +474,10 @@ function CatchupCardView({
       ? HEAT_LAMP_TINT
       : c.surface1;
 
-  const isChecking = callbacks.checkingKey === card.key;
+  const isChecking = Boolean(
+    callbacks.checkingKeys?.has(card.key) || callbacks.checkingKey === card.key,
+  );
+  const checkDisabled = isChecking || catchupUnavailable;
   const isRetrying = Boolean(card.runId && callbacks.retryingRunId === card.runId);
   const isApproving = Boolean(card.runId && callbacks.approvingRunId === card.runId);
   const isDismissing = Boolean(
@@ -691,9 +698,13 @@ function CatchupCardView({
           <CardActionButton
             label={isChecking ? "Saving…" : "✓ Checked"}
             tone="success"
-            disabled={isChecking}
+            disabled={checkDisabled}
             c={c}
-            a11y={`Mark ${card.title} checked`}
+            a11y={
+              catchupUnavailable
+                ? `Cannot mark ${card.title} checked while catch-up state is unavailable`
+                : `Mark ${card.title} checked`
+            }
             onPress={() => callbacks.onCheck!(card)}
           />
         )}
@@ -701,10 +712,32 @@ function CatchupCardView({
           <CardActionButton
             label={isChecking ? "Saving…" : "Reopen"}
             tone="subtle"
-            disabled={isChecking}
+            disabled={checkDisabled}
             c={c}
-            a11y={`Move ${card.title} back to Ready to check`}
+            a11y={
+              catchupUnavailable
+                ? `Cannot reopen ${card.title} while catch-up state is unavailable`
+                : `Move ${card.title} back to Ready to check`
+            }
             onPress={() => callbacks.onUncheck!(card)}
+          />
+        )}
+        {card.openBuilder && callbacks.onOpenBuilder && (
+          <CardActionButton
+            label="Open Builder"
+            tone={!canOpenAgent ? "primary" : "subtle"}
+            c={c}
+            a11y={`Open Builder for ${card.title}`}
+            onPress={() => callbacks.onOpenBuilder!()}
+          />
+        )}
+        {(card.openHealth || Boolean(card.healthProject)) && callbacks.onOpenHealth && (
+          <CardActionButton
+            label="Inspect in Health"
+            tone={!canOpenAgent ? "primary" : "subtle"}
+            c={c}
+            a11y={`Inspect ${card.title} in Health`}
+            onPress={() => callbacks.onOpenHealth!(card.healthProject ?? undefined)}
           />
         )}
         {card.prUrl && callbacks.onOpenUrl && (
@@ -761,11 +794,13 @@ function CatchupCardView({
 function DesktopColumns({
   byBucket,
   showContainer,
+  catchupUnavailable,
   c,
   callbacks,
 }: {
   byBucket: Readonly<Record<CatchupBucket, readonly CatchupCard[]>>;
   showContainer: boolean;
+  catchupUnavailable: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
 }) {
@@ -829,6 +864,7 @@ function DesktopColumns({
                   card={card}
                   compact={false}
                   showContainer={showContainer}
+                  catchupUnavailable={catchupUnavailable}
                   c={c}
                   callbacks={callbacks}
                 />
@@ -845,12 +881,14 @@ function LaneBlock({
   lane,
   compact,
   phoneFilter,
+  catchupUnavailable,
   c,
   callbacks,
 }: {
   lane: CatchupLane;
   compact: boolean;
   phoneFilter: PhoneFilter;
+  catchupUnavailable: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
 }) {
@@ -965,6 +1003,7 @@ function LaneBlock({
                         card={card}
                         compact
                         showContainer={showContainerOnCard}
+                        catchupUnavailable={catchupUnavailable}
                         c={c}
                         callbacks={callbacks}
                       />
@@ -980,6 +1019,7 @@ function LaneBlock({
                 card={card}
                 compact
                 showContainer={showContainerOnCard}
+                catchupUnavailable={catchupUnavailable}
                 c={c}
                 callbacks={callbacks}
               />
@@ -989,6 +1029,7 @@ function LaneBlock({
           <DesktopColumns
             byBucket={lane.byBucket}
             showContainer={showContainerOnCard}
+            catchupUnavailable={catchupUnavailable}
             c={c}
             callbacks={callbacks}
           />
@@ -1002,6 +1043,9 @@ export function CatchupBoard({
   compact,
   loading,
   errorText,
+  catchupErrorText,
+  catchupUnavailable = false,
+  catchupLoading = false,
   c,
   callbacks,
   containerGroupLabel = "By project",
@@ -1010,6 +1054,9 @@ export function CatchupBoard({
   compact: boolean;
   loading?: boolean;
   errorText?: string | null;
+  catchupErrorText?: string | null;
+  catchupUnavailable?: boolean;
+  catchupLoading?: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
   containerGroupLabel?: string;
@@ -1175,6 +1222,70 @@ export function CatchupBoard({
         </View>
       </View>
 
+      {!!catchupErrorText && (
+        <View
+          testID="catchup-error-banner"
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 10,
+            padding: 12,
+            marginBottom: 10,
+            borderWidth: 1,
+            borderColor: c.statusWarning,
+            borderLeftWidth: 4,
+            borderLeftColor: c.statusWarning,
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <View style={{ flex: 1, flexShrink: 1, minWidth: 0, marginRight: 8 }}>
+            <Text
+              accessibilityRole="alert"
+              style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}
+            >
+              {catchupUnavailable
+                ? "Catch-up state unavailable"
+                : "Catch-up refresh failed (showing last saved state)"}
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }}>
+              {catchupErrorText}
+            </Text>
+          </View>
+          {callbacks.onRetryCatchup && (
+            <CardActionButton
+              label={catchupLoading ? "Retrying…" : "Retry"}
+              tone="warning"
+              disabled={catchupLoading}
+              c={c}
+              a11y="Retry loading catch-up state"
+              onPress={() => callbacks.onRetryCatchup!()}
+            />
+          )}
+        </View>
+      )}
+
+      {!!errorText && model.cards.length > 0 && (
+        <View
+          testID="catchup-board-error-banner"
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 10,
+            padding: 12,
+            marginBottom: 10,
+            borderWidth: 1,
+            borderColor: c.statusDanger,
+            borderLeftWidth: 4,
+            borderLeftColor: c.statusDanger,
+          }}
+        >
+          <Text accessibilityRole="alert" style={{ color: c.foregroundMuted, fontSize: 12.5 }}>
+            {errorText}
+          </Text>
+        </View>
+      )}
+
       {loading && model.cards.length === 0 ? (
         <View
           style={{
@@ -1189,6 +1300,7 @@ export function CatchupBoard({
         </View>
       ) : errorText && model.cards.length === 0 ? (
         <View
+          testID="catchup-board-error-empty"
           style={{
             backgroundColor: c.surface1,
             borderRadius: 10,
@@ -1197,31 +1309,58 @@ export function CatchupBoard({
             borderColor: c.border,
           }}
         >
-          <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{errorText}</Text>
+          <Text accessibilityRole="alert" style={{ color: c.foregroundMuted, fontSize: 13 }}>
+            {errorText}
+          </Text>
         </View>
       ) : visibleCount === 0 ? (
-        <View
-          style={{
-            backgroundColor: c.surface1,
-            borderRadius: 10,
-            padding: 16,
-            borderWidth: 1,
-            borderColor: c.border,
-            borderLeftWidth: 4,
-            borderLeftColor: c.statusSuccess,
-          }}
-        >
-          <Text style={{ color: c.statusSuccess, fontSize: 15, fontWeight: "700" }}>
-            ✓ All caught up
-          </Text>
-          <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 3 }}>
-            {compact && phoneFilter === "catchup" && model.counts.done_today > 0
-              ? `Nothing waiting or active. ${model.counts.done_today} wrapped up today under Done.`
-              : compact && phoneFilter !== "catchup"
-                ? BUCKET_META[phoneFilter].emptyText
-                : "No active threads, unseen completions, or changes today."}
-          </Text>
-        </View>
+        catchupErrorText || errorText ? (
+          <View
+            testID="catchup-empty-unavailable"
+            style={{
+              backgroundColor: c.surface1,
+              borderRadius: 10,
+              padding: 16,
+              borderWidth: 1,
+              borderColor: c.border,
+              borderLeftWidth: 4,
+              borderLeftColor: c.statusWarning,
+            }}
+          >
+            <Text style={{ color: c.statusWarning, fontSize: 14, fontWeight: "700" }}>
+              Unable to confirm catch-up status
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 3 }}>
+              {catchupErrorText
+                ? "Retry above to reload checked state and receipts before clearing this board."
+                : "Reconnect to order-up-server to confirm whether any workstreams need attention."}
+            </Text>
+          </View>
+        ) : (
+          <View
+            testID="catchup-all-caught-up"
+            style={{
+              backgroundColor: c.surface1,
+              borderRadius: 10,
+              padding: 16,
+              borderWidth: 1,
+              borderColor: c.border,
+              borderLeftWidth: 4,
+              borderLeftColor: c.statusSuccess,
+            }}
+          >
+            <Text style={{ color: c.statusSuccess, fontSize: 15, fontWeight: "700" }}>
+              ✓ All caught up
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 3 }}>
+              {compact && phoneFilter === "catchup" && model.counts.done_today > 0
+                ? `Nothing waiting or active. ${model.counts.done_today} wrapped up today under Done.`
+                : compact && phoneFilter !== "catchup"
+                  ? BUCKET_META[phoneFilter].emptyText
+                  : "No active threads, unseen completions, or changes today."}
+            </Text>
+          </View>
+        )
       ) : (
         lanes.map((lane) => (
           <LaneBlock
@@ -1229,6 +1368,7 @@ export function CatchupBoard({
             lane={lane}
             compact={compact}
             phoneFilter={phoneFilter}
+            catchupUnavailable={catchupUnavailable}
             c={c}
             callbacks={callbacks}
           />
