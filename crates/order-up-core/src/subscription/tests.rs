@@ -240,3 +240,190 @@ fn invalid_intervals_fail_closed_without_timestamp_overflow() {
         .validate(Some(&sample), u64::MAX - 1)
         .is_ok());
 }
+
+// Synthetic inputs for one requested runner/model/window. The fixture assumes
+// an independent registry, fresh generations and an authenticated channel.
+// None of those guarantees come from Validator or the snapshot.
+#[derive(Default)]
+struct Registry {
+    candidates: Vec<Binding<'static>>,
+}
+
+enum Origin {
+    Authenticated,
+    Untrusted,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    UntrustedOrigin,
+    Unbound,
+    Ambiguous,
+    Validation(Rejection),
+}
+
+impl Registry {
+    fn receive(&self, origin: Origin, sample: &Snapshot<'_>, now: u64) -> Result<Window, Refusal> {
+        if matches!(origin, Origin::Untrusted) {
+            return Err(Refusal::UntrustedOrigin);
+        }
+        // Resolve at delivery. Never let the payload pick a candidate.
+        let expected = match self.candidates.as_slice() {
+            [] => return Err(Refusal::Unbound),
+            [only] => *only,
+            _ => return Err(Refusal::Ambiguous),
+        };
+        offline(expected)
+            .validate(Some(sample), now)
+            .map_err(Refusal::Validation)
+    }
+}
+
+#[test]
+fn matching_fields_cannot_authenticate_a_measurement() {
+    let registry = Registry {
+        candidates: vec![BINDING],
+    };
+    let forged = Snapshot {
+        remaining_bps: Some(0),
+        ..SAMPLE
+    };
+    // Even an independent expectation cannot detect a forged matching claim.
+    assert_eq!(
+        offline(BINDING).validate(Some(&forged), 1_001),
+        Ok(Window::Exhausted)
+    );
+    let denied = registry.receive(Origin::Untrusted, &forged, 1_001);
+    assert_eq!(denied, Err(Refusal::UntrustedOrigin));
+    assert_eq!(format!("{denied:?}"), "Err(UntrustedOrigin)");
+
+    let foreign = Snapshot {
+        binding: Binding {
+            tenant: "foreign-tenant",
+            ..BINDING
+        },
+        ..forged
+    };
+    // Copying the claim into the expectation also hides a scope mismatch.
+    assert_eq!(
+        offline(foreign.binding).validate(Some(&foreign), 1_001),
+        Ok(Window::Exhausted)
+    );
+    let mismatch = registry.receive(Origin::Authenticated, &foreign, 1_001);
+    assert_eq!(
+        mismatch,
+        Err(Refusal::Validation(Rejection::BindingMismatch))
+    );
+    assert_eq!(format!("{mismatch:?}"), "Err(Validation(BindingMismatch))");
+}
+
+#[test]
+fn delayed_results_require_the_current_login_even_when_the_first_account_returns() {
+    let slot = |login_generation| Binding {
+        login_generation,
+        ..BINDING
+    };
+    let reading = |generation, observed_at| Snapshot {
+        binding: slot(generation),
+        observed_at,
+        ..SAMPLE
+    };
+    let available = Ok(Window::RemainingBps(NonZeroU16::new(3_750).unwrap()));
+    let mut registry = Registry::default();
+    registry.candidates.push(slot("a-1"));
+    let first = reading("a-1", 1_000);
+    assert_eq!(
+        registry.receive(Origin::Authenticated, &first, 1_000),
+        available
+    );
+
+    // Logout revokes A. An interrupted replacement never publishes B's first generation.
+    registry.candidates.clear();
+    let interrupted = reading("b-1", 1_001);
+    for sample in [first, interrupted] {
+        assert_eq!(
+            registry.receive(Origin::Authenticated, &sample, 1_001),
+            Err(Refusal::Unbound)
+        );
+    }
+    registry.candidates.push(slot("b-2"));
+    let second = reading("b-2", 1_002);
+    assert_eq!(
+        registry.receive(Origin::Authenticated, &second, 1_002),
+        available
+    );
+
+    // Restart loses continuity. Re-enrolling A on the same slot issues a new generation.
+    let mut restarted = Registry::default();
+    assert_eq!(
+        restarted.receive(Origin::Authenticated, &second, 1_003),
+        Err(Refusal::Unbound)
+    );
+    restarted.candidates.push(slot("a-2"));
+    for delayed in [first, interrupted, second] {
+        assert_eq!(
+            restarted.receive(Origin::Authenticated, &delayed, 1_004),
+            Err(Refusal::Validation(Rejection::BindingMismatch))
+        );
+    }
+    let current = reading("a-2", 1_004);
+    assert_eq!(
+        restarted.receive(Origin::Authenticated, &current, 1_004),
+        available
+    );
+}
+
+#[test]
+fn a_matching_payload_cannot_resolve_ambiguous_scope_or_bucket() {
+    for other in [
+        Binding {
+            target: "other-target",
+            ..BINDING
+        },
+        Binding {
+            bucket: "other-bucket",
+            ..BINDING
+        },
+    ] {
+        let mut registry = Registry {
+            candidates: vec![BINDING, other],
+        };
+        assert_eq!(
+            registry.receive(Origin::Authenticated, &SAMPLE, 1_001),
+            Err(Refusal::Ambiguous)
+        );
+        registry.candidates.truncate(1);
+        assert_eq!(
+            registry.receive(Origin::Authenticated, &SAMPLE, 1_001),
+            Ok(Window::RemainingBps(NonZeroU16::new(3_750).unwrap()))
+        );
+    }
+}
+
+#[test]
+fn authenticated_delivery_preserves_observation_time_and_measurement() {
+    let registry = Registry {
+        candidates: vec![BINDING],
+    };
+    let cached = Snapshot {
+        observed_at: 1_010,
+        ..SAMPLE
+    };
+    let receive = |sample, now| registry.receive(Origin::Authenticated, sample, now);
+    assert_eq!(
+        receive(&cached, 1_040),
+        Ok(Window::RemainingBps(NonZeroU16::new(3_750).unwrap()))
+    );
+    let invalid = Snapshot {
+        remaining_bps: Some(u16::MAX),
+        ..cached
+    };
+    assert_eq!(
+        receive(&invalid, 1_040),
+        Err(Refusal::Validation(Rejection::InvalidMeasurement))
+    );
+    assert_eq!(
+        receive(&cached, 1_070),
+        Err(Refusal::Validation(Rejection::Stale))
+    );
+}
