@@ -23,9 +23,9 @@ use uuid::Uuid;
 
 use order_up_adapters::cluster::SandboxControl;
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
-use order_up_adapters::error::AdapterError;
+use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::GitOps;
-use order_up_adapters::github::{CreateDraftPrRequest, GitHub, PullRequestState};
+use order_up_adapters::github::{self, CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
     coder_assumptions_with_status, coder_friction, evaluate_verdict_for_review,
     extract_attempt_events, ordered_review_schema, provider_limit_notice, summarize_agent_logs,
@@ -37,6 +37,7 @@ use order_up_adapters::verifier::{
     VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
 use order_up_core::config::TargetProfile;
+use order_up_core::forge::PrRef;
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::{
     can_carry_forward_review, VerificationReceiptSource, VerificationTier,
@@ -4542,10 +4543,10 @@ impl PipelineContext {
                             prior.number, prior.branch
                         ));
                     } else if let Some(url) = &run.pr_url {
-                        let (repo, number) = order_up_adapters::github::parse_pr_url(url)?;
-                        if !repo.eq_ignore_ascii_case(&profile.repository) {
+                        let Some(pr) = parse_target_pr(url, &profile.repository)? else {
                             bail!("Existing PR belongs to a different repository.");
-                        }
+                        };
+                        let number = pr.number();
                         prompt.push_str(&format!("\n\nUpdate the existing PR using `--pr {number}` for status, checkout and publish."));
                     }
                     prompt.push_str(r#"
@@ -10485,18 +10486,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // read-only so read-only daemons never need GitHub write credentials.
         if !named_review && existing.is_none() {
             if let Some(ref recorded_url) = run.pr_url {
-                if let Ok((pr_repo, pr_number)) =
-                    order_up_adapters::github::parse_pr_url(recorded_url)
-                {
-                    if pr_repo.eq_ignore_ascii_case(&profile.repository) {
-                        if let Ok(view) = self.github.view_pr(recorded_url).await {
-                            if view.head_ref_oid == head {
-                                existing = Some(order_up_adapters::github::BranchPrMatch {
-                                    url: view.url,
-                                    number: pr_number,
-                                    state: view.state,
-                                });
-                            }
+                if let Ok(Some(pr)) = parse_target_pr(recorded_url, &profile.repository) {
+                    if let Ok(view) = self.github.view_pr(recorded_url).await {
+                        if view.head_ref_oid == head {
+                            existing = Some(order_up_adapters::github::BranchPrMatch {
+                                url: view.url,
+                                number: pr.number(),
+                                state: view.state,
+                            });
                         }
                     }
                 }
@@ -10777,10 +10774,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 }
                 self.require_buzz_review(&run.id, head).await?;
             }
-            let promotion = order_up_adapters::github::parse_pr_url(&created_pr_url)
-                .ok()
-                .filter(|(repo, _)| auto_promote && repo.eq_ignore_ascii_case(&profile.repository))
-                .map(|(_, number)| (number, None));
+            let promotion = match parse_target_pr(&created_pr_url, &profile.repository) {
+                Ok(Some(pr)) if auto_promote => Some((pr.number(), None)),
+                _ => None,
+            };
             (created_pr_url, promotion)
         };
 
@@ -10917,11 +10914,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return Err("This controller has read-only GitHub access.");
         }
         let repository = &profile.repository;
-        let (repo, number) = order_up_adapters::github::parse_pr_url(pr_url)
-            .map_err(|_| "Invalid pull request URL.")?;
-        if !repo.eq_ignore_ascii_case(repository) {
-            return Err("The pull request belongs to another repository.");
-        }
+        let number = parse_target_pr(pr_url, repository)
+            .map_err(|_| "Invalid pull request URL.")?
+            .ok_or("The pull request belongs to another repository.")?
+            .number();
         let detail = self
             .db
             .passing_review_detail(&run.id, run.attempt, head)
@@ -11696,6 +11692,14 @@ pub(crate) fn replayed_evidence_confirms_witnesses(
         .all(|name| recorded.get(name.as_str()).and_then(Value::as_str) == Some("pass"))
 }
 
+/// Keep malformed URLs distinct from valid PRs in another repository (`Ok(None)`).
+/// Recovery and promotion skip both, but job prompts and review report them separately.
+fn parse_target_pr(url: &str, repository: &str) -> AdapterResult<Option<PrRef>> {
+    let pr = github::parse_pr_ref(url)?;
+    let matches = pr.repo().path().as_str().eq_ignore_ascii_case(repository);
+    Ok(matches.then_some(pr))
+}
+
 fn is_github_read_only_err(err: &order_up_adapters::AdapterError) -> bool {
     if err.status_code() == Some(403) {
         return true;
@@ -11738,6 +11742,39 @@ fn ceiling_checkpoint_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_pr_preserves_the_number_and_matches_repository_case_insensitively() {
+        let url = "https://github.com/Acme/App/pull/18446744073709551615/";
+        let pr = parse_target_pr(url, "ACME/app").unwrap().unwrap();
+        assert_eq!(pr.repo().path().as_str(), "acme/app");
+        assert_eq!(pr.number(), u64::MAX);
+    }
+
+    #[test]
+    fn target_pr_requires_the_whole_configured_repository() {
+        let url = "https://github.com/acme/app/pull/77";
+        for repository in ["other/app", "acme/other", "acme/app ", "acme/app/"] {
+            assert!(
+                parse_target_pr(url, repository).unwrap().is_none(),
+                "{repository:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_pr_preserves_adapter_errors_before_repository_matching() {
+        for (suffix, expected) in [
+            ("77?query", "Expected a GitHub pull request URL"),
+            ("18446744073709551616", "Invalid pull request number"),
+        ] {
+            let url = format!("https://github.com/other/app/pull/{suffix}");
+            let Err(AdapterError::Malformed { message }) = parse_target_pr(&url, "acme/app") else {
+                panic!("expected a malformed URL error for {url}");
+            };
+            assert_eq!(message, expected);
+        }
+    }
 
     fn park_lane(sup: &mut StepSupervisor, lane: &str, run_id: &str) {
         let handle = tokio::spawn(std::future::pending::<()>());
