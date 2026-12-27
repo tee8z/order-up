@@ -624,17 +624,21 @@ impl BuzzIntake<'_> {
             let Some(url) = row.pr_url.as_deref() else {
                 return LificOutcome::PrEvidenceInvalid;
             };
-            let Ok((repo, number)) = order_up_adapters::github::parse_pr_url(url) else {
+            let Ok(pr) = order_up_adapters::github::parse_pr_ref(url) else {
                 return LificOutcome::PrEvidenceInvalid;
             };
-            if !repo.eq_ignore_ascii_case(&s.repository)
+            if !pr
+                .repo()
+                .path()
+                .as_str()
+                .eq_ignore_ascii_case(&s.repository)
                 || row.published_head.as_ref() != Some(head)
                 || head.len() != 40
                 || !head.bytes().all(|c| c.is_ascii_hexdigit())
             {
                 return LificOutcome::PrEvidenceInvalid;
             }
-            evidence["pr"] = format!("https://github.com/{repo}/pull/{number}").into();
+            evidence["pr"] = pr.canonical_url().into();
             evidence["head"] = head.to_ascii_lowercase().into();
         }
         let Ok(deadline) = auth.read_deadline(id, &run).await else {

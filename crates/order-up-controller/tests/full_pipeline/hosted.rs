@@ -930,7 +930,7 @@ deployment = "Draft PR only."
         .await
         .is_none());
     h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
-        run_id,
+        run_id: run_id.clone(),
         published_head: Some("f".repeat(40)),
         ..Default::default()
     })
@@ -941,8 +941,47 @@ deployment = "Draft PR only."
         .await
         .unwrap();
     assert_eq!(published["pr"], pr);
+    assert_eq!(published["head"], "f".repeat(40));
     assert_eq!(published["run"], result["run"]);
     assert_eq!(published["root"], winner.scope.root);
+    // Matching heads alone must not expose malformed or cross-repository evidence.
+    for url in [
+        pr.replace("voltagecloud", "another-owner"),
+        pr.replace("ghost-kitchen", "another-repo"),
+        pr.replace("/pull/", "/pulls/"),
+        pr.replace("999999", "18446744073709551616"),
+        format!("{pr}?view=files"),
+    ] {
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run_id.clone(),
+            pr_url: Some(url.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            intake
+                .lific(&winner.host(), Delivery::Reconnect, winner.id(0), &a)
+                .await
+                .is_none(),
+            "unexpected evidence for {url}"
+        );
+    }
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id,
+        pr_url: Some("https://github.com/VoltageCloud/Ghost-Kitchen/pull/999999/".into()),
+        head: Some("F".repeat(40)),
+        published_head: Some("F".repeat(40)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        intake
+            .lific(&winner.host(), Delivery::Reconnect, winner.id(0), &a)
+            .await,
+        Some(published.clone())
+    );
     assert!(intake
         .lific(&loser.host(), Delivery::Reconnect, loser.id(0), &a)
         .await
