@@ -15,6 +15,7 @@ use order_up_core::delivery::{
     ScopedRollout,
 };
 use order_up_core::flow_map::{CheckingRun, LatestEvent};
+use order_up_core::forge::{ForgeAuthority, ForgeRepo, PrRef, PrRoute, RepoPath};
 use order_up_core::kinds::{KindChoice, KindDefinition, KindVersionRecord, RouteEntry};
 pub use order_up_core::lessons::{
     build_consolidation_brief, ConsolidationBrief, LessonExplicitness, LessonScope,
@@ -821,9 +822,11 @@ impl OrderUpReadStore {
         repository: &str,
         pr_number: u64,
     ) -> Result<Vec<RunRow>> {
-        let Some(expected) =
-            canonical_pr_url(&format!("https://github.com/{repository}/pull/{pr_number}"))
-        else {
+        let Some(path) = RepoPath::parse(repository) else {
+            return Ok(Vec::new());
+        };
+        let repo = ForgeRepo::new(ForgeAuthority::github_dotcom(), path);
+        let Some(expected) = PrRef::new(repo, pr_number, PrRoute::Pull) else {
             return Ok(Vec::new());
         };
         let rows = sqlx::query(concat!(
@@ -833,20 +836,19 @@ impl OrderUpReadStore {
              WHERE lower(rtrim(pr_url, '/')) = ? AND pr_url IS NOT NULL \
              ORDER BY created DESC, rowid DESC"
         ))
-        .bind(&expected)
+        .bind(expected.canonical_url())
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
         let mut matched = Vec::new();
         for row in &rows {
             let decoded = Self::decode_run_row(row)?;
-            let is_match = decoded
-                .pr_url
-                .as_deref()
-                .and_then(|url| canonical_pr_url(url.strip_suffix('/').unwrap_or(url)))
-                .as_deref()
-                == Some(expected.as_str());
-            if is_match {
+            // The index folds the entire URL and strips all trailing slashes.
+            // Recheck the original spelling, allowing just one slash and retaining dot segments.
+            let stored = decoded.pr_url.as_deref().and_then(|url| {
+                PrRef::parse_github_canonical(url.strip_suffix('/').unwrap_or(url))
+            });
+            if stored.as_ref() == Some(&expected) {
                 matched.push(decoded);
             }
         }
