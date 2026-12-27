@@ -415,7 +415,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     }, 15_000);
     return () => clearInterval(timer);
   }, [catchupStore]);
-  const catchupUnavailable = catchupSnap.loadError !== null && !catchupSnap.hasLoaded;
   const model = useMemo(() => buildAndonBoard({
     projects,
     workspaces,
@@ -678,13 +677,13 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           loading={serverLoading}
           errorText={serverErrorText}
           catchupErrorText={catchupSnap.loadError}
-          catchupUnavailable={catchupUnavailable}
+          catchupHasLoaded={catchupSnap.hasLoaded}
           catchupLoading={catchupSnap.loading}
           c={c}
           callbacks={{
             ...createCatchupBoardActions({
               store: catchupStore,
-              catchupUnavailable,
+              catchupUnavailable: catchupSnap.loadError !== null,
               openAgent,
             }),
             onRetryCatchup: () => {
