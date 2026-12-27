@@ -14,7 +14,7 @@ use std::num::NonZeroU64;
 pub const GITHUB_DOTCOM_AUTHORITY: &str = "github.com";
 
 /// Prefix every canonical hosted-GitHub pull request URL starts with.
-const GITHUB_PR_URL_PREFIX: &str = "https://github.com/";
+pub(crate) const GITHUB_PR_URL_PREFIX: &str = "https://github.com/";
 
 /// Head branch prefix that marks a pull request as controller-owned.
 pub const ORDER_UP_BRANCH_PREFIX: &str = "order-up/";
@@ -367,9 +367,16 @@ impl PrRoute {
     }
 }
 
+/// Validates a positive decimal without leading zeros. Delivery keys retain the digits
+/// verbatim, while only a numeric [`PrRef`] requires them to fit in a `u64`.
+pub(crate) fn pr_number_digits(raw: &str) -> Option<&str> {
+    (!raw.is_empty() && !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(raw)
+}
+
 /// A pull or merge request, parsed once from its web URL.
 ///
-/// [`PrRef::parse`] is the only PR/MR URL parser in order up. The narrower
+/// [`PrRef::parse`] parses numeric PR/MR references. The narrower
 /// [`PrRef::parse_github_canonical`] and [`PrRef::parse_github_pr`] entry points layer the
 /// two stricter spellings order up has always required on top of it rather than tokenizing
 /// a URL a second time.
@@ -420,17 +427,11 @@ impl PrRef {
             }
             _ => return None,
         };
-        if digits.is_empty()
-            || digits.starts_with('0')
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let number: u64 = digits.parse().ok()?;
+        let number: u64 = pr_number_digits(digits)?.parse().ok()?;
         Self::new(ForgeRepo::new(authority, repo_path), number, route)
     }
 
-    /// Parses exactly the canonical delivery-ledger spelling
+    /// Parses the canonical delivery-ledger spelling for numbers that fit in a `u64`
     /// `https://github.com/<owner>/<repo>/pull/<n>`: no surrounding whitespace, no
     /// `http://`, no other forge, no `/pulls/` alias, no `/-/merge_requests/` route, no
     /// trailing slash, and no query or fragment. Owner and repository name may be in any case.
