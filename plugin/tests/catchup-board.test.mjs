@@ -57,6 +57,7 @@ const {
   summarizeCatchupProjects,
 } = await import("../client/catchup-view.ts");
 const {
+  createCatchupBoardActions,
   createCatchupStore,
   resolveCheckTimestamp,
 } = await import("../client/catchup-store.ts");
@@ -1504,6 +1505,286 @@ test("OUOSS-57: a failed refresh allows dispatched writes to settle but blocks q
   assert.equal(snap.loadError, "offline");
   assert.equal(await store.uncheck(card), false);
   assert.deepEqual(writes, ["check:pending"]);
+});
+
+async function openFixture() {
+  const writes = [];
+  const saved = { checked: {}, receipts: {}, updatedAt: NOW };
+  const store = createCatchupStore({
+    fetchState: async () => saved,
+    checkRpc: async (input) => {
+      writes.push(input);
+      return input;
+    },
+    uncheckRpc: async (input) => {
+      writes.push(input);
+      return input;
+    },
+    now: () => NOW,
+  });
+  await store.refresh();
+  const card = {
+    agentId: "a", key: "agent:a", canCheck: true, blocks: null,
+    activityMs: NOW - 5000, watermarkId: "turn-1",
+  };
+  // The board creates new actions each render, retaining only the host store.
+  const actions = (openAgent, getCurrentCard) => createCatchupBoardActions({
+    store, openAgent, getCurrentCard, catchupUnavailable: store.getSnapshot().loadError !== null,
+  });
+  return { actions, card, saved, store, writes };
+}
+
+test("OUOSS-60: Open handles throws and rejections without acknowledging or surfacing host errors", async () => {
+  const { actions, card, store, writes } = await openFixture();
+  const before = store.getSnapshot();
+  const fail = () => { throw new Error("private navigation detail"); };
+  await actions(fail).onOpenAgent("a", card);
+  await actions(async () => fail()).onOpenAgent("a", card);
+  assert.equal(store.getSnapshot(), before);
+  assert.deepEqual(writes, []);
+
+  await actions((id) => {
+    assert.equal(id, "a");
+    assert.equal(store.getSnapshot(), before, "no optimistic check before synchronous dispatch");
+  }).onOpenAgent("a", card);
+  assert.deepEqual(writes, [{ key: card.key, checkedAtMs: card.activityMs, watermarkId: "turn-1" }]);
+});
+
+test("OUOSS-60: delayed Open on an untimed finished card leaves a newer receipt unseen", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "catchup-untimed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "state.json");
+  const store = createCatchupStore({
+    fetchState: () => readCatchupStateFile(file),
+    checkRpc: ({ key, checkedAtMs, watermarkId }) =>
+      markCatchupChecked(key, checkedAtMs, { file, nowMs: NOW, watermarkId }),
+    uncheckRpc: ({ key }) => unmarkCatchupChecked(key, { file, nowMs: NOW }),
+    now: () => NOW,
+  });
+  const agents = decodeAgents([{ key: encodeAgentGroup({
+    id: "untimed", workspaceId: "ws-1", provider: "codex", model: null,
+    status: "idle", requiresAttention: true, attentionReason: "finished",
+    title: "Finished task", cwd: "/repo/order-up", lastActivityAt: null, labels: {},
+  }) }]);
+  const inputs = { agents, projects: [], workspaces: [], board: null, builder: null, nowMs: NOW };
+  const andon = buildAndonBoard(inputs);
+  const currentCard = () => buildCatchupBoard({
+    ...inputs, andon, localDayStartMs: DAY_START, catchupState: store.getSnapshot().state,
+  }).cards[0];
+  assert.equal(await store.refresh(), true);
+  const original = currentCard();
+  assert.equal(original.activityMs, 0);
+  assert.equal(original.canCheck, true);
+  const navigation = deferred();
+  const opened = [];
+  const actions = createCatchupBoardActions({
+    store, catchupUnavailable: false, getCurrentCard: currentCard,
+    openAgent: (id) => { opened.push(id); return navigation.promise; },
+  });
+  const opening = actions.onOpenAgent(original.agentId, original);
+  assert.deepEqual(opened, ["untimed"]);
+  await recordCatchupReceipt(original.key, {
+    text: "New reply", source: "excerpt", at: NOW - 1000, turnId: "new-turn",
+  }, { file, nowMs: NOW });
+  assert.equal(await store.refresh(), true);
+  assert.notEqual(currentCard().watermarkId, original.watermarkId);
+  navigation.resolve();
+  await opening;
+  const latest = currentCard();
+  assert.equal(latest.activityMs, NOW - 1000);
+  assert.equal(latest.receipt, "New reply");
+  assert.equal(latest.bucket, "ready_to_check");
+  assert.equal(latest.unseen, true);
+  assert.deepEqual((await readCatchupStateFile(file)).checked, {});
+});
+
+test("OUOSS-60: Open requires a positive resolved millisecond but manual Checked may omit it", async () => {
+  const { actions, card, store, writes } = await openFixture();
+  const opened = [];
+  const { onOpenAgent } = actions((id) => { opened.push(id); });
+  for (const activityMs of [0, 0.5, -1, NaN, Infinity]) {
+    await onOpenAgent("a", { ...card, activityMs });
+  }
+  assert.equal(opened.length, 5);
+  assert.deepEqual(writes, []);
+  await onOpenAgent("a", { ...card, activityMs: 1 });
+  assert.equal(writes[0].checkedAtMs, 1);
+  await store.check({ key: "manual", activityMs: 0 });
+  assert.deepEqual(writes[1], { key: "manual" });
+});
+
+test("OUOSS-60: delayed Open acknowledges only the displayed activity and watermark", async () => {
+  const { actions, card, saved, store, writes } = await openFixture();
+  const navigation = deferred();
+  const original = card.activityMs;
+  const opening = actions(() => navigation.promise).onOpenAgent("a", card);
+  assert.equal(store.getSnapshot().busyKeys.size, 0);
+  card.activityMs = NOW;
+  card.watermarkId = "turn-2";
+  saved.receipts[card.key] = { text: "New reply", at: NOW, source: "excerpt", turnId: "turn-2" };
+  await store.refresh();
+  navigation.resolve();
+  await opening;
+  assert.deepEqual(writes, [{ key: card.key, checkedAtMs: original, watermarkId: "turn-1" }]);
+  const { state } = store.getSnapshot();
+  assert.equal(isWatermarkChecked({
+    activityMs: original, checkedAtMs: state.checked[card.key],
+    watermarkId: "turn-2", checkedWatermarkId: state.watermarks[card.key],
+  }), false, "a different turn at the same timestamp stays visible");
+});
+
+test("OUOSS-60: an eligible replacement cannot substitute new activity for the opened evidence", async () => {
+  const { actions, card, writes } = await openFixture();
+  const navigation = deferred();
+  let current = { ...card };
+  const opening = actions(() => navigation.promise, () => current).onOpenAgent("a", card);
+  current = { ...card, activityMs: NOW, watermarkId: "turn-2" };
+  navigation.resolve();
+  await opening;
+  assert.deepEqual(writes, [{ key: card.key, checkedAtMs: card.activityMs, watermarkId: "turn-1" }]);
+});
+
+test("OUOSS-60: missing, retargeted or blocked replacements cancel a delayed Open", async () => {
+  const { actions, card, writes, store } = await openFixture();
+  for (const replacement of [
+    undefined,
+    { ...card, key: "other" },
+    { ...card, agentId: "b" },
+    { ...card, canCheck: false },
+    { ...card, blocks: [{ type: "ask" }] },
+  ]) {
+    let current = card;
+    const navigation = deferred();
+    const opening = actions(() => navigation.promise, () => current).onOpenAgent("a", card);
+    current = replacement;
+    navigation.resolve();
+    await opening;
+  }
+  assert.deepEqual(writes, []);
+  assert.equal(store.getSnapshot().busyKeys.size, 0);
+});
+
+test("OUOSS-60: a committed optimistic Done card permits its own Open unless a blocker arrives", async () => {
+  for (const blocked of [false, true]) {
+    const { actions, store, writes } = await openFixture();
+    const model = () => buildCatchupBoard({
+      andon: { attention: [], inFlight: [] }, workspaces: [],
+      agents: [{
+        id: "a", status: "idle", title: "Update", provider: "codex", model: null,
+        lastActivityAt: new Date(NOW).toISOString(),
+      }],
+      nowMs: NOW, localDayStartMs: DAY_START, catchupState: store.getSnapshot().state,
+    });
+    let current = model().cards[0];
+    const original = current;
+    assert.equal(original.canCheck, true);
+    let optimistic;
+    const unsubscribe = store.subscribe(() => {
+      current = model().cards[0];
+      if (store.getSnapshot().busyKeys.has(original.key)) {
+        optimistic = current;
+        if (blocked) current = { ...current, blocks: [{ type: "unstick" }] };
+      }
+    });
+    await actions(() => {}, (key, agentId) =>
+      current.key === key && current.agentId === agentId ? current : undefined,
+    ).onOpenAgent("a", original);
+    unsubscribe();
+    assert.equal(optimistic.bucket, "done_today");
+    assert.equal(optimistic.canCheck, false);
+    assert.equal(store.getSnapshot().busyKeys.size, 0);
+    assert.equal(current.canCheck, blocked);
+    assert.deepEqual(writes, blocked ? [] : [
+      { key: original.key, checkedAtMs: original.activityMs, watermarkId: original.watermarkId },
+    ]);
+  }
+});
+
+test("OUOSS-60: later Open across renders and explicit same-card actions supersede pending navigation", async () => {
+  const { actions, card, writes } = await openFixture();
+  const other = { ...card, agentId: "b", key: "agent:b" };
+  const first = deferred();
+  const opening = actions(() => first.promise).onOpenAgent("a", card);
+  await actions(() => {}).onOpenAgent("b", other);
+  first.resolve();
+  await opening;
+  assert.deepEqual(writes.map((w) => w.key), [other.key]);
+
+  for (const action of ["onCheck", "onUncheck"]) {
+    const next = deferred();
+    const pending = actions(() => next.promise).onOpenAgent("a", card);
+    actions()[action]({ ...card, watermarkId: "manual" });
+    next.resolve();
+    await pending;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(writes.slice(1), [
+    { key: card.key, checkedAtMs: card.activityMs, watermarkId: "manual" },
+    { key: card.key },
+  ]);
+});
+
+test("OUOSS-60: read failure invalidates Open across Retry without disabling cached navigation", async () => {
+  const { actions, card, saved, store, writes } = await openFixture();
+  const opened = [];
+  const navigate = (id) => { opened.push(id); };
+  const stale = actions(navigate);
+  const first = deferred();
+  const opening = actions(() => first.promise).onOpenAgent("a", card);
+  saved.checked = { invalid: "bad timestamp" };
+  assert.equal(await store.refresh(), false);
+  const cached = actions(navigate);
+  saved.checked = {};
+  actions().onRetryCatchup();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(store.getSnapshot().loadError, null);
+  first.resolve();
+  await opening;
+  await cached.onOpenAgent("a", card);
+  saved.checked = { invalid: "bad timestamp" };
+  await store.refresh();
+  await stale.onOpenAgent("a", card);
+  await actions(navigate).onOpenAgent("a", card);
+  assert.deepEqual(opened, ["a", "a", "a"]);
+  assert.deepEqual(writes, []);
+});
+
+test("OUOSS-60: only eligible Opens can acknowledge, including at queued dispatch", async () => {
+  const { actions, card, saved, store, writes } = await openFixture();
+  const opened = [];
+  const navigate = (id) => { opened.push(id); };
+  await actions(navigate).onOpenAgent("a", { ...card, canCheck: false });
+  await actions(navigate).onOpenAgent("a", { ...card, blocks: [{ type: "ask" }] });
+  assert.deepEqual(opened, ["a", "a"]);
+
+  for (const change of [
+    () => { store.dispose(); store.activate(); },
+    (current) => { current.canCheck = false; },
+    (current) => { current.blocks = [{ type: "unstick" }]; },
+    async () => {
+      saved.checked = { [card.key]: NOW };
+      await store.refresh();
+    },
+  ]) {
+    const current = { ...card };
+    const next = deferred();
+    const pending = actions(() => next.promise).onOpenAgent("a", current);
+    await change(current);
+    next.resolve();
+    await pending;
+  }
+  assert.equal(store.getSnapshot().state.checked[card.key], NOW);
+
+  const other = { ...card, agentId: "b", key: "agent:b" };
+  const unsubscribe = store.subscribe(() => {
+    if (store.getSnapshot().busyKeys.has(other.key)) other.canCheck = false;
+  });
+  await actions(navigate).onOpenAgent("b", other);
+  unsubscribe();
+  assert.equal(other.canCheck, false);
+  assert.equal(store.getSnapshot().busyKeys.size, 0);
+  assert.equal(store.getSnapshot().state.checked[other.key], undefined);
+  assert.deepEqual(writes, []);
 });
 
 test("OUOSS-48: null movedAt review/PR workstreams can be checked, stay in done_today, resurface on newer movedAt, and stale_gate/witness expose Builder/Health flags", async () => {

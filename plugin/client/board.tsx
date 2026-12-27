@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
+import {useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
 import {Pressable, ScrollView, Text, View} from "react-native";
 import {openExternalUrl, useAgents, useProjects, useRpc, useWorkspaces,
   type PluginClientContext, type PluginScreenProps} from "@getpaseo/plugin/client";
@@ -442,6 +442,12 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     nowMs,
     projectFilter: null,
   }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, catchupSnap.state, nowMs]);
+  // Pending Opens must see committed replacements even when a filter hides the original card.
+  const committedCatchup = useRef<typeof unfilteredCatchupModel | null>(null);
+  useLayoutEffect(() => {
+    committedCatchup.current = unfilteredCatchupModel;
+    return () => { committedCatchup.current = null; };
+  }, [unfilteredCatchupModel]);
 
   const projectSummaries = useMemo(
     () => summarizeCatchupProjects(unfilteredCatchupModel),
@@ -685,6 +691,9 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
               store: catchupStore,
               catchupUnavailable: catchupSnap.loadError !== null,
               openAgent,
+              getCurrentCard: (key, agentId) => committedCatchup.current?.cards.find(
+                card => card.key === key && card.agentId === agentId,
+              ),
             }),
             onRetryCatchup: () => {
               void catchupStore.refresh();

@@ -58,10 +58,17 @@ export type CatchupStoreOptions = {
   readonly onMutationError?: (message: string, key: string, op: "check" | "uncheck") => void;
 };
 
+type OpenAgent = (agentId: string) => void | PromiseLike<void>;
+type CurrentCard = (key: string, agentId: string) => CatchupCard | undefined;
+type OpenIntent = { readonly key: string; readonly eligible: (opId?: number) => boolean };
+
 export type CatchupStore = {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => CatchupStoreSnapshot;
   readonly refresh: () => Promise<boolean>;
+  readonly open: (
+    agentId: string, card: CatchupCard | null, navigate: OpenAgent, getCurrentCard?: CurrentCard,
+  ) => Promise<void>;
   readonly check: (
     card: Pick<CatchupCard, "key" | "activityMs" | "blocks" | "watermarkId">,
   ) => Promise<boolean>;
@@ -141,6 +148,8 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
   let nextOpId = 0;
   let nextPollId = 0;
   let latestSettledPollId = 0;
+  // Navigation is shared across cards. Keep the latest intent on the host store across renders.
+  let pendingOpen: OpenIntent | null = null;
 
   let snapshot: CatchupStoreSnapshot = {
     state: null,
@@ -211,7 +220,8 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     }
   }
 
-  function incrementPending(key: string): void {
+  function incrementPending(key: string, open?: OpenIntent): void {
+    if (!open && pendingOpen?.key === key) pendingOpen = null;
     pendingCountByKey.set(key, (pendingCountByKey.get(key) ?? 0) + 1);
   }
 
@@ -225,11 +235,16 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     return active && loadError === null;
   }
 
-  function enqueueKey(key: string, opId: number, work: () => Promise<boolean>): Promise<boolean> {
+  function enqueueKey(
+    key: string,
+    opId: number,
+    work: () => Promise<boolean>,
+    open?: OpenIntent,
+  ): Promise<boolean> {
     const prev = queueByKey.get(key) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(() => {
       // A poll can fail while this intent waits behind another write to the same card.
-      if (canWrite()) return work();
+      if (canWrite() && (!open || (open === pendingOpen && open.eligible(opId)))) return work();
       if (optimisticByKey.get(key)?.opId === opId) optimisticByKey.delete(key);
       decrementPending(key);
       emit();
@@ -295,6 +310,15 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
         }
       }
 
+      // A different client may have checked or reopened this card during navigation.
+      if (pendingOpen) {
+        const { key } = pendingOpen;
+        if (
+          committed?.checked[key] !== mergedChecked[key] ||
+          committed?.checkedAck?.[key] !== mergedAck[key] ||
+          committed?.watermarks?.[key] !== mergedWatermarks[key]
+        ) pendingOpen = null;
+      }
       committed = {
         checked: mergedChecked,
         ...(Object.keys(mergedAck).length > 0 ? { checkedAck: mergedAck } : {}),
@@ -314,6 +338,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
       // resolving later cannot clear this error, restore stale data, or keep Retry disabled.
       if (pollId > latestSettledPollId) {
         latestSettledPollId = pollId;
+        pendingOpen = null;
         loadError = formatError(error);
       }
       emit();
@@ -321,8 +346,45 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     }
   }
 
+  async function open(
+    agentId: string, card: CatchupCard | null, navigate: OpenAgent, getCurrentCard?: CurrentCard,
+  ): Promise<void> {
+    // Only manual Checked may fall back to server time, which can cover replies received during Open.
+    const observedAt = card ? resolveCheckTimestamp(card) : undefined;
+    const evidence = card && observedAt !== undefined && observedAt > 0 &&
+      card.agentId === agentId && card.canCheck && !hasBlockingBlock(card.blocks) &&
+      hasLoaded && canWrite() && !pendingCountByKey.has(card.key)
+      ? { key: card.key, activityMs: card.activityMs, watermarkId: card.watermarkId }
+      : null;
+    const eligible = (opId?: number) => {
+      if (!evidence) return false;
+      const current = getCurrentCard ? getCurrentCard(evidence.key, agentId) : card;
+      if (!current || current.key !== evidence.key || current.agentId !== agentId ||
+          hasBlockingBlock(current.blocks)) return false;
+      if (current.canCheck) return true;
+      // Our own optimistic emit can move this exact turn to Done before the FIFO dispatches.
+      const pending = optimisticByKey.get(evidence.key);
+      return pending?.kind === "check" && pending.opId === opId &&
+        current.bucket === "done_today" && current.checkedAtMs === pending.checkedAtMs &&
+        current.activityMs === evidence.activityMs && current.watermarkId === evidence.watermarkId;
+    };
+    const intent = evidence && eligible() ? { key: evidence.key, eligible } : null;
+    pendingOpen = intent;
+    try {
+      // Paseo returns void on dispatch. It cannot confirm rendering. Also honor async adapters.
+      const navigation = navigate(agentId);
+      if (navigation && typeof navigation.then === "function") await navigation;
+      if (evidence && intent && pendingOpen === intent && eligible()) await check(evidence, intent);
+    } catch {
+      // Never expose host errors or reject into a fire-and-forget press handler.
+    } finally {
+      if (pendingOpen === intent) pendingOpen = null;
+    }
+  }
+
   function check(
     card: Pick<CatchupCard, "key" | "activityMs" | "blocks" | "watermarkId">,
+    open?: OpenIntent,
   ): Promise<boolean> {
     if (!canWrite() || !card.key || hasBlockingBlock(card.blocks)) {
       return Promise.resolve(false);
@@ -337,7 +399,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     const optimisticTs = requestedTs ?? ackAtMs;
     const opId = ++nextOpId;
 
-    incrementPending(key);
+    incrementPending(key, open);
     optimisticByKey.set(key, {
       opId,
       kind: "check",
@@ -393,7 +455,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
         }
         return false;
       }
-    });
+    }, open);
   }
 
   function uncheck(card: Pick<CatchupCard, "key">): Promise<boolean> {
@@ -456,6 +518,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
       return snapshot;
     },
     refresh,
+    open,
     check,
     uncheck,
     activate() {
@@ -463,6 +526,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     },
     dispose() {
       active = false;
+      pendingOpen = null;
     },
   };
 }
@@ -474,21 +538,20 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
 export function createCatchupBoardActions(params: {
   readonly store: CatchupStore;
   readonly catchupUnavailable: boolean;
-  readonly openAgent?: (agentId: string) => void;
+  readonly openAgent?: OpenAgent;
+  readonly getCurrentCard?: CurrentCard;
 }): {
-  readonly onOpenAgent?: (agentId: string, card: CatchupCard) => void;
+  readonly onOpenAgent?: (agentId: string, card: CatchupCard) => Promise<void>;
   readonly onCheck: (card: CatchupCard) => void;
   readonly onUncheck: (card: CatchupCard) => void;
   readonly onRetryCatchup: () => void;
 } {
+  const { openAgent } = params;
   return {
-    onOpenAgent: params.openAgent
-      ? (agentId, card) => {
-          if (!params.catchupUnavailable && card.canCheck && !hasBlockingBlock(card.blocks)) {
-            void params.store.check(card);
-          }
-          params.openAgent!(agentId);
-        }
+    onOpenAgent: openAgent
+      ? (agentId, card) => params.store.open(
+          agentId, params.catchupUnavailable ? null : card, openAgent, params.getCurrentCard,
+        )
       : undefined,
     onCheck: (card) => {
       if (!params.catchupUnavailable) void params.store.check(card);
