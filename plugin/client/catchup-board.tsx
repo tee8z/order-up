@@ -1363,6 +1363,7 @@ export function CatchupBoard({
                     key={pill.id}
                     accessibilityRole="tab"
                     accessibilityState={{ selected }}
+                    aria-selected={selected}
                     accessibilityLabel={`${pill.label}, ${pill.count}`}
                     onPress={() => setPhoneFilter(pill.id)}
                     style={({ pressed }) => ({
