@@ -105,14 +105,6 @@ pub fn extract_pr_url_identity(raw: &str) -> Option<PrUrlIdentity> {
     })
 }
 
-/// Extracts the normalized lowercase `<owner>/<repo>` repository slug from a forge
-/// PR/MR URL (`https://<host>/<owner>/<repo>/pull/<n>`, `/pulls/<n>`, or
-/// `/-/merge_requests/<n>`). Returns `None` if the URL cannot be parsed cleanly.
-pub fn extract_pr_url_repository(raw: &str) -> Option<String> {
-    let pr = PrRef::parse(raw)?;
-    Some(pr.repo().path().as_str().to_owned())
-}
-
 /// Extracts the trusted lowercase forge authority (`host[:port]`) from a configured Git
 /// remote URL (`https://`, `http://`, `ssh://`, or SCP-style `user@host:owner/repo.git`).
 /// Returns `None` for local filesystem paths, `file://` URLs, non-default SSH ports, or
@@ -1762,35 +1754,31 @@ mod tests {
 
     #[test]
     fn extract_pr_url_repository_parses_forges_and_rejects_malformed() {
-        assert_eq!(
-            extract_pr_url_repository("https://github.com/Acme/Alpha/pull/42").as_deref(),
-            Some("acme/alpha")
-        );
-        assert_eq!(
-            extract_pr_url_repository("https://forge.example.com/org/repo/pulls/7?tab=files")
-                .as_deref(),
-            Some("org/repo")
-        );
-        assert_eq!(
-            extract_pr_url_repository("https://gitlab.example.com/team/svc/-/merge_requests/19")
-                .as_deref(),
-            Some("team/svc")
-        );
-        assert_eq!(
-            extract_pr_url_repository("https://github.com/acme/pulls/pull/42").as_deref(),
-            Some("acme/pulls")
-        );
-        assert_eq!(
-            extract_pr_url_repository("https://gitlab.example.com/acme/pulls/-/merge_requests/9")
-                .as_deref(),
-            Some("acme/pulls")
-        );
-        assert!(extract_pr_url_repository("https://github.com/acme/alpha/issues/42").is_none());
-        assert!(extract_pr_url_repository("https://evil.example?x=/acme/beta/pull/1").is_none());
-        assert!(extract_pr_url_repository("https://evil.example#/acme/beta/pull/1").is_none());
-        assert!(extract_pr_url_repository("https://evil.example/?x=/acme/beta/pull/1").is_none());
-        assert!(extract_pr_url_repository("https:///acme/beta/pull/1").is_none());
-        assert!(extract_pr_url_repository("https://github.com/acme/beta/pull/1\0x").is_none());
+        for (url, expected) in [
+            ("https://github.com/Acme/Alpha/pull/42", "acme/alpha"),
+            (
+                "https://forge.example.com/org/repo/pulls/7?tab=files",
+                "org/repo",
+            ),
+            (
+                "https://gitlab.example.com/team/svc/-/merge_requests/19",
+                "team/svc",
+            ),
+            ("https://github.com/acme/pulls/pull/42", "acme/pulls"),
+            (
+                "https://gitlab.example.com/acme/pulls/-/merge_requests/9",
+                "acme/pulls",
+            ),
+        ] {
+            let pr = PrRef::parse(url).expect("valid forge PR or MR URL");
+            assert_eq!(pr.repo().path().as_str(), expected, "{url}");
+        }
+        assert!(PrRef::parse("https://github.com/acme/alpha/issues/42").is_none());
+        assert!(PrRef::parse("https://evil.example?x=/acme/beta/pull/1").is_none());
+        assert!(PrRef::parse("https://evil.example#/acme/beta/pull/1").is_none());
+        assert!(PrRef::parse("https://evil.example/?x=/acme/beta/pull/1").is_none());
+        assert!(PrRef::parse("https:///acme/beta/pull/1").is_none());
+        assert!(PrRef::parse("https://github.com/acme/beta/pull/1\0x").is_none());
         assert!(
             extract_pr_url_identity("https://github.com@evil.example/acme/beta/pull/1").is_none()
         );
@@ -1824,7 +1812,7 @@ mod tests {
         assert!(
             extract_remote_forge_authority("ssh://git@gitlab.example.com:2222/a/b.git").is_none()
         );
-        assert!(extract_pr_url_repository("not-a-url").is_none());
-        assert!(extract_pr_url_repository("https://github.com/acme/alpha/pull/0").is_none());
+        assert!(PrRef::parse("not-a-url").is_none());
+        assert!(PrRef::parse("https://github.com/acme/alpha/pull/0").is_none());
     }
 }

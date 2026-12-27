@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use order_up_adapters::paseo::{LaunchStructuredTurnRequest, Paseo};
 use order_up_core::config::{ProjectRegistry, TargetProfile};
+use order_up_core::forge::PrRef;
 use order_up_core::format_utc_seconds;
 use order_up_core::scorers::{
     is_allowed_read_only_judge_mode, parse_judge_response, sanitize_bounded, should_sample_run,
@@ -280,9 +281,13 @@ fn resolve_candidate_repository(
         .filter(|s| !s.is_empty())
     {
         if let Some(expected_auth) = trusted_authority.as_deref() {
-            let ident = order_up_core::scorers::extract_pr_url_identity(raw_url)?;
-            if !ident.authority.eq_ignore_ascii_case(expected_auth)
-                || !ident.repository.eq_ignore_ascii_case(current_repo)
+            let pr = PrRef::parse(raw_url)?;
+            let repo = pr.repo();
+            if !repo
+                .authority()
+                .as_str()
+                .eq_ignore_ascii_case(expected_auth)
+                || !repo.path().as_str().eq_ignore_ascii_case(current_repo)
             {
                 return None;
             }
@@ -1945,6 +1950,87 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn typed_pr_candidate_respects_forge_and_recorded_provenance() {
+        let (_dir, db, shutdown, handle) = open_test_db().await;
+        insert_terminal_run(&db, "run-provenance", "merged", false).await;
+        let mut candidate = db
+            .list_quality_scorer_candidates(
+                "alpha",
+                "acme/alpha",
+                Some("github.com"),
+                "",
+                &[("quality".to_owned(), "1".to_owned())],
+                1,
+            )
+            .await
+            .unwrap()
+            .pop()
+            .expect("seeded terminal candidate");
+        drop(db);
+        shutdown.cancel();
+        let _ = handle.await;
+
+        let mut registry = registry_with_scorers(TargetScorersConfig::default());
+        let profile = registry.targets.get_mut("alpha").unwrap();
+        profile.repository = " Acme/Alpha ".to_owned();
+        let valid = Some(" https://GitHub.COM/ACME/alpha/pulls/42/files?tab=x#y ");
+        let overflow = Some("https://github.com/acme/alpha/pull/18446744073709551616");
+        let repo = Some("ACME/alpha");
+        let auth = Some("GITHUB.com");
+        for (url, recorded_repo, recorded_auth, accepted) in [
+            (valid, None, None, true),
+            (valid, repo, auth, true),
+            (None, repo, auth, true),
+            (Some("  "), repo, auth, true),
+            (None, repo, None, false),
+            (None, None, auth, false),
+            (valid, Some("acme/beta"), auth, false),
+            (valid, repo, Some("other.example"), false),
+            (
+                Some("https://other.example/acme/alpha/pull/1"),
+                repo,
+                auth,
+                false,
+            ),
+            (
+                Some("https://github.com/acme/beta/pull/1"),
+                repo,
+                auth,
+                false,
+            ),
+            (Some("not a URL"), repo, auth, false),
+            (overflow, repo, auth, false),
+        ] {
+            candidate.pr_url = url.map(str::to_owned);
+            candidate.provenance_repositories =
+                recorded_repo.into_iter().map(str::to_owned).collect();
+            candidate.provenance_forge_authorities =
+                recorded_auth.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                resolve_candidate_repository(&candidate, profile),
+                accepted.then(|| ("Acme/Alpha".to_owned(), "github.com".to_owned())),
+                "{url:?} {recorded_repo:?} {recorded_auth:?}"
+            );
+        }
+
+        // On a local remote the URL neither grants nor vetoes provenance.
+        profile.merge.remote = Some("/srv/git/acme-alpha.git".to_owned());
+        candidate.pr_url = valid.map(str::to_owned);
+        candidate.provenance_repositories.clear();
+        candidate.provenance_forge_authorities.clear();
+        assert_eq!(resolve_candidate_repository(&candidate, profile), None);
+        candidate.pr_url = Some("not a URL".to_owned());
+        candidate
+            .provenance_repositories
+            .insert("acme/alpha".to_owned());
+        candidate.provenance_forge_authorities.insert(String::new());
+        assert_eq!(
+            resolve_candidate_repository(&candidate, profile),
+            Some(("Acme/Alpha".to_owned(), String::new()))
+        );
     }
 
     #[tokio::test]
@@ -4953,13 +5039,8 @@ labels = [
 
         // Part B: A repository literally named `pulls` (`acme/pulls/pull/42`) must pass
         // both core URL parsing and SQL candidate selection and score exactly once.
-        assert_eq!(
-            order_up_core::scorers::extract_pr_url_repository(
-                "https://github.com/acme/pulls/pull/42"
-            )
-            .as_deref(),
-            Some("acme/pulls")
-        );
+        let pr = PrRef::parse("https://github.com/acme/pulls/pull/42").unwrap();
+        assert_eq!(pr.repo().path().as_str(), "acme/pulls");
         db.insert_run(InsertRunRequest {
             run_id: Some("run-repo-named-pulls".to_owned()),
             issue_id: 3100,

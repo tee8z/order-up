@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use order_up_core::forge::{PrRef, RepoPath};
 use order_up_core::scorers::{
     sanitize_bounded, EvidenceState, JudgeUsage, QualityEvidenceRef, QualityScoreRecord,
     QualityScoreStatus, QualityScoreSummary, QualityScorerTrendRow, RecordQualityScoreRequest,
@@ -1559,6 +1560,10 @@ fn redact_unverified_url(text: &str, raw_url: &str) -> String {
     out
 }
 
+fn is_normalized_pr_repository(repo_lc: &str) -> bool {
+    RepoPath::parse(repo_lc).is_some_and(|path| path.as_str() == repo_lc)
+}
+
 /// Loads recent terminal/settled runs for `target_id` that STILL have at least one
 /// pending `(scorer_id, scorer_version)` in `rubric_keys` AND verified, non-conflicting
 /// repository provenance matching `expected_repository` (filtering both before `LIMIT`
@@ -1598,14 +1603,7 @@ pub async fn list_quality_scorer_candidates_sql(
     let has_run_provenance = has_table(conn, "run_provenance").await?;
     let has_verification_phase_telemetry = has_table(conn, "verification_phase_telemetry").await?;
     let has_land_queue = has_table(conn, "land_queue").await?;
-    let pr_url_repo_valid: i64 = i64::from(
-        auth_lc.is_some()
-            && order_up_core::scorers::extract_pr_url_repository(&format!(
-                "https://example.com/{repo_lc}/pull/1"
-            ))
-            .as_deref()
-                == Some(repo_lc.as_str()),
-    );
+    let pr_url_repo_valid = i64::from(auth_lc.is_some() && is_normalized_pr_repository(&repo_lc));
     let expected_auth_bind = auth_lc.clone().unwrap_or_default();
     let expected_rp_auth = expected_auth_bind.clone();
     let has_trusted_auth: i64 = i64::from(auth_lc.is_some());
@@ -1852,10 +1850,13 @@ pub async fn list_quality_scorer_candidates_sql(
         if let Some(ref expected_auth) = auth_lc {
             let pr_url: Option<String> = row.try_get("pr_url").map_err(db_err)?;
             if let Some(url) = pr_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let Some(ident) = order_up_core::scorers::extract_pr_url_identity(url) else {
+                let Some(pr) = PrRef::parse(url) else {
                     continue;
                 };
-                if ident.authority != *expected_auth || ident.repository != repo_lc {
+                let repo = pr.repo();
+                if repo.authority().as_str() != expected_auth.as_str()
+                    || repo.path().as_str() != repo_lc.as_str()
+                {
                     continue;
                 }
             }
@@ -2201,6 +2202,37 @@ pub async fn list_quality_scorer_candidates_sql(
 mod tests {
     use super::*;
     use sqlx::Connection;
+
+    #[test]
+    fn normalized_pr_repository_matches_synthetic_url_gate() {
+        for (raw, expected) in [
+            (" \u{2003}Acme/ALPHA\t", true),
+            ("org_1/repo.v2-3", true),
+            ("acme/pulls", true),
+            ("./..", true),
+            ("", false),
+            ("acme", false),
+            ("/alpha", false),
+            ("acme/", false),
+            ("acme//alpha", false),
+            ("acme/alpha/", false),
+            ("acme/alpha/pull/2", false),
+            ("acme/alpha/-/merge_requests/3", false),
+            ("acme/alpha?x", false),
+            ("acme/alpha#y", false),
+            ("acme/a b", false),
+            ("acme/a\0b", false),
+            ("acme/café", false),
+        ] {
+            let repo_lc = raw.trim().to_ascii_lowercase();
+            // Keep the old synthetic URL round trip independent of the direct slug check.
+            let previous = PrRef::parse(&format!("https://example.com/{repo_lc}/pull/1"))
+                .is_some_and(|pr| pr.repo().path().as_str() == repo_lc.as_str());
+            assert_eq!(previous, expected, "synthetic URL for {raw:?}");
+            assert_eq!(is_normalized_pr_repository(&repo_lc), previous, "{raw:?}");
+        }
+        assert!(!is_normalized_pr_repository("Acme/Alpha"));
+    }
 
     async fn setup_db() -> sqlx::SqliteConnection {
         let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
