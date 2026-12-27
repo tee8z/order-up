@@ -34,18 +34,18 @@ use crate::controller_store::{
     BrowserReviewReplyRequest, ClaimPublicationRequest, CodingSessionRow,
     CompleteLandConflictRecoveryRequest, CompletePublicationRequest, ControllerStore,
     EnqueueLandOutcome, EnqueueLandRequest, EnqueueOutboxRequest, InsertRunOutcome,
-    InsertRunRequest, MarkChangeIdentityReviewedRequest, MarkOutboxSentRequest, OfferTickOutcome,
-    OutboxRow, PendingCoderCleanupRow, PhaseActivityRequest, PrFlakeCheckRequest,
-    PrFlakeProposalRow, PublicationClaimRow, QueueLandConflictOutcome,
-    QueueLandConflictRecoveryRequest, QueueReviewRevisionOutcome, QueueReviewRevisionRequest,
-    RecordChangeIdentityRequest, RecordCodingSessionRequest, RecordDeliveryRolloutRequest,
-    RecordDeploymentRequest, RecordPhaseTelemetryRequest, RecordRoundRequest,
-    RecordRunEventRequest, RecordSessionUsageRequest, RecordSpeculativeLaneRequest,
-    RecordTerminalPrRequest, RecordTestOutcomeRequest, RecordVerificationReceiptRequest,
-    RecordVerifierExecutionRequest, RecordWorkLessonRequest, RecoveryOutcome,
-    ReserveAdvisorRoundOutcome, ReserveAdvisorRoundRequest, RoundRow, StationTickOutcome,
-    UpdateLandQueueStateRequest, UpdateRunFieldsRequest, UpsertDeliveryPrRequest,
-    UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
+    InsertRunRequest, LandQueueHeadGuardOutcome, MarkChangeIdentityReviewedRequest,
+    MarkOutboxSentRequest, OfferTickOutcome, OutboxRow, PendingCoderCleanupRow,
+    PhaseActivityRequest, PrFlakeCheckRequest, PrFlakeProposalRow, PublicationClaimRow,
+    QueueLandConflictOutcome, QueueLandConflictRecoveryRequest, QueueReviewRevisionOutcome,
+    QueueReviewRevisionRequest, RecordChangeIdentityRequest, RecordCodingSessionRequest,
+    RecordDeliveryRolloutRequest, RecordDeploymentRequest, RecordPhaseTelemetryRequest,
+    RecordRoundRequest, RecordRunEventRequest, RecordSessionUsageRequest,
+    RecordSpeculativeLaneRequest, RecordTerminalPrRequest, RecordTestOutcomeRequest,
+    RecordVerificationReceiptRequest, RecordVerifierExecutionRequest, RecordWorkLessonRequest,
+    RecoveryOutcome, ReserveAdvisorRoundOutcome, ReserveAdvisorRoundRequest, RoundRow,
+    StationTickOutcome, UpdateLandQueueStateRequest, UpdateRunFieldsRequest,
+    UpsertDeliveryPrRequest, UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
 };
 use crate::db::OrderUpReadDb;
 use crate::durable_splits::{DurableSplitCommand, OrderUpDurableCommands};
@@ -1242,6 +1242,38 @@ impl OrderUpWriteDb {
     ) -> std::result::Result<bool, OrderWriteError> {
         self.controller
             .update_land_queue_state(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    #[tracing::instrument(skip_all, name = "db.land_state_cas", fields(entry_id = req.id, state = ?req.state))]
+    pub async fn update_land_queue_state_if_effective_head(
+        &self,
+        req: UpdateLandQueueStateRequest,
+        expected_effective_head: String,
+    ) -> std::result::Result<LandQueueHeadGuardOutcome, OrderWriteError> {
+        self.controller
+            .update_land_queue_state_if_effective_head(conn, &req, &expected_effective_head, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    #[tracing::instrument(skip_all, name = "db.land_setting_cas", fields(entry_id))]
+    pub async fn set_setting_if_land_queue_effective_head(
+        &self,
+        entry_id: i64,
+        expected_effective_head: String,
+        key: String,
+        value: Value,
+    ) -> std::result::Result<LandQueueHeadGuardOutcome, OrderWriteError> {
+        self.controller
+            .set_setting_if_land_queue_effective_head(
+                conn,
+                entry_id,
+                &expected_effective_head,
+                &key,
+                &value,
+            )
             .await
     }
 

@@ -442,6 +442,21 @@ pub struct UpdateLandQueueStateRequest {
     pub failure_card: Option<order_up_core::land_queue::FailureCard>,
 }
 
+/// Outcome of an atomic compare-and-set operation guarded by an active land-queue
+/// entry's effective head (`COALESCE(rebased_head, queued_head)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LandQueueHeadGuardOutcome {
+    /// Entry was active and `COALESCE(rebased_head, queued_head)` matched the expected head;
+    /// the write committed atomically.
+    Updated,
+    /// Entry is missing or already in a terminal state (`merged`, `dequeued`, `cancelled`);
+    /// no write was applied.
+    NotActive,
+    /// Entry is still active, but `COALESCE(rebased_head, queued_head)` diverged from the
+    /// expected head; no write was applied and the stored head is preserved untouched.
+    EffectiveHeadMismatch { actual_effective_head: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordSpeculativeLaneRequest {
     pub train_id: String,
@@ -4878,6 +4893,159 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn classify_land_queue_head_guard_miss(
+        &self,
+        conn: &mut SqliteConnection,
+        entry_id: i64,
+    ) -> Result<LandQueueHeadGuardOutcome> {
+        let existing = sqlx::query(
+            "SELECT state, queued_head, rebased_head
+             FROM land_queue WHERE id = ?",
+        )
+        .bind(entry_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = existing else {
+            return Ok(LandQueueHeadGuardOutcome::NotActive);
+        };
+        let cur_state: String = row.get("state");
+        if !order_up_core::land_queue::LandQueueState::parse(&cur_state)
+            .is_some_and(|s| s.is_active())
+        {
+            return Ok(LandQueueHeadGuardOutcome::NotActive);
+        }
+        let queued_head: String = row.get("queued_head");
+        let existing_rebased_head: Option<String> = row.get("rebased_head");
+        let actual_effective_head = existing_rebased_head
+            .as_deref()
+            .unwrap_or(&queued_head)
+            .to_owned();
+        Ok(LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        })
+    }
+
+    /// Atomically transitions an active `land_queue` row ONLY when its current effective
+    /// head (`COALESCE(rebased_head, queued_head)`) equals `expected_effective_head`.
+    /// Distinguishes missing/terminal rows (`NotActive`) from live effective-head drift
+    /// (`EffectiveHeadMismatch`) without mutating the row on mismatch.
+    pub async fn update_land_queue_state_if_effective_head(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &UpdateLandQueueStateRequest,
+        expected_effective_head: &str,
+        now: OffsetDateTime,
+    ) -> Result<LandQueueHeadGuardOutcome> {
+        let stamp = format_utc_seconds(now);
+        let existing = sqlx::query(
+            "SELECT state, queued_head, rebased_head, patch_id, reason, failing_checks, failure_card, batch_id
+             FROM land_queue WHERE id = ?",
+        )
+        .bind(req.id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = existing else {
+            return Ok(LandQueueHeadGuardOutcome::NotActive);
+        };
+        let cur_state: String = row.get("state");
+        if !order_up_core::land_queue::LandQueueState::parse(&cur_state)
+            .is_some_and(|s| s.is_active())
+        {
+            return Ok(LandQueueHeadGuardOutcome::NotActive);
+        }
+        let queued_head: String = row.get("queued_head");
+        let existing_rebased_head: Option<String> = row.get("rebased_head");
+        let actual_effective_head = existing_rebased_head.as_deref().unwrap_or(&queued_head);
+        if actual_effective_head != expected_effective_head {
+            return Ok(LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head: actual_effective_head.to_owned(),
+            });
+        }
+        let rebased_head: Option<String> = req.rebased_head.clone().or(existing_rebased_head);
+        let existing_patch_id: Option<String> = row
+            .get::<Option<String>, _>("patch_id")
+            .filter(|s| !s.is_empty());
+        let patch_id: Option<String> =
+            existing_patch_id.or_else(|| req.patch_id.clone().filter(|s| !s.is_empty()));
+        let reason: String = req.reason.clone().unwrap_or_else(|| row.get("reason"));
+        let failing_checks_json: String = match &req.failing_checks {
+            Some(list) => serde_json::to_string(list).unwrap_or_else(|_| "[]".into()),
+            None => row.get("failing_checks"),
+        };
+        let batch_id: Option<String> = match &req.batch_id {
+            Some(v) => v.clone(),
+            None => row.get("batch_id"),
+        };
+        let failure_card_json: Option<String> = match &req.failure_card {
+            Some(card) => serde_json::to_string(card).ok(),
+            None => row.get("failure_card"),
+        };
+        let res = sqlx::query(
+            "UPDATE land_queue
+             SET state = ?, rebased_head = ?, patch_id = ?, reason = ?,
+                 failing_checks = ?, failure_card = ?, batch_id = ?, updated_at = ?
+             WHERE id = ?
+               AND state IN ('queued', 'rebasing', 'verifying', 'waiting_checks', 'merging', 'blocked')
+               AND COALESCE(rebased_head, queued_head) = ?",
+        )
+        .bind(req.state.as_str())
+        .bind(&rebased_head)
+        .bind(&patch_id)
+        .bind(&reason)
+        .bind(&failing_checks_json)
+        .bind(&failure_card_json)
+        .bind(&batch_id)
+        .bind(&stamp)
+        .bind(req.id)
+        .bind(expected_effective_head)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            return Ok(LandQueueHeadGuardOutcome::Updated);
+        }
+        self.classify_land_queue_head_guard_miss(conn, req.id).await
+    }
+
+    /// Atomically writes `settings[key] = value` ONLY when `land_queue[entry_id]` is
+    /// still active and `COALESCE(rebased_head, queued_head) = expected_effective_head`.
+    pub async fn set_setting_if_land_queue_effective_head(
+        &self,
+        conn: &mut SqliteConnection,
+        entry_id: i64,
+        expected_effective_head: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<LandQueueHeadGuardOutcome> {
+        let raw = serde_json::to_string(value)
+            .map_err(|e| OrderUpError::InvalidData(format!("encode setting `{key}`: {e}")))?;
+        let res = sqlx::query(
+            "INSERT OR REPLACE INTO settings (key, value)
+             SELECT ?, ?
+             WHERE EXISTS (
+                 SELECT 1
+                 FROM land_queue
+                 WHERE id = ?
+                   AND state IN ('queued', 'rebasing', 'verifying', 'waiting_checks', 'merging', 'blocked')
+                   AND COALESCE(rebased_head, queued_head) = ?
+             )",
+        )
+        .bind(key)
+        .bind(raw)
+        .bind(entry_id)
+        .bind(expected_effective_head)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            return Ok(LandQueueHeadGuardOutcome::Updated);
+        }
+        self.classify_land_queue_head_guard_miss(conn, entry_id)
+            .await
     }
 
     pub async fn cancel_land_pr(
