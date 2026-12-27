@@ -96,6 +96,36 @@ impl AdvisorCheckpoint {
             Self::PreDone => "pre_done",
         }
     }
+
+    /// Checkpoint-specific advisory stance injected into advisor prompts.
+    ///
+    /// `PlanLock` and `RepeatedError` intentionally resist anchoring on the
+    /// coder's framing (falsifying assumptions before coding or rejecting a
+    /// failing root-cause hypothesis), while `PreDone` stays focused on
+    /// concrete diff gaps against task criteria.
+    pub fn prompt_directive(self) -> &'static str {
+        match self {
+            Self::PlanLock => {
+                "Checkpoint stance: Do not defer to or rubber-stamp the coder's current plan or \
+                 recon framing. Actively try to falsify its assumptions, surface missing \
+                 invariants or edge cases, and propose a simpler or structurally stronger \
+                 alternative design when warranted. Ground every critique and recommendation in \
+                 the task criteria and repository code."
+            }
+            Self::RepeatedError => {
+                "Checkpoint stance: Verification has failed (and may have failed across prior \
+                 attempts). Treat the coder's current diagnosis and framing with skepticism — \
+                 assume the current root-cause theory or approach may be wrong, do not patch over \
+                 symptoms, and look for an alternative root cause or structurally different fix \
+                 supported by the error tail, diff, and repository code."
+            }
+            Self::PreDone => {
+                "Checkpoint stance: Check the candidate diff independently against the task \
+                 criteria and repository invariants, and call out concrete missing edge cases, \
+                 regressions, or unverified assumptions before verification and review."
+            }
+        }
+    }
 }
 
 fn default_advisor_max_calls() -> u8 {
