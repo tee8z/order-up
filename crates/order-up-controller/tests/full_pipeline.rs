@@ -23466,6 +23466,61 @@ async fn pr_revise_rejects_closed_foreign_fork_and_already_owned_prs() {
 }
 
 #[tokio::test]
+async fn pr_revise_checks_the_remote_url_before_accepting_a_candidate() {
+    let expected = "https://github.com/example/demo/pull/77";
+    for (reported, accepted) in [
+        ("https://github.com/Example/DEMO/pull/77/", true),
+        ("https://github.com/example/demo/pull/78", false),
+        ("https://github.com/example/other/pull/77", false),
+        ("https://github.com/example/demo/pull/077", false),
+    ] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let (_, pr_head) = seed_order_up_pr(&h, 77, REVISE_BRANCH);
+        let candidate = push_file_commit(
+            &h.bare_repo,
+            "candidate",
+            Some(&pr_head),
+            "docs/notes.md",
+            "Revised notes.\n",
+            "docs: revise notes",
+        );
+        *h.paseo.remote_candidate.lock().unwrap() =
+            Some(order_up_adapters::paseo::RemoteCandidateRef {
+                head: candidate.clone(),
+                branch: REVISE_BRANCH.to_owned(),
+                pr_url: Some(reported.to_owned()),
+            });
+        let queued = h.controller.handle_rpc(revise_request(77)).await.unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        let (stage, summary) = run_until_stage(&h, id, "coding", 3).await;
+        assert_eq!(stage, "coding", "{summary}");
+        // Simulate a worker pushing to the existing branch after checkout.
+        git_cmd(
+            &h.bare_repo,
+            &[
+                "update-ref",
+                &format!("refs/heads/{REVISE_BRANCH}"),
+                &candidate,
+                &pr_head,
+            ],
+        );
+        let target = if accepted { "ready" } else { "needs_you" };
+        let (stage, summary) = run_until_stage(&h, id, target, 10).await;
+        assert_eq!(stage, target, "{reported}: {summary}");
+        let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        assert_eq!(run.pr_url.as_deref(), Some(expected));
+        if accepted {
+            assert_eq!(run.head.as_deref(), Some(candidate.as_str()));
+        } else {
+            assert!(summary.contains(&format!(
+                "Revision of PR #77 reported mismatched pull request `{reported}`; expected `{expected}`."
+            )), "{summary}");
+        }
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
 async fn pr_revise_rechecks_the_pr_before_coding() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     seed_order_up_pr(&h, 88, "order-up/recheck-88");
