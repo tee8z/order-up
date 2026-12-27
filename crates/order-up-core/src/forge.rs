@@ -30,11 +30,10 @@ fn is_valid_path_segment(part: &str) -> bool {
 
 /// Lowercase forge authority (`host` or `host:port`).
 ///
-/// Validated at the authority boundary: non-empty, free of embedded NULs, userinfo (`@`),
-/// URL delimiters (`/`, `?`, `#`), ASCII control characters and ASCII whitespace. `parse`
-/// deliberately does *not* trim: a URL is trimmed once as a whole, so inner whitespace is a
-/// malformed authority rather than something to clean up. Callers reading free-form
-/// configuration or column text trim before parsing.
+/// An authority must be non-empty and free of userinfo (`@`), URL delimiters (`/`, `?`, `#`),
+/// ASCII controls (including NUL) and Unicode whitespace. Rejecting whitespace keeps the
+/// identity stable when [`Forge::from_column`] trims stored text. Callers trim whole
+/// URLs, configuration values and columns before parsing, never the authority inside a URL.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ForgeAuthority(String);
 
@@ -44,8 +43,8 @@ impl ForgeAuthority {
         if raw.is_empty()
             || raw.contains(['@', '/', '?', '#'])
             || raw
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                .chars()
+                .any(|ch| ch.is_ascii_control() || ch.is_whitespace())
         {
             return None;
         }
@@ -615,6 +614,35 @@ mod tests {
     }
 
     #[test]
+    fn forge_authority_rejects_unicode_whitespace_even_at_the_edges() {
+        for raw in [
+            "\u{a0}forge.test",
+            "github.com\u{3000}",
+            "for\u{2003}ge.test",
+            "\u{a0}",
+        ] {
+            assert!(ForgeAuthority::parse(raw).is_none(), "accepted {raw:?}");
+            let url = format!("https://{raw}/acme/repo/pull/7");
+            assert!(PrRef::parse(&url).is_none(), "accepted {url:?}");
+        }
+        assert!(Forge::from_column("for\u{2003}ge.test").is_none());
+    }
+
+    #[test]
+    fn unicode_padding_around_columns_and_urls_preserves_forge_identity() {
+        assert_eq!(Forge::from_column("\u{a0}\u{3000}"), Some(Forge::Local));
+        assert_eq!(
+            Forge::from_column("\u{a0}GitHub.com\u{3000}"),
+            Some(Forge::GitHub(GitHubForge::dotcom()))
+        );
+        let pr = PrRef::parse("\u{a0}https://FORGE.ÉX.com:8443/acme/repo/pull/7\u{3000}").unwrap();
+        let forge = pr.repo().forge();
+        assert_eq!(forge.to_column(), "forge.Éx.com:8443");
+        assert_eq!(Forge::from_column(forge.to_column()), Some(forge));
+        assert_eq!(PrRef::parse(&pr.canonical_url()), Some(pr));
+    }
+
+    #[test]
     fn repo_path_normalizes_round_trips_and_rejects() {
         let path = RepoPath::parse("Acme/Alpha.Beta-1_2").unwrap();
         assert_eq!(path.as_str(), "acme/alpha.beta-1_2");
@@ -712,6 +740,7 @@ mod tests {
             "./relative/repo.git",
             "file:///srv/git/acme-beta.git",
             "ssh://git@gitlab.example.com:2222/a/b.git",
+            "https://\u{a0}github.com/a/b.git",
             "https://github.com/a/b.git\u{0}",
         ] {
             let forge = Forge::from_git_remote(remote);
