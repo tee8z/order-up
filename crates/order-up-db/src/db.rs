@@ -2370,4 +2370,322 @@ mod active_runs_tests {
         shutdown.cancel();
         let _ = writer_handle.await;
     }
+
+    #[tokio::test]
+    async fn land_queue_effective_head_cas_guards_state_and_settings_atomically() {
+        use crate::{
+            EnqueueLandOutcome, EnqueueLandRequest, LandQueueHeadGuardOutcome,
+            UpdateLandQueueStateRequest,
+        };
+        use order_up_core::land_queue::LandQueueState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("land_cas.sqlite3");
+        let (wdb, writer) = crate::OrderUpWriteDb::open(&db_path, 32, None)
+            .await
+            .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+
+        let h0 = "a".repeat(40);
+        let h1 = "b".repeat(40);
+        let drifted_x = "f".repeat(40);
+
+        let entry = match wdb
+            .enqueue_land_pr(EnqueueLandRequest {
+                repository: "acme/alpha".to_owned(),
+                target_id: "alpha".to_owned(),
+                pr_number: 101,
+                pr_url: "https://github.com/acme/alpha/pull/101".to_owned(),
+                branch: "order-up/skills-cas".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: h0.clone(),
+                patch_id: Some("patch-orig".to_owned()),
+                run_id: Some("run-101".to_owned()),
+                queued_by: "test".to_owned(),
+                depends_on_pr: None,
+            })
+            .await
+            .unwrap()
+        {
+            EnqueueLandOutcome::Queued(e) => e,
+            EnqueueLandOutcome::AlreadyQueued(_) => panic!("expected fresh queue entry"),
+        };
+
+        // 1. Missing entry -> NotActive for both state CAS and setting CAS.
+        assert_eq!(
+            wdb.update_land_queue_state_if_effective_head(
+                UpdateLandQueueStateRequest {
+                    id: 999_999,
+                    state: LandQueueState::Verifying,
+                    rebased_head: Some(h0.clone()),
+                    patch_id: None,
+                    reason: None,
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                },
+                h0.clone(),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::NotActive
+        );
+        assert_eq!(
+            wdb.set_setting_if_land_queue_effective_head(
+                999_999,
+                h0.clone(),
+                "cas_test:missing".to_owned(),
+                serde_json::json!({"ok": true}),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::NotActive
+        );
+        assert!(wdb
+            .setting_value("cas_test:missing")
+            .await
+            .unwrap()
+            .is_none());
+
+        // 2. NULL `rebased_head` matches `queued_head` (`h0`) via COALESCE(rebased_head, queued_head).
+        assert_eq!(
+            wdb.set_setting_if_land_queue_effective_head(
+                entry.id,
+                h0.clone(),
+                "cas_test:binding".to_owned(),
+                serde_json::json!({"head": h0}),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::Updated
+        );
+        assert_eq!(
+            wdb.setting_value("cas_test:binding").await.unwrap(),
+            Some(serde_json::json!({"head": h0}))
+        );
+
+        // Wrong expected head while `rebased_head` is NULL -> EffectiveHeadMismatch, row & setting untouched.
+        assert_eq!(
+            wdb.update_land_queue_state_if_effective_head(
+                UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::WaitingChecks,
+                    rebased_head: Some(h1.clone()),
+                    patch_id: None,
+                    reason: Some("should not apply".to_owned()),
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                },
+                h1.clone(),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head: h0.clone(),
+            }
+        );
+        let after_miss = wdb.get_land_queue_entry(entry.id).await.unwrap().unwrap();
+        assert_eq!(after_miss.state, LandQueueState::Queued);
+        assert_eq!(after_miss.rebased_head, None);
+
+        // 3. Atomic source -> candidate transition (`h0 -> h1`) commits and preserves write-once patch_id.
+        assert_eq!(
+            wdb.update_land_queue_state_if_effective_head(
+                UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::WaitingChecks,
+                    rebased_head: Some(h1.clone()),
+                    patch_id: Some("patch-overwrite-attempt".to_owned()),
+                    reason: Some("published candidate".to_owned()),
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                },
+                h0.clone(),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::Updated
+        );
+        let after_publish = wdb.get_land_queue_entry(entry.id).await.unwrap().unwrap();
+        assert_eq!(after_publish.state, LandQueueState::WaitingChecks);
+        assert_eq!(after_publish.rebased_head.as_deref(), Some(h1.as_str()));
+        assert_eq!(after_publish.patch_id.as_deref(), Some("patch-orig"));
+
+        // Stale `h0` is now rejected; `h1` is accepted.
+        assert_eq!(
+            wdb.set_setting_if_land_queue_effective_head(
+                entry.id,
+                h0.clone(),
+                "cas_test:stale".to_owned(),
+                serde_json::json!({"stale": true}),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head: h1.clone(),
+            }
+        );
+        assert!(wdb.setting_value("cas_test:stale").await.unwrap().is_none());
+
+        // 4. Simulate concurrent drift to `drifted_x`: CAS expecting `h1` must refuse, preserve `X`,
+        // and refuse to write/overwrite settings.
+        assert!(wdb
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::WaitingChecks,
+                rebased_head: Some(drifted_x.clone()),
+                patch_id: None,
+                reason: None,
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            })
+            .await
+            .unwrap());
+        assert_eq!(
+            wdb.update_land_queue_state_if_effective_head(
+                UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Merging,
+                    rebased_head: Some(h1.clone()),
+                    patch_id: None,
+                    reason: Some("should not overwrite X".to_owned()),
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                },
+                h1.clone(),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head: drifted_x.clone(),
+            }
+        );
+        assert_eq!(
+            wdb.set_setting_if_land_queue_effective_head(
+                entry.id,
+                h1.clone(),
+                "cas_test:binding".to_owned(),
+                serde_json::json!({"head": h1}),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head: drifted_x.clone(),
+            }
+        );
+        let after_drift = wdb.get_land_queue_entry(entry.id).await.unwrap().unwrap();
+        assert_eq!(after_drift.state, LandQueueState::WaitingChecks);
+        assert_eq!(
+            after_drift.rebased_head.as_deref(),
+            Some(drifted_x.as_str())
+        );
+        assert_eq!(
+            wdb.setting_value("cas_test:binding").await.unwrap(),
+            Some(serde_json::json!({"head": h0}))
+        );
+
+        // 5. Explicit empty `rebased_head = Some("")` fails closed (does NOT fall back to `queued_head`).
+        assert!(wdb
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::WaitingChecks,
+                rebased_head: Some(String::new()),
+                patch_id: None,
+                reason: None,
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            })
+            .await
+            .unwrap());
+        assert_eq!(
+            wdb.update_land_queue_state_if_effective_head(
+                UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Merging,
+                    rebased_head: Some(h0.clone()),
+                    patch_id: None,
+                    reason: None,
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                },
+                h0.clone(),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head: String::new(),
+            }
+        );
+
+        // 6. Terminal (cancelled) entry -> NotActive even when effective head matches.
+        assert!(wdb
+            .update_land_queue_state(UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::WaitingChecks,
+                rebased_head: Some(h1.clone()),
+                patch_id: None,
+                reason: None,
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            })
+            .await
+            .unwrap());
+        assert!(wdb
+            .cancel_land_pr(
+                "acme/alpha".to_owned(),
+                101,
+                "cancelled by owner".to_owned()
+            )
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            wdb.update_land_queue_state_if_effective_head(
+                UpdateLandQueueStateRequest {
+                    id: entry.id,
+                    state: LandQueueState::Merging,
+                    rebased_head: Some(h1.clone()),
+                    patch_id: None,
+                    reason: None,
+                    failing_checks: None,
+                    batch_id: None,
+                    failure_card: None,
+                },
+                h1.clone(),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::NotActive
+        );
+        assert_eq!(
+            wdb.set_setting_if_land_queue_effective_head(
+                entry.id,
+                h1.clone(),
+                "cas_test:after_cancel".to_owned(),
+                serde_json::json!({"bad": true}),
+            )
+            .await
+            .unwrap(),
+            LandQueueHeadGuardOutcome::NotActive
+        );
+        assert!(wdb
+            .setting_value("cas_test:after_cancel")
+            .await
+            .unwrap()
+            .is_none());
+        let after_cancel = wdb.get_land_queue_entry(entry.id).await.unwrap().unwrap();
+        assert_eq!(after_cancel.state, LandQueueState::Cancelled);
+
+        drop(wdb);
+        shutdown.cancel();
+        let _ = writer_handle.await;
+    }
 }

@@ -62,9 +62,9 @@ use order_up_core::test_health::{
     decide_flaky_retry, extract_failing_tests_from_log, FlakyRetryDecision, TestHealthStatus,
 };
 use order_up_db::{
-    OrderUpWriteDb, QueueLandConflictOutcome, QueueLandConflictRecoveryRequest,
-    RecordSpeculativeLaneRequest, RecordTestOutcomeRequest, RecordVerificationReceiptRequest,
-    UpdateLandQueueStateRequest,
+    LandQueueHeadGuardOutcome, OrderUpWriteDb, QueueLandConflictOutcome,
+    QueueLandConflictRecoveryRequest, RecordSpeculativeLaneRequest, RecordTestOutcomeRequest,
+    RecordVerificationReceiptRequest, UpdateLandQueueStateRequest,
 };
 
 use self::merge_recovery::MergeFailure;
@@ -118,6 +118,16 @@ const DEQUEUED_RECONCILE_LIMIT: i64 = 20;
 const DEQUEUED_RECONCILE_MIN_AGE_SECS: i64 = 60;
 const DEQUEUED_RECONCILE_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
 const DEQUEUED_RECONCILE_COOLDOWN: Duration = Duration::from_secs(300);
+/// Bounded GraphQL `headRefOid` reinspection backoff used ONLY right after a
+/// successful controller `force_push_lease` when GitHub still reports the
+/// exact immediately replaced OID with unchanged PR identity (LAB-496).
+const SKILL_POST_PUSH_REINSPECT_DELAYS: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(1500),
+    Duration::from_millis(2000),
+];
 
 /// One repository's queued landing work (one or more enrolled targets referencing the same
 /// canonical repository, executed sequentially within the repository task).
@@ -1006,7 +1016,7 @@ async fn process_target_land_queue(
     if batch.len() >= 2 {
         let batch_ids: Vec<i64> = batch.iter().map(|e| e.id).collect();
         let batch_span = tracing::info_span!("land.batch", size = batch.len());
-        match process_batch(deps, profile, batch, cancel.clone())
+        match Box::pin(process_batch(deps, profile, batch, cancel.clone()))
             .instrument(batch_span)
             .await
         {
@@ -1247,16 +1257,37 @@ async fn record_controller_head(deps: &LandQueueDeps, entry_id: i64, head: &str)
         .map_err(|err| anyhow::anyhow!("failed to persist controller head history: {err}"))
 }
 
-async fn store_skill_verification_binding(
+async fn store_skill_verification_binding_if_effective_head(
     deps: &LandQueueDeps,
     entry_id: i64,
+    expected_effective_head: &str,
     binding: &SkillConsolidateVerificationBinding,
-) -> Result<()> {
+) -> Result<LandQueueHeadGuardOutcome> {
     let encoded = serde_json::to_value(binding)?;
     deps.db
-        .set_setting(skill_verification_binding_key(entry_id), encoded)
+        .set_setting_if_land_queue_effective_head(
+            entry_id,
+            expected_effective_head.to_owned(),
+            skill_verification_binding_key(entry_id),
+            encoded,
+        )
         .await
         .map_err(|err| anyhow::anyhow!("failed to persist skill verification binding: {err}"))
+}
+
+pub(super) fn effective_head_drift_refusal(
+    phase: &str,
+    actual: &str,
+    expected: &str,
+) -> anyhow::Error {
+    anyhow::Error::new(AdapterError::refused(
+        None,
+        format!(
+            "Verification policy changes require manual review: live queue effective head drifted {phase} ({} != {})",
+            short(actual),
+            short(expected),
+        ),
+    ))
 }
 
 async fn clear_skill_verification_binding(deps: &LandQueueDeps, entry_id: i64) {
@@ -1758,7 +1789,7 @@ async fn run_single_entry_with_retry(
     context: &str,
 ) -> SingleRunOutcome {
     let entry_span = tracing::info_span!("land.entry", entry_id = entry.id, pr = entry.pr_number);
-    match process_single_entry(deps, profile, entry, cancel.clone())
+    match Box::pin(process_single_entry(deps, profile, entry, cancel.clone()))
         .instrument(entry_span)
         .await
     {
@@ -1798,7 +1829,7 @@ async fn initial_waiting_checks_poll(
     cancel: &CancellationToken,
     context: &str,
 ) -> Result<AdvanceOutcome> {
-    match advance_waiting_checks(deps, profile, updated).await {
+    match Box::pin(advance_waiting_checks(deps, profile, updated)).await {
         Ok(outcome) => Ok(outcome),
         Err(err) => Ok(handle_waiting_checks_poll_error(deps, updated, err, cancel, context).await),
     }
@@ -2181,25 +2212,61 @@ async fn requeue_drifted_waiting_batch_entry(
     expected_head: &str,
     drifted_batch_id: String,
 ) -> Result<AdvanceOutcome> {
-    // Persist the `Queued` transition BEFORE deleting the waiting receipt so a transient DB
-    // write error leaves the receipt intact for the next tick rather than unguarding the entry.
-    deps.db
-        .update_land_queue_state(UpdateLandQueueStateRequest {
-            id: entry.id,
-            state: LandQueueState::Queued,
-            rebased_head: Some(expected_head.to_owned()),
-            patch_id: None,
-            reason: Some(
-                "Base branch or verification policy drifted while waiting for checks; returning to queue for fresh verification."
-                    .to_owned(),
-            ),
-            failing_checks: Some(Vec::new()),
-            batch_id: Some((!drifted_batch_id.is_empty()).then_some(drifted_batch_id)),
-            failure_card: None,
-        })
-        .await?;
-    clear_batch_waiting_receipt(deps, entry.id).await;
-    Ok(AdvanceOutcome::Requeued)
+    // Persist the `Queued` transition atomically against `expected_head` BEFORE deleting
+    // the waiting receipt so a transient DB write error leaves the receipt intact and a
+    // drifted effective head is refused without overwriting `rebased_head`.
+    match deps
+        .db
+        .update_land_queue_state_if_effective_head(
+            UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Queued,
+                rebased_head: Some(expected_head.to_owned()),
+                patch_id: None,
+                reason: Some(
+                    "Base branch or verification policy drifted while waiting for checks; returning to queue for fresh verification."
+                        .to_owned(),
+                ),
+                failing_checks: Some(Vec::new()),
+                batch_id: Some((!drifted_batch_id.is_empty()).then_some(drifted_batch_id)),
+                failure_card: None,
+            },
+            expected_head.to_owned(),
+        )
+        .await?
+    {
+        LandQueueHeadGuardOutcome::Updated => {
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            Ok(AdvanceOutcome::Requeued)
+        }
+        LandQueueHeadGuardOutcome::NotActive => {
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_skill_verification_binding(deps, entry.id).await;
+            Ok(AdvanceOutcome::Cancelled)
+        }
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_skill_verification_binding(deps, entry.id).await;
+            let reason = format!(
+                "POLICY_REFUSAL: Verification policy changes require manual review (live queue effective head drifted while requeuing waiting batch entry: {} != {}).",
+                short(&actual_effective_head),
+                short(expected_head),
+            );
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                reason.clone(),
+                Vec::new(),
+                true,
+            )
+            .await;
+            merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
+            Ok(AdvanceOutcome::Dequeued)
+        }
+    }
 }
 
 #[tracing::instrument(skip_all, name = "land.forge", fields(entry_id = entry.id, pr = entry.pr_number))]
@@ -2283,23 +2350,54 @@ async fn land_on_forge(
         .and_then(|rebased| rebased.bind_verification(proof))
         .map_err(|err| anyhow::anyhow!("land queue typestate violation: {err}"))?;
 
-    // All checks green and head matches exact verified SHA: merge via normal GitHub path (never --admin).
-    let entered_merging = deps
+    // All checks green and head matches exact verified SHA: atomically guard the
+    // `Merging` transition against `COALESCE(rebased_head, queued_head) = expected_head`
+    // before invoking GitHub merge (never --admin).
+    match deps
         .db
-        .update_land_queue_state(UpdateLandQueueStateRequest {
-            id: entry.id,
-            state: LandQueueState::Merging,
-            rebased_head: Some(expected_head.to_owned()),
-            patch_id: None,
-            reason: Some("All checks passed; merging via GitHub.".to_owned()),
-            failing_checks: Some(Vec::new()),
-            batch_id: None,
-            failure_card: None,
-        })
-        .await?;
-    if !entered_merging {
-        clear_batch_waiting_receipt(deps, entry.id).await;
-        return Ok(AdvanceOutcome::Waiting);
+        .update_land_queue_state_if_effective_head(
+            UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Merging,
+                rebased_head: Some(expected_head.to_owned()),
+                patch_id: None,
+                reason: Some("All checks passed; merging via GitHub.".to_owned()),
+                failing_checks: Some(Vec::new()),
+                batch_id: None,
+                failure_card: None,
+            },
+            expected_head.to_owned(),
+        )
+        .await?
+    {
+        LandQueueHeadGuardOutcome::Updated => {}
+        LandQueueHeadGuardOutcome::NotActive => {
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_skill_verification_binding(deps, entry.id).await;
+            return Ok(AdvanceOutcome::Cancelled);
+        }
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_skill_verification_binding(deps, entry.id).await;
+            let reason = format!(
+                "POLICY_REFUSAL: Verification policy changes require manual review (live queue effective head drifted before merge: {} != {}).",
+                short(&actual_effective_head),
+                short(expected_head),
+            );
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                reason.clone(),
+                Vec::new(),
+                true,
+            )
+            .await;
+            merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
+            return Ok(AdvanceOutcome::Dequeued);
+        }
     }
 
     let merge_method = to_pr_merge_method(profile.effective_merge_method());
@@ -2341,7 +2439,7 @@ async fn land_on_forge(
                 .update_land_queue_state(UpdateLandQueueStateRequest {
                     id: entry.id,
                     state: LandQueueState::Merged,
-                    rebased_head: Some(expected_head.to_owned()),
+                    rebased_head: None,
                     patch_id: None,
                     reason: Some(format!("Merged verified commit `{expected_head}`.")),
                     failing_checks: Some(Vec::new()),
@@ -2644,18 +2742,44 @@ async fn handle_merge_refusal_with_live(
                 recovery.retries,
                 merge_recovery::MAX_MERGE_RETRIES
             );
-            let still_active = hold_waiting(
+            match hold_waiting(
                 deps,
                 entry,
                 expected_head,
                 LandQueueState::WaitingChecks,
                 reason.clone(),
             )
-            .await;
-            if still_active {
-                merge_recovery::emit_event(&deps.db, entry, "retry", reason, false).await;
+            .await
+            {
+                LandQueueHeadGuardOutcome::Updated => {
+                    merge_recovery::emit_event(&deps.db, entry, "retry", reason, false).await;
+                    AdvanceOutcome::Waiting
+                }
+                LandQueueHeadGuardOutcome::NotActive => AdvanceOutcome::Waiting,
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    clear_batch_waiting_receipt(deps, entry.id).await;
+                    clear_skill_verification_binding(deps, entry.id).await;
+                    let refusal = format!(
+                        "POLICY_REFUSAL: Verification policy changes require manual review (live queue effective head drifted during merge retry: {} != {}).",
+                        short(&actual_effective_head),
+                        short(expected_head),
+                    );
+                    dequeue_entry(
+                        deps,
+                        entry,
+                        FailureKind::Other,
+                        refusal.clone(),
+                        Vec::new(),
+                        true,
+                    )
+                    .await;
+                    merge_recovery::emit_event(&deps.db, entry, "policy_stopped", refusal, true)
+                        .await;
+                    AdvanceOutcome::Dequeued
+                }
             }
-            AdvanceOutcome::Waiting
         }
         MergeFailure::BaseMoved | MergeFailure::Conflict | MergeFailure::Ambiguous => {
             recovery.advances += 1;
@@ -2676,19 +2800,43 @@ async fn handle_merge_refusal_with_live(
                 recovery.advances,
                 merge_recovery::MAX_BASE_ADVANCES
             );
-            let still_active = hold_waiting(
+            match hold_waiting(
                 deps,
                 entry,
                 expected_head,
                 LandQueueState::Queued,
                 reason.clone(),
             )
-            .await;
-            if still_active {
-                merge_recovery::emit_event(&deps.db, entry, "advance", reason, false).await;
-                AdvanceOutcome::Requeued
-            } else {
-                AdvanceOutcome::Waiting
+            .await
+            {
+                LandQueueHeadGuardOutcome::Updated => {
+                    merge_recovery::emit_event(&deps.db, entry, "advance", reason, false).await;
+                    AdvanceOutcome::Requeued
+                }
+                LandQueueHeadGuardOutcome::NotActive => AdvanceOutcome::Waiting,
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    clear_batch_waiting_receipt(deps, entry.id).await;
+                    clear_skill_verification_binding(deps, entry.id).await;
+                    let refusal = format!(
+                        "POLICY_REFUSAL: Verification policy changes require manual review (live queue effective head drifted during base-advance recovery: {} != {}).",
+                        short(&actual_effective_head),
+                        short(expected_head),
+                    );
+                    dequeue_entry(
+                        deps,
+                        entry,
+                        FailureKind::Other,
+                        refusal.clone(),
+                        Vec::new(),
+                        true,
+                    )
+                    .await;
+                    merge_recovery::emit_event(&deps.db, entry, "policy_stopped", refusal, true)
+                        .await;
+                    AdvanceOutcome::Dequeued
+                }
             }
         }
     }
@@ -2788,38 +2936,42 @@ async fn base_advanced_past_head(
     probe.await.unwrap_or(false)
 }
 
-/// Return the entry to `state` (from `merging`) keeping the head it was verified at.
+/// Return the entry to `state` (from `merging`) keeping the head it was verified at,
+/// guarded atomically against `COALESCE(rebased_head, queued_head) = expected_head`.
 async fn hold_waiting(
     deps: &LandQueueDeps,
     entry: &LandQueueEntry,
     expected_head: &str,
     state: LandQueueState,
     reason: String,
-) -> bool {
-    let updated = deps
+) -> LandQueueHeadGuardOutcome {
+    let outcome = deps
         .db
-        .update_land_queue_state(UpdateLandQueueStateRequest {
-            id: entry.id,
-            state,
-            rebased_head: Some(expected_head.to_owned()),
-            patch_id: None,
-            reason: Some(reason),
-            failing_checks: Some(Vec::new()),
-            batch_id: if state == LandQueueState::Queued {
-                Some(None)
-            } else {
-                None
+        .update_land_queue_state_if_effective_head(
+            UpdateLandQueueStateRequest {
+                id: entry.id,
+                state,
+                rebased_head: Some(expected_head.to_owned()),
+                patch_id: None,
+                reason: Some(reason),
+                failing_checks: Some(Vec::new()),
+                batch_id: if state == LandQueueState::Queued {
+                    Some(None)
+                } else {
+                    None
+                },
+                failure_card: None,
             },
-            failure_card: None,
-        })
+            expected_head.to_owned(),
+        )
         .await
-        .unwrap_or(false);
+        .unwrap_or(LandQueueHeadGuardOutcome::NotActive);
     // Clear any prior skill verification binding ONLY AFTER the `Queued` transition is
     // durably persisted so a failed transition never leaves a waiting entry unguarded.
-    if updated && state == LandQueueState::Queued {
+    if outcome == LandQueueHeadGuardOutcome::Updated && state == LandQueueState::Queued {
         clear_skill_verification_binding(deps, entry.id).await;
     }
-    updated
+    outcome
 }
 
 async fn exhaust_merge(
@@ -2994,27 +3146,45 @@ async fn process_single_entry(
     if info.head_ref_oid != expected_initial_head {
         if pending_push.as_deref() == Some(info.head_ref_oid.as_str()) {
             // Prior ambiguous `force_push_lease` actually updated the remote branch:
-            // persist `rebased_head` first, and clear the pending marker only once persisted.
-            let persisted = deps
+            // atomically advance `rebased_head` from `expected_initial_head` -> `info.head_ref_oid`,
+            // clearing the pending marker as recovered only on `Updated`.
+            match deps
                 .db
-                .update_land_queue_state(UpdateLandQueueStateRequest {
-                    id: entry.id,
-                    state: entry.state,
-                    rebased_head: Some(info.head_ref_oid.clone()),
-                    patch_id: None,
-                    reason: None,
-                    failing_checks: None,
-                    batch_id: None,
-                    failure_card: None,
-                })
-                .await?;
-            clear_pending_push_head(deps, entry.id).await;
-            if !persisted {
-                return Ok(AdvanceOutcome::Waiting);
+                .update_land_queue_state_if_effective_head(
+                    UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: entry.state,
+                        rebased_head: Some(info.head_ref_oid.clone()),
+                        patch_id: None,
+                        reason: None,
+                        failing_checks: None,
+                        batch_id: None,
+                        failure_card: None,
+                    },
+                    expected_initial_head.clone(),
+                )
+                .await?
+            {
+                LandQueueHeadGuardOutcome::Updated => {
+                    clear_pending_push_head(deps, entry.id).await;
+                    pending_push = None;
+                    current_entry.rebased_head = Some(info.head_ref_oid.clone());
+                    expected_initial_head = info.head_ref_oid;
+                }
+                LandQueueHeadGuardOutcome::NotActive => {
+                    clear_pending_push_head(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Cancelled);
+                }
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    return Err(effective_head_drift_refusal(
+                        "during pending-push recovery",
+                        &actual_effective_head,
+                        &expected_initial_head,
+                    ));
+                }
             }
-            pending_push = None;
-            current_entry.rebased_head = Some(info.head_ref_oid.clone());
-            expected_initial_head = info.head_ref_oid;
         } else {
             dequeue_entry(
                 deps,
@@ -3090,25 +3260,43 @@ async fn process_single_entry(
     if pr_head != expected_initial_head {
         if pending_push.as_deref() == Some(pr_head.as_str()) {
             // GitHub API returned a stale head while `git fetch` observes our prior ambiguous push:
-            // persist `rebased_head` first, and clear the pending marker only once persisted.
-            let persisted = deps
+            // atomically advance `rebased_head` from `expected_initial_head` -> `pr_head`,
+            // clearing the pending marker as recovered only on `Updated`.
+            match deps
                 .db
-                .update_land_queue_state(UpdateLandQueueStateRequest {
-                    id: entry.id,
-                    state: LandQueueState::Rebasing,
-                    rebased_head: Some(pr_head.clone()),
-                    patch_id: None,
-                    reason: None,
-                    failing_checks: None,
-                    batch_id: None,
-                    failure_card: None,
-                })
-                .await?;
-            clear_pending_push_head(deps, entry.id).await;
-            if !persisted {
-                return Ok(AdvanceOutcome::Waiting);
+                .update_land_queue_state_if_effective_head(
+                    UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::Rebasing,
+                        rebased_head: Some(pr_head.clone()),
+                        patch_id: None,
+                        reason: None,
+                        failing_checks: None,
+                        batch_id: None,
+                        failure_card: None,
+                    },
+                    expected_initial_head.clone(),
+                )
+                .await?
+            {
+                LandQueueHeadGuardOutcome::Updated => {
+                    clear_pending_push_head(deps, entry.id).await;
+                    current_entry.rebased_head = Some(pr_head.clone());
+                }
+                LandQueueHeadGuardOutcome::NotActive => {
+                    clear_pending_push_head(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Cancelled);
+                }
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    return Err(effective_head_drift_refusal(
+                        "during fetch pending-push recovery",
+                        &actual_effective_head,
+                        &expected_initial_head,
+                    ));
+                }
             }
-            current_entry.rebased_head = Some(pr_head.clone());
         } else {
             dequeue_entry(
                 deps,
@@ -3126,7 +3314,7 @@ async fn process_single_entry(
     }
 
     if profile.merge.land == LandStrategy::FastForward {
-        return match fast_forward::prepare(
+        return match Box::pin(fast_forward::prepare(
             deps,
             profile,
             &current_entry,
@@ -3135,7 +3323,7 @@ async fn process_single_entry(
             &latest_base,
             &pr_head,
             cancel.clone(),
-        )
+        ))
         .await
         {
             Ok(outcome) => Ok(outcome),
@@ -3159,7 +3347,7 @@ async fn process_single_entry(
         .unwrap_or(pre_patch_id.as_str())
         .to_owned();
 
-    let active_head = if old_base == latest_base {
+    let (active_head, pushed_replaced_head) = if old_base == latest_base {
         if let Some(recorded) = recorded_patch_id {
             if pre_patch_id != recorded {
                 let reason = format!(
@@ -3182,7 +3370,7 @@ async fn process_single_entry(
             }
         }
         deps.git.checkout_detach(&work_dir, &pr_head).await?;
-        pr_head.clone()
+        (pr_head.clone(), None)
     } else {
         match deps
             .git
@@ -3200,6 +3388,7 @@ async fn process_single_entry(
             .await?
         {
             RebaseOutcome::Clean { new_head } => {
+                let mut replaced_head = None;
                 if new_head != pr_head {
                     // Verify the rebased diff still matches the originally reviewed/verified
                     // patch before force-pushing or advancing. A silent 3-way merge change
@@ -3235,27 +3424,42 @@ async fn process_single_entry(
                     } else if !post_patch_id.is_empty() {
                         effective_patch_id = post_patch_id;
                     }
-                    // Re-verify active state immediately before pushing so a concurrently
-                    // cancelled PR branch is never force-pushed on GitHub.
-                    let still_active = deps
+                    // Re-verify active state and expected effective head immediately before
+                    // pushing so a cancelled or drifted PR branch is never force-pushed on GitHub.
+                    match deps
                         .db
-                        .update_land_queue_state(UpdateLandQueueStateRequest {
-                            id: entry.id,
-                            state: LandQueueState::Rebasing,
-                            rebased_head: None,
-                            patch_id: None,
-                            reason: Some(format!(
-                                "Pushing rebased commit `{}` to `{}`.",
-                                &new_head[..new_head.len().min(8)],
-                                entry.branch
-                            )),
-                            failing_checks: Some(Vec::new()),
-                            batch_id: None,
-                            failure_card: None,
-                        })
-                        .await?;
-                    if !still_active {
-                        return Ok(AdvanceOutcome::Waiting);
+                        .update_land_queue_state_if_effective_head(
+                            UpdateLandQueueStateRequest {
+                                id: entry.id,
+                                state: LandQueueState::Rebasing,
+                                rebased_head: None,
+                                patch_id: None,
+                                reason: Some(format!(
+                                    "Pushing rebased commit `{}` to `{}`.",
+                                    &new_head[..new_head.len().min(8)],
+                                    entry.branch
+                                )),
+                                failing_checks: Some(Vec::new()),
+                                batch_id: None,
+                                failure_card: None,
+                            },
+                            pr_head.clone(),
+                        )
+                        .await?
+                    {
+                        LandQueueHeadGuardOutcome::Updated => {}
+                        LandQueueHeadGuardOutcome::NotActive => {
+                            return Ok(AdvanceOutcome::Cancelled);
+                        }
+                        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                            actual_effective_head,
+                        } => {
+                            return Err(effective_head_drift_refusal(
+                                "before force-push",
+                                &actual_effective_head,
+                                &pr_head,
+                            ));
+                        }
                     }
                     // Record the intended push SHA and the immediately preceding controller-owned
                     // head durably BEFORE pushing so an ambiguous `force_push_lease` failure or a
@@ -3265,32 +3469,48 @@ async fn process_single_entry(
                     deps.git
                         .force_push_lease(&work_dir, &new_head, &entry.branch, &pr_head)
                         .await?;
-                    // Persist `rebased_head` immediately after push, preserving the originally
-                    // reviewed `patch_id` across successive rebases.
+                    replaced_head = Some(pr_head.clone());
+                    // Atomically advance `rebased_head` from `pr_head` -> `new_head` immediately
+                    // after push, preserving the originally reviewed `patch_id` across rebases.
                     let persisted = deps
                         .db
-                        .update_land_queue_state(UpdateLandQueueStateRequest {
-                            id: entry.id,
-                            state: LandQueueState::Rebasing,
-                            rebased_head: Some(new_head.clone()),
-                            patch_id: if recorded_patch_id.is_some() {
-                                None
-                            } else {
-                                (!effective_patch_id.is_empty())
-                                    .then_some(effective_patch_id.clone())
+                        .update_land_queue_state_if_effective_head(
+                            UpdateLandQueueStateRequest {
+                                id: entry.id,
+                                state: LandQueueState::Rebasing,
+                                rebased_head: Some(new_head.clone()),
+                                patch_id: if recorded_patch_id.is_some() {
+                                    None
+                                } else {
+                                    (!effective_patch_id.is_empty())
+                                        .then_some(effective_patch_id.clone())
+                                },
+                                reason: None,
+                                failing_checks: None,
+                                batch_id: None,
+                                failure_card: None,
                             },
-                            reason: None,
-                            failing_checks: None,
-                            batch_id: None,
-                            failure_card: None,
-                        })
+                            pr_head.clone(),
+                        )
                         .await?;
                     clear_pending_push_head(deps, entry.id).await;
-                    if !persisted {
-                        return Ok(AdvanceOutcome::Waiting);
+                    match persisted {
+                        LandQueueHeadGuardOutcome::Updated => {}
+                        LandQueueHeadGuardOutcome::NotActive => {
+                            return Ok(AdvanceOutcome::Cancelled);
+                        }
+                        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                            actual_effective_head,
+                        } => {
+                            return Err(effective_head_drift_refusal(
+                                "after force-push",
+                                &actual_effective_head,
+                                &pr_head,
+                            ));
+                        }
                     }
                 }
-                new_head
+                (new_head, replaced_head)
             }
             RebaseOutcome::Conflict {
                 detail,
@@ -3358,26 +3578,39 @@ async fn process_single_entry(
             && deps.config.can_reuse_verification()
             && can_promote_speculative_lane(&spec_lane, entry, &actual_tree, &current_policy.hash)
         {
-            let still_active = deps
+            match deps
                 .db
-                .update_land_queue_state(UpdateLandQueueStateRequest {
-                    id: entry.id,
-                    state: LandQueueState::Verifying,
-                    rebased_head: Some(active_head.clone()),
-                    patch_id: (!effective_patch_id.is_empty())
-                        .then_some(effective_patch_id.clone()),
-                    reason: Some(format!(
-                        "Promoting verified speculative lane #{} (tree `{}`).",
-                        spec_lane.lane_index,
-                        &actual_tree[..actual_tree.len().min(8)]
-                    )),
-                    failing_checks: Some(Vec::new()),
-                    batch_id: None,
-                    failure_card: None,
-                })
-                .await?;
-            if !still_active {
-                return Ok(AdvanceOutcome::Waiting);
+                .update_land_queue_state_if_effective_head(
+                    UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::Verifying,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: (!effective_patch_id.is_empty())
+                            .then_some(effective_patch_id.clone()),
+                        reason: Some(format!(
+                            "Promoting verified speculative lane #{} (tree `{}`).",
+                            spec_lane.lane_index,
+                            &actual_tree[..actual_tree.len().min(8)]
+                        )),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    },
+                    active_head.clone(),
+                )
+                .await?
+            {
+                LandQueueHeadGuardOutcome::Updated => {}
+                LandQueueHeadGuardOutcome::NotActive => return Ok(AdvanceOutcome::Cancelled),
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    return Err(effective_head_drift_refusal(
+                        "before speculative status authorization",
+                        &actual_effective_head,
+                        &active_head,
+                    ));
+                }
             }
             if let Some(status_context) = profile.effective_status_context() {
                 deps.github
@@ -3390,24 +3623,42 @@ async fn process_single_entry(
                     )
                     .await?;
             }
-            let entered_waiting = deps
+            match deps
                 .db
-                .update_land_queue_state(UpdateLandQueueStateRequest {
-                    id: entry.id,
-                    state: LandQueueState::WaitingChecks,
-                    rebased_head: Some(active_head.clone()),
-                    patch_id: None,
-                    reason: Some(format!(
-                        "Promoted verified speculative lane #{} (tree `{}`); waiting for required GitHub checks.",
-                        spec_lane.lane_index,
-                        &actual_tree[..actual_tree.len().min(8)]
-                    )),
-                    failing_checks: Some(Vec::new()),
-                    batch_id: None, failure_card: None, })
-                .await?;
-            if !entered_waiting {
-                clear_exec_error_count(deps, entry.id).await;
-                return Ok(AdvanceOutcome::Waiting);
+                .update_land_queue_state_if_effective_head(
+                    UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::WaitingChecks,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: None,
+                        reason: Some(format!(
+                            "Promoted verified speculative lane #{} (tree `{}`); waiting for required GitHub checks.",
+                            spec_lane.lane_index,
+                            &actual_tree[..actual_tree.len().min(8)]
+                        )),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    },
+                    active_head.clone(),
+                )
+                .await?
+            {
+                LandQueueHeadGuardOutcome::Updated => {}
+                LandQueueHeadGuardOutcome::NotActive => {
+                    clear_exec_error_count(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Cancelled);
+                }
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    clear_exec_error_count(deps, entry.id).await;
+                    return Err(effective_head_drift_refusal(
+                        "before speculative waiting_checks",
+                        &actual_effective_head,
+                        &active_head,
+                    ));
+                }
             }
             // Promotion succeeded; reset any prior verification/promotion error count before
             // starting bounded `waiting_checks` polling.
@@ -3482,26 +3733,39 @@ async fn process_single_entry(
                 )
             {
                 let short_tree = &actual_tree[..actual_tree.len().min(8)];
-                let still_active = deps
+                match deps
                     .db
-                    .update_land_queue_state(UpdateLandQueueStateRequest {
-                        id: entry.id,
-                        state: LandQueueState::Verifying,
-                        rebased_head: Some(active_head.clone()),
-                        patch_id: (!effective_patch_id.is_empty())
-                            .then_some(effective_patch_id.clone()),
-                        reason: Some(format!(
-                            "Promoting verified receipt #{} ({}; tree `{short_tree}`).",
-                            receipt.id,
-                            receipt.source.as_str(),
-                        )),
-                        failing_checks: Some(Vec::new()),
-                        batch_id: None,
-                        failure_card: None,
-                    })
-                    .await?;
-                if !still_active {
-                    return Ok(AdvanceOutcome::Waiting);
+                    .update_land_queue_state_if_effective_head(
+                        UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::Verifying,
+                            rebased_head: Some(active_head.clone()),
+                            patch_id: (!effective_patch_id.is_empty())
+                                .then_some(effective_patch_id.clone()),
+                            reason: Some(format!(
+                                "Promoting verified receipt #{} ({}; tree `{short_tree}`).",
+                                receipt.id,
+                                receipt.source.as_str(),
+                            )),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: None,
+                            failure_card: None,
+                        },
+                        active_head.clone(),
+                    )
+                    .await?
+                {
+                    LandQueueHeadGuardOutcome::Updated => {}
+                    LandQueueHeadGuardOutcome::NotActive => return Ok(AdvanceOutcome::Cancelled),
+                    LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                        actual_effective_head,
+                    } => {
+                        return Err(effective_head_drift_refusal(
+                            "before receipt status authorization",
+                            &actual_effective_head,
+                            &active_head,
+                        ));
+                    }
                 }
                 if let Some(status_context) = profile.effective_status_context() {
                     deps.github
@@ -3514,26 +3778,42 @@ async fn process_single_entry(
                         )
                         .await?;
                 }
-                let entered_waiting = deps
+                match deps
                     .db
-                    .update_land_queue_state(UpdateLandQueueStateRequest {
-                        id: entry.id,
-                        state: LandQueueState::WaitingChecks,
-                        rebased_head: Some(active_head.clone()),
-                        patch_id: None,
-                        reason: Some(format!(
-                            "Promoted verified receipt #{} ({}; tree `{short_tree}`); waiting for required GitHub checks.",
-                            receipt.id,
-                            receipt.source.as_str(),
-                        )),
-                        failing_checks: Some(Vec::new()),
-                        batch_id: None,
-                        failure_card: None,
-                    })
-                    .await?;
-                if !entered_waiting {
-                    clear_exec_error_count(deps, entry.id).await;
-                    return Ok(AdvanceOutcome::Waiting);
+                    .update_land_queue_state_if_effective_head(
+                        UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::WaitingChecks,
+                            rebased_head: Some(active_head.clone()),
+                            patch_id: None,
+                            reason: Some(format!(
+                                "Promoted verified receipt #{} ({}; tree `{short_tree}`); waiting for required GitHub checks.",
+                                receipt.id,
+                                receipt.source.as_str(),
+                            )),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: None,
+                            failure_card: None,
+                        },
+                        active_head.clone(),
+                    )
+                    .await?
+                {
+                    LandQueueHeadGuardOutcome::Updated => {}
+                    LandQueueHeadGuardOutcome::NotActive => {
+                        clear_exec_error_count(deps, entry.id).await;
+                        return Ok(AdvanceOutcome::Cancelled);
+                    }
+                    LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                        actual_effective_head,
+                    } => {
+                        clear_exec_error_count(deps, entry.id).await;
+                        return Err(effective_head_drift_refusal(
+                            "before receipt waiting_checks",
+                            &actual_effective_head,
+                            &active_head,
+                        ));
+                    }
                 }
                 clear_exec_error_count(deps, entry.id).await;
                 current_entry.rebased_head = Some(active_head);
@@ -3589,25 +3869,38 @@ async fn process_single_entry(
                 let short_old_base = &old_base[..old_base.len().min(8)];
                 let short_old_tree = &pre_rebase_tree[..pre_rebase_tree.len().min(8)];
                 let short_new_tree = &actual_tree[..actual_tree.len().min(8)];
-                let still_active = deps
+                match deps
                     .db
-                    .update_land_queue_state(UpdateLandQueueStateRequest {
-                        id: entry.id,
-                        state: LandQueueState::Verifying,
-                        rebased_head: Some(active_head.clone()),
-                        patch_id: (!effective_patch_id.is_empty())
-                            .then_some(effective_patch_id.clone()),
-                        reason: Some(format!(
-                            "Promoting delta-carried receipt #{} (from base `{short_old_base}` tree `{short_old_tree}` -> tree `{short_new_tree}`).",
-                            prior_receipt.id,
-                        )),
-                        failing_checks: Some(Vec::new()),
-                        batch_id: None,
-                        failure_card: None,
-                    })
-                    .await?;
-                if !still_active {
-                    return Ok(AdvanceOutcome::Waiting);
+                    .update_land_queue_state_if_effective_head(
+                        UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::Verifying,
+                            rebased_head: Some(active_head.clone()),
+                            patch_id: (!effective_patch_id.is_empty())
+                                .then_some(effective_patch_id.clone()),
+                            reason: Some(format!(
+                                "Promoting delta-carried receipt #{} (from base `{short_old_base}` tree `{short_old_tree}` -> tree `{short_new_tree}`).",
+                                prior_receipt.id,
+                            )),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: None,
+                            failure_card: None,
+                        },
+                        active_head.clone(),
+                    )
+                    .await?
+                {
+                    LandQueueHeadGuardOutcome::Updated => {}
+                    LandQueueHeadGuardOutcome::NotActive => return Ok(AdvanceOutcome::Cancelled),
+                    LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                        actual_effective_head,
+                    } => {
+                        return Err(effective_head_drift_refusal(
+                            "before delta-carry status authorization",
+                            &actual_effective_head,
+                            &active_head,
+                        ));
+                    }
                 }
                 if let Err(err) = deps
                     .db
@@ -3661,25 +3954,41 @@ async fn process_single_entry(
                         )
                         .await?;
                 }
-                let entered_waiting = deps
+                match deps
                     .db
-                    .update_land_queue_state(UpdateLandQueueStateRequest {
-                        id: entry.id,
-                        state: LandQueueState::WaitingChecks,
-                        rebased_head: Some(active_head.clone()),
-                        patch_id: None,
-                        reason: Some(format!(
-                            "Promoted delta-carried receipt #{} (from base `{short_old_base}` tree `{short_old_tree}` -> tree `{short_new_tree}`); waiting for required GitHub checks.",
-                            prior_receipt.id,
-                        )),
-                        failing_checks: Some(Vec::new()),
-                        batch_id: None,
-                        failure_card: None,
-                    })
-                    .await?;
-                if !entered_waiting {
-                    clear_exec_error_count(deps, entry.id).await;
-                    return Ok(AdvanceOutcome::Waiting);
+                    .update_land_queue_state_if_effective_head(
+                        UpdateLandQueueStateRequest {
+                            id: entry.id,
+                            state: LandQueueState::WaitingChecks,
+                            rebased_head: Some(active_head.clone()),
+                            patch_id: None,
+                            reason: Some(format!(
+                                "Promoted delta-carried receipt #{} (from base `{short_old_base}` tree `{short_old_tree}` -> tree `{short_new_tree}`); waiting for required GitHub checks.",
+                                prior_receipt.id,
+                            )),
+                            failing_checks: Some(Vec::new()),
+                            batch_id: None,
+                            failure_card: None,
+                        },
+                        active_head.clone(),
+                    )
+                    .await?
+                {
+                    LandQueueHeadGuardOutcome::Updated => {}
+                    LandQueueHeadGuardOutcome::NotActive => {
+                        clear_exec_error_count(deps, entry.id).await;
+                        return Ok(AdvanceOutcome::Cancelled);
+                    }
+                    LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                        actual_effective_head,
+                    } => {
+                        clear_exec_error_count(deps, entry.id).await;
+                        return Err(effective_head_drift_refusal(
+                            "before delta-carry waiting_checks",
+                            &actual_effective_head,
+                            &active_head,
+                        ));
+                    }
                 }
                 clear_exec_error_count(deps, entry.id).await;
                 current_entry.rebased_head = Some(active_head);
@@ -3699,28 +4008,41 @@ async fn process_single_entry(
         }
     }
 
-    let entered_verifying = deps
+    match deps
         .db
-        .update_land_queue_state(UpdateLandQueueStateRequest {
-            id: entry.id,
-            state: LandQueueState::Verifying,
-            rebased_head: Some(active_head.clone()),
-            patch_id: (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone()),
-            reason: Some(format!(
-                "Verifying rebased commit `{}` against `{}`.",
-                &active_head[..active_head.len().min(8)],
-                &latest_base[..latest_base.len().min(8)]
-            )),
-            failing_checks: Some(Vec::new()),
-            batch_id: None,
-            failure_card: None,
-        })
-        .await?;
-    if !entered_verifying {
-        return Ok(AdvanceOutcome::Waiting);
+        .update_land_queue_state_if_effective_head(
+            UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Verifying,
+                rebased_head: Some(active_head.clone()),
+                patch_id: (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone()),
+                reason: Some(format!(
+                    "Verifying rebased commit `{}` against `{}`.",
+                    &active_head[..active_head.len().min(8)],
+                    &latest_base[..latest_base.len().min(8)]
+                )),
+                failing_checks: Some(Vec::new()),
+                batch_id: None,
+                failure_card: None,
+            },
+            active_head.clone(),
+        )
+        .await?
+    {
+        LandQueueHeadGuardOutcome::Updated => {}
+        LandQueueHeadGuardOutcome::NotActive => return Ok(AdvanceOutcome::Cancelled),
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            return Err(effective_head_drift_refusal(
+                "before verification",
+                &actual_effective_head,
+                &active_head,
+            ));
+        }
     }
 
-    match verify_land_commit(
+    match Box::pin(verify_land_commit(
         deps,
         profile,
         entry,
@@ -3729,8 +4051,9 @@ async fn process_single_entry(
         &work_dir,
         &latest_base,
         &active_head,
+        pushed_replaced_head.as_deref(),
         cancel.clone(),
-    )
+    ))
     .await?
     {
         LandVerifyResult::Passed {
@@ -3741,6 +4064,41 @@ async fn process_single_entry(
             changed_paths,
             scope_json,
         } => {
+            // Atomically authorize status publication against `COALESCE(rebased_head, queued_head) = active_head`
+            // BEFORE recording a verification receipt or posting a `"success"` commit status.
+            match deps
+                .db
+                .update_land_queue_state_if_effective_head(
+                    UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::Verifying,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: None,
+                        reason: Some("Verification passed; posting commit status.".to_owned()),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    },
+                    active_head.clone(),
+                )
+                .await?
+            {
+                LandQueueHeadGuardOutcome::Updated => {}
+                LandQueueHeadGuardOutcome::NotActive => {
+                    clear_skill_verification_binding(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Cancelled);
+                }
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    clear_skill_verification_binding(deps, entry.id).await;
+                    return Err(effective_head_drift_refusal(
+                        "before status authorization",
+                        &actual_effective_head,
+                        &active_head,
+                    ));
+                }
+            }
             let mut passed_stages = quick_stages;
             passed_stages.extend(verif_stages);
             if crate::integrity::protected_paths(&changed_paths).is_empty() {
@@ -3774,22 +4132,6 @@ async fn process_single_entry(
                     );
                 }
             }
-            let still_active = deps
-                .db
-                .update_land_queue_state(UpdateLandQueueStateRequest {
-                    id: entry.id,
-                    state: LandQueueState::Verifying,
-                    rebased_head: Some(active_head.clone()),
-                    patch_id: None,
-                    reason: Some("Verification passed; posting commit status.".to_owned()),
-                    failing_checks: Some(Vec::new()),
-                    batch_id: None,
-                    failure_card: None,
-                })
-                .await?;
-            if !still_active {
-                return Ok(AdvanceOutcome::Waiting);
-            }
             if let Some(status_context) = profile.effective_status_context() {
                 deps.github
                     .set_commit_status(
@@ -3801,24 +4143,42 @@ async fn process_single_entry(
                     )
                     .await?;
             }
-            let entered_waiting = deps
+            match deps
                 .db
-                .update_land_queue_state(UpdateLandQueueStateRequest {
-                    id: entry.id,
-                    state: LandQueueState::WaitingChecks,
-                    rebased_head: Some(active_head.clone()),
-                    patch_id: None,
-                    reason: Some(
-                        "Verification passed; waiting for required GitHub checks.".to_owned(),
-                    ),
-                    failing_checks: Some(Vec::new()),
-                    batch_id: None,
-                    failure_card: None,
-                })
-                .await?;
-            if !entered_waiting {
-                clear_exec_error_count(deps, entry.id).await;
-                return Ok(AdvanceOutcome::Waiting);
+                .update_land_queue_state_if_effective_head(
+                    UpdateLandQueueStateRequest {
+                        id: entry.id,
+                        state: LandQueueState::WaitingChecks,
+                        rebased_head: Some(active_head.clone()),
+                        patch_id: None,
+                        reason: Some(
+                            "Verification passed; waiting for required GitHub checks.".to_owned(),
+                        ),
+                        failing_checks: Some(Vec::new()),
+                        batch_id: None,
+                        failure_card: None,
+                    },
+                    active_head.clone(),
+                )
+                .await?
+            {
+                LandQueueHeadGuardOutcome::Updated => {}
+                LandQueueHeadGuardOutcome::NotActive => {
+                    clear_exec_error_count(deps, entry.id).await;
+                    clear_skill_verification_binding(deps, entry.id).await;
+                    return Ok(AdvanceOutcome::Cancelled);
+                }
+                LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                    actual_effective_head,
+                } => {
+                    clear_exec_error_count(deps, entry.id).await;
+                    clear_skill_verification_binding(deps, entry.id).await;
+                    return Err(effective_head_drift_refusal(
+                        "before waiting_checks",
+                        &actual_effective_head,
+                        &active_head,
+                    ));
+                }
             }
             // Verification succeeded; reset any prior verification error count before
             // starting bounded `waiting_checks` polling.
@@ -4337,7 +4697,7 @@ async fn process_batch(
         // Verify the combined batch tip ONCE.
         let tip_entry = &tip.entry;
         let batch_entry_ids: Vec<i64> = stacked.iter().map(|m| m.entry.id).collect();
-        match verify_land_commit(
+        match Box::pin(verify_land_commit(
             deps,
             profile,
             tip_entry,
@@ -4346,8 +4706,9 @@ async fn process_batch(
             &work_dir,
             &latest_base,
             &stack_tip,
+            None,
             cancel.clone(),
-        )
+        ))
         .await?
         {
             LandVerifyResult::Passed {
@@ -4708,38 +5069,75 @@ async fn process_batch(
                         return Ok(report);
                     }
 
-                    let still_active = deps
+                    match deps
                         .db
-                        .update_land_queue_state(UpdateLandQueueStateRequest {
-                            id: member.entry.id,
-                            state: LandQueueState::Rebasing,
-                            rebased_head: None,
-                            patch_id: None,
-                            reason: Some(format!(
-                                "Batch `{}` passed; pushing verified PR #{} ({}/{}).",
-                                &batch_id[..8],
-                                member.entry.pr_number,
-                                idx + 1,
-                                batch_len
-                            )),
-                            failing_checks: Some(Vec::new()),
-                            batch_id: Some(Some(batch_id.clone())),
-                            failure_card: None,
-                        })
-                        .await?;
-                    if !still_active {
-                        return_batch_remainder_to_queued(
-                            deps,
-                            &stacked[(idx + 1)..],
-                            &batch_id,
-                            format!(
-                                "Batch `{}` stopped because PR #{} is no longer active; re-verifying remaining PRs.",
-                                &batch_id[..8],
-                                member.entry.pr_number
-                            ),
+                        .update_land_queue_state_if_effective_head(
+                            UpdateLandQueueStateRequest {
+                                id: member.entry.id,
+                                state: LandQueueState::Rebasing,
+                                rebased_head: None,
+                                patch_id: None,
+                                reason: Some(format!(
+                                    "Batch `{}` passed; pushing verified PR #{} ({}/{}).",
+                                    &batch_id[..8],
+                                    member.entry.pr_number,
+                                    idx + 1,
+                                    batch_len
+                                )),
+                                failing_checks: Some(Vec::new()),
+                                batch_id: Some(Some(batch_id.clone())),
+                                failure_card: None,
+                            },
+                            member.orig_head.clone(),
                         )
-                        .await?;
-                        return Ok(report);
+                        .await?
+                    {
+                        LandQueueHeadGuardOutcome::Updated => {}
+                        LandQueueHeadGuardOutcome::NotActive => {
+                            return_batch_remainder_to_queued(
+                                deps,
+                                &stacked[(idx + 1)..],
+                                &batch_id,
+                                format!(
+                                    "Batch `{}` stopped because PR #{} is no longer active; re-verifying remaining PRs.",
+                                    &batch_id[..8],
+                                    member.entry.pr_number
+                                ),
+                            )
+                            .await?;
+                            return Ok(report);
+                        }
+                        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                            actual_effective_head,
+                        } => {
+                            let reason = format!(
+                                "POLICY_REFUSAL: Verification policy changes require manual review (live queue effective head drifted before batch push: {} != {}).",
+                                short(&actual_effective_head),
+                                short(&member.orig_head),
+                            );
+                            dequeue_entry(
+                                deps,
+                                &member.entry,
+                                FailureKind::Other,
+                                reason,
+                                Vec::new(),
+                                true,
+                            )
+                            .await;
+                            report.dequeued += 1;
+                            return_batch_remainder_to_queued(
+                                deps,
+                                &stacked[(idx + 1)..],
+                                &batch_id,
+                                format!(
+                                    "Batch `{}` stopped because PR #{} queue head drifted; re-verifying remaining PRs.",
+                                    &batch_id[..8],
+                                    member.entry.pr_number
+                                ),
+                            )
+                            .await?;
+                            return Ok(report);
+                        }
                     }
 
                     // Persist verified base tree + policy hash BEFORE force-pushing so a failed
@@ -4772,42 +5170,86 @@ async fn process_batch(
 
                     let entered_waiting = deps
                         .db
-                        .update_land_queue_state(UpdateLandQueueStateRequest {
-                            id: member.entry.id,
-                            state: LandQueueState::WaitingChecks,
-                            rebased_head: Some(push_head.clone()),
-                            patch_id: if member.entry.patch_id.as_deref().unwrap_or("").is_empty() {
-                                member.verified_patch_id.clone()
-                            } else {
-                                None
+                        .update_land_queue_state_if_effective_head(
+                            UpdateLandQueueStateRequest {
+                                id: member.entry.id,
+                                state: LandQueueState::WaitingChecks,
+                                rebased_head: Some(push_head.clone()),
+                                patch_id: if member
+                                    .entry
+                                    .patch_id
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .is_empty()
+                                {
+                                    member.verified_patch_id.clone()
+                                } else {
+                                    None
+                                },
+                                reason: Some(format!(
+                                    "Batch `{}` passed; landing PR #{} ({}/{}).",
+                                    &batch_id[..8],
+                                    member.entry.pr_number,
+                                    idx + 1,
+                                    batch_len
+                                )),
+                                failing_checks: Some(Vec::new()),
+                                batch_id: Some(Some(batch_id.clone())),
+                                failure_card: None,
                             },
-                            reason: Some(format!(
-                                "Batch `{}` passed; landing PR #{} ({}/{}).",
-                                &batch_id[..8],
-                                member.entry.pr_number,
-                                idx + 1,
-                                batch_len
-                            )),
-                            failing_checks: Some(Vec::new()),
-                            batch_id: Some(Some(batch_id.clone())),
-                            failure_card: None,
-                        })
-                        .await?;
-                    clear_pending_push_head(deps, member.entry.id).await;
-                    if !entered_waiting {
-                        clear_batch_waiting_receipt(deps, member.entry.id).await;
-                        return_batch_remainder_to_queued(
-                            deps,
-                            &stacked[(idx + 1)..],
-                            &batch_id,
-                            format!(
-                                "Batch `{}` stopped because PR #{} is no longer active; re-verifying remaining PRs.",
-                                &batch_id[..8],
-                                member.entry.pr_number
-                            ),
+                            member.orig_head.clone(),
                         )
                         .await?;
-                        return Ok(report);
+                    clear_pending_push_head(deps, member.entry.id).await;
+                    match entered_waiting {
+                        LandQueueHeadGuardOutcome::Updated => {}
+                        LandQueueHeadGuardOutcome::NotActive => {
+                            clear_batch_waiting_receipt(deps, member.entry.id).await;
+                            return_batch_remainder_to_queued(
+                                deps,
+                                &stacked[(idx + 1)..],
+                                &batch_id,
+                                format!(
+                                    "Batch `{}` stopped because PR #{} is no longer active; re-verifying remaining PRs.",
+                                    &batch_id[..8],
+                                    member.entry.pr_number
+                                ),
+                            )
+                            .await?;
+                            return Ok(report);
+                        }
+                        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                            actual_effective_head,
+                        } => {
+                            clear_batch_waiting_receipt(deps, member.entry.id).await;
+                            let reason = format!(
+                                "POLICY_REFUSAL: Verification policy changes require manual review (live queue effective head drifted before batch waiting_checks: {} != {}).",
+                                short(&actual_effective_head),
+                                short(&member.orig_head),
+                            );
+                            dequeue_entry(
+                                deps,
+                                &member.entry,
+                                FailureKind::Other,
+                                reason,
+                                Vec::new(),
+                                true,
+                            )
+                            .await;
+                            report.dequeued += 1;
+                            return_batch_remainder_to_queued(
+                                deps,
+                                &stacked[(idx + 1)..],
+                                &batch_id,
+                                format!(
+                                    "Batch `{}` stopped because PR #{} queue head drifted; re-verifying remaining PRs.",
+                                    &batch_id[..8],
+                                    member.entry.pr_number
+                                ),
+                            )
+                            .await?;
+                            return Ok(report);
+                        }
                     }
 
                     if let Some(status_context) = profile.effective_status_context() {
@@ -5427,6 +5869,7 @@ async fn verify_land_commit(
     work_dir: &Path,
     base: &str,
     head: &str,
+    pushed_replaced_head: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<LandVerifyResult> {
     let watch = EntryCancelWatch::spawn(
@@ -5456,6 +5899,13 @@ async fn verify_land_commit(
         // authoritative DB provenance, live PR identity, and exact reviewed content
         // reconstruction across clean rebases. Re-evaluate before every attempt so
         // concurrent watcher updates, supersession, or cancellations are caught.
+        // Post-push GraphQL propagation reinspection is permitted ONLY on the initial
+        // attempt immediately following our own successful `force_push_lease`.
+        let attempt_replaced_head = if retries == 0 {
+            pushed_replaced_head
+        } else {
+            None
+        };
         let skill_binding = match resolve_trusted_skill_consolidate_task_kind(
             deps,
             profile,
@@ -5466,12 +5916,23 @@ async fn verify_land_commit(
             work_dir,
             base,
             head,
+            attempt_replaced_head,
+            &watch.token(),
         )
         .await
         {
-            Ok(binding) => binding,
+            Ok(SkillConsolidateResolution::Trusted(binding)) => Some(binding),
+            Ok(SkillConsolidateResolution::Ordinary) => None,
+            Ok(SkillConsolidateResolution::Cancelled) => break Ok(LandVerifyResult::Cancelled),
+            Ok(SkillConsolidateResolution::Refused(reason)) => {
+                clear_skill_verification_binding(deps, entry.id).await;
+                break Err(anyhow::Error::new(AdapterError::refused(None, reason)));
+            }
             Err(err) => break Err(err),
         };
+        if watch.is_cancelled() {
+            break Ok(LandVerifyResult::Cancelled);
+        }
         let task_kind = skill_binding.as_ref().map(|_| SKILL_CONSOLIDATE_TASK);
         let result = match run_land_policies(reviewed, |pass| {
             let pass_span =
@@ -5518,10 +5979,17 @@ async fn verify_land_commit(
                 if watch.is_cancelled() {
                     break Ok(LandVerifyResult::Cancelled);
                 }
+                let expected_queue_head = if profile.merge.land == LandStrategy::FastForward {
+                    entry.rebased_head.as_deref().unwrap_or(&entry.queued_head)
+                } else {
+                    head
+                };
                 if let Some(initial_binding) = skill_binding.as_ref() {
                     // Revalidate authoritative run, PR, and content bindings before
-                    // consuming a `skill-consolidate` pass and persist the verified
-                    // binding so `WaitingChecks` merge admission revalidates it too.
+                    // consuming a `skill-consolidate` pass and atomically persist the
+                    // verified binding only while `COALESCE(rebased_head, queued_head)`
+                    // still equals `expected_queue_head`. Never allow post-push lag
+                    // reinspection here: pre-verification already observed the settled live head.
                     match resolve_trusted_skill_consolidate_task_kind(
                         deps,
                         profile,
@@ -5532,20 +6000,52 @@ async fn verify_land_commit(
                         work_dir,
                         base,
                         head,
+                        None,
+                        &watch.token(),
                     )
                     .await
                     {
-                        Ok(Some(fresh_binding))
+                        Ok(SkillConsolidateResolution::Trusted(fresh_binding))
                             if fresh_binding.run_id == initial_binding.run_id
                                 && fresh_binding.attempt == initial_binding.attempt
                                 && fresh_binding.verified_head == head =>
                         {
-                            if let Err(err) =
-                                store_skill_verification_binding(deps, entry.id, &fresh_binding)
-                                    .await
+                            match store_skill_verification_binding_if_effective_head(
+                                deps,
+                                entry.id,
+                                expected_queue_head,
+                                &fresh_binding,
+                            )
+                            .await
                             {
-                                break Err(err);
+                                Ok(LandQueueHeadGuardOutcome::Updated) => {}
+                                Ok(LandQueueHeadGuardOutcome::NotActive) => {
+                                    clear_skill_verification_binding(deps, entry.id).await;
+                                    break Ok(LandVerifyResult::Cancelled);
+                                }
+                                Ok(LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                                    actual_effective_head,
+                                }) => {
+                                    clear_skill_verification_binding(deps, entry.id).await;
+                                    break Err(effective_head_drift_refusal(
+                                        "before binding persistence",
+                                        &actual_effective_head,
+                                        expected_queue_head,
+                                    ));
+                                }
+                                Err(err) => {
+                                    clear_skill_verification_binding(deps, entry.id).await;
+                                    break Err(err);
+                                }
                             }
+                        }
+                        Ok(SkillConsolidateResolution::Cancelled) => {
+                            clear_skill_verification_binding(deps, entry.id).await;
+                            break Ok(LandVerifyResult::Cancelled);
+                        }
+                        Ok(SkillConsolidateResolution::Refused(reason)) => {
+                            clear_skill_verification_binding(deps, entry.id).await;
+                            break Err(anyhow::Error::new(AdapterError::refused(None, reason)));
                         }
                         Ok(_) => {
                             clear_skill_verification_binding(deps, entry.id).await;
@@ -5570,6 +6070,35 @@ async fn verify_land_commit(
                     reviewed,
                 ) {
                     clear_skill_verification_binding(deps, entry.id).await;
+                    match deps.db.get_land_queue_entry(entry.id).await {
+                        Ok(None) => break Ok(LandVerifyResult::Cancelled),
+                        Ok(Some(live_entry)) if !live_entry.state.is_active() => {
+                            break Ok(LandVerifyResult::Cancelled);
+                        }
+                        Ok(Some(live_entry)) => {
+                            let effective_live_queue_head = live_entry
+                                .rebased_head
+                                .as_deref()
+                                .unwrap_or(&live_entry.queued_head);
+                            if effective_live_queue_head != expected_queue_head {
+                                tracing::warn!(
+                                    entry_id = live_entry.id,
+                                    effective_live_queue_head,
+                                    expected_queue_head,
+                                    "order-up land queue: refusing singleton verification pass (live queue effective head drifted)"
+                                );
+                                break Err(anyhow::Error::new(AdapterError::refused(
+                                    None,
+                                    format!(
+                                        "Verification policy changes require manual review: live queue effective head drifted ({} != {})",
+                                        short(effective_live_queue_head),
+                                        short(expected_queue_head),
+                                    ),
+                                )));
+                            }
+                        }
+                        Err(err) => break Err(err.into()),
+                    }
                 }
             }
             if matches!(result, LandVerifyResult::Passed { .. }) && !recovered.is_empty() {
@@ -5745,30 +6274,115 @@ fn is_fresh_independent_review_detail(detail: Option<&str>) -> bool {
         && !obj.contains_key("prior_review_detail")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn resolve_trusted_skill_consolidate_task_kind(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillPublishedHeadCheck {
+    Valid,
+    MalformedExplicit,
+    InitialHeadMismatch,
+    Drifted,
+}
+
+/// Shared fail-closed published-head guard used across BOTH fresh verification
+/// (`resolve_trusted_skill_consolidate_task_kind`) and merge admission
+/// (`revalidate_skill_consolidate_for_merge_admission`).
+///
+/// - When `run.published_head` is `None` (initial publication before `pr_watch`
+///   observes any head divergence): accept ONLY when the validated reviewed
+///   `run_head` equals the entry's original `queued_head`.
+/// - When `run.published_head` is `Some(raw)`: NEVER fall back to `run_head`.
+///   Require `raw` to be a valid 40-hex SHA matching one of `allowed_heads`.
+fn check_skill_published_head(
+    run_published_head: Option<&str>,
+    run_head: &str,
+    queued_head: &str,
+    allowed_heads: &[&str],
+) -> SkillPublishedHeadCheck {
+    match run_published_head {
+        None => {
+            if is_full_hex_sha(run_head) && run_head == queued_head {
+                SkillPublishedHeadCheck::Valid
+            } else {
+                SkillPublishedHeadCheck::InitialHeadMismatch
+            }
+        }
+        Some(raw) => {
+            if !is_full_hex_sha(raw) {
+                return SkillPublishedHeadCheck::MalformedExplicit;
+            }
+            if allowed_heads.contains(&raw) {
+                SkillPublishedHeadCheck::Valid
+            } else {
+                SkillPublishedHeadCheck::Drifted
+            }
+        }
+    }
+}
+
+fn live_pr_identity_matches(
+    live_pr: &LandingPrInfo,
+    profile: &TargetProfile,
+    live_entry: &LandQueueEntry,
+) -> bool {
+    let Ok((live_repo, live_pr_num)) = parse_pr_url(&live_pr.url) else {
+        return false;
+    };
+    live_pr.state == PullRequestState::Open
+        && !live_pr.is_draft
+        && live_pr.is_cross_repository == Some(false)
+        && live_pr.head_ref_name == live_entry.branch
+        && live_pr.base_ref_name == profile.branch
+        && live_pr_num == live_entry.pr_number
+        && live_repo.eq_ignore_ascii_case(&profile.repository)
+}
+
+enum SkillDbProvenance {
+    Valid(Box<LandQueueEntry>, Box<order_up_core::model::RunRow>),
+    Ordinary,
+    Cancelled,
+    Refused(String),
+}
+
+enum SkillConsolidateResolution {
+    Trusted(SkillConsolidateVerificationBinding),
+    Ordinary,
+    Cancelled,
+    Refused(String),
+}
+
+/// Re-read and validate authoritative DB provenance (queue entry, linked
+/// `skill-consolidate` run, target/policy/branch/PR binding, and canonical PR
+/// uniqueness). Invoked before live PR inspection and again after any bounded
+/// post-push wait so stale DB state can never be admitted after waiting.
+async fn load_and_validate_skill_db_provenance(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
     entry: &LandQueueEntry,
-    watched_ids: &[i64],
-    watch_mode: CancelWatchMode,
-    reviewed: bool,
-    work_dir: &Path,
-    base: &str,
-    head: &str,
-) -> Result<Option<SkillConsolidateVerificationBinding>> {
-    // 1. Strictly singleton, non-reviewed-policy, non-batch, non-speculative, non-stacked.
-    if !is_singleton_non_stacked_verification(entry, watched_ids, watch_mode, reviewed) {
-        return Ok(None);
-    }
-
-    // Re-read authoritative queue entry from DB so concurrent cancellation,
-    // dequeue, or metadata drift is observed before and after verification.
+    expected_queue_head: &str,
+) -> Result<SkillDbProvenance> {
     let Some(live_entry) = deps.db.get_land_queue_entry(entry.id).await? else {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Cancelled);
     };
-    if !live_entry.state.is_active()
-        || live_entry.target_id != entry.target_id
+    if !live_entry.state.is_active() {
+        return Ok(SkillDbProvenance::Cancelled);
+    }
+    let effective_live_queue_head = live_entry
+        .rebased_head
+        .as_deref()
+        .unwrap_or(&live_entry.queued_head);
+    if effective_live_queue_head != expected_queue_head {
+        tracing::warn!(
+            entry_id = live_entry.id,
+            effective_live_queue_head,
+            expected_queue_head,
+            "order-up land queue: refusing singleton verification (live queue effective head drifted)"
+        );
+        return Ok(SkillDbProvenance::Refused(format!(
+            "Verification policy changes require manual review: live queue effective head drifted ({} != {})",
+            short(effective_live_queue_head),
+            short(expected_queue_head),
+        )));
+    }
+    if live_entry.target_id != entry.target_id
         || !live_entry
             .repository
             .eq_ignore_ascii_case(&profile.repository)
@@ -5781,18 +6395,18 @@ async fn resolve_trusted_skill_consolidate_task_kind(
         || live_entry.depends_on_pr.is_some()
         || live_entry.stack_base.is_some()
     {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     }
 
     // 2. Trusted DB-linked run provenance: strictly `skill-consolidate` only.
     let Some(run_id) = live_entry.run_id.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     };
     let Some(run) = deps.db.read_handle().run_by_id(run_id).await? else {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     };
     if run_task_kind(run.task_spec.as_deref()).as_deref() != Some(SKILL_CONSOLIDATE_TASK) {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     }
     if let Some(raw_spec) = run.task_spec.as_deref() {
         if let Ok(spec) = serde_json::from_str::<serde_json::Value>(raw_spec) {
@@ -5803,7 +6417,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                         run_id = %run.id,
                         "order-up land queue: refusing skill-consolidate task_kind (task_spec target_id mismatch)"
                     );
-                    return Ok(None);
+                    return Ok(SkillDbProvenance::Ordinary);
                 }
             }
         }
@@ -5823,7 +6437,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             stage = %run.stage,
             "order-up land queue: refusing skill-consolidate task_kind (run state, target, or profile_hash mismatch)"
         );
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     }
 
     // 4. Exact repository, canonical PR identity, base branch, and published branch binding.
@@ -5839,16 +6453,16 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             run_id = %run.id,
             "order-up land queue: refusing skill-consolidate task_kind (repository or branch mismatch)"
         );
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     }
     let Some(run_pr_url) = run.pr_url.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     };
     let Ok((entry_repo, entry_pr_num)) = parse_pr_url(&live_entry.pr_url) else {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     };
     let Ok((run_repo, run_pr_num)) = parse_pr_url(run_pr_url) else {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     };
     if entry_pr_num != live_entry.pr_number
         || run_pr_num != live_entry.pr_number
@@ -5861,7 +6475,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             pr = live_entry.pr_number,
             "order-up land queue: refusing skill-consolidate task_kind (PR binding mismatch)"
         );
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     }
 
     // 5. Unambiguous canonical PR binding: newest run for `(repository, pr_number)` and
@@ -5872,7 +6486,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
         .runs_for_canonical_pr(&profile.repository, live_entry.pr_number)
         .await?;
     let Some(newest_run) = pr_runs.first() else {
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     };
     if newest_run.id != run.id {
         tracing::warn!(
@@ -5881,7 +6495,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             latest_run_id = %newest_run.id,
             "order-up land queue: refusing skill-consolidate task_kind (run superseded on canonical PR)"
         );
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     }
     let competing_open = pr_runs
         .iter()
@@ -5893,34 +6507,122 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             pr = live_entry.pr_number,
             "order-up land queue: refusing skill-consolidate task_kind (ambiguous competing pr_open run)"
         );
-        return Ok(None);
+        return Ok(SkillDbProvenance::Ordinary);
     }
 
-    // 5b. Live GitHub PR verification across ALL landing strategies (Squash, Merge,
-    //     FastForward): require open non-draft same-repository PR with exact head/base
-    //     branch names and expected live head OID.
-    let live_pr = deps
-        .github
-        .inspect_pr_for_landing(&profile.repository, live_entry.pr_number)
-        .await?;
-    let Ok((live_repo, live_pr_num)) = parse_pr_url(&live_pr.url) else {
-        return Ok(None);
-    };
+    Ok(SkillDbProvenance::Valid(
+        Box::new(live_entry),
+        Box::new(run),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_trusted_skill_consolidate_task_kind(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    watched_ids: &[i64],
+    watch_mode: CancelWatchMode,
+    reviewed: bool,
+    work_dir: &Path,
+    base: &str,
+    head: &str,
+    pushed_replaced_head: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<SkillConsolidateResolution> {
+    // 1. Strictly singleton, non-reviewed-policy, non-batch, non-speculative, non-stacked.
+    if !is_singleton_non_stacked_verification(entry, watched_ids, watch_mode, reviewed) {
+        return Ok(SkillConsolidateResolution::Ordinary);
+    }
+    if cancel.is_cancelled() {
+        return Ok(SkillConsolidateResolution::Cancelled);
+    }
+
+    // Expected effective live queue & PR head before trust:
+    // - FastForward verifies a local candidate before publishing it to the PR branch,
+    //   so both the live PR and DB queue entry still track the pre-publication source.
+    // - Forge strategies already persisted and pushed `head` before verification.
     let expected_live_pr_head = if profile.merge.land == LandStrategy::FastForward {
         entry
             .rebased_head
             .as_deref()
-            .unwrap_or(&live_entry.queued_head)
+            .unwrap_or(&entry.queued_head)
+            .to_owned()
     } else {
-        head
+        head.to_owned()
     };
-    if live_pr.state != PullRequestState::Open
-        || live_pr.is_draft
-        || live_pr.is_cross_repository != Some(false)
-        || live_pr.head_ref_name != live_entry.branch
-        || live_pr.base_ref_name != profile.branch
-        || live_pr_num != live_entry.pr_number
-        || !live_repo.eq_ignore_ascii_case(&profile.repository)
+
+    // Re-read authoritative queue entry and run provenance from DB before any
+    // live GitHub PR inspection.
+    let initial_live_entry =
+        match load_and_validate_skill_db_provenance(deps, profile, entry, &expected_live_pr_head)
+            .await?
+        {
+            SkillDbProvenance::Valid(live_entry, _run) => *live_entry,
+            SkillDbProvenance::Ordinary => return Ok(SkillConsolidateResolution::Ordinary),
+            SkillDbProvenance::Cancelled => return Ok(SkillConsolidateResolution::Cancelled),
+            SkillDbProvenance::Refused(reason) => {
+                return Ok(SkillConsolidateResolution::Refused(reason));
+            }
+        };
+
+    // 5b. Live GitHub PR verification across ALL landing strategies (Squash, Merge,
+    //     FastForward): require open non-draft same-repository PR with exact head/base
+    //     branch names and expected live head OID.
+    //     Immediately following our own successful `force_push_lease`, permit ONLY a
+    //     short bounded reinspection when GitHub GraphQL still reports the exact
+    //     immediately replaced OID with unchanged PR identity. Never retry without a
+    //     lease push, on foreign/historical heads, or on foreign PR metadata.
+    let retry_replaced_head = if profile.merge.land == LandStrategy::FastForward {
+        None
+    } else {
+        pushed_replaced_head.filter(|r| is_full_hex_sha(r) && *r != expected_live_pr_head)
+    };
+    let mut live_pr = deps
+        .github
+        .inspect_pr_for_landing(&profile.repository, initial_live_entry.pr_number)
+        .await?;
+    let mut waited = false;
+    for delay in SKILL_POST_PUSH_REINSPECT_DELAYS {
+        if !live_pr_identity_matches(&live_pr, profile, &initial_live_entry) {
+            break;
+        }
+        if live_pr.head_ref_oid == expected_live_pr_head {
+            break;
+        }
+        if retry_replaced_head != Some(live_pr.head_ref_oid.as_str()) {
+            break;
+        }
+        waited = true;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(SkillConsolidateResolution::Cancelled),
+            _ = tokio::time::sleep(delay) => {}
+        }
+        live_pr = deps
+            .github
+            .inspect_pr_for_landing(&profile.repository, initial_live_entry.pr_number)
+            .await?;
+    }
+    if cancel.is_cancelled() {
+        return Ok(SkillConsolidateResolution::Cancelled);
+    }
+    // Always re-validate authoritative DB provenance after the live GitHub PR
+    // inspection network await (even when no lag retry occurred) so mid-inspect
+    // cancellation, dequeue, supersession, or queue-head/published_head drift
+    // can never pass with a stale snapshot.
+    let (live_entry, run) =
+        match load_and_validate_skill_db_provenance(deps, profile, entry, &expected_live_pr_head)
+            .await?
+        {
+            SkillDbProvenance::Valid(fresh_entry, fresh_run) => (*fresh_entry, *fresh_run),
+            SkillDbProvenance::Ordinary => return Ok(SkillConsolidateResolution::Ordinary),
+            SkillDbProvenance::Cancelled => return Ok(SkillConsolidateResolution::Cancelled),
+            SkillDbProvenance::Refused(reason) => {
+                return Ok(SkillConsolidateResolution::Refused(reason));
+            }
+        };
+    if !live_pr_identity_matches(&live_pr, profile, &live_entry)
         || live_pr.head_ref_oid != expected_live_pr_head
     {
         tracing::warn!(
@@ -5931,43 +6633,56 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             live_head_branch = %live_pr.head_ref_name,
             expected_branch = %live_entry.branch,
             live_head_oid = %live_pr.head_ref_oid,
-            expected_live_pr_head,
+            expected_live_pr_head = %expected_live_pr_head,
+            waited,
             "order-up land queue: refusing skill-consolidate task_kind (live PR identity or head mismatch)"
         );
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
 
-    // 6. Published head binding: reject stale or drifted entries whose tracked head
-    //    disagrees with `run.published_head`.
+    // 6. Published head binding (shared guard with merge admission):
+    //    - Absent (`None`) `published_head`: allow ONLY validated reviewed `run.head`
+    //      matching original `live_entry.queued_head`.
+    //    - Explicit (`Some(...)`) `published_head`: NEVER fall back to `run.head`;
+    //      require a valid 40-hex SHA matching a controller-tracked head.
     let Some(run_head) = run.head.as_deref().filter(|s| is_full_hex_sha(s)) else {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     };
     let Some(run_base) = run.base.as_deref().filter(|s| is_full_hex_sha(s)) else {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     };
     let Some(run_tree) = run.tree.as_deref().filter(|s| is_full_hex_sha(s)) else {
-        return Ok(None);
-    };
-    let Some(published_head) = run.published_head.as_deref().filter(|s| is_full_hex_sha(s)) else {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     };
     let controller_heads = load_controller_heads(deps, live_entry.id).await?;
-    let head_matches_published = published_head == expected_live_pr_head
-        || published_head == live_entry.queued_head
-        || published_head == head
-        || entry.rebased_head.as_deref() == Some(published_head)
-        || controller_heads.iter().any(|h| h == published_head);
-    if !head_matches_published {
+    let mut allowed_heads: Vec<&str> = vec![
+        expected_live_pr_head.as_str(),
+        live_entry.queued_head.as_str(),
+        head,
+    ];
+    if let Some(rebased) = entry.rebased_head.as_deref() {
+        allowed_heads.push(rebased);
+    }
+    allowed_heads.extend(controller_heads.iter().map(String::as_str));
+    let published_check = check_skill_published_head(
+        run.published_head.as_deref(),
+        run_head,
+        &live_entry.queued_head,
+        &allowed_heads,
+    );
+    if published_check != SkillPublishedHeadCheck::Valid {
         tracing::warn!(
             entry_id = live_entry.id,
             run_id = %run.id,
-            published_head,
+            published_check = ?published_check,
+            published_head = ?run.published_head,
+            run_head,
             queued_head = %live_entry.queued_head,
             controller_heads = ?controller_heads,
             head,
-            "order-up land queue: refusing skill-consolidate task_kind (published_head mismatch)"
+            "order-up land queue: refusing skill-consolidate task_kind (published_head guard failed)"
         );
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
 
     // 7. Exact byte-for-byte reviewed content binding through rebase:
@@ -5982,7 +6697,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
         .change_identity_for_head(&run.id, run.attempt, run_head)
         .await?
     else {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     };
     if !identity.review_passed
         || !is_fresh_independent_review_detail(identity.review_detail.as_deref())
@@ -5997,7 +6712,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             review_passed = identity.review_passed,
             "order-up land queue: refusing skill-consolidate task_kind (missing fresh independent reviewed identity)"
         );
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
     if let Some(entry_patch) = live_entry.patch_id.as_deref().filter(|s| !s.is_empty()) {
         if entry_patch != identity.patch_id {
@@ -6006,7 +6721,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                 run_id = %run.id,
                 "order-up land queue: refusing skill-consolidate task_kind (entry patch_id mismatch)"
             );
-            return Ok(None);
+            return Ok(SkillConsolidateResolution::Ordinary);
         }
     }
     let Ok(live_tree) = deps
@@ -6014,10 +6729,10 @@ async fn resolve_trusted_skill_consolidate_task_kind(
         .rev_parse(work_dir, &format!("{head}^{{tree}}"))
         .await
     else {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     };
     if !is_full_hex_sha(&live_tree) {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
     if base == run_base {
         if live_tree != run_tree {
@@ -6026,7 +6741,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                 run_id = %run.id,
                 "order-up land queue: refusing skill-consolidate task_kind (unrebased tree mismatch)"
             );
-            return Ok(None);
+            return Ok(SkillConsolidateResolution::Ordinary);
         }
     } else {
         let Some(reviewed_commit_tree) =
@@ -6038,7 +6753,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                 run_id = %run.id,
                 "order-up land queue: refusing skill-consolidate task_kind (reviewed commit unavailable for exact tree reconstruction)"
             );
-            return Ok(None);
+            return Ok(SkillConsolidateResolution::Ordinary);
         };
         if reviewed_commit_tree != run_tree {
             tracing::warn!(
@@ -6046,7 +6761,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                 run_id = %run.id,
                 "order-up land queue: refusing skill-consolidate task_kind (reviewed commit tree disagrees with DB run.tree)"
             );
-            return Ok(None);
+            return Ok(SkillConsolidateResolution::Ordinary);
         }
         if deps.git.is_ancestor(work_dir, run_base, base).await.ok() != Some(true)
             || deps
@@ -6061,7 +6776,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                 run_id = %run.id,
                 "order-up land queue: refusing skill-consolidate task_kind (base ancestry mismatch)"
             );
-            return Ok(None);
+            return Ok(SkillConsolidateResolution::Ordinary);
         }
         let Some(reconstructed_tree) = deps
             .git
@@ -6075,7 +6790,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                 run_id = %run.id,
                 "order-up land queue: refusing skill-consolidate task_kind (exact 3-way reconstruction conflicted or failed)"
             );
-            return Ok(None);
+            return Ok(SkillConsolidateResolution::Ordinary);
         };
         if live_tree != reconstructed_tree {
             tracing::warn!(
@@ -6085,12 +6800,12 @@ async fn resolve_trusted_skill_consolidate_task_kind(
                 reconstructed_tree = %reconstructed_tree,
                 "order-up land queue: refusing skill-consolidate task_kind (rebased candidate tree differs from reconstructed reviewed tree)"
             );
-            return Ok(None);
+            return Ok(SkillConsolidateResolution::Ordinary);
         }
     }
 
     let Ok(live_patch_id) = deps.git.patch_id(work_dir, base, head).await else {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     };
     if live_patch_id.is_empty() || live_patch_id != identity.patch_id {
         tracing::warn!(
@@ -6098,15 +6813,15 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             run_id = %run.id,
             "order-up land queue: refusing skill-consolidate task_kind (candidate patch_id differs from reviewed content)"
         );
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
     let Ok(raw_entries) =
         crate::integrity::diff_raw_entries(deps.runner.as_ref(), work_dir, base, head).await
     else {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     };
     if raw_entries.is_empty() {
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
     if !crate::integrity::protected_diff_entries_for_task(
         &raw_entries,
@@ -6119,7 +6834,7 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             run_id = %run.id,
             "order-up land queue: refusing skill-consolidate task_kind (disallowed path or file mode)"
         );
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
     let live_paths: BTreeSet<&str> = raw_entries.iter().map(|e| e.path.as_str()).collect();
     let reviewed_paths: BTreeSet<&str> =
@@ -6130,16 +6845,18 @@ async fn resolve_trusted_skill_consolidate_task_kind(
             run_id = %run.id,
             "order-up land queue: refusing skill-consolidate task_kind (candidate changed paths differ from reviewed content)"
         );
-        return Ok(None);
+        return Ok(SkillConsolidateResolution::Ordinary);
     }
 
-    Ok(Some(SkillConsolidateVerificationBinding {
-        run_id: run.id,
-        attempt: run.attempt,
-        base_sha: base.to_owned(),
-        verified_head: head.to_owned(),
-        profile_hash: profile.digest(),
-    }))
+    Ok(SkillConsolidateResolution::Trusted(
+        SkillConsolidateVerificationBinding {
+            run_id: run.id,
+            attempt: run.attempt,
+            base_sha: base.to_owned(),
+            verified_head: head.to_owned(),
+            profile_hash: profile.digest(),
+        },
+    ))
 }
 
 /// Revalidate a persisted `skill-consolidate` verification binding immediately before
@@ -6186,6 +6903,10 @@ pub(super) async fn revalidate_skill_consolidate_for_merge_admission(
         return refuse("queue entry missing");
     };
     let profile_hash = profile.digest();
+    let effective_live_queue_head = live_entry
+        .rebased_head
+        .as_deref()
+        .unwrap_or(&live_entry.queued_head);
     if !live_entry.state.is_active()
         || live_entry.target_id != entry.target_id
         || !live_entry
@@ -6195,6 +6916,7 @@ pub(super) async fn revalidate_skill_consolidate_for_merge_admission(
         || live_entry.branch != entry.branch
         || live_entry.base_branch != profile.branch
         || live_entry.queued_head != entry.queued_head
+        || effective_live_queue_head != binding.verified_head
         || live_entry.run_id.as_deref() != Some(binding.run_id.as_str())
         || live_entry.batch_id.is_some()
         || live_entry.depends_on_pr.is_some()
@@ -6268,16 +6990,29 @@ pub(super) async fn revalidate_skill_consolidate_for_merge_admission(
     let Some(run_base) = run.base.as_deref().filter(|s| is_full_hex_sha(s)) else {
         return refuse("missing run base");
     };
-    let Some(published_head) = run.published_head.as_deref().filter(|s| is_full_hex_sha(s)) else {
-        return refuse("missing published_head");
-    };
     let controller_heads = load_controller_heads(deps, live_entry.id).await?;
-    let head_matches_published = published_head == binding.verified_head
-        || published_head == live_entry.queued_head
-        || entry.rebased_head.as_deref() == Some(published_head)
-        || controller_heads.iter().any(|h| h == published_head);
-    if !head_matches_published {
-        return refuse("run published_head drifted while waiting");
+    let mut allowed_heads: Vec<&str> = vec![
+        binding.verified_head.as_str(),
+        live_entry.queued_head.as_str(),
+    ];
+    if let Some(rebased) = entry.rebased_head.as_deref() {
+        allowed_heads.push(rebased);
+    }
+    allowed_heads.extend(controller_heads.iter().map(String::as_str));
+    match check_skill_published_head(
+        run.published_head.as_deref(),
+        run_head,
+        &live_entry.queued_head,
+        &allowed_heads,
+    ) {
+        SkillPublishedHeadCheck::Valid => {}
+        SkillPublishedHeadCheck::MalformedExplicit => return refuse("malformed published_head"),
+        SkillPublishedHeadCheck::InitialHeadMismatch => {
+            return refuse("run head does not match queued head while published_head is absent");
+        }
+        SkillPublishedHeadCheck::Drifted => {
+            return refuse("run published_head drifted while waiting");
+        }
     }
 
     let Some(identity) = deps
@@ -8132,6 +8867,7 @@ async fn process_speculative_train(
                 &work_dir_c,
                 &base_c,
                 &head_c,
+                None,
                 token_c.clone(),
             )
             .await
@@ -10097,5 +10833,48 @@ deployment = "None"
             CancelWatchMode::AllTerminal,
             false,
         ));
+    }
+
+    #[test]
+    fn check_skill_published_head_enforces_null_only_fallback_and_rejects_malformed_or_drifted() {
+        let h0 = "a".repeat(40);
+        let h1 = "b".repeat(40);
+        let other = "c".repeat(40);
+
+        // Absent (`None`) `published_head`: valid ONLY when valid 40-hex `run_head == queued_head`.
+        assert_eq!(
+            check_skill_published_head(None, &h0, &h0, &[&h1, &h0]),
+            SkillPublishedHeadCheck::Valid
+        );
+        assert_eq!(
+            check_skill_published_head(None, &h0, &h1, &[&h1, &h0]),
+            SkillPublishedHeadCheck::InitialHeadMismatch
+        );
+        assert_eq!(
+            check_skill_published_head(None, "not-a-sha", "not-a-sha", &[]),
+            SkillPublishedHeadCheck::InitialHeadMismatch
+        );
+
+        // Explicit malformed (`Some("")`, `Some("bad")`): NEVER fall back to `run_head`.
+        assert_eq!(
+            check_skill_published_head(Some(""), &h0, &h0, &[&h0]),
+            SkillPublishedHeadCheck::MalformedExplicit
+        );
+        assert_eq!(
+            check_skill_published_head(Some("not-a-40-hex-sha"), &h0, &h0, &[&h0]),
+            SkillPublishedHeadCheck::MalformedExplicit
+        );
+
+        // Explicit drifted 40-hex: NEVER fall back to `run_head`.
+        assert_eq!(
+            check_skill_published_head(Some(&other), &h0, &h0, &[&h1, &h0]),
+            SkillPublishedHeadCheck::Drifted
+        );
+
+        // Explicit valid controller-tracked head: Valid.
+        assert_eq!(
+            check_skill_published_head(Some(&h1), &h0, &h0, &[&h1, &h0]),
+            SkillPublishedHeadCheck::Valid
+        );
     }
 }

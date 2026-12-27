@@ -31,19 +31,67 @@ async fn transition(
         .await?)
 }
 
-async fn recheck(deps: &LandQueueDeps, entry: &LandQueueEntry) -> Result<AdvanceOutcome> {
-    let updated = transition(
+async fn transition_if_head(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    state: LandQueueState,
+    head: Option<&str>,
+    reason: &str,
+    expected_effective_head: &str,
+) -> Result<LandQueueHeadGuardOutcome> {
+    Ok(deps
+        .db
+        .update_land_queue_state_if_effective_head(
+            UpdateLandQueueStateRequest {
+                id: entry.id,
+                state,
+                rebased_head: head.map(String::from),
+                patch_id: None,
+                reason: Some(reason.into()),
+                failing_checks: Some(Vec::new()),
+                batch_id: Some(None),
+                failure_card: None,
+            },
+            expected_effective_head.to_owned(),
+        )
+        .await?)
+}
+
+async fn recheck(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    expected_head: &str,
+) -> Result<AdvanceOutcome> {
+    match transition_if_head(
         deps,
         entry,
         LandQueueState::Queued,
         None,
         "Target moved. Rebuilding and re-verifying the fast-forward candidate.",
+        expected_head,
     )
-    .await?;
-    if updated {
-        clear_skill_verification_binding(deps, entry.id).await;
+    .await?
+    {
+        LandQueueHeadGuardOutcome::Updated => {
+            clear_skill_verification_binding(deps, entry.id).await;
+            Ok(AdvanceOutcome::Requeued)
+        }
+        LandQueueHeadGuardOutcome::NotActive => {
+            clear_skill_verification_binding(deps, entry.id).await;
+            Ok(AdvanceOutcome::Cancelled)
+        }
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            clear_skill_verification_binding(deps, entry.id).await;
+            let _ = deps.db.delete_setting(proof_key(entry.id)).await;
+            Err(effective_head_drift_refusal(
+                "before fast-forward recheck",
+                &actual_effective_head,
+                expected_head,
+            ))
+        }
     }
-    Ok(AdvanceOutcome::Requeued)
 }
 
 pub(super) async fn stop(
@@ -51,15 +99,15 @@ pub(super) async fn stop(
     entry: &LandQueueEntry,
     error: anyhow::Error,
 ) -> AdvanceOutcome {
-    dequeue_entry(
-        deps,
-        entry,
-        FailureKind::Other,
-        scrub_secrets(&format!("Fast-forward needs owner attention: {error:#}")),
-        Vec::new(),
-        false,
-    )
-    .await;
+    let scrubbed = scrub_secrets(&format!("{error:#}"));
+    let reason = if classify_land_exec_error(&error, &CancellationToken::new())
+        == LandExecErrorClass::PolicyRefusal
+    {
+        format!("POLICY_REFUSAL: {scrubbed}")
+    } else {
+        format!("Fast-forward needs owner attention: {scrubbed}")
+    };
+    dequeue_entry(deps, entry, FailureKind::Other, reason, Vec::new(), false).await;
     AdvanceOutcome::Dequeued
 }
 
@@ -109,16 +157,27 @@ pub(super) async fn prepare(
         Some(&verified_by),
     )
     .await?;
-    if !transition(
+    match transition_if_head(
         deps,
         entry,
         LandQueueState::Verifying,
         None,
         "Verifying the signed fast-forward candidate.",
+        source,
     )
     .await?
     {
-        return Ok(AdvanceOutcome::Cancelled);
+        LandQueueHeadGuardOutcome::Updated => {}
+        LandQueueHeadGuardOutcome::NotActive => return Ok(AdvanceOutcome::Cancelled),
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            return Err(effective_head_drift_refusal(
+                "before fast-forward verification",
+                &actual_effective_head,
+                source,
+            ));
+        }
     }
     let candidate = Candidate {
         deps,
@@ -141,6 +200,7 @@ pub(super) async fn prepare(
             repo,
             base,
             &head,
+            None,
             cancel.clone(),
         )
         .await?
@@ -169,40 +229,94 @@ pub(super) async fn prepare(
         "PR changed during verification"
     );
     authorize(deps, profile, entry).await?;
-    if !transition(
+    match transition_if_head(
         deps,
         entry,
         LandQueueState::Verifying,
         None,
         "Publishing the verified candidate to the PR branch.",
+        source,
     )
     .await?
     {
-        return Ok(AdvanceOutcome::Cancelled);
+        LandQueueHeadGuardOutcome::Updated => {}
+        LandQueueHeadGuardOutcome::NotActive => {
+            clear_skill_verification_binding(deps, entry.id).await;
+            return Ok(AdvanceOutcome::Cancelled);
+        }
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            clear_skill_verification_binding(deps, entry.id).await;
+            return Err(effective_head_drift_refusal(
+                "before fast-forward publication",
+                &actual_effective_head,
+                source,
+            ));
+        }
     }
-    deps.db
-        .set_setting(
+    match deps
+        .db
+        .set_setting_if_land_queue_effective_head(
+            entry.id,
+            source.to_owned(),
             proof_key(entry.id),
             json!({
-                "base":base, "head":head, "profile":profile.digest()
+                "base": base, "head": head, "profile": profile.digest()
             }),
         )
-        .await?;
+        .await?
+    {
+        LandQueueHeadGuardOutcome::Updated => {}
+        LandQueueHeadGuardOutcome::NotActive => {
+            clear_skill_verification_binding(deps, entry.id).await;
+            return Ok(AdvanceOutcome::Cancelled);
+        }
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            clear_skill_verification_binding(deps, entry.id).await;
+            return Err(effective_head_drift_refusal(
+                "before fast-forward proof persistence",
+                &actual_effective_head,
+                source,
+            ));
+        }
+    }
     store_pending_push_head(deps, entry.id, &head).await?;
     record_controller_head(deps, entry.id, source).await?;
     candidate
         .push_head(&entry.base_branch, &entry.branch)
         .await?;
-    if !transition(
+    match transition_if_head(
         deps,
         entry,
         LandQueueState::WaitingChecks,
         Some(&head),
         "Verified fast-forward candidate published. Waiting for GitHub checks.",
+        source,
     )
     .await?
     {
-        return Ok(AdvanceOutcome::Cancelled);
+        LandQueueHeadGuardOutcome::Updated => {}
+        LandQueueHeadGuardOutcome::NotActive => {
+            clear_pending_push_head(deps, entry.id).await;
+            clear_skill_verification_binding(deps, entry.id).await;
+            let _ = deps.db.delete_setting(proof_key(entry.id)).await;
+            return Ok(AdvanceOutcome::Cancelled);
+        }
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            clear_pending_push_head(deps, entry.id).await;
+            clear_skill_verification_binding(deps, entry.id).await;
+            let _ = deps.db.delete_setting(proof_key(entry.id)).await;
+            return Err(effective_head_drift_refusal(
+                "during fast-forward publication",
+                &actual_effective_head,
+                source,
+            ));
+        }
     }
     clear_pending_push_head(deps, entry.id).await;
     if let Some(context) = profile.effective_status_context() {
@@ -257,7 +371,7 @@ pub(super) async fn land(
         .await?;
     let live = deps.git.rev_parse(&repo, "HEAD").await?;
     if live != base && live != head {
-        return recheck(deps, entry).await;
+        return recheck(deps, entry, head).await;
     }
     if live != head {
         let current = deps.git.fetch_branch(&repo, &remote, &entry.branch).await?;
@@ -319,16 +433,32 @@ pub(super) async fn land(
                 })
             })
             .map_err(|err| anyhow::anyhow!("fast-forward typestate violation: {err}"))?;
-        if !transition(
+        match transition_if_head(
             deps,
             entry,
             LandQueueState::Merging,
             Some(head),
             "Fast-forwarding the target to the verified SHA.",
+            head,
         )
         .await?
         {
-            return Ok(AdvanceOutcome::Cancelled);
+            LandQueueHeadGuardOutcome::Updated => {}
+            LandQueueHeadGuardOutcome::NotActive => {
+                clear_skill_verification_binding(deps, entry.id).await;
+                return Ok(AdvanceOutcome::Cancelled);
+            }
+            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head,
+            } => {
+                clear_skill_verification_binding(deps, entry.id).await;
+                let _ = deps.db.delete_setting(proof_key(entry.id)).await;
+                return Err(effective_head_drift_refusal(
+                    "before fast-forward merge",
+                    &actual_effective_head,
+                    head,
+                ));
+            }
         }
         let candidate = Candidate {
             deps,
@@ -380,25 +510,55 @@ pub(super) async fn land(
                     if recovery.error.is::<RefMismatch>() || !recovery.base_moved {
                         return Err(recovery.error);
                     }
-                    return recheck(deps, entry).await;
+                    return recheck(deps, entry, head).await;
                 }
                 typestate::ReconciledMergeOutcome::Closed(recovery) => {
                     return Err(recovery.error);
                 }
                 typestate::ReconciledMergeOutcome::ExternallyMergedDifferentCandidate(_) => {
-                    return recheck(deps, entry).await;
+                    return recheck(deps, entry, head).await;
                 }
             }
         }
     }
-    transition(
-        deps,
-        entry,
-        LandQueueState::Merged,
-        Some(head),
-        "Fast-forwarded to the verified SHA.",
-    )
-    .await?;
+    if live == head {
+        match transition_if_head(
+            deps,
+            entry,
+            LandQueueState::Merged,
+            Some(head),
+            "Fast-forwarded to the verified SHA.",
+            head,
+        )
+        .await?
+        {
+            LandQueueHeadGuardOutcome::Updated => {}
+            LandQueueHeadGuardOutcome::NotActive => {
+                clear_entry_transient_state(&deps.db, entry.id).await;
+                return Ok(AdvanceOutcome::Cancelled);
+            }
+            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head,
+            } => {
+                clear_skill_verification_binding(deps, entry.id).await;
+                let _ = deps.db.delete_setting(proof_key(entry.id)).await;
+                return Err(effective_head_drift_refusal(
+                    "before fast-forward completion",
+                    &actual_effective_head,
+                    head,
+                ));
+            }
+        }
+    } else {
+        transition(
+            deps,
+            entry,
+            LandQueueState::Merged,
+            None,
+            "Fast-forwarded to the verified SHA.",
+        )
+        .await?;
+    }
     clear_entry_transient_state(&deps.db, entry.id).await;
     Ok(AdvanceOutcome::Merged)
 }
