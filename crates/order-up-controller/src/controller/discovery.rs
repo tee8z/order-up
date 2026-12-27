@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use anyhow::{ensure, Result};
 use order_up_adapters::git::{GitOps, VerifiedPrTree};
-use order_up_adapters::github::parse_pr_url;
 use order_up_adapters::paseo::{LaunchStructuredTurnRequest, Paseo, ProviderInfo};
 use order_up_adapters::tracker::CreateIssueRequest;
 use order_up_adapters::AdapterError;
 use order_up_core::assumptions::ReviewedAssumptions;
 use order_up_core::config::{RuntimeMode, TargetProfile};
 use order_up_core::evals::FastRunSummary;
+use order_up_core::forge::PrRef;
 use order_up_core::land_queue::scrub_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -651,8 +651,10 @@ fn recent<'a>(
             if !(now - time::Duration::days(7)..=now).contains(&updated) {
                 return None;
             }
-            let (repo, number) = parse_pr_url(r.pr_url.as_deref()?).ok()?;
-            repo.eq_ignore_ascii_case(repository).then_some((number, r))
+            let pr = PrRef::parse_github_pr(r.pr_url.as_deref()?)?;
+            let repo = pr.repo().path().as_str();
+            repo.eq_ignore_ascii_case(repository)
+                .then_some((pr.number(), r))
         })
         .take(MAX_PRS)
     {
@@ -672,8 +674,8 @@ fn review_hint(
         || review.outcome != "pass"
         || review.attempt != run.attempt
         || review.head != run.head.as_deref()?
-        || parse_pr_url(review.pr_url.as_deref()?).ok()?
-            != parse_pr_url(run.pr_url.as_deref()?).ok()?
+        || PrRef::parse_github_pr(review.pr_url.as_deref()?)?
+            != PrRef::parse_github_pr(run.pr_url.as_deref()?)?
         || [&review.head, &review.reviewed_head]
             .iter()
             .any(|sha| sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1257,6 +1259,20 @@ mod tests {
             recent(&runs, "demo", "example/demo", now),
             BTreeMap::from([(1, &runs[0])])
         );
+        let with_url = |url: &str| FastRunSummary {
+            pr_url: Some(url.into()),
+            ..runs[0].clone()
+        };
+        let spellings = [
+            with_url("https://other.example/example/demo/pull/1"),
+            with_url("https://github.com/example/demo/pulls/2"),
+            with_url("https://github.com/example/demo/pull/3?view=files"),
+            with_url("https://github.com/Example/Demo/pull/4/"),
+        ];
+        assert_eq!(
+            recent(&spellings, "demo", "EXAMPLE/Demo", now),
+            BTreeMap::from([(4, &spellings[3])])
+        );
         let window: Vec<_> = (1..=11)
             .map(|pr| run("merged", "demo", "example/demo", 1, pr))
             .collect();
@@ -1285,6 +1301,19 @@ mod tests {
         });
         let hint = |data| review_hint(&run, serde_json::from_value(data).unwrap(), &scope);
         assert_eq!(hint(base.clone()).unwrap()["reviewed_head"], "b".repeat(40));
+        // Two invalid URLs must never count as matching PR identities.
+        for url in [
+            "http://github.com/example/demo/pull/1",
+            "https://github.com/example/demo/-/merge_requests/1",
+            "https://github.com/example/../pull/1",
+            "https://github.com/example/demo/pull/01",
+        ] {
+            let mut invalid_run = run.clone();
+            invalid_run.pr_url = Some(url.into());
+            let mut review: ReviewedAssumptions = serde_json::from_value(base.clone()).unwrap();
+            review.pr_url = Some(url.into());
+            assert!(review_hint(&invalid_run, review, &scope).is_none(), "{url}");
+        }
         for (field, value) in [
             ("outcome", json!("changes")),
             ("outcome", json!("escalate")),
