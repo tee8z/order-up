@@ -11,9 +11,10 @@
 //   key (and only if no newer op is queued for that key), retaining independent successes.
 // - Stale-poll fencing: out-of-order or pre-mutation `order-up.catchup.state` polls never
 //   clobber newer committed or in-flight keys, and transient poll failures preserve the last
-//   committed state while surfacing `loadError` for retry.
+//   committed state read-only until a valid refresh succeeds.
 
 import {
+  catchupStateSchema,
   hasBlockingBlock,
   type CatchupCard,
   type CatchupState,
@@ -220,9 +221,20 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     else pendingCountByKey.set(key, next);
   }
 
-  function enqueueKey<T>(key: string, work: () => Promise<T>): Promise<T> {
+  function canWrite(): boolean {
+    return active && loadError === null;
+  }
+
+  function enqueueKey(key: string, opId: number, work: () => Promise<boolean>): Promise<boolean> {
     const prev = queueByKey.get(key) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(work);
+    const run = prev.catch(() => undefined).then(() => {
+      // A poll can fail while this intent waits behind another write to the same card.
+      if (canWrite()) return work();
+      if (optimisticByKey.get(key)?.opId === opId) optimisticByKey.delete(key);
+      decrementPending(key);
+      emit();
+      return false;
+    });
     const tail = run.then(
       () => undefined,
       () => undefined,
@@ -244,7 +256,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     emit();
 
     try {
-      const polled = await options.fetchState();
+      const result = await options.fetchState();
       inFlightPollIds.delete(pollId);
       if (!active) return false;
 
@@ -254,6 +266,9 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
         emit();
         return false;
       }
+      const parsed = catchupStateSchema.safeParse(result);
+      if (!parsed.success) throw new Error("Invalid catch-up state.");
+      const polled = parsed.data;
       latestSettledPollId = pollId;
 
       const mergedChecked: Record<string, number> = { ...polled.checked };
@@ -309,7 +324,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
   function check(
     card: Pick<CatchupCard, "key" | "activityMs" | "blocks" | "watermarkId">,
   ): Promise<boolean> {
-    if (!active || !card.key || hasBlockingBlock(card.blocks)) {
+    if (!canWrite() || !card.key || hasBlockingBlock(card.blocks)) {
       return Promise.resolve(false);
     }
     const key = card.key;
@@ -332,14 +347,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     });
     emit();
 
-    return enqueueKey(key, async () => {
-      if (!active) {
-        if (optimisticByKey.get(key)?.opId === opId) {
-          optimisticByKey.delete(key);
-        }
-        decrementPending(key);
-        return false;
-      }
+    return enqueueKey(key, opId, async () => {
       try {
         const payload: CatchupCheckInput = {
           key,
@@ -389,7 +397,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
   }
 
   function uncheck(card: Pick<CatchupCard, "key">): Promise<boolean> {
-    if (!active || !card.key) {
+    if (!canWrite() || !card.key) {
       return Promise.resolve(false);
     }
     const key = card.key;
@@ -399,14 +407,7 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     optimisticByKey.set(key, { opId, kind: "uncheck" });
     emit();
 
-    return enqueueKey(key, async () => {
-      if (!active) {
-        if (optimisticByKey.get(key)?.opId === opId) {
-          optimisticByKey.delete(key);
-        }
-        decrementPending(key);
-        return false;
-      }
+    return enqueueKey(key, opId, async () => {
       try {
         await options.uncheckRpc({ key });
         const gen = ++globalGen;

@@ -438,7 +438,7 @@ test("OUOSS-48 TSX: catch-up load errors surface banners with Retry, disable che
       compact: true,
       errorText: "Connect to order-up-server above to load kitchen workstreams.",
       catchupErrorText: "daemon offline",
-      catchupUnavailable: true,
+      catchupHasLoaded: false,
       c: COLORS,
       callbacks: {
         onCheck: () => {},
@@ -472,7 +472,7 @@ test("OUOSS-48 TSX: catch-up load errors surface banners with Retry, disable che
   );
   assert.ok(checkBtns.length >= 2);
   for (const btn of checkBtns) {
-    assert.equal(btn.props.disabled, true, "Checked buttons must be disabled when catchupUnavailable=true");
+    assert.equal(btn.props.disabled, true, "Checked buttons must be disabled after a read error");
   }
 
   // 2. Empty board with catchupErrorText must NOT render "✓ All caught up".
@@ -481,7 +481,7 @@ test("OUOSS-48 TSX: catch-up load errors surface banners with Retry, disable che
       model: emptyModel,
       compact: false,
       catchupErrorText: "RPC failed",
-      catchupUnavailable: true,
+      catchupHasLoaded: false,
       c: COLORS,
       callbacks: { onRetryCatchup: () => {} },
     }),
@@ -607,7 +607,6 @@ test("OUOSS-48 TSX: useSyncExternalStore subscription fires on store mutations a
       return () => store.dispose();
     }, []);
     const snap = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-    const unavailable = snap.loadError !== null && !snap.hasLoaded;
     const model = buildCatchupBoard({
       andon,
       agents,
@@ -622,13 +621,13 @@ test("OUOSS-48 TSX: useSyncExternalStore subscription fires on store mutations a
       model,
       compact: true,
       catchupErrorText: snap.loadError,
-      catchupUnavailable: unavailable,
+      catchupHasLoaded: snap.hasLoaded,
       catchupLoading: snap.loading,
       c: COLORS,
       callbacks: {
         ...createCatchupBoardActions({
           store,
-          catchupUnavailable: unavailable,
+          catchupUnavailable: snap.loadError !== null,
           openAgent: (agentId) => openedAgentIds.push(agentId),
         }),
         checkingKeys: snap.busyKeys,
@@ -675,6 +674,101 @@ test("OUOSS-48 TSX: useSyncExternalStore subscription fires on store mutations a
   assert.equal(checkRpcCount, 1);
 
   // Cleanup runs store.dispose() and unsubscribes cleanly without affecting other renderers.
+  renderer.unmount();
+});
+
+test("OUOSS-57 TSX: cached cards keep navigation and Retry but cannot acknowledge until recovery", async () => {
+  const fixtures = makeTypedFixtures();
+  const writes = [];
+  const opened = [];
+  let offline = false;
+  const store = createCatchupStore({
+    fetchState: async () => {
+      if (offline) throw new Error("offline");
+      return {
+        checked: { "agent:ag-fin-2": NOW },
+        receipts: { "agent:ag-fin-1": { text: "Cached receipt", at: NOW, source: "excerpt" } },
+        updatedAt: NOW,
+      };
+    },
+    checkRpc: async ({ key }) => {
+      writes.push(`check:${key}`);
+      return { key, checkedAtMs: NOW };
+    },
+    uncheckRpc: async ({ key }) => {
+      writes.push(`uncheck:${key}`);
+      return { key };
+    },
+    now: () => NOW,
+  });
+  const renderer = createRenderer(() => {
+    const snap = store.getSnapshot();
+    return React.createElement(CatchupBoard, {
+      model: buildCatchupBoard({ ...fixtures, catchupState: snap.state, nowMs: NOW, localDayStartMs: DAY_START }),
+      compact: false,
+      c: COLORS,
+      catchupHasLoaded: snap.hasLoaded,
+      catchupErrorText: snap.loadError,
+      catchupLoading: snap.loading,
+      callbacks: {
+        ...createCatchupBoardActions({
+          store,
+          catchupUnavailable: snap.loadError !== null,
+          openAgent: (id) => opened.push(id),
+        }),
+        checkingKeys: snap.busyKeys,
+      },
+    });
+  });
+  function controls() {
+    const tree = renderer.render();
+    function button(id, label) {
+      const [card] = collectNodes(tree, (n) => n.props?.testID === `catchup-card-agent:${id}`);
+      const [node] = collectNodes(card, (n) => n.type === "Pressable" && nodeText(n).trim() === label);
+      assert.ok(node, `${id} missing ${label}`);
+      return node.props;
+    }
+    return {
+      tree,
+      check: button("ag-fin-1", "✓ Checked"),
+      open: button("ag-fin-1", "Open"),
+      reopen: button("ag-fin-2", "Reopen"),
+    };
+  }
+
+  assert.equal(await store.refresh(), true);
+  const stale = controls();
+  offline = true;
+  assert.equal(await store.refresh(), false);
+  const cached = controls();
+  assert.match(nodeText(cached.tree), /Cached receipt/);
+  assert.match(nodeText(cached.tree), /showing last saved state/);
+  assert.equal(cached.check.disabled, true);
+  assert.equal(cached.reopen.disabled, true);
+  assert.equal(cached.open.disabled, false);
+  const before = store.getSnapshot();
+  cached.open.onPress();
+  stale.open.onPress();
+  stale.check.onPress();
+  stale.reopen.onPress();
+  assert.equal(store.getSnapshot(), before);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(opened, ["ag-fin-1", "ag-fin-1"]);
+  assert.deepEqual(writes, []);
+
+  const [retry] = collectNodes(cached.tree, (n) => n.props?.accessibilityLabel === "Retry loading catch-up state");
+  assert.equal(retry.props.disabled, false);
+  offline = false;
+  retry.props.onPress();
+  await new Promise((resolve) => setImmediate(resolve));
+  const recovered = controls();
+  assert.equal(store.getSnapshot().loadError, null);
+  assert.equal(recovered.check.disabled, false);
+  assert.equal(recovered.reopen.disabled, false);
+  recovered.open.onPress();
+  recovered.reopen.onPress();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(writes, ["check:agent:ag-fin-1", "uncheck:agent:ag-fin-2"]);
   renderer.unmount();
 });
 

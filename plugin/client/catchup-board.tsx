@@ -1269,7 +1269,7 @@ export function CatchupBoard({
   loading,
   errorText,
   catchupErrorText,
-  catchupUnavailable = false,
+  catchupHasLoaded = false,
   catchupLoading = false,
   c,
   callbacks,
@@ -1282,7 +1282,7 @@ export function CatchupBoard({
   loading?: boolean;
   errorText?: string | null;
   catchupErrorText?: string | null;
-  catchupUnavailable?: boolean;
+  catchupHasLoaded?: boolean;
   catchupLoading?: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
@@ -1600,9 +1600,9 @@ export function CatchupBoard({
               accessibilityRole="alert"
               style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}
             >
-              {catchupUnavailable
-                ? "Catch-up state unavailable"
-                : "Catch-up refresh failed (showing last saved state)"}
+              {catchupHasLoaded
+                ? "Catch-up refresh failed (showing last saved state)"
+                : "Catch-up state unavailable"}
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }}>
               {catchupErrorText}
@@ -1725,7 +1725,7 @@ export function CatchupBoard({
             layout={layout}
             compact={compact}
             phoneFilter={phoneFilter}
-            catchupUnavailable={catchupUnavailable}
+            catchupUnavailable={catchupErrorText != null}
             c={c}
             callbacks={callbacks}
           />

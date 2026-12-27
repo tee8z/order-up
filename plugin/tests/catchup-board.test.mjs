@@ -1411,6 +1411,101 @@ test("OUOSS-48: failed catchupState reads surface loadError, preserve committed 
   assert.equal(store.getSnapshot().loadError, null);
 });
 
+test("OUOSS-57: cached reads stay read-only through an older poll and a pending Retry", async () => {
+  const cached = {
+    checked: { saved: NOW },
+    receipts: { saved: { text: "Saved receipt", at: NOW, source: "excerpt" } },
+    updatedAt: NOW,
+  };
+  const older = deferred();
+  const retry = deferred();
+  const reads = [
+    () => cached,
+    () => older.promise,
+    () => { throw new Error("offline"); },
+    () => ({ ...cached, checked: { saved: "invalid" } }),
+    () => retry.promise,
+  ];
+  const writes = [];
+  const store = createCatchupStore({
+    fetchState: async () => reads.shift()(),
+    checkRpc: async ({ key }) => {
+      writes.push(`check:${key}`);
+      return { key, checkedAtMs: NOW };
+    },
+    uncheckRpc: async ({ key }) => {
+      writes.push(`uncheck:${key}`);
+      return { key };
+    },
+  });
+  const fresh = { key: "fresh", activityMs: NOW, blocks: null };
+  const saved = { key: "saved" };
+  async function assertReadOnly() {
+    const before = store.getSnapshot();
+    assert.ok(before.loadError);
+    assert.deepEqual(before.state, cached);
+    const check = store.check(fresh);
+    const uncheck = store.uncheck(saved);
+    assert.equal(store.getSnapshot(), before, "no optimistic update or busy keys");
+    assert.deepEqual(await Promise.all([check, uncheck]), [false, false]);
+    assert.deepEqual(writes, []);
+  }
+
+  assert.equal(await store.refresh(), true);
+  const stale = store.refresh();
+  assert.equal(await store.refresh(), false);
+  await assertReadOnly();
+  older.resolve({ checked: {}, receipts: {}, updatedAt: NOW - 1 });
+  assert.equal(await stale, false);
+  await assertReadOnly();
+  assert.equal(await store.refresh(), false, "invalid data must not restore writes");
+  const recovery = store.refresh();
+  await assertReadOnly();
+  retry.resolve(cached);
+  assert.equal(await recovery, true);
+  assert.equal(await store.check(fresh), true);
+  assert.equal(await store.uncheck(saved), true);
+  assert.deepEqual(writes, ["check:fresh", "uncheck:saved"]);
+});
+
+test("OUOSS-57: a failed refresh allows dispatched writes to settle but blocks queued RPCs", async () => {
+  const started = deferred();
+  const result = deferred();
+  let offline = false;
+  const writes = [];
+  const store = createCatchupStore({
+    fetchState: async () => {
+      if (offline) throw new Error("offline");
+      return { checked: {}, receipts: {}, updatedAt: NOW };
+    },
+    checkRpc: ({ key }) => {
+      writes.push(`check:${key}`);
+      started.resolve();
+      return result.promise;
+    },
+    uncheckRpc: async ({ key }) => {
+      writes.push(`uncheck:${key}`);
+      return { key };
+    },
+  });
+  await store.refresh();
+  const card = { key: "pending", activityMs: NOW, blocks: null };
+  const inFlight = store.check(card);
+  await started.promise;
+  const queued = store.uncheck(card);
+  offline = true;
+  assert.equal(await store.refresh(), false);
+  result.resolve({ key: card.key, checkedAtMs: NOW, acknowledgedAtMs: NOW });
+  assert.equal(await inFlight, true);
+  assert.equal(await queued, false);
+  const snap = store.getSnapshot();
+  assert.equal(snap.state.checked.pending, NOW);
+  assert.equal(snap.busyKeys.size, 0);
+  assert.equal(snap.loadError, "offline");
+  assert.equal(await store.uncheck(card), false);
+  assert.deepEqual(writes, ["check:pending"]);
+});
+
 test("OUOSS-48: null movedAt review/PR workstreams can be checked, stay in done_today, resurface on newer movedAt, and stale_gate/witness expose Builder/Health flags", async () => {
   const dir = await mkdtemp(join(tmpdir(), "catchup-null-moved-"));
   const file = join(dir, "catchup-state.json");
@@ -1758,12 +1853,14 @@ test("OUOSS-48: store enforces non-empty error fallback, snapshot identity, and 
   const rpcA = deferred();
   const rpcB = deferred();
   let checkCalls = 0;
+  let offline = true;
   const mutationErrors = [];
 
   const store = createCatchupStore({
     fetchState: async () => {
       // Stripped to empty string by cleanRpcError -> store must still emit non-empty loadError.
-      throw new Error("Request failed: code=500");
+      if (offline) throw new Error("Request failed: code=500");
+      return { checked: {}, receipts: {}, updatedAt: NOW };
     },
     checkRpc: () => {
       checkCalls += 1;
@@ -1793,6 +1890,10 @@ test("OUOSS-48: store enforces non-empty error fallback, snapshot identity, and 
   });
   store.dispose();
   store.activate();
+  assert.equal(await store.check({ key: "agent:life", activityMs: NOW, blocks: null }), false);
+  assert.equal(checkCalls, 0, "reactivating the store does not clear a read error");
+  offline = false;
+  assert.equal(await store.refresh(), true);
   const p1 = store.check({ key: "agent:life", activityMs: NOW - 1_000, blocks: null });
   const p2 = store.check({ key: "agent:life", activityMs: NOW, blocks: null });
   await Promise.resolve();
