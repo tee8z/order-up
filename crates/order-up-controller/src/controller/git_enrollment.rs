@@ -9,11 +9,12 @@ use super::Controller;
 use crate::{config::ControllerConfig, git_queue, pipeline::PipelineContext};
 use anyhow::{bail, ensure, Context, Result};
 use order_up_adapters::git::GitOps;
-use order_up_adapters::github::{parse_pr_url, GitHub, LandingPrInfo, PullRequestState};
+use order_up_adapters::github::{parse_pr_ref, GitHub, LandingPrInfo, PullRequestState};
 use order_up_adapters::paseo::{evaluate_verdict, LaunchReviewRequest};
 use order_up_core::{
     actor::{permits, Actor},
     config::TargetProfile,
+    forge::PrRef,
     git_queue::{
         ApprovalDecision, ApprovalProof, GitEnqueue, GitQueueState, MergeMode, ReviewReceiptProof,
         VerificationIdentity,
@@ -217,6 +218,15 @@ fn approval_key(run: &RunRow, head: &str) -> String {
     format!("git-approval:{}:{}:{head}", run.id, run.attempt)
 }
 
+fn pr_for_repository(url: &str, repository: &str) -> Result<PrRef> {
+    let pr = parse_pr_ref(url)?;
+    ensure!(
+        pr.repo().path().as_str().eq_ignore_ascii_case(repository),
+        "PR repository changed"
+    );
+    Ok(pr)
+}
+
 fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
     !run.is_cancelled()
         && run_task_kind(run.task_spec.as_deref()).as_deref() != Some(BOOTSTRAP_VERIFICATION_TASK)
@@ -225,10 +235,10 @@ fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
         } else {
             run.stage == "pr_open"
                 && profile.merge.mode != MergeMode::Manual
-                && run.pr_url.as_deref().is_some_and(|url| {
-                    parse_pr_url(url)
-                        .is_ok_and(|(repo, _)| repo.eq_ignore_ascii_case(&profile.repository))
-                })
+                && run
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|url| pr_for_repository(url, &profile.repository).is_ok())
         }
 }
 
@@ -390,13 +400,9 @@ async fn enroll_pr_with_bounds(
     request: GitEnqueue,
 ) -> Result<Option<i64>> {
     let url = run.pr_url.as_deref().context("Missing PR")?;
-    let (repository, pr_number) = parse_pr_url(url)?;
-    ensure!(
-        repository.eq_ignore_ascii_case(&profile.repository),
-        "PR repository changed"
-    );
+    let pr = pr_for_repository(url, &profile.repository)?;
     let info = github
-        .inspect_pr_for_landing(&repository, pr_number)
+        .inspect_pr_for_landing(pr.repo().path().as_str(), pr.number())
         .await?;
     ensure!(
         info.url == url
@@ -455,7 +461,7 @@ async fn enroll_pr_with_bounds(
         .enqueue_land_pr(EnqueueLandRequest {
             repository: profile.repository.clone(),
             target_id: run.target_id.clone(),
-            pr_number,
+            pr_number: pr.number(),
             pr_url: info.url,
             branch: info.head_ref_name,
             base_branch: info.base_ref_name,
@@ -797,12 +803,13 @@ impl Controller {
         {
             return Ok(true);
         }
-        let (repo, number) = parse_pr_url(run.pr_url.as_deref().context("Missing PR")?)?;
+        let pr = parse_pr_ref(run.pr_url.as_deref().context("Missing PR")?)?;
+        let repo = pr.repo().path().as_str();
         let entries = self
             .deps
             .db
             .read_handle()
-            .list_land_queue(Some(&repo), Some(number), None, false, 1)
+            .list_land_queue(Some(repo), Some(pr.number()), None, false, 1)
             .await?;
         Ok(entries.iter().any(|e| {
             e.state.is_active() || (e.run_id.as_ref() == Some(&run.id) && e.queued_head == head)
@@ -828,8 +835,10 @@ impl Controller {
         let Some(url) = run.pr_url.as_deref() else {
             return Ok(None);
         };
-        let (repo, number) = parse_pr_url(url)?;
-        let Some(entry) = self.deps.db.latest_land_entry_for_pr(&repo, number).await? else {
+        let pr = parse_pr_ref(url)?;
+        let repo = pr.repo().path().as_str();
+        let number = pr.number();
+        let Some(entry) = self.deps.db.latest_land_entry_for_pr(repo, number).await? else {
             return Ok(None);
         };
         if entry.run_id.as_deref() != Some(run.id.as_str()) || entry.queued_head != head {
@@ -879,7 +888,7 @@ impl Controller {
         let info = self
             .deps
             .github
-            .inspect_pr_for_landing(&repo, number)
+            .inspect_pr_for_landing(repo, number)
             .await?;
         ensure!(
             info.url == url
@@ -986,7 +995,7 @@ impl Controller {
             )
             .await?
         else {
-            let current = self.deps.db.latest_land_entry_for_pr(&repo, number).await?;
+            let current = self.deps.db.latest_land_entry_for_pr(repo, number).await?;
             if current.is_some_and(|e| e.id == entry.id && e.state.is_active()) {
                 return Ok(Some(status("queued")));
             }
@@ -1085,19 +1094,14 @@ impl Controller {
                     .pr_url
                     .as_deref()
                     .context("Use the original run with an existing draft PR")?;
-                let (repo, number) = parse_pr_url(url)?;
-                ensure!(
-                    repo.eq_ignore_ascii_case(&profile.repository),
-                    "PR repository changed"
-                );
-                let _guard = self
-                    .draft_edit_locks
-                    .lock((repo.to_ascii_lowercase(), number))
-                    .await;
+                let pr_ref = pr_for_repository(url, &profile.repository)?;
+                let repo = pr_ref.repo().path().as_str();
+                let number = pr_ref.number();
+                let _guard = self.draft_edit_locks.lock((repo.to_owned(), number)).await;
                 let pr = self
                     .deps
                     .github
-                    .inspect_pr_for_landing(&repo, number)
+                    .inspect_pr_for_landing(repo, number)
                     .await?;
                 ensure!(
                     pr.state == PullRequestState::Open
@@ -1124,7 +1128,7 @@ impl Controller {
                         current.as_ref() == Some(&run) && !self.git_paused().await?,
                         "Run changed or paused before promotion"
                     );
-                    self.deps.github.mark_pr_ready(&repo, number, head).await?;
+                    self.deps.github.mark_pr_ready(repo, number, head).await?;
                     self.deps
                         .db
                         .record_paseo_pr_promotion(
@@ -1350,6 +1354,45 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use order_up_adapters::error::AdapterError;
+
+    #[test]
+    fn enrollment_binds_the_normalized_pr_to_the_configured_repository() {
+        let url = "https://github.com/Acme/Tool.Kit/pull/42/";
+        let pr = pr_for_repository(url, "ACME/tool.kit").unwrap();
+        assert_eq!(pr.repo().path().as_str(), "acme/tool.kit");
+        assert_eq!(pr.number(), 42);
+
+        for repository in ["other/tool.kit", "acme/other", "acme/tool.kit "] {
+            let err = pr_for_repository(url, repository).unwrap_err();
+            assert_eq!(err.to_string(), "PR repository changed");
+            assert!(err.downcast_ref::<AdapterError>().is_none());
+        }
+    }
+
+    #[test]
+    fn enrollment_preserves_malformed_pr_errors_before_repository_checks() {
+        for (suffix, message) in [
+            ("o/r/pulls/42", "Expected a GitHub pull request URL"),
+            ("o/r/pull/42//", "Expected a GitHub pull request URL"),
+            (
+                "o/../pull/18446744073709551616",
+                "Expected a GitHub pull request URL",
+            ),
+            (
+                "o/r/pull/18446744073709551616",
+                "Invalid pull request number",
+            ),
+        ] {
+            let url = format!("https://github.com/{suffix}");
+            let err = pr_for_repository(&url, "acme/tool.kit").unwrap_err();
+            assert_eq!(err.to_string(), message);
+            assert!(matches!(
+                err.downcast_ref::<AdapterError>(),
+                Some(AdapterError::Malformed { .. })
+            ));
+        }
+    }
 
     #[test]
     fn git_publication_state_preserves_wire_json_and_rejects_mixed_flags() {
