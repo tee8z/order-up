@@ -395,6 +395,46 @@ test("OUOSS-48 TSX: Open Builder, Inspect in Health, zero duplicate buttons, and
   }
 });
 
+test("OUOSS-66 TSX: compact Check and Done tabs expose the selected filter and show only its cards", () => {
+  const model = buildCatchupBoard({
+    ...makeTypedFixtures({ includeNullMovedPr: false }),
+    catchupState: { checked: { "agent:ag-fin-2": NOW }, receipts: {}, updatedAt: NOW },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  const renderer = createRenderer(() =>
+    React.createElement(CatchupBoard, { model, compact: true, c: COLORS, callbacks: {} }),
+  );
+
+  function renderTabs(expected) {
+    const tree = renderer.render();
+    const tabs = collectNodes(tree, (n) => n.props?.accessibilityRole === "tab");
+    assert.equal(tabs.filter((tab) => tab.props.accessibilityLabel === expected).length, 1, expected);
+    for (const { props } of tabs) {
+      const selected = props.accessibilityLabel === expected;
+      assert.equal(props["aria-selected"], selected, props.accessibilityLabel);
+      assert.equal(props.accessibilityState.selected, selected, props.accessibilityLabel);
+    }
+    return tabs;
+  }
+
+  const cardIds = new Set(model.cards.map((card) => `catchup-card-${card.key}`));
+  let tabs = renderTabs(`Catch up, ${model.catchupCount}`);
+  for (const [label, agent] of [
+    ["Check, 1", "ag-fin-1"],
+    ["Done, 1", "ag-fin-2"],
+    ["Check, 1", "ag-fin-1"],
+  ]) {
+    const tab = tabs.find((node) => node.props.accessibilityLabel === label);
+    assert.ok(tab, label);
+    tab.props.onPress();
+    tabs = renderTabs(label);
+    const cards = collectNodes(renderer.getTree(), (n) => cardIds.has(n.props?.testID));
+    assert.deepEqual(cards.map((card) => card.props.testID), [`catchup-card-agent:${agent}`]);
+  }
+  renderer.unmount();
+});
+
 test("OUOSS-48 TSX: catch-up load errors surface banners with Retry, disable check while unavailable, and suppress false All caught up", () => {
   const { workspaces, agents, board, builder, andon } = makeTypedFixtures();
   const nonEmptyModel = buildCatchupBoard({
