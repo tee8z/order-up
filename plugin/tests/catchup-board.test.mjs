@@ -1507,14 +1507,14 @@ test("OUOSS-57: a failed refresh allows dispatched writes to settle but blocks q
   assert.deepEqual(writes, ["check:pending"]);
 });
 
-async function openFixture() {
+async function openFixture(checkRpc = async (input) => input) {
   const writes = [];
   const saved = { checked: {}, receipts: {}, updatedAt: NOW };
   const store = createCatchupStore({
     fetchState: async () => saved,
-    checkRpc: async (input) => {
+    checkRpc: (input) => {
       writes.push(input);
-      return input;
+      return checkRpc(input);
     },
     uncheckRpc: async (input) => {
       writes.push(input);
@@ -1533,6 +1533,102 @@ async function openFixture() {
   });
   return { actions, card, saved, store, writes };
 }
+
+async function observeVoidOpen(t, cleanup) {
+  const { actions, card, store, writes } = await openFixture();
+  const expected = { key: card.key, checkedAtMs: card.activityMs, watermarkId: card.watermarkId };
+  let current = card;
+  const dispatches = [];
+  const callbacks = actions(
+    (id) => { dispatches.push({ id, writes: writes.slice() }); },
+    (key, agentId) => current?.key === key && current.agentId === agentId ? current : undefined,
+  );
+  // Keep cleanup in the press turn, before the first promise continuation.
+  const opening = callbacks.onOpenAgent(card.agentId, card);
+  const beforeCleanup = writes.slice();
+  if (cleanup !== "mounted") current = null;
+  if (cleanup === "dispose") store.dispose();
+  await opening;
+  const settled = writes.slice();
+  t.diagnostic(JSON.stringify({ cleanup, dispatches, beforeCleanup, settled }));
+  assert.deepEqual(dispatches, [{ id: card.agentId, writes: [] }]);
+  assert.equal(store.getSnapshot().busyKeys.size, 0);
+  if (cleanup === "dispose") {
+    assert.deepEqual(settled, beforeCleanup, "no RPC may start after disposal");
+  }
+  assert.deepEqual(settled, [expected], "Open must preserve the original evidence exactly once");
+  if (cleanup !== "mounted") assert.deepEqual(beforeCleanup, [expected]);
+}
+
+test("OUOSS-65: void Open while the board stays mounted", async (t) => {
+  await observeVoidOpen(t, "mounted");
+});
+
+test("OUOSS-65: void Open immediately followed by layout cleanup", async (t) => {
+  await observeVoidOpen(t, "layout");
+});
+
+test("OUOSS-65: void Open immediately followed by layout cleanup and disposal", async (t) => {
+  await observeVoidOpen(t, "dispose");
+});
+
+test("OUOSS-65: Reopen inside the Open RPC waits for the same-key check to settle", async () => {
+  const result = deferred();
+  let reopening;
+  const { actions, card, store, writes } = await openFixture(() => {
+    reopening = store.uncheck(card);
+    return result.promise;
+  });
+  const expected = { key: card.key, checkedAtMs: card.activityMs, watermarkId: card.watermarkId };
+  const opening = actions(() => {}).onOpenAgent(card.agentId, card);
+  assert.deepEqual(writes, [expected]);
+  // Let any incorrectly unreserved Reopen run before the check can settle.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(writes, [expected]);
+  assert.equal(store.getSnapshot().busyKeys.has(card.key), true);
+  assert.equal(store.getSnapshot().state.checked[card.key], undefined);
+  result.resolve(expected);
+  await opening;
+  assert.equal(await reopening, true);
+  assert.deepEqual(writes, [expected, { key: card.key }]);
+  assert.equal(store.getSnapshot().state.checked[card.key], undefined);
+  assert.equal(store.getSnapshot().busyKeys.size, 0);
+});
+
+test("OUOSS-65: a thrown or rejected check releases the key for the next void Open", async () => {
+  for (const failure of ["throw", "reject"]) {
+    let attempts = 0;
+    const { actions, card, store, writes } = await openFixture((input) => {
+      if (++attempts > 1) return Promise.resolve(input);
+      const error = new Error("check failed");
+      if (failure === "throw") throw error;
+      return Promise.reject(error);
+    });
+    const open = () => actions(() => {}).onOpenAgent(card.agentId, card);
+    await open();
+    assert.equal(store.getSnapshot().busyKeys.size, 0);
+    assert.equal(store.getSnapshot().state.checked[card.key], undefined);
+    const retry = open();
+    assert.equal(attempts, 2, "the retry must enter the RPC before cleanup");
+    await retry;
+    assert.deepEqual(writes[1], writes[0]);
+    assert.equal(store.getSnapshot().state.checked[card.key], card.activityMs);
+    assert.equal(store.getSnapshot().busyKeys.size, 0);
+  }
+});
+
+test("OUOSS-65: thenable Open still rechecks the committed card at queued dispatch", async () => {
+  const { actions, card, store, writes } = await openFixture();
+  let current = card;
+  const unsubscribe = store.subscribe(() => {
+    if (store.getSnapshot().busyKeys.has(card.key)) queueMicrotask(() => { current = null; });
+  });
+  await actions(async () => {}, () => current).onOpenAgent(card.agentId, card);
+  unsubscribe();
+  assert.equal(current, null);
+  assert.deepEqual(writes, []);
+  assert.equal(store.getSnapshot().busyKeys.size, 0);
+});
 
 test("OUOSS-60: Open handles throws and rejections without acknowledging or surfacing host errors", async () => {
   const { actions, card, store, writes } = await openFixture();

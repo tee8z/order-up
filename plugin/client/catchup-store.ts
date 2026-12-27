@@ -60,7 +60,11 @@ export type CatchupStoreOptions = {
 
 type OpenAgent = (agentId: string) => void | PromiseLike<void>;
 type CurrentCard = (key: string, agentId: string) => CatchupCard | undefined;
-type OpenIntent = { readonly key: string; readonly eligible: (opId?: number) => boolean };
+type OpenIntent = {
+  readonly key: string;
+  readonly eligible: (opId?: number) => boolean;
+  readonly synchronous: boolean;
+};
 
 export type CatchupStore = {
   readonly subscribe: (listener: () => void) => () => void;
@@ -235,32 +239,31 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
     return active && loadError === null;
   }
 
-  function enqueueKey(
+  async function enqueueKey(
     key: string,
     opId: number,
     work: () => Promise<boolean>,
     open?: OpenIntent,
   ): Promise<boolean> {
-    const prev = queueByKey.get(key) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(() => {
-      // A poll can fail while this intent waits behind another write to the same card.
-      if (canWrite() && (!open || (open === pendingOpen && open.eligible(opId)))) return work();
+    const prev = queueByKey.get(key);
+    // Both optimistic listeners and the RPC can enqueue another write to this card.
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => { release = resolve; });
+    queueByKey.set(key, tail);
+    try {
+      emit();
+      // An idle, synchronously dispatched Open must start before navigation unmounts the board.
+      if (prev || !open?.synchronous) await (prev ?? Promise.resolve()).catch(() => undefined);
+      // Recheck after the optimistic render and any wait. Hold the reservation through settlement.
+      if (canWrite() && (!open || (open === pendingOpen && open.eligible(opId)))) return await work();
       if (optimisticByKey.get(key)?.opId === opId) optimisticByKey.delete(key);
       decrementPending(key);
       emit();
       return false;
-    });
-    const tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    queueByKey.set(key, tail);
-    void tail.finally(() => {
-      if (queueByKey.get(key) === tail) {
-        queueByKey.delete(key);
-      }
-    });
-    return run;
+    } finally {
+      if (queueByKey.get(key) === tail) queueByKey.delete(key);
+      release();
+    }
   }
 
   async function refresh(): Promise<boolean> {
@@ -368,12 +371,13 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
         current.bucket === "done_today" && current.checkedAtMs === pending.checkedAtMs &&
         current.activityMs === evidence.activityMs && current.watermarkId === evidence.watermarkId;
     };
-    const intent = evidence && eligible() ? { key: evidence.key, eligible } : null;
+    const intent = evidence && eligible() ? { key: evidence.key, eligible, synchronous: false } : null;
     pendingOpen = intent;
     try {
       // Paseo returns void on dispatch. It cannot confirm rendering. Also honor async adapters.
       const navigation = navigate(agentId);
       if (navigation && typeof navigation.then === "function") await navigation;
+      else if (intent) intent.synchronous = true;
       if (evidence && intent && pendingOpen === intent && eligible()) await check(evidence, intent);
     } catch {
       // Never expose host errors or reject into a fire-and-forget press handler.
@@ -407,8 +411,6 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
       ackAtMs,
       watermarkId: requestedWm,
     });
-    emit();
-
     return enqueueKey(key, opId, async () => {
       try {
         const payload: CatchupCheckInput = {
@@ -467,8 +469,6 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
 
     incrementPending(key);
     optimisticByKey.set(key, { opId, kind: "uncheck" });
-    emit();
-
     return enqueueKey(key, opId, async () => {
       try {
         await options.uncheckRpc({ key });
