@@ -37,9 +37,7 @@ use uuid::Uuid;
 use order_up_adapters::command::CommandRunner;
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::{GitOps, RebaseOutcome, RebaseRequest};
-use order_up_adapters::github::{
-    parse_pr_url, GitHub, LandingPrInfo, PrMergeMethod, PullRequestState,
-};
+use order_up_adapters::github::{GitHub, LandingPrInfo, PrMergeMethod, PullRequestState};
 use order_up_adapters::verifier::{
     VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
@@ -47,6 +45,7 @@ use order_up_core::assumptions::parse_assumptions;
 use order_up_core::config::{
     LandStrategy, MergeMethod, MergeMode, ProjectRegistry, RuntimeMode, TargetProfile,
 };
+use order_up_core::forge::PrRef;
 use order_up_core::format_utc_seconds;
 use order_up_core::land_queue::{
     bisect_batch, can_land_verified_batch_member, can_promote_speculative_lane,
@@ -6318,12 +6317,21 @@ fn check_skill_published_head(
     }
 }
 
+fn matches_queued_pr(pr: &PrRef, profile: &TargetProfile, entry: &LandQueueEntry) -> bool {
+    pr.number() == entry.pr_number
+        && pr
+            .repo()
+            .path()
+            .as_str()
+            .eq_ignore_ascii_case(&profile.repository)
+}
+
 fn live_pr_identity_matches(
     live_pr: &LandingPrInfo,
     profile: &TargetProfile,
     live_entry: &LandQueueEntry,
 ) -> bool {
-    let Ok((live_repo, live_pr_num)) = parse_pr_url(&live_pr.url) else {
+    let Some(pr) = PrRef::parse_github_pr(&live_pr.url) else {
         return false;
     };
     live_pr.state == PullRequestState::Open
@@ -6331,8 +6339,7 @@ fn live_pr_identity_matches(
         && live_pr.is_cross_repository == Some(false)
         && live_pr.head_ref_name == live_entry.branch
         && live_pr.base_ref_name == profile.branch
-        && live_pr_num == live_entry.pr_number
-        && live_repo.eq_ignore_ascii_case(&profile.repository)
+        && matches_queued_pr(&pr, profile, live_entry)
 }
 
 enum SkillDbProvenance {
@@ -6458,16 +6465,14 @@ async fn load_and_validate_skill_db_provenance(
     let Some(run_pr_url) = run.pr_url.as_deref().filter(|s| !s.is_empty()) else {
         return Ok(SkillDbProvenance::Ordinary);
     };
-    let Ok((entry_repo, entry_pr_num)) = parse_pr_url(&live_entry.pr_url) else {
+    let Some(entry_pr) = PrRef::parse_github_pr(&live_entry.pr_url) else {
         return Ok(SkillDbProvenance::Ordinary);
     };
-    let Ok((run_repo, run_pr_num)) = parse_pr_url(run_pr_url) else {
+    let Some(run_pr) = PrRef::parse_github_pr(run_pr_url) else {
         return Ok(SkillDbProvenance::Ordinary);
     };
-    if entry_pr_num != live_entry.pr_number
-        || run_pr_num != live_entry.pr_number
-        || !entry_repo.eq_ignore_ascii_case(&profile.repository)
-        || !run_repo.eq_ignore_ascii_case(&profile.repository)
+    if !matches_queued_pr(&entry_pr, profile, &live_entry)
+        || !matches_queued_pr(&run_pr, profile, &live_entry)
     {
         tracing::warn!(
             entry_id = live_entry.id,
@@ -6967,7 +6972,7 @@ pub(super) async fn revalidate_skill_consolidate_for_merge_admission(
         return refuse("competing pr_open run appeared on canonical PR while waiting");
     }
 
-    let Ok((live_repo, live_pr_num)) = parse_pr_url(&live_info.url) else {
+    let Some(pr) = PrRef::parse_github_pr(&live_info.url) else {
         return refuse("malformed live PR URL");
     };
     // At post-publication admission (for BOTH FastForward and Forge strategies), the
@@ -6977,8 +6982,7 @@ pub(super) async fn revalidate_skill_consolidate_for_merge_admission(
         || live_info.is_cross_repository != Some(false)
         || live_info.head_ref_name != live_entry.branch
         || live_info.base_ref_name != profile.branch
-        || live_pr_num != live_entry.pr_number
-        || !live_repo.eq_ignore_ascii_case(&profile.repository)
+        || !matches_queued_pr(&pr, profile, &live_entry)
         || live_info.head_ref_oid != binding.verified_head
     {
         return refuse("live PR metadata or head changed while waiting");
@@ -10752,6 +10756,89 @@ deployment = "None"
                 observed_base_branch: "release/v2".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn skill_pr_urls_agree_with_the_github_adapter_at_the_identity_boundary() {
+        for url in [
+            "https://github.com/O/r/pull/42",
+            "https://github.com/o/R/pull/42/",
+            "https://github.com/A-b/C_d.e/pull/18446744073709551615",
+            "https://github.com/o/r/pull/18446744073709551616",
+            "https://github.com/o/r/pull/0",
+            "https://github.com/o/r/pull/042",
+            "https://github.com/o/r/pull/42//",
+            "https://github.com/o/r/pull/42?tab=files",
+            "https://github.com/o/r/pull/42#files",
+            "https://github.com/./r/pull/42",
+            "https://github.com/o/../pull/42",
+            "https://github.com/o/r/pulls/42",
+            "https://github.com/o/r/-/merge_requests/42",
+            "http://github.com/o/r/pull/42",
+            "https://GitHub.com/o/r/pull/42",
+            " https://github.com/o/r/pull/42",
+        ] {
+            let typed = PrRef::parse_github_pr(url)
+                .map(|pr| (pr.repo().path().as_str().to_owned(), pr.number()));
+            assert_eq!(
+                typed,
+                order_up_adapters::github::parse_pr_url(url).ok(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn skill_pr_live_identity_requires_the_queued_number_and_configured_repository() {
+        let registry = ProjectRegistry::from_toml_str(
+            r#"
+version = 2
+[targets.demo]
+name = "Demo"
+repository = "O/r"
+branch = "main"
+project = "DEMO"
+deployment = "None"
+"#,
+        )
+        .unwrap();
+        let profile = &registry.targets["demo"];
+        let queued = entry(42, None);
+        let mut live = LandingPrInfo {
+            url: "https://github.com/o/R/pull/42/".into(),
+            number: 42,
+            state: PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: queued.branch.clone(),
+            base_ref_name: profile.branch.clone(),
+            head_ref_oid: queued.queued_head.clone(),
+            mergeable: "MERGEABLE".into(),
+            merge_state_status: "CLEAN".into(),
+            review_decision: None,
+            checks: Default::default(),
+            changed_files: None,
+            additions: None,
+            deletions: None,
+            files: Vec::new(),
+            files_truncated: false,
+            all_commits_signed: None,
+            unresolved_review_threads: None,
+            squash_commit_body: None,
+        };
+        assert!(live_pr_identity_matches(&live, profile, &queued));
+        // Keep the separate metadata number unchanged so it cannot mask a URL mismatch.
+        for url in [
+            "https://github.com/o/r/pull/43",
+            "https://github.com/o/other/pull/42",
+            "https://github.com/other/r/pull/42",
+            "https://github.com/o/r/pull/042",
+            "https://github.com/o/r/pull/42//",
+            "not a URL",
+        ] {
+            live.url = url.into();
+            assert!(!live_pr_identity_matches(&live, profile, &queued), "{url}");
+        }
     }
 
     #[test]
