@@ -2977,6 +2977,14 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn reserve_tie_breaker_session(
+        &self,
+        req: crate::paseo_threads::RecordWorkerSessionRequest,
+    ) -> std::result::Result<crate::paseo_threads::TieBreakerReservation, OrderWriteError> {
+        Ok(crate::paseo_threads::reserve_tie_breaker_session(conn, &req, now).await?)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn record_worker_session(
         &self,
         req: crate::paseo_threads::RecordWorkerSessionRequest,

@@ -1111,19 +1111,1463 @@ pub fn scrub_secrets(text: &str) -> String {
     ];
     const KEYS: &[&str] = &["token", "secret", "password", "passwd", "api_key", "apikey"];
     const SCHEMES: &[&str] = &["bearer", "basic"];
-    fn value_end(s: &str, from: usize) -> usize {
-        s[from..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ')'))
-            .map_or(s.len(), |n| from + n)
-    }
     fn skip(s: &str, from: usize, pred: impl Fn(char) -> bool) -> usize {
         s[from..]
             .find(|c: char| !pred(c))
             .map_or(s.len(), |n| from + n)
     }
+    fn scan_ident_segment(text: &str, from: usize) -> usize {
+        skip(text, from, |c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '=' | ':' | '"' | '\'' | '`' | ',' | ';' | '}' | ')' | '\\'
+                )
+        })
+    }
+    fn segment_has_key_suffix(seg: &str) -> bool {
+        KEYS.iter().any(|key| seg.ends_with(key))
+    }
+    fn find_closing_quote(s: &str, from: usize, quote: char) -> usize {
+        let mut escaped = false;
+        for (rel, ch) in s[from..].char_indices() {
+            if ch == '\n' || ch == '\r' {
+                return from + rel;
+            }
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                return from + rel;
+            }
+        }
+        s.len()
+    }
+    fn find_closing_escaped_quote(s: &str, from: usize, quote: char) -> usize {
+        let mut backslashes = 0usize;
+        for (rel, ch) in s[from..].char_indices() {
+            if ch == '\n' || ch == '\r' {
+                return from + rel;
+            }
+            if ch == '\\' {
+                backslashes += 1;
+                continue;
+            }
+            if ch == quote {
+                if backslashes.is_multiple_of(2) {
+                    // Unescaped outer JSON quote closes the containing JSON string.
+                    return from + rel;
+                }
+                if backslashes % 4 == 1 {
+                    // Matching JSON-escaped closing quote (`\"` / `\'`), not an
+                    // embedded escaped quote (`\\\"`). Stop right before `\"`.
+                    return from + rel - 1;
+                }
+            }
+            backslashes = 0;
+        }
+        s.len()
+    }
+    /// Check whether `anchor` is preceded (optionally across leading spaces/tabs)
+    /// by an unescaped or single-escaped opening quote delimiter within
+    /// `[window_start, anchor)`, never reading before `window_start`. Returns `None`
+    /// when the lookbehind window is exhausted before backslash parity or the
+    /// preceding character can be established.
+    fn direct_enclosing_quote(
+        text: &str,
+        anchor: usize,
+        window_start: usize,
+    ) -> Option<&'static str> {
+        let bytes = text.as_bytes();
+        let mut q_end = anchor;
+        while q_end > window_start && matches!(bytes[q_end - 1], b' ' | b'\t') {
+            q_end -= 1;
+        }
+        if q_end <= window_start {
+            return None;
+        }
+        let q_byte = bytes[q_end - 1];
+        if !matches!(q_byte, b'"' | b'\'' | b'`') {
+            return None;
+        }
+        let mut bs_idx = q_end - 1;
+        while bs_idx > window_start && bytes[bs_idx - 1] == b'\\' {
+            bs_idx -= 1;
+        }
+        if bs_idx == window_start && window_start > 0 {
+            return None;
+        }
+        let bs = (q_end - 1) - bs_idx;
+        let (quote, quote_start) = if bs.is_multiple_of(2) {
+            let q = match q_byte {
+                b'"' => "\"",
+                b'\'' => "'",
+                _ => "`",
+            };
+            (q, q_end - 1)
+        } else if bs % 4 == 1 && matches!(q_byte, b'"' | b'\'') {
+            let q = if q_byte == b'"' { "\\\"" } else { "\\'" };
+            (q, q_end - 2)
+        } else {
+            return None;
+        };
+        fn quote_matches_at(bytes: &[u8], idx: usize, window_start: usize, quote: &str) -> bool {
+            let q_byte = quote.as_bytes()[quote.len() - 1];
+            if bytes[idx] != q_byte {
+                return false;
+            }
+            let mut bs_idx = idx;
+            while bs_idx > window_start && bytes[bs_idx - 1] == b'\\' {
+                bs_idx -= 1;
+            }
+            if bs_idx == window_start && window_start > 0 {
+                return false;
+            }
+            let bs = idx - bs_idx;
+            if quote.len() == 1 {
+                bs.is_multiple_of(2)
+            } else {
+                bs % 4 == 1
+            }
+        }
+        fn find_matching_opener(
+            bytes: &[u8],
+            close_pos: usize,
+            window_start: usize,
+            quote: &str,
+        ) -> Option<usize> {
+            let close_b = bytes[close_pos];
+            let open_b = if close_b == b']' { b'[' } else { b'{' };
+            let mut idx = close_pos;
+            let mut depth = 0usize;
+            while idx > window_start {
+                idx -= 1;
+                if quote_matches_at(bytes, idx, window_start, quote) {
+                    let mut q_scan = idx;
+                    let mut found_open = false;
+                    while q_scan > window_start {
+                        q_scan -= 1;
+                        if quote_matches_at(bytes, q_scan, window_start, quote) {
+                            idx = q_scan;
+                            found_open = true;
+                            break;
+                        }
+                    }
+                    if !found_open {
+                        return None;
+                    }
+                    continue;
+                }
+                if matches!(bytes[idx], b']' | b'}') {
+                    depth += 1;
+                } else if matches!(bytes[idx], b'[' | b'{') {
+                    if depth == 0 {
+                        return (bytes[idx] == open_b).then_some(idx);
+                    }
+                    depth -= 1;
+                }
+            }
+            None
+        }
+        enum BackCheck {
+            Comma(usize),
+            Opener(usize),
+        }
+        fn back_context_is_structural(
+            bytes: &[u8],
+            text: &str,
+            mut state: BackCheck,
+            window_start: usize,
+            quote: &str,
+        ) -> bool {
+            loop {
+                match state {
+                    BackCheck::Comma(comma_pos) => {
+                        let mut p = comma_pos;
+                        while p > window_start
+                            && matches!(bytes[p - 1], b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            p -= 1;
+                        }
+                        if p <= window_start {
+                            return false;
+                        }
+                        let prev_b = bytes[p - 1];
+                        if quote_matches_at(bytes, p - 1, window_start, quote) {
+                            return true;
+                        }
+                        if matches!(prev_b, b'}' | b']') {
+                            let Some(open_pos) =
+                                find_matching_opener(bytes, p - 1, window_start, quote)
+                            else {
+                                return false;
+                            };
+                            state = BackCheck::Opener(open_pos);
+                            continue;
+                        }
+                        // Before a structural `,` in JSON/code without a closing quote or
+                        // validated container, only a JSON/Python scalar literal can appear,
+                        // and its own left context must also be structural (never prose like
+                        // `"hello, true,"` or `"hello [ok], true,"`).
+                        let val_start = if prev_b.is_ascii_digit() {
+                            let mut num_start = p;
+                            while num_start > window_start
+                                && (bytes[num_start - 1].is_ascii_digit()
+                                    || matches!(
+                                        bytes[num_start - 1],
+                                        b'.' | b'+' | b'-' | b'e' | b'E'
+                                    ))
+                            {
+                                num_start -= 1;
+                            }
+                            num_start
+                        } else {
+                            let mut word_start = p;
+                            while word_start > window_start
+                                && bytes[word_start - 1].is_ascii_alphabetic()
+                            {
+                                word_start -= 1;
+                            }
+                            let word = &text[word_start..p];
+                            if !matches!(
+                                word,
+                                "true" | "false" | "null" | "True" | "False" | "None"
+                            ) {
+                                return false;
+                            }
+                            word_start
+                        };
+                        let mut before_val = val_start;
+                        while before_val > window_start
+                            && matches!(bytes[before_val - 1], b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            before_val -= 1;
+                        }
+                        if before_val <= window_start {
+                            return false;
+                        }
+                        match bytes[before_val - 1] {
+                            b',' => state = BackCheck::Comma(before_val - 1),
+                            b':' => {
+                                let mut before_colon = before_val - 1;
+                                while before_colon > window_start
+                                    && matches!(
+                                        bytes[before_colon - 1],
+                                        b' ' | b'\t' | b'\n' | b'\r'
+                                    )
+                                {
+                                    before_colon -= 1;
+                                }
+                                return before_colon > window_start
+                                    && quote_matches_at(
+                                        bytes,
+                                        before_colon - 1,
+                                        window_start,
+                                        quote,
+                                    );
+                            }
+                            b'[' => state = BackCheck::Opener(before_val - 1),
+                            _ => return false,
+                        }
+                    }
+                    BackCheck::Opener(open_pos) => {
+                        let mut bb = open_pos;
+                        while bb > window_start
+                            && matches!(bytes[bb - 1], b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            bb -= 1;
+                        }
+                        if bb == 0 {
+                            return true;
+                        }
+                        if bb <= window_start {
+                            return false;
+                        }
+                        match bytes[bb - 1] {
+                            b'[' => state = BackCheck::Opener(bb - 1),
+                            b',' => state = BackCheck::Comma(bb - 1),
+                            b':' => {
+                                let mut before_colon = bb - 1;
+                                while before_colon > window_start
+                                    && matches!(
+                                        bytes[before_colon - 1],
+                                        b' ' | b'\t' | b'\n' | b'\r'
+                                    )
+                                {
+                                    before_colon -= 1;
+                                }
+                                return before_colon > window_start
+                                    && quote_matches_at(
+                                        bytes,
+                                        before_colon - 1,
+                                        window_start,
+                                        quote,
+                                    );
+                            }
+                            b'=' => {
+                                let mut ie = bb - 1;
+                                while ie > window_start && matches!(bytes[ie - 1], b' ' | b'\t') {
+                                    ie -= 1;
+                                }
+                                let mut is = ie;
+                                while is > window_start
+                                    && (bytes[is - 1].is_ascii_alphanumeric()
+                                        || matches!(bytes[is - 1], b'_' | b'-'))
+                                {
+                                    is -= 1;
+                                }
+                                if is == ie {
+                                    return false;
+                                }
+                                let mut bi = is;
+                                while bi > window_start && matches!(bytes[bi - 1], b' ' | b'\t') {
+                                    bi -= 1;
+                                }
+                                return bi == 0
+                                    || (bi > window_start
+                                        && matches!(bytes[bi - 1], b'\n' | b'\r'));
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+        }
+        if quote_start > 0 {
+            // Require `quote_start` to sit at BOF or immediately after a validated
+            // structural JSON/code delimiter (allowing horizontal and newline
+            // whitespace for pretty-printed JSON like `[\n  "prefix token:..."]`).
+            // Reject ambiguous non-structural boundaries regardless of whitespace
+            // before or after the quote (e.g. `"hello; "Bearer`, `"hello; " Bearer`,
+            // `"hello [ok],"Bearer`, `"multiline\n"Bearer`).
+            let mut prev = quote_start;
+            while prev > window_start && matches!(bytes[prev - 1], b' ' | b'\t' | b'\n' | b'\r') {
+                prev -= 1;
+            }
+            if prev > 0 {
+                if prev <= window_start {
+                    return None;
+                }
+                let delim_byte = bytes[prev - 1];
+                if !matches!(delim_byte, b':' | b'=' | b',' | b'{' | b'[' | b'(') {
+                    return None;
+                }
+                if delim_byte == b',' {
+                    if !back_context_is_structural(
+                        bytes,
+                        text,
+                        BackCheck::Comma(prev - 1),
+                        window_start,
+                        quote,
+                    ) {
+                        return None;
+                    }
+                } else if matches!(delim_byte, b'[' | b'{') {
+                    if !back_context_is_structural(
+                        bytes,
+                        text,
+                        BackCheck::Opener(prev - 1),
+                        window_start,
+                        quote,
+                    ) {
+                        return None;
+                    }
+                } else {
+                    let mut p = prev - 1;
+                    while p > window_start
+                        && (matches!(bytes[p - 1], b' ' | b'\t')
+                            || (delim_byte == b':' && matches!(bytes[p - 1], b'\n' | b'\r')))
+                    {
+                        p -= 1;
+                    }
+                    if p <= window_start {
+                        if p > 0 {
+                            return None;
+                        }
+                    } else if !quote_matches_at(bytes, p - 1, window_start, quote) {
+                        match delim_byte {
+                            b':' => {
+                                // Before `:` in JSON/object literals, an unquoted key
+                                // must be a bare identifier immediately preceded by
+                                // a validated `{`, a structural `,`, or BOF — never prose
+                                // like `"hello: world:"`, `"hello, world:"`, or `"hello {world:"`.
+                                let mut key_start = p;
+                                while key_start > window_start
+                                    && (bytes[key_start - 1].is_ascii_alphanumeric()
+                                        || matches!(bytes[key_start - 1], b'_' | b'-'))
+                                {
+                                    key_start -= 1;
+                                }
+                                if key_start == p {
+                                    return None;
+                                }
+                                let mut before_key = key_start;
+                                while before_key > window_start
+                                    && matches!(bytes[before_key - 1], b' ' | b'\t' | b'\n' | b'\r')
+                                {
+                                    before_key -= 1;
+                                }
+                                if before_key > 0 {
+                                    if before_key <= window_start {
+                                        return None;
+                                    }
+                                    match bytes[before_key - 1] {
+                                        b'{' => {
+                                            if !back_context_is_structural(
+                                                bytes,
+                                                text,
+                                                BackCheck::Opener(before_key - 1),
+                                                window_start,
+                                                quote,
+                                            ) {
+                                                return None;
+                                            }
+                                        }
+                                        b',' => {
+                                            if !back_context_is_structural(
+                                                bytes,
+                                                text,
+                                                BackCheck::Comma(before_key - 1),
+                                                window_start,
+                                                quote,
+                                            ) {
+                                                return None;
+                                            }
+                                        }
+                                        _ => return None,
+                                    }
+                                }
+                            }
+                            _ => {
+                                // For `=` or `(`, require a bare identifier preceded
+                                // strictly by BOF or newline (never prose semicolons
+                                // like `"hello;foo="Bearer password=" spaced_secret`).
+                                let mut ident_start = p;
+                                while ident_start > window_start
+                                    && (bytes[ident_start - 1].is_ascii_alphanumeric()
+                                        || matches!(bytes[ident_start - 1], b'_' | b'-'))
+                                {
+                                    ident_start -= 1;
+                                }
+                                if ident_start == p {
+                                    return None;
+                                }
+                                let mut before_ident = ident_start;
+                                while before_ident > window_start
+                                    && matches!(bytes[before_ident - 1], b' ' | b'\t')
+                                {
+                                    before_ident -= 1;
+                                }
+                                if before_ident > 0
+                                    && (before_ident <= window_start
+                                        || !matches!(bytes[before_ident - 1], b'\n' | b'\r'))
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(quote)
+    }
+
+    /// Detect within a single 64-byte lookbehind window whether `pos` is enclosed
+    /// inside a structurally opened string literal — either directly (`"token:..."`,
+    /// `" token:..."`) or after plain prefix text inside a JSON/code string
+    /// (`["prefix token:abcdefghiapiKeY=", "hello ..."]`,
+    /// `[\n  "prefix token:abcdefghiapiKeY=", ...]`,
+    /// `{"header":"prefix Bearer abcdefghiapiKeY=", ...}`).
+    /// Never crosses newlines, closing container brackets, or earlier quote delimiters.
+    fn enclosing_quote_in_window(
+        text: &str,
+        pos: usize,
+        window_start: usize,
+    ) -> Option<&'static str> {
+        if let Some(q) = direct_enclosing_quote(text, pos, window_start) {
+            return Some(q);
+        }
+        let bytes = text.as_bytes();
+        let mut scan = pos;
+        while scan > window_start {
+            scan -= 1;
+            let b = bytes[scan];
+            if matches!(b, b'\n' | b'\r' | b'}' | b']') {
+                return None;
+            }
+            if matches!(b, b'"' | b'\'' | b'`') {
+                return direct_enclosing_quote(text, scan + 1, window_start);
+            }
+        }
+        None
+    }
+
+    /// Detect within a single 64-byte scheme-relative lookbehind window whether
+    /// a `Bearer`/`Basic` scheme starting at `scheme_start` is directly enclosed
+    /// in a quote delimiter — either `"Bearer ..."` / `\"Bearer ...\"` /
+    /// `'Bearer ...'` / `` `Bearer ...` `` or `"Authorization:Bearer ..."` /
+    /// `"Authorization: Bearer ..."` / `"X-Token=Bearer ..."` /
+    /// `"prefix Bearer ..."`.
+    /// Never tracks line-wide quote parity across unrelated prose, so unmatched
+    /// prose quotes and ASCII/Unicode apostrophes (`users'`, `café's`, `unmatched "`)
+    /// can never suppress redaction of subsequent quoted credentials.
+    fn enclosing_quote_for_scheme(text: &str, scheme_start: usize) -> Option<&'static str> {
+        const MAX_LOOKBEHIND: usize = 64;
+        let bytes = text.as_bytes();
+        let window_start = scheme_start.saturating_sub(MAX_LOOKBEHIND);
+        let mut anchor = scheme_start;
+        let mut before_ws = anchor;
+        while before_ws > window_start && matches!(bytes[before_ws - 1], b' ' | b'\t') {
+            before_ws -= 1;
+        }
+        if before_ws > window_start && matches!(bytes[before_ws - 1], b':' | b'=') {
+            let mut before_delim = before_ws - 1;
+            while before_delim > window_start && matches!(bytes[before_delim - 1], b' ' | b'\t') {
+                before_delim -= 1;
+            }
+            let mut header_start = before_delim;
+            while header_start > window_start
+                && (bytes[header_start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[header_start - 1], b'_' | b'-'))
+            {
+                header_start -= 1;
+            }
+            if header_start < before_delim {
+                anchor = header_start;
+            }
+        }
+        enclosing_quote_in_window(text, anchor, window_start)
+    }
+    /// Return `true` in strictly O(1) bounded lookahead (never reading beyond
+    /// `pos + q.len() + 64`) when `q` at `pos` looks like a closing string
+    /// delimiter — followed by EOF/newline, or by optional horizontal whitespace
+    /// and JSON/code structural separators up to EOF/newline/next `q` (such as
+    /// `"}`, `" }`, `","user"`, `" , "user"`, `"}, "next"`), rather than an
+    /// opening quote of a real credential body like `", sample_value"` or
+    /// `" spaced_val"`.
+    fn quote_looks_like_closing_delim(
+        text: &str,
+        pos: usize,
+        q: &str,
+        allow_inconclusive: bool,
+    ) -> bool {
+        let after_q = pos + q.len();
+        let mut end_bound = text.len().min(after_q + 64);
+        while end_bound > after_q && !text.is_char_boundary(end_bound) {
+            end_bound -= 1;
+        }
+        let window = &text[after_q..end_bound];
+        let reached_eof = end_bound == text.len();
+        if window.is_empty() {
+            return reached_eof;
+        }
+        let mut scan = 0;
+        let mut saw_structural = false;
+        let mut can_open_next_string = false;
+        let mut last_json_sep = false;
+        while scan < window.len() {
+            if window[scan..].starts_with(q) {
+                if !can_open_next_string {
+                    return false;
+                }
+                // Require concrete evidence that `q` opens a subsequent JSON string
+                // (e.g. `,"user":"alice"` or `, 42, "ok"]`), not the closing quote
+                // of a quoted credential ending in a comma (e.g. `Bearer custom_token=", 42,"`).
+                let after_open = scan + q.len();
+                if after_open >= window.len() {
+                    return !reached_eof && allow_inconclusive;
+                }
+                let wb = window.as_bytes();
+                let is_ident_frag = |slice: &[u8]| {
+                    !slice.is_empty()
+                        && slice
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                };
+                let mut i = after_open;
+                while i < window.len() {
+                    if window[i..].starts_with(q) {
+                        let tail = window[i + q.len()..].trim_start_matches([' ', '\t']);
+                        if tail.is_empty() {
+                            // If the closing quote landed right at the 64-byte boundary
+                            // (before EOF), accept when already inside a verified
+                            // enclosing quote or when the enclosed body is a valid
+                            // identifier fragment, while rejecting EOF cases like `", 42," "foo"`.
+                            return !reached_eof
+                                && (allow_inconclusive || is_ident_frag(&wb[after_open..i]));
+                        }
+                        if q.len() == 2 && tail.as_bytes()[0] == q.as_bytes()[1] {
+                            return true;
+                        }
+                        return tail.chars().next().is_some_and(|c| {
+                            c == '\n' || c == '\r' || matches!(c, ',' | ':' | '}' | ']')
+                        });
+                    }
+                    if matches!(wb[i], b'\n' | b'\r') {
+                        return false;
+                    }
+                    if q.len() == 1 && wb[i] == b'\\' {
+                        i += 1;
+                        if let Some(esc) = window[i..].chars().next() {
+                            i += esc.len_utf8();
+                        }
+                        continue;
+                    }
+                    if q.len() == 2 && window[i..].starts_with("\\\\") {
+                        i += 2;
+                        continue;
+                    }
+                    let Some(c) = window[i..].chars().next() else {
+                        break;
+                    };
+                    i += c.len_utf8();
+                }
+                // Unclosed within the 64-byte window: accept only if truncated before EOF
+                // and either we are already inside a verified enclosing quote or the
+                // ENTIRE observed fragment satisfies the identifier rule (so
+                // `", 42,"trailing_ok followed by prose...` is rejected). For escaped
+                // quotes (`\"`), allow a single trailing `\` split right across byte 64.
+                let body_end = if q.len() == 2 && !reached_eof && wb.last() == Some(&b'\\') {
+                    wb.len() - 1
+                } else {
+                    wb.len()
+                };
+                return !reached_eof
+                    && (allow_inconclusive || is_ident_frag(&wb[after_open..body_end]));
+            }
+            let Some(ch) = window[scan..].chars().next() else {
+                break;
+            };
+            if ch == '\n' || ch == '\r' {
+                return true;
+            }
+            if q.len() == 2 && ch == q.as_bytes()[1] as char {
+                return saw_structural;
+            }
+            if matches!(ch, ',' | ';' | ':' | '}' | ']' | ')') {
+                saw_structural = true;
+                can_open_next_string = matches!(ch, ',' | ';' | ':');
+                last_json_sep = matches!(ch, ',' | ':');
+                scan += ch.len_utf8();
+                continue;
+            }
+            if matches!(ch, '{' | '[') {
+                if saw_structural {
+                    can_open_next_string = true;
+                    last_json_sep = ch == '[';
+                    scan += ch.len_utf8();
+                    continue;
+                }
+                return false;
+            }
+            if ch == ' ' || ch == '\t' {
+                scan += 1;
+                continue;
+            }
+            if last_json_sep {
+                // After a JSON separator (e.g. `["prefix token:abc=" , 42]`,
+                // `["prefix token:abc=", true]`, `["prefix token:abc=", null]`),
+                // recognize an unquoted JSON scalar only when terminated by EOF,
+                // newline, or JSON container/element punctuation (`,`, `}`, `]`) —
+                // never non-JSON punctuation like `;` or `)` or a closing `q`.
+                let rem = &window[scan..];
+                let scalar_len = if let Some(lit) = ["true", "false", "null"]
+                    .iter()
+                    .find(|&&lit| rem.starts_with(lit))
+                {
+                    Some(lit.len())
+                } else if matches!(ch, '-' | '0'..='9') {
+                    let mut n = 0;
+                    let rb = rem.as_bytes();
+                    if rb.first() == Some(&b'-') {
+                        n += 1;
+                    }
+                    let digits_start = n;
+                    while n < rb.len() && rb[n].is_ascii_digit() {
+                        n += 1;
+                    }
+                    if n > digits_start {
+                        if n < rb.len() && rb[n] == b'.' {
+                            let frac_start = n + 1;
+                            let mut f = frac_start;
+                            while f < rb.len() && rb[f].is_ascii_digit() {
+                                f += 1;
+                            }
+                            if f > frac_start {
+                                n = f;
+                            }
+                        }
+                        if n < rb.len() && matches!(rb[n], b'e' | b'E') {
+                            let mut e = n + 1;
+                            if e < rb.len() && matches!(rb[e], b'+' | b'-') {
+                                e += 1;
+                            }
+                            let exp_start = e;
+                            while e < rb.len() && rb[e].is_ascii_digit() {
+                                e += 1;
+                            }
+                            if e > exp_start {
+                                n = e;
+                            }
+                        }
+                        Some(n)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(len) = scalar_len {
+                    let after_scalar = scan + len;
+                    if after_scalar == window.len() {
+                        return reached_eof || allow_inconclusive;
+                    }
+                    if window[after_scalar..].starts_with(q) {
+                        return false;
+                    }
+                    if allow_inconclusive
+                        && !reached_eof
+                        && matches!(
+                            &window[after_scalar..],
+                            "." | "e" | "E" | "e+" | "e-" | "E+" | "E-"
+                        )
+                    {
+                        return true;
+                    }
+                    let next_after = window[after_scalar..].chars().next();
+                    if next_after.is_some_and(|c| c.is_whitespace() || matches!(c, ',' | '}' | ']'))
+                    {
+                        // Also make sure a trailing space is not immediately followed by `q`
+                        // (e.g. `password=", 42 "`).
+                        let tail = window[after_scalar..].trim_start_matches([' ', '\t']);
+                        if tail.is_empty() {
+                            return reached_eof || allow_inconclusive;
+                        }
+                        if tail.starts_with(q) {
+                            return false;
+                        }
+                        if tail
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c == '\n' || c == '\r' || matches!(c, ',' | '}' | ']'))
+                        {
+                            // Advance past the scalar so the outer loop validates
+                            // what follows `,`/`}`/`]` (rejecting quoted credentials like
+                            // `Bearer custom_token=", 42, private_value"` and `", 42]"`).
+                            scan = after_scalar;
+                            last_json_sep = false;
+                            continue;
+                        }
+                    }
+                } else if allow_inconclusive
+                    && !reached_eof
+                    && (["true", "false", "null"]
+                        .iter()
+                        .any(|lit| lit.starts_with(rem))
+                        || rem == "-")
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        reached_eof || (allow_inconclusive && saw_structural)
+    }
+    fn is_enclosing_closing_quote(text: &str, pos: usize, enclosing_quote: Option<&str>) -> bool {
+        let Some(eq) = enclosing_quote else {
+            return false;
+        };
+        if !text[pos..].starts_with(eq) {
+            return false;
+        }
+        if quote_looks_like_closing_delim(text, pos, eq, true) {
+            return true;
+        }
+        let after_q = pos + eq.len();
+        if text[after_q..].starts_with([' ', '\t']) {
+            // Trailing prose after an enclosing closing quote (e.g.
+            // `"Bearer abc=" trailing_ok`) has no matching closing quote on the
+            // rest of the line, whereas a whitespace-leading quoted credential
+            // (`password=" spaced_val"`) is closed by a matching `eq`.
+            let has_closing = if eq.len() == 2 {
+                let q = eq.as_bytes()[1] as char;
+                let close = find_closing_escaped_quote(text, after_q, q);
+                close < text.len() && text[close..].starts_with(eq)
+            } else {
+                let q = eq.as_bytes()[0] as char;
+                let close = find_closing_quote(text, after_q, q);
+                close < text.len() && text[close..].starts_with(eq)
+            };
+            return !has_closing;
+        }
+        false
+    }
+    fn has_quoted_rhs(text: &str, pos: usize) -> (bool, bool) {
+        let rest = &text[pos..];
+        let q = if rest.starts_with("\\\"") {
+            Some("\\\"")
+        } else if rest.starts_with("\\'") {
+            Some("\\'")
+        } else if rest.starts_with('"') {
+            Some("\"")
+        } else if rest.starts_with('\'') {
+            Some("'")
+        } else if rest.starts_with('`') {
+            Some("`")
+        } else {
+            None
+        };
+        match q {
+            Some(delim) => (
+                true,
+                !quote_looks_like_closing_delim(text, pos, delim, false),
+            ),
+            None => (false, false),
+        }
+    }
+    const SCHEME_PROSE_NOUNS: &[&str] = &[
+        "token",
+        "tokens",
+        "auth",
+        "authentication",
+        "authorization",
+        "header",
+        "headers",
+        "scheme",
+        "credential",
+        "credentials",
+    ];
+    fn cached_scan_ident_segment(text: &str, from: usize, cache: &mut (usize, usize)) -> usize {
+        if from >= cache.0 && from < cache.1 {
+            return cache.1;
+        }
+        let end = scan_ident_segment(text, from);
+        if end > cache.1 {
+            *cache = (from, end);
+        }
+        end
+    }
+    /// Parse a credential key assignment prefix (`<key>[:=]<ws>`) starting at `pos`.
+    /// Returns `Ok(after_sep)` when a valid assignment prefix is found, or `Err(failed_until)`
+    /// indicating the byte offset up to which an unquoted non-matching token/chain was already
+    /// examined so the caller avoids quadratic rescanning on long punctuation runs.
+    fn parse_key_assignment_prefix(
+        text: &str,
+        lower: &str,
+        pos: usize,
+        reject_base64_padding: bool,
+        enclosing_quote: Option<&str>,
+        ident_cache: &mut (usize, usize),
+    ) -> Result<usize, usize> {
+        let mut cur = pos;
+        let open_quote = if text[cur..].starts_with("\\\"") {
+            Some("\\\"")
+        } else if text[cur..].starts_with("\\'") {
+            Some("\\'")
+        } else if text[cur..].starts_with('"') {
+            Some("\"")
+        } else if text[cur..].starts_with('\'') {
+            Some("'")
+        } else if text[cur..].starts_with('`') {
+            Some("`")
+        } else {
+            None
+        };
+        if let Some(q) = open_quote {
+            cur += q.len();
+        }
+        let mut ident_end = cached_scan_ident_segment(text, cur, ident_cache);
+        if ident_end == cur {
+            return Err(pos);
+        }
+        const COMPOUND_KEY_PREFIXES: &[&str] = &[
+            "access",
+            "refresh",
+            "auth",
+            "bearer",
+            "session",
+            "client",
+            "api",
+            "app",
+            "user",
+            "db",
+            "database",
+            "admin",
+            "root",
+            "service",
+            "bot",
+            "oauth",
+            "jwt",
+            "id",
+            "csrf",
+            "xsrf",
+            "webhook",
+            "signing",
+            "encryption",
+            "master",
+            "private",
+            "secret",
+            "github",
+            "gitlab",
+            "aws",
+            "gcp",
+            "azure",
+            "stripe",
+            "slack",
+            "nostr",
+            "http",
+            "header",
+            "config",
+            "x",
+        ];
+        let classify_ident = |ident: &str| -> Option<(bool, bool)> {
+            let mut is_exact_key = false;
+            let mut is_known_compound_key = false;
+            let has_key_suffix = KEYS.iter().any(|key| {
+                ident.strip_suffix(key).is_some_and(|prefix| {
+                    if prefix.is_empty() {
+                        is_exact_key = true;
+                        return true;
+                    }
+                    let mut prefix_segments = prefix
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .filter(|seg| !seg.is_empty())
+                        .peekable();
+                    let all_known_prefix_segments = prefix_segments.peek().is_some()
+                        && prefix_segments.all(|seg| COMPOUND_KEY_PREFIXES.contains(&seg));
+                    let is_base64_std = ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'));
+                    let is_base64_url = ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                    let could_be_padded_base64 = is_base64_std || is_base64_url;
+                    if !could_be_padded_base64 || all_known_prefix_segments {
+                        is_known_compound_key = true;
+                    }
+                    true
+                })
+            });
+            has_key_suffix.then_some((is_exact_key, is_known_compound_key))
+        };
+        // Scan forward in a single pass stopping immediately at the FIRST
+        // recognized credential prefix (`ghp_`, `sk-`, etc.) rather than
+        // scanning the entire segment per prefix, so inputs such as
+        // `"!!ghp_example".repeat(n)` stay strictly O(n).
+        let first_prefix_offset = |seg: &str| -> Option<usize> {
+            let bytes = seg.as_bytes();
+            let mut idx = 0;
+            while idx < bytes.len() {
+                if matches!(bytes[idx], b'g' | b's' | b'x') {
+                    let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+                    if boundary_ok && PREFIXES.iter().any(|p| seg[idx..].starts_with(p)) {
+                        return Some(idx);
+                    }
+                }
+                idx += 1;
+            }
+            None
+        };
+        if let Some(rel) = first_prefix_offset(&lower[cur..ident_end]) {
+            return Err(cur + rel);
+        }
+        let mut classified = classify_ident(&lower[cur..ident_end]);
+        let first_ident_end = ident_end;
+        let mut max_scanned = ident_end;
+        // Support colon-separated qualified keys such as `"client_secret:access_token"= val`
+        // and key-only colon chains like `secret:custom_token= val`:
+        // - Inside a quoted key (`open_quote = Some(q)`), keep extending across internal `:`
+        //   segments until the closing quote `q` is reached even when an earlier segment
+        //   (e.g. `client_secret`) is itself a recognized key.
+        // - For unquoted keys that already match a recognized key (`classified.is_some()`),
+        //   extend across immediately adjacent `:seg` segments ONLY while each consecutive
+        //   segment is itself a recognized key followed by `=` or `:`. Never skip past a
+        //   non-key segment (e.g. `token:plain_first_val:secret="second"` or
+        //   `Bearer plain_val:secret="second"`), so earlier values before a nested `:key=`
+        //   assignment are always redacted at their own boundary.
+        if let Some(q) = open_quote {
+            while !text[ident_end..].starts_with(q) && text[ident_end..].starts_with(':') {
+                let after_colon = ident_end + 1;
+                let next_end = scan_ident_segment(text, after_colon);
+                if next_end == after_colon
+                    || first_prefix_offset(&lower[after_colon..next_end]).is_some()
+                {
+                    break;
+                }
+                ident_end = next_end;
+                max_scanned = max_scanned.max(ident_end);
+            }
+            classified = classify_ident(&lower[cur..ident_end]);
+        } else if classified.is_some_and(|(is_exact, _)| is_exact)
+            && text[ident_end..].starts_with(':')
+        {
+            let mut probe = ident_end;
+            let mut extended = false;
+            while text[probe..].starts_with(':') {
+                let after_colon = probe + 1;
+                let next_end = scan_ident_segment(text, after_colon);
+                if next_end == after_colon
+                    || first_prefix_offset(&lower[after_colon..next_end]).is_some()
+                {
+                    break;
+                }
+                let seg = &lower[after_colon..next_end];
+                let after_ws = skip(text, next_end, |ch| ch == ' ' || ch == '\t');
+                let next_is_eq = text[after_ws..].starts_with('=');
+                let next_is_colon = text[after_ws..].starts_with(':');
+                let eq_is_assignment = next_is_eq && {
+                    let after_eq = skip(text, after_ws + 1, |ch| ch == ' ' || ch == '\t');
+                    if after_eq >= text.len()
+                        || text[after_eq..].starts_with('=')
+                        || is_enclosing_closing_quote(text, after_eq, enclosing_quote)
+                    {
+                        false
+                    } else if let Some((seg_is_exact, seg_is_known_compound)) = classify_ident(seg)
+                    {
+                        let eq_next_ch = text[after_eq..].chars().next().unwrap_or('\n');
+                        if eq_next_ch.is_whitespace() || matches!(eq_next_ch, ',' | ';' | '}' | ')')
+                        {
+                            false
+                        } else {
+                            let (eq_rhs_is_quoted_delim, eq_rhs_is_quoted) =
+                                has_quoted_rhs(text, after_eq);
+                            let had_ws_before_eq = after_ws > next_end;
+                            let looks_like_padding = !had_ws_before_eq
+                                && !seg_is_exact
+                                && !seg_is_known_compound
+                                && ((after_eq > after_ws + 1 && !eq_rhs_is_quoted)
+                                    || (after_eq == after_ws + 1
+                                        && eq_rhs_is_quoted_delim
+                                        && !eq_rhs_is_quoted));
+                            !looks_like_padding
+                        }
+                    } else {
+                        false
+                    }
+                };
+                let can_extend = eq_is_assignment || (next_is_colon && KEYS.contains(&seg));
+                if !can_extend {
+                    break;
+                }
+                probe = next_end;
+                ident_end = next_end;
+                max_scanned = max_scanned.max(probe);
+                extended = true;
+                if next_is_eq {
+                    break;
+                }
+            }
+            if extended {
+                classified = classify_ident(&lower[cur..ident_end]);
+            }
+        }
+        // Only skip over `cur..max_scanned` on failure when no assignment delimiter
+        // immediately follows the first segment of a quoted prefix (e.g.
+        // `"token=sample123"` or `\"token:value\"` must still allow the inner
+        // assignment to be scanned at `cur`).
+        let miss_until = if open_quote.is_some() && text[first_ident_end..].starts_with(['=', ':'])
+        {
+            pos
+        } else {
+            max_scanned
+        };
+        let Some((is_exact_key, is_known_compound_key)) = classified else {
+            return Err(miss_until);
+        };
+        let mut after = ident_end;
+        if let Some(q) = open_quote {
+            if !text[after..].starts_with(q) {
+                return Err(miss_until);
+            }
+            after += q.len();
+        }
+        let after_quote = after;
+        after = skip(text, after, |c| c == ' ' || c == '\t');
+        let had_ws_before_delim = after > after_quote;
+        let Some(delim) = text[after..]
+            .chars()
+            .next()
+            .filter(|&c| matches!(c, '=' | ':'))
+        else {
+            return Err(miss_until);
+        };
+        let after_sep = skip(text, after + delim.len_utf8(), |c| c == ' ' || c == '\t');
+        if after_sep >= text.len() {
+            return Err(miss_until);
+        }
+        // When parsing inside an enclosing quoted scheme (e.g.
+        // `{"authorization":"Bearer abcdefghiapiKeY="}`), reject the enclosing
+        // closing quote at `after_sep` so it is never mistaken for the opening
+        // quote of an assignment value.
+        if is_enclosing_closing_quote(text, after_sep, enclosing_quote) {
+            return Err(miss_until);
+        }
+        let next_ch = text[after_sep..].chars().next().unwrap_or('\n');
+        let (rhs_is_quoted_delimiter, rhs_is_quoted) = has_quoted_rhs(text, after_sep);
+        // When invoked inside a scheme (`Bearer` / `Basic`) or nested assignment,
+        // distinguish trailing base64 padding (`=` / `==`) — including immediately
+        // before a truncated closing quote like `Bearer abcdefghiapiKeY="}` — from
+        // genuine key-value assignments. An explicit quoted value after `=`
+        // (e.g. `Bearer custom_token= "sample123"`) is always treated as an
+        // assignment rather than trailing prose.
+        if reject_base64_padding
+            && ((delim == '='
+                && (next_ch == '='
+                    || (open_quote.is_none()
+                        && !had_ws_before_delim
+                        && !is_exact_key
+                        && !is_known_compound_key
+                        && ((after_sep > after + 1 && !rhs_is_quoted)
+                            || (after_sep == after + 1
+                                && rhs_is_quoted_delimiter
+                                && !rhs_is_quoted)))))
+                || (delim == ':'
+                    && open_quote.is_none()
+                    && !had_ws_before_delim
+                    && after_sep == after + 1
+                    && !rhs_is_quoted
+                    && !is_exact_key
+                    && !is_known_compound_key))
+        {
+            return Err(miss_until);
+        }
+        if next_ch.is_whitespace() || matches!(next_ch, ',' | ';' | '}' | ')') {
+            return Err(miss_until);
+        }
+        Ok(after_sep)
+    }
+
+    fn match_scheme_ws(text: &str, lower: &str, from: usize) -> Option<(usize, usize)> {
+        for sch in SCHEMES {
+            if lower[from..].starts_with(sch) {
+                let ws_end = skip(text, from + sch.len(), |c| c == ' ' || c == '\t');
+                if ws_end > from + sch.len() {
+                    return Some((sch.len(), ws_end));
+                }
+            }
+        }
+        None
+    }
+
+    fn quoted_value_span(text: &str, lower: &str, after_sep: usize) -> Option<(usize, usize)> {
+        if let Some(quote) = text[after_sep..]
+            .strip_prefix('\\')
+            .and_then(|rest| rest.chars().next())
+            .filter(|&c| matches!(c, '"' | '\''))
+        {
+            let outer_end = find_closing_escaped_quote(text, after_sep + 2, quote);
+            let val_start = skip(text, after_sep + 2, |c| c == ' ' || c == '\t').min(outer_end);
+            if outer_end > val_start {
+                let mut redact_start = val_start;
+                for sch in SCHEMES {
+                    if lower[val_start..outer_end].starts_with(sch) {
+                        let ws_end = skip(text, val_start + sch.len(), |c| c == ' ' || c == '\t')
+                            .min(outer_end);
+                        if ws_end > val_start + sch.len() && outer_end > ws_end {
+                            redact_start = ws_end;
+                            break;
+                        }
+                    }
+                }
+                return Some((redact_start, outer_end));
+            }
+            return None;
+        }
+        if let Some(quote) = text[after_sep..]
+            .chars()
+            .next()
+            .filter(|&c| matches!(c, '"' | '\'' | '`'))
+        {
+            let outer_end = find_closing_quote(text, after_sep + 1, quote);
+            let val_start = skip(text, after_sep + 1, |c| c == ' ' || c == '\t').min(outer_end);
+            if outer_end > val_start {
+                // Bound scheme parsing strictly to the outer quoted value and
+                // replace the entire scheme argument through `outer_end` so
+                // nested quotes (e.g. `token="Bearer 'abc'" keep`) never leave
+                // unbalanced inner delimiters across repeated passes.
+                let mut redact_start = val_start;
+                for sch in SCHEMES {
+                    if lower[val_start..outer_end].starts_with(sch) {
+                        let ws_end = skip(text, val_start + sch.len(), |c| c == ' ' || c == '\t')
+                            .min(outer_end);
+                        if ws_end > val_start + sch.len() && outer_end > ws_end {
+                            redact_start = ws_end;
+                            break;
+                        }
+                    }
+                }
+                return Some((redact_start, outer_end));
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Single-pass linear end-of-value scanner shared by unquoted scheme arguments
+    /// and unquoted key-assignment values.
+    ///
+    /// Scans forward once for either a standard value terminator or a `:` / `=`
+    /// delimiter introducing a nested scheme (`:Bearer `, `=Bearer `, `:Basic `)
+    /// or key assignment (`:secret="opaque"`, `:accessToken="opaque"`,
+    /// `:secret= "opaque"`, `:"secret"="opaque"`, `:\`secret\`= "opaque"`,
+    /// `:\"secret\"=\"opaque\"`), including at `pos == start` (e.g.
+    /// `token=:Bearer val`, `token==secret="val"`), stopping before the delimiter
+    /// so all credentials are redacted cleanly and repeated chains such as
+    /// `"token=ghp_example:".repeat(n)`, `"Bearer ghp_example:".repeat(n)`,
+    /// `"token=plain:".repeat(n)`, `"token=:".repeat(n)`, and `"Bearer :".repeat(n)`
+    /// stay strictly O(n).
+    fn unquoted_value_end(
+        text: &str,
+        lower: &str,
+        start: usize,
+        enclosing_quote: Option<&str>,
+        ident_cache: &mut (usize, usize),
+    ) -> usize {
+        let mut scan = start;
+        while let Some(rel) = text[scan..].find(|c: char| {
+            c.is_whitespace()
+                || matches!(c, ':' | '=' | '"' | '\'' | ',' | ';' | '}' | ')')
+                || (enclosing_quote == Some("`") && c == '`')
+        }) {
+            let pos = scan + rel;
+            let delim = text.as_bytes()[pos];
+            if delim != b':' && delim != b'=' {
+                // Inside a JSON-escaped string (either directly enclosed in `\"` / `\'`
+                // or terminated by an escaped closing delimiter like `\",\"`), stop
+                // BEFORE the escaping backslash so serialized JSON stays valid and
+                // idempotent.
+                if matches!(delim, b'"' | b'\'') && pos > start {
+                    let esc_q = if delim == b'"' { "\\\"" } else { "\\'" };
+                    let bs = text[start..pos]
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b'\\')
+                        .count();
+                    if bs % 4 == 1
+                        && (enclosing_quote == Some(esc_q)
+                            || quote_looks_like_closing_delim(text, pos - 1, esc_q, false))
+                    {
+                        return pos - 1;
+                    }
+                }
+                return pos;
+            }
+            let seg_start = pos + 1;
+            if match_scheme_ws(text, lower, seg_start).is_some() {
+                return pos;
+            }
+            let rest_after_delim = &text[seg_start..];
+            if rest_after_delim.starts_with(['"', '\'', '`'])
+                || rest_after_delim.starts_with("\\\"")
+                || rest_after_delim.starts_with("\\'")
+            {
+                if parse_key_assignment_prefix(
+                    text,
+                    lower,
+                    seg_start,
+                    false,
+                    enclosing_quote,
+                    ident_cache,
+                )
+                .is_ok()
+                {
+                    return pos;
+                }
+                scan = seg_start;
+                continue;
+            }
+            let seg_end = scan_ident_segment(text, seg_start);
+            if seg_end > seg_start {
+                if segment_has_key_suffix(&lower[seg_start..seg_end]) {
+                    let after_ws = skip(text, seg_end, |c| c == ' ' || c == '\t');
+                    if text[after_ws..].starts_with(['=', ':']) {
+                        let after_nested_sep = skip(text, after_ws + 1, |c| c == ' ' || c == '\t');
+                        if after_nested_sep < text.len()
+                            && !is_enclosing_closing_quote(text, after_nested_sep, enclosing_quote)
+                            && !text[after_nested_sep..].chars().next().is_none_or(|c| {
+                                c.is_whitespace() || matches!(c, ',' | ';' | '}' | ')')
+                            })
+                        {
+                            return pos;
+                        }
+                    }
+                }
+                scan = seg_end;
+                continue;
+            }
+            scan = pos + 1;
+        }
+        text.len()
+    }
+
+    fn scheme_argument_span(
+        text: &str,
+        lower: &str,
+        scheme_start: usize,
+        sch_len: usize,
+        ws_end: usize,
+        enclosing_quote: Option<&str>,
+        ident_cache: &mut (usize, usize),
+    ) -> Option<(usize, usize)> {
+        if !is_enclosing_closing_quote(text, ws_end, enclosing_quote) {
+            if let Some(quote) = text[ws_end..]
+                .strip_prefix('\\')
+                .and_then(|rest| rest.chars().next())
+                .filter(|&c| matches!(c, '"' | '\''))
+            {
+                let val_start = skip(text, ws_end + 2, |c| c == ' ' || c == '\t');
+                let end = find_closing_escaped_quote(text, val_start, quote);
+                if end > val_start {
+                    return Some((val_start, end));
+                }
+                return None;
+            }
+            if let Some(quote) = text[ws_end..]
+                .chars()
+                .next()
+                .filter(|&c| matches!(c, '"' | '\'' | '`'))
+            {
+                let val_start = skip(text, ws_end + 1, |c| c == ' ' || c == '\t');
+                let end = find_closing_quote(text, val_start, quote);
+                if end > val_start {
+                    return Some((val_start, end));
+                }
+                return None;
+            }
+        }
+        let end = unquoted_value_end(text, lower, ws_end, enclosing_quote, ident_cache);
+        if end > ws_end {
+            // Do not clobber ordinary English prose like
+            // `"Accepts any non-empty bearer token"` or
+            // `"Missing basic auth header"` when the scheme word
+            // is lowercase and not preceded by a header delimiter
+            // (`:` / `=`). Still redact `Authorization: bearer ...`,
+            // capitalized `Bearer ...`, quoted values, and any
+            // non-prose token.
+            let scheme_is_lowercase = text[scheme_start..scheme_start + sch_len]
+                .chars()
+                .all(|c| c.is_ascii_lowercase());
+            let bytes = text.as_bytes();
+            let min_p = scheme_start.saturating_sub(64);
+            let mut p = scheme_start;
+            while p > min_p && bytes[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            let after_header_delim = p > min_p && matches!(bytes[p - 1], b':' | b'=');
+            let word = lower[ws_end..end].trim_end_matches('.');
+            if scheme_is_lowercase && !after_header_delim && SCHEME_PROSE_NOUNS.contains(&word) {
+                return None;
+            }
+            return Some((ws_end, end));
+        }
+        None
+    }
+
+    /// Iteratively peel arbitrary chains of nested `Bearer`/`Basic` schemes and
+    /// credential key assignments (e.g. `Bearer token: Bearer token: ... sample123`,
+    /// `token=accessToken="sample_value"`, `token="secret"="sample_value"`)
+    /// in O(1) stack space and O(n) time. Returns `Ok((val_start, end))` for the
+    /// innermost credential span, or `Err(furthest_after_sep)` when the chain
+    /// terminates in an empty value (e.g. `""`) so the caller can skip past the
+    /// already-examined prefix in O(1) while preserving trailing-secret detection.
+    fn value_span_after_sep(
+        text: &str,
+        lower: &str,
+        mut after_sep: usize,
+        mut enclosing_quote: Option<&str>,
+        ident_cache: &mut (usize, usize),
+    ) -> Result<(usize, usize), usize> {
+        loop {
+            if let Ok(next_sep) = parse_key_assignment_prefix(
+                text,
+                lower,
+                after_sep,
+                true,
+                enclosing_quote,
+                ident_cache,
+            ) {
+                after_sep = next_sep;
+                continue;
+            }
+            if !is_enclosing_closing_quote(text, after_sep, enclosing_quote) {
+                if let Some(span) = quoted_value_span(text, lower, after_sep) {
+                    return Ok(span);
+                }
+            }
+            if let Some((sch_len, ws_end)) = match_scheme_ws(text, lower, after_sep) {
+                let scheme_enclosing =
+                    enclosing_quote.or_else(|| enclosing_quote_for_scheme(text, after_sep));
+                if let Ok(next_sep) = parse_key_assignment_prefix(
+                    text,
+                    lower,
+                    ws_end,
+                    true,
+                    scheme_enclosing,
+                    ident_cache,
+                ) {
+                    enclosing_quote = scheme_enclosing;
+                    after_sep = next_sep;
+                    continue;
+                }
+                if let Some(span) = scheme_argument_span(
+                    text,
+                    lower,
+                    after_sep,
+                    sch_len,
+                    ws_end,
+                    scheme_enclosing,
+                    ident_cache,
+                ) {
+                    return Ok(span);
+                }
+                return Err(ws_end);
+            }
+            let end = unquoted_value_end(text, lower, after_sep, enclosing_quote, ident_cache);
+            if end > after_sep {
+                return Ok((after_sep, end));
+            }
+            return Err(after_sep);
+        }
+    }
+
+    fn scheme_value_span(
+        text: &str,
+        lower: &str,
+        from: usize,
+        ident_cache: &mut (usize, usize),
+    ) -> Result<(usize, usize), usize> {
+        let Some((sch_len, ws_end)) = match_scheme_ws(text, lower, from) else {
+            return Err(from);
+        };
+        let enclosing_quote = enclosing_quote_for_scheme(text, from);
+        if let Ok(after_sep) =
+            parse_key_assignment_prefix(text, lower, ws_end, true, enclosing_quote, ident_cache)
+        {
+            return value_span_after_sep(text, lower, after_sep, enclosing_quote, ident_cache);
+        }
+        scheme_argument_span(
+            text,
+            lower,
+            from,
+            sch_len,
+            ws_end,
+            enclosing_quote,
+            ident_cache,
+        )
+        .ok_or(ws_end)
+    }
+
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
+    let mut key_miss_until: usize = 0;
+    let mut ident_cache: (usize, usize) = (0, 0);
     'outer: while i < text.len() {
         let rest = &lower[i..];
         let prev_alnum = text[..i]
@@ -1139,33 +2583,91 @@ pub fn scrub_secrets(text: &str) -> String {
                     continue 'outer;
                 }
             }
-            for sch in SCHEMES {
-                if rest.starts_with(sch) {
-                    let j = skip(text, i + sch.len(), |c| c == ' ' || c == '\t');
-                    let end = value_end(text, j);
-                    if j > i + sch.len() && end > j {
-                        out.push_str(&text[i..j]);
-                        out.push_str("[REDACTED]");
-                        i = end;
-                        continue 'outer;
+            match scheme_value_span(text, &lower, i, &mut ident_cache) {
+                Ok((val_start, end)) => {
+                    out.push_str(&text[i..val_start]);
+                    out.push_str("[REDACTED]");
+                    i = end;
+                    continue 'outer;
+                }
+                Err(furthest) if furthest > i => {
+                    out.push_str(&text[i..furthest]);
+                    i = furthest;
+                    continue 'outer;
+                }
+                Err(_) => {}
+            }
+            if i >= key_miss_until {
+                let key_enclosing = enclosing_quote_in_window(text, i, i.saturating_sub(64));
+                match parse_key_assignment_prefix(
+                    text,
+                    &lower,
+                    i,
+                    false,
+                    key_enclosing,
+                    &mut ident_cache,
+                ) {
+                    Ok(after_sep) => {
+                        match value_span_after_sep(
+                            text,
+                            &lower,
+                            after_sep,
+                            key_enclosing,
+                            &mut ident_cache,
+                        ) {
+                            Ok((val_start, end)) => {
+                                out.push_str(&text[i..val_start]);
+                                out.push_str("[REDACTED]");
+                                i = end;
+                                continue 'outer;
+                            }
+                            Err(furthest) => {
+                                if furthest > i {
+                                    out.push_str(&text[i..furthest]);
+                                    i = furthest;
+                                    continue 'outer;
+                                }
+                                key_miss_until = key_miss_until.max(after_sep);
+                            }
+                        }
+                    }
+                    Err(failed_until) => {
+                        key_miss_until = key_miss_until.max(failed_until);
                     }
                 }
             }
         }
         for k in KEYS {
             if rest.starts_with(k) {
-                let mut j = skip(text, i + k.len(), |c| c == '"' || c == '\'');
-                j = skip(text, j, |c| c == ' ' || c == '\t');
+                let quote_end = skip(text, i + k.len(), |c| matches!(c, '\\' | '"' | '\'' | '`'));
+                let key_was_quoted = quote_end > i + k.len();
+                let j = skip(text, quote_end, |c| c == ' ' || c == '\t');
                 if text[j..].starts_with([':', '=']) {
-                    j = skip(text, j + 1, |c| {
-                        c == ' ' || c == '\t' || c == '"' || c == '\''
-                    });
-                    let end = value_end(text, j);
-                    if end > j {
-                        out.push_str(&text[i..j]);
-                        out.push_str("[REDACTED]");
-                        i = end;
-                        continue 'outer;
+                    let after_sep = skip(text, j + 1, |c| c == ' ' || c == '\t');
+                    let key_enclosing = if key_was_quoted {
+                        None
+                    } else {
+                        enclosing_quote_in_window(text, i, i.saturating_sub(64))
+                    };
+                    match value_span_after_sep(
+                        text,
+                        &lower,
+                        after_sep,
+                        key_enclosing,
+                        &mut ident_cache,
+                    ) {
+                        Ok((val_start, end)) => {
+                            out.push_str(&text[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = end;
+                            continue 'outer;
+                        }
+                        Err(furthest) if furthest > i => {
+                            out.push_str(&text[i..furthest]);
+                            i = furthest;
+                            continue 'outer;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -1642,12 +3144,1404 @@ mod tests {
 
     #[test]
     fn scrub_handles_separated_quoted_and_embedded_credentials() {
-        let raw = "password: hunter2\n{\"token\": \"abc123\"}\nAuthorization: Bearer   tok999\nurl=https://x/?k=ghp_AAAA1111 ok\nAPI_KEY = zzz\nplain line";
+        let raw = "password: hunter2\npassword=unquoted_tick_a`unquoted_tick_b\npassword=\\\"esc_assign_first esc_assign_second\\\"\npassword=\\\"esc_assign_nest_a\\\\\\\" esc_assign_nest_b\\\"\n{\\\"password\\\":\\\"esc_key_first esc_key_second\\\"}\n{\\\"token\\\":\\\"Bearer esc_key_bearer_a esc_key_bearer_b\\\"}\n{\"token\": \"abc123\"}\n{\"password\":\"esc_first\\\" esc_second\"}\n{\"authorization\":\"Bearer \\\"json_bearer_first json_bearer_second\\\"\"}\n{\"authorization\":\"Bearer \\\"nested_esc_a\\\\\\\" nested_esc_b\\\"\"}\nAuthorization: Bearer   tok999\nAuthorization: Bearer \"bearer_esc\\\" bearer_tail\"\nurl=https://x/?k=ghp_AAAA1111 ok\nAPI_KEY = zzz\n`token`=`opaque_key_val`\n`token`=` spaced_key_val`\n`password`=`first_pw second_pw`\npassword=\"pre_tick`post_tick\"\npassword='single \"inner\" tail_pw'\ntoken=\"Bearer multi_word_a multi_word_b\"\ntoken=\"Bearer 'nested_inner'\" keep_after\n`token`: Bearer ` spaced_bearer_val`\ntoken: Bearer \" quoted_bearer_val\"\nplain line";
         let out = scrub_secrets(raw);
-        for secret in ["hunter2", "abc123", "tok999", "ghp_AAAA1111", "zzz"] {
+        for secret in [
+            "hunter2",
+            "unquoted_tick_a",
+            "unquoted_tick_b",
+            "esc_assign_first",
+            "esc_assign_second",
+            "esc_assign_nest_a",
+            "esc_assign_nest_b",
+            "esc_key_first",
+            "esc_key_second",
+            "esc_key_bearer_a",
+            "esc_key_bearer_b",
+            "abc123",
+            "esc_first",
+            "esc_second",
+            "json_bearer_first",
+            "json_bearer_second",
+            "nested_esc_a",
+            "nested_esc_b",
+            "tok999",
+            "bearer_esc",
+            "bearer_tail",
+            "ghp_AAAA1111",
+            "zzz",
+            "opaque_key_val",
+            "spaced_key_val",
+            "first_pw",
+            "second_pw",
+            "pre_tick",
+            "post_tick",
+            "tail_pw",
+            "multi_word_a",
+            "multi_word_b",
+            "nested_inner",
+            "spaced_bearer_val",
+            "quoted_bearer_val",
+        ] {
             assert!(!out.contains(secret), "{secret} leaked: {out}");
         }
-        assert!(out.contains("plain line") && out.contains("ok"));
+        assert!(out.contains("plain line") && out.contains("ok") && out.contains("keep_after"));
+        let twice = scrub_secrets(&out);
+        assert_eq!(
+            twice, out,
+            "scrub_secrets must be idempotent across repeated passes"
+        );
+        assert!(twice.contains("keep_after"));
+
+        // Ordinary prose phrases like `"Accepts any non-empty bearer token"` stay readable,
+        // while header-delimited, capitalized, quoted, or non-prose values are still redacted.
+        assert_eq!(
+            scrub_secrets("Accepts any non-empty bearer token"),
+            "Accepts any non-empty bearer token"
+        );
+        assert_eq!(
+            scrub_secrets("Authorization: bearer token"),
+            "Authorization: bearer [REDACTED]"
+        );
+        assert_eq!(scrub_secrets("Bearer token"), "Bearer [REDACTED]");
+        assert_eq!(scrub_secrets("bearer \"token\""), "bearer \"[REDACTED]\"");
+        assert_eq!(scrub_secrets("bearer secret99"), "bearer [REDACTED]");
+        // Nested credential assignments following a scheme name must redact the
+        // assigned secret rather than swallowing the key and exposing the value.
+        for (input, leaked) in [
+            ("Bearer token: opaque_value", "opaque_value"),
+            ("Bearer token=opaque_value", "opaque_value"),
+            ("Bearer access_token: opaque_value", "opaque_value"),
+            ("Bearer config.access_token: opaque_value", "opaque_value"),
+            (
+                "Bearer env.db_password=qualified_opaque",
+                "qualified_opaque",
+            ),
+            ("Bearer auth/client_secret: path_opaque", "path_opaque"),
+            ("Bearer x-api_key=prefixed_opaque", "prefixed_opaque"),
+            ("Bearer client_secret: secret_opaque", "secret_opaque"),
+            ("Bearer db_password=\"first second\"", "first"),
+            ("Bearer db_password=\"first second\"", "second"),
+            ("Bearer `access_token`=`backtick_opaque`", "backtick_opaque"),
+            ("Bearer \"access_token\":\"json_opaque\"", "json_opaque"),
+            (
+                "Authorization: Bearer access_token: nested_opaque",
+                "nested_opaque",
+            ),
+            (
+                "Authorization: Bearer config.access_token = spaced_eq_opaque",
+                "spaced_eq_opaque",
+            ),
+            (
+                "Authorization: Bearer config.access_token=tight_eq_opaque",
+                "tight_eq_opaque",
+            ),
+            ("Bearer token= opaque_value", "opaque_value"),
+            ("Bearer password= \"opaque value\"", "opaque"),
+            ("Bearer password= \"opaque value\"", "value"),
+            ("Bearer access_token= opaque_value", "opaque_value"),
+            ("Bearer db_password= \"secret value\"", "secret"),
+            (
+                "Bearer config.access_token= qualified_opaque",
+                "qualified_opaque",
+            ),
+            (
+                "Bearer auth/client_secret= slash_client_opaque",
+                "slash_client_opaque",
+            ),
+            ("Bearer x-api_key= header_api_opaque", "header_api_opaque"),
+            (
+                "Bearer svc/custom_token= mixed_sep_opaque",
+                "mixed_sep_opaque",
+            ),
+            ("Bearer svc@custom_token= at_sep_opaque", "at_sep_opaque"),
+            (
+                "Bearer ns$custom_secret= dollar_sep_opaque",
+                "dollar_sep_opaque",
+            ),
+            (
+                "Bearer svc:custom_token= colon_sep_opaque",
+                "colon_sep_opaque",
+            ),
+            (
+                "Bearer ns:svc:access_token: multi_colon_opaque",
+                "multi_colon_opaque",
+            ),
+            (
+                "Bearer svc:custom_token=tight_colon_opaque",
+                "tight_colon_opaque",
+            ),
+            (
+                "Bearer \"svc:custom_token\": \"quoted_colon_opaque\"",
+                "quoted_colon_opaque",
+            ),
+            (
+                "Bearer \"secret:access_token\"= intermediate_key_opaque",
+                "intermediate_key_opaque",
+            ),
+            (
+                "Bearer secret:access_token= unquoted_intermediate_opaque",
+                "unquoted_intermediate_opaque",
+            ),
+            (
+                "Bearer `token:api_key`= backtick_intermediate_opaque",
+                "backtick_intermediate_opaque",
+            ),
+            (
+                "Bearer \"client_secret:access_token\"= client_secret_opaque",
+                "client_secret_opaque",
+            ),
+            (
+                "Bearer secret:custom_token= \"secret_custom_opaque\"",
+                "secret_custom_opaque",
+            ),
+            (
+                "Bearer secret:custom_token=secret_custom_tight_opaque",
+                "secret_custom_tight_opaque",
+            ),
+            (
+                "Bearer secret:ns:custom_token= deep_colon_opaque",
+                "deep_colon_opaque",
+            ),
+            ("\"token=enclosed_double_opaque\"", "enclosed_double_opaque"),
+            (
+                "'password=enclosed_single_opaque'",
+                "enclosed_single_opaque",
+            ),
+            (
+                "\"client_secret:access_token\"= standalone_quoted_colon_opaque",
+                "standalone_quoted_colon_opaque",
+            ),
+            (
+                "secret:custom_token= \"standalone_colon_opaque\"",
+                "standalone_colon_opaque",
+            ),
+            (
+                "secret:custom_token=standalone_colon_tight_opaque",
+                "standalone_colon_tight_opaque",
+            ),
+            (
+                "Bearer custom_token= \"quoted_unlisted_opaque\"",
+                "quoted_unlisted_opaque",
+            ),
+            (
+                "Bearer token: Bearer nested_scheme_opaque",
+                "nested_scheme_opaque",
+            ),
+            (
+                "Authorization: Bearer token: Bearer deep_nested_scheme_opaque",
+                "deep_nested_scheme_opaque",
+            ),
+            (
+                "Bearer token: Bearer \"quoted_nested_scheme_opaque\"",
+                "quoted_nested_scheme_opaque",
+            ),
+            (
+                "Bearer token: Bearer token: Bearer token: Bearer token: chain4_opaque",
+                "chain4_opaque",
+            ),
+            (
+                "Bearer token: Bearer token: Bearer token: Bearer token: Bearer token: Bearer token: Bearer token: chain7_opaque",
+                "chain7_opaque",
+            ),
+            ("token:ghp_example123:secret=value", "ghp_example123"),
+            ("token:ghp_example123:secret=value", "value"),
+            ("token:ghp_example123:secret=\"\"", "ghp_example123"),
+            ("Bearer token:ghp_example123:secret=\"\"", "ghp_example123"),
+            ("foo:ghp_example123:secret=\"\"", "ghp_example123"),
+            ("\"ghp_example123:secret\"= real_val", "ghp_example123"),
+            ("\"ghp_example123:secret\"= real_val", "real_val"),
+            (
+                "token:ghp_example123:secret=\"quoted_second_opaque\"",
+                "ghp_example123",
+            ),
+            (
+                "token:ghp_example123:secret=\"quoted_second_opaque\"",
+                "quoted_second_opaque",
+            ),
+            (
+                "token:ghp_example123:secret= \"spaced_second_opaque\"",
+                "ghp_example123",
+            ),
+            (
+                "token:ghp_example123:secret= \"spaced_second_opaque\"",
+                "spaced_second_opaque",
+            ),
+            (
+                "token:ghp_example123:secret= ws_second_opaque",
+                "ghp_example123",
+            ),
+            (
+                "token:ghp_example123:secret= ws_second_opaque",
+                "ws_second_opaque",
+            ),
+            (
+                "token:plain_first_val:secret=\"plain_quoted_second\"",
+                "plain_first_val",
+            ),
+            (
+                "token:plain_first_val:secret=\"plain_quoted_second\"",
+                "plain_quoted_second",
+            ),
+            (
+                "token:plain_first_val:secret= \"plain_spaced_second\"",
+                "plain_first_val",
+            ),
+            (
+                "token:plain_first_val:secret= \"plain_spaced_second\"",
+                "plain_spaced_second",
+            ),
+            (
+                "token:plain_first_val:secret= plain_unquoted_second",
+                "plain_first_val",
+            ),
+            (
+                "token:plain_first_val:secret= plain_unquoted_second",
+                "plain_unquoted_second",
+            ),
+            (
+                "ns:token:plain_first_val:secret=\"ns_quoted_second\"",
+                "plain_first_val",
+            ),
+            (
+                "ns:token:plain_first_val:secret=\"ns_quoted_second\"",
+                "ns_quoted_second",
+            ),
+            (
+                "Bearer ghp_example123:secret=\"bearer_quoted_second\"",
+                "ghp_example123",
+            ),
+            (
+                "Bearer ghp_example123:secret=\"bearer_quoted_second\"",
+                "bearer_quoted_second",
+            ),
+            (
+                "Bearer ghp_example123:secret= \"bearer_spaced_second\"",
+                "ghp_example123",
+            ),
+            (
+                "Bearer ghp_example123:secret= \"bearer_spaced_second\"",
+                "bearer_spaced_second",
+            ),
+            (
+                "Bearer ghp_example123:secret= bearer_ws_second",
+                "ghp_example123",
+            ),
+            (
+                "Bearer ghp_example123:secret= bearer_ws_second",
+                "bearer_ws_second",
+            ),
+            (
+                "Bearer plain_bearer_val:secret=\"bearer_plain_second\"",
+                "plain_bearer_val",
+            ),
+            (
+                "Bearer plain_bearer_val:secret=\"bearer_plain_second\"",
+                "bearer_plain_second",
+            ),
+            (
+                "Basic user_cred:password=\"basic_quoted_second\"",
+                "user_cred",
+            ),
+            (
+                "Basic user_cred:password=\"basic_quoted_second\"",
+                "basic_quoted_second",
+            ),
+            (
+                "Bearer plain_bearer_val:`secret`= \"backtick_quoted_second\"",
+                "plain_bearer_val",
+            ),
+            (
+                "Bearer plain_bearer_val:`secret`= \"backtick_quoted_second\"",
+                "backtick_quoted_second",
+            ),
+            (
+                "Bearer plain_bearer_val:\\\"secret\\\"=\\\"escaped_quoted_second\\\"",
+                "plain_bearer_val",
+            ),
+            (
+                "Bearer plain_bearer_val:\\\"secret\\\"=\\\"escaped_quoted_second\\\"",
+                "escaped_quoted_second",
+            ),
+            (
+                "Bearer plain_first_bearer:Bearer plain_second_bearer",
+                "plain_first_bearer",
+            ),
+            (
+                "Bearer plain_first_bearer:Bearer plain_second_bearer",
+                "plain_second_bearer",
+            ),
+            (
+                "token:plain_first_val:Bearer chained_bearer_second",
+                "plain_first_val",
+            ),
+            (
+                "token:plain_first_val:Bearer chained_bearer_second",
+                "chained_bearer_second",
+            ),
+            (
+                "token:plain_first_val:Basic chained_basic_second",
+                "plain_first_val",
+            ),
+            (
+                "token:plain_first_val:Basic chained_basic_second",
+                "chained_basic_second",
+            ),
+            (
+                "Bearer ghp_example123:plain_second_tail",
+                "ghp_example123",
+            ),
+            (
+                "Bearer ghp_example123:plain_second_tail",
+                "plain_second_tail",
+            ),
+            (
+                "Bearer ghp_example123:ghp_second456:secret=\"third_quoted\"",
+                "ghp_example123",
+            ),
+            (
+                "Bearer ghp_example123:ghp_second456:secret=\"third_quoted\"",
+                "ghp_second456",
+            ),
+            (
+                "Bearer ghp_example123:ghp_second456:secret=\"third_quoted\"",
+                "third_quoted",
+            ),
+            ("token=:Bearer leading_colon_bearer", "leading_colon_bearer"),
+            ("token=:Basic leading_colon_basic", "leading_colon_basic"),
+            (
+                "token=:secret=\"leading_colon_quoted\"",
+                "leading_colon_quoted",
+            ),
+            (
+                "token=:accessToken=\"leading_colon_camel\"",
+                "leading_colon_camel",
+            ),
+            (
+                "Bearer :Bearer bearer_leading_colon_bearer",
+                "bearer_leading_colon_bearer",
+            ),
+            (
+                "Bearer :secret=\"bearer_leading_colon_secret\"",
+                "bearer_leading_colon_secret",
+            ),
+            (
+                "Bearer :accessToken=\"bearer_leading_colon_camel\"",
+                "bearer_leading_colon_camel",
+            ),
+            (
+                "token: Bearer :secret=\"nested_bearer_leading_colon\"",
+                "nested_bearer_leading_colon",
+            ),
+            ("token==Bearer leading_eq_bearer", "leading_eq_bearer"),
+            (
+                "token==secret=\"leading_eq_quoted\"",
+                "leading_eq_quoted",
+            ),
+            (
+                "token=plain:accessToken=\"camel_quoted_second\"",
+                "plain",
+            ),
+            (
+                "token=plain:accessToken=\"camel_quoted_second\"",
+                "camel_quoted_second",
+            ),
+            (
+                "token=plain:clientSecret= \"camel_spaced_second\"",
+                "plain",
+            ),
+            (
+                "token=plain:clientSecret= \"camel_spaced_second\"",
+                "camel_spaced_second",
+            ),
+            (
+                "Bearer plain_bearer:accessToken=\"bearer_camel_quoted\"",
+                "plain_bearer",
+            ),
+            (
+                "Bearer plain_bearer:accessToken=\"bearer_camel_quoted\"",
+                "bearer_camel_quoted",
+            ),
+            (
+                "Bearer plain_bearer:clientSecret= bearer_camel_unquoted",
+                "plain_bearer",
+            ),
+            (
+                "Bearer plain_bearer:clientSecret= bearer_camel_unquoted",
+                "bearer_camel_unquoted",
+            ),
+            (
+                "Bearer accessToken=\"direct_bearer_camel_quoted\"",
+                "direct_bearer_camel_quoted",
+            ),
+            (
+                "Bearer accessToken= direct_bearer_camel_unquoted",
+                "direct_bearer_camel_unquoted",
+            ),
+            (
+                "Bearer \"accessToken\"=\"direct_bearer_quoted_camel\"",
+                "direct_bearer_quoted_camel",
+            ),
+            (
+                "token:abc123token:secret=\"after_suffix_val\"",
+                "abc123token",
+            ),
+            (
+                "token:abc123token:secret=\"after_suffix_val\"",
+                "after_suffix_val",
+            ),
+            (
+                "token=plain=accessToken=\"eq_camel_second\"",
+                "plain",
+            ),
+            (
+                "token=plain=accessToken=\"eq_camel_second\"",
+                "eq_camel_second",
+            ),
+            (
+                "token=accessToken=\"direct_nested_quoted\"",
+                "direct_nested_quoted",
+            ),
+            (
+                "token=accessToken= \"direct_nested_spaced_quoted\"",
+                "direct_nested_spaced_quoted",
+            ),
+            (
+                "token=accessToken= direct_nested_unquoted",
+                "direct_nested_unquoted",
+            ),
+            (
+                "token=\"secret\"=\"direct_quoted_nested\"",
+                "direct_quoted_nested",
+            ),
+            (
+                "token=secret= \"direct_exact_spaced_quoted\"",
+                "direct_exact_spaced_quoted",
+            ),
+            (
+                "token=custom_token=\"direct_unlisted_quoted\"",
+                "direct_unlisted_quoted",
+            ),
+            (
+                "token=custom_token= \"direct_unlisted_spaced_quoted\"",
+                "direct_unlisted_spaced_quoted",
+            ),
+            (
+                "don't leak Bearer accessToken='contraction_single_quoted'",
+                "contraction_single_quoted",
+            ),
+            (
+                "users' token='possessive_direct_quoted'",
+                "possessive_direct_quoted",
+            ),
+            (
+                "users' token=accessToken='possessive_nested_quoted'",
+                "possessive_nested_quoted",
+            ),
+            (
+                "users' Bearer accessToken='possessive_bearer_nested_quoted'",
+                "possessive_bearer_nested_quoted",
+            ),
+            (
+                "users' Bearer 'possessive_bearer_quoted'",
+                "possessive_bearer_quoted",
+            ),
+            (
+                "'tis the season; token='leading_apostrophe_quoted'",
+                "leading_apostrophe_quoted",
+            ),
+            (
+                "unmatched \" quote before token=\"unmatched_dquote_val\"",
+                "unmatched_dquote_val",
+            ),
+            (
+                "unmatched \" quote before password=\"!punct_bang_val\"",
+                "punct_bang_val",
+            ),
+            (
+                "unmatched \" quote before password=\".punct_dot_val\"",
+                "punct_dot_val",
+            ),
+            (
+                "unmatched \" quote before password=\"?punct_qmark_val\"",
+                "punct_qmark_val",
+            ),
+            (
+                "unmatched \" quote before password=\",punct_comma_val\"",
+                "punct_comma_val",
+            ),
+            (
+                "unmatched \" quote before password=\"}punct_brace_val\"",
+                "punct_brace_val",
+            ),
+            (
+                "unmatched \" quote before password=\" spaced_after_unmatched\"",
+                "spaced_after_unmatched",
+            ),
+            (
+                "unmatched \" quote before password=\"'inner_single_val'\"",
+                "inner_single_val",
+            ),
+            (
+                "unmatched \" quote before password=\"\\\"inner_escaped_val\"",
+                "inner_escaped_val",
+            ),
+            (
+                "unmatched \" quote before token=accessToken=\"!nested_punct_val\"",
+                "nested_punct_val",
+            ),
+            (
+                "café's password='!unicode_contraction_val'",
+                "unicode_contraction_val",
+            ),
+            (
+                "café's token=accessToken='!unicode_nested_val'",
+                "unicode_nested_val",
+            ),
+            (
+                "élèves' password='!unicode_possessive_val'",
+                "unicode_possessive_val",
+            ),
+            (
+                "unmatched \" quote before password=\"! spaced_bang_val\"",
+                "spaced_bang_val",
+            ),
+            (
+                "unmatched \" quote before password=\", spaced_comma_val\"",
+                "spaced_comma_val",
+            ),
+            (
+                "unmatched \" quote before password=\"} spaced_brace_val\"",
+                "spaced_brace_val",
+            ),
+            (
+                "unmatched ' quote before password=' spaced_single_val'",
+                "spaced_single_val",
+            ),
+            (
+                "unmatched ' quote before token=accessToken=' nested_spaced_single'",
+                "nested_spaced_single",
+            ),
+            (
+                "unmatched \" quote before Bearer password=\"! bearer_spaced_bang\"",
+                "bearer_spaced_bang",
+            ),
+            (
+                "unmatched ' quote before Bearer password=' bearer_spaced_single'",
+                "bearer_spaced_single",
+            ),
+            (
+                "Bearer custom_token=\", quoted_comma_rhs\"",
+                "quoted_comma_rhs",
+            ),
+            (
+                "Bearer custom_token=\"} quoted_brace_rhs\"",
+                "quoted_brace_rhs",
+            ),
+            (
+                "{\"header\":\"Authorization: Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+            ),
+            (
+                "\"foo\":Bearer password=\"! quoted_key_colon_bearer\"",
+                "quoted_key_colon_bearer",
+            ),
+            ("\"\"token=\"after_empty_dquote_val\"", "after_empty_dquote_val"),
+            (
+                "\"hello!\" Bearer password=\"! after_closed_dquote\"",
+                "after_closed_dquote",
+            ),
+            (
+                "unmatched \" Bearer password=\"! after_unmatched_space_dquote\"",
+                "after_unmatched_space_dquote",
+            ),
+            (
+                "unmatched \" password=\"! after_unmatched_space_direct\"",
+                "after_unmatched_space_direct",
+            ),
+            ("token:abcdefghiapiKeY=", "abcdefghiapiKeY"),
+            ("token:abcdefghiapiKeY==", "abcdefghiapiKeY"),
+            ("token:abcdefghiapiKeY=}", "abcdefghiapiKeY"),
+            (
+                "\"hello,\" Bearer password=\"after_comma_prose_quote\"",
+                "after_comma_prose_quote",
+            ),
+            (
+                "\"hello:\" Bearer password=\"! after_colon_prose_quote\"",
+                "after_colon_prose_quote",
+            ),
+            (
+                "\"hello(\" Bearer password=\", after_paren_prose_quote\"",
+                "after_paren_prose_quote",
+            ),
+            (
+                "\"hello, world,\" Bearer password=\"after_multi_comma_prose\"",
+                "after_multi_comma_prose",
+            ),
+            (
+                "\"hello, world,\" Bearer password=\", after_multi_comma_punct_val\"",
+                "after_multi_comma_punct_val",
+            ),
+            (
+                "\"hello, world,\" Bearer password=\" after_multi_comma_spaced_val\"",
+                "after_multi_comma_spaced_val",
+            ),
+            (
+                "\"hello: world,\" Bearer password=\" after_colon_comma_spaced_val\"",
+                "after_colon_comma_spaced_val",
+            ),
+            (
+                "\"hello: world:\" Bearer password=\" after_colon_colon_spaced_val\"",
+                "after_colon_colon_spaced_val",
+            ),
+            (
+                "\"hello: true,\" Bearer password=\" after_colon_true_spaced_val\"",
+                "after_colon_true_spaced_val",
+            ),
+            (
+                "\"hello: true,\" Bearer password=\" unterminated_after_colon_true",
+                "unterminated_after_colon_true",
+            ),
+            (
+                "\"hello: 42,\" Bearer password=\" unterminated_after_colon_num",
+                "unterminated_after_colon_num",
+            ),
+            (
+                "\"true,\" Bearer password=\" unterminated_after_bare_true",
+                "unterminated_after_bare_true",
+            ),
+            (
+                "Bearer custom_token=\", 42\"",
+                "42",
+            ),
+            (
+                "Bearer custom_token=\", true\"",
+                "true",
+            ),
+            (
+                "Bearer custom_token=\", 42; private_value\"",
+                "private_value",
+            ),
+            (
+                "Bearer custom_token=\", 42) private_value\"",
+                "private_value",
+            ),
+            (
+                "Bearer custom_token=\", 42: private_value\"",
+                "private_value",
+            ),
+            (
+                "Bearer custom_token=\", 42, private_value\"",
+                "private_value",
+            ),
+            (
+                "Bearer custom_token=\", 42] private_value\"",
+                "private_value",
+            ),
+            (
+                "Bearer custom_token=\", 42]\"",
+                "42",
+            ),
+            (
+                "Bearer custom_token=\", 42,\"",
+                "42",
+            ),
+            (
+                "Bearer custom_token=\", 42,\" trailing_ok",
+                "42",
+            ),
+            (
+                "Bearer custom_token=\", 42,\" note=\"something\"",
+                "42",
+            ),
+            (
+                "Bearer custom_token=\", 42,\"trailing_ok followed by enough ordinary prose to exceed the scan window cleanly",
+                "42",
+            ),
+            (
+                "Bearer custom_token=\", 42,\"trailing_ok followed by prose to byte sixtythree\"x",
+                "42",
+            ),
+            (
+                "Bearer custom_token=\", true; private_value\"",
+                "private_value",
+            ),
+            (
+                "\"hello, true,\" Bearer password=\" spaced_secret",
+                "spaced_secret",
+            ),
+            (
+                "\"hello [ok], true,\" Bearer password=\" spaced_bracket_true_secret",
+                "spaced_bracket_true_secret",
+            ),
+            (
+                "\"hello [ok],\" Bearer password=\" spaced_bracket_comma_secret",
+                "spaced_bracket_comma_secret",
+            ),
+            (
+                "\"hello [ok],\"Bearer password=\" adjacent_bracket_comma_secret",
+                "adjacent_bracket_comma_secret",
+            ),
+            (
+                "\"hello [ok], true,\"Bearer password=\" adjacent_bracket_true_secret",
+                "adjacent_bracket_true_secret",
+            ),
+            (
+                "\"hello,\"Bearer password=\" adjacent_comma_secret",
+                "adjacent_comma_secret",
+            ),
+            (
+                "\"hello.\"Bearer password=\" adjacent_period_secret",
+                "adjacent_period_secret",
+            ),
+            (
+                "\"hello: [\"Bearer password=\" adjacent_colon_bracket_secret",
+                "adjacent_colon_bracket_secret",
+            ),
+            (
+                "\"hello {world:\"Bearer password=\" adjacent_brace_colon_secret",
+                "adjacent_brace_colon_secret",
+            ),
+            (
+                "\"hello: \"Bearer password=\" adjacent_spaced_colon_secret",
+                "adjacent_spaced_colon_secret",
+            ),
+            (
+                "\"hello, \"Bearer password=\" adjacent_spaced_comma_secret",
+                "adjacent_spaced_comma_secret",
+            ),
+            (
+                "\"hello;foo=\"Bearer password=\" adjacent_semicolon_eq_secret",
+                "adjacent_semicolon_eq_secret",
+            ),
+            (
+                "\"hello;foo=\" Bearer password=\" spaced_semicolon_eq_secret",
+                "spaced_semicolon_eq_secret",
+            ),
+            (
+                "\"hello; foo=\"Bearer password=\" adjacent_ws_semicolon_eq_secret",
+                "adjacent_ws_semicolon_eq_secret",
+            ),
+            (
+                "\"hello; foo=\" Bearer password=\" spaced_ws_semicolon_eq_secret",
+                "spaced_ws_semicolon_eq_secret",
+            ),
+            (
+                "\"hello; \"Bearer password=\" ws_before_quote_semicolon_secret",
+                "ws_before_quote_semicolon_secret",
+            ),
+            (
+                "\"hello; \" Bearer password=\" ws_around_quote_semicolon_secret",
+                "ws_around_quote_semicolon_secret",
+            ),
+            (
+                "\"hello. \"Bearer password=\" ws_before_quote_period_secret",
+                "ws_before_quote_period_secret",
+            ),
+            (
+                "\"hello \"Bearer password=\" ws_before_quote_word_secret",
+                "ws_before_quote_word_secret",
+            ),
+            (
+                "\"multiline prose\n\"Bearer password=\" multiline_prose_secret",
+                "multiline_prose_secret",
+            ),
+            (
+                "\"multiline prose\n\" Bearer password=\" multiline_prose_spaced_secret",
+                "multiline_prose_spaced_secret",
+            ),
+            (
+                "\"hello {ok},\" Bearer password=\" spaced_brace_comma_secret",
+                "spaced_brace_comma_secret",
+            ),
+            (
+                "\"hello {world:\" Bearer password=\" spaced_brace_colon_secret",
+                "spaced_brace_colon_secret",
+            ),
+            (
+                "\"hello: [\" Bearer password=\" spaced_colon_open_bracket_secret",
+                "spaced_colon_open_bracket_secret",
+            ),
+            (
+                "\"hello ([true,\" Bearer password=\" spaced_paren_bracket_secret",
+                "spaced_paren_bracket_secret",
+            ),
+            (
+                "\"hello, 42,\" Bearer password=\" spaced_num_secret",
+                "spaced_num_secret",
+            ),
+            (
+                "\"hello, 1, true,\" Bearer password=\" spaced_chain_secret",
+                "spaced_chain_secret",
+            ),
+            (
+                "\"true, false,\" Bearer password=\" spaced_bools_secret",
+                "spaced_bools_secret",
+            ),
+            (
+                "\"[true,\" Bearer password=\" spaced_bracket_secret",
+                "spaced_bracket_secret",
+            ),
+            (
+                "\"hello: [true,\" Bearer password=\" spaced_colon_bracket_secret",
+                "spaced_colon_bracket_secret",
+            ),
+            (
+                "\"hello, world:\" Bearer password=\" spaced_comma_colon_secret",
+                "spaced_comma_colon_secret",
+            ),
+            (
+                "\"hello: world,\" Bearer password=\" unterminated_after_colon_comma",
+                "unterminated_after_colon_comma",
+            ),
+            (
+                "password=\" , spaced_comma_secret_val\"",
+                "spaced_comma_secret_val",
+            ),
+            (
+                "\"hello, \" Bearer password=\"! after_spaced_comma_prose\"",
+                "after_spaced_comma_prose",
+            ),
+        ] {
+            let scrubbed = scrub_secrets(input);
+            assert!(
+                !scrubbed.contains(leaked),
+                "nested scheme assignment leaked `{leaked}` for `{input}` -> `{scrubbed}`"
+            );
+            assert_eq!(
+                scrub_secrets(&scrubbed),
+                scrubbed,
+                "nested scheme scrubbing must be idempotent for `{input}`"
+            );
+        }
+        // Long punctuation-only, colon-chain, and repeated-assignment inputs must
+        // complete in linear time without stalling review processing.
+        for pathological in [
+            ".".repeat(50_000),
+            ":".repeat(50_000),
+            "=".repeat(50_000),
+            "a:".repeat(25_000),
+            format!("{} token=tail_secret_99", ".".repeat(50_000)),
+            format!("{}token=\"\"", ".".repeat(50_000)),
+            format!("{}token=\"\" secret=after_empty_99", ".".repeat(50_000)),
+            format!("{}token=repeated_seg_secret_99", "secret:".repeat(10_000)),
+            format!(
+                "{}\"\" secret=after_nested_empty_99",
+                "Bearer token: ".repeat(5_000)
+            ),
+            format!(
+                "{}secret=after_prefix_chain_99",
+                "token=ghp_example:".repeat(25_000)
+            ),
+            format!(
+                "{}secret=after_bearer_prefix_chain_99",
+                "Bearer ghp_example:".repeat(25_000)
+            ),
+            format!(
+                "{}secret=after_plain_chain_99",
+                "token=plain:".repeat(25_000)
+            ),
+            format!(
+                "{}secret=after_leading_colon_chain_99",
+                "token=:".repeat(25_000)
+            ),
+            format!(
+                "{}secret=after_bearer_colon_chain_99",
+                "Bearer :".repeat(25_000)
+            ),
+            format!(
+                "{}secret=after_plain_eq_chain_99",
+                "token=plain=".repeat(25_000)
+            ),
+            format!(
+                "{}\"\" secret=after_direct_nested_chain_99",
+                "token=accessToken=".repeat(10_000)
+            ),
+            "!!ghp_example".repeat(25_000),
+            format!(
+                "{}!!secret=after_punct_prefix_chain_99",
+                "!!ghp_example".repeat(25_000)
+            ),
+            format!(
+                "{}ghp_example{}token=after_split_bang_99",
+                "!".repeat(25_000),
+                "!".repeat(25_000)
+            ),
+        ] {
+            let scrubbed = scrub_secrets(&pathological);
+            assert!(!scrubbed.contains("tail_secret_99"));
+            assert!(!scrubbed.contains("after_empty_99"));
+            assert!(!scrubbed.contains("repeated_seg_secret_99"));
+            assert!(!scrubbed.contains("after_nested_empty_99"));
+            assert!(!scrubbed.contains("after_prefix_chain_99"));
+            assert!(!scrubbed.contains("after_bearer_prefix_chain_99"));
+            assert!(!scrubbed.contains("after_plain_chain_99"));
+            assert!(!scrubbed.contains("after_leading_colon_chain_99"));
+            assert!(!scrubbed.contains("after_bearer_colon_chain_99"));
+            assert!(!scrubbed.contains("after_plain_eq_chain_99"));
+            assert!(!scrubbed.contains("after_direct_nested_chain_99"));
+            assert!(!scrubbed.contains("after_punct_prefix_chain_99"));
+            assert!(!scrubbed.contains("after_split_bang_99"));
+            assert!(!scrubbed.contains("ghp_example"));
+            assert_eq!(scrub_secrets(&scrubbed), scrubbed);
+        }
+        // Base64-padded Bearer credentials ending in a key suffix (`token=` / `_token==`),
+        // including separator-prefixed suffixes with single padding, JSON/quote-wrapped
+        // authorization headers, and trailing prose, must still be redacted as scheme
+        // credentials without corrupting enclosing punctuation.
+        for (input, leaked, preserved) in [
+            (
+                "{\"authorization\":\"Bearer abcdefghiapiKeY=\"}",
+                "abcdefghiapiKeY",
+                Some("{\"authorization\":\"Bearer [REDACTED]\"}"),
+            ),
+            (
+                "{\"authorization\":\"Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"authorization\":\"Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"Authorization:Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"Authorization:Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"Authorization: Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"Authorization: Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "\"{\\\"header\\\":\\\"Authorization:Bearer abcdefghiapiKeY=\\\",\\\"user\\\":\\\"alice\\\"}\"",
+                "abcdefghiapiKeY",
+                Some("\"{\\\"header\\\":\\\"Authorization:Bearer [REDACTED]\\\",\\\"user\\\":\\\"alice\\\"}\""),
+            ),
+            (
+                "{'header':'Authorization:Bearer abcdefghiapiKeY=','user':'alice'}",
+                "abcdefghiapiKeY",
+                Some("{'header':'Authorization:Bearer [REDACTED]','user':'alice'}"),
+            ),
+            (
+                "`Authorization:Bearer abcdefghiapiKeY=`",
+                "abcdefghiapiKeY",
+                Some("`Authorization:Bearer [REDACTED]`"),
+            ),
+            (
+                "{\"header\":\"Authorization=Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"Authorization=Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"X-Token=Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"X-Token=Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"X-Token: Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"X-Token: Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"X-Token:Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"X-Token:Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"X-Token=abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"X-Token=[REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "\"{\\\"header\\\":\\\"X-Token=Bearer abcdefghiapiKeY=\\\",\\\"user\\\":\\\"alice\\\"}\"",
+                "abcdefghiapiKeY",
+                Some("\"{\\\"header\\\":\\\"X-Token=Bearer [REDACTED]\\\",\\\"user\\\":\\\"alice\\\"}\""),
+            ),
+            (
+                "{\"header\":\"X-Token=Bearer token: Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"X-Token=Bearer token: Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"X-Token=accessToken=\\\"nested_val\\\"\",\"user\":\"alice\"}",
+                "nested_val",
+                Some("{\"header\":\"X-Token=accessToken=\\\"[REDACTED]\\\"\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\" X-Token=Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\" X-Token=Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\": \" X-Token=Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\": \" X-Token=Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"  Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"  Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"token:abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"token:[REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\" token:abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\" token:[REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "\"{\\\"header\\\":\\\" X-Token=Bearer abcdefghiapiKeY=\\\",\\\"user\\\":\\\"alice\\\"}\"",
+                "abcdefghiapiKeY",
+                Some("\"{\\\"header\\\":\\\" X-Token=Bearer [REDACTED]\\\",\\\"user\\\":\\\"alice\\\"}\""),
+            ),
+            (
+                "\"{\\\"header\\\":\\\"token:abcdefghiapiKeY=\\\",\\\"user\\\":\\\"alice\\\"}\"",
+                "abcdefghiapiKeY",
+                Some("\"{\\\"header\\\":\\\"token:[REDACTED]\\\",\\\"user\\\":\\\"alice\\\"}\""),
+            ),
+            (
+                "token:abcdefghiapiKeY= trailing_ok",
+                "abcdefghiapiKeY",
+                Some("token:[REDACTED] trailing_ok"),
+            ),
+            (
+                "{\"header\":\"token:abcdefghiapiKeY= trailing_ok\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"token:[REDACTED] trailing_ok\",\"user\":\"alice\"}"),
+            ),
+            (
+                "token:abcdefghij_token= trailing_ok",
+                "abcdefghij_token",
+                Some("token:[REDACTED] trailing_ok"),
+            ),
+            (
+                "{\"header\":\"token:abcdefghij_token= trailing_ok\",\"user\":\"alice\"}",
+                "abcdefghij_token",
+                Some("{\"header\":\"token:[REDACTED] trailing_ok\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"prefix token:abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"prefix token:[REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"prefix token:abcdefghiapiKeY=\", \"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"prefix token:[REDACTED]\", \"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"prefix token:abcdefghiapiKeY=\" , \"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"prefix token:[REDACTED]\" , \"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"prefix token:abcdefghiapiKeY=\" }",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"prefix token:[REDACTED]\" }"),
+            ),
+            (
+                "\"{\\\"header\\\":\\\"prefix token:abcdefghiapiKeY=\\\" , \\\"user\\\":\\\"alice\\\"}\"",
+                "abcdefghiapiKeY",
+                Some("\"{\\\"header\\\":\\\"prefix token:[REDACTED]\\\" , \\\"user\\\":\\\"alice\\\"}\""),
+            ),
+            (
+                "[\"prefix token:abcdefghiapiKeY=\" , 42]",
+                "abcdefghiapiKeY",
+                Some("[\"prefix token:[REDACTED]\" , 42]"),
+            ),
+            (
+                "[\"prefix token:abcdefghiapiKeY=\", -3.14, \"ok\"]",
+                "abcdefghiapiKeY",
+                Some("[\"prefix token:[REDACTED]\", -3.14, \"ok\"]"),
+            ),
+            (
+                "[\"prefix token:abcdefghiapiKeY=\", true]",
+                "abcdefghiapiKeY",
+                Some("[\"prefix token:[REDACTED]\", true]"),
+            ),
+            (
+                "[\"prefix token:abcdefghiapiKeY=\", false]",
+                "abcdefghiapiKeY",
+                Some("[\"prefix token:[REDACTED]\", false]"),
+            ),
+            (
+                "[1, true, \" X-Token=Bearer abcdefghiapiKeY=\"]",
+                "abcdefghiapiKeY",
+                Some("[1, true, \" X-Token=Bearer [REDACTED]\"]"),
+            ),
+            (
+                "[\"a\", true, \" X-Token=Bearer abcdefghiapiKeY=\"]",
+                "abcdefghiapiKeY",
+                Some("[\"a\", true, \" X-Token=Bearer [REDACTED]\"]"),
+            ),
+            (
+                "{\"a\": [1, 2], \" X-Token=Bearer abcdefghiapiKeY=\"}",
+                "abcdefghiapiKeY",
+                Some("{\"a\": [1, 2], \" X-Token=Bearer [REDACTED]\"}"),
+            ),
+            (
+                "{\"a\": {\"b\": 1}, \" X-Token=Bearer abcdefghiapiKeY=\"}",
+                "abcdefghiapiKeY",
+                Some("{\"a\": {\"b\": 1}, \" X-Token=Bearer [REDACTED]\"}"),
+            ),
+            (
+                "[\"prefix token:abcdefghiapiKeY=\", null]",
+                "abcdefghiapiKeY",
+                Some("[\"prefix token:[REDACTED]\", null]"),
+            ),
+            (
+                "\"[\\\"prefix token:abcdefghiapiKeY=\\\" , 42]\"",
+                "abcdefghiapiKeY",
+                Some("\"[\\\"prefix token:[REDACTED]\\\" , 42]\""),
+            ),
+            (
+                "{\"ok\": true, \" X-Token=Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"ok\": true, \" X-Token=Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "\"{\\\"header\\\":\\\"prefix token:abcdefghiapiKeY=\\\",\\\"user\\\":\\\"alice\\\"}\"",
+                "abcdefghiapiKeY",
+                Some("\"{\\\"header\\\":\\\"prefix token:[REDACTED]\\\",\\\"user\\\":\\\"alice\\\"}\""),
+            ),
+            (
+                "{\"header\":\"prefix Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"prefix Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"prefix X-Token=Bearer abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"prefix X-Token=Bearer [REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "{\"header\":\"prefix X-Token=abcdefghiapiKeY=\",\"user\":\"alice\"}",
+                "abcdefghiapiKeY",
+                Some("{\"header\":\"prefix X-Token=[REDACTED]\",\"user\":\"alice\"}"),
+            ),
+            (
+                "\"Bearer abcdefghiapiKeY=\" trailing_ok",
+                "abcdefghiapiKeY",
+                Some("\"Bearer [REDACTED]\" trailing_ok"),
+            ),
+            (
+                "{\"authorization\":\"Bearer abcdefghiapiKeY=\",\"truncated\":\"still_open",
+                "abcdefghiapiKeY",
+                Some("{\"authorization\":\"Bearer [REDACTED]\",\"truncated\":\"still_open"),
+            ),
+            (
+                "\"{\\\"authorization\\\":\\\"Bearer abcdefghiapiKeY=\\\",\\\"user\\\":\\\"alice\\\"}\"",
+                "abcdefghiapiKeY",
+                Some("\"{\\\"authorization\\\":\\\"Bearer [REDACTED]\\\",\\\"user\\\":\\\"alice\\\"}\""),
+            ),
+            (
+                "{'authorization':'Bearer abcdefghiapiKeY='}",
+                "abcdefghiapiKeY",
+                Some("{'authorization':'Bearer [REDACTED]'}"),
+            ),
+            (
+                "`Bearer abcdefghiapiKeY=`",
+                "abcdefghiapiKeY",
+                Some("`Bearer [REDACTED]`"),
+            ),
+            (
+                "{\"authorization\":\"Bearer plain:abcdefghiapiKeY=\"}",
+                "abcdefghiapiKeY",
+                Some("{\"authorization\":\"Bearer [REDACTED]\"}"),
+            ),
+            (
+                "Bearer abcdefghiapiKeY=\"}",
+                "abcdefghiapiKeY",
+                Some("Bearer [REDACTED]\"}"),
+            ),
+            (
+                "token=abcdefghij_token= trailing_ok",
+                "abcdefghij_token",
+                Some("trailing_ok"),
+            ),
+            (
+                "Authorization: Bearer abcdefghijtoken=",
+                "abcdefghijtoken",
+                None,
+            ),
+            (
+                "Authorization: Bearer abcdefghijtoken==",
+                "abcdefghijtoken",
+                None,
+            ),
+            (
+                "Authorization: Bearer abcdefghij_token=",
+                "abcdefghij_token",
+                None,
+            ),
+            (
+                "Authorization: Bearer abcdefghij_token==",
+                "abcdefghij_token",
+                None,
+            ),
+            (
+                "Authorization: Bearer abcdefghijtoken= trailing_ok",
+                "abcdefghijtoken",
+                Some("trailing_ok"),
+            ),
+            (
+                "Authorization: Bearer abcdefghij_token= trailing_ok",
+                "abcdefghij_token",
+                Some("trailing_ok"),
+            ),
+            (
+                "Authorization: Bearer abcdefghij_access_token= trailing_ok",
+                "abcdefghij_access_token",
+                Some("trailing_ok"),
+            ),
+            (
+                "Bearer token: Bearer abcdefghij_access_token= trailing_ok",
+                "abcdefghij_access_token",
+                Some("trailing_ok"),
+            ),
+            (
+                "Authorization: Bearer abcdefghij_token== trailing_ok",
+                "abcdefghij_token",
+                Some("trailing_ok"),
+            ),
+            (
+                "Authorization: Bearer \"abcdefghij_token=\" trailing_ok",
+                "abcdefghij_token",
+                Some("trailing_ok"),
+            ),
+        ] {
+            let scrubbed = scrub_secrets(input);
+            assert!(
+                !scrubbed.contains(leaked),
+                "padded Bearer credential leaked `{leaked}` for `{input}` -> `{scrubbed}`"
+            );
+            if let Some(keep) = preserved {
+                assert!(
+                    scrubbed.contains(keep),
+                    "expected trailing prose `{keep}` to be preserved for `{input}` -> `{scrubbed}`"
+                );
+            }
+            assert_eq!(scrub_secrets(&scrubbed), scrubbed);
+        }
+        // Adjacent 64-byte lookahead window boundary lengths: a valid JSON string
+        // whose closing quote or tail lands right at byte 64 (both pure identifiers
+        // and spaced prose strings, plain and escaped JSON) must never expose a
+        // padded Bearer or prefixed token credential.
+        for len in 55..=66 {
+            let ident = "a".repeat(len);
+            let spaced = format!("hello {}", "b".repeat(len - 6));
+            let digits = "9".repeat(len);
+            for (input, expected) in [
+                (
+                    format!("[\"Bearer abcdefghiapiKeY=\", \"{ident}\"]"),
+                    format!("[\"Bearer [REDACTED]\", \"{ident}\"]"),
+                ),
+                (
+                    format!("[\"Bearer abcdefghiapiKeY=\", \"{ident}\" ]"),
+                    format!("[\"Bearer [REDACTED]\", \"{ident}\" ]"),
+                ),
+                (
+                    format!("[\"Bearer abcdefghiapiKeY=\", \"{spaced}\"]"),
+                    format!("[\"Bearer [REDACTED]\", \"{spaced}\"]"),
+                ),
+                (
+                    format!("[\"Bearer abcdefghiapiKeY=\", {digits}]"),
+                    format!("[\"Bearer [REDACTED]\", {digits}]"),
+                ),
+                (
+                    format!("[\"Bearer abcdefghiapiKeY=\", {digits}   ]"),
+                    format!("[\"Bearer [REDACTED]\", {digits}   ]"),
+                ),
+                (
+                    format!("[\"prefix token:abcdefghiapiKeY=\", \"{ident}\"]"),
+                    format!("[\"prefix token:[REDACTED]\", \"{ident}\"]"),
+                ),
+                (
+                    format!("[\"prefix token:abcdefghiapiKeY=\", \"{spaced}\"]"),
+                    format!("[\"prefix token:[REDACTED]\", \"{spaced}\"]"),
+                ),
+                (
+                    format!("[\"prefix token:abcdefghiapiKeY=\", {digits}]"),
+                    format!("[\"prefix token:[REDACTED]\", {digits}]"),
+                ),
+                (
+                    format!("[\n  \"prefix token:abcdefghiapiKeY=\", {digits}]"),
+                    format!("[\n  \"prefix token:[REDACTED]\", {digits}]"),
+                ),
+                (
+                    format!("[\n  \"prefix Bearer abcdefghiapiKeY=\", {digits}]"),
+                    format!("[\n  \"prefix Bearer [REDACTED]\", {digits}]"),
+                ),
+                (
+                    format!(
+                        "[\n  \"first\",\n  \"prefix token:abcdefghiapiKeY=\", \"{spaced}\"\n]"
+                    ),
+                    format!("[\n  \"first\",\n  \"prefix token:[REDACTED]\", \"{spaced}\"\n]"),
+                ),
+                (
+                    format!(
+                        "{{\n  \"header\":\n    \"prefix Bearer abcdefghiapiKeY=\",\n  \"msg\": \"{spaced}\"\n}}"
+                    ),
+                    format!(
+                        "{{\n  \"header\":\n    \"prefix Bearer [REDACTED]\",\n  \"msg\": \"{spaced}\"\n}}"
+                    ),
+                ),
+                (
+                    format!(
+                        "{{\"header\"\n: \"prefix Bearer abcdefghiapiKeY=\", \"msg\": \"{spaced}\"}}"
+                    ),
+                    format!("{{\"header\"\n: \"prefix Bearer [REDACTED]\", \"msg\": \"{spaced}\"}}"),
+                ),
+                (
+                    format!(
+                        "{{\"header\"\n: \"prefix token:abcdefghiapiKeY=\", \"msg\": \"{spaced}\"}}"
+                    ),
+                    format!("{{\"header\"\n: \"prefix token:[REDACTED]\", \"msg\": \"{spaced}\"}}"),
+                ),
+                (
+                    format!("{{\"items\"\n: [\n  \"prefix Bearer abcdefghiapiKeY=\", {digits}]}}"),
+                    format!("{{\"items\"\n: [\n  \"prefix Bearer [REDACTED]\", {digits}]}}"),
+                ),
+                (
+                    format!("{{\"items\"\n: [\n  \"prefix token:abcdefghiapiKeY=\", {digits}]}}"),
+                    format!("{{\"items\"\n: [\n  \"prefix token:[REDACTED]\", {digits}]}}"),
+                ),
+                (
+                    format!(
+                        "{{\"ok\"\n: true,\n  \"prefix token:abcdefghiapiKeY=\": \"{spaced}\"}}"
+                    ),
+                    format!("{{\"ok\"\n: true,\n  \"prefix token:[REDACTED]\": \"{spaced}\"}}"),
+                ),
+                (
+                    format!(
+                        "{{\"header\":\"prefix Bearer abcdefghiapiKeY=\", \"msg\": \"{spaced}\"}}"
+                    ),
+                    format!("{{\"header\":\"prefix Bearer [REDACTED]\", \"msg\": \"{spaced}\"}}"),
+                ),
+                (
+                    format!("\"[\"Bearer abcdefghiapiKeY=\", \"{ident}\"]\"")
+                        .replace("[\"Bearer", "[\\\"Bearer")
+                        .replace("KeY=\", \"", "KeY=\\\", \\\"")
+                        .replace("\"]\"", "\\\"]\""),
+                    format!("\"[\"Bearer [REDACTED]\", \"{ident}\"]\"")
+                        .replace("[\"Bearer", "[\\\"Bearer")
+                        .replace("]\", \"", "]\\\", \\\"")
+                        .replace("\"]\"", "\\\"]\""),
+                ),
+            ] {
+                let scrubbed = scrub_secrets(&input);
+                assert!(
+                    !scrubbed.contains("abcdefghiapiKeY"),
+                    "window-boundary len={len} leaked credential for `{input}` -> `{scrubbed}`"
+                );
+                assert_eq!(
+                    scrubbed, expected,
+                    "window-boundary len={len} corrupted JSON structure for `{input}`"
+                );
+                assert_eq!(scrub_secrets(&scrubbed), scrubbed);
+            }
+        }
     }
 
     #[test]

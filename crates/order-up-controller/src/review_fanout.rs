@@ -398,6 +398,8 @@ pub struct SpecialistOutcome {
     pub lens: ReviewLens,
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_agent_id: Option<String>,
     pub verdict: String,
     pub summary: String,
     pub findings: Vec<ReviewFinding>,
@@ -565,6 +567,7 @@ mod tests {
             assumptions: Vec::new(),
             browser_criteria: None,
             review_checks: None,
+            dispute_resolutions: None,
             efficiency: None,
         }
     }
@@ -645,6 +648,7 @@ mod tests {
                 lens: ReviewLens::Security,
                 provider: "claude".to_owned(),
                 model: "sonnet".to_owned(),
+                bound_agent_id: None,
                 verdict: "changes".to_owned(),
                 summary: "Found auth bypass".to_owned(),
                 findings: vec![
@@ -672,6 +676,7 @@ mod tests {
                 lens: ReviewLens::Migrations,
                 provider: "claude".to_owned(),
                 model: "sonnet".to_owned(),
+                bound_agent_id: None,
                 verdict: "pass".to_owned(),
                 summary: "Clean".to_owned(),
                 findings: Vec::new(),
@@ -701,6 +706,7 @@ mod tests {
             lens: ReviewLens::Concurrency,
             provider: "claude".to_owned(),
             model: "sonnet".to_owned(),
+            bound_agent_id: None,
             verdict: "changes".to_owned(),
             summary: "Lock held across await".to_owned(),
             findings: vec![finding(

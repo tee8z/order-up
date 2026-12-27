@@ -1543,27 +1543,805 @@ pub(crate) fn parse_coder_messages<'a>(
 /// Inspect a Buzz thread for a structured review verdict authored strictly by
 /// `expected_pubkey`.
 pub fn parse_review_reply(events: &[BuzzEvent], expected_pubkey: &str) -> Option<Value> {
-    parse_review_messages(
+    parse_review_reply_for_role(events, expected_pubkey, "review")
+}
+
+/// Inspect a Buzz thread for a role-appropriate structured review or tie-breaker
+/// payload authored strictly by `expected_pubkey`.
+pub fn parse_review_reply_for_role(
+    events: &[BuzzEvent],
+    expected_pubkey: &str,
+    role: &str,
+) -> Option<Value> {
+    parse_review_messages_for_role(
         events
             .iter()
             .rev()
             .filter(|ev| ev.pubkey == expected_pubkey)
             .map(|ev| ev.content.as_str()),
+        role,
     )
 }
 
-pub(crate) fn parse_review_messages<'a>(
-    messages_rev: impl Iterator<Item = &'a str>,
-) -> Option<Value> {
-    for content in messages_rev {
-        let Some(val) = extract_fenced_json(content, REVIEW_RESULT_FENCE) else {
-            continue;
+/// Validated role-shaped remote review or tie-breaker JSON object extracted
+/// from a remote Buzz message, Paseo timeline, or CLI envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractedRemoteReview {
+    payload: Value,
+}
+
+impl ExtractedRemoteReview {
+    /// Centralized role-specific shape parser shared by Buzz and remote Paseo.
+    pub(crate) fn parse_for_role(val: Value, role: &str) -> Option<Self> {
+        if !val.is_object() {
+            return None;
+        }
+        let valid = if role == "tie-breaker" {
+            val.get("resolutions").and_then(Value::as_array).is_some()
+                && val.get("summary").and_then(Value::as_str).is_some()
+                && val.get("verdict").is_none()
+        } else {
+            val.get("verdict").and_then(Value::as_str).is_some()
         };
-        if val.get("verdict").and_then(Value::as_str).is_some() {
-            return Some(val);
+        valid.then_some(Self { payload: val })
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        self.payload
+    }
+}
+
+/// Outcome of role-aware structured review extraction from remote messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteReviewExtraction {
+    /// Extracted a valid role-matching structured object.
+    Found(ExtractedRemoteReview),
+    /// No structured block for this role appeared in the inspected message(s).
+    Missing,
+    /// An authoritative message contained a malformed or schema-mismatched
+    /// latest structured block; callers must fail closed without falling back.
+    Malformed,
+}
+
+/// Strict JSON value deserializer that rejects duplicate object keys at every
+/// nesting depth before `serde_json::Value` can silently collapse them.
+struct StrictJsonValue(Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                let num = serde_json::Number::from_f64(v)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))?;
+                Ok(StrictJsonValue(Value::Number(num)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictJsonValue>()? {
+                    out.push(elem.0);
+                }
+                Ok(StrictJsonValue(Value::Array(out)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key `{key}`"
+                        )));
+                    }
+                    let val = map.next_value::<StrictJsonValue>()?;
+                    out.insert(key, val.0);
+                }
+                Ok(StrictJsonValue(Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+pub fn parse_strict_json_value(raw: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str::<StrictJsonValue>(raw).map(|s| s.0)
+}
+
+pub(crate) fn parse_strict_json_slice(raw: &[u8]) -> Result<Value, serde_json::Error> {
+    serde_json::from_slice::<StrictJsonValue>(raw).map(|s| s.0)
+}
+
+/// Strip leading whitespace, Markdown decoration (`>`, `#`, `*`, `_`, `-`, `+`,
+/// `` ` ``, punctuation), and ordered-list markers (`1.`, `2)`, `10.`) in a
+/// loop so labels like `1. **Correction:**` or `> - _Correction:_` normalize
+/// cleanly.
+fn strip_markdown_prefix(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ';' | ',' | '-' | '—' | '+' | '*' | '_' | '>' | '#' | '`' | ')'
+                )
+        });
+        let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let next = if digit_len > 0 {
+            let after_digits = &trimmed[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix('.')
+                .or_else(|| after_digits.strip_prefix(')'))
+            {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    rest
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        if next.len() == s.len() {
+            return next;
+        }
+        s = next;
+    }
+}
+
+fn is_correction_label(raw: &str) -> bool {
+    let trimmed = strip_markdown_prefix(raw)
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_'));
+    let Some(before_colon) = trimmed.strip_suffix(':') else {
+        return false;
+    };
+    let label = before_colon
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`'))
+        .to_ascii_lowercase();
+    matches!(
+        label.as_str(),
+        "correction"
+            | "update"
+            | "updated"
+            | "revised"
+            | "revision"
+            | "verdict"
+            | "final"
+            | "final verdict"
+            | "result"
+            | "ruling"
+    )
+}
+
+fn matches_literal_or_truncated_prefix(s: &str, lit: &str) -> bool {
+    if s.starts_with(lit) {
+        return true;
+    }
+    let token = s
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | ']' | ','))
+        .next()
+        .unwrap_or("");
+    let rest = s[token.len()..].trim_start();
+    let at_candidate_end = rest.is_empty() || rest.starts_with(['`', ']', ',']);
+    !token.is_empty() && at_candidate_end && lit.starts_with(token)
+}
+
+/// Incremental O(n) line/segment tracker for `extract_latest_inline_json` so
+/// untrusted single-line replies with many rejected brackets/braces (such as
+/// `"x[foo]".repeat(50_000)`) never rescan the growing prefix quadratically.
+struct InlineScanCursor {
+    scanned_to: usize,
+    line_start: usize,
+    /// True while every byte in `line_start..scanned_to` can still be consumed by
+    /// `strip_markdown_prefix` (once non-prefix content appears on a line, the rest
+    /// of that line can never be at-line-start-after-markdown).
+    line_still_md_only: bool,
+    /// True when the most recent non-blank (after Markdown stripping) line before
+    /// `line_start` since `prefix_start` satisfied `is_correction_label`.
+    prev_non_empty_line_is_correction: bool,
+    /// True once any non-whitespace char has appeared since `last_value_end`.
+    seen_non_ws_since_value: bool,
+    /// Byte index of the first non-whitespace character on the current segment,
+    /// paired with `last_segment_core_byte` so `is_correction_label` inspects at
+    /// most a small fixed window (<= 64 bytes) and stays O(1) per candidate even
+    /// on inputs like `"x: [foo] ".repeat(50_000)`.
+    first_segment_non_ws_byte: Option<usize>,
+    /// Byte index of the last character on the current segment that is NOT
+    /// whitespace or Markdown emphasis/code (`*`, `_`, `` ` ``), so we can test
+    /// whether the current segment ends with `:` in O(1) without scanning backwards.
+    last_segment_core_byte: Option<usize>,
+}
+
+impl InlineScanCursor {
+    fn new(starts_after_value: bool) -> Self {
+        Self {
+            scanned_to: 0,
+            line_start: 0,
+            line_still_md_only: true,
+            prev_non_empty_line_is_correction: false,
+            seen_non_ws_since_value: !starts_after_value,
+            first_segment_non_ws_byte: None,
+            last_segment_core_byte: None,
         }
     }
-    None
+
+    fn reset_after_value(&mut self, text: &str, value_start: usize, value_end: usize) {
+        if let Some(rel_nl) = text[value_start..value_end].rfind('\n') {
+            self.line_start = value_start + rel_nl + 1;
+        }
+        self.scanned_to = value_end;
+        self.prev_non_empty_line_is_correction = false;
+        self.seen_non_ws_since_value = false;
+        self.first_segment_non_ws_byte = None;
+        self.last_segment_core_byte = None;
+        // A consumed value on the current line means this line is no longer Markdown-only.
+        self.line_still_md_only = false;
+    }
+
+    fn advance_to(&mut self, text: &str, target: usize, prefix_start: usize) {
+        if target <= self.scanned_to {
+            return;
+        }
+        let slice = &text[self.scanned_to..target];
+        for (rel, ch) in slice.char_indices() {
+            let abs = self.scanned_to + rel;
+            if ch == '\n' {
+                let seg_start = self.line_start.max(prefix_start);
+                if seg_start <= abs {
+                    let seg = &text[seg_start..abs];
+                    if !strip_markdown_prefix(seg).is_empty() {
+                        self.prev_non_empty_line_is_correction = is_correction_label(seg);
+                    }
+                }
+                self.line_start = abs + 1;
+                self.line_still_md_only = true;
+                self.first_segment_non_ws_byte = None;
+                self.last_segment_core_byte = None;
+                continue;
+            }
+            if !ch.is_whitespace() {
+                self.seen_non_ws_since_value = true;
+                if self.first_segment_non_ws_byte.is_none() {
+                    self.first_segment_non_ws_byte = Some(abs);
+                }
+                if !matches!(ch, '`' | '*' | '_') {
+                    self.last_segment_core_byte = Some(abs);
+                }
+                if self.line_still_md_only
+                    && !ch.is_ascii_digit()
+                    && !matches!(
+                        ch,
+                        '.' | ';' | ',' | '-' | '—' | '+' | '*' | '_' | '>' | '#' | '`' | ')'
+                    )
+                {
+                    self.line_still_md_only = false;
+                }
+            }
+        }
+        self.scanned_to = target;
+    }
+}
+
+fn is_json_candidate_at(
+    text: &str,
+    pos: usize,
+    last_value_end: Option<usize>,
+    cursor: &InlineScanCursor,
+) -> bool {
+    const MAX_CORRECTION_LABEL_BYTES: usize = 64;
+    let at_line_start_after_markdown = cursor.line_still_md_only
+        && strip_markdown_prefix(&text[cursor.line_start..pos]).is_empty();
+    let immediately_after_value = last_value_end.is_some() && !cursor.seen_non_ws_since_value;
+    let inline_correction_label = cursor
+        .last_segment_core_byte
+        .filter(|&idx| text.as_bytes().get(idx) == Some(&b':'))
+        .and_then(|colon_idx| {
+            let start = cursor.first_segment_non_ws_byte?;
+            let end = colon_idx + 1;
+            (start < end && end - start <= MAX_CORRECTION_LABEL_BYTES)
+                .then(|| is_correction_label(&text[start..end]))
+        })
+        .unwrap_or(false);
+    let after_correction_prefix = inline_correction_label
+        || (at_line_start_after_markdown && cursor.prev_non_empty_line_is_correction);
+    let preceded_by_boundary = at_line_start_after_markdown
+        || immediately_after_value
+        || after_correction_prefix
+        || text[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace() || c == ':' || c == '`');
+    if !preceded_by_boundary {
+        return false;
+    }
+    let slice = &text[pos..];
+    if let Some(rest) = slice.strip_prefix('{') {
+        let next = rest.trim_start();
+        return at_line_start_after_markdown
+            || immediately_after_value
+            || after_correction_prefix
+            || next.is_empty()
+            || next.starts_with(['"', '}', '`']);
+    }
+    if let Some(rest) = slice.strip_prefix('[') {
+        let next = rest.trim_start();
+        return immediately_after_value
+            || after_correction_prefix
+            || next.is_empty()
+            || next.starts_with(['"', '{', '[', ']', '-', '`'])
+            || next.chars().next().is_some_and(|c| c.is_ascii_digit())
+            || matches_literal_or_truncated_prefix(next, "true")
+            || matches_literal_or_truncated_prefix(next, "false")
+            || matches_literal_or_truncated_prefix(next, "null");
+    }
+    false
+}
+
+fn is_json_number_or_truncated_prefix(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if bytes[i] == b'-' {
+        i += 1;
+        if i == bytes.len() {
+            return true;
+        }
+    }
+    if !bytes[i].is_ascii_digit() {
+        return false;
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+    } else {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    if bytes[i] == b'.' {
+        i += 1;
+        if i == bytes.len() {
+            return true;
+        }
+        if !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return true;
+        }
+    }
+    if matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i == bytes.len() {
+            return true;
+        }
+        if matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+            if i == bytes.len() {
+                return true;
+            }
+        }
+        if !bytes[i].is_ascii_digit() {
+            return false;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    i == bytes.len()
+}
+
+fn is_exact_json_scalar_or_truncated(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('"') {
+        return true;
+    }
+    if "null".starts_with(trimmed) || "true".starts_with(trimmed) || "false".starts_with(trimmed) {
+        return true;
+    }
+    is_json_number_or_truncated_prefix(trimmed)
+}
+
+fn is_json_scalar_candidate(raw: &str) -> bool {
+    let lead = raw.trim();
+    if lead.is_empty() {
+        return false;
+    }
+    // Explicitly delimited inline scalar (e.g. `` `0` — withdrawing ``,
+    // `` `1e` — oops ``, or `**false** — note`) is always recognized regardless
+    // of trailing explanatory prose.
+    for delim in ["**", "__", "`", "*", "_"] {
+        if let Some(after_open) = lead.strip_prefix(delim) {
+            if let Some(close_idx) = after_open.find(delim) {
+                let inner = &after_open[..close_idx];
+                if is_exact_json_scalar_or_truncated(inner) {
+                    return true;
+                }
+            }
+        }
+    }
+    let trimmed = lead.trim_matches(|c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('"') {
+        return true;
+    }
+    // Complete JSON literals (`null`, `true`, `false`) followed by end-of-line or
+    // any non-alphanumeric boundary (e.g. `Correction: false—withdrawn`,
+    // `Correction: null: retracting`, `Correction: true!`), while ignoring
+    // ordinary words that merely share a prefix (`nullable`, `truly`).
+    for lit in ["null", "true", "false"] {
+        if let Some(after_lit) = trimmed.strip_prefix(lit) {
+            if after_lit.is_empty() || after_lit.starts_with(|c: char| !c.is_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    let token = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_' | ',' | ';'))
+        .next()
+        .unwrap_or("");
+    if token.is_empty() {
+        return false;
+    }
+    let rest = trimmed[token.len()..]
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_'));
+    if rest.is_empty()
+        && ("null".starts_with(token) || "true".starts_with(token) || "false".starts_with(token))
+    {
+        return true;
+    }
+    if rest.is_empty() && is_json_number_or_truncated_prefix(token) {
+        return true;
+    }
+    // Scan a leading complete RFC 8259 JSON number before checking for end-of-line
+    // or any non-alphanumeric punctuation boundary (e.g. `Correction: 0. Withdrawn`,
+    // `Correction: 42! Retracting`, `Correction: 0—withdrawn`, `Correction: 42: retracting`,
+    // or `Correction: -1, oops`), while leaving ordinary prose like
+    // `Correction: 2 files updated` alone.
+    if let Some(num_len) = json_number_prefix_len(trimmed) {
+        let raw_after_num = &trimmed[num_len..];
+        let trimmed_after_num =
+            raw_after_num.trim_matches(|c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_'));
+        if raw_after_num.is_empty()
+            || trimmed_after_num.is_empty()
+            || raw_after_num.starts_with(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+            || trimmed_after_num.starts_with(|c: char| !c.is_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_number_prefix_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if bytes[i] == b'-' {
+        i += 1;
+        if i == bytes.len() {
+            return None;
+        }
+    }
+    if !bytes[i].is_ascii_digit() {
+        return None;
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+    } else {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        let after_dot = i + 1;
+        if after_dot < bytes.len() && bytes[after_dot].is_ascii_digit() {
+            i = after_dot;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut exp = i + 1;
+        if exp < bytes.len() && matches!(bytes[exp], b'+' | b'-') {
+            exp += 1;
+        }
+        if exp < bytes.len() && bytes[exp].is_ascii_digit() {
+            i = exp;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+    Some(i)
+}
+
+/// Detect a scalar JSON correction (e.g. `Correction: null`, `Correction: false`,
+/// `**Correction:**\n\`null\``, or `Update: "pass"`) in trailing text after the
+/// last parsed object/array so malformed scalar corrections fail closed instead
+/// of falling back to an earlier verdict.
+fn has_trailing_correction_scalar(remainder: &str) -> bool {
+    let lines: Vec<&str> = remainder.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(colon) = line.find(':') {
+            let label_part = &line[..=colon];
+            if is_correction_label(label_part) {
+                let after = line[colon + 1..]
+                    .trim_start_matches(['*', '_'])
+                    .trim_start();
+                if !after.is_empty() {
+                    if is_json_scalar_candidate(after) {
+                        return true;
+                    }
+                } else {
+                    for raw_next in &lines[i + 1..] {
+                        let trimmed_raw = raw_next.trim();
+                        if trimmed_raw.is_empty() {
+                            continue;
+                        }
+                        if is_json_scalar_candidate(trimmed_raw) {
+                            return true;
+                        }
+                        let without_bq =
+                            trimmed_raw.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
+                        if without_bq.is_empty() {
+                            continue;
+                        }
+                        if is_json_scalar_candidate(without_bq) {
+                            return true;
+                        }
+                        let stripped = strip_markdown_prefix(raw_next);
+                        if !stripped.is_empty() && is_json_scalar_candidate(stripped) {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detect a standalone JSON scalar reply (such as `"changes"`, `null`, `false`,
+/// `true`, `0`, or backtick/blockquote-wrapped variants) in `remainder` so a
+/// newer scalar reply fails closed instead of being ignored as prose and
+/// recovering an earlier pass or `accept_coder` verdict.
+fn is_standalone_json_scalar(remainder: &str) -> bool {
+    let trimmed = remainder.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unquoted_bq = if trimmed.starts_with('>') {
+        remainder
+            .lines()
+            .map(|line| {
+                let mut s = line.trim();
+                while let Some(rest) = s.strip_prefix('>') {
+                    s = rest.trim_start();
+                }
+                s
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    };
+    let candidates = [
+        trimmed,
+        trimmed.trim_matches('`').trim(),
+        unquoted_bq.as_str(),
+        unquoted_bq.trim_matches('`').trim(),
+    ];
+    let matched = candidates.into_iter().any(|cand| {
+        let Some(&first) = cand.as_bytes().first() else {
+            return false;
+        };
+        if matches!(first, b'-' | b'0'..=b'9') && json_number_prefix_len(cand) == Some(cand.len()) {
+            return true;
+        }
+        matches!(first, b'"' | b'n' | b't' | b'f')
+            && matches!(
+                serde_json::from_str::<Value>(cand),
+                Ok(Value::Null | Value::Bool(_) | Value::String(_))
+            )
+    });
+    matched
+}
+
+/// Scan `tail` left-to-right for bare or inline structured JSON payloads (such as
+/// `Correction: {"verdict":"changes"}` or truncated `Correction: {"verdict":"changes"`),
+/// returning the latest parsed value or `Some(Err(()))` if a candidate fails to parse,
+/// contains duplicate object keys, or ends with a scalar JSON correction or standalone
+/// JSON scalar such as `Correction: null`, `"changes"`, or `null`.
+fn extract_latest_inline_json(tail: &str, starts_after_value: bool) -> Option<Result<Value, ()>> {
+    let mut latest: Option<Result<Value, ()>> = None;
+    let mut last_value_end: Option<usize> = starts_after_value.then_some(0);
+    let mut cursor = InlineScanCursor::new(starts_after_value);
+    let mut pos = 0usize;
+    while pos < tail.len() {
+        let Some(rel) = tail[pos..].find(['{', '[']) else {
+            break;
+        };
+        let candidate_pos = pos + rel;
+        let prefix_start = last_value_end
+            .filter(|&end| end <= candidate_pos)
+            .unwrap_or(0);
+        cursor.advance_to(tail, candidate_pos, prefix_start);
+        if !is_json_candidate_at(tail, candidate_pos, last_value_end, &cursor) {
+            pos = candidate_pos + 1;
+            continue;
+        }
+        let mut stream = serde_json::Deserializer::from_str(&tail[candidate_pos..])
+            .into_iter::<StrictJsonValue>();
+        match stream.next() {
+            Some(Ok(val)) => {
+                latest = Some(Ok(val.0));
+                let consumed = stream.byte_offset().max(1);
+                pos = candidate_pos + consumed;
+                last_value_end = Some(pos);
+                cursor.reset_after_value(tail, candidate_pos, pos);
+            }
+            Some(Err(_)) => {
+                return Some(Err(()));
+            }
+            None => break,
+        }
+    }
+    let remainder = &tail[last_value_end.unwrap_or(0)..];
+    if has_trailing_correction_scalar(remainder) || is_standalone_json_scalar(remainder) {
+        return Some(Err(()));
+    }
+    latest
+}
+
+/// Extract the **latest** structured JSON block matching `fence_tag` or `json`
+/// (or a trailing/inline bare JSON-shaped payload) from a single message. Returns:
+/// - `Some(Ok(val))` when the latest structured block parses cleanly without duplicate keys,
+/// - `Some(Err(()))` when the latest fenced block is unclosed/invalid JSON or has duplicate
+///   keys, OR when a bare/inline JSON-shaped reply fails to parse or has duplicate keys,
+/// - `None` when the message is ordinary prose with no matching fence or JSON payload.
+pub(crate) fn extract_latest_fenced_block(
+    content: &str,
+    fence_tag: &str,
+) -> Option<Result<Value, ()>> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    let mut latest: Option<Result<Value, ()>> = None;
+    let mut last_fence_end: usize = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let tag = rest.trim();
+            if tag == fence_tag || tag == "json" {
+                let mut body = String::new();
+                i += 1;
+                let mut closed = false;
+                while i < lines.len() {
+                    if lines[i].trim() == "```" {
+                        closed = true;
+                        break;
+                    }
+                    body.push_str(lines[i]);
+                    body.push('\n');
+                    i += 1;
+                }
+                latest = Some(if closed {
+                    parse_strict_json_value(body.trim()).map_err(|_| ())
+                } else {
+                    Err(())
+                });
+                last_fence_end = (i + 1).min(lines.len());
+            }
+        }
+        i += 1;
+    }
+    // Check for any newer trailing or inline bare JSON payload after the last fence
+    // (or anywhere in a message with no fence, e.g. `Correction: {"verdict":"changes"}`),
+    // so an earlier fenced pass/accept cannot mask a valid or malformed correction.
+    let search_start = if latest.is_some() { last_fence_end } else { 0 };
+    let tail = lines[search_start..].join("\n");
+    if let Some(inline) = extract_latest_inline_json(&tail, latest.is_some()) {
+        return Some(inline);
+    }
+    latest
+}
+
+pub(crate) fn extract_review_messages_for_role<'a>(
+    messages_rev: impl Iterator<Item = &'a str>,
+    role: &str,
+) -> RemoteReviewExtraction {
+    for content in messages_rev {
+        match extract_latest_fenced_block(content, REVIEW_RESULT_FENCE) {
+            Some(Ok(val)) => {
+                // Fail closed on the latest structured block for BOTH tie-breaker
+                // and ordinary review roles: never skip a malformed latest correction
+                // (in the same message or a later message) to fall back to a stale
+                // earlier pass or accept_coder ruling.
+                return match ExtractedRemoteReview::parse_for_role(val, role) {
+                    Some(extracted) => RemoteReviewExtraction::Found(extracted),
+                    None => RemoteReviewExtraction::Malformed,
+                };
+            }
+            Some(Err(())) => return RemoteReviewExtraction::Malformed,
+            None => continue,
+        }
+    }
+    RemoteReviewExtraction::Missing
+}
+
+pub(crate) fn parse_review_messages_for_role<'a>(
+    messages_rev: impl Iterator<Item = &'a str>,
+    role: &str,
+) -> Option<Value> {
+    match extract_review_messages_for_role(messages_rev, role) {
+        RemoteReviewExtraction::Found(extracted) => Some(extracted.into_value()),
+        RemoteReviewExtraction::Missing | RemoteReviewExtraction::Malformed => None,
+    }
 }
 
 fn parse_wait_timeout(raw: &str) -> Duration {
@@ -2084,7 +2862,8 @@ impl Paseo for BuzzRelayClient {
         let events = self
             .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
             .await?;
-        let recovered = parse_review_reply(&events, &binding.agent_pubkey);
+        let recovered =
+            parse_review_reply_for_role(&events, &binding.agent_pubkey, &query.base_query.role);
         let status = if recovered.is_some() {
             "idle"
         } else {
@@ -2289,7 +3068,7 @@ impl Paseo for BuzzRelayClient {
             let events = self
                 .read_thread(&self.config.channel_id, &event_id, None)
                 .await?;
-            if let Some(verdict) = parse_review_reply(&events, &agent.pubkey) {
+            if let Some(verdict) = parse_review_reply_for_role(&events, &agent.pubkey, &req.role) {
                 return Ok(verdict);
             }
             if Instant::now() >= deadline {
@@ -2448,6 +3227,669 @@ mod tests {
         let verdict = parse_review_reply(&events, &reviewer_pk).expect("verdict");
         assert_eq!(verdict["verdict"], "pass");
         assert_eq!(verdict["test_integrity"]["notes"], "verified cleanly");
+    }
+
+    #[test]
+    fn parse_review_reply_for_role_handles_tie_breaker_and_rejects_spoofs() {
+        let tb_pk = "e".repeat(64);
+        let other_pk = "f".repeat(64);
+        let events = vec![
+            BuzzEvent {
+                id: "1".repeat(64),
+                pubkey: other_pk,
+                content: "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"spoof\"}],\"summary\":\"spoof\"}\n```".to_owned(),
+                created_at: 1,
+            },
+            BuzzEvent {
+                id: "2".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"wrong schema\"},\"within_task_scope\":true}\n```".to_owned(),
+                created_at: 2,
+            },
+            BuzzEvent {
+                id: "3".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: "Adjudicated.\n```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"Invariant holds.\"}],\"summary\":\"Overturned F1.\"}\n```".to_owned(),
+                created_at: 3,
+            },
+        ];
+        // Tie-breaker role accepts the valid tie-breaker payload from expected pubkey only.
+        let tb =
+            parse_review_reply_for_role(&events, &tb_pk, "tie-breaker").expect("tie-breaker reply");
+        assert_eq!(tb["summary"], "Overturned F1.");
+        let validated = crate::paseo::evaluate_tie_breaker_verdict(&tb, &["F1".to_owned()])
+            .expect("strict tie-breaker validation");
+        assert!(validated.verdict().resolutions()[0].is_accept_coder());
+
+        // Standard review role extracts the verdict payload when it is the latest block
+        // from the assigned reviewer, and fails closed when a newer non-verdict block follows.
+        let std =
+            parse_review_reply_for_role(&events[..2], &tb_pk, "review").expect("standard reply");
+        assert_eq!(std["verdict"], "pass");
+        assert!(
+            parse_review_reply_for_role(&events, &tb_pk, "review").is_none(),
+            "ordinary review must fail closed on a newer non-verdict block instead of falling back"
+        );
+
+        // Ordinary review: earlier valid `pass` followed by a truncated fence, JSON array,
+        // or same-message second malformed fence must fail closed instead of returning `pass`.
+        let mut std_then_truncated = vec![events[1].clone()];
+        std_then_truncated.push(BuzzEvent {
+            id: "8".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"verdict\":\"changes\"".to_owned(),
+            created_at: 8,
+        });
+        assert!(parse_review_reply(&std_then_truncated, &tb_pk).is_none());
+
+        let mut std_then_array = vec![events[1].clone()];
+        std_then_array.push(BuzzEvent {
+            id: "9".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n[\"pass\",[],{},true]\n```".to_owned(),
+            created_at: 9,
+        });
+        assert!(parse_review_reply(&std_then_array, &tb_pk).is_none());
+
+        let same_msg_std = vec![BuzzEvent {
+            id: "a".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[]}\n```\nCorrection:\n```order-up-review\n{\"findings\":[]}\n```".to_owned(),
+            created_at: 10,
+        }];
+        assert!(parse_review_reply(&same_msg_std, &tb_pk).is_none());
+
+        // Mixed fenced + trailing malformed bare JSON in the same message fails closed
+        // for BOTH ordinary review and tie-breaker roles.
+        let mixed_std = vec![BuzzEvent {
+            id: "b".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[]}\n```\n{\"verdict\":\"changes\"".to_owned(),
+            created_at: 11,
+        }];
+        assert!(
+            parse_review_reply(&mixed_std, &tb_pk).is_none(),
+            "trailing malformed bare JSON after fenced pass must fail closed"
+        );
+        let mixed_tb = vec![BuzzEvent {
+            id: "c".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"Accept\"}\n```\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\"".to_owned(),
+            created_at: 12,
+        }];
+        assert!(
+            parse_review_reply_for_role(&mixed_tb, &tb_pk, "tie-breaker").is_none(),
+            "trailing malformed bare JSON after fenced tie-breaker accept must fail closed"
+        );
+
+        // Separate newer message with prose prefix + bare JSON (valid AND truncated)
+        // supersedes earlier fenced pass/accept across both roles.
+        let mut separate_std_truncated = vec![events[1].clone()];
+        separate_std_truncated.push(BuzzEvent {
+            id: "d".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction:\n{\"verdict\":\"changes\"".to_owned(),
+            created_at: 13,
+        });
+        assert!(
+            parse_review_reply(&separate_std_truncated, &tb_pk).is_none(),
+            "separate prose-prefixed truncated JSON must not fall back to earlier pass"
+        );
+        let mut separate_std_valid = vec![events[1].clone()];
+        separate_std_valid.push(BuzzEvent {
+            id: "e".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction:\n{\"verdict\":\"changes\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"updated\"},\"within_task_scope\":true}".to_owned(),
+            created_at: 14,
+        });
+        assert_eq!(
+            parse_review_reply(&separate_std_valid, &tb_pk).unwrap()["verdict"],
+            "changes"
+        );
+        let mut separate_tb_truncated = vec![events[2].clone()];
+        separate_tb_truncated.push(BuzzEvent {
+            id: "f".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction:\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\"".to_owned(),
+            created_at: 15,
+        });
+        assert!(
+            parse_review_reply_for_role(&separate_tb_truncated, &tb_pk, "tie-breaker").is_none(),
+            "separate prose-prefixed truncated tie-breaker JSON must fail closed"
+        );
+        let mut separate_tb_valid = vec![events[2].clone()];
+        separate_tb_valid.push(BuzzEvent {
+            id: "0".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction:\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"Real bug.\"}],\"summary\":\"Upheld F1.\"}".to_owned(),
+            created_at: 16,
+        });
+        assert_eq!(
+            parse_review_reply_for_role(&separate_tb_valid, &tb_pk, "tie-breaker").unwrap()
+                ["resolutions"][0]["decision"],
+            "uphold_reviewer"
+        );
+
+        // Same-line inline structured corrections (valid AND malformed) for both roles.
+        let mut inline_std_valid = vec![events[1].clone()];
+        inline_std_valid.push(BuzzEvent {
+            id: "1".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: {\"verdict\":\"changes\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"inline\"},\"within_task_scope\":true}".to_owned(),
+            created_at: 17,
+        });
+        assert_eq!(
+            parse_review_reply(&inline_std_valid, &tb_pk).unwrap()["verdict"],
+            "changes"
+        );
+        let mut inline_std_malformed = vec![events[1].clone()];
+        inline_std_malformed.push(BuzzEvent {
+            id: "2".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: {\"verdict\":\"changes\"".to_owned(),
+            created_at: 18,
+        });
+        assert!(parse_review_reply(&inline_std_malformed, &tb_pk).is_none());
+        let mut inline_tb_valid = vec![events[2].clone()];
+        inline_tb_valid.push(BuzzEvent {
+            id: "3".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: {\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"Confirmed.\"}],\"summary\":\"Upheld.\"}".to_owned(),
+            created_at: 19,
+        });
+        assert_eq!(
+            parse_review_reply_for_role(&inline_tb_valid, &tb_pk, "tie-breaker").unwrap()
+                ["resolutions"][0]["decision"],
+            "uphold_reviewer"
+        );
+        let mut inline_tb_malformed = vec![events[2].clone()];
+        inline_tb_malformed.push(BuzzEvent {
+            id: "4".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: {\"resolutions\":[{\"finding_id\":\"F1\"".to_owned(),
+            created_at: 20,
+        });
+        assert!(parse_review_reply_for_role(&inline_tb_malformed, &tb_pk, "tie-breaker").is_none());
+
+        // Markdown inline-code backtick-wrapped corrections (valid AND truncated) for both roles.
+        let mut backtick_std_valid = vec![events[1].clone()];
+        backtick_std_valid.push(BuzzEvent {
+            id: "5".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: `{\"verdict\":\"changes\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"bt\"},\"within_task_scope\":true}`".to_owned(),
+            created_at: 21,
+        });
+        assert_eq!(
+            parse_review_reply(&backtick_std_valid, &tb_pk).unwrap()["verdict"],
+            "changes"
+        );
+        let mut backtick_std_truncated = vec![events[1].clone()];
+        backtick_std_truncated.push(BuzzEvent {
+            id: "6".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: `{\"verdict\":\"changes\"`".to_owned(),
+            created_at: 22,
+        });
+        assert!(parse_review_reply(&backtick_std_truncated, &tb_pk).is_none());
+        let mut backtick_tb_truncated = vec![events[2].clone()];
+        backtick_tb_truncated.push(BuzzEvent {
+            id: "7".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: `{\"resolutions\":[{\"finding_id\":\"F1\"`".to_owned(),
+            created_at: 23,
+        });
+        assert!(
+            parse_review_reply_for_role(&backtick_tb_truncated, &tb_pk, "tie-breaker").is_none()
+        );
+        // Truncated inline-code correction ending immediately after opening brace/bracket,
+        // plus inline array corrections starting with numbers/booleans/null/minus, must
+        // fail closed for both roles.
+        for bad_inline in [
+            "Correction: `{`",
+            "Correction: `[`",
+            "Correction: [1]",
+            "Correction: [true",
+            "Correction: [tru",
+            "Correction: [fals",
+            "Correction: [nul",
+            "Correction: `[tru`",
+            "Correction: [null]",
+            "Correction: [-1]",
+        ] {
+            let mut std_brace = vec![events[1].clone()];
+            std_brace.push(BuzzEvent {
+                id: "8".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: bad_inline.to_owned(),
+                created_at: 24,
+            });
+            assert!(
+                parse_review_reply(&std_brace, &tb_pk).is_none(),
+                "truncated `{bad_inline}` must fail closed for review"
+            );
+            let mut tb_brace = vec![events[2].clone()];
+            tb_brace.push(BuzzEvent {
+                id: "9".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: bad_inline.to_owned(),
+                created_at: 25,
+            });
+            assert!(
+                parse_review_reply_for_role(&tb_brace, &tb_pk, "tie-breaker").is_none(),
+                "truncated `{bad_inline}` must fail closed for tie-breaker"
+            );
+        }
+
+        // Duplicate JSON keys in either fenced or inline replies (e.g. conflicting
+        // `decision` or `verdict` discriminants) must be rejected as Malformed.
+        let dup_tb_fenced = vec![BuzzEvent {
+            id: "a".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}\n```".to_owned(),
+            created_at: 26,
+        }];
+        assert!(parse_review_reply_for_role(&dup_tb_fenced, &tb_pk, "tie-breaker").is_none());
+        let dup_tb_inline = vec![BuzzEvent {
+            id: "b".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction: {\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}".to_owned(),
+            created_at: 27,
+        }];
+        assert!(parse_review_reply_for_role(&dup_tb_inline, &tb_pk, "tie-breaker").is_none());
+        let dup_std_fenced = vec![BuzzEvent {
+            id: "c".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"verdict\":\"changes\",\"verdict\":\"pass\",\"findings\":[]}\n```".to_owned(),
+            created_at: 28,
+        }];
+        assert!(parse_review_reply(&dup_std_fenced, &tb_pk).is_none());
+
+        // Adjacent JSON corrections immediately following a consumed JSON object (`}[tru`,
+        // `}{"verdict":"changes"...}`, `}{"resolutions":[...`) must supersede or fail closed.
+        let adj_std_trunc = vec![BuzzEvent {
+            id: "d".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "{\"verdict\":\"pass\",\"findings\":[]}[tru".to_owned(),
+            created_at: 29,
+        }];
+        assert!(parse_review_reply(&adj_std_trunc, &tb_pk).is_none());
+        let adj_std_closed_bad = vec![BuzzEvent {
+            id: "1".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "{\"verdict\":\"pass\",\"findings\":[]}[tru]".to_owned(),
+            created_at: 33,
+        }];
+        assert!(parse_review_reply(&adj_std_closed_bad, &tb_pk).is_none());
+        let adj_std_obj = vec![BuzzEvent {
+            id: "e".repeat(64),
+            pubkey: tb_pk.clone(),
+            content:
+                "{\"verdict\":\"pass\",\"findings\":[]}{\"verdict\":\"changes\",\"findings\":[]}"
+                    .to_owned(),
+            created_at: 30,
+        }];
+        assert_eq!(
+            parse_review_reply(&adj_std_obj, &tb_pk).unwrap()["verdict"],
+            "changes"
+        );
+        let adj_tb_trunc = vec![BuzzEvent {
+            id: "f".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}[tru".to_owned(),
+            created_at: 31,
+        }];
+        assert!(parse_review_reply_for_role(&adj_tb_trunc, &tb_pk, "tie-breaker").is_none());
+        let adj_tb_closed_bad = vec![BuzzEvent {
+            id: "2".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}[tru]".to_owned(),
+            created_at: 34,
+        }];
+        assert!(parse_review_reply_for_role(&adj_tb_closed_bad, &tb_pk, "tie-breaker").is_none());
+
+        // Same-line inline verdict followed by ` Correction: [invalid]` (or `. Correction: [invalid]`)
+        // must also fail closed for both standard review and tie-breaker roles.
+        for suffix in [
+            " Correction: [invalid]",
+            ". Correction: [invalid]",
+            " Correction: `[invalid]`",
+            " Correction:\n[invalid]",
+            " Correction:\n`[invalid]`",
+            ". Correction:\n\n[invalid]",
+        ] {
+            let same_line_std = vec![BuzzEvent {
+                id: "9".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: format!("{{\"verdict\":\"pass\",\"findings\":[]}}{suffix}"),
+                created_at: 34,
+            }];
+            assert!(
+                parse_review_reply(&same_line_std, &tb_pk).is_none(),
+                "expected same-line inline `{suffix}` to fail closed"
+            );
+            let same_line_tb = vec![BuzzEvent {
+                id: "a".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: format!(
+                    "{{\"resolutions\":[{{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}}],\"summary\":\"s\"}}{suffix}"
+                ),
+                created_at: 34,
+            }];
+            assert!(
+                parse_review_reply_for_role(&same_line_tb, &tb_pk, "tie-breaker").is_none(),
+                "expected same-line tie-breaker `{suffix}` to fail closed"
+            );
+        }
+
+        // Standalone `[tru]`, `Correction: [tru]` in a newer message, and post-fence
+        // `[tru]` / `[bad]` in the same message must all fail closed for both roles.
+        let earlier_std_pass = BuzzEvent {
+            id: "3".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[]}\n```".to_owned(),
+            created_at: 35,
+        };
+        let earlier_tb_accept = BuzzEvent {
+            id: "4".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}\n```".to_owned(),
+            created_at: 35,
+        };
+        for bad_sep in [
+            "[tru]",
+            "Correction: [tru]",
+            "Correction: [fals]",
+            "[nul]",
+            "Correction: [invalid]",
+            "Correction: `[invalid]`",
+            "Correction:\n[invalid]",
+            "Correction:\n`[invalid]`",
+            "**Correction:**\n`[invalid]`",
+            "**Correction**: `[invalid]`",
+            "1. **Correction:**\n`[invalid]`",
+            "2) *Correction:* [invalid]",
+            "> 1. **Correction:**\n> `[invalid]`",
+            "> **Correction:**\n>\n> `[invalid]`",
+            "> _Correction:_ [invalid]",
+            "Update: [invalid]",
+            ">{\"verdict\":\"changes\"",
+            ">{\"resolutions\":[{\"finding_id\":\"F1\"",
+            "1. {\"verdict\":\"changes\"",
+            ">[tru]",
+            "Correction: null",
+            "Correction: false",
+            "Correction: true",
+            "Correction: 0",
+            "Correction: \"changes\"",
+            "Correction: `null`",
+            "**Correction:**\n`false`",
+            "1. **Correction:**\n> `null`",
+            "Correction: nul",
+            "Correction: fals",
+            "Correction: f",
+            "Correction: n",
+            "Correction: t",
+            "Correction: -",
+            "Correction: 1.",
+            "Correction: 1e",
+            "Correction: 1e+",
+            "Correction: \"",
+            "Correction:\n-",
+            "Correction:\n1.",
+            "> Correction:\n>\n> -",
+            "> Correction:\n> 1.",
+            "Correction: `0` — withdrawing my previous verdict",
+            "Correction: 0 — withdrawing my previous verdict",
+            "Correction: 0—withdrawn",
+            "Correction: 0_withdrawn",
+            "Correction: 0*withdrawn",
+            "Correction: 0. Withdrawn",
+            "Correction: 42! Retracting my verdict",
+            "Correction: 42: retracting the previous verdict",
+            "Correction: -1, retracting earlier ruling",
+            "Correction: false—withdrawn",
+            "Correction: null: retracting",
+            "Correction: true. Withdrawn",
+            "**Correction:** `42` (retracting earlier pass)",
+            "\"changes\"",
+            "null",
+            "false",
+            "true",
+            "0",
+            "42",
+            "-1.5",
+            "1e400",
+            "-1e400",
+            "`\"changes\"`",
+            "`null`",
+            "`1e400`",
+            "> \"changes\"",
+            "> null",
+            "> null\n>",
+            "> \"changes\"\n>",
+            "> `1e400`\n>",
+            ">\n> false",
+        ] {
+            let sep_std = vec![
+                earlier_std_pass.clone(),
+                BuzzEvent {
+                    id: "5".repeat(64),
+                    pubkey: tb_pk.clone(),
+                    content: bad_sep.to_owned(),
+                    created_at: 36,
+                },
+            ];
+            assert!(
+                parse_review_reply(&sep_std, &tb_pk).is_none(),
+                "expected separate-message malformed array `{bad_sep}` to fail closed"
+            );
+            let sep_tb = vec![
+                earlier_tb_accept.clone(),
+                BuzzEvent {
+                    id: "6".repeat(64),
+                    pubkey: tb_pk.clone(),
+                    content: bad_sep.to_owned(),
+                    created_at: 36,
+                },
+            ];
+            assert!(
+                parse_review_reply_for_role(&sep_tb, &tb_pk, "tie-breaker").is_none(),
+                "expected separate-message tie-breaker malformed array `{bad_sep}` to fail closed"
+            );
+        }
+        // Valid Markdown-prefixed JSON corrections (e.g. blockquoted `>{"verdict":"changes",...}`
+        // or ordered-list `1. {...}`) must supersede an earlier pass / accept_coder ruling.
+        for valid_std_corr in [
+            ">{\"verdict\":\"changes\",\"findings\":[]}",
+            "1. {\"verdict\":\"changes\",\"findings\":[]}",
+            "- {\"verdict\":\"changes\",\"findings\":[]}",
+        ] {
+            let events = vec![
+                earlier_std_pass.clone(),
+                BuzzEvent {
+                    id: "a".repeat(64),
+                    pubkey: tb_pk.clone(),
+                    content: valid_std_corr.to_owned(),
+                    created_at: 36,
+                },
+            ];
+            let parsed = parse_review_reply(&events, &tb_pk)
+                .unwrap_or_else(|| panic!("expected `{valid_std_corr}` to supersede earlier pass"));
+            assert_eq!(parsed["verdict"], "changes");
+        }
+        for valid_tb_corr in [
+            ">{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"confirmed\"}],\"summary\":\"upheld\"}",
+            "1. {\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"confirmed\"}],\"summary\":\"upheld\"}",
+        ] {
+            let events = vec![
+                earlier_tb_accept.clone(),
+                BuzzEvent {
+                    id: "b".repeat(64),
+                    pubkey: tb_pk.clone(),
+                    content: valid_tb_corr.to_owned(),
+                    created_at: 36,
+                },
+            ];
+            let parsed = parse_review_reply_for_role(&events, &tb_pk, "tie-breaker")
+                .unwrap_or_else(|| {
+                    panic!("expected `{valid_tb_corr}` to supersede earlier accept_coder")
+                });
+            assert_eq!(parsed["resolutions"][0]["decision"], "uphold_reviewer");
+        }
+        // Long single-line untrusted replies with tens of thousands of rejected
+        // bracket/brace candidates must stay strictly linear (no quadratic prefix rescan).
+        for long_prose in [
+            "x[foo]".repeat(50_000),
+            "[foo] ".repeat(50_000),
+            "x{foo} ".repeat(50_000),
+            "x: [foo] ".repeat(50_000),
+        ] {
+            let events = vec![
+                earlier_std_pass.clone(),
+                BuzzEvent {
+                    id: "c".repeat(64),
+                    pubkey: tb_pk.clone(),
+                    content: long_prose,
+                    created_at: 36,
+                },
+            ];
+            let parsed = parse_review_reply(&events, &tb_pk)
+                .expect("ordinary non-JSON long prose must remain Missing without stalling");
+            assert_eq!(parsed["verdict"], "pass");
+        }
+        for bad_post_fence in [
+            "[tru]",
+            "[invalid]",
+            "Correction: [tru]",
+            "Correction: [invalid]",
+            "Correction: `[invalid]`",
+            "Correction:\n[invalid]",
+            "Correction: null",
+            "Correction: false",
+            "\"changes\"",
+            "null",
+            "false",
+            "true",
+            "0",
+            "1e400",
+            "`\"changes\"`",
+            "`null`",
+            "> null\n>",
+            "> \"changes\"\n>",
+            "> `1e400`\n>",
+        ] {
+            let pf_std = vec![BuzzEvent {
+                id: "7".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: format!(
+                    "```order-up-review\n{{\"verdict\":\"pass\",\"findings\":[]}}\n```\n{bad_post_fence}"
+                ),
+                created_at: 37,
+            }];
+            assert!(
+                parse_review_reply(&pf_std, &tb_pk).is_none(),
+                "expected post-fence `{bad_post_fence}` to fail closed"
+            );
+            let pf_tb = vec![BuzzEvent {
+                id: "8".repeat(64),
+                pubkey: tb_pk.clone(),
+                content: format!(
+                    "```order-up-review\n{{\"resolutions\":[{{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}}],\"summary\":\"s\"}}\n```\n{bad_post_fence}"
+                ),
+                created_at: 37,
+            }];
+            assert!(
+                parse_review_reply_for_role(&pf_tb, &tb_pk, "tie-breaker").is_none(),
+                "expected post-fence tie-breaker `{bad_post_fence}` to fail closed"
+            );
+        }
+        let adj_tb_obj = vec![BuzzEvent {
+            id: "0".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"bug\"}],\"summary\":\"u\"}".to_owned(),
+            created_at: 32,
+        }];
+        assert_eq!(
+            parse_review_reply_for_role(&adj_tb_obj, &tb_pk, "tie-breaker").unwrap()["resolutions"]
+                [0]["decision"],
+            "uphold_reviewer"
+        );
+
+        // Spoofed pubkey is rejected for tie-breaker too.
+        assert!(parse_review_reply_for_role(&events[..1], &tb_pk, "tie-breaker").is_none());
+
+        // Malformed latest tie-breaker correction (missing summary OR broken JSON) must
+        // fail closed instead of falling back to an earlier stale `accept_coder` ruling.
+        let mut stale_then_missing_summary = vec![events[2].clone()];
+        stale_then_missing_summary.push(BuzzEvent {
+            id: "4".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction.\n```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"Wait, real bug.\"}]}\n```".to_owned(),
+            created_at: 4,
+        });
+        assert!(
+            parse_review_reply_for_role(&stale_then_missing_summary, &tb_pk, "tie-breaker")
+                .is_none(),
+            "malformed latest tie-breaker block must not fall back to earlier ruling"
+        );
+
+        let mut stale_then_broken_json = vec![events[2].clone()];
+        stale_then_broken_json.push(BuzzEvent {
+            id: "5".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Correction.\n```order-up-review\n{not valid json\n```".to_owned(),
+            created_at: 5,
+        });
+        assert!(
+            parse_review_reply_for_role(&stale_then_broken_json, &tb_pk, "tie-breaker").is_none(),
+            "unparseable latest tie-breaker fence must not fall back to earlier ruling"
+        );
+
+        // Same-message multiple fences: earlier valid `accept_coder` followed by a
+        // malformed correction in the SAME message must fail closed.
+        let same_message_correction = vec![BuzzEvent {
+            id: "6".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: "Initial thought:\n```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"Accept\"}\n```\nWait, actually:\n```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"Real bug\"}]}\n```".to_owned(),
+            created_at: 6,
+        }];
+        assert!(
+            parse_review_reply_for_role(&same_message_correction, &tb_pk, "tie-breaker").is_none(),
+            "same-message malformed later fence must not accept earlier stale ruling"
+        );
+        assert_eq!(
+            extract_review_messages_for_role(
+                std::iter::once(same_message_correction[0].content.as_str()),
+                "tie-breaker"
+            ),
+            RemoteReviewExtraction::Malformed
+        );
+
+        // Truncated bare JSON correction after an earlier valid `accept_coder` must fail
+        // closed as `Malformed` rather than falling back to the earlier ruling.
+        let mut stale_then_truncated_bare_json = vec![events[2].clone()];
+        stale_then_truncated_bare_json.push(BuzzEvent {
+            id: "7".repeat(64),
+            pubkey: tb_pk.clone(),
+            content: r#"{"resolutions":[{"finding_id":"F1","decision":"uphold_reviewer""#
+                .to_owned(),
+            created_at: 7,
+        });
+        assert!(
+            parse_review_reply_for_role(&stale_then_truncated_bare_json, &tb_pk, "tie-breaker")
+                .is_none(),
+            "truncated bare JSON tie-breaker correction must not fall back to earlier ruling"
+        );
+        assert_eq!(
+            extract_review_messages_for_role(
+                stale_then_truncated_bare_json
+                    .iter()
+                    .rev()
+                    .map(|ev| ev.content.as_str()),
+                "tie-breaker"
+            ),
+            RemoteReviewExtraction::Malformed
+        );
     }
 
     #[test]

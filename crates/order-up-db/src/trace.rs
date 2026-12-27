@@ -135,7 +135,14 @@ pub(crate) async fn read_trace_sql(
         attempt: grade.attempt,
         role: safe_name(
             &grade.role,
-            &["implement", "review", "second-review", "advisor", "recon"],
+            &[
+                "implement",
+                "review",
+                "second-review",
+                "tie-breaker",
+                "advisor",
+                "recon",
+            ],
         ),
         retries: grade.attempt - 1,
         timeline,
@@ -267,7 +274,7 @@ async fn read_sessions(
         "SELECT attempt, role, CASE WHEN duration_secs >= 0 THEN duration_secs END AS duration_secs,
                 tool_calls, tool_errors FROM session_usage
          WHERE run_id=? AND target_id=? AND attempt BETWEEN 1 AND ?
-           AND role IN ('implement','review','second-review','advisor','recon')
+           AND role IN ('implement','review','second-review','tie-breaker','advisor','recon')
          ORDER BY attempt DESC, created_at DESC, id DESC LIMIT ?")
         .bind(scope.run_id).bind(scope.target_id).bind(attempt).bind(SESSION_LIMIT as i64 + 1)
         .fetch_all(conn).await.map_err(db_error)

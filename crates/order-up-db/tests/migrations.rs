@@ -2016,3 +2016,426 @@ async fn migration_0028_scopes_controller_events_and_enforces_token_expiry_and_r
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn reserve_tie_breaker_session_is_atomic_and_rejects_uncertain_review_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tie-breaker-reserve.sqlite3");
+
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let mut conn = connect_rw(&db_path).await;
+    for (idx, run_id) in [
+        "run-race",
+        "run-null",
+        "run-arr",
+        "run-str",
+        "run-missing",
+        "run-used-in-round",
+        "run-used-middle-layer",
+        "run-invalid-prior",
+        "run-over-depth",
+        "run-carried-missing-prior-head",
+        "run-carried-missing-prior-attempt",
+        "run-carried-missing-prior-flag",
+        "run-carried-malformed-bool-string",
+        "run-carried-malformed-head-type",
+        "run-carried-malformed-attempt-type",
+        "run-carried-nested-malformed-marker",
+        "run-dup-carried-forward",
+        "run-dup-prior-review-detail",
+    ]
+    .iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated)
+             VALUES (?, ?, ?, 't', 'i', 'f', 'reviewing', 2, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+        )
+        .bind(*run_id)
+        .bind(900 + idx as i64)
+        .bind(format!("LAB-{}", 900 + idx))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let innermost_clean = "{\"role\":\"review\"}";
+    let middle_with_tb = serde_json::json!({
+        "role": "review",
+        "tie_breaker": { "status": "resolved" },
+        "prior_review_detail": innermost_clean,
+    })
+    .to_string();
+    let outer_carrying_middle_tb = serde_json::json!({
+        "role": "review",
+        "prior_review_detail": middle_with_tb,
+    })
+    .to_string();
+    let invalid_prior_detail = serde_json::json!({
+        "role": "review",
+        "prior_review_detail": 12345,
+    })
+    .to_string();
+    let mut over_depth_detail = "{\"role\":\"review\"}".to_owned();
+    for _ in 0..8 {
+        over_depth_detail = serde_json::json!({
+            "role": "review",
+            "prior_review_detail": over_depth_detail,
+        })
+        .to_string();
+    }
+    for (run_id, bad_detail) in [
+        ("run-null", Some("null")),
+        ("run-arr", Some("[]")),
+        ("run-str", Some("\"not-an-object\"")),
+        ("run-missing", None),
+        (
+            "run-used-in-round",
+            Some("{\"role\":\"review\",\"tie_breaker\":{\"status\":\"resolved\"}}"),
+        ),
+        (
+            "run-used-middle-layer",
+            Some(outer_carrying_middle_tb.as_str()),
+        ),
+        ("run-invalid-prior", Some(invalid_prior_detail.as_str())),
+        ("run-over-depth", Some(over_depth_detail.as_str())),
+        (
+            "run-carried-missing-prior-head",
+            Some("{\"role\":\"review\",\"carried_review_from_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"),
+        ),
+        (
+            "run-carried-missing-prior-attempt",
+            Some("{\"role\":\"review\",\"carried_review_from_attempt\":1}"),
+        ),
+        (
+            "run-carried-missing-prior-flag",
+            Some("{\"role\":\"review\",\"carried_forward\":true}"),
+        ),
+        (
+            "run-carried-malformed-bool-string",
+            Some("{\"role\":\"review\",\"carried_forward\":\"true\"}"),
+        ),
+        (
+            "run-carried-malformed-head-type",
+            Some("{\"role\":\"review\",\"carried_review_from_head\":123}"),
+        ),
+        (
+            "run-carried-malformed-attempt-type",
+            Some("{\"role\":\"review\",\"carried_review_from_attempt\":\"1\"}"),
+        ),
+        (
+            "run-carried-nested-malformed-marker",
+            Some("{\"role\":\"review\",\"prior_review_detail\":\"{\\\"role\\\":\\\"review\\\",\\\"carried_forward\\\":\\\"true\\\"}\"}"),
+        ),
+        (
+            "run-dup-carried-forward",
+            Some("{\"role\":\"review\",\"carried_forward\":\"true\",\"carried_forward\":false}"),
+        ),
+        (
+            "run-dup-prior-review-detail",
+            Some("{\"role\":\"review\",\"prior_review_detail\":\"{\\\"role\\\":\\\"review\\\",\\\"tie_breaker\\\":{\\\"status\\\":\\\"resolved\\\"}}\",\"prior_review_detail\":\"{\\\"role\\\":\\\"review\\\"}\"}"),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO rounds (run_id, attempt, round, kind, outcome, detail, started)
+             VALUES (?, 1, 1, 'review', 'changes', ?, '2026-12-27T00:00:00Z')",
+        )
+        .bind(run_id)
+        .bind(bad_detail)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    drop(conn);
+
+    let (wdb, handle) = order_up_db::OrderUpWriteDb::open(&db_path, 32, None)
+        .await
+        .unwrap();
+
+    let mk_req = |run_id: &str, session: &str| order_up_db::RecordWorkerSessionRequest {
+        run_id: run_id.to_owned(),
+        attempt: 2,
+        role: "tie-breaker".to_owned(),
+        session_uuid: session.to_owned(),
+        agent_id: None,
+        workspace_id: None,
+        provider: "gemini".to_owned(),
+        model: "gemini-2.5-pro".to_owned(),
+        status: "running".to_owned(),
+        outcome: None,
+    };
+
+    // Two concurrent reservations for the same run with different session UUIDs:
+    // exactly one reserves the budget and the competing caller observes BudgetExhausted.
+    let (r1, r2) = tokio::join!(
+        wdb.reserve_tie_breaker_session(mk_req("run-race", "sess-a")),
+        wdb.reserve_tie_breaker_session(mk_req("run-race", "sess-b")),
+    );
+    let results = [r1.unwrap(), r2.unwrap()];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == order_up_db::TieBreakerReservation::Reserved)
+            .count(),
+        1,
+        "exactly one competing caller may reserve: {results:?}"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == order_up_db::TieBreakerReservation::BudgetExhausted)
+            .count(),
+        1,
+        "competing caller must observe BudgetExhausted: {results:?}"
+    );
+    let sessions = wdb
+        .read_handle()
+        .run_worker_sessions("run-race")
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+
+    // Structurally invalid / missing / over-depth review round details fail closed as BudgetUncertain.
+    for run_id in [
+        "run-null",
+        "run-arr",
+        "run-str",
+        "run-missing",
+        "run-invalid-prior",
+        "run-over-depth",
+        "run-carried-missing-prior-head",
+        "run-carried-missing-prior-attempt",
+        "run-carried-missing-prior-flag",
+        "run-carried-malformed-bool-string",
+        "run-carried-malformed-head-type",
+        "run-carried-malformed-attempt-type",
+        "run-carried-nested-malformed-marker",
+        "run-dup-carried-forward",
+        "run-dup-prior-review-detail",
+    ] {
+        let res = wdb
+            .reserve_tie_breaker_session(mk_req(run_id, "sess-1"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, order_up_db::TieBreakerReservation::BudgetUncertain(_)),
+            "expected BudgetUncertain for {run_id}, got {res:?}"
+        );
+        assert!(wdb
+            .read_handle()
+            .run_worker_sessions(run_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    // Prior review round containing a tie_breaker object (at outermost OR any intermediate
+    // carried layer) exhausts budget without inserting a row.
+    for run_id in ["run-used-in-round", "run-used-middle-layer"] {
+        let used_res = wdb
+            .reserve_tie_breaker_session(mk_req(run_id, "sess-2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            used_res,
+            order_up_db::TieBreakerReservation::BudgetExhausted,
+            "expected BudgetExhausted for {run_id}"
+        );
+        assert!(wdb
+            .read_handle()
+            .run_worker_sessions(run_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    drop(wdb);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    shutdown.cancel();
+    handle.run(shutdown).await.unwrap();
+}
+
+#[tokio::test]
+async fn migration_0041_admits_tie_breaker_session_usage_and_trace_retrieval() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tie-breaker-usage.sqlite3");
+
+    execute(Command {
+        action: Action::Up,
+        path: db_path.clone(),
+        target: None,
+        create: true,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+
+    let (wdb, handle) = order_up_db::OrderUpWriteDb::open(&db_path, 16, None)
+        .await
+        .unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    for role in [
+        "implement",
+        "review",
+        "second-review",
+        "tie-breaker",
+        "advisor",
+        "recon",
+    ] {
+        wdb.record_session_usage(order_up_db::RecordSessionUsageRequest {
+            id: Some(format!("run-tb:1:{role}")),
+            target_id: "demo".to_owned(),
+            run_id: "run-tb".to_owned(),
+            attempt: 1,
+            role: role.to_owned(),
+            provider: "gemini".to_owned(),
+            model: "gemini-2.5-pro".to_owned(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 150,
+            cost_usd: 0.01,
+            duration_secs: Some(5),
+            tool_calls: 2,
+            tool_errors: 0,
+            repeated_file_reads: 0,
+            files_changed: 1,
+            insertions: 10,
+            deletions: 2,
+            efficiency_rating: None,
+            efficiency_suggestions: 0,
+            created_at: Some(order_up_core::format_utc_seconds(now)),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("role `{role}` must persist cleanly: {e}"));
+    }
+
+    let rows = wdb.run_session_usage("run-tb", 1).await.unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().any(|r| r.role == "tie-breaker"));
+
+    // Seed run, provenance, and scored quality grade so `read_trace` returns `session_usage` rows.
+    let mut conn = connect_rw(&db_path).await;
+    sqlx::query(
+        "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, target_id, created, updated)
+         VALUES ('run-tb', 1, 'LAB-1', 't', 'i', 'fp', 'ready', 1, 'demo', '2026-12-27T00:00:00Z', '2026-12-27T00:01:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO run_provenance (run_id, target_id, repository, forge_authority, created_at)
+         VALUES ('run-tb', 'demo', 'acme/demo', 'github.com', '2026-12-27T00:00:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO post_run_quality_scores
+            (id, target_id, repository, forge_authority, run_id, attempt, role, source_event, scorer_id, scorer_version, status, passing_score, evidence_state, run_stage, created_at)
+         VALUES ('sc-1', 'demo', 'acme/demo', 'github.com', 'run-tb', 1, 'tie-breaker', 'review_complete', 's1', 'v1', 'scored', 0.8, 'complete', 'ready', '2026-12-27T00:02:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    drop(conn);
+
+    let trace = wdb
+        .read_handle()
+        .execution_trace(&order_up_db::trace::TraceScope {
+            target_id: "demo",
+            repository: "acme/demo",
+            forge_authority: "github.com",
+            run_id: "run-tb",
+            score_id: "sc-1",
+        })
+        .await
+        .unwrap()
+        .expect("trace must resolve");
+    let trace_json = serde_json::to_value(&trace).unwrap();
+    assert_eq!(trace_json["role"], "tie-breaker");
+    let session_roles: Vec<&str> = trace_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["role"].as_str())
+        .collect();
+    assert!(
+        session_roles.contains(&"tie-breaker"),
+        "expected trace sessions to include tie-breaker: {session_roles:?}"
+    );
+
+    drop(wdb);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    shutdown.cancel();
+    handle.run(shutdown).await.unwrap();
+
+    // Refuses a lossy downgrade 0041 -> 0040 while tie-breaker usage rows exist,
+    // leaving all 6 rows intact.
+    let refused = execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(40),
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await;
+    assert!(
+        refused.is_err(),
+        "downgrade must refuse silent deletion of tie-breaker usage rows"
+    );
+    let mut conn = connect_rw(&db_path).await;
+    let intact: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_usage")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(intact, 6);
+    // Once tie-breaker rows are explicitly cleared, rollback 0041 -> 0040 and
+    // re-upgrade 0040 -> 0041 succeed cleanly while preserving the five original roles.
+    sqlx::query("DELETE FROM session_usage WHERE role = 'tie-breaker'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    execute(Command {
+        action: Action::Down,
+        path: db_path.clone(),
+        target: Some(40),
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+    let mut conn = connect_rw(&db_path).await;
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_usage")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 5);
+    drop(conn);
+
+    execute(Command {
+        action: Action::Up,
+        path: db_path,
+        target: None,
+        create: false,
+        allow_data_loss: false,
+        backup: None,
+    })
+    .await
+    .unwrap();
+}

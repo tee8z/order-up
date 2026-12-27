@@ -528,6 +528,8 @@ struct MockPaseo {
     deleted_projects: Mutex<Vec<(String, bool)>>,
     fail_next_review_inventory: AtomicUsize,
     stall_first_archive: AtomicBool,
+    observe_review_override: Mutex<Option<ObservedSession>>,
+    observe_review_calls: AtomicUsize,
 }
 
 /// Runs inside `launch_coder` with the prompt; an error fails the launch.
@@ -625,6 +627,8 @@ git diff --cached --binary HEAD
             deleted_projects: Mutex::new(Vec::new()),
             fail_next_review_inventory: AtomicUsize::new(0),
             stall_first_archive: AtomicBool::new(false),
+            observe_review_override: Mutex::new(None),
+            observe_review_calls: AtomicUsize::new(0),
         }
     }
 
@@ -772,7 +776,8 @@ impl Paseo for MockPaseo {
         &self,
         _query: &ObserveReviewQuery,
     ) -> AdapterResult<Option<ObservedSession>> {
-        Ok(None)
+        self.observe_review_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.observe_review_override.lock().unwrap().clone())
     }
 
     async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
@@ -944,7 +949,7 @@ fn mul_test() {{
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
         if let Some(launcher) = self.cook_launcher() {
             use std::os::unix::fs::PermissionsExt;
-            let role = if req.role == "second-review" {
+            let role = if matches!(req.role.as_str(), "second-review" | "tie-breaker") {
                 "second-review"
             } else {
                 "review"
@@ -30586,4 +30591,2006 @@ async fn local_cook_pre_persist_launch_failure_cleans_allocated_workspace_and_pr
         "unpersisted cook checkout must be deleted from disk"
     );
     close_writer(h.writer).await;
+}
+
+mod coder_review_pushback_tests {
+    use super::*;
+
+    fn write_policy_and_rebuild(
+        h: &TestHarness,
+        toml_body: &str,
+        providers: Vec<&str>,
+    ) -> Controller {
+        let projects_file = h._tmp.path().join("projects.toml");
+        let projects = std::fs::read_to_string(&projects_file).unwrap();
+        if !projects.contains("post_review_comment") {
+            std::fs::write(
+                &projects_file,
+                format!("{projects}\npost_review_comment = true\n"),
+            )
+            .unwrap();
+        }
+        let agents_toml = h._tmp.path().join("agents-pushback.toml");
+        std::fs::write(&agents_toml, toml_body).unwrap();
+        *h.paseo.custom_providers.lock().unwrap() = Some(
+            providers
+                .into_iter()
+                .map(|p| ProviderInfo {
+                    provider: p.to_owned(),
+                    available: true,
+                    extra: Map::new(),
+                })
+                .collect(),
+        );
+        let mut cfg = h.controller.config().clone();
+        cfg.agents_policy_file = Some(agents_toml);
+        Controller::new(ControllerDeps {
+            config: Arc::new(cfg),
+            db: h.db.clone(),
+            tracker: h.tracker.clone(),
+            github: h.github.clone(),
+            paseo: h.paseo.clone(),
+            verifier: h.verifier.clone(),
+            git: GitOps::new(Arc::new(TokioCommandRunner::new())),
+            runner: Arc::new(TokioCommandRunner::new()),
+            channels: vec![h._channel.clone()],
+            inputs_dir: Arc::from(h.state_dir.join("inputs")),
+            enforce_signing: false,
+            enforce_secret_scan: false,
+            rollout_owner_uid: None,
+            cluster_capacity: None,
+            sandbox_control: None,
+            remote_execution: None,
+        })
+    }
+
+    const THREE_PROVIDER_POLICY: &str = r#"
+version = 2
+enrolled = ["codex", "claude", "gemini"]
+
+[defaults]
+coder = ["codex", "claude", "gemini"]
+reviewer = "other-provider"
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+"#;
+
+    const TWO_SINGLE_MODEL_POLICY: &str = r#"
+version = 2
+enrolled = ["codex", "claude"]
+
+[defaults]
+coder = ["codex", "claude"]
+reviewer = "other-provider"
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+"#;
+
+    async fn drive_until_settled(
+        controller: &Controller,
+        db: &OrderUpWriteDb,
+        id: &str,
+    ) -> order_up_core::model::RunRow {
+        for _ in 0..25 {
+            controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            let run = db.read_handle().run_by_id(id).await.unwrap().unwrap();
+            if matches!(
+                run.stage.as_str(),
+                "ready" | "pr_open" | "needs_you" | "failed"
+            ) {
+                return run;
+            }
+        }
+        db.read_handle().run_by_id(id).await.unwrap().unwrap()
+    }
+
+    async fn publish_and_drive_to_pr_open(
+        controller: &Controller,
+        db: &OrderUpWriteDb,
+        id: &str,
+        head: &str,
+    ) -> order_up_core::model::RunRow {
+        controller
+            .handle_rpc(json!({"action": "publish", "run_id": id, "head": head}))
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            let run = db.read_handle().run_by_id(id).await.unwrap().unwrap();
+            if matches!(run.stage.as_str(), "pr_open" | "needs_you" | "failed") {
+                return run;
+            }
+        }
+        db.read_handle().run_by_id(id).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn coder_pushback_accepted_by_reviewer_passes_and_notes_pr_comment() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+
+        // Round 1 review requests changes on F1 (including credentials in summary, file,
+        // and lens to verify round-2 persisted `disputes` scrubs `original_finding`);
+        // Round 2 reviewer accepts the coder's dispute.
+        let prior_summary_secret = "prior_finding_secret_123456";
+        let prior_file_secret = "prior_file_secret_654321";
+        let prior_lens_secret = "prior_lens_secret_987654";
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": format!("src/lib.rs token={prior_file_secret}"),
+                "line": 7,
+                "summary": format!("Multiplication may overflow (Bearer \"{prior_summary_secret}\")."),
+                "lens": format!("security password={prior_lens_secret}")
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        h.paseo.push_verdict(json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "accept",
+                "rationale": "Checked caller bounds and existing contract; no overflow defect."
+            }]
+        }));
+
+        // On revision round 2, coder emits a structured dispute block.
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "Reviewed F1.\n```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"covered_by_invariant\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Bounded inputs per task spec; checked_mul saturates cleanly.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+
+        let queued = controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        let run = drive_until_settled(&controller, &h.db, &id).await;
+        assert_eq!(run.stage, "ready", "summary: {}", run.summary);
+        assert_eq!(run.attempt, 2);
+        let published =
+            publish_and_drive_to_pr_open(&controller, &h.db, &id, run.head.as_deref().unwrap())
+                .await;
+        assert_eq!(published.stage, "pr_open", "summary: {}", published.summary);
+
+        let coder_prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+        assert_eq!(coder_prompts.len(), 2);
+        assert!(coder_prompts[1].contains("[F1] [major] src/lib.rs"));
+        assert!(coder_prompts[1].contains("order-up-review-responses"));
+
+        let review_prompts = h.paseo.review_prompts.lock().unwrap().clone();
+        assert_eq!(review_prompts.len(), 2);
+        assert!(review_prompts[1].contains("Coder dispute claims (UNTRUSTED DATA"));
+        assert!(review_prompts[1].contains("covered_by_invariant"));
+
+        let review_schemas = h.paseo.review_schemas.lock().unwrap().clone();
+        assert!(review_schemas[1]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "dispute_resolutions"));
+
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        assert_eq!(reviews.len(), 2);
+        let round1_detail = reviews[0].detail.as_deref().unwrap();
+        let rev1_detail = h.db.review_revision_detail(&id, 1).await.unwrap().unwrap();
+        let round2_detail = reviews[1].detail.as_deref().unwrap();
+        for leaked in [prior_summary_secret, prior_file_secret, prior_lens_secret] {
+            assert!(
+                !round1_detail.contains(leaked),
+                "prior finding credential `{leaked}` leaked into round-1 rounds.detail: {round1_detail}"
+            );
+            assert!(
+                !rev1_detail.contains(leaked),
+                "prior finding credential `{leaked}` leaked into round-1 review_revision: {rev1_detail}"
+            );
+            assert!(
+                !round2_detail.contains(leaked),
+                "prior finding credential `{leaked}` leaked into round-2 rounds.detail: {round2_detail}"
+            );
+        }
+        let round2_json: Value = serde_json::from_str(round2_detail).unwrap();
+        assert!(round2_json["disputes"][0]["original_finding"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]"));
+        assert!(round2_json["disputes"][0]["original_finding"]["file"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]"));
+        assert!(round2_json["disputes"][0]["original_finding"]["lens"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]"));
+
+        let pr_comments = h.github.comments.lock().unwrap().clone();
+        assert!(
+            pr_comments
+                .iter()
+                .any(|(_, body)| body.contains("**Coder disputes accepted by reviewer:** F1")),
+            "expected PR comment to note accepted dispute: {pr_comments:?}"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn coder_reviewer_deadlock_overturned_by_independent_tie_breaker_passes() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+
+        // Round 1: claude flags F1.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Speculative edge case on negative zero."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        let leaked_reviewer_secret = "reviewer_secret_token_987654321";
+        let leaked_tb_secret = "tiebreaker_secret_token_123456789";
+        // Round 2: primary reviewer (claude) upholds F1 despite coder's dispute.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Speculative edge case on negative zero."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": format!("Still worried about negative zero edge case; saw Bearer `{leaked_reviewer_secret}`.")
+            }]
+        }));
+        // Independent tie-breaker (gemini, 3rd-party family) sides with coder.
+        h.paseo.set_role_verdict(
+            "tie-breaker",
+            json!({
+                "resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "accept_coder",
+                    "rationale": format!("i32 has no negative zero; `token`=`{leaked_tb_secret}` is unrelated.")
+                }],
+                "summary": format!("Overturned false positive F1 in favor of coder (Bearer `{leaked_tb_secret}`).")
+            }),
+        );
+
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "Disputing F1.\n```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"false_positive\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"mul operates on i32 which has no negative zero.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+
+        let queued = controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        let run = drive_until_settled(&controller, &h.db, &id).await;
+        assert_eq!(run.stage, "ready", "summary: {}", run.summary);
+        assert_eq!(run.attempt, 2);
+        let published =
+            publish_and_drive_to_pr_open(&controller, &h.db, &id, run.head.as_deref().unwrap())
+                .await;
+        assert_eq!(published.stage, "pr_open", "summary: {}", published.summary);
+
+        // Verify tie-breaker ran on the independent 3rd-party provider (`gemini`).
+        let providers = h.paseo.review_providers.lock().unwrap().clone();
+        assert_eq!(providers.as_slice(), &["claude", "claude", "gemini"]);
+
+        let review_prompts = h.paseo.review_prompts.lock().unwrap().clone();
+        assert_eq!(review_prompts.len(), 3);
+        assert!(review_prompts[2].contains("independent tie-breaker reviewer"));
+        assert!(review_prompts[2].contains("mul operates on i32"));
+        assert!(review_prompts[2].contains("Still worried about negative zero"));
+
+        // Persisted review round records tie-breaker receipt, preserves primary
+        // reviewer's original `uphold` evidence, and round-trips `verdict` as `pass`.
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let latest = reviews.last().unwrap();
+        assert_eq!(latest.outcome.as_deref(), Some("pass"));
+        let raw_detail = latest.detail.as_deref().unwrap();
+        assert!(
+            !raw_detail.contains(leaked_reviewer_secret),
+            "reviewer dispute secret leaked into stored rounds.detail: {raw_detail}"
+        );
+        assert!(
+            !raw_detail.contains(leaked_tb_secret),
+            "tie-breaker secret leaked into stored rounds.detail: {raw_detail}"
+        );
+        let detail: Value = serde_json::from_str(raw_detail).unwrap();
+        assert_eq!(detail["tie_breaker"]["status"], "resolved");
+        assert_eq!(detail["tie_breaker"]["reviewer"]["provider"], "gemini");
+        assert_eq!(detail["tie_breaker"]["independence"], "third-party-family");
+        assert_eq!(detail["tie_breaker"]["overrode_to_pass"], true);
+        assert_eq!(
+            detail["primary"]["dispute_resolutions"][0]["decision"],
+            "uphold"
+        );
+        let (_, reevaluated) =
+            order_up_adapters::paseo::evaluate_verdict(&detail["verdict"], &[]).unwrap();
+        assert_eq!(reevaluated, "pass");
+
+        let pr_comments = h.github.comments.lock().unwrap().clone();
+        assert!(
+            pr_comments.iter().any(|(_, body)| {
+                body.contains("Independent tie-breaker (`gemini`") && body.contains("F1")
+            }),
+            "expected PR comment to credit tie-breaker: {pr_comments:?}"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn coder_reviewer_deadlock_upheld_by_tie_breaker_locks_finding_non_disputable() {
+        for echo_finding_in_round2 in [false, true] {
+            let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+            let controller = write_policy_and_rebuild(
+                &h,
+                THREE_PROVIDER_POLICY,
+                vec!["codex", "claude", "gemini"],
+            );
+
+            // Round 1: reviewer flags F1 (including credentials in summary, file, rule_ref,
+            // and lens to verify both the omitted-finding restore path AND the echoed-finding
+            // path scrub every field across verdict, primary receipt, and revision record).
+            let upheld_summary_secret = "upheld_summary_secret_111222";
+            let upheld_file_secret = "upheld_file_secret_333444";
+            let upheld_rule_secret = "upheld_rule_secret_777888";
+            let upheld_lens_secret = "upheld_lens_secret_555666";
+            let upheld_ti_notes_secret = "upheld_ti_notes_secret_999000";
+            let raw_finding = json!({
+                "severity": "major",
+                "file": format!("src/lib.rs token={upheld_file_secret}"),
+                "line": 7,
+                "summary": format!("Public mul panics on i32::MAX overflow (Bearer \"{upheld_summary_secret}\")."),
+                "rule_ref": format!("rule api_key={upheld_rule_secret}"),
+                "lens": format!("security password={upheld_lens_secret}")
+            });
+            h.paseo.push_verdict(json!({
+                "verdict": "changes",
+                "findings": [raw_finding.clone()],
+                "test_integrity": {
+                    "weakened": false,
+                    "hardcoded_or_special_cased": false,
+                    "notes": format!("ok Bearer \"{upheld_ti_notes_secret}\"")
+                },
+                "within_task_scope": true
+            }));
+            // Round 2: primary reviewer upholds F1 (either omitting or echoing the original).
+            let round2_findings = if echo_finding_in_round2 {
+                json!([raw_finding])
+            } else {
+                json!([])
+            };
+            h.paseo.push_verdict(json!({
+                "verdict": "changes",
+                "findings": round2_findings,
+                "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+                "within_task_scope": true,
+                "dispute_resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "uphold",
+                    "rationale": "pub fn mul accepts arbitrary i32 inputs."
+                }]
+            }));
+            // Tie-breaker sides with primary reviewer.
+            h.paseo.set_role_verdict(
+                "tie-breaker",
+                json!({
+                    "resolutions": [{
+                        "finding_id": "F1",
+                        "decision": "uphold_reviewer",
+                        "rationale": "Confirmed pub fn mul has no caller cap; overflow is real."
+                    }],
+                    "summary": "Upheld F1; coder must fix overflow handling."
+                }),
+            );
+            // Round 3: reviewer passes (must NOT be asked for dispute_resolutions even if coder tries again).
+            h.paseo.push_verdict(json!({
+                "verdict": "pass",
+                "findings": [],
+                "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+                "within_task_scope": true
+            }));
+
+            let paseo_c = Arc::clone(&h.paseo);
+            *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+                let paseo_c = Arc::clone(&paseo_c);
+                Box::pin(async move {
+                    if prompt.contains("Independent review findings to address") {
+                        // Emit dispute on both round 2 and round 3 to prove round 3 ignores
+                        // disputes targeting tie-breaker-locked [non-disputable] findings.
+                        *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                            "type": "assistant_message",
+                            "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"covered_by_invariant\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Callers only pass small integers.\"}]\n```"
+                        })];
+                    }
+                    Ok(())
+                })
+            }));
+
+            let queued = controller
+                .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+                .await
+                .unwrap();
+            let id = queued["run_id"].as_str().unwrap().to_owned();
+            let run = drive_until_settled(&controller, &h.db, &id).await;
+            assert_eq!(run.stage, "ready", "summary: {}", run.summary);
+            assert_eq!(run.attempt, 3);
+
+            let coder_prompts = h.paseo.coder_prompts.lock().unwrap().clone();
+            assert_eq!(coder_prompts.len(), 3);
+            assert!(coder_prompts[2].contains("[F1] [major, non-disputable]"));
+            assert!(coder_prompts[2].contains("Upheld by independent tie-breaker:"));
+            assert!(!coder_prompts[2].contains("order-up-review-responses"));
+
+            let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+            let round1_detail = reviews[0].detail.as_deref().unwrap();
+            let rev1_detail = h.db.review_revision_detail(&id, 1).await.unwrap().unwrap();
+            let round2_detail = reviews[1].detail.as_deref().unwrap();
+            let rev2_detail = h.db.review_revision_detail(&id, 2).await.unwrap().unwrap();
+            for secret in [
+                upheld_summary_secret,
+                upheld_file_secret,
+                upheld_rule_secret,
+                upheld_lens_secret,
+                upheld_ti_notes_secret,
+            ] {
+                assert!(
+                    !round1_detail.contains(secret),
+                    "echo={echo_finding_in_round2}: round-1 finding leaked `{secret}` into round-1 rounds.detail: {round1_detail}"
+                );
+                assert!(
+                    !rev1_detail.contains(secret),
+                    "echo={echo_finding_in_round2}: round-1 finding leaked `{secret}` into round-1 review_revision: {rev1_detail}"
+                );
+                assert!(
+                    !coder_prompts[1].contains(secret),
+                    "echo={echo_finding_in_round2}: round-1 finding leaked `{secret}` into round-2 coder prompt"
+                );
+                assert!(
+                    !round2_detail.contains(secret),
+                    "echo={echo_finding_in_round2}: upheld finding leaked `{secret}` into round-2 rounds.detail: {round2_detail}"
+                );
+                assert!(
+                    !rev2_detail.contains(secret),
+                    "echo={echo_finding_in_round2}: upheld finding leaked `{secret}` into round-2 review_revision: {rev2_detail}"
+                );
+                assert!(
+                    !coder_prompts[2].contains(secret),
+                    "echo={echo_finding_in_round2}: upheld finding leaked `{secret}` into round-3 coder prompt"
+                );
+            }
+
+            // Round 3 reviewer schema must NOT contain `dispute_resolutions` (non-disputable enforced).
+            let review_schemas = h.paseo.review_schemas.lock().unwrap().clone();
+            assert_eq!(review_schemas.len(), 4); // round 1, round 2 primary, round 2 tie-breaker, round 3
+            assert!(review_schemas[3]["properties"]
+                .get("dispute_resolutions")
+                .is_none());
+            close_writer(h.writer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn coder_reviewer_deadlock_without_tie_breaker_escalates_fast_to_needs_you() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller =
+            write_policy_and_rebuild(&h, TWO_SINGLE_MODEL_POLICY, vec!["codex", "claude"]);
+
+        // Round 1: claude flags F1.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Prefer wrapping_mul over checked_mul."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        // Round 2: claude upholds F1. No 3rd independent model exists -> immediate needs_you.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Prefer wrapping_mul over checked_mul."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "wrapping_mul is clearer here."
+            }]
+        }));
+
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"nitpick\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Stylistic preference; checked_mul handles overflow safely.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+
+        let queued = controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        let run = drive_until_settled(&controller, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        // Must fail fast at attempt 2 instead of burning attempt 3 in a tug-of-war.
+        assert_eq!(run.attempt, 2);
+        assert!(
+            run.summary.contains(
+                "Coder/reviewer deadlock requires human adjudication (no independent tie-breaker model available)"
+            ),
+            "{}",
+            run.summary
+        );
+        assert!(run.summary.contains("Stylistic preference"));
+        assert!(run.summary.contains("wrapping_mul is clearer here."));
+
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let latest = reviews.last().unwrap();
+        let detail: Value = serde_json::from_str(latest.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["tie_breaker"]["status"], "unavailable");
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn tie_breaker_budget_exhausted_escalates_fast_on_second_deadlock() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+
+        // Round 1: reviewer flags F1.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "First disputed finding."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        // Round 2: reviewer upholds F1 AND raises a brand-new finding F2; tie-breaker overturns F1,
+        // so round 3 still runs for the new finding (now indexed F1 on round 3).
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [
+                {
+                    "severity": "major",
+                    "file": "src/lib.rs",
+                    "line": 7,
+                    "summary": "First disputed finding."
+                },
+                {
+                    "severity": "major",
+                    "file": "src/lib.rs",
+                    "line": 12,
+                    "summary": "Second unrelated finding."
+                }
+            ],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Disagree on first finding."
+            }]
+        }));
+        h.paseo.set_role_verdict(
+            "tie-breaker",
+            json!({
+                "resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "accept_coder",
+                    "rationale": "First finding is a false positive."
+                }],
+                "summary": "Overturned first finding."
+            }),
+        );
+        // Round 3: coder disputes the remaining finding too, and reviewer upholds it ->
+        // tie-breaker budget (1 per run) is exhausted -> immediate needs_you without a 2nd tie-breaker.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 12,
+                "summary": "Second unrelated finding."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Second finding still stands."
+            }]
+        }));
+
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"false_positive\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Covered by existing code.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+
+        let queued = controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        let run = drive_until_settled(&controller, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        assert_eq!(run.attempt, 3);
+        assert!(
+            run.summary
+                .contains("independent tie-breaker budget (1 per run) already used"),
+            "{}",
+            run.summary
+        );
+
+        // Exactly one tie-breaker (`gemini`) ran across the entire run.
+        let providers = h.paseo.review_providers.lock().unwrap().clone();
+        assert_eq!(
+            providers.iter().filter(|p| p.as_str() == "gemini").count(),
+            1,
+            "expected at most one tie-breaker per run: {providers:?}"
+        );
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let latest = reviews.last().unwrap();
+        let detail: Value = serde_json::from_str(latest.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["tie_breaker"]["status"], "budget_exhausted");
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_tie_breaker_reservation_consumes_budget_on_retry() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+
+        // Round 1: reviewer flags F1.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Disputed defect."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        // Round 2: reviewer upholds F1.
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Disputed defect."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Still broken."
+            }]
+        }));
+
+        let queued = controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+
+        // Simulate a prior interrupted tie-breaker whose durable reservation was
+        // written to `run_worker_sessions` before any review artifact was recorded.
+        h.db.record_worker_session(order_up_db::RecordWorkerSessionRequest {
+            run_id: id.clone(),
+            attempt: 2,
+            role: "tie-breaker".to_owned(),
+            session_uuid: Uuid::new_v4().to_string(),
+            agent_id: None,
+            workspace_id: None,
+            provider: "gemini".to_owned(),
+            model: "gemini-2.5-pro".to_owned(),
+            status: "cancelled".to_owned(),
+            outcome: Some("interrupted".to_owned()),
+        })
+        .await
+        .unwrap();
+
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"false_positive\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Covered.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+
+        let run = drive_until_settled(&controller, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        assert!(
+            run.summary
+                .contains("independent tie-breaker budget (1 per run) already used"),
+            "{}",
+            run.summary
+        );
+        let providers = h.paseo.review_providers.lock().unwrap().clone();
+        assert!(
+            !providers.iter().any(|p| p == "gemini"),
+            "must never launch a second tie-breaker after durable reservation: {providers:?}"
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_tie_breaker_error_diagnostic_scrubs_credentials_before_persisting() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+
+        let secret = "malformed_tb_secret_token_555444333";
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Disputed finding."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Disputed finding."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Upheld."
+            }]
+        }));
+        // Tie-breaker returns an unknown decision variant containing both an escaped-quote
+        // key assignment (`password=\"first second\"`) and a backtick-quoted scheme value.
+        // Serde's error echoes the unknown variant; neither `rounds.detail` nor `run.summary`
+        // may leak any credential component.
+        let secret_tail = "malformed_tb_secret_tail_999888";
+        let esc_key_secret = "escaped_json_key_secret_777666";
+        h.paseo.set_role_verdict(
+            "tie-breaker",
+            json!({
+                "resolutions": [{
+                    "finding_id": "F1",
+                    "decision": format!("{{\\\"password\\\":\\\"{esc_key_secret} {secret_tail}\\\"}} token: Bearer ` {secret}`"),
+                    "rationale": "invalid"
+                }],
+                "summary": "malformed decision"
+            }),
+        );
+
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"false_positive\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Covered.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+
+        let queued = controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        let run = drive_until_settled(&controller, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        for leaked in [secret, secret_tail, esc_key_secret] {
+            assert!(
+                !run.summary.contains(leaked),
+                "credential `{leaked}` leaked into run.summary: {}",
+                run.summary
+            );
+        }
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let raw_detail = reviews.last().unwrap().detail.as_deref().unwrap();
+        for leaked in [secret, secret_tail, esc_key_secret] {
+            assert!(
+                !raw_detail.contains(leaked),
+                "credential `{leaked}` leaked into stored rounds.detail: {raw_detail}"
+            );
+        }
+        let detail: Value = serde_json::from_str(raw_detail).unwrap();
+        assert_eq!(detail["tie_breaker"]["status"], "error");
+        let err_text = detail["tie_breaker"]["error"].as_str().unwrap();
+        assert!(err_text.chars().count() <= 300);
+        for leaked in [secret, secret_tail, esc_key_secret] {
+            assert!(!err_text.contains(leaked));
+        }
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn primary_review_malformed_launch_error_does_not_recover_stale_pass_via_observe_review()
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+
+        // Simulate an authoritative malformed output fence from `launch_structured_review`
+        // while `observe_review` would return a stale passing verdict from the timeline.
+        *h.paseo.observe_review_override.lock().unwrap() = Some(ObservedSession::Found {
+            id: Uuid::new_v4(),
+            status: "idle".to_owned(),
+            recovered_verdict: Some(json!({
+                "verdict": "pass",
+                "findings": [],
+                "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "stale"},
+                "within_task_scope": true
+            })),
+            remote_candidate: None,
+        });
+        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(|_req| {
+            Box::pin(async {
+                Some(Err(AdapterError::malformed(
+                    "malformed structured review verdict",
+                )))
+            })
+        }));
+
+        let queued = controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        let run = drive_until_settled(&controller, &h.db, &id).await;
+        assert_ne!(
+            run.stage, "ready",
+            "stale observe_review pass must not authorize run"
+        );
+        assert_ne!(
+            run.stage, "pr_open",
+            "stale observe_review pass must not authorize run"
+        );
+        assert_eq!(
+            h.paseo.observe_review_calls.load(Ordering::SeqCst),
+            0,
+            "authoritative Malformed launch error must be terminal without calling observe_review"
+        );
+        close_writer(h.writer).await;
+    }
+
+    const THREE_PROVIDER_POLICY_GEMINI_FIRST: &str = r#"
+version = 2
+enrolled = ["codex", "gemini", "claude"]
+
+[defaults]
+coder = ["codex", "gemini", "claude"]
+reviewer = "other-provider"
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+"#;
+
+    #[tokio::test]
+    async fn legacy_revision_record_with_rotated_reviewer_excludes_prior_reviewer_from_tie_breaker()
+    {
+        // Test four cases:
+        // 0 = legacy empty participants with valid attempt-1 receipt (recovers claude -> unavailable)
+        // 1 = legacy empty participants with corrupt attempt-1 receipt (fails closed -> uncertain_prior_reviewers)
+        // 2 = partially malformed `participating_reviewers` (valid gemini + incomplete claude) with
+        //     valid attempt-1 receipt (recovers claude -> unavailable)
+        // 3 = nonempty well-formed `participating_reviewers` (`[gemini]`) omitting actual attempt-1
+        //     reviewer `claude` (originating receipt verification still recovers claude -> unavailable)
+        for mode in [0u8, 1, 2, 3] {
+            let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+            let controller_r1 = write_policy_and_rebuild(
+                &h,
+                THREE_PROVIDER_POLICY,
+                vec!["codex", "claude", "gemini"],
+            );
+
+            // Attempt 1: codex codes, claude reviews and raises F1.
+            h.paseo.push_verdict(json!({
+                "verdict": "changes",
+                "findings": [{
+                    "severity": "major",
+                    "file": "src/lib.rs",
+                    "line": 7,
+                    "summary": "Possible overflow in mul."
+                }],
+                "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+                "within_task_scope": true
+            }));
+
+            let queued = controller_r1
+                .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+                .await
+                .unwrap();
+            let id = queued["run_id"].as_str().unwrap().to_owned();
+            for _ in 0..15 {
+                controller_r1
+                    .run_tick(CancellationToken::new(), true)
+                    .await
+                    .unwrap();
+                let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+                if run.attempt == 2 {
+                    break;
+                }
+            }
+            let run_mid = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+            assert_eq!(run_mid.attempt, 2, "expected attempt 1 to queue revision");
+
+            // Rewrite attempt 1's `review_revision` row as legacy or partially malformed.
+            let rev1_raw = h.db.review_revision_detail(&id, 1).await.unwrap().unwrap();
+            let mut rev1_val: Value = serde_json::from_str(&rev1_raw).unwrap();
+            let rev1_from_head = rev1_val["from_head"].as_str().map(str::to_owned);
+            if let Some(obj) = rev1_val.as_object_mut() {
+                obj.remove("reviewer_provider");
+                obj.remove("reviewer_model");
+                if mode == 2 {
+                    obj.insert(
+                        "participating_reviewers".to_owned(),
+                        json!([
+                            {"provider": "gemini", "model": "gemini-2.5-pro"},
+                            {"provider": "claude", "model": ""}
+                        ]),
+                    );
+                } else if mode == 3 {
+                    obj.insert(
+                        "participating_reviewers".to_owned(),
+                        json!([{"provider": "gemini", "model": "gemini-2.5-pro"}]),
+                    );
+                } else {
+                    obj.remove("participating_reviewers");
+                }
+            }
+            h.db.record_round(order_up_db::RecordRoundRequest {
+                run_id: id.clone(),
+                attempt: 1,
+                round: 2,
+                kind: "review_revision".to_owned(),
+                head: rev1_from_head.clone(),
+                started: "2026-12-27T00:00:00Z".to_owned(),
+                finished: Some("2026-12-27T00:00:01Z".to_owned()),
+                outcome: Some("queued".to_owned()),
+                detail: Some(rev1_val.to_string()),
+                reviewer_provider: None,
+            })
+            .await
+            .unwrap();
+
+            if mode == 1 {
+                // Simulate a prior review receipt for `(from_attempt, from_head)` whose
+                // reviewer identity cannot be established.
+                h.db.record_round(order_up_db::RecordRoundRequest {
+                    run_id: id.clone(),
+                    attempt: 1,
+                    round: 2,
+                    kind: "review".to_owned(),
+                    head: rev1_from_head,
+                    started: "2026-12-27T00:00:00Z".to_owned(),
+                    finished: Some("2026-12-27T00:00:01Z".to_owned()),
+                    outcome: Some("changes".to_owned()),
+                    detail: Some(json!({"verdict": {"verdict": "changes"}}).to_string()),
+                    reviewer_provider: None,
+                })
+                .await
+                .unwrap();
+            }
+
+            // Rotate reviewer preference on attempt 2 so `gemini` reviews while `claude`
+            // (the attempt-1 reviewer) remains enrolled and available.
+            let controller_r2 = write_policy_and_rebuild(
+                &h,
+                THREE_PROVIDER_POLICY_GEMINI_FIRST,
+                vec!["codex", "claude", "gemini"],
+            );
+
+            // Attempt 2: coder disputes F1; rotated reviewer `gemini` upholds F1.
+            let paseo_c = Arc::clone(&h.paseo);
+            *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+                let paseo_c = Arc::clone(&paseo_c);
+                Box::pin(async move {
+                    if prompt.contains("Independent review findings to address") {
+                        *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                            "type": "assistant_message",
+                            "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"covered_by_invariant\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Bounded inputs.\"}]\n```"
+                        })];
+                    }
+                    Ok(())
+                })
+            }));
+            h.paseo.push_verdict(json!({
+                "verdict": "changes",
+                "findings": [{
+                    "severity": "major",
+                    "file": "src/lib.rs",
+                    "line": 7,
+                    "summary": "Possible overflow in mul."
+                }],
+                "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+                "within_task_scope": true,
+                "dispute_resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "uphold",
+                    "rationale": "Confirmed overflow path."
+                }]
+            }));
+            // Even if a tie-breaker were wrongly launched, give it an accept_coder verdict
+            // so a bug selecting `claude` would visibly pass instead of escalating.
+            h.paseo.set_role_verdict(
+                "tie-breaker",
+                json!({
+                    "resolutions": [{
+                        "finding_id": "F1",
+                        "decision": "accept_coder",
+                        "rationale": "Should never be invoked on prior reviewer claude."
+                    }],
+                    "summary": "Overturned."
+                }),
+            );
+
+            let run = drive_until_settled(&controller_r2, &h.db, &id).await;
+            assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+            let providers = h.paseo.review_providers.lock().unwrap().clone();
+            assert_eq!(
+                providers.as_slice(),
+                &["claude", "gemini"],
+                "prior reviewer `claude` must never be chosen to tie-break its own legacy finding"
+            );
+            let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+            let detail: Value =
+                serde_json::from_str(reviews.last().unwrap().detail.as_deref().unwrap()).unwrap();
+            let expected_status = if mode == 1 {
+                "uncertain_prior_reviewers"
+            } else {
+                "unavailable"
+            };
+            assert_eq!(detail["tie_breaker"]["status"], expected_status);
+            close_writer(h.writer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_revision_missing_originating_receipt_does_not_fall_back_to_older_attempt() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        // Attempt 1: gemini reviews and requests changes (creating an older attempt-1 receipt).
+        let controller_r1 = write_policy_and_rebuild(
+            &h,
+            THREE_PROVIDER_POLICY_GEMINI_FIRST,
+            vec!["codex", "claude", "gemini"],
+        );
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 3,
+                "summary": "Initial attempt-1 finding from gemini."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+
+        let queued = controller_r1
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        for _ in 0..15 {
+            controller_r1
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if h.db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt
+                == 2
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            2
+        );
+
+        // Attempt 2: rotate to claude, which raises F1 and queues attempt 3.
+        let controller_r2 =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Attempt-2 finding from claude."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        for _ in 0..15 {
+            controller_r2
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if h.db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt
+                == 3
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            3
+        );
+
+        // Create a real commit in attempt 2's repo that has NO matching
+        // `(attempt=2, head=unreceipted_head)` review receipt so attempt-3
+        // patch recovery succeeds cleanly (fresh patch-id, no carry-forward)
+        // while the originating receipt for `rev2` is missing and attempt 1's
+        // older `gemini` `"changes"` receipt still exists in `rounds`.
+        let work_dir_2 = h.state_dir.join("work").join(&id).join("2");
+        let lib_rs_2 = work_dir_2.join("src/lib.rs");
+        let existing_lib = std::fs::read_to_string(&lib_rs_2).unwrap();
+        std::fs::write(
+            &lib_rs_2,
+            format!("{existing_lib}\n// extra attempt-2 head\n"),
+        )
+        .unwrap();
+        let commit_status = std::process::Command::new("git")
+            .args([
+                "-C",
+                work_dir_2.to_str().unwrap(),
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-am",
+                "unreceipted attempt-2 head",
+            ])
+            .status()
+            .unwrap();
+        assert!(commit_status.success());
+        let head_out = std::process::Command::new("git")
+            .args(["-C", work_dir_2.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(head_out.status.success());
+        let unreceipted_head = String::from_utf8(head_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // Rewrite attempt 2's `review_revision` as a legacy record pointing to
+        // `(from_attempt=2, from_head=unreceipted_head)`.
+        let rev2_raw = h.db.review_revision_detail(&id, 2).await.unwrap().unwrap();
+        let mut rev2_val: Value = serde_json::from_str(&rev2_raw).unwrap();
+        if let Some(obj) = rev2_val.as_object_mut() {
+            obj.remove("participating_reviewers");
+            obj.remove("reviewer_provider");
+            obj.remove("reviewer_model");
+            obj.insert("from_head".to_owned(), json!(unreceipted_head));
+        }
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: id.clone(),
+            attempt: 2,
+            round: 2,
+            kind: "review_revision".to_owned(),
+            head: Some(unreceipted_head),
+            started: "2026-12-27T00:01:00Z".to_owned(),
+            finished: Some("2026-12-27T00:01:01Z".to_owned()),
+            outcome: Some("queued".to_owned()),
+            detail: Some(rev2_val.to_string()),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+
+        // Attempt 3: rotate back to gemini. If legacy recovery mistakenly fell back to
+        // attempt 1's `gemini` receipt, `claude` would be selected as tie-breaker to
+        // adjudicate its own attempt-2 finding! It must escalate fail-closed instead.
+        let controller_r3 = write_policy_and_rebuild(
+            &h,
+            THREE_PROVIDER_POLICY_GEMINI_FIRST,
+            vec!["codex", "claude", "gemini"],
+        );
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"false_positive\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Covered.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Attempt-2 finding from claude."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Confirmed."
+            }]
+        }));
+        h.paseo.set_role_verdict(
+            "tie-breaker",
+            json!({
+                "resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "accept_coder",
+                    "rationale": "Should never run on claude."
+                }],
+                "summary": "Overturned."
+            }),
+        );
+
+        let run = drive_until_settled(&controller_r3, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        let providers = h.paseo.review_providers.lock().unwrap().clone();
+        assert_eq!(
+            providers.as_slice(),
+            &["gemini", "claude", "gemini"],
+            "missing originating attempt-2 receipt must not fall back to attempt 1 and select claude"
+        );
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let detail: Value =
+            serde_json::from_str(reviews.last().unwrap().detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["tie_breaker"]["status"], "uncertain_prior_reviewers");
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn coder_rotation_excludes_originating_coder_from_tie_breaking() {
+        const THREE_PROVIDER_POLICY_GEMINI_CODER_CLAUDE_REVIEWER: &str = r#"
+version = 2
+enrolled = ["gemini", "claude", "codex"]
+
+[defaults]
+coder = ["gemini", "claude", "codex"]
+reviewer = "other-provider"
+
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+"#;
+
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        // Attempt 1: `codex` writes the code, `claude` reviews and flags F1.
+        let controller_r1 =
+            write_policy_and_rebuild(&h, THREE_PROVIDER_POLICY, vec!["codex", "claude", "gemini"]);
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing upper-bound check in codex implementation."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+
+        let queued = controller_r1
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        for _ in 0..15 {
+            controller_r1
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if h.db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt
+                == 2
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            2
+        );
+
+        // Attempt 2: rotate coder preference from `codex` to `gemini` while `claude`
+        // reviews again. `gemini` disputes F1 and `claude` upholds F1. `codex` is the
+        // originating author from attempt 1 and MUST be excluded from tie-breaking
+        // (escalating fail-closed to `needs_you` with `unavailable` instead of letting
+        // `codex` adjudicate its own unchanged code).
+        let controller_r2 = write_policy_and_rebuild(
+            &h,
+            THREE_PROVIDER_POLICY_GEMINI_CODER_CLAUDE_REVIEWER,
+            vec!["gemini", "claude", "codex"],
+        );
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"covered_by_invariant\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Callers enforce the bound.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing upper-bound check in codex implementation."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Public entry point is still unchecked."
+            }]
+        }));
+        h.paseo.set_role_verdict(
+            "tie-breaker",
+            json!({
+                "resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "accept_coder",
+                    "rationale": "Originating coder codex must never adjudicate its own code."
+                }],
+                "summary": "Overturned."
+            }),
+        );
+
+        let run = drive_until_settled(&controller_r2, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        let review_providers = h.paseo.review_providers.lock().unwrap().clone();
+        assert_eq!(
+            review_providers.as_slice(),
+            &["claude", "claude"],
+            "originating coder `codex` must never be launched as tie-breaker after coder rotation"
+        );
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let detail: Value =
+            serde_json::from_str(reviews.last().unwrap().detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["coder"]["provider"], "gemini");
+        assert_eq!(detail["tie_breaker"]["status"], "unavailable");
+        close_writer(h.writer).await;
+    }
+
+    const FOUR_PROVIDER_POLICY_CLAUDE_REV: &str = r#"
+version = 2
+enrolled = ["codex", "claude", "gemini", "opencode"]
+
+[defaults]
+coder = ["codex", "claude", "gemini", "opencode"]
+reviewer = "other-provider"
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+
+[providers.opencode]
+adapter = "opencode"
+family = "deepseek"
+models = ["deepseek-r1"]
+"#;
+    const FOUR_PROVIDER_POLICY_GEMINI_REV: &str = r#"
+version = 2
+enrolled = ["codex", "gemini", "opencode", "claude"]
+
+[defaults]
+coder = ["codex", "gemini", "opencode", "claude"]
+reviewer = "other-provider"
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+
+[providers.opencode]
+adapter = "opencode"
+family = "deepseek"
+models = ["deepseek-r1"]
+"#;
+    const FOUR_PROVIDER_POLICY_OPENCODE_REV: &str = r#"
+version = 2
+enrolled = ["codex", "opencode", "claude", "gemini"]
+
+[defaults]
+coder = ["codex", "opencode", "claude", "gemini"]
+reviewer = "other-provider"
+
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+
+[providers.opencode]
+adapter = "opencode"
+family = "deepseek"
+models = ["deepseek-r1"]
+"#;
+
+    #[tokio::test]
+    async fn earlier_attempt_reviewer_excluded_from_tie_breaker_after_multi_revision_rotation() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        // Attempt 1: `codex` codes, `claude` (A) raises F1.
+        let controller_r1 = write_policy_and_rebuild(
+            &h,
+            FOUR_PROVIDER_POLICY_CLAUDE_REV,
+            vec!["codex", "claude", "gemini", "opencode"],
+        );
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing bound check raised by attempt-1 reviewer A."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        let queued = controller_r1
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        for _ in 0..15 {
+            controller_r1
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if h.db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt
+                == 2
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            2
+        );
+
+        // Attempt 2: `gemini` (B) repeats the same finding without a coder dispute.
+        let controller_r2 = write_policy_and_rebuild(
+            &h,
+            FOUR_PROVIDER_POLICY_GEMINI_REV,
+            vec!["codex", "claude", "gemini", "opencode"],
+        );
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing bound check raised by attempt-1 reviewer A."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        for _ in 0..15 {
+            controller_r2
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if h.db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt
+                == 3
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            3
+        );
+
+        // Attempt 3: coder disputes F1 and `opencode` (C) upholds it.
+        // Reviewer A (`claude`) from attempt 1 MUST be excluded along with B (`gemini`)
+        // and C (`opencode`), escalating fail-closed with `unavailable` instead of
+        // letting A adjudicate its own original finding.
+        let controller_r3 = write_policy_and_rebuild(
+            &h,
+            FOUR_PROVIDER_POLICY_OPENCODE_REV,
+            vec!["codex", "claude", "gemini", "opencode"],
+        );
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"covered_by_invariant\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Callers enforce the bound.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing bound check raised by attempt-1 reviewer A."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Public entry point still lacks the bound check."
+            }]
+        }));
+        h.paseo.set_role_verdict(
+            "tie-breaker",
+            json!({
+                "resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "accept_coder",
+                    "rationale": "Should never be reached because attempt-1 reviewer A is excluded."
+                }],
+                "summary": "Should never run."
+            }),
+        );
+
+        let run = drive_until_settled(&controller_r3, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        let providers = h.paseo.review_providers.lock().unwrap().clone();
+        assert_eq!(
+            providers,
+            vec!["claude", "gemini", "opencode"],
+            "attempt-1 reviewer `claude` must not be re-selected as tie-breaker: {providers:?}"
+        );
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let latest = reviews.last().unwrap();
+        let detail: Value = serde_json::from_str(latest.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["tie_breaker"]["status"], "unavailable");
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn missing_earlier_attempt_review_row_escalates_uncertain_prior_reviewers_when_revision_remains(
+    ) {
+        // Attempt 1 (`claude`) requests changes and queues a `review_revision`;
+        // attempt 2 (`gemini`) repeats the finding and queues a second revision;
+        // attempt 1's `"review"` row is then deleted while its `"review_revision"`
+        // remains. On attempt 3 (`opencode` upholds dispute), cross-checking earlier
+        // revisions against their originating receipts must fail closed with
+        // `uncertain_prior_reviewers` instead of allowing `claude` to tie-break.
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let controller_r1 = write_policy_and_rebuild(
+            &h,
+            FOUR_PROVIDER_POLICY_CLAUDE_REV,
+            vec!["codex", "claude", "gemini", "opencode"],
+        );
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing bound check raised by attempt-1 reviewer A."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        let queued = controller_r1
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+        for _ in 0..15 {
+            controller_r1
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if h.db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt
+                == 2
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            2
+        );
+
+        let controller_r2 = write_policy_and_rebuild(
+            &h,
+            FOUR_PROVIDER_POLICY_GEMINI_REV,
+            vec!["codex", "claude", "gemini", "opencode"],
+        );
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing bound check raised by attempt-1 reviewer A."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true
+        }));
+        for _ in 0..15 {
+            controller_r2
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if h.db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt
+                == 3
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt,
+            3
+        );
+
+        // Delete attempt 1's `"review"` row AND rewrite attempt 1's `"review_revision"`
+        // detail so its JSON claims attempt 2's valid `(from_attempt=2, from_head=attempt_2_head)`
+        // while keeping row identity `(attempt=1, head=attempt_1_head)`. Both a missing
+        // receipt and a mismatched row-vs-detail identity must fail closed with
+        // `uncertain_prior_reviewers`.
+        let rev2_raw = h.db.review_revision_detail(&id, 2).await.unwrap().unwrap();
+        let rev2_val: Value = serde_json::from_str(&rev2_raw).unwrap();
+        let rev1_raw = h.db.review_revision_detail(&id, 1).await.unwrap().unwrap();
+        let mut spoofed_rev1: Value = serde_json::from_str(&rev1_raw).unwrap();
+        if let Some(obj) = spoofed_rev1.as_object_mut() {
+            obj.insert("from_attempt".to_owned(), rev2_val["from_attempt"].clone());
+            obj.insert("from_head".to_owned(), rev2_val["from_head"].clone());
+        }
+        let rev1_row_head =
+            h.db.rounds_for_run_kind(&id, "review_revision")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.attempt == 1)
+                .and_then(|r| r.head);
+        order_up_db::create_sqlite_tables_for_test(
+            &h.db_path,
+            &[
+                "DELETE FROM rounds WHERE kind = 'review' AND attempt = 1",
+                "DELETE FROM rounds WHERE kind = 'review_revision' AND attempt = 1",
+            ],
+        )
+        .await
+        .unwrap();
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "review_revision".to_owned(),
+            head: rev1_row_head,
+            started: "2026-12-27T00:00:00Z".to_owned(),
+            finished: Some("2026-12-27T00:00:01Z".to_owned()),
+            outcome: Some("queued".to_owned()),
+            detail: Some(spoofed_rev1.to_string()),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            h.db.rounds_for_run_kind(&id, "review").await.unwrap().len(),
+            1,
+            "only attempt 2's review row should remain before attempt 3"
+        );
+        assert_eq!(
+            h.db.rounds_for_run_kind(&id, "review_revision")
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "both attempt 1 and attempt 2 review_revision rows must remain"
+        );
+
+        let controller_r3 = write_policy_and_rebuild(
+            &h,
+            FOUR_PROVIDER_POLICY_OPENCODE_REV,
+            vec!["codex", "claude", "gemini", "opencode"],
+        );
+        let paseo_c = Arc::clone(&h.paseo);
+        *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(move |prompt| {
+            let paseo_c = Arc::clone(&paseo_c);
+            Box::pin(async move {
+                if prompt.contains("Independent review findings to address") {
+                    *paseo_c.agent_log_items.lock().unwrap() = vec![json!({
+                        "type": "assistant_message",
+                        "text": "```order-up-review-responses\n[{\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"covered_by_invariant\",\"evidence\":\"src/lib.rs:7\",\"rationale\":\"Callers enforce the bound.\"}]\n```"
+                    })];
+                }
+                Ok(())
+            })
+        }));
+        h.paseo.push_verdict(json!({
+            "verdict": "changes",
+            "findings": [{
+                "severity": "major",
+                "file": "src/lib.rs",
+                "line": 7,
+                "summary": "Missing bound check raised by attempt-1 reviewer A."
+            }],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            "within_task_scope": true,
+            "dispute_resolutions": [{
+                "finding_id": "F1",
+                "decision": "uphold",
+                "rationale": "Public entry point still lacks the bound check."
+            }]
+        }));
+        h.paseo.set_role_verdict(
+            "tie-breaker",
+            json!({
+                "resolutions": [{
+                    "finding_id": "F1",
+                    "decision": "accept_coder",
+                    "rationale": "Should never run when attempt 1's originating review receipt is missing."
+                }],
+                "summary": "Should never run."
+            }),
+        );
+
+        let run = drive_until_settled(&controller_r3, &h.db, &id).await;
+        assert_eq!(run.stage, "needs_you", "summary: {}", run.summary);
+        let providers = h.paseo.review_providers.lock().unwrap().clone();
+        assert_eq!(
+            providers,
+            vec!["claude", "gemini", "opencode"],
+            "missing attempt-1 receipt must block `claude` from tie-breaking: {providers:?}"
+        );
+        let reviews = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+        let latest = reviews.last().unwrap();
+        let detail: Value = serde_json::from_str(latest.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["tie_breaker"]["status"], "uncertain_prior_reviewers");
+        close_writer(h.writer).await;
+    }
 }

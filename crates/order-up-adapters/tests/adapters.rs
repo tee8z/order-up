@@ -1537,6 +1537,7 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
             prompt: prompt.into(),
             browser_criteria: vec![],
             review_checks: vec![],
+            dispute_ids: vec![],
         })
         .await
         .unwrap()
@@ -2362,6 +2363,91 @@ async fn hosted_review_distinguishes_paseo_errors_from_verdicts() {
                 .await
                 .unwrap(),
             json!({"verdict":"pass"})
+        );
+    }
+    // Invalid CLI JSON in remote mode must preserve `AdapterError::Malformed` (never
+    // downgrade to `Unavailable`) so controller recovery treats it as terminal.
+    let malformed_cli_runner =
+        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout("{not valid cli json")]);
+    let malformed_cli_client =
+        PaseoCliClient::new(malformed_cli_runner, PaseoConfig::hosted("/tmp/home"));
+    let malformed_err = malformed_cli_client
+        .launch_structured_review(&req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(malformed_err, AdapterError::Malformed { .. }),
+        "expected Malformed for invalid remote CLI JSON, got {malformed_err:?}"
+    );
+    assert!(
+        malformed_err
+            .to_string()
+            .starts_with("Hosted review interrupted:"),
+        "{malformed_err}"
+    );
+    // Two-command hosted sequence: valid initial envelope with only `agentId`, followed
+    // by malformed JSON from `agent_logs`, must also preserve `AdapterError::Malformed`.
+    let malformed_logs_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(json!({"agentId": id, "output": ""}).to_string()),
+        MockCommandRunner::ok_stdout("{not valid logs json"),
+    ]);
+    let malformed_logs_client =
+        PaseoCliClient::new(malformed_logs_runner, PaseoConfig::hosted("/tmp/home"));
+    let malformed_logs_err = malformed_logs_client
+        .launch_structured_review(&req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(malformed_logs_err, AdapterError::Malformed { .. }),
+        "expected Malformed for invalid remote agent_logs JSON, got {malformed_logs_err:?}"
+    );
+    assert!(
+        malformed_logs_err
+            .to_string()
+            .starts_with("Hosted review interrupted:"),
+        "{malformed_logs_err}"
+    );
+    // Strict duplicate-key rejection on structured review stdout (both direct verdict
+    // payloads and hosted object-valued envelope responses).
+    for (cfg, raw_stdout) in [
+        (
+            PaseoConfig::new("/tmp/home"),
+            r#"{"verdict":"changes","verdict":"pass","findings":[],"test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":"ok"},"within_task_scope":true}"#,
+        ),
+        (
+            PaseoConfig::hosted("/tmp/home"),
+            r#"{"agentId":"00000000-0000-0000-0000-000000000001","output":{"verdict":"changes","verdict":"pass","findings":[]}}"#,
+        ),
+    ] {
+        let dup_runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(raw_stdout)]);
+        let dup_client = PaseoCliClient::new(dup_runner, cfg);
+        let err = dup_client.launch_structured_review(&req).await.unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "expected Malformed for duplicate keys in stdout, got {err:?}"
+        );
+    }
+    let mut tb_req = req.clone();
+    tb_req.role = "tie-breaker".into();
+    for (cfg, raw_stdout) in [
+        (
+            PaseoConfig::new("/tmp/home"),
+            r#"{"resolutions":[{"finding_id":"F1","decision":"uphold_reviewer","decision":"accept_coder","rationale":"ok"}],"summary":"s"}"#,
+        ),
+        (
+            PaseoConfig::hosted("/tmp/home"),
+            r#"{"agentId":"00000000-0000-0000-0000-000000000001","output":{"resolutions":[{"finding_id":"F1","decision":"uphold_reviewer","decision":"accept_coder","rationale":"ok"}],"summary":"s"}}"#,
+        ),
+    ] {
+        let dup_runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(raw_stdout)]);
+        let dup_client = PaseoCliClient::new(dup_runner, cfg);
+        let err = dup_client
+            .launch_structured_review(&tb_req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "expected Malformed for duplicate decision keys in tie-breaker stdout, got {err:?}"
         );
     }
 }

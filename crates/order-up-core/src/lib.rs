@@ -30,6 +30,7 @@ pub mod nightly;
 pub mod offers;
 pub mod order_desk;
 pub mod repair_events;
+pub mod review_disputes;
 pub mod rounds;
 pub mod sandbox;
 pub mod scorers;
