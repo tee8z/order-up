@@ -2030,6 +2030,7 @@ pub(crate) async fn held_inputs_with(
 mod active_runs_tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sqlx::Connection;
 
     #[tokio::test]
     async fn active_runs_in_stages_filters_stages_and_excludes_cancelled() {
@@ -2079,6 +2080,66 @@ mod active_runs_tests {
         assert_eq!(ids, vec!["run-pr-open", "run-ready"]);
         assert!(rdb.active_runs_in_stages(&[]).await.unwrap().is_empty());
         rdb.close().await;
+    }
+
+    #[tokio::test]
+    async fn canonical_pr_lookup_rechecks_spelling_and_preserves_stored_urls() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        crate::MIGRATOR.run(&mut conn).await.unwrap();
+        let mixed = "https://github.com/Acme/Repo/pull/7/";
+        let max = "https://github.com/acme/repo/pull/18446744073709551615";
+        let dotted = "https://github.com/./../pull/7";
+        for (id, url) in [
+            ("mixed", mixed),
+            ("max", max),
+            ("dotted", dotted),
+            // These survive the index's lower(rtrim(...)) comparison for PR 7.
+            ("scheme", "HTTPS://github.com/acme/repo/pull/7"),
+            ("host", "https://GitHub.com/acme/repo/pull/7"),
+            ("route", "https://github.com/acme/repo/PULL/7"),
+            ("slashes", "https://github.com/acme/repo/pull/7//"),
+            ("http", "http://github.com/acme/repo/pull/7"),
+            ("plural", "https://github.com/acme/repo/pulls/7"),
+            ("leading-zero", "https://github.com/acme/repo/pull/07"),
+            ("zero", "https://github.com/acme/repo/pull/0"),
+            (
+                "overflow",
+                "https://github.com/acme/repo/pull/18446744073709551616",
+            ),
+            ("nested", "https://github.com/acme/team/repo/pull/7"),
+        ] {
+            sqlx::query(
+                "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint,
+                                   stage, created, updated, pr_url)
+                 VALUES (?, 42, 'LAB-42', 'title', 'instr', 'fp', 'done',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)",
+            )
+            .bind(id)
+            .bind(url)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+
+        for (repo, number, expected) in [
+            ("ACME/repo", 7, Some(mixed)),
+            ("acme/repo", u64::MAX, Some(max)),
+            ("./..", 7, Some(dotted)),
+            ("acme/repo", 0, None),
+            ("acme/team/repo", 7, None),
+            ("acme/repo", 8, None),
+            ("other/repo", 7, None),
+        ] {
+            let rows = OrderUpReadStore
+                .runs_for_canonical_pr(&mut conn, repo, number)
+                .await
+                .unwrap();
+            let urls: Vec<_> = rows
+                .iter()
+                .map(|row| row.pr_url.as_deref().unwrap())
+                .collect();
+            assert_eq!(urls, expected.as_slice(), "{repo}#{number}");
+        }
     }
 
     #[tokio::test]
