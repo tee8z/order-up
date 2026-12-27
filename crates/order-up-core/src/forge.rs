@@ -14,7 +14,7 @@ use std::num::NonZeroU64;
 pub const GITHUB_DOTCOM_AUTHORITY: &str = "github.com";
 
 /// Prefix every canonical hosted-GitHub pull request URL starts with.
-pub(crate) const GITHUB_PR_URL_PREFIX: &str = "https://github.com/";
+const GITHUB_PR_URL_PREFIX: &str = "https://github.com/";
 
 /// Head branch prefix that marks a pull request as controller-owned.
 pub const ORDER_UP_BRANCH_PREFIX: &str = "order-up/";
@@ -369,17 +369,55 @@ impl PrRoute {
 
 /// Validates a positive decimal without leading zeros. Delivery keys retain the digits
 /// verbatim, while only a numeric [`PrRef`] requires them to fit in a `u64`.
-pub(crate) fn pr_number_digits(raw: &str) -> Option<&str> {
+fn pr_number_digits(raw: &str) -> Option<&str> {
     (!raw.is_empty() && !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()))
         .then_some(raw)
 }
 
+/// The exact GitHub spelling shared by delivery keys and numeric references.
+/// Keep the validated decimal text until the caller needs a bounded number.
+pub(crate) struct GitHubPrParts<'a> {
+    path: RepoPath,
+    digits: &'a str,
+}
+
+impl<'a> GitHubPrParts<'a> {
+    pub(crate) fn parse(raw: &'a str) -> Option<Self> {
+        let rest = raw.strip_prefix(GITHUB_PR_URL_PREFIX)?;
+        let (path, digits) = rest.rsplit_once("/pull/")?;
+        Some(Self {
+            path: RepoPath::parse(path)?,
+            digits: pr_number_digits(digits)?,
+        })
+    }
+
+    pub(crate) fn canonical_url(&self) -> String {
+        format!("{GITHUB_PR_URL_PREFIX}{}/pull/{}", self.path, self.digits)
+    }
+
+    fn into_pr_ref(self) -> Result<PrRef, GitHubPrParseError> {
+        let number = self
+            .digits
+            .parse()
+            .map_err(|_| GitHubPrParseError::NumberOverflow)?;
+        Ok(PrRef {
+            repo: ForgeRepo::new(ForgeAuthority::github_dotcom(), self.path),
+            number,
+            route: PrRoute::Pull,
+        })
+    }
+}
+
+/// Why a GitHub web URL could not be used as a numeric pull request reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GitHubPrParseError {
+    #[error("Expected a GitHub pull request URL")]
+    InvalidUrl,
+    #[error("Invalid pull request number")]
+    NumberOverflow,
+}
+
 /// A pull or merge request, parsed once from its web URL.
-///
-/// [`PrRef::parse`] parses numeric PR/MR references. The narrower
-/// [`PrRef::parse_github_canonical`] and [`PrRef::parse_github_pr`] entry points layer the
-/// two stricter spellings order up has always required on top of it rather than tokenizing
-/// a URL a second time.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrRef {
     repo: ForgeRepo,
@@ -436,29 +474,23 @@ impl PrRef {
     /// `http://`, no other forge, no `/pulls/` alias, no `/-/merge_requests/` route, no
     /// trailing slash, and no query or fragment. Owner and repository name may be in any case.
     pub fn parse_github_canonical(raw: &str) -> Option<Self> {
-        let pr = Self::parse(raw)?;
-        pr.matches_github_spelling(raw).then_some(pr)
+        GitHubPrParts::parse(raw)?.into_pr_ref().ok()
     }
 
     /// Parses the GitHub web URL spelling the GitHub adapter accepts:
     /// [`PrRef::parse_github_canonical`] plus an optional trailing slash, and without a `.`
     /// or `..` repository path segment.
     pub fn parse_github_pr(raw: &str) -> Option<Self> {
-        let pr = Self::parse(raw)?;
-        let trimmed_slash = raw.strip_suffix('/').unwrap_or(raw);
-        if pr.repo.path().has_dot_segment() || !pr.matches_github_spelling(trimmed_slash) {
-            return None;
-        }
-        Some(pr)
+        Self::try_parse_github_pr(raw).ok()
     }
 
-    /// Returns `true` iff `raw` is byte-for-byte [`PrRef::canonical_url`] apart from the
-    /// case of the repository path, pinning the `https://github.com/` prefix and `/pull/`
-    /// route exactly.
-    fn matches_github_spelling(&self, raw: &str) -> bool {
-        self.route == PrRoute::Pull
-            && raw.starts_with(GITHUB_PR_URL_PREFIX)
-            && raw.eq_ignore_ascii_case(&self.canonical_url())
+    /// Like [`Self::parse_github_pr`], distinguishing overflow only after the entire
+    /// URL, including the adapter's repository restrictions, has been validated.
+    pub fn try_parse_github_pr(raw: &str) -> Result<Self, GitHubPrParseError> {
+        GitHubPrParts::parse(raw.strip_suffix('/').unwrap_or(raw))
+            .filter(|parts| !parts.path.has_dot_segment())
+            .ok_or(GitHubPrParseError::InvalidUrl)?
+            .into_pr_ref()
     }
 
     /// Repository this pull request belongs to.
@@ -818,6 +850,32 @@ mod tests {
             "https://gitlab.example.com/acme/beta/-/merge_requests/",
         ] {
             assert!(PrRef::parse(raw).is_none(), "accepted {raw:?}");
+        }
+    }
+
+    #[test]
+    fn github_pr_errors_preserve_the_optional_parser_contract() {
+        use GitHubPrParseError::{InvalidUrl, NumberOverflow};
+
+        let url = "https://github.com/Acme/Repo/pull/18446744073709551615/";
+        let pr = PrRef::try_parse_github_pr(url).unwrap();
+        assert_eq!(pr.number(), u64::MAX);
+        assert_eq!(pr.repo().path().as_str(), "acme/repo");
+        assert_eq!(pr.route(), PrRoute::Pull);
+        assert_eq!(PrRef::parse(&pr.canonical_url()), Some(pr.clone()));
+        assert_eq!(PrRef::parse_github_pr(url), Some(pr));
+
+        for (suffix, error) in [
+            ("o/r/pull/18446744073709551616/", NumberOverflow),
+            ("../r/pull/18446744073709551616", InvalidUrl),
+            ("o/r/pull/18446744073709551616/files", InvalidUrl),
+            ("o/r/pull/0", InvalidUrl),
+            ("o/r/pull/01", InvalidUrl),
+            ("o/r/pull/١", InvalidUrl),
+        ] {
+            let raw = format!("https://github.com/{suffix}");
+            assert_eq!(PrRef::try_parse_github_pr(&raw), Err(error), "{raw}");
+            assert_eq!(PrRef::parse_github_pr(&raw), None, "{raw}");
         }
     }
 
