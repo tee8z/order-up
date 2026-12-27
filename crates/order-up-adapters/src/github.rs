@@ -689,10 +689,14 @@ pub(crate) fn checked_draft_body(
     }
 }
 
-/// Parse and validate a canonical GitHub pull request URL (`https://github.com/owner/repo/pull/N`).
+/// Parse a GitHub pull request URL with the adapter's malformed-input diagnostics.
+pub fn parse_pr_ref(url: &str) -> AdapterResult<PrRef> {
+    PrRef::try_parse_github_pr(url).map_err(|err| AdapterError::malformed(err.to_string()))
+}
+
+/// Return the normalized repository and number for callers that need the tuple.
 pub fn parse_pr_url(url: &str) -> AdapterResult<(String, u64)> {
-    let pr =
-        PrRef::try_parse_github_pr(url).map_err(|err| AdapterError::malformed(err.to_string()))?;
+    let pr = parse_pr_ref(url)?;
     Ok((pr.repo().path().as_str().to_owned(), pr.number()))
 }
 
