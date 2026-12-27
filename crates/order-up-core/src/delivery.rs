@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::assumptions::RunAssumptions;
+use crate::forge::{pr_number_digits, RepoPath, GITHUB_PR_URL_PREFIX};
 use crate::model::{DeliveryEventRow, RunRow, RunTransitionRow, VerifierVerdict, WorkingAgent};
 use crate::order_desk::OrderDetail;
 
@@ -120,30 +121,13 @@ pub struct DeliveryLedger {
 }
 
 /// Canonicalizes a GitHub PR URL (`delivery_times.py::canonical`).
+/// Delivery keys preserve the full decimal spelling even beyond `u64::MAX`.
 pub fn canonical_pr_url(raw: &str) -> Option<String> {
-    let rest = raw.strip_prefix("https://github.com/")?;
-    let (repo, num_str) = rest.rsplit_once("/pull/")?;
-    let (owner, name) = repo.split_once('/')?;
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return None;
-    }
-    let valid_part = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    };
-    if !valid_part(owner) || !valid_part(name) {
-        return None;
-    }
-    if num_str.is_empty()
-        || num_str.starts_with('0')
-        || !num_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    Some(format!(
-        "https://github.com/{}/pull/{num_str}",
-        repo.to_ascii_lowercase()
-    ))
+    let rest = raw.strip_prefix(GITHUB_PR_URL_PREFIX)?;
+    let (path, digits) = rest.rsplit_once("/pull/")?;
+    let repo = RepoPath::parse(path)?;
+    let digits = pr_number_digits(digits)?;
+    Some(format!("{GITHUB_PR_URL_PREFIX}{repo}/pull/{digits}"))
 }
 
 /// One frozen empirical forecast prediction from `delivery-forecasts.sqlite3`.
@@ -182,4 +166,90 @@ pub struct RunDetail {
     #[serde(rename = "shippedEnvironments")]
     pub shipped_environments: Vec<String>,
     pub order: Option<OrderDetail>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::canonical_pr_url;
+    use crate::forge::PrRef;
+
+    #[test]
+    fn delivery_preserves_decimal_text_across_the_pr_ref_limit() {
+        let max = format!("https://github.com/acme/repo/pull/{}", u64::MAX);
+        assert_eq!(canonical_pr_url(&max).as_deref(), Some(max.as_str()));
+        assert_eq!(
+            PrRef::parse_github_canonical(&max).map(|pr| pr.number()),
+            Some(u64::MAX)
+        );
+
+        for digits in ["18446744073709551616".to_owned(), "1234567890".repeat(400)] {
+            let url = format!("https://github.com/acme/repo/pull/{digits}");
+            assert_eq!(canonical_pr_url(&url).as_deref(), Some(url.as_str()));
+            assert!(PrRef::parse_github_canonical(&url).is_none());
+        }
+    }
+
+    #[test]
+    fn delivery_deduplicates_mixed_case_but_keeps_distinct_overflow_numbers() {
+        let first = "https://github.com/acme/repo/pull/18446744073709551616";
+        let next = "https://github.com/acme/repo/pull/18446744073709551617";
+        let keys = [
+            first,
+            "https://github.com/AcMe/REPO/pull/18446744073709551616",
+            next,
+        ]
+        .into_iter()
+        .map(|url| canonical_pr_url(url).unwrap())
+        .collect::<BTreeSet<_>>();
+        assert_eq!(keys, BTreeSet::from([first.to_owned(), next.to_owned()]));
+    }
+
+    #[test]
+    fn delivery_keeps_dot_segments_and_requires_exact_github_spelling() {
+        for (path, expected) in [("./Re_po-1", "./re_po-1"), ("Acme/..", "acme/..")] {
+            let url = format!("https://github.com/{path}/pull/1");
+            assert_eq!(
+                canonical_pr_url(&url),
+                Some(format!("https://github.com/{expected}/pull/1"))
+            );
+        }
+        for url in [
+            " https://github.com/a/b/pull/1",
+            "http://github.com/a/b/pull/1",
+            "https://GitHub.com/a/b/pull/1",
+            "https://github.com/a/b/Pull/1",
+            "https://github.com/a/b/pulls/1",
+            "https://github.com/a/b/-/merge_requests/1",
+            "https://github.com/a/b/pull/1/",
+            "https://github.com/a/b/pull/1?x",
+            "https://github.com/a/b/pull/1#x",
+            "https://github.com/a/b/c/pull/1",
+            "https://github.com//b/pull/1",
+            "https://github.com/a//pull/1",
+            "https://github.com/a/b%20c/pull/1",
+        ] {
+            assert_eq!(canonical_pr_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn delivery_and_pr_ref_reject_noncanonical_numbers() {
+        for digits in [
+            "",
+            "0",
+            "01",
+            "+1",
+            "-1",
+            "1 ",
+            "１２",
+            "1a",
+            "018446744073709551616",
+        ] {
+            let url = format!("https://github.com/a/b/pull/{digits}");
+            assert_eq!(canonical_pr_url(&url), None, "{url}");
+            assert!(PrRef::parse_github_canonical(&url).is_none(), "{url}");
+        }
+    }
 }
