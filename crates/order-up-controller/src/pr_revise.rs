@@ -7,7 +7,8 @@
 //! branch and updates the existing PR. It never force-pushes or rewrites the
 //! commits already on the PR.
 
-use order_up_adapters::github::{parse_pr_url, LandingPrInfo, PullRequestState};
+use order_up_adapters::github::{LandingPrInfo, PullRequestState};
+use order_up_core::forge::PrRef;
 use order_up_core::lessons::{
     pr_review_inputs, pr_revise_inputs, ORDER_UP_BRANCH_PREFIX, PR_REVIEW_TASK,
 };
@@ -21,6 +22,13 @@ pub const FRESH_RUN_HINT: &str =
 /// Normalize a GitHub PR URL for comparisons (case-insensitive, no trailing slash).
 pub fn normalize_pr_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Parse a GitHub PR in the configured repository. Each caller decides which
+/// PR number to check or retain.
+pub(crate) fn parse_pr_in_repository(url: &str, repository: &str) -> Option<PrRef> {
+    PrRef::parse_github_pr(url)
+        .filter(|pr| pr.repo().path().as_str().eq_ignore_ascii_case(repository))
 }
 
 /// Check that a live pull request may be continued by a `pr-revise` run.
@@ -41,13 +49,10 @@ pub fn check_revisable_pr(
             info.number
         ));
     }
-    match parse_pr_url(&info.url) {
-        Ok((repo, _)) if repo.eq_ignore_ascii_case(repository) => {}
-        _ => {
-            return Err(format!(
-                "{label} is not in the target repository `{repository}`."
-            ))
-        }
+    if parse_pr_in_repository(&info.url, repository).is_none() {
+        return Err(format!(
+            "{label} is not in the target repository `{repository}`."
+        ));
     }
     if info.state != PullRequestState::Open {
         return Err(format!(
@@ -196,6 +201,33 @@ mod tests {
     fn accepts_open_same_repo_order_up_pr() {
         assert_eq!(check(&info()), Ok(()));
         assert_eq!(check_revisable_pr(&info(), "ACME/App", "main", 111), Ok(()));
+    }
+
+    #[test]
+    fn revisable_pr_checks_the_metadata_number_and_the_url_repository() {
+        let mut live = info();
+        // The live check uses GitHub's number field even if the URL number differs.
+        live.url = "https://github.com/Acme/APP/pull/112/".to_owned();
+        assert_eq!(check(&live), Ok(()));
+        for url in [
+            "https://github.com/acme/other/pull/111",
+            "https://github.com/acme/app/pulls/111",
+            "https://github.com/acme/app/pull/0111",
+            "https://github.com/acme/app/pull/111//",
+            "https://github.com/acme/app/pull/18446744073709551616",
+        ] {
+            live.url = url.to_owned();
+            assert_eq!(
+                check(&live),
+                Err("PR #111 is not in the target repository `acme/app`.".to_owned()),
+                "{url}"
+            );
+        }
+        live.number = 112;
+        assert_eq!(
+            check(&live),
+            Err("PR #111: GitHub returned PR #112 instead.".to_owned())
+        );
     }
 
     #[test]

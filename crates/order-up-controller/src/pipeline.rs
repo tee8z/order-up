@@ -75,6 +75,7 @@ use crate::pr_evidence::{
     extract_acceptance_tests, render_pr_body_with_criteria, stage_env_matrix_counts,
     unrun_manifest_triggers, PrBodyInput,
 };
+use crate::pr_revise::parse_pr_in_repository;
 use crate::stages::plan_from_repo_with_fallback;
 
 /// Maximum automatic coder revision rounds triggered by an independent review
@@ -1819,18 +1820,17 @@ impl PipelineContext {
         profile: &TargetProfile,
         remote: &order_up_adapters::paseo::RemoteCandidateRef,
     ) -> Result<()> {
-        let Some((repo, number)) = remote
+        let Some(pr) = remote
             .pr_url
             .as_deref()
-            .and_then(|url| order_up_adapters::github::parse_pr_url(url).ok())
+            .and_then(|url| parse_pr_in_repository(url, &profile.repository))
         else {
             return Ok(());
         };
         // Ghost Kitchen assigns a branch from the run UUID even for tracker
         // issues whose identifier differs from the personal-assistant label.
         let short = &run.id[..run.id.len().min(8)];
-        if !repo.eq_ignore_ascii_case(&profile.repository)
-            || run.pr_url.is_some()
+        if run.pr_url.is_some()
             || !remote.branch.starts_with("order-up/")
             || (remote.branch != Self::run_branch_name(run)
                 && remote.branch != format!("order-up/pa-{short}-{short}"))
@@ -1849,7 +1849,7 @@ impl PipelineContext {
                 finished: Some(stamp),
                 outcome: Some("protected_paths".into()),
                 detail: Some(serde_json::to_string(&RejectedDraft {
-                    number,
+                    number: pr.number(),
                     branch: remote.branch.clone(),
                     head: remote.head.clone(),
                 })?),
@@ -5407,11 +5407,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 );
             }
             if let Some(ref reported_url) = remote.pr_url {
-                let matches_expected = order_up_adapters::github::parse_pr_url(reported_url)
-                    .ok()
-                    .is_some_and(|(repo, num)| {
-                        repo.eq_ignore_ascii_case(&profile.repository) && num == rv.pr_number
-                    });
+                let matches_expected = parse_pr_in_repository(reported_url, &profile.repository)
+                    .is_some_and(|pr| pr.number() == rv.pr_number);
                 if !matches_expected {
                     bail!(
                         "Revision of PR #{} reported mismatched pull request `{reported_url}`; expected `{}`.",
