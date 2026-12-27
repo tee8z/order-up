@@ -13,6 +13,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::command::{run_checked, run_tail_checked, CommandRunner, CommandSpec};
 use crate::error::{AdapterError, AdapterResult};
 use order_up_core::config::RequiredActionsChecks;
+use order_up_core::forge::PrRef;
 
 /// GitHub's official Actions App ID. Checks from other apps are excluded from
 /// required GitHub Actions diagnostics and rerun flake detection.
@@ -690,24 +691,9 @@ pub(crate) fn checked_draft_body(
 
 /// Parse and validate a canonical GitHub pull request URL (`https://github.com/owner/repo/pull/N`).
 pub fn parse_pr_url(url: &str) -> AdapterResult<(String, u64)> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?$")
-            .expect("valid PR URL regex")
-    });
-    let caps = re
-        .captures(url)
-        .ok_or_else(|| AdapterError::malformed("Expected a GitHub pull request URL"))?;
-    let repo = &caps[1];
-    if repo.split('/').any(|part| part == "." || part == "..") {
-        return Err(AdapterError::malformed(
-            "Expected a GitHub pull request URL",
-        ));
-    }
-    let number: u64 = caps[2]
-        .parse()
-        .map_err(|_| AdapterError::malformed("Invalid pull request number"))?;
-    Ok((repo.to_ascii_lowercase(), number))
+    let pr =
+        PrRef::try_parse_github_pr(url).map_err(|err| AdapterError::malformed(err.to_string()))?;
+    Ok((pr.repo().path().as_str().to_owned(), pr.number()))
 }
 
 /// Parse an RFC 3339 timestamp with mandatory UTC offset and convert to UTC.

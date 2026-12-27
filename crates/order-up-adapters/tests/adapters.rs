@@ -642,6 +642,50 @@ async fn ntfy_headers_and_announce_failure_isolation() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn github_pr_url_preserves_adapter_error_precedence() {
+    const INVALID: &str = "Expected a GitHub pull request URL";
+    const OVERFLOW: &str = "Invalid pull request number";
+
+    let check_error = |url: &str, expected: &str| match parse_pr_url(url) {
+        Err(AdapterError::Malformed { message }) => assert_eq!(message, expected, "{url:?}"),
+        other => panic!("expected malformed for {url:?}, got {other:?}"),
+    };
+
+    assert_eq!(
+        parse_pr_url("https://github.com/._-Org/PuLL/pull/18446744073709551615/").unwrap(),
+        ("._-org/pull".to_owned(), u64::MAX)
+    );
+    check_error("https://github.com/O/R/pull/18446744073709551616", OVERFLOW);
+    let long = "9".repeat(4096);
+    check_error(&format!("https://github.com/O/R/pull/{long}/"), OVERFLOW);
+    check_error(&format!("https://github.com/O/R/pull/{long}x"), INVALID);
+
+    // Invalid spelling takes precedence even when the decimal alone would overflow.
+    for digits in ["1", "18446744073709551616"] {
+        for url in [
+            format!("http://github.com/O/R/pull/{digits}"),
+            format!("https://GitHub.com/O/R/pull/{digits}"),
+            format!("https://github.com/Ö/R/pull/{digits}"),
+            format!("https://github.com/O//pull/{digits}"),
+            format!("https://github.com/./R/pull/{digits}"),
+            format!("https://github.com/O/../pull/{digits}/"),
+            format!("https://github.com/O/R/extra/pull/{digits}"),
+            format!("https://github.com/O/R/Pull/{digits}"),
+            format!("https://github.com/O/R/pulls/{digits}"),
+            format!("https://github.com/O/R/-/merge_requests/{digits}"),
+            format!("https://github.com/O/R/pull/0{digits}"),
+            format!("https://github.com/O/R/pull/+{digits}"),
+            format!("https://github.com/O/R/pull/{digits}//"),
+            format!("https://github.com/O/R/pull/{digits}?q"),
+            format!("https://github.com/O/R/pull/{digits}#files"),
+            format!("https://github.com/O/R/pull/{digits}\n"),
+        ] {
+            check_error(&url, INVALID);
+        }
+    }
+}
+
+#[test]
 fn github_url_and_lifecycle_validation() {
     assert_eq!(
         parse_pr_url("https://github.com/Example/order-up/pull/134/").unwrap(),

@@ -17,9 +17,11 @@ proptest! {
     fn parse_pr_url_round_trips_valid_github_urls(
         owner in "[a-zA-Z0-9][a-zA-Z0-9-]{0,20}",
         repo in "[a-zA-Z0-9][a-zA-Z0-9._-]{0,23}",
-        number in 1u64..1_000_000u64,
+        number in prop_oneof![1u64..1_000_000u64, 1u64..=u64::MAX],
+        trailing_slash in any::<bool>(),
     ) {
-        let url = format!("https://github.com/{owner}/{repo}/pull/{number}");
+        let slash = if trailing_slash { "/" } else { "" };
+        let url = format!("https://github.com/{owner}/{repo}/pull/{number}{slash}");
         let (parsed_repo, parsed_num) = parse_pr_url(&url).unwrap();
         prop_assert_eq!(parsed_repo, format!("{owner}/{repo}").to_ascii_lowercase());
         prop_assert_eq!(parsed_num, number);

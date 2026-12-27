@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::assumptions::RunAssumptions;
-use crate::forge::{pr_number_digits, RepoPath, GITHUB_PR_URL_PREFIX};
+use crate::forge::GitHubPrParts;
 use crate::model::{DeliveryEventRow, RunRow, RunTransitionRow, VerifierVerdict, WorkingAgent};
 use crate::order_desk::OrderDetail;
 
@@ -123,11 +123,7 @@ pub struct DeliveryLedger {
 /// Canonicalizes a GitHub PR URL (`delivery_times.py::canonical`).
 /// Delivery keys preserve the full decimal spelling even beyond `u64::MAX`.
 pub fn canonical_pr_url(raw: &str) -> Option<String> {
-    let rest = raw.strip_prefix(GITHUB_PR_URL_PREFIX)?;
-    let (path, digits) = rest.rsplit_once("/pull/")?;
-    let repo = RepoPath::parse(path)?;
-    let digits = pr_number_digits(digits)?;
-    Some(format!("{GITHUB_PR_URL_PREFIX}{repo}/pull/{digits}"))
+    Some(GitHubPrParts::parse(raw)?.canonical_url())
 }
 
 /// One frozen empirical forecast prediction from `delivery-forecasts.sqlite3`.
