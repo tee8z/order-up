@@ -4389,6 +4389,103 @@ async fn patch_id_carries_forward_review_on_clean_disjoint_rebase() {
 }
 
 #[tokio::test]
+async fn pr_watch_scopes_tracking_but_settles_even_without_a_delivery_identity() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let registry = h.controller.config().load_registry();
+    let reader = h.db.read_handle();
+    let original = "a".repeat(40);
+    let rebased = "b".repeat(40);
+    *h.github.head_sha.lock().unwrap() = rebased.clone();
+    let watch = || {
+        order_up_controller::pr_watch::watch_open_prs(
+            &h.db,
+            h.github.as_ref(),
+            h.tracker.as_ref(),
+            &registry,
+            "operator",
+            OffsetDateTime::now_utc(),
+        )
+    };
+
+    // Only the configured repository can refresh an open run's tracked head.
+    // Terminal settlement uses the raw URL and imports any valid GitHub identity.
+    for (issue_id, url, expected_head, delivery_repo) in [
+        (
+            91,
+            "https://github.com/ExAmPle/Demo/pull/42/",
+            &rebased,
+            Some("example/demo"),
+        ),
+        (
+            92,
+            "https://github.com/Other/Demo/pull/42",
+            &original,
+            Some("other/demo"),
+        ),
+        (
+            93,
+            "https://github.com/example/demo/pull/42//",
+            &original,
+            None,
+        ),
+    ] {
+        let identifier = format!("LAB-{issue_id}");
+        let run =
+            h.db.insert_run(order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id,
+                identifier: identifier.clone(),
+                title: "Watch a published PR".into(),
+                instructions: String::new(),
+                fingerprint: format!("watch-{issue_id}"),
+                target_id: "demo".into(),
+                profile_hash: registry.targets["demo"].digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".into(),
+                initial_summary: "Published".into(),
+            })
+            .await
+            .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run.run_id.clone(),
+            published_head: Some(original.clone()),
+            pr_url: Some(url.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        *h.github.pr_state.lock().unwrap() = PullRequestState::Open;
+        assert_eq!(watch().await.unwrap(), 0);
+        let open = reader.run_by_id(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(open.published_head.as_ref(), Some(expected_head), "{url}");
+        assert_eq!(open.pr_url.as_deref(), Some(url));
+
+        *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
+        assert_eq!(watch().await.unwrap(), 1, "{url}");
+        let settled = reader.run_by_id(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(settled.stage, "merged");
+        assert_eq!(settled.pr_url.as_deref(), Some(url));
+        let ledger = reader.delivery_ledger(&[identifier], &[]).await.unwrap();
+        if let Some(repo) = delivery_repo {
+            assert_eq!(ledger.imports.len(), 1);
+            let delivery = &ledger.imports[0];
+            assert_eq!(delivery.repository, repo);
+            assert_eq!(delivery.number, 42);
+            assert_eq!(delivery.url, url);
+        } else {
+            assert!(ledger.imports.is_empty(), "{url}");
+        }
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn pr_watch_tracks_rebased_pr_head() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let res = h

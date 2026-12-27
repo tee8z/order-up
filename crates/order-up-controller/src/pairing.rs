@@ -6,8 +6,8 @@ use std::path::Path;
 
 use anyhow::Result;
 use order_up_adapters::git::{GitOps, ReviewCommit};
-use order_up_adapters::github::parse_pr_url;
 use order_up_adapters::paseo::ReviewFinding;
+use order_up_core::forge::PrRef;
 use order_up_core::rounds::{
     ReviewActorRef, ReviewDecision, ReviewOverlap, ReviewRole, ReviewRoundDetail,
 };
@@ -336,16 +336,16 @@ fn history_signals(
 ) -> Vec<(i64, bool, bool)> {
     let mut evidence = Vec::new();
     for row in landed {
-        let pr = row
+        let pr_number = row
             .pr_url
             .as_deref()
-            .and_then(|url| parse_pr_url(url).ok())
-            .map(|(_, n)| n);
+            .and_then(PrRef::parse_github_pr)
+            .map(|pr| pr.number());
         let Some(index) = history.iter().position(|commit| {
             commit.sha == row.head
                 || row.revision.as_deref() == Some(&commit.sha)
                 || (row.tree.as_deref() == Some(&commit.tree)
-                    && pr.is_some_and(|n| commit.matches_pr(n)))
+                    && pr_number.is_some_and(|n| commit.matches_pr(n)))
         }) else {
             continue;
         };
@@ -419,6 +419,48 @@ mod tests {
             tree: String::new(),
             subject: String::new(),
             reverts: None,
+        }
+    }
+
+    #[test]
+    fn review_pairing_squash_requires_tree_and_exact_github_pr_number() {
+        let history = [ReviewCommit {
+            tree: "tree".into(),
+            subject: "fix: handle empty inputs (#42)".into(),
+            ..commit("squash")
+        }];
+        let signals = |url: &str, tree: &str| {
+            let mut rows = landed();
+            rows[0].tree = Some(tree.into());
+            rows[0].pr_url = Some(url.into());
+            history_signals(rows, &history, &["squash".into()])
+        };
+        let valid = "https://github.com/Example/Demo/pull/42/";
+        assert_eq!(signals(valid, "tree"), [(4, false, true)]);
+        assert!(signals(valid, "other").is_empty());
+        for url in [
+            "https://github.com/example/demo/pull/142",
+            "https://github.com/example/demo/pull/042",
+            "https://github.com/example/demo/pull/42//",
+            "https://github.com/example/../pull/42",
+            "https://github.com/example/demo/pulls/42",
+            "https://github.com/example/demo/pull/42?tab=files",
+            "https://github.com/example/demo/pull/18446744073709551616",
+        ] {
+            assert!(signals(url, "tree").is_empty(), "{url}");
+        }
+    }
+
+    #[test]
+    fn review_pairing_bad_url_does_not_hide_head_or_revision_matches() {
+        for sha in ["landed", "revision"] {
+            let mut rows = landed();
+            rows[0].pr_url = Some("invalid".into());
+            rows[0].revision = Some("revision".into());
+            assert_eq!(
+                history_signals(rows, &[commit(sha)], &[sha.into()]),
+                [(4, false, true)]
+            );
         }
     }
 
