@@ -8,9 +8,10 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use order_up_adapters::github::{detect_successful_rerun, parse_pr_url, GitHub, PullRequestState};
+use order_up_adapters::github::{detect_successful_rerun, GitHub, PullRequestState};
 use order_up_adapters::tracker::{CreateIssueRequest, Tracker};
 use order_up_core::config::ProjectRegistry;
+use order_up_core::forge::PrRef;
 use order_up_core::format_utc_seconds;
 use order_up_db::{
     OrderUpWriteDb, PrFlakeCheckRequest, RecordTerminalPrRequest, RecordTestOutcomeRequest,
@@ -53,15 +54,19 @@ pub async fn watch_open_prs(
             if tracked_head.len() != 40 {
                 continue;
             }
-            let Ok((repo_lower, number)) = parse_pr_url(url) else {
+            let Some(pr_ref) = PrRef::parse_github_pr(url) else {
                 continue;
             };
             let Some(profile) = registry.targets.get(&run.target_id) else {
                 continue;
             };
-            if !profile.repository.eq_ignore_ascii_case(&repo_lower) {
+            if !profile
+                .repository
+                .eq_ignore_ascii_case(pr_ref.repo().path().as_str())
+            {
                 continue;
             }
+            let number = pr_ref.number();
 
             if pr.head_ref_oid.len() == 40 {
                 let observed_head = pr.head_ref_oid.as_str();
@@ -401,18 +406,16 @@ pub async fn watch_open_prs(
             continue;
         };
 
-        let delivery = parse_pr_url(url)
-            .ok()
-            .map(|(repo_lower, number)| UpsertDeliveryPrRequest {
-                issue_ref: run.identifier.clone(),
-                repository: repo_lower,
-                number: number as i64,
-                opened_at: format_utc_seconds(opened),
-                merged_at: pr.merged_at.map(format_utc_seconds),
-                closed_at: pr.closed_at.map(format_utc_seconds),
-                url: url.clone(),
-                observed_at: observed_str.clone(),
-            });
+        let delivery = PrRef::parse_github_pr(url).map(|pr_ref| UpsertDeliveryPrRequest {
+            issue_ref: run.identifier.clone(),
+            repository: pr_ref.repo().path().as_str().to_owned(),
+            number: pr_ref.number() as i64,
+            opened_at: format_utc_seconds(opened),
+            merged_at: pr.merged_at.map(format_utc_seconds),
+            closed_at: pr.closed_at.map(format_utc_seconds),
+            url: url.clone(),
+            observed_at: observed_str.clone(),
+        });
 
         let accepted = db
             .settle_terminal_pr(
