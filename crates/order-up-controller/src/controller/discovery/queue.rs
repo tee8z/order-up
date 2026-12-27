@@ -6,8 +6,8 @@ use std::path::Path;
 
 use anyhow::Result;
 use order_up_adapters::git::VerifiedPrTree;
-use order_up_adapters::github::parse_pr_url;
 use order_up_core::config::TargetProfile;
+use order_up_core::forge::PrRef;
 use order_up_core::land_queue::{LandQueueEntry, LandQueueState, VerificationReceipt};
 use order_up_db::OrderUpReadDb;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -58,7 +58,9 @@ fn verified_tree(
     scope: &Integrations,
     now: OffsetDateTime,
 ) -> Option<VerifiedPrTree> {
-    let (repo, number) = parse_pr_url(&entry.pr_url).ok()?;
+    let pr = PrRef::parse_github_pr(&entry.pr_url)?;
+    let repo = pr.repo().path().as_str();
+    let number = pr.number();
     let head = entry.rebased_head.as_deref()?;
     let updated = OffsetDateTime::parse(&entry.updated_at, &Rfc3339).ok()?;
     let since = now - time::Duration::days(7);
@@ -75,7 +77,7 @@ fn verified_tree(
     }
     let receipt = receipts.iter().find(|r| {
         r.target_id == entry.target_id
-            && r.repository.eq_ignore_ascii_case(&repo)
+            && r.repository.eq_ignore_ascii_case(repo)
             && r.pr_number == Some(number)
             && r.commit_sha == head
             && !r.passed_stages.is_empty()
@@ -126,6 +128,29 @@ mod tests {
             .is_some()
         };
         assert!(eligible(&entry, receipt.clone()));
+        let mut candidate = entry.clone();
+        candidate.pr_url = "https://github.com/example/demo/pull/17".into();
+        assert!(eligible(&candidate, receipt.clone()));
+        for url in [
+            "http://github.com/example/demo/pull/17",
+            "https://other.example/example/demo/pull/17",
+            "https://github.com/example/demo/pulls/17",
+            "https://github.com/example/demo/-/merge_requests/17",
+            "https://github.com/example/demo/pull/17?tab=files",
+            "https://github.com/example/demo/pull/17//",
+            "https://github.com/example/demo/pull/017",
+            "https://github.com/example/other/pull/17",
+        ] {
+            candidate.pr_url = url.into();
+            assert!(!eligible(&candidate, receipt.clone()), "{url}");
+        }
+        // Even matching entry and receipt fields cannot legitimize a dot segment.
+        candidate.repository = "example/..".into();
+        candidate.pr_url = "https://github.com/example/../pull/17".into();
+        let mut dotted = receipt.clone();
+        dotted["repository"] = json!("example/..");
+        assert!(!eligible(&candidate, dotted));
+
         for (field, value) in [
             ("repository", json!("example/other")),
             ("pr_number", json!(18)),
