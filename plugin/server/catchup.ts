@@ -97,11 +97,12 @@ export async function readCatchupStateFile(file: string): Promise<CatchupState> 
     }
     throw error;
   }
-  const parsed = catchupStateSchema.safeParse(JSON.parse(raw));
-  if (!parsed.success) {
-    throw new Error(`Invalid catch-up state file at ${file}: ${parsed.error.message}`);
+  try {
+    return catchupStateSchema.parse(JSON.parse(raw));
+  } catch {
+    // Parser diagnostics can quote file contents or private record keys.
+    throw new Error("Invalid catch-up state file.");
   }
-  return parsed.data;
 }
 
 async function writeCatchupStateFile(file: string, state: CatchupState): Promise<void> {
@@ -461,7 +462,16 @@ export async function catchupStateHandler(
     }
   }
 
-  return state;
+  // Project only the RPC response, after any backfill has reloaded the file.
+  // Schema-valid receipts may predate the current redaction rules.
+  const receipts = { ...state.receipts };
+  for (const [key, receipt] of Object.entries(state.receipts)) {
+    // The board needs at and turnId for checked-state comparisons even when
+    // no displayable text survives.
+    const text = cleanReceiptText(receipt.text) ?? "Receipt unavailable.";
+    receipts[key] = { ...receipt, text };
+  }
+  return { ...state, receipts };
 }
 
 export async function catchupCheckHandler(

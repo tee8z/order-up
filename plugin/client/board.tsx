@@ -14,6 +14,7 @@ import {
   orderUpCatchupUncheck,
   type CatchupLayout,
 } from "../shared/catchup";
+import {cleanRpcError, formatCatchupError} from "./board-error";
 import {everyRow, marks, runStageLabel, signal, took} from "./board-view";
 import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
   encodeProjectGroup, encodeWorkspaceGroup, liveBoardData} from "./andon-view";
@@ -44,14 +45,6 @@ import {ProvidersView} from "./providers-view";
 import {AttemptSwimlane} from "./role-swimlane-view";
 import {useBuilderLive} from "./use-builder-live";
 import {useHostInfo} from "./use-host-info";
-
-function cleanRpcError(raw:string):string {
-  return raw
-    .replace(/^Request failed:\s*/i, "")
-    .replace(/\s+requestType=\S+/g, "")
-    .replace(/\s+code=\S+/g, "")
-    .trim();
-}
 
 type Colors = PluginScreenProps["theme"]["colors"];
 
@@ -376,13 +369,11 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     fetchState: catchupStateRpc,
     check: catchupCheckRpc,
     uncheck: catchupUncheckRpc,
-    onError: (message: string) => setNotice(cleanRpcError(message)),
   });
   catchupRpcsRef.current = {
     fetchState: catchupStateRpc,
     check: catchupCheckRpc,
     uncheck: catchupUncheckRpc,
-    onError: (message: string) => setNotice(cleanRpcError(message)),
   };
   // Keep one isolated catch-up coordinator per host so overlapping cards serialize per key,
   // independent successes survive another card's error, and stale polls never clobber updates.
@@ -392,10 +383,8 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
         fetchState: () => catchupRpcsRef.current.fetchState({ agentIds: backfillAgentIdsRef.current }),
         checkRpc: (input) => catchupRpcsRef.current.check(input),
         uncheckRpc: (input) => catchupRpcsRef.current.uncheck(input),
-        formatError: (error) =>
-          cleanRpcError(error instanceof Error ? error.message : String(error)) ||
-          "Failed to load catch-up state.",
-        onMutationError: (message) => catchupRpcsRef.current.onError(message),
+        formatError: formatCatchupError,
+        onMutationError: (message) => setNotice(message),
       }),
     [host.id],
   );
@@ -482,8 +471,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const serverLoading = shown.isLoading && !shown.data;
   const serverError = shown.isError;
   const serverErrorText = serverError
-    ? cleanRpcError(shown.error instanceof Error ? shown.error.message : String(shown.error)) ||
-      "Order Up server unreachable."
+    ? cleanRpcError(shown.error, "Order Up server unreachable.")
     : null;
   const exclColor = exclusiveAccent(c);
 
@@ -590,7 +578,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
         <Text accessibilityRole="alert" style={{color:c.foreground, fontSize:15, fontWeight:"700"}}>
           Connect this host to order-up-server</Text>
         <Text style={{color:c.foregroundMuted, fontSize:13, marginTop:4}}>
-          {cleanRpcError((shown.error as Error).message)}
+          {serverErrorText}
         </Text>
         <Text style={{color:c.foregroundMuted, fontSize:12, marginTop:6}}>
           1. Start order-up-server on this host and confirm GET /ready succeeds.{"\n"}

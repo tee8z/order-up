@@ -232,7 +232,7 @@ export function cleanReceiptText(raw: string | null | undefined, maxLen = MAX_RE
         .replace(/^\s*>\s?/, "")
         .replace(/^\s*[-*+]\s+/, "")
         .replace(/^\s*\d+\.\s+/, "")
-        .replace(/[*_`~]/g, "")
+        .replace(/[*_~]/g, "")
         .replace(/\s+/g, " ")
         .trim(),
     )
@@ -240,8 +240,11 @@ export function cleanReceiptText(raw: string | null | undefined, maxLen = MAX_RE
 
   if (lines.length === 0) return null;
 
-  // Join the first few meaningful lines into one crisp summary string.
-  const joined = lines.slice(0, 3).join(" · ").replace(/\s+/g, " ").trim();
+  // Keep backticks as value delimiters until the normalized labels have
+  // been checked. The initial scrub protects tokens containing underscores.
+  const normalized = scrubCatchupText(lines.slice(0, 3).join(" · "));
+  // Removing inline code marks can expose a new token on the display surface.
+  const joined = scrubCatchupText(normalized.replace(/`/g, "")).trim();
   if (!joined) return null;
   if (joined.length <= maxLen) return joined;
 
@@ -312,6 +315,473 @@ export function extractChannelLabelMetadata(
   return raw.startsWith("#") ? raw : `#${raw}`;
 }
 
+function backtickEnd(text: string, start: number): number {
+  let end = start;
+  while (text[end] === "`") end++;
+  return end;
+}
+
+type ValueSpan = { end: number; complete: boolean };
+
+// Start at the first content character, which may itself be the closer.
+// Backslashes toggle escape parity for the next character or whole code
+// run. A missing closer masks the remainder without proving completeness.
+function delimitedSpan(text: string, start: number, close: string): ValueSpan {
+  let escaped = false;
+  for (let i = start; i < text.length;) {
+    if (text[i] === "\\") {
+      escaped = !escaped;
+      i++;
+      continue;
+    }
+    const end = close[0] === "`" && text[i] === "`" ? backtickEnd(text, i) : i + 1;
+    if (!escaped && text[i] === close[0] && end - i === close.length) return { end, complete: true };
+    escaped = false;
+    i = end;
+  }
+  return { end: text.length, complete: false };
+}
+
+function quoteContentStart(text: string, start: number): number {
+  if (text[start] === "`") return backtickEnd(text, start);
+  return /["'“‘’]/.test(text[start]) ? start + 1 : start;
+}
+
+function quotedSpan(text: string, start: number): ValueSpan | null {
+  const content = quoteContentStart(text, start);
+  if (content === start) return null;
+  const open = text.slice(start, content);
+  const close = open === "“" ? "”" : open === "‘" ? "’" : open;
+  return delimitedSpan(text, content, close);
+}
+
+function quotedValueEnd(text: string, start: number): number | null {
+  return quotedSpan(text, start)?.end ?? null;
+}
+
+const PLAIN_FRAGMENT = /(?:\[redacted\]|[a-z0-9._~+/*=-])+/iy;
+
+// Each fragment advances the cursor. Lookahead reads only contiguous
+// fragments, never re-entering field recognition or apostrophe resolution.
+function valueFragment(text: string, start: number): ValueSpan | null {
+  PLAIN_FRAGMENT.lastIndex = start;
+  if (PLAIN_FRAGMENT.test(text)) return { end: PLAIN_FRAGMENT.lastIndex, complete: true };
+  return quotedSpan(text, start);
+}
+
+function flatValueSpan(text: string, start: number): ValueSpan {
+  let end = start;
+  while (end < text.length) {
+    const part = valueFragment(text, end);
+    if (!part) break;
+    if (!part.complete) return part;
+    end = part.end;
+  }
+  return { end, complete: end > start };
+}
+
+// Consume paired closing decoration without swallowing the next word.
+function decorationEnd(text: string, end: number, decoration: string): number {
+  const marks = decoration.replace(/\s/g, "");
+  for (let i = marks.length - 1; i >= 0; i--) {
+    let next = end;
+    while (next < text.length && /\s/.test(text[next])) next++;
+    if (text[next] !== marks[i]) break;
+    end = next + 1;
+  }
+  return end;
+}
+
+const CREDENTIAL_NAME = /(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key)/;
+const FIELD_NAME = new RegExp(CREDENTIAL_NAME.source + "|(?:proxy-)?authorization");
+
+function fieldPattern(name: RegExp): string {
+  return /(^|[\s{,(;?&])([*_~`]*)/.source
+    + `((?:--?)?["'“‘]?(?:${name.source})["'”’]?)`
+    + /([*_~`\s]*)([:=])/.source;
+}
+
+const ASSIGNMENT = new RegExp(fieldPattern(CREDENTIAL_NAME));
+const EXPLICIT_FIELD = new RegExp(fieldPattern(FIELD_NAME), "iy");
+const INNER_LABEL = new RegExp(EXPLICIT_FIELD.source + "|\\b(Bearer)(?=\\s)", "iy");
+const SCHEME_WORD = new RegExp([..."bearer"].join("[*_~`]*"), "gi");
+const ASSIGNED_SCHEME = new RegExp(ASSIGNMENT.source + "([*_~`\\s]*)" + SCHEME_WORD.source + "[*_~`]*\\s+", "gi");
+const SCHEME_PAIRS: Readonly<Record<string, string>> = {
+  "*": "*", "_": "_", "~": "~", "`": "`", "'": "'", '"': '"', "“": "”", "‘": "’",
+};
+
+// Parse the assignment through the scheme's separating whitespace as one
+// unit. Formatting may open on any component and close on a later one.
+// Carry an open code span forward so its entire value stays quoted.
+function normalizeAssignedSchemes(text: string): string {
+  let result = "";
+  let cursor = 0;
+  for (const match of text.matchAll(ASSIGNED_SCHEME)) {
+    const [header, boundary, , key, , separator, gap] = match;
+    let code = "";
+    for (const run of header.match(/`+/g) ?? []) {
+      if (!code) code = run;
+      else if (run === code) code = "";
+    }
+    result += text.slice(cursor, match.index) + boundary + key + separator;
+    cursor = match.index + header.length;
+    // A code span can end just after the gap but before the value.
+    if (code && backtickEnd(text, cursor) - cursor === code.length) {
+      cursor += code.length;
+      code = "";
+    }
+    result += (/^\s/.test(gap) ? " " : "") + code + "Bearer ";
+  }
+  return result + text.slice(cursor);
+}
+
+// Project only the six scheme letters and their wrappers to plain text. The
+// value must retain its original quotes, code runs and query boundaries.
+function normalizeBearerSchemes(text: string): string {
+  let result = "";
+  let cursor = 0;
+  for (const match of text.matchAll(SCHEME_WORD)) {
+    const word = match[0];
+    let start = match.index;
+    let end = start + word.length;
+    // A span can wrap just the first or last letters, e.g. **Be**arer.
+    // Complete spans inside the word must not take an enclosing delimiter.
+    const unpaired = new Set<string>();
+    for (const run of word.match(/\*+|_+|~+|`+/g) ?? []) {
+      if (!unpaired.delete(run)) unpaired.add(run);
+    }
+    while (unpaired.size && start > cursor) {
+      let left = start;
+      while (left > cursor && text[left - 1] === text[start - 1]) left--;
+      if (!unpaired.delete(text.slice(left, start))) break;
+      start = left;
+    }
+    while (unpaired.size && end < text.length) {
+      let right = end;
+      while (right < text.length && text[right] === text[end]) right++;
+      if (!unpaired.delete(text.slice(end, right))) break;
+      end = right;
+    }
+
+    // Peel paired wrappers from the inside out. A quote around the entire
+    // credential stays in place because it does not close at the scheme.
+    let separated = false;
+    while (start > cursor) {
+      let left = start;
+      let right = end;
+      while (left > cursor && /\s/.test(text[left - 1])) left--;
+      while (right < text.length && /\s/.test(text[right])) right++;
+      if (left === cursor || right === text.length || SCHEME_PAIRS[text[left - 1]] !== text[right]) break;
+      const padded = right > end;
+      if (text[right] === "`") {
+        const next = backtickEnd(text, right);
+        let first = left;
+        while (first > cursor && text[first - 1] === "`") first--;
+        if (left - first !== next - right) break;
+        start = first;
+        end = next;
+      } else {
+        start = left - 1;
+        end = right + 1;
+      }
+      separated ||= padded;
+    }
+    if (start > 0 && /\w/.test(text[start - 1])) continue;
+    while (end < text.length && /\s/.test(text[end])) {
+      separated = true;
+      end++;
+    }
+    if (!separated) continue;
+    if (isBearerProse(text, start, end)) continue;
+    result += text.slice(cursor, start) + "Bearer ";
+    cursor = end;
+  }
+  return result + text.slice(cursor);
+}
+
+// Recognize prose only in standalone scheme descriptions. Length alone
+// cannot distinguish an ordinary word from a short alphabetic credential.
+const BEARER_PROSE = /^(?:(?:is|was|not)\s+[a-z]|(?:authentication|authorization|tokens?)\s+(?:is|was|not|missing|required|optional|invalid)\b)/i;
+const NEGATIVE_AUXILIARY = /^(?:is|are|was|were|do|does|did|have|has|had|ca|could|wo|would|should|must|need|might)n(['’])t(?=\s+[a-z])/i;
+const WORD_SUFFIX = /^(?:s|t|re|ve|ll|d|m)(?=\s|$|[.,;:!?&#])/i;
+
+// Only a credential field forces the scheme into credential context. A
+// colon in an introductory remark has no authority over the next word.
+const EXPLICIT_NAME = new RegExp("^(?:--?)?(?:" + FIELD_NAME.source + ")$", "i");
+function hasCredentialField(text: string, schemeStart: number): boolean {
+  let before = schemeStart;
+  while (before > 0 && /[\s*_~`"'“‘]/.test(text[before - 1])) before--;
+  if (!before || !/[:=]/.test(text[before - 1])) return false;
+  before--;
+  while (before > 0 && /[\s*_~`"'”’]/.test(text[before - 1])) before--;
+  let start = before;
+  while (start > 0 && /[a-z0-9_-]/i.test(text[start - 1])) start--;
+  return EXPLICIT_NAME.test(text.slice(start, before).replace(/^_+/, ""));
+}
+
+// A quote paired on the key belongs to the key. An opener still pending
+// after the separator encloses the assignment and bounds its fragments.
+function assignmentValue(text: string, field: RegExpExecArray): { start: number; outer: string } {
+  const [prefix, , opening, key, closing] = field;
+  let start = field.index + prefix.length;
+  const ticks = opening.match(/`+/)?.[0] ?? "";
+  const code = closing.includes("`") ? "" : ticks;
+  // In `password:` `value` the first run after ':' closes the label.
+  const labelClosed = code.length > 0 && backtickEnd(text, start) - start === code.length;
+  if (labelClosed) start += code.length;
+  const quote = /^(?:--?)?(["'“‘])/.exec(key)?.[1];
+  if (quote && !key.endsWith(SCHEME_PAIRS[quote])) return { start, outer: SCHEME_PAIRS[quote] };
+  return { start, outer: labelClosed ? "" : code };
+}
+
+function bearerOuter(text: string, schemeStart: number): string {
+  const open = text[schemeStart - 1];
+  if (!/["'“‘`]/.test(open)) return "";
+  if (open !== "`") return SCHEME_PAIRS[open];
+  let first = schemeStart - 1;
+  while (text[first - 1] === open) first--;
+  return text.slice(first, schemeStart);
+}
+
+// Keep the scheme's exact position separate from the start of its payload.
+function fieldPayload(text: string, start: number): { from: number; schemeAt: number | null } {
+  let value = start;
+  while (value < text.length && /[\s*_~]/.test(text[value])) value++;
+  const scheme = /^Bearer\s[\s*_~]*/i.exec(text.slice(value));
+  return { from: value + (scheme?.[0].length ?? 0), schemeAt: scheme ? value : null };
+}
+
+// A marker and any attached suffix form one value. Preserve query separators.
+const QUERY_VALUE = /^(?:\[redacted\]|[^\s&#'"“”‘’`}\])])+/i;
+const TEXT_VALUE = /^(?:\[redacted\]|[^\s,;'"“”‘’`}\])])+/i;
+
+function bareValue(text: string, start: number, boundary: string): string {
+  const pattern = boundary === "?" || boundary === "&" ? QUERY_VALUE : TEXT_VALUE;
+  return pattern.exec(text.slice(start))?.[0] ?? "";
+}
+
+// Compare inner and outer masks at the same sentence boundary. A lone
+// period can itself be the value and must stay inside the mask.
+function valueEndBeforeSentencePeriod(text: string, start: number, end: number): number {
+  return end > start + 1 && text[end - 1] === "." && /\s/.test(text[end]) ? end - 1 : end;
+}
+
+// Probe the entire original field, including any part past a proposed
+// mask. This lexer never calls the masking or overlap logic.
+function fieldSpan(text: string, field: RegExpExecArray): ValueSpan & { schemeAt: number | null } {
+  const { start, outer } = field[6]
+    ? { start: field.index, outer: bearerOuter(text, field.index) }
+    : assignmentValue(text, field);
+  const { from, schemeAt } = fieldPayload(text, start);
+  if (outer) return { ...delimitedSpan(text, start, outer), schemeAt };
+  let value = from;
+  if (schemeAt === null) {
+    // An ordinary assignment can contain characters outside the Bearer
+    // alphabet. Use the same prefix boundary as the final redaction.
+    const prefix = bareValue(text, value, field[1]);
+    if (prefix) {
+      value += prefix.length;
+      if (!/['"“‘’`]/.test(text[value])) {
+        return { end: valueEndBeforeSentencePeriod(text, from, value), complete: true, schemeAt };
+      }
+    }
+  }
+  return { ...flatValueSpan(text, value), schemeAt };
+}
+
+// Rebase at the payload so ^ matches its first position even with a sticky
+// regex. Keep the full suffix: a key or value can cross the proposed end.
+function crossesMask(text: string, from: number, end: number): boolean {
+  if (from >= end || end >= text.length) return false;
+  const input = text.slice(from);
+  const limit = end - from;
+  let covered = 0;
+  let ownedScheme: number | null = null;
+  for (let i = 0; i < limit; i++) {
+    INNER_LABEL.lastIndex = i;
+    const field = INNER_LABEL.exec(input);
+    if (!field) continue;
+    // Only this field's leading Bearer is already accounted for. Continue
+    // probing every position inside its span for independent labels.
+    if (field[6] && i === ownedScheme) continue;
+    if (i < covered || INNER_LABEL.lastIndex > limit) return true;
+    const span = fieldSpan(input, field);
+    if (!span.complete || span.end > limit) return true;
+    ownedScheme = span.schemeAt;
+    covered = span.end;
+  }
+  return false;
+}
+
+// Only a complete field spanning the candidate quote can claim it. An
+// incomplete overlap must mask both interpretations, including the text
+// before the field. A field entirely inside a quoted fragment is just data.
+function attachedQuoteEnd(text: string, start: number, context: "contraction" | "credential"): number | null {
+  const { end, complete } = delimitedSpan(text, start + 1, text[start]);
+  if (!complete) return null;
+  for (let i = start + 1; i < end - 1; i++) {
+    EXPLICIT_FIELD.lastIndex = i;
+    const field = EXPLICIT_FIELD.exec(text);
+    if (!field) continue;
+    const span = fieldSpan(text, field);
+    if (span.end < end) {
+      i = span.end - 1;
+      continue;
+    }
+    if (!span.complete) return text.length;
+    // Only a recognized standalone contraction can introduce explanatory
+    // words between a sentence or line break and the independent field.
+    if (context === "contraction" && /[.!?]\s|[\r\n]/.test(text.slice(start + 1, i + 1))) return null;
+    // Within the same clause even a complete assignment can be part of
+    // the fragment. Only split at a fresh sentence or line. Otherwise
+    // the mask must cover the preceding text and the overlapping value.
+    let boundary = i;
+    while (boundary > start && /[ \t]/.test(text[boundary])) boundary--;
+    const separate = /\s/.test(text[i]) && /[.!?\r\n]/.test(text[boundary]);
+    return separate ? null : span.end;
+  }
+  return end;
+}
+
+function isBearerProse(text: string, schemeStart: number, tokenStart: number): boolean {
+  if (hasCredentialField(text, schemeStart)) return false;
+  const tail = text.slice(tokenStart);
+  if (BEARER_PROSE.test(tail)) return true;
+  const contraction = NEGATIVE_AUXILIARY.exec(tail);
+  if (!contraction) return false;
+  const apostrophe = tokenStart + contraction[0].indexOf(contraction[1]);
+  return attachedQuoteEnd(text, apostrophe, "contraction") === null;
+}
+
+// Give a following assignment its own pass through the ordinary label parser.
+// A separator inside a quoted value belongs to the value, except for a code
+// span around just the label and separator, as in Bearer `token:` value.
+function followsWithAssignment(text: string, start: number, adjacent: RegExp): boolean {
+  adjacent.lastIndex = start - 1;
+  if (!adjacent.test(text)) return false;
+  const separatorEnd = adjacent.lastIndex;
+  const quoteStart = start + (/^[*_~]+/.exec(text.slice(start))?.[0].length ?? 0);
+  const quoteEnd = quotedValueEnd(text, quoteStart);
+  if (quoteEnd === null || separatorEnd >= quoteEnd) return true;
+  return text[quoteStart] === "`" && text[separatorEnd] === "`" && backtickEnd(text, separatorEnd) === quoteEnd;
+}
+
+// Bearer values can alternate between plain, emphasized, quoted and already
+// masked fragments. A marker or closing code span need not end the token.
+function bearerValueEnd(text: string, schemeStart: number, start: number): number {
+  const outer = bearerOuter(text, schemeStart);
+  if (outer) {
+    const span = delimitedSpan(text, start, outer);
+    return span.complete ? span.end - outer.length : span.end;
+  }
+  // Spaces between emphasis and an opening quote belong to the wrapper.
+  const wrapper = /^[*_~\s]+(?=["'`“‘])/.exec(text.slice(start))?.[0] ?? "";
+  let end = start + wrapper.length;
+  while (end < text.length) {
+    if (end > start + wrapper.length && /['’]/.test(text[end])) {
+      // An attached quoted span wins even when it begins like a suffix.
+      // A lone suffix stays inside the mask. Other openers hide the rest.
+      const close = attachedQuoteEnd(text, end, "credential");
+      if (close !== null) {
+        end = close;
+      } else {
+        if (!/[a-z]/i.test(text[end - 1]) || !WORD_SUFFIX.test(text.slice(end + 1))) return text.length;
+        end++;
+      }
+      continue;
+    }
+    const part = valueFragment(text, end);
+    if (!part) break;
+    end = end === start + wrapper.length ? decorationEnd(text, part.end, wrapper) : part.end;
+  }
+  return end;
+}
+
+function redactCredentials(text: string): string {
+  // Parse the label separately. Emphasis can wrap the key, separator or
+  // entire assignment. Never let an unquoted match take just the emphasis.
+  const labels = new RegExp(ASSIGNMENT.source + "|\\b(Bearer)(?=\\s)", "gim");
+  const adjacent = new RegExp(labels.source, "iy");
+  let output = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = labels.exec(text)) !== null) {
+    const [, boundary = "", , key, , separator, standaloneBearer] = match;
+    const { start: valueStart, outer } = standaloneBearer
+      ? { start: match.index, outer: "" }
+      : assignmentValue(text, match);
+    if (outer) {
+      const span = delimitedSpan(text, valueStart, outer);
+      // Quotes remain in the key and its surrounding text. Code marks
+      // were stripped from the label, so consume the matching run too.
+      const keepClose = span.complete && outer[0] !== "`";
+      const space = /\s/.test(text[valueStart]) ? " " : "";
+      output += text.slice(cursor, match.index) + boundary + key + separator + space + "[redacted]";
+      if (crossesMask(text, fieldPayload(text, valueStart).from, span.end)) return output;
+      cursor = keepClose ? span.end - outer.length : span.end;
+      labels.lastIndex = cursor;
+      continue;
+    }
+    let start = valueStart;
+    const decoration = /^[*_~\s]+/.exec(text.slice(start))?.[0] ?? "";
+    start += decoration.length;
+    // Recognize the scheme before a bare assignment can consume just "Bearer".
+    const scheme = /^Bearer\s+/i.exec(text.slice(start));
+    let quotedEnd: number | null;
+    if (scheme) {
+      const tokenStart = start + scheme[0].length;
+      if (followsWithAssignment(text, tokenStart, adjacent)) {
+        if (standaloneBearer) continue;
+        quotedEnd = start + "Bearer".length;
+      } else {
+        if (standaloneBearer && isBearerProse(text, start, tokenStart)) continue;
+        quotedEnd = bearerValueEnd(text, start, tokenStart);
+      }
+    } else {
+      quotedEnd = quotedValueEnd(text, start);
+    }
+    let end: number;
+    if (quotedEnd === null) {
+      const value = bareValue(text, start, boundary);
+      if (!value && !decoration.trim()) continue;
+      end = start + value.length;
+    } else {
+      end = decorationEnd(text, quotedEnd, decoration);
+    }
+    // A mask can look like emphasis, and a bare value can include '&'. Stop
+    // only at another assignment, never inside quotes or at a literal '&def'.
+    const limit = quotedEnd === null ? end : start;
+    for (let i = valueStart; i < limit; i++) {
+      adjacent.lastIndex = i;
+      // A separator inside a quoted value belongs to that value. A quoted
+      // *key* on the other hand has its separator after the closing quote.
+      if (adjacent.test(text) && (quotedEnd === null || adjacent.lastIndex > quotedEnd)) {
+        end = i;
+        break;
+      }
+    }
+    // Consume attached fragments just as in lookahead, whether the
+    // independent assignment starts with a plain prefix or a quote.
+    if (!scheme && end > start && end < text.length) {
+      const continuation = /['"“‘’`]/.test(text[end]) || (quotedEnd !== null && text[end] !== ".");
+      if (continuation) end = flatValueSpan(text, end).end;
+    }
+    end = valueEndBeforeSentencePeriod(text, start, end);
+    const space = /\s/.test(text.slice(valueStart, Math.min(start, end))) ? " " : "";
+    const label = standaloneBearer ? "Bearer " : key + separator + space;
+    output += text.slice(cursor, match.index) + boundary + label + "[redacted]";
+    // The value quote may enclose the scheme or just its payload. Consume
+    // one leading scheme in either case, leaving any second one visible.
+    const from = scheme
+      ? quoteContentStart(text, fieldPayload(text, start).from)
+      : fieldPayload(text, quoteContentStart(text, start)).from;
+    if (crossesMask(text, from, end)) return output;
+    cursor = end;
+    labels.lastIndex = end;
+  }
+  return output + text.slice(cursor);
+}
+
 /**
  * Redacts common secret tokens (`Bearer`, `gh*`, `github_pat_*`, `sk-*`, `nsec1*`, `xox*`),
  * quoted/unquoted/JSON key-value credentials, host filesystem paths, control/bidi characters,
@@ -319,20 +789,12 @@ export function extractChannelLabelMetadata(
  */
 export function scrubCatchupText(raw: string): string {
   if (typeof raw !== "string") return "";
-  return raw
-    .replace(CONTROL_CHARS, " ")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+  // Replacing a recognizable token prefix first can leave its formatted tail.
+  const schemes = normalizeBearerSchemes(raw.replace(CONTROL_CHARS, " "));
+  return redactCredentials(normalizeAssignedSchemes(schemes))
     .replace(
       /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-)?[A-Za-z0-9_-]{16,}|nsec1[0-9a-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])/g,
       "[redacted]",
-    )
-    .replace(
-      /([?&])((?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|private[_-]?key)=)(?:"[^"\r\n]*(?:"|(?=\r?\n|$))|'[^'\r\n]*(?:'|(?=\r?\n|$))|`[^`\r\n]*(?:`|(?=\r?\n|$))|[^\s&#'"`}\])]+)/gi,
-      "$1$2[redacted]",
-    )
-    .replace(
-      /(^|[\s{,(;])((?:--?)?["']?(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"\r\n]*(?:"|(?=\r?\n|$))|'[^'\r\n]*(?:'|(?=\r?\n|$))|`[^`\r\n]*(?:`|(?=\r?\n|$))|[^\s,;'"`}\])]+)/gi,
-      "$1$2[redacted]",
     )
     .replace(
       /(^|[\s(`"'=:,])(?:\/(?:Users|home|var|tmp|etc|opt|srv|root|private|nix|run\/secrets)\/[^\s)`"',;]+|[A-Za-z]:\\[^\s)`"',;]+)/g,
