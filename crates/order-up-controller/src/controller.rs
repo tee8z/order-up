@@ -26,7 +26,7 @@ use order_up_adapters::cluster::{
 };
 use order_up_adapters::command::{CommandRunner, TokioCommandRunner};
 use order_up_adapters::git::GitOps;
-use order_up_adapters::github::{GhCliClient, GitHub, PullRequestState};
+use order_up_adapters::github::{parse_pr_ref, GhCliClient, GitHub, PullRequestState};
 use order_up_adapters::notify::{announce, Notification, NotifyChannel, NtfyClient};
 use order_up_adapters::paseo::{
     FindSessionQuery, LaunchWatcherRequest, ObservedSession, Paseo, PaseoCliClient, PaseoConfig,
@@ -42,6 +42,7 @@ use order_up_core::dreams::{
     MAX_DREAMS_LESSON_LIMIT,
 };
 use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRunRequest};
+use order_up_core::forge::PrRef;
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
     friction_upkeep_fingerprint, rule_promotions, run_task_kind, skill_consolidate_lesson_ids,
@@ -6989,14 +6990,10 @@ impl Controller {
         let pr_url_raw = pr_url.map(str::trim).filter(|s| !s.is_empty());
         let pr_number_raw = pr_number;
         if let Some(url) = pr_url_raw {
-            let (repo, num) = order_up_adapters::github::parse_pr_url(url)
+            let pr = parse_pr_ref(url)
                 .map_err(|err| anyhow!("Invalid pr_url for {label} run: {err}"))?;
-            if !repo.eq_ignore_ascii_case(&profile.repository) {
-                bail!(
-                    "pr_url repository `{repo}` does not match target `{target_id}` repository `{}`.",
-                    profile.repository
-                );
-            }
+            validate_pr_repository(&pr, target_id, &profile.repository)?;
+            let num = pr.number();
             if let Some(explicit) = pr_number_raw {
                 if explicit != num {
                     bail!("pr_number ({explicit}) does not match pr_url (#{num}).");
@@ -7896,13 +7893,8 @@ impl Controller {
             .filter(|s| !s.is_empty())
         {
             Some(url) => {
-                let (pr_repo, _) = order_up_adapters::github::parse_pr_url(url)?;
-                if !pr_repo.eq_ignore_ascii_case(&profile.repository) {
-                    bail!(
-                        "pr_url repository `{pr_repo}` does not match target `{target_id}` repository `{}`.",
-                        profile.repository
-                    );
-                }
+                let pr = parse_pr_ref(url)?;
+                validate_pr_repository(&pr, &target_id, &profile.repository)?;
                 Some(url.to_owned())
             }
             None => None,
@@ -9696,6 +9688,15 @@ fn parse_regression_fix_task_spec(task_val: &Value) -> Result<String> {
         inputs.insert("report".into(), json!(report));
     }
     Ok(serde_json::to_string(&json!({ "inputs": inputs }))?)
+}
+
+fn validate_pr_repository(pr: &PrRef, target_id: &str, repository: &str) -> Result<()> {
+    let repo = pr.repo().path().as_str();
+    ensure!(
+        repo.eq_ignore_ascii_case(repository),
+        "pr_url repository `{repo}` does not match target `{target_id}` repository `{repository}`."
+    );
+    Ok(())
 }
 
 fn validate_safe_branch(branch: &str) -> Result<()> {
