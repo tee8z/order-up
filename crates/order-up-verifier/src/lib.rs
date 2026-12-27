@@ -4,12 +4,15 @@
 
 pub mod backup;
 pub mod browser;
+pub mod browser_driver;
+pub mod browser_locator;
 pub mod candidate_paths;
 pub mod check;
 pub mod coder_launch;
 pub mod linode_monitor;
 pub mod opencode_probe;
 pub mod parts;
+pub mod phone_driver;
 pub mod projects;
 pub mod sandbox;
 pub mod tasks;
