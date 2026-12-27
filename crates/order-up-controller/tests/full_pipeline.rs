@@ -10965,6 +10965,94 @@ async fn simultaneous_hosted_orders_prefer_distinct_available_workers() {
 }
 
 #[tokio::test]
+async fn review_request_checks_url_then_repository_then_explicit_number() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let request = |url: &str| {
+        json!({
+            "action": "enqueue_run", "kind": "review", "target_id": "demo",
+            "title": "Review PR", "instructions": "Review the pull request without editing.",
+            "pr_number": 77, "pr_url": url
+        })
+    };
+    for (url, expected) in [
+        (
+            "https://github.com/Other/App/pull/078",
+            "Invalid pr_url for Review-only run: Expected a GitHub pull request URL",
+        ),
+        (
+            "https://github.com/Other/App/pull/18446744073709551616",
+            "Invalid pr_url for Review-only run: Invalid pull request number",
+        ),
+        (
+            "https://github.com/Other/App/pull/78",
+            "pr_url repository `other/app` does not match target `demo` repository `example/demo`.",
+        ),
+        (
+            "https://github.com/Example/Demo/pull/78/",
+            "pr_number (77) does not match pr_url (#78).",
+        ),
+    ] {
+        let err = h.controller.handle_rpc(request(url)).await.unwrap_err();
+        assert_eq!(err.to_string(), expected, "{url}");
+    }
+
+    let url = "https://github.com/Example/Demo/pull/77";
+    let queued = h
+        .controller
+        .handle_rpc(request(&format!("  {url}/\n")))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    let task: Value = serde_json::from_str(row.task_spec.as_deref().unwrap()).unwrap();
+    assert_eq!(task["inputs"]["pr_url"], url);
+    assert_eq!(task["inputs"]["pr_number"], 77);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn attach_session_preserves_adapter_errors_and_trimmed_pr_spelling() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let request = |url: &str| {
+        json!({
+            "action": "attach_session", "target_id": "demo",
+            "title": "Attach PR", "instructions": "Finish the work on this branch.",
+            "agent_id": Uuid::new_v4().to_string(), "provider": "kitchen-claude",
+            "branch": "feat/adopted", "pr_url": url
+        })
+    };
+    let invalid = h
+        .controller
+        .handle_rpc(request("https://github.com/Other/App/pull/0"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        invalid.downcast_ref::<AdapterError>(),
+        Some(AdapterError::Malformed { message }) if message == "Expected a GitHub pull request URL"
+    ));
+    let foreign = h
+        .controller
+        .handle_rpc(request("https://github.com/Other/App/pull/77"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        foreign.to_string(),
+        "pr_url repository `other/app` does not match target `demo` repository `example/demo`."
+    );
+
+    let url = "https://github.com/Example/Demo/pull/77/";
+    let attached = h
+        .controller
+        .handle_rpc(request(&format!("  {url}\n")))
+        .await
+        .unwrap();
+    let id = attached["run_id"].as_str().unwrap();
+    let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    assert_eq!(row.pr_url.as_deref(), Some(url));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn trackerless_pa_enqueue_and_attach_session_work_without_lific() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
 

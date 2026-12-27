@@ -66,6 +66,62 @@ async fn transition(h: &TestHarness, id: &str, stage: &str) {
 }
 
 #[tokio::test]
+async fn draft_description_authorizes_the_stored_pr_and_returns_its_raw_url() {
+    let h = landing_harness("merge='review'", false).await;
+    let id = bound_run(&h, "engineering", 7, "needs_you").await;
+    let head = "a".repeat(40);
+    let mut draft = register_open_pr(&h.github, 7, "order-up/guide-7", &head);
+    draft.is_draft = true;
+    h.github.landing_prs.lock().unwrap().insert(7, draft);
+    let req = json!({"action":"draft_description","run_id":id,"head":head});
+    let set_url = |url: &str| {
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            pr_url: Some(url.to_owned()),
+            ..Default::default()
+        })
+    };
+
+    set_url(" https://github.com/Example/Demo/pull/7/")
+        .await
+        .unwrap();
+    let unbound = rpc_with_origin(&h.controller, req.clone(), trusted("other"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unbound.to_string(),
+        "Use the conversation that submitted this run"
+    );
+    let invalid = rpc_with_origin(&h.controller, req.clone(), trusted("engineering"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        invalid.downcast_ref::<AdapterError>(),
+        Some(AdapterError::Malformed { message }) if message == "Expected a GitHub pull request URL"
+    ));
+
+    set_url("https://github.com/Other/Demo/pull/7/")
+        .await
+        .unwrap();
+    let foreign = rpc_with_origin(&h.controller, req.clone(), trusted("engineering"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        foreign.to_string(),
+        "Expected a stopped run or open PR with the current target, branch and full commit SHA"
+    );
+
+    let url = "https://github.com/Example/Demo/pull/7/";
+    set_url(url).await.unwrap();
+    let preview = rpc_with_origin(&h.controller, req, trusted("engineering"))
+        .await
+        .unwrap();
+    assert_eq!(preview["pr_url"], url);
+    assert!(h.github.updated_pr_bodies.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn description_edit_requires_current_draft_and_preserves_review_and_unrelated_text() {
     let h = landing_harness("merge='review'", false).await;
     let id = bound_run(&h, "engineering", 7, "needs_you").await;

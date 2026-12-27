@@ -5,7 +5,7 @@ use crate::rpc::{
     DraftDescriptionRpcRequest, EditDraftDescriptionRpcRequest, LinkReplacementRpcRequest,
 };
 use anyhow::{ensure, Context, Result};
-use order_up_adapters::github::parse_pr_url;
+use order_up_adapters::github::parse_pr_ref;
 use order_up_core::{config::RuntimeMode, git_queue::MergeMode, lessons::ORDER_UP_BRANCH_PREFIX};
 use order_up_db::{AppendRunThreadEventRequest, ACTIVE_STAGES};
 use serde_json::{json, Value};
@@ -92,7 +92,9 @@ impl Controller {
             .pr_url
             .as_deref()
             .context("Expected an existing draft")?;
-        let (repo, number) = parse_pr_url(url)?;
+        let pr = parse_pr_ref(url)?;
+        let repo = pr.repo().path().as_str();
+        let number = pr.number();
         let branch = run
             .published_branch
             .as_deref()
@@ -107,13 +109,13 @@ impl Controller {
                 && head.bytes().all(|c| c.is_ascii_hexdigit())
                 && branch.starts_with(ORDER_UP_BRANCH_PREFIX)
                 && run.profile_hash == profile.digest()
-                && profile.repository.eq_ignore_ascii_case(&repo)
+                && profile.repository.eq_ignore_ascii_case(repo)
                 && !profile.uses_git_queue()
                 && profile.merge.mode == MergeMode::Review,
             "Expected a stopped run or open PR with the current target, branch and full commit SHA"
         );
         let github = &self.deps.github;
-        let read = || github.draft_body(&repo, number, branch, &profile.branch, head);
+        let read = || github.draft_body(repo, number, branch, &profile.branch, head);
         let edit = match &action {
             DraftAction::Read(_) => {
                 let body = read().await?;
@@ -176,7 +178,7 @@ impl Controller {
             !updated.trim().is_empty() && updated.len() <= 60_000,
             "Invalid draft description size"
         );
-        github.update_pr_body(&repo, number, &updated).await?;
+        github.update_pr_body(repo, number, &updated).await?;
         ensure!(
             read().await? == updated,
             "Could not confirm the edit. Inspect the draft before retrying."
