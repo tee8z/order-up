@@ -719,14 +719,15 @@ pub fn validate_pr_lifecycle(
     let obj = pull
         .as_object()
         .ok_or_else(|| AdapterError::malformed("GitHub returned a non-object pull request"))?;
+    let wrong_pr = || AdapterError::malformed("GitHub returned another pull request");
     let remote_number = obj
         .get("number")
         .and_then(Value::as_u64)
-        .ok_or_else(|| AdapterError::malformed("GitHub returned another pull request"))?;
+        .ok_or_else(wrong_pr)?;
     let html_url = obj
         .get("html_url")
         .and_then(Value::as_str)
-        .ok_or_else(|| AdapterError::malformed("GitHub returned another pull request"))?;
+        .ok_or_else(wrong_pr)?;
     let base_repo = obj
         .get("base")
         .and_then(|b| b.get("repo"))
@@ -735,13 +736,12 @@ pub fn validate_pr_lifecycle(
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    if remote_number != number
-        || parse_pr_url(html_url)? != (repo_lower.clone(), number)
-        || base_repo != repo_lower
-    {
-        return Err(AdapterError::malformed(
-            "GitHub returned another pull request",
-        ));
+    if remote_number != number {
+        return Err(wrong_pr());
+    }
+    let pr = parse_pr_ref(html_url)?;
+    if pr.repo().path().as_str() != repo_lower || pr.number() != number || base_repo != repo_lower {
+        return Err(wrong_pr());
     }
 
     let opened_raw = obj
@@ -1669,7 +1669,7 @@ impl GhCliClient {
 #[async_trait]
 impl GitHub for GhCliClient {
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
-        parse_pr_url(url)?;
+        parse_pr_ref(url)?;
         let raw = self
             .run_gh_json(
                 vec![
@@ -1933,7 +1933,7 @@ impl GitHub for GhCliClient {
         }
         let out = run_checked(self.runner.as_ref(), spec).await?;
         let url = out.stdout_utf8()?.trim().to_string();
-        parse_pr_url(&url)?;
+        parse_pr_ref(&url)?;
         Ok(url)
     }
 
@@ -2710,5 +2710,106 @@ impl GitHub for GhCliClient {
             )
             .await?;
         Ok(parse_commit_checks(&check_runs, Some(&combined_status)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::CommandOutput;
+    use serde_json::json;
+
+    #[test]
+    fn lifecycle_preserves_pr_identity_and_error_order() {
+        let validate = |number: u64, url: &str, base: &str| {
+            let pull = json!({
+                "number": number, "html_url": url, "base": {"repo": {"full_name": base}},
+                "state": "open", "created_at": "2026-01-01T00:00:00Z"
+            });
+            validate_pr_lifecycle("Acme/App", 42, &pull, OffsetDateTime::UNIX_EPOCH)
+        };
+        let url = "https://github.com/ACME/App/pull/42/";
+        let receipt = validate(42, url, "acme/APP").unwrap();
+        assert_eq!(receipt.repository, "acme/app");
+        assert_eq!(receipt.number, 42);
+        assert_eq!(receipt.url, "https://github.com/ACME/App/pull/42");
+
+        let wrong = "GitHub returned another pull request";
+        let overflow = "https://github.com/acme/app/pull/18446744073709551616";
+        for (number, html, base, expected) in [
+            (43, overflow, "acme/app", wrong),
+            (42, overflow, "other/app", "Invalid pull request number"),
+            (42, "bad", "other/app", "Expected a GitHub pull request URL"),
+            (42, "https://github.com/acme/app/pull/43", "acme/app", wrong),
+            (
+                42,
+                "https://github.com/other/app/pull/42",
+                "acme/app",
+                wrong,
+            ),
+            (42, url, "other/app", wrong),
+        ] {
+            match validate(number, html, base) {
+                Err(AdapterError::Malformed { message }) => assert_eq!(message, expected, "{html}"),
+                other => panic!("expected malformed for {html}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_validates_pr_urls_without_rewriting_them() {
+        const URL: &str = "https://github.com/Acme/App/pull/42/";
+        struct Gh(&'static str);
+        #[async_trait]
+        impl CommandRunner for Gh {
+            async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let stdout = match spec.args[1].as_str() {
+                    "create" => format!("  {}\n", self.0),
+                    "view" => {
+                        assert_eq!(spec.args[2], URL);
+                        json!({
+                            "url": "https://github.com/ACME/app/pull/42",
+                            "state": "OPEN", "headRefOid": "abc"
+                        })
+                        .to_string()
+                    }
+                    other => panic!("unexpected gh subcommand {other}"),
+                };
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: stdout.into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(&self, _: CommandSpec, _: usize) -> AdapterResult<CommandOutput> {
+                panic!("unexpected tail request")
+            }
+        }
+
+        let client = GhCliClient::new(Arc::new(Gh(URL)));
+        let request = CreateDraftPrRequest {
+            repository: "acme/app".into(),
+            base_branch: "main".into(),
+            head_branch: "topic".into(),
+            title: "Draft".into(),
+            body_file: "body.md".into(),
+            cwd: None,
+        };
+        let url = client.create_draft_pr(&request).await.unwrap();
+        assert_eq!(url, URL);
+        let view = client.view_pr(&url).await.unwrap();
+        assert_eq!(view.url, "https://github.com/ACME/app/pull/42");
+        let invalid = "https://github.com/acme/app/pull/042";
+        let bad_reply = GhCliClient::new(Arc::new(Gh(invalid)));
+        for error in [
+            client.view_pr(invalid).await.unwrap_err(),
+            bad_reply.create_draft_pr(&request).await.unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                AdapterError::Malformed { message } if message == "Expected a GitHub pull request URL"
+            ));
+        }
     }
 }

@@ -20,7 +20,7 @@ use url::Url;
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::github::{
     classify_ci_billing, classify_ci_runner_image, extract_step_test_names, install_step_regex,
-    parse_commit_checks, parse_landing_pr_graphql, parse_pr_ready_state, parse_pr_url,
+    parse_commit_checks, parse_landing_pr_graphql, parse_pr_ready_state, parse_pr_ref,
     parse_rfc3339_utc, reduce_owner_reviews, test_step_regex, validate_expected_head_sha,
     validate_pr_lifecycle, verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary,
     CiFailureReason, CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub,
@@ -790,9 +790,9 @@ impl GitHub for HttpGitHubClient {
     }
 
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
-        let (repo, number) = parse_pr_url(url)?;
+        let pr = parse_pr_ref(url)?;
         let raw = self
-            .get_json(&format!("repos/{repo}/pulls/{number}"))
+            .get_json(&format!("repos/{}/pulls/{}", pr.repo().path(), pr.number()))
             .await?;
 
         let remote_url = raw
@@ -995,7 +995,7 @@ impl GitHub for HttpGitHubClient {
             .and_then(Value::as_str)
             .ok_or_else(|| AdapterError::malformed("PR create response missing html_url"))?
             .to_owned();
-        parse_pr_url(&url)?;
+        parse_pr_ref(&url)?;
         Ok(url)
     }
 
@@ -1958,6 +1958,62 @@ mod tests {
         assert!(err.is_refused());
         assert_eq!(err.status_code(), Some(401));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn http_pr_lookup_normalizes_only_the_request_path() {
+        const CREATED: &str = "https://github.com/Acme/App/pull/42/";
+        const OVERFLOW: &str = "https://github.com/acme/overflow/pull/18446744073709551616";
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/pulls",
+                post(|| async { Json(json!({"html_url": CREATED})) }),
+            )
+            .route(
+                "/repos/acme/overflow/pulls",
+                post(|| async { Json(json!({"html_url": OVERFLOW})) }),
+            )
+            .route(
+                "/repos/acme/app/pulls/42",
+                get(|| async {
+                    Json(json!({
+                        "html_url": "https://github.com/ACME/app/pull/42",
+                        "state": "open", "head": {"sha": "abc"}
+                    }))
+                }),
+            );
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: spawn_mock_github(app).await,
+            ..Default::default()
+        })
+        .unwrap();
+        let body = tempfile::NamedTempFile::new().unwrap();
+        let request = CreateDraftPrRequest {
+            repository: "acme/app".into(),
+            base_branch: "main".into(),
+            head_branch: "topic".into(),
+            title: "Draft".into(),
+            body_file: body.path().to_owned(),
+            cwd: None,
+        };
+        let url = client.create_draft_pr(&request).await.unwrap();
+        assert_eq!(url, CREATED);
+        let view = client.view_pr(&url).await.unwrap();
+        assert_eq!(view.url, "https://github.com/ACME/app/pull/42");
+
+        let overflow = CreateDraftPrRequest {
+            repository: "acme/overflow".into(),
+            ..request
+        };
+        for error in [
+            client.view_pr(OVERFLOW).await.unwrap_err(),
+            client.create_draft_pr(&overflow).await.unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                AdapterError::Malformed { message } if message == "Invalid pull request number"
+            ));
+        }
     }
 
     #[tokio::test]
