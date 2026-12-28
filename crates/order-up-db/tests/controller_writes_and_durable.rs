@@ -95,6 +95,63 @@ fn sample_run_req(issue_id: i64, ident: &str, stage: &str) -> InsertRunRequest {
 }
 
 #[tokio::test]
+async fn run_pr_observation_failure_rolls_back_the_run_and_delivery_event() {
+    use sqlx::ConnectOptions as _;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+    let id = db
+        .insert_run_with_repository(
+            sample_run_req(101, "T-101", "publishing"),
+            "acme/repo".into(),
+            Some("github.com".into()),
+        )
+        .await
+        .unwrap()
+        .run_id;
+    let read = db.read_handle();
+    let original = read.run_by_id(&id).await.unwrap().unwrap();
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_observation BEFORE INSERT ON run_pr_observations
+         BEGIN SELECT RAISE(ABORT, 'forced observation failure'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let err = db
+        .update_run_fields(UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            stage: Some("pr_open".into()),
+            pr_url: Some("https://other.example/other/repo/pull/2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("forced observation failure"),
+        "{err}"
+    );
+    assert_eq!(read.run_by_id(&id).await.unwrap().unwrap(), original);
+    let intact: bool = sqlx::query_scalar(
+        "SELECT o.state = 'blank' AND o.parser_version = 1
+            AND p.repository = 'acme/repo' AND p.forge_authority = 'github.com'
+            AND (SELECT count(*) FROM delivery_events WHERE run_id = o.run_id) = 1
+         FROM run_pr_observations o JOIN run_provenance p USING (run_id) WHERE o.run_id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(intact);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
 async fn startup_recovery_reconciles_all_executing_stages_and_settles_stops() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("runs.sqlite3");

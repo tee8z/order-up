@@ -1,5 +1,9 @@
-use order_up_db::MIGRATOR;
+use order_up_db::{
+    CompleteLandConflictRecoveryRequest, CompletePublicationRequest, ControllerStore,
+    RecordTerminalPrRequest, UpdateRunFieldsRequest, MIGRATOR,
+};
 use sqlx::{migrate::Migrator, Connection, SqliteConnection};
+use time::OffsetDateTime;
 
 const INSERT_RUN: &str = "INSERT INTO runs
     (id, issue_id, identifier, title, instructions, fingerprint, stage, created, updated, pr_url)
@@ -29,6 +33,226 @@ async fn count(conn: &mut SqliteConnection) -> i64 {
         .fetch_one(conn)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn field_updates_observe_final_bytes_without_backfilling_or_downgrading() {
+    let mut conn = fresh().await;
+    let store = ControllerStore::default();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let mut req = UpdateRunFieldsRequest {
+        run_id: "r".into(),
+        summary: Some("progress".into()),
+        ..Default::default()
+    };
+    store.update_run_fields(&mut conn, &req, now).await.unwrap();
+    assert_eq!(count(&mut conn).await, 0);
+    observe(&mut conn).await;
+    sqlx::query("UPDATE run_pr_observations SET parser_version = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    req.pr_url = Some("https://GitHub.com/Acme/Repo/pull/1".into());
+    store.update_run_fields(&mut conn, &req, now).await.unwrap();
+    let version: i64 = sqlx::query_scalar("SELECT parser_version FROM run_pr_observations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(version, 2);
+
+    for (url, expected) in [
+        (" \x0b\t", "blank"),
+        ("https://a@host/a/b/pull/2", "invalid"),
+        ("https://a\x7fb/a/b/pull/2", "invalid"),
+        ("https://host/a/b/pull/2#x\0y", "invalid"),
+    ] {
+        req.pr_url = Some(url.into());
+        store.update_run_fields(&mut conn, &req, now).await.unwrap();
+        let row: (String, String) = sqlx::query_as(
+            "SELECT r.pr_url, o.state FROM runs r JOIN run_pr_observations o ON o.run_id = r.id",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(row, (url.to_owned(), expected.to_owned()));
+    }
+
+    // Read after the statement, even when the caller's input was different.
+    sqlx::query(
+        "CREATE TRIGGER rewrite_url AFTER UPDATE OF pr_url ON runs WHEN NEW.pr_url = 'rewrite'
+         BEGIN UPDATE runs SET pr_url = char(11) || 'https://A' || char(160) ||
+             'B:8443/Org/Repo/-/merge_requests/18446744073709551616/files?x'
+             WHERE id = NEW.id; END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    req.pr_url = Some("rewrite".into());
+    store.update_run_fields(&mut conn, &req, now).await.unwrap();
+    let observed: bool = sqlx::query_scalar(
+        "SELECT state = 'parsed' AND parser_version = 1 AND observed_authority = ?
+             AND repository = 'org/repo' AND route = 'mr' AND number_digits = '18446744073709551616'
+             AND (SELECT count(*) FROM delivery_events) = 1
+             AND NOT EXISTS (SELECT 1 FROM run_provenance)
+         FROM run_pr_observations WHERE run_id = 'r'",
+    )
+    .bind("a\u{a0}b:8443")
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(observed);
+}
+
+#[tokio::test]
+async fn legacy_storage_does_not_block_field_writes() {
+    let mut conn = fresh().await;
+    let store = ControllerStore::default();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let mut req = UpdateRunFieldsRequest {
+        run_id: "r".into(),
+        ..Default::default()
+    };
+    sqlx::query(
+        "CREATE TRIGGER legacy_url AFTER UPDATE OF pr_url ON runs
+         WHEN NEW.pr_url IN ('blob', 'text')
+         BEGIN UPDATE runs SET pr_url = CASE NEW.pr_url
+             WHEN 'blob' THEN x'ff' ELSE CAST(x'ff' AS TEXT) END WHERE id = NEW.id; END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for kind in ["blob", "text"] {
+        req.pr_url = Some(kind.into());
+        store.update_run_fields(&mut conn, &req, now).await.unwrap();
+        let preserved: bool = sqlx::query_scalar(
+            "SELECT typeof(pr_url) = ? AND hex(pr_url) = 'FF' AND state = 'invalid'
+             FROM runs r JOIN run_pr_observations o ON o.run_id = r.id",
+        )
+        .bind(kind)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(preserved);
+    }
+    // Leave all versions below 0043 alone, including any intervening migration.
+    MIGRATOR.undo(&mut conn, 43 - 1).await.unwrap();
+    req.pr_url = Some("https://github.com/acme/repo/pull/9".into());
+    store.update_run_fields(&mut conn, &req, now).await.unwrap();
+    let url: Option<String> = sqlx::query_scalar("SELECT pr_url FROM runs WHERE id = 'r'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(url, req.pr_url);
+}
+
+async fn observed_number(conn: &mut SqliteConnection) -> String {
+    sqlx::query_scalar(
+        "SELECT number_digits FROM run_pr_observations
+         WHERE run_id = 'r' AND state = 'parsed' AND repository = 'acme/repo' AND route = 'pull'",
+    )
+    .fetch_one(conn)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn publication_late_and_terminal_writes_observe_only_accepted_changes() {
+    let mut conn = fresh().await;
+    let store = ControllerStore::default();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    store
+        .complete_publication(
+            &mut conn,
+            &CompletePublicationRequest {
+                run_id: "r".into(),
+                pr_url: "https://github.com/Acme/Repo/pull/2".into(),
+                summary: "published".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(observed_number(&mut conn).await, "2");
+    let late = "https://github.com/Acme/Repo/pulls/3";
+    store
+        .record_late_abandoned_pr(&mut conn, "r", late, "open", now)
+        .await
+        .unwrap();
+    assert_eq!(observed_number(&mut conn).await, "3");
+    // Simulate an unobserved legacy row. A rejected write must leave it alone.
+    sqlx::query("DELETE FROM run_pr_observations")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut terminal = RecordTerminalPrRequest {
+        run_id: "r".into(),
+        attempt: 1,
+        expected_stage: "pr_open".into(),
+        expected_pr_url: None,
+        terminal_stage: "closed".into(),
+        pr_url: "https://github.com/Acme/Repo/pull/4".into(),
+        opened_at: "2026-01-01T00:00:00Z".into(),
+        finished_at: "2026-01-02T00:00:00Z".into(),
+    };
+    assert!(!store
+        .record_terminal_pr(&mut conn, &terminal, now)
+        .await
+        .unwrap());
+    assert_eq!(count(&mut conn).await, 0);
+    terminal.expected_pr_url = Some(late.into());
+    assert!(store
+        .record_terminal_pr(&mut conn, &terminal, now)
+        .await
+        .unwrap());
+    assert_eq!(observed_number(&mut conn).await, "4");
+    let event: (String, String) = sqlx::query_as(
+        "SELECT pr_url, stamp FROM delivery_events WHERE run_id = 'r' AND stage = 'closed'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(event, (terminal.pr_url, terminal.finished_at));
+}
+
+#[tokio::test]
+async fn conflict_recovery_observes_the_run_update_not_just_the_closed_round() {
+    let mut conn = fresh().await;
+    let store = ControllerStore::default();
+    sqlx::query("UPDATE runs SET head = 'h' WHERE id = 'r'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for (round_id, attempt) in [(1, 2), (2, 1)] {
+        sqlx::query(
+            "INSERT INTO rounds (id, run_id, attempt, round, kind, outcome)
+             VALUES (?, 'r', ?, ?, 'land_conflict', 'queued')",
+        )
+        .bind(round_id)
+        .bind(attempt)
+        .bind(round_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let req = CompleteLandConflictRecoveryRequest {
+            run_id: "r".into(),
+            attempt,
+            round_id,
+            head: "h".into(),
+            branch: "topic".into(),
+            pr_url: "https://github.com/acme/repo/pull/5".into(),
+            summary: "resolved".into(),
+        };
+        // The round closes in both cases, but only attempt 1 updates the run.
+        assert!(store
+            .complete_land_conflict_recovery(&mut conn, &req, OffsetDateTime::UNIX_EPOCH)
+            .await
+            .unwrap());
+        if attempt == 2 {
+            assert_eq!(count(&mut conn).await, 0);
+        } else {
+            assert_eq!(observed_number(&mut conn).await, "5");
+        }
+    }
 }
 
 #[tokio::test]
