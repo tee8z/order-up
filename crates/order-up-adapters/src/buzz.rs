@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::command::{run_checked, CommandRunner, CommandSpec};
 use crate::error::{AdapterError, AdapterResult};
-use crate::github::parse_pr_url;
+use crate::github::parse_pr_ref;
 use crate::notify::{Capability, Notification, NotifyChannel};
 use crate::paseo::{
     AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
@@ -1527,7 +1527,7 @@ pub(crate) fn parse_coder_messages<'a>(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .and_then(|u| parse_pr_url(u).ok().map(|_| u.to_owned()));
+                    .and_then(|u| parse_pr_ref(u).ok().map(|_| u.to_owned()));
                 return CoderThreadState::Done(RemoteCandidateRef {
                     head: head.to_owned(),
                     branch: branch.to_owned(),
@@ -3204,6 +3204,47 @@ mod tests {
                 pr_url: Some("https://github.com/acme/repo/pull/42".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn parse_coder_messages_preserves_trimmed_pr_spelling_or_omits_invalid_url() {
+        let head = "1".repeat(40);
+        let branch = "feat/buzz-1";
+        let max = "https://github.com/Acme/Repo/pull/18446744073709551615";
+        for (input, expected) in [
+            (
+                Some(" \thttps://github.com/Acme/Repo/pull/42/\n"),
+                Some("https://github.com/Acme/Repo/pull/42/"),
+            ),
+            (Some(max), Some(max)),
+            (Some("https://GitHub.com/acme/repo/pull/42"), None),
+            (Some("https://example.com/acme/repo/pull/42"), None),
+            (
+                Some("https://github.com/acme/repo/pull/18446744073709551616"),
+                None,
+            ),
+            (Some("https://github.com/acme/repo/pull/0"), None),
+            (Some("https://github.com/acme/repo/pull/042"), None),
+            (Some("https://github.com/acme/repo/pull/42?x"), None),
+            (Some("https://github.com/acme/repo/pull/42//"), None),
+            (Some(" \t\n"), None),
+            (None, None),
+        ] {
+            let mut result = json!({"status": "done", "head": head, "branch": branch});
+            if let Some(url) = input {
+                result["pr_url"] = json!(url);
+            }
+            let message = format!("```order-up-result\n{result}\n```");
+            assert_eq!(
+                parse_coder_messages(std::iter::once(message.as_str())),
+                CoderThreadState::Done(RemoteCandidateRef {
+                    head: head.clone(),
+                    branch: branch.to_owned(),
+                    pr_url: expected.map(str::to_owned),
+                }),
+                "pr_url = {input:?}"
+            );
+        }
     }
 
     #[test]
