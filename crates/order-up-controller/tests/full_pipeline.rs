@@ -20457,6 +20457,384 @@ enabled = true
 }
 
 #[tokio::test]
+async fn risk_gate_observe_posts_comment_records_assessment_and_still_auto_merges() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.risk_gate]
+mode = "observe"
+post_pr_comment = true
+"#,
+    )
+    .unwrap();
+    h.paseo.review_role_verdicts.lock().unwrap().insert(
+        "merge_gate".to_owned(),
+        json!({
+            "overall_risk": "medium",
+            "summary": "Adds benchmark prompt fixtures outside static security paths.",
+            "impact": { "rating": "medium", "rationale": "Shared prompts affect eval sandboxes." },
+            "verification": { "rating": "decent", "rationale": "Unit checks passed; launch untested." },
+            "alignment": { "rating": "good", "rationale": "Matches requested expansion." },
+            "error_detection": { "rating": "na", "rationale": "No new error paths." },
+            "rollback_cost": { "rating": "low", "rationale": "Single isolated commit." },
+            "security_surface_touched": true,
+            "security_surface_reason": "Prompt YAML selects sandbox repo refs",
+            "security_surface_paths": ["benchmarks/tasks/case1.yaml"],
+            "ui_verification": "na",
+            "how_to_revert": "Revert the squash commit on main."
+        }),
+    );
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+
+    // Observe mode must still enroll and merge despite ineligible medium-risk assessment.
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1, "observe mode must still auto-enroll");
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let head = run.head.as_deref().unwrap();
+    let stored =
+        h.db.read_handle()
+            .risk_gate_assessment(&run_id, run.attempt, head)
+            .await
+            .unwrap()
+            .expect("risk gate assessment persisted");
+    assert_eq!(
+        stored.status,
+        order_up_db::RiskGateAssessmentStatus::Completed
+    );
+    assert!(!stored.eligible);
+    assert_eq!(
+        stored.effective_risk,
+        Some(order_up_core::risk_gate::RiskLevel::Medium)
+    );
+    assert!(stored.pr_comment_posted);
+
+    let comments = h.github.comments.lock().unwrap().clone();
+    assert!(
+        comments.iter().any(|(num, body)| *num == 42
+            && body.contains(order_up_core::risk_gate::RISK_GATE_COMMENT_MARKER)
+            && body.contains("Observe-only: ineligible · Risk: medium")
+            && body.contains("**How to revert:** Revert the squash commit on main.")),
+        "expected structured observe-only risk gate PR comment, got: {comments:?}"
+    );
+
+    for _ in 0..8 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if !h.github.merged_prs.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
+
+    let prom = order_up_controller::metrics_export::render_snapshot(&h.db.read_handle(), 1.0)
+        .await
+        .unwrap();
+    assert!(
+        prom.contains("kitchen_risk_gate_assessments_total{target=\"demo\",mode=\"observe\",status=\"completed\",risk_tier=\"medium\",eligible=\"false\"} 1"),
+        "expected risk gate Prometheus counter in:\n{prom}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn risk_gate_enforce_merges_low_risk_and_routes_ineligible_to_human_merge() {
+    // Part 1: Low-risk eligible PR auto-merges cleanly and posts PR comment.
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        std::fs::write(
+            h._tmp.path().join("projects.toml"),
+            r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.risk_gate]
+mode = "enforce"
+max_auto_merge_risk = "low"
+"#,
+        )
+        .unwrap();
+        h.paseo.review_role_verdicts.lock().unwrap().insert(
+            "merge_gate".to_owned(),
+            json!({
+                "overall_risk": "low",
+                "summary": "Small isolated feature with unit test.",
+                "impact": { "rating": "low", "rationale": "Single module." },
+                "verification": { "rating": "strong", "rationale": "Tests exercised new path." },
+                "alignment": { "rating": "good", "rationale": "Matches request." },
+                "error_detection": { "rating": "adequate", "rationale": "Errors returned." },
+                "rollback_cost": { "rating": "low", "rationale": "Single commit revert." },
+                "security_surface_touched": false,
+                "security_surface_reason": null,
+                "security_surface_paths": [],
+                "ui_verification": "na",
+                "how_to_revert": "Revert the squash commit."
+            }),
+        );
+
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action": "queue",
+                "issue_id": 92,
+                "seq": 1,
+                "target_id": "demo"
+            }))
+            .await
+            .unwrap();
+        let run_id = queued["run_id"].as_str().unwrap().to_owned();
+        let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+        assert_eq!(stage, "pr_open", "summary: {summary}");
+
+        for _ in 0..8 {
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            if !h.github.merged_prs.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
+        close_writer(h.writer).await;
+    }
+
+    // Part 2: Security surface flagged (even when overall_risk="low") fails closed and
+    // leaves the PR Open for human merge without enrolling in LandQueue.
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        std::fs::write(
+            h._tmp.path().join("projects.toml"),
+            r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.risk_gate]
+mode = "enforce"
+max_auto_merge_risk = "low"
+block_security_surfaces = true
+"#,
+        )
+        .unwrap();
+        h.paseo.review_role_verdicts.lock().unwrap().insert(
+            "merge_gate".to_owned(),
+            json!({
+                "overall_risk": "low",
+                "summary": "Modifies prompt instructions.",
+                "impact": { "rating": "low", "rationale": "Prompt wording tweak." },
+                "verification": { "rating": "decent", "rationale": "Unit checks passed." },
+                "alignment": { "rating": "good", "rationale": "Matches request." },
+                "error_detection": { "rating": "na", "rationale": "Prompt-only change." },
+                "rollback_cost": { "rating": "low", "rationale": "Single commit." },
+                "security_surface_touched": true,
+                "security_surface_reason": "Alters system prompt instructions",
+                "security_surface_paths": ["prompts/worker.md"],
+                "ui_verification": "na",
+                "how_to_revert": "Revert the commit to restore prompts/worker.md."
+            }),
+        );
+
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action": "queue",
+                "issue_id": 92,
+                "seq": 1,
+                "target_id": "demo"
+            }))
+            .await
+            .unwrap();
+        let run_id = queued["run_id"].as_str().unwrap().to_owned();
+        let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+        assert_eq!(stage, "pr_open", "summary: {summary}");
+        assert!(
+            summary.contains("Auto-merge skipped [risk_gate]"),
+            "expected risk_gate routing summary, got: {summary}"
+        );
+        assert!(h
+            .db
+            .read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h.github.merged_prs.lock().unwrap().is_empty());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn risk_gate_enforce_rechecks_pre_merge_and_blocks_when_policy_tightens() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.risk_gate]
+mode = "enforce"
+max_auto_merge_risk = "medium"
+"#,
+    )
+    .unwrap();
+    h.paseo.review_role_verdicts.lock().unwrap().insert(
+        "merge_gate".to_owned(),
+        json!({
+            "overall_risk": "medium",
+            "summary": "Moderate scope change.",
+            "impact": { "rating": "medium", "rationale": "Touches core handler." },
+            "verification": { "rating": "decent", "rationale": "Unit tests pass." },
+            "alignment": { "rating": "good", "rationale": "Matches request." },
+            "error_detection": { "rating": "adequate", "rationale": "Errors propagated." },
+            "rollback_cost": { "rating": "low", "rationale": "Single commit." },
+            "security_surface_touched": false,
+            "security_surface_reason": null,
+            "security_surface_paths": [],
+            "ui_verification": "na",
+            "how_to_revert": "Revert the commit."
+        }),
+    );
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert_eq!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "medium risk should enroll under max_auto_merge_risk = medium"
+    );
+
+    // Tighten policy to `max_auto_merge_risk = "low"` before Land Queue merges:
+    // pre-merge `verify_land_policy_for_merge` must fail closed and dequeue without merging.
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.risk_gate]
+mode = "enforce"
+max_auto_merge_risk = "low"
+"#,
+    )
+    .unwrap();
+
+    for _ in 0..8 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    assert!(
+        h.github.merged_prs.lock().unwrap().is_empty(),
+        "tightened risk_gate policy must block pre-merge"
+    );
+    let entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(42), None, false, 5)
+            .await
+            .unwrap();
+    assert_eq!(
+        entries[0].state,
+        order_up_core::land_queue::LandQueueState::Dequeued
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn direct_sandbox_manager_starts_job_from_bind_callback_on_real_thread_root() {
     let roster_dir = TempDir::new().unwrap();
     let channel_id = Uuid::new_v4().to_string();

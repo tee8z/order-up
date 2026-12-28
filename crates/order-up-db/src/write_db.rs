@@ -1396,6 +1396,38 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn begin_risk_gate_assessment(
+        &self,
+        req: crate::risk_gate::BeginRiskGateAssessmentRequest,
+    ) -> std::result::Result<crate::risk_gate::BeginRiskGateOutcome, OrderWriteError> {
+        crate::risk_gate::begin_assessment(conn, &req, now)
+            .await
+            .map_err(OrderWriteError::Domain)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn finish_risk_gate_assessment(
+        &self,
+        req: crate::risk_gate::FinishRiskGateAssessmentRequest,
+    ) -> std::result::Result<crate::risk_gate::MergeRiskAssessmentRow, OrderWriteError> {
+        crate::risk_gate::finish_assessment(conn, &req, now)
+            .await
+            .map_err(OrderWriteError::Domain)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_risk_gate_comment_posted(
+        &self,
+        run_id: String,
+        attempt: i64,
+        head: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::risk_gate::mark_comment_posted(conn, &run_id, attempt, &head, now)
+            .await
+            .map_err(OrderWriteError::Domain)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn mark_coder_friction_consolidated(
         &self,
         target_id: String,

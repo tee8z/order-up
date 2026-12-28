@@ -1871,6 +1871,8 @@ impl OrderUpReadStore {
         let session_usage = self.metrics_session_usage(conn).await?;
         let efficiency_ratings = self.metrics_efficiency_ratings(conn).await?;
         let phase_telemetry = self.metrics_phase_telemetry(conn).await?;
+        let risk_gate_assessments = crate::risk_gate::assessment_counts(conn).await?;
+        let merge_outcome_calibration = crate::risk_gate::merge_outcome_calibration(conn).await?;
 
         Ok(MetricsSnapshotData {
             assignment_models,
@@ -1887,6 +1889,8 @@ impl OrderUpReadStore {
             session_usage,
             efficiency_ratings,
             phase_telemetry,
+            risk_gate_assessments,
+            merge_outcome_calibration,
         })
     }
 
@@ -3246,6 +3250,8 @@ pub struct MetricsSnapshotData {
     pub session_usage: Vec<MetricsSessionUsageRow>,
     pub efficiency_ratings: Vec<MetricsEfficiencyRatingRow>,
     pub phase_telemetry: Vec<MetricsPhaseTelemetryRow>,
+    pub risk_gate_assessments: Vec<crate::risk_gate::RiskGateAssessmentCountRow>,
+    pub merge_outcome_calibration: Vec<crate::risk_gate::MergeOutcomeCalibrationRow>,
 }
 
 #[derive(Debug, Clone)]

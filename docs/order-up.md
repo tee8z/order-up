@@ -73,6 +73,27 @@ The PR stays Open (Ready for review) for human merge, and Order Up records a str
 The default `exclude_paths` denylist blocks these sensitive paths:
 `.github/workflows/**`, `.order-up.toml`, `deploy/**`, `migrations/**`, `**/Dockerfile*`, `nix/**`, `**/auth/**`, `**/security/**`, `**/isolation*`, `**/job_binding*`, `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`, and `flake.lock`.
 
+### Semantic merge risk gate (`[targets.<id>.merge.risk_gate]`)
+
+When `risk_gate` is omitted or `mode = "off"`, `merge = "review"` targets auto-merge directly without launching an extra risk-assessment session.
+Omitting `risk_gate` preserves the target's canonical digest.
+
+Set `mode = "observe"` or `mode = "enforce"` to run a separate read-only `merge_gate` agent in a fresh context window.
+The agent scores five criteria (`impact`, `verification`, `alignment`, `error_detection`, and `rollback_cost`), checks semantic security surfaces outside static globs, checks UI verification, and writes concrete rollback steps.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `mode` | `"off"` | `"off"` disables the gate. `"observe"` records verdicts and posts PR comments without blocking merges. `"enforce"` fails closed at enrollment and before `merge_pr`. |
+| `max_auto_merge_risk` | `"low"` | Maximum effective risk tier (`"low"` or `"medium"`) eligible for automatic merging in `enforce` mode. |
+| `require_ui_verification` | `true` | Blocks auto-merge when UI-matching files changed without UI or browser verification evidence. |
+| `block_security_surfaces` | `true` | Blocks auto-merge when the agent flags a semantic security surface, even outside `exclude_paths`. |
+| `post_pr_comment` | `true` | Posts the structured risk breakdown and rollback instructions as an idempotent PR comment. |
+| `provider`, `model` | Auto-selected | Optional review-eligible provider and model override from `agents.toml`. |
+| `timeout` | `"8m"` | Session timeout (`10s` to `30m`). |
+| `ui_path_patterns` | Built-in UI globs | Glob patterns marking UI surfaces for `require_ui_verification`. |
+
+Prometheus exports `kitchen_risk_gate_assessments_total`, `kitchen_merge_outcomes_total`, and `kitchen_merge_reverts_total` to compare auto-merged and manually merged revert rates by risk tier.
+
 ## Ready-to-copy target examples
 
 ### Unrestricted auto-merge (`order-up`)

@@ -911,6 +911,68 @@ pub(crate) async fn render_monitoring_snapshot(
         out.push('\n');
     }
 
+    write_metric_header(
+        &mut out,
+        "kitchen_risk_gate_assessments_total",
+        "Merge risk gate assessments by target, mode, status, effective risk tier, and eligibility.",
+        "counter",
+    );
+    for row in &snap.risk_gate_assessments {
+        write_sample(
+            &mut out,
+            "kitchen_risk_gate_assessments_total",
+            &["target", "mode", "status", "risk_tier", "eligible"],
+            &[
+                row.target_id.as_str(),
+                row.mode.as_str(),
+                row.status.as_str(),
+                row.risk_tier.as_str(),
+                if row.eligible { "true" } else { "false" },
+            ],
+            row.count,
+        );
+    }
+
+    write_metric_header(
+        &mut out,
+        "kitchen_merge_outcomes_total",
+        "Merged pull requests stratified by target, merge path (auto vs human), and risk-gate tier.",
+        "counter",
+    );
+    for row in &snap.merge_outcome_calibration {
+        write_sample(
+            &mut out,
+            "kitchen_merge_outcomes_total",
+            &["target", "merge_path", "risk_tier"],
+            &[
+                row.target_id.as_str(),
+                row.merge_path.as_str(),
+                row.risk_tier.as_str(),
+            ],
+            row.merged_count,
+        );
+    }
+
+    write_metric_header(
+        &mut out,
+        "kitchen_merge_reverts_total",
+        "Reverted merged pull requests stratified by target, merge path (auto vs human), and risk-gate tier.",
+        "counter",
+    );
+    for row in &snap.merge_outcome_calibration {
+        write_sample(
+            &mut out,
+            "kitchen_merge_reverts_total",
+            &["target", "merge_path", "risk_tier"],
+            &[
+                row.target_id.as_str(),
+                row.merge_path.as_str(),
+                row.risk_tier.as_str(),
+            ],
+            row.reverted_count,
+        );
+    }
+
     Ok((out, pairing.table(minimum_runs)))
 }
 

@@ -663,6 +663,33 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads a persisted merge risk gate assessment for `(run_id, attempt, head)`.
+    pub async fn risk_gate_assessment(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+    ) -> Result<Option<crate::risk_gate::MergeRiskAssessmentRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::risk_gate::get_assessment(snap.conn(), run_id, attempt, head).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Checks whether browser/UI verification checks were recorded for `(run_id, attempt, head)`.
+    pub async fn has_browser_verification(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        head: &str,
+    ) -> Result<bool> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::risk_gate::has_browser_verification(snap.conn(), run_id, attempt, head).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads recent coder friction complaints and their corroborated clusters inside
     /// one consistent read-only SQLite snapshot. Clusters are aggregated over up to 500
     /// recent matching complaints while `complaints` is capped to `limit`.

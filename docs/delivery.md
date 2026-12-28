@@ -27,8 +27,10 @@ With `merge = "manual"`, a person queues the change.
 With `merge = "review"`, the controller immediately enrolls newly opened PRs into the Land Queue after publication (`auto_enroll_open_pr`).
 With `merge = "approval"`, an enrolled person or agent must also approve that head.
 When `[targets.<id>.merge.auto_bounds]` has `enabled = true`, the controller enforces all eleven fail-closed bounds at enrollment and before `merge_pr` (`verify_land_policy_for_merge`).
+When `[targets.<id>.merge.risk_gate]` uses `mode = "observe"`, a separate read-only agent records a five-axis risk breakdown and rollback comment without blocking merge.
+When `risk_gate` uses `mode = "enforce"`, only eligible low-risk PRs auto-merge; all others fail closed at enrollment and before `merge_pr`.
 Non-qualifying PRs stay Open for human merge with a structured reason.
-When `auto_bounds` is omitted or `enabled = false`, `merge = "review"` targets remain unrestricted under Land Queue verification and GitHub branch protection.
+When `auto_bounds` and `risk_gate` are omitted or off, `merge = "review"` targets remain unrestricted under Land Queue verification and GitHub branch protection.
 The default `land = "forge"` uses the forge merge API. With `fast-forward`, Git pushes the exact verified signed candidate.
 If the target advances, The Pass rebuilds and rechecks the candidate. An explicit Git remote allows delivery without a PR.
 

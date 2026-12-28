@@ -101,6 +101,7 @@ mod draft_actions;
 mod git_enrollment;
 pub mod repair_events;
 mod reply_delivery;
+mod risk_gate;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
 };
