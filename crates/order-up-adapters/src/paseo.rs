@@ -3984,7 +3984,7 @@ impl Paseo for PaseoCliClient {
         })?;
         Ok(entries
             .into_iter()
-            .filter(|entry| Path::new(&entry.path) == cwd)
+            .filter(|entry| same_workspace_path(Path::new(&entry.path), cwd))
             .map(|entry| entry.project_id)
             .collect())
     }
