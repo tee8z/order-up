@@ -5174,14 +5174,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let Some(obs) = observed else {
             return Ok(()); // Still registering; wait for next poll.
         };
-        let (agent_id, status, remote_candidate) = match obs {
+        let (agent_id, status, remote_candidate, failure) = match obs {
             ObservedSession::Conflict(msg) => bail!("{msg}"),
             ObservedSession::Found {
                 id,
                 status,
                 remote_candidate,
+                failure,
                 ..
-            } => (id, status, remote_candidate),
+            } => (id, status, remote_candidate, failure),
         };
         if session.agent_id.is_none() {
             self.db
@@ -5223,8 +5224,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         } else {
             None
         };
+        // Another attempt cannot grant access, so a denial is never retried.
+        let denied = failure == Some(CoderFailureCategory::PublicationUnavailable);
         // A failed container can surface as an errored thread before the next poll.
-        if status == "error" && self.is_remote_runtime() {
+        if status == "error" && self.is_remote_runtime() && !denied {
             if let Some(control) = &self.sandbox_control {
                 if let Ok(Some(sb)) = control.checkpoint_status(&session.session).await {
                     if sb.failed_before_work() {
@@ -5251,8 +5254,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .unwrap_or_else(|e| e.into_inner())
                 .checkpoints
                 .remove(&run.id, run.attempt);
-            let failure = match idle_limit {
-                Some(failure) => Some(failure),
+            let provider_failure = match idle_limit {
+                Some(limit) => Some(limit),
+                None if denied => None,
                 None => self
                     .paseo
                     .wait_provider_failure(agent_id)
@@ -5260,7 +5264,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .ok()
                     .flatten(),
             };
-            if let Some(failure) = failure {
+            if let Some(failure) = provider_failure {
                 let policy = self.config.load_agent_policy();
                 let until =
                     self.db.now().unix_timestamp() as f64 + (policy.cooldown_hours as f64) * 3600.0;
@@ -5334,19 +5338,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     failure.as_str()
                 );
             }
-            // Only the allow-listed category leaves the worker's reply.
-            let category = if self.is_remote_runtime() {
-                self.paseo
-                    .coder_failure_category(agent_id)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
             let error_summary = format!(
                 "Coding session ended with an error. Category: {}.",
-                category.map_or("coding_session_error", CoderFailureCategory::as_str)
+                failure.map_or("coding_session_error", CoderFailureCategory::as_str)
             );
             let _ = self
                 .db
@@ -5390,29 +5384,23 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 drop(cook_session.cleanup());
             }
             let history = self.attempt_history_link(&run.id);
-            // Another attempt cannot grant access, so this stop goes to the owner.
-            if category == Some(CoderFailureCategory::PublicationUnavailable) {
+            if denied {
+                // A cancel or a newer attempt wins: the guarded write then does nothing.
                 self.db
-                    .update_worker_session_by_agent(
-                        run.id.clone(),
+                    .stop_coding_for_owner(
                         run.attempt,
-                        "implement".to_owned(),
                         agent_id.to_string(),
-                        "failed".to_owned(),
-                        Some("publication_unavailable".to_owned()),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "The worker could not sign, push or open the draft, so nothing was delivered. Grant publication access, then retry. Category: publication_unavailable. Attempt history: {history}"
+                            ),
+                            stamp: None,
+                            notice: Some("publication_unavailable".to_owned()),
+                            emit_outbox: true,
+                        },
                     )
-                    .await?;
-                self.db
-                    .record_run_event(RecordRunEventRequest {
-                        run_id: run.id.clone(),
-                        stage: "needs_you".to_owned(),
-                        summary: format!(
-                            "The worker could not sign, push or open the draft, so nothing was delivered. Grant publication access, then retry. Category: publication_unavailable. Attempt history: {history}"
-                        ),
-                        stamp: None,
-                        notice: Some("publication_unavailable".to_owned()),
-                        emit_outbox: true,
-                    })
                     .await?;
                 return Ok(());
             }
@@ -5635,6 +5623,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         // Owner questions above must retain the same checkout for the reply.
         let mut cook_for_cleanup = cook.clone();
+        // Set while the worker's reported delivery is being checked.
+        let mut checking_handoff = false;
         let packaging_result: Result<()> = async {
             // Coder finished -> package changes in `repo`.
             self.db
@@ -5666,6 +5656,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             )
         };
         let revise = pr_revise_inputs(run.task_spec.as_deref());
+        checking_handoff = remote_candidate.is_some();
         if let (Some(rv), Some(remote)) = (&revise, &remote_candidate) {
             if remote.branch != rv.head_branch {
                 bail!(
@@ -5737,6 +5728,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await?;
             }
             let tree = self.git.rev_parse(&repo, "HEAD^{tree}").await?;
+            checking_handoff = false;
             (fetched, tree, Some(remote.branch), remote.pr_url)
         } else if self.is_remote_runtime() {
             let missing_msg = format!(
@@ -6069,7 +6061,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .await;
             drop(cook_session.cleanup());
         }
-        packaging_result
+        packaging_result.map_err(|err| {
+            if !checking_handoff {
+                return err;
+            }
+            // Bounded so the category and link survive summary truncation.
+            let detail: String = err.to_string().chars().take(2000).collect();
+            anyhow!(
+                "{detail} Category: rejected_handoff. Attempt history: {}",
+                self.attempt_history_link(&run.id)
+            )
+        })
     }
 
     async fn defer_verification(
@@ -11624,6 +11626,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             self.db
                 .settle_existing_terminal_pr(
                     info.url.clone(),
+                    info.head_ref_oid.clone(),
                     RecordRunEventRequest {
                         run_id: run.id.clone(),
                         stage,
@@ -11884,6 +11887,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 self.db
                     .settle_existing_terminal_pr(
                         pr_url,
+                        head.to_owned(),
                         RecordRunEventRequest {
                             run_id: run.id.clone(),
                             stage,

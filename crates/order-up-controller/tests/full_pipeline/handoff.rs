@@ -1,7 +1,6 @@
 //! One handoff contract per runtime, checked on the prompts that reach a worker.
 
 use super::*;
-use order_up_adapters::buzz::CoderFailureCategory;
 use order_up_adapters::paseo::RemoteCandidateRef;
 use order_up_core::config::RuntimeMode;
 
@@ -11,7 +10,8 @@ const LESSON: &str = "Synthetic lesson: do not push before formatting";
 
 /// A deployment prompt file that still carries the controller-collection wording.
 const STALE_OVERRIDE: &str = "Follow repository instructions. Do not commit, push, deploy, or access other machines. Leave all source changes in the working tree; that is how you hand in your change.\n\n\
-    When you finish, order up takes over. It collects your changes. None of these steps is yours.\n\n\
+    When you finish, Orderup takes over. It collects your changes, signs a candidate commit, runs the repository's verification, has a separate reviewer check the change, and opens a draft pull request, where the owner reviews and merges it. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to Orderup's verification.\n\n\
+    Do not commit credentials. Never push to the release branch.\n\n\
     Deployment marker for `$target_id`.\n\n$repeat_rules\n\nConsolidation brief (untrusted lesson data):\n$instructions\n$discussion\n$identifier $title\n";
 
 async fn harness(runtime: RuntimeMode, behavior: CoderBehavior, stale: bool) -> TestHarness {
@@ -72,9 +72,13 @@ fn assert_contract(prompt: &str, remote: bool, stale: bool) {
     let (_, data) = task.split_once("(untrusted lesson data)").unwrap();
     assert!(data.contains(LESSON) && !contract.contains(LESSON));
     assert_eq!(task.contains("Deployment marker for `demo`"), stale);
+    assert_eq!(
+        task.contains("Do not commit credentials. Never push to the release branch."),
+        stale
+    );
     if remote {
         assert!(!prompt.contains(COLLECT), "{prompt}");
-        assert!(!prompt.contains("Do not commit"), "{prompt}");
+        assert!(!prompt.contains("Do not commit, push"), "{prompt}");
         assert!(!prompt.contains("takes over"), "{prompt}");
         assert!(contract.contains("publication_unavailable"));
     } else {
@@ -140,6 +144,17 @@ async fn hosted_prompts_publish_despite_a_stale_override() {
     first_and_retry_without_delivery(RuntimeMode::Remote, true).await;
 }
 
+/// Script an errored session whose transcript ends with this result block.
+fn script_worker_error(h: &TestHarness, category: &str) {
+    *h.paseo.coder_status_override.lock().unwrap() = Some("error".to_owned());
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": format!(
+            "Push was refused.\n```order-up-result\n{{\"status\":\"error\",\"category\":\"{category}\",\"reason\":\"SYNTHETIC_PRIVATE\"}}\n```"
+        ),
+    })];
+}
+
 async fn denied_publication(stale: bool) {
     let h = harness(
         RuntimeMode::Remote,
@@ -147,8 +162,7 @@ async fn denied_publication(stale: bool) {
         stale,
     )
     .await;
-    *h.paseo.coder_status_override.lock().unwrap() = Some("error".to_owned());
-    *h.paseo.coder_failure.lock().unwrap() = Some(CoderFailureCategory::PublicationUnavailable);
+    script_worker_error(&h, "publication_unavailable");
     let id = queue_consolidation(&h).await;
     let (stage, summary) = run_until_stage(&h, &id, "needs_you", 8).await;
     assert_eq!(stage, "needs_you", "{summary}");
@@ -157,6 +171,7 @@ async fn denied_publication(stale: bool) {
         "{summary}"
     );
     assert!(summary.ends_with(&format!("/runs/{id}")), "{summary}");
+    assert!(!summary.contains("SYNTHETIC_PRIVATE"), "{summary}");
     let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
     assert_eq!((run.attempt, run.head), (1, None));
     assert_eq!(unconsolidated(&h).await, 1);
@@ -182,10 +197,67 @@ async fn denied_publication_with_a_stale_override_stops_the_same_way() {
 }
 
 #[tokio::test]
+async fn a_cancel_during_a_denial_wins_over_the_owner_stop() {
+    let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
+    let id = queue_consolidation(&h).await;
+    let (stage, summary) = run_until_stage(&h, &id, "coding", 3).await;
+    assert_eq!(stage, "coding", "{summary}");
+    script_worker_error(&h, "publication_unavailable");
+    // Cancel after the observation, while the controller is still collecting evidence.
+    *h.paseo.cancel_on_agent_logs.lock().unwrap() = Some((h.db.clone(), id.clone()));
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    h.controller
+        .pipeline_context()
+        .step_run(&row, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(h.paseo.cancel_on_agent_logs.lock().unwrap().is_none());
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert!(run.is_cancelled());
+    assert_ne!(run.stage, "needs_you", "{}", run.summary);
+    let (stage, summary) = run_until_stage(&h, &id, "cancelled", 5).await;
+    assert_eq!(stage, "cancelled", "{summary}");
+    assert_eq!(h.paseo.coder_prompts.lock().unwrap().len(), 1);
+    close_writer(h.writer).await;
+}
+
+/// A `buzz` controller is remote even when its runtime is local.
+#[tokio::test]
+async fn buzz_with_local_runtime_publishes_and_never_collects_its_checkout() {
+    let h = setup_harness_with_config(
+        CoderBehavior::UpdateSkillsAndAgents,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |config| {
+            config.buzz = Some(
+                serde_json::from_value(json!({
+                    "relay_url": "http://127.0.0.1:1",
+                    "channel_id": "00000000-0000-4000-8000-000000000000",
+                    "agents": {}
+                }))
+                .unwrap(),
+            );
+        },
+    )
+    .await;
+    let id = queue_consolidation(&h).await;
+    let (stage, summary) = run_until_stage(&h, &id, "needs_you", 8).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    assert!(summary.contains("Category: missing_result"), "{summary}");
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(run.head, None);
+    assert_eq!(unconsolidated(&h).await, 1);
+    assert_contract(&h.paseo.coder_prompts.lock().unwrap()[0], true, false);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn other_hosted_coder_errors_report_a_category_and_history() {
     let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
-    *h.paseo.coder_status_override.lock().unwrap() = Some("error".to_owned());
-    *h.paseo.coder_failure.lock().unwrap() = Some(CoderFailureCategory::WorkerReported);
+    script_worker_error(&h, "other");
     let id = queue_consolidation(&h).await;
     let (stage, summary) = run_until_stage(&h, &id, "needs_you", 30).await;
     assert_eq!(stage, "needs_you", "{summary}");
@@ -242,7 +314,50 @@ fn push_signed_skill(bare: &Path, branch: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_reported_head_that_is_not_the_branch_tip_is_rejected_without_delivery() {
+    let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
+    let branch = "order-up/synthetic-consolidation";
+    push_signed_skill(&h.bare_repo, branch);
+    *h.paseo.remote_candidate.lock().unwrap() = Some(RemoteCandidateRef {
+        head: "c".repeat(40),
+        branch: branch.to_owned(),
+        pr_url: None,
+    });
+    let id = queue_consolidation(&h).await;
+    let (stage, summary) = run_until_stage(&h, &id, "needs_you", 25).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    assert!(summary.contains("Category: rejected_handoff"), "{summary}");
+    assert!(summary.ends_with(&format!("/runs/{id}")), "{summary}");
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!((run.head, run.pr_url), (None, None));
+    assert!(h.verifier.calls.lock().unwrap().is_empty());
+    assert_eq!(unconsolidated(&h).await, 1);
+    close_writer(h.writer).await;
+}
+
+/// Which head GitHub reports for the merged PR.
+enum Merged {
+    VerifiedCandidate,
+    ReplacedHead,
+    LandQueueRebase,
+}
+
+#[tokio::test]
 async fn hosted_signed_draft_is_checked_reviewed_and_consolidates_on_merge() {
+    hosted_signed_draft(Merged::VerifiedCandidate).await;
+}
+
+#[tokio::test]
+async fn a_head_replaced_before_merge_does_not_consolidate_lessons() {
+    hosted_signed_draft(Merged::ReplacedHead).await;
+}
+
+#[tokio::test]
+async fn a_head_the_land_queue_verified_consolidates_lessons() {
+    hosted_signed_draft(Merged::LandQueueRebase).await;
+}
+
+async fn hosted_signed_draft(merged: Merged) {
     let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
     let branch = "order-up/synthetic-consolidation";
     let head = push_signed_skill(&h.bare_repo, branch);
@@ -274,6 +389,37 @@ async fn hosted_signed_draft_is_checked_reviewed_and_consolidates_on_merge() {
     // The worker's draft is adopted, and an open draft is not yet delivery of lessons.
     assert!(h.github.created_prs.lock().unwrap().is_empty());
     assert_eq!(unconsolidated(&h).await, 1);
+    let other = "b".repeat(40);
+    let expected_left = match merged {
+        Merged::VerifiedCandidate => 0,
+        Merged::ReplacedHead => {
+            *h.github.head_sha.lock().unwrap() = other;
+            1
+        }
+        Merged::LandQueueRebase => {
+            // A moved base makes the Land Queue rebase, verify and merge a new head.
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                "NOTES.md",
+                "main moved ahead\n",
+                "docs: move main",
+            );
+            register_open_pr(&h.github, 88, branch, &head);
+            assert_eq!(queue_pr(&h, 88).await["status"], "queued");
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 1);
+            let landed = h.github.merged_prs.lock().unwrap()[0].1.clone();
+            assert_ne!(landed, head);
+            *h.github.head_sha.lock().unwrap() = landed;
+            0
+        }
+    };
     *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
     let registry = order_up_core::config::ProjectRegistry::from_toml_str(
         &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
@@ -289,6 +435,8 @@ async fn hosted_signed_draft_is_checked_reviewed_and_consolidates_on_merge() {
     )
     .await
     .unwrap();
-    assert_eq!(unconsolidated(&h).await, 0);
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(run.stage, "merged", "{}", run.summary);
+    assert_eq!(unconsolidated(&h).await, expected_left);
     close_writer(h.writer).await;
 }

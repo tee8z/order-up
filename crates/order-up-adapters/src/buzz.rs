@@ -1320,7 +1320,7 @@ pub enum CoderThreadState {
     Running,
     Done(RemoteCandidateRef),
     NeedsInput(String),
-    Error(String),
+    Error(CoderFailureCategory),
 }
 
 fn is_hex(s: &str, len: usize) -> bool {
@@ -1498,13 +1498,14 @@ pub(crate) fn parse_coder_messages<'a>(
                 return CoderThreadState::NeedsInput(question);
             }
             "error" | "failed" => {
-                let reason = val
-                    .get("reason")
-                    .or_else(|| val.get("error"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("remote Buzz coding agent reported failure")
-                    .to_owned();
-                return CoderThreadState::Error(reason);
+                // Only the allow-listed category leaves the worker's reply.
+                let denied =
+                    val.get("category").and_then(Value::as_str) == Some("publication_unavailable");
+                return CoderThreadState::Error(if denied {
+                    CoderFailureCategory::PublicationUnavailable
+                } else {
+                    CoderFailureCategory::WorkerReported
+                });
             }
             "done" | "ok" | "completed" => {
                 let head = val
@@ -1518,9 +1519,7 @@ pub(crate) fn parse_coder_messages<'a>(
                     .map(str::trim)
                     .unwrap_or("");
                 if !is_hex40(head) || !is_safe_branch_name(branch) {
-                    return CoderThreadState::Error(
-                        "remote Buzz coder returned invalid head SHA or branch name".to_owned(),
-                    );
+                    return CoderThreadState::Error(CoderFailureCategory::InvalidResult);
                 }
                 let pr_url = val
                     .get("pr_url")
@@ -1538,6 +1537,22 @@ pub(crate) fn parse_coder_messages<'a>(
         }
     }
     CoderThreadState::Running
+}
+
+/// Events of the worker's current turn.
+///
+/// A message from someone else that the worker answered starts a new turn, so
+/// an older result block no longer applies. An unanswered comment does not.
+fn current_turn<'a>(events: &'a [BuzzEvent], agent_pubkey: &str) -> &'a [BuzzEvent] {
+    let answered = events
+        .iter()
+        .rposition(|event| event.pubkey == agent_pubkey)
+        .unwrap_or(0);
+    let start = events[..answered]
+        .iter()
+        .rposition(|event| event.pubkey != agent_pubkey)
+        .map_or(0, |index| index + 1);
+    &events[start..]
 }
 
 /// Allow-listed reason that a remote coder reported no usable candidate.
@@ -1558,33 +1573,6 @@ impl CoderFailureCategory {
             Self::WorkerReported => "worker_reported_error",
         }
     }
-}
-
-/// Classify the newest result block, mirroring [`parse_coder_messages`].
-pub(crate) fn coder_failure_in_messages<'a>(
-    messages_rev: impl Iterator<Item = &'a str>,
-) -> Option<CoderFailureCategory> {
-    for content in messages_rev {
-        let Some(val) = extract_fenced_json(content, CODER_RESULT_FENCE) else {
-            continue;
-        };
-        match parse_coder_messages(std::iter::once(content)) {
-            CoderThreadState::Running => continue,
-            CoderThreadState::Done(_) | CoderThreadState::NeedsInput(_) => return None,
-            CoderThreadState::Error(_) => {}
-        }
-        return Some(match val.get("status").and_then(Value::as_str) {
-            Some("error" | "failed") => {
-                if val.get("category").and_then(Value::as_str) == Some("publication_unavailable") {
-                    CoderFailureCategory::PublicationUnavailable
-                } else {
-                    CoderFailureCategory::WorkerReported
-                }
-            }
-            _ => CoderFailureCategory::InvalidResult,
-        });
-    }
-    None
 }
 
 /// Inspect a Buzz thread for a structured review verdict authored strictly by
@@ -2798,7 +2786,8 @@ impl Paseo for BuzzRelayClient {
         let events = self
             .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
             .await?;
-        let status = match parse_coder_reply(&events, &binding.agent_pubkey) {
+        let turn = current_turn(&events, &binding.agent_pubkey);
+        let status = match parse_coder_reply(turn, &binding.agent_pubkey) {
             CoderThreadState::Running => "running",
             CoderThreadState::Done(_) | CoderThreadState::NeedsInput(_) => "idle",
             CoderThreadState::Error(_) => "error",
@@ -2885,17 +2874,23 @@ impl Paseo for BuzzRelayClient {
         let events = self
             .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
             .await?;
-        let (status, remote_candidate) = match parse_coder_reply(&events, &binding.agent_pubkey) {
+        let turn = current_turn(&events, &binding.agent_pubkey);
+        let mut failure = None;
+        let (status, remote_candidate) = match parse_coder_reply(turn, &binding.agent_pubkey) {
             CoderThreadState::Running => ("running".to_owned(), None),
             CoderThreadState::Done(candidate) => ("idle".to_owned(), Some(candidate)),
             CoderThreadState::NeedsInput(_) => ("idle".to_owned(), None),
-            CoderThreadState::Error(_) => ("error".to_owned(), None),
+            CoderThreadState::Error(category) => {
+                failure = Some(category);
+                ("error".to_owned(), None)
+            }
         };
         Ok(Some(ObservedSession::Found {
             id: query.session,
             status,
             recovered_verdict: None,
             remote_candidate,
+            failure,
         }))
     }
 
@@ -2921,6 +2916,7 @@ impl Paseo for BuzzRelayClient {
             status: status.to_owned(),
             recovered_verdict: recovered,
             remote_candidate: None,
+            failure: None,
         }))
     }
 
@@ -2951,25 +2947,6 @@ impl Paseo for BuzzRelayClient {
             agent_id: Some(agent_id.to_string()),
             items,
         })
-    }
-
-    async fn coder_failure_category(
-        &self,
-        agent_id: Uuid,
-    ) -> AdapterResult<Option<CoderFailureCategory>> {
-        let Some(binding) = self.get_binding(agent_id) else {
-            return Ok(None);
-        };
-        let events = self
-            .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
-            .await?;
-        Ok(coder_failure_in_messages(
-            events
-                .iter()
-                .rev()
-                .filter(|event| event.pubkey == binding.agent_pubkey)
-                .map(|event| event.content.as_str()),
-        ))
     }
 
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
@@ -3227,29 +3204,50 @@ impl NotifyChannel for BuzzNotifyClient {
 mod tests {
     #[test]
     fn coder_failure_categories_never_carry_worker_prose() {
-        let block = |body: &str| format!("```{CODER_RESULT_FENCE}\n{body}\n```");
-        let classify =
-            |body: &str| super::coder_failure_in_messages([block(body).as_str()].into_iter());
-        use super::CoderFailureCategory as Category;
+        use super::{CoderFailureCategory as Category, CoderThreadState as State};
+        let classify = |body: &str| {
+            let message = format!("```{CODER_RESULT_FENCE}\n{body}\n```");
+            super::parse_coder_messages(std::iter::once(message.as_str()))
+        };
         assert_eq!(
             classify(
                 r#"{"status":"error","category":"publication_unavailable","reason":"private"}"#
             ),
-            Some(Category::PublicationUnavailable)
+            State::Error(Category::PublicationUnavailable)
         );
         assert_eq!(
             classify(r#"{"status":"error","category":"private text","reason":"private"}"#),
-            Some(Category::WorkerReported)
+            State::Error(Category::WorkerReported)
         );
         assert_eq!(
             classify(r#"{"status":"done","head":"abc","branch":"feat/x"}"#),
-            Some(Category::InvalidResult)
+            State::Error(Category::InvalidResult)
         );
-        assert_eq!(classify(r#"{"status":"needs_input","question":"?"}"#), None);
-        assert_eq!(
-            super::coder_failure_in_messages(["no block"].into_iter()),
-            None
-        );
+    }
+
+    #[test]
+    fn an_answered_outside_message_starts_a_new_turn() {
+        let event = |id: &str, pubkey: &str| super::BuzzEvent {
+            id: id.to_owned(),
+            pubkey: pubkey.to_owned(),
+            content: String::new(),
+            created_at: 1,
+        };
+        let ids = |events: &[super::BuzzEvent]| -> Vec<String> {
+            super::current_turn(events, "worker")
+                .iter()
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let mut thread = vec![
+            event("prompt", "owner"),
+            event("denial", "worker"),
+            event("comment", "owner"),
+        ];
+        // An unanswered comment keeps the result in scope.
+        assert_eq!(ids(&thread), ["denial", "comment"]);
+        thread.push(event("progress", "worker"));
+        assert_eq!(ids(&thread), ["progress"]);
     }
 
     use super::*;
