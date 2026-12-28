@@ -2297,6 +2297,8 @@ impl VerifierGateLease {
                         limit_s: Some(self.limit_s),
                         hung_tests: Vec::new(),
                         failed_tests: Vec::new(),
+                        nix_daemon: None,
+                        nix_build: None,
                     },
                 )
             }
@@ -2315,6 +2317,8 @@ impl VerifierGateLease {
                         limit_s: Some(self.limit_s),
                         hung_tests: Vec::new(),
                         failed_tests: Vec::new(),
+                        nix_daemon: None,
+                        nix_build: None,
                     },
                 )
             }

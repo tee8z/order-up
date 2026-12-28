@@ -20,6 +20,10 @@ use crate::history::{
     self, AdmittedEvent, BumpedEvent, CancelledEvent, ErrorEvent, FinishedEvent, GateHistoryEvent,
     GateLifecyclePhase, QueuedEvent, WaitingEvent, unix_timestamp_f64,
 };
+use crate::nix_telemetry::{
+    NixBuildObserver, NixDaemonSampler, NixRunTelemetry, NixTelemetryConfig, command_invokes_nix,
+    default_nix_daemon_cgroup,
+};
 use crate::runtime::{
     BoundedCommand, inside_gate, stop_unit, swap_max_gb_for_command, unit_command, user_systemd_env,
 };
@@ -285,7 +289,8 @@ pub fn run_supervised_with_tests(
     marker: Option<&Path>,
     watchdog: Option<&WatchdogConfig>,
 ) -> Result<(RunOutcome, Vec<String>)> {
-    supervise(argv, env, marker, watchdog, &mut None)
+    let (outcome, failed_tests, _nix) = supervise(argv, env, marker, watchdog, None, &mut None)?;
+    Ok((outcome, failed_tests))
 }
 
 fn supervise(
@@ -293,14 +298,32 @@ fn supervise(
     env: &HashMap<String, String>,
     marker: Option<&Path>,
     watchdog: Option<&WatchdogConfig>,
+    nix_cfg: Option<&NixTelemetryConfig>,
     peak: &mut Option<u64>,
-) -> Result<(RunOutcome, Vec<String>)> {
+) -> Result<(RunOutcome, Vec<String>, NixRunTelemetry)> {
     if argv.is_empty() {
         bail!("Empty gate command");
     }
     let Some(cfg) = watchdog else {
-        return Ok((run_inherited(argv, env, marker)?, Vec::new()));
+        return Ok((
+            run_inherited(argv, env, marker)?,
+            Vec::new(),
+            NixRunTelemetry::default(),
+        ));
     };
+
+    let cgroup_dir = nix_cfg
+        .and_then(|n| n.client_cgroup_override.clone())
+        .or_else(|| cfg.payload_unit.as_deref().map(user_app_cgroup_dir));
+    let mut nix_sampler = nix_cfg.and_then(|n| {
+        n.nix_daemon_cgroup
+            .clone()
+            .map(|dir| NixDaemonSampler::new(dir, n.exclusive))
+    });
+    // Baseline sample immediately before spawning so resting daemon memory is separated from work.
+    if let Some(ref mut sampler) = nix_sampler {
+        sampler.sample(cgroup_dir.as_deref());
+    }
 
     let own_pgroup = cfg.payload_unit.is_none();
     let mut cmd = Command::new(&argv[0]);
@@ -327,16 +350,26 @@ fn supervise(
     let started = Instant::now();
     let started_sys = SystemTime::now();
     let detector = Arc::new(Mutex::new(HungTestDetector::new(started)));
-    let stdout_done = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_pipe_forwarder(pipe, false, cfg.forward_output, Arc::clone(&detector)));
-    let stderr_done = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_pipe_forwarder(pipe, true, cfg.forward_output, Arc::clone(&detector)));
+    let nix_observer = Arc::new(Mutex::new(NixBuildObserver::new()));
+    let stdout_done = child.stdout.take().map(|pipe| {
+        spawn_pipe_forwarder(
+            pipe,
+            false,
+            cfg.forward_output,
+            Arc::clone(&detector),
+            Arc::clone(&nix_observer),
+        )
+    });
+    let stderr_done = child.stderr.take().map(|pipe| {
+        spawn_pipe_forwarder(
+            pipe,
+            true,
+            cfg.forward_output,
+            Arc::clone(&detector),
+            Arc::clone(&nix_observer),
+        )
+    });
 
-    let cgroup_dir = cfg.payload_unit.as_deref().map(user_app_cgroup_dir);
     let mut log_follower = RedirectedLogFollower::new(started_sys);
 
     let mut events = crate::events::Events::child(&child);
@@ -357,6 +390,9 @@ fn supervise(
                 && value > 0
             {
                 *peak = Some(peak.unwrap_or_default().max(value));
+            }
+            if let Some(ref mut sampler) = nix_sampler {
+                sampler.sample(cgroup_dir.as_deref());
             }
         }
         if STOPPING.load(Ordering::SeqCst) {
@@ -464,6 +500,11 @@ fn supervise(
         events.wait(next.saturating_duration_since(Instant::now()));
     };
 
+    // Take a final sample on exit so short (<1s) Nix builds still capture post-run state.
+    if let Some(ref mut sampler) = nix_sampler {
+        sampler.sample(cgroup_dir.as_deref());
+    }
+
     if let Some((rx, handle)) = stdout_done {
         join_bounded(rx, handle, Duration::from_secs(2));
     }
@@ -474,7 +515,17 @@ fn supervise(
         .lock()
         .map(|det| det.failed_tests())
         .unwrap_or_default();
-    Ok((outcome, failed_tests))
+    let invoked_nix = nix_cfg.is_some_and(|n| n.command_invokes_nix);
+    let build = nix_observer
+        .lock()
+        .ok()
+        .and_then(|mut obs| obs.finish(invoked_nix));
+    let daemon = if invoked_nix || build.is_some() {
+        nix_sampler.and_then(NixDaemonSampler::finish)
+    } else {
+        None
+    };
+    Ok((outcome, failed_tests, NixRunTelemetry { daemon, build }))
 }
 
 fn flush_redirected_logs(
@@ -552,6 +603,7 @@ fn spawn_pipe_forwarder<R: Read + Send + 'static>(
     to_stderr: bool,
     forward_output: bool,
     detector: Arc<Mutex<HungTestDetector>>,
+    nix_observer: Arc<Mutex<NixBuildObserver>>,
 ) -> (std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
@@ -569,6 +621,9 @@ fn spawn_pipe_forwarder<R: Read + Send + 'static>(
                     let chunk = &buf[..n];
                     if let Ok(mut det) = detector.lock() {
                         det.feed_stream(stream_id, chunk, Instant::now());
+                    }
+                    if let Ok(mut obs) = nix_observer.lock() {
+                        obs.feed_chunk(to_stderr, chunk);
                     }
                     if write_open {
                         let res = if to_stderr {
@@ -1266,7 +1321,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                 }
 
                 let mut peak = None;
-                let (outcome, failed_tests, payload_unit) = {
+                let (outcome, failed_tests, nix_telemetry, payload_unit) = {
                     let bounded = BoundedCommand::new(
                         &args.command,
                         Some((1, memory, width)),
@@ -1282,14 +1337,22 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                         payload_unit: payload_unit.clone(),
                         forward_output: true,
                     };
-                    let (outcome, failed_tests) = supervise(
+                    let nix_cfg = NixTelemetryConfig {
+                        nix_daemon_cgroup: default_nix_daemon_cgroup(),
+                        client_cgroup_override: None,
+                        command_invokes_nix: command_invokes_nix(&args.command),
+                        exclusive: admission.lane.unwrap_or(RequestedLane::Exclusive)
+                            == RequestedLane::Exclusive,
+                    };
+                    let (outcome, failed_tests, nix_telemetry) = supervise(
                         bounded.argv(),
                         &child_env,
                         marker.as_deref(),
                         Some(&watchdog),
+                        Some(&nix_cfg),
                         &mut peak,
                     )?;
-                    (outcome, failed_tests, payload_unit)
+                    (outcome, failed_tests, nix_telemetry, payload_unit)
                 };
 
                 match outcome {
@@ -1312,6 +1375,8 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                                     memory_limit_gb: Some(mem),
                                     oom_reason: Some(summary),
                                     failed_tests,
+                                    nix_daemon: nix_telemetry.daemon,
+                                    nix_build: nix_telemetry.build,
                                     ..Default::default()
                                 }),
                             );
@@ -1324,6 +1389,8 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                                 exit: Some(code),
                                 memory_peak_bytes: peak,
                                 failed_tests: if code != 0 { failed_tests } else { Vec::new() },
+                                nix_daemon: nix_telemetry.daemon,
+                                nix_build: nix_telemetry.build,
                                 ..Default::default()
                             }),
                         );
@@ -1373,6 +1440,8 @@ fn run_gate_inner(raw_args: &[String]) -> Result<GateExit> {
                                 limit_s: Some(report.limit_secs),
                                 hung_tests,
                                 failed_tests,
+                                nix_daemon: nix_telemetry.daemon,
+                                nix_build: nix_telemetry.build,
                                 ..Default::default()
                             }),
                         );
@@ -1797,5 +1866,99 @@ lab-gate-abc.service: Consumed 3.2s CPU time over 4.1s wall clock time, 512M mem
         assert!(summary.contains("MemoryMax=6 GiB, MemorySwapMax=0; 6G memory peak"));
         assert!(summary.contains("--background"));
         assert!(summary.contains("reserve --exclusive for VM gates"));
+    }
+
+    #[test]
+    fn supervise_captures_nix_daemon_and_build_telemetry_while_ignoring_non_nix_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = tmp.path().join("nix-daemon.service");
+        let client = tmp.path().join("lab-gate-test.service");
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::create_dir_all(&client).unwrap();
+
+        // Huge lifetime daemon peak must never be reported.
+        std::fs::write(daemon.join("memory.peak"), "23469121536\n").unwrap();
+        std::fs::write(daemon.join("memory.current"), "50000000\n").unwrap();
+        std::fs::write(daemon.join("memory.swap.current"), "1000000\n").unwrap();
+        std::fs::write(client.join("memory.current"), "200000000\n").unwrap();
+        std::fs::write(client.join("memory.peak"), "4500000000\n").unwrap();
+
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let cfg = WatchdogConfig {
+            wall_timeout: Some(Duration::from_secs(10)),
+            hung_test_timeout: None,
+            payload_unit: None,
+            forward_output: false,
+        };
+        let nix_cfg = NixTelemetryConfig {
+            nix_daemon_cgroup: Some(daemon.clone()),
+            client_cgroup_override: Some(client.clone()),
+            command_invokes_nix: true,
+            exclusive: true,
+        };
+        let script = format!(
+            "printf 'these 2 derivations will be built:\\nbuilding '\\''/nix/store/aaa-driver.drv'\\''...\\n' >&2; \
+             printf '6000000000\\n' > '{}/memory.current'; \
+             printf '64000000\\n' > '{}/memory.swap.current'; \
+             printf '3000000000\\n' > '{}/memory.current'; \
+             sleep 1.15; \
+             printf 'building '\\''/nix/store/bbb-vm.drv'\\''...\\n' >&2",
+            daemon.display(),
+            daemon.display(),
+            client.display(),
+        );
+        let mut peak = None;
+        let (outcome, _, telemetry) = supervise(
+            &["sh".into(), "-c".into(), script],
+            &env,
+            None,
+            Some(&cfg),
+            Some(&nix_cfg),
+            &mut peak,
+        )
+        .unwrap();
+        assert_eq!(outcome, RunOutcome::Exit(0));
+        assert_eq!(peak, Some(4_500_000_000));
+        let daemon_tel = telemetry.daemon.expect("nix_daemon telemetry expected");
+        assert_eq!(
+            daemon_tel.scope,
+            crate::nix_telemetry::NixDaemonScope::SharedDaemonExclusiveGate
+        );
+        assert_eq!(daemon_tel.memory_baseline_bytes, 50_000_000);
+        assert_eq!(daemon_tel.memory_peak_bytes, 6_000_000_000);
+        assert_eq!(daemon_tel.swap_baseline_bytes, Some(1_000_000));
+        assert_eq!(daemon_tel.swap_peak_bytes, Some(64_000_000));
+        assert_eq!(daemon_tel.combined_memory_peak_bytes, Some(9_000_000_000));
+        assert!(daemon_tel.sample_count >= 2);
+
+        let build_tel = telemetry.build.expect("nix_build telemetry expected");
+        assert_eq!(build_tel.derivations_planned, 2);
+        assert_eq!(build_tel.derivations_built, 2);
+        assert_eq!(build_tel.paths_fetched_planned, 0);
+        assert_eq!(build_tel.paths_copied, 0);
+        assert_eq!(
+            build_tel.cache_status,
+            crate::nix_telemetry::NixCacheStatus::Cold
+        );
+
+        // Non-Nix run emits neither nix_daemon nor nix_build telemetry.
+        let non_nix_cfg = NixTelemetryConfig {
+            nix_daemon_cgroup: Some(daemon),
+            client_cgroup_override: Some(client),
+            command_invokes_nix: false,
+            exclusive: false,
+        };
+        let mut non_nix_peak = None;
+        let (outcome2, _, telemetry2) = supervise(
+            &["sh".into(), "-c".into(), "printf 'cargo ok\\n'".into()],
+            &env,
+            None,
+            Some(&cfg),
+            Some(&non_nix_cfg),
+            &mut non_nix_peak,
+        )
+        .unwrap();
+        assert_eq!(outcome2, RunOutcome::Exit(0));
+        assert_eq!(telemetry2, NixRunTelemetry::default());
     }
 }
