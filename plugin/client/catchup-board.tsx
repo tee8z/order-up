@@ -4,6 +4,7 @@
 // the exact same layout and interaction model.
 
 import { useMemo, useState } from "react";
+import {attentionLabel,updateLabel} from "./focus";
 import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import {
@@ -1163,7 +1164,7 @@ function LaneBlock({
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
             {lane.counts.needs_you > 0 && (
               <Text style={{ color: c.statusDanger, fontSize: 11.5, fontWeight: "700", marginLeft: 8, fontVariant: ["tabular-nums"] }}>
-                {lane.counts.needs_you} needs you
+                {lane.counts.needs_you} {lane.counts.needs_you === 1 ? "needs" : "need"} you
               </Text>
             )}
             {lane.counts.ready_to_check > 0 && (
@@ -1298,7 +1299,7 @@ export function CatchupBoard({
   const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>(callbacks.section==="history" ? "done_today" : "catchup");
   const [userGroupBy, setUserGroupBy] = useState<CatchupGroupBy | null>(null);
 
-  const defaultGroupBy: CatchupGroupBy = compact || layout === "list" ? "priority" : "container";
+  const defaultGroupBy: CatchupGroupBy = compact || layout === "list" || callbacks.section === "now" ? "priority" : "container";
   const effectiveGroupBy: CatchupGroupBy =
     userGroupBy === null
       ? defaultGroupBy
@@ -1323,9 +1324,9 @@ export function CatchupBoard({
     readonly count: number;
     readonly tone: "danger" | "warning" | "accent" | "success" | "muted";
   }> = [
-    { id: "catchup", label: "Catch up", count: model.catchupCount, tone: "accent" },
+    { id: "catchup", label: callbacks.section ? "All cards" : "Catch up", count: model.catchupCount, tone: "accent" },
     { id: "needs_you", label: "Needs you", count: model.counts.needs_you, tone: "danger" },
-    { id: "ready_to_check", label: "Check", count: model.counts.ready_to_check, tone: "warning" },
+    { id: "ready_to_check", label: callbacks.section==="now" ? "Updates" : "Check", count: model.counts.ready_to_check, tone: "warning" },
     { id: "in_progress", label: "Active", count: model.counts.in_progress, tone: "accent" },
     { id: "done_today", label: "Done", count: model.counts.done_today, tone: "success" },
   ];
@@ -1451,7 +1452,8 @@ export function CatchupBoard({
                       fontWeight: "700",
                     }}
                   >
-                    {callbacks.section ? `${model.waitingCount} to review` : `Pass: ${model.waitingCount} waiting`}
+                    {callbacks.section === "now" ? `${attentionLabel(model.counts.needs_you)} · ${updateLabel(model.counts.ready_to_check)}`
+                      : callbacks.section ? `${model.cards.length} cards` : `Pass: ${model.waitingCount} waiting`}
                   </Text>
                   {model.oldestWaiting && (
                     <>

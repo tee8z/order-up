@@ -1,12 +1,12 @@
 import {Pressable, Text, View} from "react-native";
 import type {PluginScreenProps} from "@getpaseo/plugin/client";
-import {sections, type Section, type focusBoard} from "./focus";
+import {sections, attentionLabel, updateLabel, type Section, type focusBoard} from "./focus";
 
 export function FocusStrip({focus,selected,select,synced,stale,c}:{
   focus:ReturnType<typeof focusBoard>; selected:Section; select:(section:Section)=>void;
   synced:number; stale:boolean; c:PluginScreenProps["theme"]["colors"];
 }) {
-  const stamp = (ms:number) => ms ? new Date(ms).toLocaleString() : "unknown";
+  const stamp = (ms:number) => ms ? new Date(ms).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}) : "unknown";
   return <View style={{marginBottom:12}}>
     <Text style={{color:stale ? c.statusWarning : c.foregroundMuted,fontSize:12,marginBottom:8}}>
       {stale ? "Cached workstreams · read-only · " : ""}Last sync {stamp(synced)} · Last work {stamp(focus.activity)}
@@ -18,12 +18,12 @@ export function FocusStrip({focus,selected,select,synced,stale,c}:{
           borderWidth:1,borderColor:id===selected ? c.accent : c.border,
           backgroundColor:id===selected ? c.surface2 : c.surface1}}>
         <Text style={{fontSize:14,fontWeight:"700",color:id===selected ? c.foreground : c.foregroundMuted}}>
-          {id==="now" ? "Now · "+focus.now.attention+" attention" : id[0].toUpperCase()+id.slice(1)+" · "+focus.counts[id]}
+          {id==="now" ? "Now · "+attentionLabel(focus.now.attention) : id[0].toUpperCase()+id.slice(1)+" · "+focus.counts[id]}
         </Text>
       </Pressable>)}
     </View>
     {selected==="now" && <Text style={{color:c.foregroundMuted,marginTop:10}}>
-      {focus.now.running} running · {focus.now.updates} updates
+      {focus.now.running} running · {updateLabel(focus.now.updates)}
     </Text>}
     {selected==="now" && !stale && synced>0 && focus.counts.now===0 &&
       <Text style={{color:c.foreground,marginTop:12}}>No current work or owner decisions. Check Waiting, Maintenance and Earlier for unresolved stops.</Text>}

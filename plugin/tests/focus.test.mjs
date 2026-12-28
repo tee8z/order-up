@@ -149,7 +149,7 @@ test("changes to workstream stage, attempt, head, failure and owner questions ov
   }
 });
 
-const {focusProjects} = await import("../client/focus.ts");
+const {focusProjects,sidebarCounts} = await import("../client/focus.ts");
 const {pruneChoices} = await import("../client/focus-settings.ts");
 const {orderUpBoardDocument} = await import("../shared/workstreams.ts");
 test("mixed API fixture counts owner actions separately from running work and viewer updates",()=>{
@@ -163,13 +163,19 @@ test("mixed API fixture counts owner actions separately from running work and vi
   const marks = markCard(new Map(),seen,null);
   const focus = focusBoard(model,marks,"now");
   assert.deepEqual(focus.now,fixture.viewerCounts);
+  assert.equal(focus.model.counts.needs_you,focus.now.attention);
+  assert.equal(focus.model.counts.ready_to_check,focus.now.updates);
+  for (const choices of [marks,new Map(),markCard(new Map(),seen,now+3600000)]) {
+    const view=focusBoard(model,choices,"now");
+    assert.deepEqual(sidebarCounts(input,{state:legacy,marks:choices}),view.now);
+    const tiles=focusProjects(view.model,"now");
+    for(const [key,count] of Object.entries(view.now)) assert.equal(tiles.reduce((n,p)=>n+p.now[key],0),count);
+  }
   assert.deepEqual(focus.counts,fixture.sections);
   assert.equal(andon.projects.reduce((n,p)=>n+p.attentionCount,0),focus.now.attention);
   assert.equal(sidebarAttentionCount(input),focus.now.attention);
   assert.equal(focus.now.attention,fixture.counts.now+2+1+1);
   assert.deepEqual(focusBoard(model,new Map(),"now").now,{...fixture.viewerCounts,updates:2});
-  const tiles=focusProjects(focus.model,"now");
-  for(const [key,count] of Object.entries(focus.now)) assert.equal(tiles.reduce((n,p)=>n+p.now[key],0),count);
   for(const section of sections) assert.equal(focusBoard(model,marks,section).model.cards.length,fixture.sections[section]);
   assert.ok(focus.model.cards.some(c=>c.key==="agent:permission" && c.statusLine==="PERMISSION"));
   assert.ok(focus.model.cards.some(c=>c.key==="agent:error" && c.statusTone==="danger"));

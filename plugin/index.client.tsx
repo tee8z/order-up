@@ -9,8 +9,8 @@ import { AgentWorkstream, WorkspaceStage } from "./client/agent-panel";
 import {kitchenRpc} from "./shared/contracts";
 import {orderUpCatchupState} from "./shared/catchup";
 import {focusSettings,viewerState} from "./client/focus-settings";
-import {buildCatchupBoard,selectReceiptBackfillAgentIds} from "./client/catchup-view";
-import {focusBoard} from "./client/focus";
+import {selectReceiptBackfillAgentIds} from "./client/catchup-view";
+import {sidebarCounts,updateLabel} from "./client/focus";
 import { orderUpBoard } from "./shared/workstreams";
 import { builderPulse } from "./shared/builder-board";
 import {
@@ -19,7 +19,7 @@ import {
   resolveHostDisplayAlias,
   shouldShowHostAlias,
 } from "./shared/host";
-import { decodeAgents, encodeAgentGroup, liveBoardData, buildAndonBoard } from "./client/andon-view";
+import { decodeAgents, encodeAgentGroup, liveBoardData } from "./client/andon-view";
 import { orderUpRowLabel, resolveOrderUpEntryTab } from "./client/plugin-views";
 import { useBuilderLive } from "./client/use-builder-live";
 import { useHostInfo } from "./client/use-host-info";
@@ -54,8 +54,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
     host.id,state.data ?? null);
   const input = {projects:[],workspaces:[],board:liveBoardData(shown),builder:builder.data,
     agents:candidates,nowMs:Date.now(),gitQueue:gitQueue.data?.git_queue};
-  const model = buildCatchupBoard({...input,andon:buildAndonBoard(input),catchupState:viewer.state});
-  const {attention:count,updates} = focusBoard(model,viewer.marks,"now").now;
+  const {attention:count,updates} = sidebarCounts(input,viewer);
   const pulse = builderPulse(builder.data);
   const targetTab = resolveOrderUpEntryTab(count);
   const alias = shouldShowHostAlias(hosts.length, hostInfo.data?.alias)
@@ -68,7 +67,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
   if (embedded) return null;
   return <SidebarRow icon="LayoutDashboard"
     active={currentScreen?.screenId === "order-up"}
-    label={orderUpRowLabel(count, pulse, alias)+(updates ? ` · ${updates} updates` : "")}
+    label={orderUpRowLabel(count, pulse, alias)+(updates ? ` · ${updateLabel(updates)}` : "")}
     onPress={() => openScreen({screenId:"order-up", params:{tab:targetTab, navSeq:String(Date.now())}})}/>;
 }
 

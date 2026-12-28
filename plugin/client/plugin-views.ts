@@ -10,6 +10,7 @@ import type {
 } from "../shared/builder-board";
 import { normalizeHostAlias } from "../shared/host";
 import type { AndonSignal } from "./andon-view";
+import {attentionLabel} from "./focus";
 import { signalSpec } from "./andon-view";
 import { activeTurn, signal as rowSignal, working, type Agent, type Row } from "./board-view";
 
@@ -50,7 +51,7 @@ export function resolveOrderUpEntryTab(_attentionCount = 0): EntryTab {
  * Compact label for Paseo's `order up` sidebar header row.
  * Always keeps `order up` visible so the row stays clearly identified under Paseo's
  * Plugins section; in multi-host / aliased sessions, includes the host alias before any
- * live attention or coding/gating counts (`order up · <alias> · 2 at the pass · 3 coding`).
+ * live attention or coding/gating counts (`order up · <alias> · 2 need attention · 3 coding`).
  */
 export function orderUpRowLabel(
   attentionCount: number,
@@ -59,7 +60,7 @@ export function orderUpRowLabel(
 ): string {
   const details: string[] = [];
   if (attentionCount > 0) {
-    details.push(`${attentionCount} at the pass`);
+    details.push(attentionLabel(attentionCount));
   }
   if (pulse) {
     const gatingWord = pulse.exclusive && pulse.gating > 0 ? "whole" : "gating";

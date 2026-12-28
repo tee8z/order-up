@@ -1,5 +1,6 @@
 import {hasBlockingBlock, type CatchupCard} from "../shared/catchup";
-import {filterCatchupBoardModel, summarizeCatchupProjects, type CatchupBoardModel} from "./catchup-view";
+import {buildAndonBoard} from "./andon-view";
+import {buildCatchupBoard,filterCatchupBoardModel, summarizeCatchupProjects, type CatchupBoardModel} from "./catchup-view";
 
 export const sections = ["now", "waiting", "maintenance", "earlier", "history"] as const;
 export type Section = typeof sections[number];
@@ -67,6 +68,9 @@ export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Sect
     if (group === section) visible.add(card.key);
   }
   const cards = model.cards.map(card => {
+    // The phone filter and desktop columns must include approval requests
+    // in the same owner-action bucket as the attention badge.
+    if (card.action === "approve_pass") return {...card,bucket:"needs_you" as const};
     const label = labels.get(card.key);
     if (!label) return card;
     return {...card,viewerMarked:true,statusLine:label+" · "+card.statusLine,canCheck:false,unseen:false,
@@ -98,10 +102,24 @@ export function focusProjects(model: CatchupBoardModel, section: Section) {
   return summarizeCatchupProjects(model,section === "history").map(project => {
     const counts = breakdown.get(project.key)!;
     const label = section === "now" ? [
-      counts.attention && counts.attention+" attention",
+      counts.attention && attentionLabel(counts.attention),
       counts.running && counts.running+" running",
-      counts.updates && counts.updates+" updates",
+      counts.updates && updateLabel(counts.updates),
     ].filter(Boolean).join(" · ") : String(counts.attention+counts.running+counts.updates);
     return {...project, labelCounts:label, now:counts};
   });
+}
+
+export function attentionLabel(n:number) {
+  return n === 1 ? "1 needs attention" : n+" need attention";
+}
+
+export function updateLabel(n:number) {
+  return n === 1 ? "1 update" : n+" updates";
+}
+
+export function sidebarCounts(input: Parameters<typeof buildAndonBoard>[0],
+    viewer: {state:Parameters<typeof buildCatchupBoard>[0]["catchupState"]; marks: Marks}) {
+  const model = buildCatchupBoard({...input,andon:buildAndonBoard(input),catchupState:viewer.state});
+  return focusBoard(model,viewer.marks,"now").now;
 }

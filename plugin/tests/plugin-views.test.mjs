@@ -186,17 +186,17 @@ test("orderUpRowLabel surfaces attention plus live coding/gating pulse without c
   assert.equal(orderUpRowLabel(0, { ...idle, gating: 2 }), "order up · 2 gating");
   assert.equal(orderUpRowLabel(0, { ...idle, gating: 1, exclusive: true }), "order up · 1 whole");
   assert.equal(orderUpRowLabel(0, { ...idle, queued: 2, blocked: true }), "order up · ⊘ 2 queued");
-  assert.equal(orderUpRowLabel(1, null), "order up · 1 at the pass");
-  assert.equal(orderUpRowLabel(1, idle), "order up · 1 at the pass");
-  assert.equal(orderUpRowLabel(1, { ...idle, coding: 3 }), "order up · 1 at the pass · 3 coding");
+  assert.equal(orderUpRowLabel(1, null), "order up · 1 needs attention");
+  assert.equal(orderUpRowLabel(1, idle), "order up · 1 needs attention");
+  assert.equal(orderUpRowLabel(1, { ...idle, coding: 3 }), "order up · 1 needs attention · 3 coding");
   assert.equal(
     orderUpRowLabel(1, { ...idle, coding: 2, gating: 1 }),
-    "order up · 1 at the pass · 2 coding",
+    "order up · 1 needs attention · 2 coding",
   );
-  assert.equal(orderUpRowLabel(1, { ...idle, gating: 2 }), "order up · 1 at the pass · 2 gating");
+  assert.equal(orderUpRowLabel(1, { ...idle, gating: 2 }), "order up · 1 needs attention · 2 gating");
   assert.equal(
     orderUpRowLabel(2, { ...idle, gating: 1, exclusive: true }),
-    "order up · 2 at the pass · 1 whole",
+    "order up · 2 need attention · 1 whole",
   );
 });
 

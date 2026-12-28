@@ -538,11 +538,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           <Text style={{color:c.statusDanger, fontSize:12, fontWeight:"700"}}>
             ! Server unreachable</Text>
         </View>}
-        {!serverLoading && focus.now.attention > 0 && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
-            borderWidth:1, borderColor:c.statusWarning, marginRight:6, marginTop:2}}>
-          <Text style={{color:c.statusWarning, fontSize:12, fontWeight:"700", fontVariant:["tabular-nums"]}}>
-            {focus.now.attention} need attention</Text>
-        </View>}
         {showBuilderPulse && pulse && pulseLabel && <Pressable accessibilityRole="button"
             accessibilityLabel={"Open " + builderPulseA11y(pulse)}
             hitSlop={8}
