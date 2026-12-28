@@ -21885,18 +21885,143 @@ async fn scheduled_dreams_pending_merge_and_closed_batch_require_owner() {
 }
 
 #[tokio::test]
+async fn skill_consolidate_pending_merge_allows_replacement_reply_and_retry() {
+    for answer in [true, false] {
+        let h = remote_dream_harness().await;
+        let a = queued_dream(&h).await;
+        stop_dream(&h, &a, "merged", "Replaced head").await;
+        let b = h
+            .controller
+            .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = b["run_id"].as_str().unwrap().to_owned();
+        assert_ne!(id, a);
+        if answer {
+            let (id, attempt, question) = ask_format_question(&h, id).await;
+            let reply = h
+                .controller
+                .handle_rpc(json!({"action":"reply_run_question","run_id":id,
+                "attempt":attempt,"question_id":question,"answer":"CSV"}))
+                .await
+                .unwrap();
+            assert_eq!(reply["delivery_mode"], "resumed_worker");
+        } else {
+            stop_dream(&h, &id, "needs_you", "Stopped").await;
+            h.controller
+                .handle_rpc(json!({"action":"retry","run_id":id}))
+                .await
+                .unwrap();
+            assert_eq!(
+                h.db.read_handle()
+                    .run_by_id(&id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .stage,
+                "queued"
+            );
+        }
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn skill_consolidate_delivered_lessons_block_older_retry() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    let a = queued_dream(&h).await;
+    stop_dream(&h, &a, "needs_you", "Stopped").await;
+    let b = h
+        .controller
+        .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+        .await
+        .unwrap();
+    stop_dream(
+        &h,
+        b["run_id"].as_str().unwrap(),
+        "merged",
+        "Verified merge",
+    )
+    .await;
+    h.db.mark_work_lessons_consolidated(vec!["alpha".into(), "beta".into(), "gamma".into()], None)
+        .await
+        .unwrap();
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"retry","run_id":a}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("no longer pending"), "{err:#}");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn skill_consolidate_upgrade_two_questions_cancel_releases_other() {
+    let h = remote_dream_harness().await;
+    let a = queued_dream(&h).await;
+    stop_dream(&h, &a, "needs_you", "Legacy wait").await;
+    let b = h
+        .controller
+        .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+        .await
+        .unwrap();
+    let (id, attempt, question) =
+        ask_format_question(&h, b["run_id"].as_str().unwrap().into()).await;
+    // Restore the older question after queueing to model a pre-guard home.
+    let older =
+        h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+            run_id: a.clone(),
+            attempt: 1,
+            question_id: None,
+            worker_agent_id: None,
+            prompt: "Which format?".into(),
+        })
+        .await
+        .unwrap();
+    let reply = json!({"action":"reply_run_question","run_id":id,"attempt":attempt,"question_id":question,"answer":"CSV"});
+    for (request, holder) in [
+        (reply.clone(), &a),
+        (
+            json!({"action":"reply_run_question","run_id":a,
+        "attempt":1,"question_id":older.question_id,"answer":"CSV"}),
+            &id,
+        ),
+    ] {
+        let err = h.controller.handle_rpc(request).await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(holder) && message.contains("Cancel"),
+            "{message}"
+        );
+    }
+    h.controller
+        .handle_rpc(json!({"action":"cancel","run_id":a}))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.controller.handle_rpc(reply).await.unwrap()["delivery_mode"],
+        "resumed_worker"
+    );
+    close_writer(h.writer).await;
+}
+
+async fn remote_dream_harness() -> TestHarness {
+    setup_harness_with_config(
+        CoderBehavior::UpdateSkillsAndAgents,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
+    )
+    .await
+}
+
+#[tokio::test]
 async fn skill_consolidate_question_reserves_target_until_cancel_or_resume() {
     for scenario in ["pending", "answered", "race"] {
-        let h = setup_harness_with_config(
-            CoderBehavior::UpdateSkillsAndAgents,
-            MockVerifier::new(true),
-            None,
-            1,
-            1,
-            0,
-            |cfg| cfg.runtime = order_up_core::config::RuntimeMode::Remote,
-        )
-        .await;
+        let h = remote_dream_harness().await;
         let id = queued_dream(&h).await;
         let (id, attempt, question) = ask_format_question(&h, id).await;
         assert_eq!(
