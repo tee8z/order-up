@@ -533,6 +533,7 @@ export function buildCatchupBoard(input: {
       key: item.key,
       bucket: "needs_you",
       priority: item.priority,
+      section: item.section,
       containerKey,
       containerLabel,
       actor,
@@ -762,6 +763,7 @@ export function buildCatchupBoard(input: {
         key,
         bucket,
         priority: checked ? 15 : 5,
+        revision: row.revision,
         containerKey: projectKey,
         containerLabel: projectLabel,
         actor: { name: stage === "review" ? "In Review" : "Open PR", badge: prTag, kind: "station" },
@@ -1058,9 +1060,10 @@ export function buildCatchupBoard(input: {
 export function filterCatchupBoardModel(
   model: CatchupBoardModel,
   containerKey: string | null,
+  visible?: ReadonlySet<string>,
 ): CatchupBoardModel {
-  if (!containerKey) return model;
-  const cards = model.cards.filter((c) => c.containerKey === containerKey);
+  if (!containerKey && !visible) return model;
+  const cards = model.cards.filter(c => (!containerKey || c.containerKey === containerKey) && (!visible || visible.has(c.key)));
   const byBucket: Record<CatchupBucket, CatchupCard[]> = {
     needs_you: [],
     ready_to_check: [],

@@ -56,6 +56,8 @@ fn api_error(state: &AppState, err: OrderUpError) -> Response {
 pub struct SummaryResponse {
     #[serde(rename = "needsYouCount")]
     pub needs_you_count: usize,
+    #[serde(rename = "attentionCounts")]
+    pub attention_counts: Option<order_up_core::workstreams::AttentionCounts>,
     #[serde(rename = "activeRuns")]
     pub active_runs: usize,
     #[serde(rename = "openOrders")]
@@ -173,7 +175,7 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
     let (overview_res, open_orders_res, stored_res, flow_res, board, nightly_res) = tokio::join!(
         state.db.runs_overview(now_unix),
         state.db.list_orders(Some(OrderState::Open)),
-        state.db.stored_workstreams_board(),
+        state.db.focused_workstreams(now),
         state
             .db
             .flow_map(&registry, &state.limits, now, 7, &state.live_environments),
@@ -188,10 +190,8 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
         Ok(o) => o.len(),
         Err(e) => return api_error(&state, e),
     };
-    let stored_needs = stored_res
-        .ok()
-        .filter(|b| !b.pending)
-        .map_or(0, |b| b.needs_you_count);
+    let stored = stored_res.ok().filter(|(b, _)| !b.pending);
+    let stored_needs = stored.as_ref().map_or(0, |(b, _)| b.needs_you_count);
     let (hold, open_offers, observed) = match flow_res {
         Ok(f) => {
             let offers = f
@@ -216,6 +216,7 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
         + usize::from(hold.is_some());
     json_ok(SummaryResponse {
         needs_you_count,
+        attention_counts: stored.map(|(_, counts)| counts),
         active_runs: overview.active_count,
         open_orders,
         signals_count,
@@ -443,8 +444,8 @@ pub async fn run_checkpoints(
 
 /// `GET /api/v1/workstreams` — stored workstreams board (`settings['order_up_board']`).
 pub async fn workstreams(_actor: Actor, State(state): State<AppState>) -> Response {
-    match state.db.stored_workstreams_board().await {
-        Ok(board) => json_ok(board),
+    match state.db.focused_workstreams(state.now()).await {
+        Ok((board, _)) => json_ok(board),
         Err(e) => api_error(&state, e),
     }
 }

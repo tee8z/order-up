@@ -182,6 +182,57 @@ pub struct PaseoDecisionChat {
     pub delivered: bool,
 }
 
+/// Mutually exclusive sections for unresolved controller attention.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionCounts {
+    pub now: usize,
+    pub waiting: usize,
+    pub maintenance: usize,
+    pub earlier: usize,
+    pub unresolved: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttentionInput {
+    run_id: Option<String>,
+    raw_attempt: Option<i64>,
+    stage: Option<String>,
+    action: Option<String>,
+    moved_at: Option<String>,
+    #[serde(default)]
+    maintenance: bool,
+}
+
+impl AttentionInput {
+    fn section(&self, now: OffsetDateTime, questions: &BTreeSet<(String, i64)>) -> &'static str {
+        if !matches!(
+            self.stage.as_deref(),
+            Some("needs_you" | "failed" | "interrupted")
+        ) || matches!(self.action.as_deref(), Some("publish" | "decide"))
+            || self
+                .run_id
+                .clone()
+                .zip(self.raw_attempt)
+                .is_some_and(|key| questions.contains(&key))
+        {
+            return "now";
+        }
+        if self.maintenance {
+            return "maintenance";
+        }
+        let moved = self.moved_at.as_deref().and_then(|s| {
+            OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        });
+        if moved.is_some_and(|at| now - at >= time::Duration::hours(72)) {
+            "earlier"
+        } else {
+            "waiting"
+        }
+    }
+}
+
 /// Stored workstreams board from `settings['order_up_board']`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredBoard {
@@ -196,6 +247,29 @@ pub struct StoredBoard {
 }
 
 impl StoredBoard {
+    pub fn focus(
+        &mut self,
+        now: OffsetDateTime,
+        questions: &BTreeSet<(String, i64)>,
+    ) -> AttentionCounts {
+        let mut counts = AttentionCounts::default();
+        for item in &mut self.needs_you {
+            let section = serde_json::from_value::<AttentionInput>(item.clone())
+                .map_or("now", |row| row.section(now, questions));
+            if let Some(fields) = item.as_object_mut() {
+                fields.insert("section".into(), json!(section));
+            }
+            counts.unresolved += 1;
+            match section {
+                "waiting" => counts.waiting += 1,
+                "maintenance" => counts.maintenance += 1,
+                "earlier" => counts.earlier += 1,
+                _ => counts.now += 1,
+            }
+        }
+        counts
+    }
+
     pub fn from_setting(saved: Option<Value>) -> Self {
         if let Some(Value::Object(mut map)) = saved {
             if map.contains_key("projects") {
@@ -494,6 +568,7 @@ pub fn build_stored_board(
             "needsYou": run_needs_you,
             "runId": run.id,
             "attempt": run.effective_attempt(),
+            "revision": decision_text_hash(&format!("{:?}", (&run.stage,run.attempt,&run.head,&run.summary))),
             "deployedTo": Value::Null,
             "movedAt": (!run.updated.is_empty()).then_some(run.updated.as_str()),
             "prs": prs,
@@ -550,6 +625,8 @@ pub fn build_stored_board(
             "action": action,
             "runId": run.id,
             "attempt": attempt,
+            "rawAttempt": run.attempt,
+            "maintenance": crate::lessons::run_task_kind(run.task_spec.as_deref()).as_deref() == Some(crate::lessons::SKILL_CONSOLIDATE_TASK),
             "attempts": budgets.limits.max_attempts,
             "stage": run.stage,
             "movedAt": (!run.updated.is_empty()).then_some(run.updated.as_str()),

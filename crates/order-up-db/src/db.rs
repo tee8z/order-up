@@ -1090,6 +1090,27 @@ impl OrderUpReadDb {
     }
 
     /// Reads the controller-built workstreams board from `settings['order_up_board']`.
+    pub async fn focused_workstreams(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> Result<(StoredBoard, order_up_core::workstreams::AttentionCounts)> {
+        let mut snap = self.acquire_snapshot().await?;
+        let saved = self
+            .store
+            .setting_json(snap.conn(), "order_up_board")
+            .await?;
+        let questions = sqlx::query_as::<_, (String, i64)>(
+            "SELECT run_id, attempt FROM run_questions WHERE status='pending'",
+        )
+        .fetch_all(snap.conn())
+        .await
+        .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        snap.rollback().await;
+        let mut board = StoredBoard::from_setting(saved);
+        let counts = board.focus(now, &questions.into_iter().collect());
+        Ok((board, counts))
+    }
+
     pub async fn stored_workstreams_board(&self) -> Result<StoredBoard> {
         let mut snap = self.acquire_snapshot().await?;
         let saved = self.store.setting_json(snap.conn(), "order_up_board").await;

@@ -98,6 +98,7 @@ export type VerificationConfidence = {
 };
 
 export type AttentionCard = {
+  readonly section?: Attention["section"];
   readonly key: string;
   readonly kind: "agent" | "run" | "stale_gate" | "witness";
   readonly signal: "stopped" | "decision";
@@ -886,6 +887,7 @@ export function buildAndonBoard(input: {
       attention.push({
         key: `run:${item.key}`,
         kind: "run",
+        section: item.section,
         signal: kindInfo.signal,
         badgeLabel: kindInfo.badgeLabel,
         priority: kindInfo.priority,
@@ -1224,7 +1226,8 @@ export function buildAndonBoard(input: {
   for (const key of tileKeys) {
     counts.set(key, { stopped: 0, decision: 0, moving: 0, waiting: 0 });
   }
-  for (const card of attention) {
+  const actionable = attention.filter(card=>!card.section || card.section==="now");
+  for (const card of actionable) {
     const c = counts.get(card.projectKey)!;
     if (card.signal === "stopped") c.stopped += 1;
     else c.decision += 1;
@@ -1267,8 +1270,8 @@ export function buildAndonBoard(input: {
       left.label.localeCompare(right.label),
   );
 
-  const stoppedCount = attention.filter((c) => c.signal === "stopped").length;
-  const decisionCount = attention.filter((c) => c.signal === "decision").length;
+  const stoppedCount = actionable.filter((c) => c.signal === "stopped").length;
+  const decisionCount = actionable.filter((c) => c.signal === "decision").length;
   const movingCount = inFlight.filter((r) => r.signal === "moving").length;
   const waitingCount = inFlight.filter((r) => r.signal === "waiting").length;
   const overallSignal: AndonSignal =
@@ -1286,7 +1289,7 @@ export function buildAndonBoard(input: {
     overallSignal,
     stoppedCount,
     decisionCount,
-    needsYouCount: attention.length,
+    needsYouCount: actionable.length,
     movingCount,
     waitingCount,
     projects: projectTiles,
@@ -1317,7 +1320,7 @@ export function sidebarAttentionCount(input: {
   let total = 0;
 
   if (input.board && !input.board.pending) {
-    total += input.board.needsYou.length;
+    total += input.board.needsYou.filter(item => !item.section || item.section === "now").length;
     for (const item of input.board.needsYou) {
       if (item.runId) runIds.add(item.runId);
       if (item.issueRef) issueRefs.add(item.issueRef);

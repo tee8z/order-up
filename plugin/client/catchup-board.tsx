@@ -40,6 +40,7 @@ export type CatchupBoardCallbacks = {
   readonly onOpenTask?: (issueId: number) => void;
   readonly onOpenHistory?: (runId: string) => void;
   readonly onOpenUrl?: (url: string) => void;
+  readonly onSnooze?: (card: CatchupCard) => void;
   readonly onCheck?: (card: CatchupCard) => void;
   readonly onUncheck?: (card: CatchupCard) => void;
   readonly onRetry?: (runId: string) => void;
@@ -755,9 +756,13 @@ function CatchupCardView({
             onPress={() => callbacks.onRetry!(card.runId!)}
           />
         )}
+        {allowCheck && callbacks.onSnooze && (
+          <CardActionButton label="Snooze 1h" disabled={checkDisabled} c={c}
+            a11y={`Snooze ${card.title} for one hour`} onPress={() => callbacks.onSnooze!(card)}/>
+        )}
         {allowCheck && callbacks.onCheck && (
           <CardActionButton
-            label={isChecking ? "Saving…" : "✓ Checked"}
+            label={isChecking ? "Saving…" : callbacks.onSnooze ? "Acknowledge" : "✓ Checked"}
             tone="success"
             disabled={checkDisabled}
             c={c}
@@ -1262,6 +1267,7 @@ function LaneBlock({
 }
 
 export function CatchupBoard({
+  history=false,
   model,
   compact,
   layout = "board",
@@ -1286,9 +1292,10 @@ export function CatchupBoard({
   catchupLoading?: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
+  history?: boolean;
   containerGroupLabel?: string;
 }) {
-  const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>("catchup");
+  const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>(history && model.counts.done_today && !model.catchupCount ? "done_today" : "catchup");
   const [userGroupBy, setUserGroupBy] = useState<CatchupGroupBy | null>(null);
 
   const defaultGroupBy: CatchupGroupBy = compact || layout === "list" ? "priority" : "container";

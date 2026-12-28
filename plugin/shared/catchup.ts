@@ -162,6 +162,8 @@ export type CatchupUnstickBlock = CatchupBlockBase & {
 export type CatchupBlock = CatchupShowBlock | CatchupAskBlock | CatchupUnstickBlock;
 
 export type CatchupCard = {
+  readonly section?: "now" | "waiting" | "maintenance" | "earlier";
+  readonly revision?: string;
   readonly key: string;
   readonly bucket: CatchupBucket;
   readonly priority: number;
