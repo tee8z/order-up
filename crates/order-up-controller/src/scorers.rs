@@ -5351,6 +5351,7 @@ labels = [
                     attempt: 1,
                     expected_stage: "pr_open".to_owned(),
                     expected_pr_url: None,
+                    merged_head: None,
                     terminal_stage: "merged".to_owned(),
                     pr_url: unverified_local_url.to_owned(),
                     opened_at: settled_ts.clone(),

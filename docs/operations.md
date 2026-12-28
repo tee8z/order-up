@@ -87,8 +87,8 @@ A local controller collects the edits from its checkout.
 With `runtime = "remote"` or a `buzz` block, the worker signs, pushes and opens or updates the draft.
 
 Installed prompt files describe the task, not the handoff.
-On remote runs, Order Up drops controller-collection sentences from an older prompt file, such as "do not commit".
-Sentences that hold a placeholder stay. Remove the old wording from deployment copies when convenient.
+On remote runs, Order Up replaces the exact handoff clauses that earlier prompt files shipped with.
+Other wording stays, including a deployment's own rules about committing or pushing. The contract states that it overrides them; edit a copy that still conflicts.
 
 A remote run that delivers nothing stops with a category and a link to its attempt history.
 The link is absolute when `public_url` is set.
@@ -100,8 +100,10 @@ The link is absolute when `public_url` is set.
 | `invalid_result` | The reported branch or commit was malformed. |
 | `worker_reported_error` | The worker reported another failure. |
 | `coding_session_error` | The session failed without a result block. |
+| `rejected_handoff` | The reported branch, commit or draft did not pass the controller's checks. |
 
-The worker's free-text reason is not copied into the run summary.
+The worker's free-text reason is not copied into the run summary. Attempt events can still hold worker text.
+A merged PR consolidates lessons only when its head is the run's verified candidate or a head the Land Queue verified.
 Verification and review failures keep their own messages.
 
 ## Missing hosted coding reports
