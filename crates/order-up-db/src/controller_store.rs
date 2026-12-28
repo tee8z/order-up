@@ -1945,6 +1945,7 @@ impl ControllerStore {
             .run_by_id(conn, run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{run_id}` not found")))?;
+        crate::dream_batches::check_retry(conn, &run).await?;
         if run.retained_review_interruption() {
             return Err(OrderUpError::InvalidInput(
                 "Review stopped without a verdict. Check the existing worker and use resume_pr on the retained draft.".into(),
@@ -7025,4 +7026,28 @@ pub(crate) async fn has_coder_activity(
     .fetch_one(conn)
     .await
     .map_err(db_err)
+}
+
+impl ControllerStore {
+    pub(crate) async fn insert_with_provenance(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &InsertRunRequest,
+        repository: &str,
+        forge_authority: Option<&str>,
+        now: OffsetDateTime,
+    ) -> std::result::Result<InsertRunOutcome, crate::OrderWriteError> {
+        let target_id = req.target_id.clone();
+        let outcome = self.insert_run(conn, req, now).await?;
+        crate::scorers::record_run_repository_sql(
+            conn,
+            &outcome.run_id,
+            &target_id,
+            repository,
+            forge_authority,
+            now,
+        )
+        .await?;
+        Ok(outcome)
+    }
 }

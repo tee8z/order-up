@@ -1365,7 +1365,10 @@ pub async fn schedule_snapshot_fast(
     });
     let builder_watcher = builder_watcher_with_defaults(settings.remove("builder_watcher"));
 
-    let mut skill_consolidate = SkillConsolidateSummary::default();
+    let mut skill_consolidate = SkillConsolidateSummary {
+        batches: crate::dream_batches::summaries(conn, now).await?,
+        ..Default::default()
+    };
     let dreams_state = order_up_core::dreams::DreamsSweepState::from_setting(
         settings.remove(order_up_core::dreams::DREAMS_SWEEP_SETTING_KEY),
     );
