@@ -69,6 +69,7 @@ export type CatchupOldestWaiting = {
 };
 
 export type CatchupProjectSummary = {
+  readonly historyCount?: number;
   readonly key: string;
   readonly label: string;
   readonly stoppedCount: number;
@@ -1116,11 +1117,13 @@ export function filterCatchupBoardModel(
  */
 export function summarizeCatchupProjects(
   model: Pick<CatchupBoardModel, "cards">,
+  includeHistory=false,
 ): readonly CatchupProjectSummary[] {
   const map = new Map<
     string,
     {
       label: string;
+      historyCount: number;
       stoppedCount: number;
       needsYouCount: number;
       readyToCheckCount: number;
@@ -1128,11 +1131,12 @@ export function summarizeCatchupProjects(
     }
   >();
   for (const card of model.cards) {
-    if (card.bucket === "done_today") continue;
+    if (!includeHistory && card.bucket === "done_today") continue;
     let entry = map.get(card.containerKey);
     if (!entry) {
       entry = {
         label: card.containerLabel,
+        historyCount:0,
         stoppedCount: 0,
         needsYouCount: 0,
         readyToCheckCount: 0,
@@ -1140,6 +1144,7 @@ export function summarizeCatchupProjects(
       };
       map.set(card.containerKey, entry);
     }
+    if(card.bucket==="done_today") entry.historyCount++;
     if (card.bucket === "needs_you") {
       entry.needsYouCount += 1;
       if (card.statusTone === "danger") entry.stoppedCount += 1;
@@ -1154,6 +1159,7 @@ export function summarizeCatchupProjects(
     out.push({
       key,
       label: entry.label,
+      ...(includeHistory ? {historyCount:entry.historyCount}:{}),
       stoppedCount: entry.stoppedCount,
       needsYouCount: entry.needsYouCount,
       readyToCheckCount: entry.readyToCheckCount,

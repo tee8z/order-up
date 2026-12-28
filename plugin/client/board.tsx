@@ -194,7 +194,7 @@ function ProjectFilterStrip({
               ? c.statusWarning
               : c.accent;
         const countText =
-          proj.waitingCount > 0
+          proj.historyCount ? String(proj.historyCount) : proj.waitingCount > 0
             ? `${proj.waitingCount}`
             : proj.inProgressCount > 0
               ? `${proj.inProgressCount}`
@@ -444,7 +444,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     nowMs - shown.dataUpdatedAt > 60_000 || staleObservation(boardData?.observed,nowMs);
 
   const focus = focusBoard(unfilteredCatchupModel, viewerMarks, section);
-  const projectSummaries = summarizeCatchupProjects(focus.model);
+  const projectSummaries = summarizeCatchupProjects(focus.model,section==="history");
   const activeFilter = selectedProject && projectSummaries.some(p=>p.key===selectedProject) ? selectedProject : null;
   const catchupModel = filterCatchupBoardModel(focus.model,activeFilter);
   const mark = (card:typeof catchupModel.cards[number],until:number|null) => {
@@ -667,18 +667,19 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           c={c}
         />
 
-        <CatchupBoard key={section} history={section==="history"}
+        <CatchupBoard key={section}
           model={catchupModel}
           compact={layout.compact}
           layout={nowLayout}
           onLayoutChange={setNowLayout}
           loading={serverLoading}
-          errorText={serverErrorText}
+          errorText={serverErrorText ?? (stale ? "Waiting for a fresh snapshot. Actions are disabled." : null)}
           catchupErrorText={catchupSnap.loadError}
           catchupHasLoaded={catchupSnap.hasLoaded}
           catchupLoading={catchupSnap.loading}
           c={c}
-          callbacks={stale ? {onRetryCatchup:()=>{void catchupStore.refresh();void shown.refetch();}} : {
+          callbacks={stale ? {section,onRetryCatchup:()=>{void catchupStore.refresh();void shown.refetch();}} : {
+            section,
             onOpenAgent: openAgent ? id=>{void catchupStore.open(id,null,openAgent);} : undefined,
             onCheck: card=>mark(card,null),
             onSnooze: card=>mark(card,Date.now()+3_600_000),

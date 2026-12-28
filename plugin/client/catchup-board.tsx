@@ -36,6 +36,7 @@ type Colors = PluginScreenProps["theme"]["colors"];
 type PhoneFilter = "catchup" | CatchupBucket;
 
 export type CatchupBoardCallbacks = {
+  readonly section?: import("./focus").Section;
   readonly onOpenAgent?: (agentId: string, card: CatchupCard) => void;
   readonly onOpenTask?: (issueId: number) => void;
   readonly onOpenHistory?: (runId: string) => void;
@@ -907,7 +908,7 @@ function DesktopColumns({
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
-      {CATCHUP_BUCKETS.map((bucket, idx) => {
+      {CATCHUP_BUCKETS.filter(bucket=>!callbacks.section || byBucket[bucket].length>0).map((bucket, idx) => {
         const meta = BUCKET_META[bucket];
         const items = byBucket[bucket];
         const tone = toneColor(meta.tone, c);
@@ -941,7 +942,7 @@ function DesktopColumns({
                 accessibilityRole="header"
                 style={{ color: c.foreground, fontSize: 12, fontWeight: "800", letterSpacing: 0.4 }}
               >
-                {meta.label.toUpperCase()}
+                {callbacks.section==="history" ? "HISTORY" : meta.label.toUpperCase()}
               </Text>
               <Text
                 style={{
@@ -994,7 +995,7 @@ function ListSections({
   c: Colors;
   callbacks: CatchupBoardCallbacks;
 }) {
-  const [showDone, setShowDone] = useState(false);
+  const [showDone, setShowDone] = useState(callbacks.section==="history");
   const activeBuckets = (["needs_you", "ready_to_check", "in_progress"] as const).filter(
     (bucket) => byBucket[bucket].length > 0,
   );
@@ -1021,7 +1022,7 @@ function ListSections({
                 style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "800", letterSpacing: 0.7 }}
               >
                 <Text style={{ color: tone }}>● </Text>
-                {meta.label.toUpperCase()}
+                {callbacks.section==="history" ? "HISTORY" : meta.label.toUpperCase()}
               </Text>
               <Text style={{ color: tone, fontSize: 12, fontWeight: "800", fontVariant: ["tabular-nums"] }}>
                 {items.length}
@@ -1064,7 +1065,7 @@ function ListSections({
             })}
           >
             <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700" }}>
-              {showDone ? "▾" : "▸"} Done today ({doneItems.length})
+              {showDone ? "▾" : "▸"} {callbacks.section==="history" ? "History" : "Done today"} ({doneItems.length})
             </Text>
             <Text style={{ color: c.statusSuccess, fontSize: 11.5, fontWeight: "600" }}>
               {showDone ? "Hide" : "Show"}
@@ -1207,7 +1208,7 @@ function LaneBlock({
                         style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "800", letterSpacing: 0.7 }}
                       >
                         <Text style={{ color: tone }}>● </Text>
-                        {meta.label.toUpperCase()}
+                        {callbacks.section==="history" ? "HISTORY" : meta.label.toUpperCase()}
                       </Text>
                       <Text style={{ color: tone, fontSize: 12, fontWeight: "800", fontVariant: ["tabular-nums"] }}>
                         {items.length}
@@ -1267,7 +1268,6 @@ function LaneBlock({
 }
 
 export function CatchupBoard({
-  history=false,
   model,
   compact,
   layout = "board",
@@ -1292,10 +1292,9 @@ export function CatchupBoard({
   catchupLoading?: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
-  history?: boolean;
   containerGroupLabel?: string;
 }) {
-  const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>(history && model.counts.done_today && !model.catchupCount ? "done_today" : "catchup");
+  const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>(callbacks.section==="history" ? "done_today" : "catchup");
   const [userGroupBy, setUserGroupBy] = useState<CatchupGroupBy | null>(null);
 
   const defaultGroupBy: CatchupGroupBy = compact || layout === "list" ? "priority" : "container";
@@ -1362,7 +1361,7 @@ export function CatchupBoard({
               accessibilityRole="tablist"
               style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}
             >
-              {phonePills.filter(pill=>!callbacks.onSnooze || pill.count>0 || pill.id===phoneFilter).map((pill) => {
+              {phonePills.filter(pill=>!callbacks.section || (callbacks.section!=="history" && (pill.id==="catchup" || pill.id===phoneFilter || (pill.count>0 && pill.count!==model.cards.length)))).map((pill) => {
                 const selected = phoneFilter === pill.id;
                 const pillTone = pill.count > 0 ? toneColor(pill.tone, c) : c.foregroundMuted;
                 return (
@@ -1451,7 +1450,7 @@ export function CatchupBoard({
                       fontWeight: "700",
                     }}
                   >
-                    Pass: {model.waitingCount} waiting
+                    {callbacks.section ? `${model.waitingCount} to review` : `Pass: ${model.waitingCount} waiting`}
                   </Text>
                   {model.oldestWaiting && (
                     <>
@@ -1482,7 +1481,7 @@ export function CatchupBoard({
                 <Text style={{ color: c.statusDanger, fontWeight: "700" }}>! Server unreachable</Text>
               ) : (
                 <>
-                  <Text style={{ color: c.statusSuccess, fontWeight: "700" }}>✓ Pass clear</Text>
+                  <Text style={{ color: c.statusSuccess, fontWeight: "700" }}>{callbacks.section ? "No decisions here" : "✓ Pass clear"}</Text>
                   {model.counts.in_progress > 0 && ` · ${model.counts.in_progress} moving`}
                   {model.stalledActiveCount > 0 && (
                     <>
@@ -1713,10 +1712,10 @@ export function CatchupBoard({
             }}
           >
             <Text style={{ color: c.statusSuccess, fontSize: 15, fontWeight: "700" }}>
-              ✓ All caught up
+              {callbacks.section ? "No cards in this view" : "✓ All caught up"}
             </Text>
             <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 3 }}>
-              {compact && phoneFilter === "catchup" && model.counts.done_today > 0
+              {callbacks.section && (!compact || phoneFilter==="catchup" || callbacks.section==="history") ? "Choose another section to see other work." : compact && phoneFilter === "catchup" && model.counts.done_today > 0
                 ? `Nothing waiting or active. ${model.counts.done_today} wrapped up today under Done.`
                 : compact && phoneFilter !== "catchup"
                   ? BUCKET_META[phoneFilter].emptyText
