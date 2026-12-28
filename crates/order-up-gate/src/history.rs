@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
 
+use crate::nix_telemetry::{
+    NixBuildTelemetry, NixDaemonTelemetry, parse_nix_build_tolerant, parse_nix_daemon_tolerant,
+};
 use crate::slots::GateAdmission;
 
 pub const HISTORY_DIR: &str = ".local/state/lab-build/history";
@@ -486,6 +489,10 @@ pub struct FinishedEvent {
     pub hung_tests: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix_daemon: Option<Box<NixDaemonTelemetry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix_build: Option<Box<NixBuildTelemetry>>,
 }
 
 /// Payload for a `"bumped"` history event.
@@ -639,6 +646,8 @@ impl GateHistoryRecord {
                 limit_s: opt_u64(map, "limit_s"),
                 hung_tests: string_list(map, "hung_tests"),
                 failed_tests: string_list(map, "failed_tests"),
+                nix_daemon: parse_nix_daemon_tolerant(map),
+                nix_build: parse_nix_build_tolerant(map),
             }),
             "bumped" => GateHistoryEvent::Bumped(BumpedEvent {}),
             "cancelled" => GateHistoryEvent::Cancelled(CancelledEvent {
@@ -1165,6 +1174,23 @@ mod tests {
                 event: GateHistoryEvent::Finished(FinishedEvent {
                     exit: Some(0),
                     memory_peak_bytes: Some(1024),
+                    nix_daemon: Some(Box::new(NixDaemonTelemetry {
+                        scope: crate::nix_telemetry::NixDaemonScope::SharedDaemonExclusiveGate,
+                        memory_baseline_bytes: 50_000_000,
+                        memory_peak_bytes: 6_000_000_000,
+                        swap_baseline_bytes: Some(0),
+                        swap_peak_bytes: Some(128_000_000),
+                        combined_memory_peak_bytes: Some(8_500_000_000),
+                        sample_count: 42,
+                    })),
+                    nix_build: Some(Box::new(NixBuildTelemetry {
+                        derivations_planned: 7,
+                        derivations_built: 7,
+                        paths_fetched_planned: 2,
+                        paths_copied: 2,
+                        cache_status: crate::nix_telemetry::NixCacheStatus::Cold,
+                        path_tracking_truncated: false,
+                    })),
                     ..Default::default()
                 }),
             },
@@ -1193,7 +1219,20 @@ mod tests {
             let line = serde_json::to_string(&sample).unwrap();
             let parsed: GateHistoryRecord = serde_json::from_str(&line).unwrap();
             assert_eq!(parsed, sample);
+            let tolerant = GateHistoryRecord::from_json_str_tolerant(&line).unwrap();
+            assert_eq!(tolerant, sample);
         }
+        // Malformed nix_daemon / nix_build fields must not drop core finished fields.
+        let malformed = r#"{"at":155.0,"owner":"lab-gate-2.service","event":"finished","exit":0,"memory_peak_bytes":2048,"nix_daemon":"bad","nix_build":{"cache_status":"invalid"}}"#;
+        let recovered = GateHistoryRecord::from_json_str_tolerant(malformed).unwrap();
+        assert_eq!(
+            recovered.event,
+            GateHistoryEvent::Finished(FinishedEvent {
+                exit: Some(0),
+                memory_peak_bytes: Some(2048),
+                ..Default::default()
+            })
+        );
         assert!(serde_json::from_str::<GateHistoryRecord>(r#"{"event":"unknown"}"#).is_err());
         assert!(serde_json::from_str::<GateHistoryRecord>("[1,2]").is_err());
     }

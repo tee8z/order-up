@@ -9,6 +9,7 @@ mod forecast;
 pub mod gate;
 pub mod history;
 pub mod job_tools;
+pub mod nix_telemetry;
 pub mod runtime;
 pub mod slots;
 pub mod watchdog;
