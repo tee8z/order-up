@@ -43,10 +43,13 @@ async fn delivery_fixture(root: &Path) -> (axum::Router, Arc<FleetEngine>) {
          );
          INSERT INTO order_up_delivery_prs VALUES
              ('PRIVATE', 'org/alpha', 101, 'https://github.com/org/alpha/pull/101', '2026-12-12T10:25:00Z'),
-             ('PRIVATE', 'org/alpha', 99, 'https://github.com/org/alpha/pull/99', '2026-10-01T09:10:11Z'),
+             ('PRIVATE', 'Org/Alpha', 99, 'https://github.com/ORG/Alpha/pull/99', '2026-10-01T09:10:11Z'),
              ('PRIVATE', 'org/alpha', 99, 'https://github.com/org/alpha/pull/99', '2026-12-12T08:00:00Z'),
              ('PRIVATE', 'org/alpha', 98, 'https://github.com/org/secret/pull/98', '2026-10-01T09:10:11Z'),
-             ('PRIVATE', 'org/alpha', 97, 'https://github.com/org/alpha/pull/96', '2026-10-01T09:10:11Z');
+             ('PRIVATE', 'org/alpha', 97, 'https://github.com/org/alpha/pull/96', '2026-10-01T09:10:11Z'),
+             -- 2^64 + 95 would match PR 95 if the number wrapped.
+             ('PRIVATE', 'org/alpha', 95, 'https://github.com/org/alpha/pull/18446744073709551711', '2026-10-01T09:10:11Z'),
+             ('PRIVATE', 'org/alpha', 94, 'https://github.com/org/alpha/pull/94/', '2026-10-01T09:10:11Z');
          UPDATE delivery_rollouts SET revision = '0123456789abcdef0123456789abcdef01234567';
          INSERT INTO delivery_rollouts VALUES
              ('autodeploy', 'alpha-api', 'alpha', 'org/alpha', 'main', 'staging',
