@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub use crate::land_queue::{bisect_batch, CoalesceDecision, MAX_COALESCE_SECS};
+pub use crate::risk_gate::{MergeRiskGateConfig, RiskGateMode};
 use crate::{OrderUpError, Result};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -170,6 +171,8 @@ pub struct MergePolicy {
     pub max_rebuilds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_bounds: Option<AutoMergeBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_gate: Option<MergeRiskGateConfig>,
 }
 
 impl Default for MergePolicy {
@@ -182,6 +185,7 @@ impl Default for MergePolicy {
             remote: None,
             max_rebuilds: 3,
             auto_bounds: None,
+            risk_gate: None,
         }
     }
 }
@@ -190,6 +194,11 @@ impl MergePolicy {
     /// Returns the configured [`AutoMergeBounds`] only when explicitly enabled.
     pub fn active_auto_bounds(&self) -> Option<&AutoMergeBounds> {
         self.auto_bounds.as_ref().filter(|b| b.enabled)
+    }
+
+    /// Returns the configured [`MergeRiskGateConfig`] only when `mode` is `observe` or `enforce`.
+    pub fn active_risk_gate(&self) -> Option<&MergeRiskGateConfig> {
+        self.risk_gate.as_ref().filter(|rg| rg.is_active())
     }
 
     /// Normalize flat target fields (`merge = "review"`, `land = "forge"`, ...) and/or
@@ -229,6 +238,9 @@ impl MergePolicy {
     pub fn validate(&self) -> Result<()> {
         if let Some(bounds) = &self.auto_bounds {
             bounds.validate()?;
+        }
+        if let Some(risk_gate) = &self.risk_gate {
+            risk_gate.validate()?;
         }
         if self.land == LandStrategy::Forge && (self.remote.is_some() || self.worker.is_some()) {
             return Err(OrderUpError::Config(

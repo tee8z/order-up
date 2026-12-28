@@ -10882,6 +10882,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     &self.config,
                     &self.db,
                     self.github.as_ref(),
+                    self.paseo.as_ref(),
                     &self.git,
                     &updated_run,
                     profile,

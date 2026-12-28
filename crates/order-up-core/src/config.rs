@@ -1305,6 +1305,121 @@ enabled = true
     }
 
     #[test]
+    fn parses_per_repo_merge_risk_gate_and_preserves_default_digest() {
+        let raw = r#"
+version = 2
+
+[targets.default-merge]
+name = "Default Merge"
+project = "DEF"
+repository = "acme/default"
+branch = "main"
+deployment = "Manual."
+merge = "review"
+
+[targets.observed]
+name = "Observed"
+project = "OBS"
+repository = "acme/observed"
+branch = "main"
+deployment = "Manual."
+
+[targets.observed.merge]
+land = "forge"
+mode = "review"
+
+[targets.observed.merge.risk_gate]
+mode = "observe"
+
+[targets.enforced]
+name = "Enforced"
+project = "ENF"
+repository = "acme/enforced"
+branch = "main"
+deployment = "Manual."
+
+[targets.enforced.merge]
+land = "forge"
+mode = "review"
+
+[targets.enforced.merge.risk_gate]
+mode = "enforce"
+max_auto_merge_risk = "low"
+require_ui_verification = true
+block_security_surfaces = true
+post_pr_comment = true
+provider = "anthropic"
+model = "claude-sonnet-4-6"
+timeout = "10m"
+
+[targets.disabled]
+name = "Disabled"
+project = "DIS"
+repository = "acme/disabled"
+branch = "main"
+deployment = "Manual."
+
+[targets.disabled.merge]
+land = "forge"
+mode = "review"
+
+[targets.disabled.merge.risk_gate]
+mode = "off"
+"#;
+        let reg = ProjectRegistry::from_toml_str(raw).unwrap();
+        let def = &reg.targets["default-merge"];
+        assert!(def.merge.risk_gate.is_none());
+        assert!(def.merge.active_risk_gate().is_none());
+        let def_json = serde_json::to_value(&def.merge).unwrap();
+        assert!(def_json.get("risk_gate").is_none());
+
+        let obs = &reg.targets["observed"];
+        let obs_rg = obs.merge.active_risk_gate().expect("active observe gate");
+        assert_eq!(obs_rg.mode, crate::risk_gate::RiskGateMode::Observe);
+        assert!(!obs_rg.is_enforcing());
+
+        let enf = &reg.targets["enforced"];
+        let enf_rg = enf.merge.active_risk_gate().expect("active enforce gate");
+        assert!(enf_rg.is_enforcing());
+        assert_eq!(enf_rg.provider.as_deref(), Some("anthropic"));
+        assert_eq!(enf_rg.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(enf_rg.effective_timeout(), "10m");
+
+        let dis = &reg.targets["disabled"];
+        assert!(dis.merge.risk_gate.is_some());
+        assert!(dis.merge.active_risk_gate().is_none());
+
+        for bad in [
+            r#"mode = "unknown""#,
+            r#"max_auto_merge_risk = "high""#,
+            r#"provider = "anthropic""#,
+            r#"timeout = "2h""#,
+            r#"ui_path_patterns = ["../secret"]"#,
+            r#"unknown_key = true"#,
+        ] {
+            let bad_toml = format!(
+                r#"
+version = 2
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+[targets.bad.merge]
+mode = "review"
+[targets.bad.merge.risk_gate]
+{bad}
+"#
+            );
+            assert!(
+                ProjectRegistry::from_toml_str(&bad_toml).is_err(),
+                "unexpectedly accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_per_target_nightly_config_default_off_with_cap_validation() {
         let base = r#"
 version = 2

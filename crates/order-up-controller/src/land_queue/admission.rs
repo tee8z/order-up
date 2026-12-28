@@ -345,6 +345,10 @@ pub(super) async fn advance_waiting_checks(
     }
     let policy = if profile.merge.mode != MergeMode::Manual
         || profile.merge.active_auto_bounds().is_some()
+        || profile
+            .merge
+            .active_risk_gate()
+            .is_some_and(|rg| rg.is_enforcing())
     {
         if let Err(err) = crate::controller::verify_land_policy_for_merge(
             &deps.config,

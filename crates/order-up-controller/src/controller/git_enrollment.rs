@@ -5,12 +5,13 @@ use super::auto_bounds::{
     evaluate_auto_merge_bounds_live, record_human_merge_routing, routed_setting_key,
     AutoMergeDecision,
 };
+use super::risk_gate::{evaluate_risk_gate_live, verify_risk_gate_for_merge, RiskGateDecision};
 use super::Controller;
 use crate::{config::ControllerConfig, git_queue, pipeline::PipelineContext};
 use anyhow::{bail, ensure, Context, Result};
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{parse_pr_ref, GitHub, LandingPrInfo, PullRequestState};
-use order_up_adapters::paseo::{evaluate_verdict, LaunchReviewRequest};
+use order_up_adapters::paseo::{evaluate_verdict, LaunchReviewRequest, Paseo};
 use order_up_core::{
     actor::{permits, Actor},
     config::TargetProfile,
@@ -293,9 +294,10 @@ pub(crate) async fn verify_land_policy(
     Ok(())
 }
 
-/// Re-verify land policy AND all enabled per-repo `[merge.auto_bounds]` immediately
-/// before `merge_pr` in `land_queue.rs`. Non-qualifying PRs fail closed with a crisp
-/// structured reason explaining which bound routed the PR to human merge.
+/// Re-verify land policy, enabled per-repo `[merge.auto_bounds]`, and enforcing
+/// `[merge.risk_gate]` immediately before `merge_pr` in `land_queue.rs`.
+/// Non-qualifying PRs fail closed with a crisp structured reason explaining which
+/// guardrail routed the PR to human merge.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_land_policy_for_merge(
     config: &ControllerConfig,
@@ -307,7 +309,12 @@ pub(crate) async fn verify_land_policy_for_merge(
     live_info: &LandingPrInfo,
 ) -> Result<()> {
     verify_land_policy(db, profile, entry).await?;
-    if profile.merge.active_auto_bounds().is_none() {
+    let has_auto_bounds = profile.merge.active_auto_bounds().is_some();
+    let has_enforcing_risk_gate = profile
+        .merge
+        .active_risk_gate()
+        .is_some_and(|rg| rg.is_enforcing());
+    if !has_auto_bounds && !has_enforcing_risk_gate {
         return Ok(());
     }
     let id = entry.run_id.as_deref().context(
@@ -319,50 +326,67 @@ pub(crate) async fn verify_land_policy_for_merge(
         .await?
         .context("Auto-merge skipped: linked run removed.")?;
     let head = &entry.queued_head;
-    let review_raw = db
-        .passing_review_detail(&run.id, run.attempt, head)
+    if has_auto_bounds {
+        let review_raw = db
+            .passing_review_detail(&run.id, run.attempt, head)
+            .await?
+            .context(
+                "Auto-merge skipped [require_cross_family_review]: missing exact-head review detail.",
+            )?;
+        let review_detail: Value = serde_json::from_str(&review_raw)?;
+        let coding = db
+            .coding_session(&run.id, run.attempt)
+            .await?
+            .context("Auto-merge skipped [require_cross_family_review]: missing author session.")?;
+        match evaluate_auto_merge_bounds_live(
+            config,
+            db,
+            github,
+            git,
+            profile,
+            &run,
+            head,
+            live_info,
+            &review_detail,
+            &coding,
+        )
         .await?
-        .context(
-            "Auto-merge skipped [require_cross_family_review]: missing exact-head review detail.",
-        )?;
-    let review_detail: Value = serde_json::from_str(&review_raw)?;
-    let coding = db
-        .coding_session(&run.id, run.attempt)
-        .await?
-        .context("Auto-merge skipped [require_cross_family_review]: missing author session.")?;
-    match evaluate_auto_merge_bounds_live(
-        config,
-        db,
-        github,
-        git,
-        profile,
-        &run,
-        head,
-        live_info,
-        &review_detail,
-        &coding,
-    )
-    .await?
-    {
-        AutoMergeDecision::Allowed => Ok(()),
-        AutoMergeDecision::HumanMergeRequired { bound, reason } => {
-            let _ = record_human_merge_routing(db, &run, head, &entry.pr_url, bound, &reason).await;
-            bail!("{reason}");
+        {
+            AutoMergeDecision::Allowed => {}
+            AutoMergeDecision::HumanMergeRequired { bound, reason } => {
+                let _ =
+                    record_human_merge_routing(db, &run, head, &entry.pr_url, bound, &reason).await;
+                bail!("{reason}");
+            }
         }
     }
+    if has_enforcing_risk_gate {
+        match verify_risk_gate_for_merge(config, db, git, profile, &run, head, live_info).await? {
+            RiskGateDecision::Allowed => {}
+            RiskGateDecision::HumanMergeRequired { reason } => {
+                let _ =
+                    record_human_merge_routing(db, &run, head, &entry.pr_url, "risk_gate", &reason)
+                        .await;
+                bail!("{reason}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Immediately auto-enroll a newly opened PR into `LandQueue` right after `step_publish`
 /// promotes it from Draft -> Open when `profile.merge.mode != MergeMode::Manual`.
 ///
-/// For `MergeMode::Review`, evaluates enabled `AutoMergeBounds` and either enqueues into
-/// `LandQueue` or records the structured human-merge routing reason (leaving the PR Open).
+/// For `MergeMode::Review`, evaluates enabled `AutoMergeBounds` and any active
+/// `MergeRiskGateConfig`, then either enqueues into `LandQueue` or records the structured
+/// human-merge routing reason (leaving the PR Open).
 /// `MergeMode::Approval` is handled asynchronously by `git_tick` after approver sign-off.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn auto_enroll_open_pr(
     config: &ControllerConfig,
     db: &OrderUpWriteDb,
     github: &dyn GitHub,
+    paseo: &dyn Paseo,
     git: &GitOps,
     run: &RunRow,
     profile: &TargetProfile,
@@ -387,13 +411,15 @@ pub(crate) async fn auto_enroll_open_pr(
         approval: None,
     };
     ensure!(request.permits(profile), "Auto-enrollment policy changed");
-    enroll_pr_with_bounds(config, db, github, git, run, profile, request).await
+    enroll_pr_with_bounds(config, db, github, paseo, git, run, profile, request).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enroll_pr_with_bounds(
     config: &ControllerConfig,
     db: &OrderUpWriteDb,
     github: &dyn GitHub,
+    paseo: &dyn Paseo,
     git: &GitOps,
     run: &RunRow,
     profile: &TargetProfile,
@@ -413,7 +439,9 @@ async fn enroll_pr_with_bounds(
             && info.head_ref_oid == request.source_head,
         "PR must be open, ready and match the reviewed head and target"
     );
-    if profile.merge.active_auto_bounds().is_some() {
+    let has_auto_bounds = profile.merge.active_auto_bounds().is_some();
+    let has_risk_gate = profile.merge.active_risk_gate().is_some();
+    if has_auto_bounds || has_risk_gate {
         let review_raw = db
             .passing_review_detail(&run.id, run.attempt, &request.source_head)
             .await?
@@ -423,32 +451,66 @@ async fn enroll_pr_with_bounds(
             .coding_session(&run.id, run.attempt)
             .await?
             .context("Missing author session")?;
-        match evaluate_auto_merge_bounds_live(
-            config,
-            db,
-            github,
-            git,
-            profile,
-            run,
-            &request.source_head,
-            &info,
-            &review_detail,
-            &coding,
-        )
-        .await?
-        {
-            AutoMergeDecision::Allowed => {}
-            AutoMergeDecision::HumanMergeRequired { bound, reason } => {
-                record_human_merge_routing(
-                    db,
-                    run,
-                    &request.source_head,
-                    &info.url,
-                    bound,
-                    &reason,
-                )
-                .await?;
-                return Ok(None);
+        if has_auto_bounds {
+            match evaluate_auto_merge_bounds_live(
+                config,
+                db,
+                github,
+                git,
+                profile,
+                run,
+                &request.source_head,
+                &info,
+                &review_detail,
+                &coding,
+            )
+            .await?
+            {
+                AutoMergeDecision::Allowed => {}
+                AutoMergeDecision::HumanMergeRequired { bound, reason } => {
+                    record_human_merge_routing(
+                        db,
+                        run,
+                        &request.source_head,
+                        &info.url,
+                        bound,
+                        &reason,
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+            }
+        }
+        if has_risk_gate {
+            match evaluate_risk_gate_live(
+                config,
+                db,
+                github,
+                paseo,
+                git,
+                profile,
+                run,
+                pr.number(),
+                &request.source_head,
+                &info,
+                &review_detail,
+                &coding,
+            )
+            .await?
+            {
+                RiskGateDecision::Allowed => {}
+                RiskGateDecision::HumanMergeRequired { reason } => {
+                    record_human_merge_routing(
+                        db,
+                        run,
+                        &request.source_head,
+                        &info.url,
+                        "risk_gate",
+                        &reason,
+                    )
+                    .await?;
+                    return Ok(None);
+                }
             }
         }
     }
@@ -782,6 +844,7 @@ impl Controller {
             &self.deps.config,
             &self.deps.db,
             self.deps.github.as_ref(),
+            self.deps.paseo.as_ref(),
             &self.deps.git,
             run,
             profile,
