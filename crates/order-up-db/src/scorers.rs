@@ -2562,8 +2562,7 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn candidates_distinguish_url_exclusion_from_post_limit_rejection() {
+    async fn web_candidate_fixture(authority: &str) -> SqliteConnection {
         let mut conn = setup_db().await;
         // The older rows tie on updated. The id tie-break puts c before a.
         for (id, stamp) in [("a", 1), ("c", 1), ("b", 2)] {
@@ -2573,21 +2572,49 @@ mod tests {
                 id,
                 "alpha",
                 "Acme/Alpha",
-                Some("github.com"),
+                Some(authority),
                 OffsetDateTime::UNIX_EPOCH,
             )
             .await
             .unwrap();
         }
+        conn
+    }
 
+    async fn assert_web_limits(
+        conn: &mut SqliteConnection,
+        authority: &str,
+        url: Option<&str>,
+        expected: [&[&str]; 2],
+    ) {
+        sqlx::query("UPDATE runs SET pr_url = ? WHERE id = 'b'")
+            .bind(url)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        for (limit, ids) in [1, 2].into_iter().zip(expected) {
+            let rows = candidates(conn, Some(authority), limit).await;
+            let actual: Vec<_> = rows.iter().map(|row| row.run_id.as_str()).collect();
+            assert_eq!(actual, ids, "{url:?}, limit {limit}");
+            if let Some(row) = rows.iter().find(|row| row.run_id == "b") {
+                assert_eq!(row.pr_url.as_deref(), url);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn candidates_distinguish_url_exclusion_from_post_limit_rejection() {
+        let mut conn = web_candidate_fixture("github.com").await;
         // Observed results at limits 1 and 2. SQL trims ASCII whitespace and accepts
         // unbounded decimal digits. A later u64 parse can drop a row without refilling.
         let accepted: [&[&str]; 2] = [&["b"], &["b", "c"]];
         let excluded: [&[&str]; 2] = [&["c"], &["c", "a"]];
         let overflow: [&[&str]; 2] = [&[], &["c"]];
+        assert_web_limits(&mut conn, "github.com", None, accepted).await;
         for (url, expected) in [
             ("", accepted),
             (" \t\n\u{b}\u{c}\r", accepted),
+            ("\u{b}https://github.com/acme/alpha/pull/1\u{b}", accepted),
             ("\t https://GitHub.com/Acme/Alpha/pull/1 \r\n", accepted),
             (
                 "https://github.com/acme/alpha/pull/18446744073709551615",
@@ -2595,6 +2622,10 @@ mod tests {
             ),
             (
                 "https://github.com/acme/alpha/pull/18446744073709551616",
+                overflow,
+            ),
+            (
+                "http://GitHub.com/Acme/Alpha/pulls/18446744073709551616/files?x#y",
                 overflow,
             ),
             ("http://github.com/acme/alpha/pulls/3/files?x#y", accepted),
@@ -2615,17 +2646,23 @@ mod tests {
             ("https://github.com/acme/other/pull/1", excluded),
             ("https://other.example/acme/alpha/pull/1", excluded),
         ] {
-            sqlx::query("UPDATE runs SET pr_url = ? WHERE id = 'b'")
-                .bind(url)
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            for (limit, ids) in [1, 2].into_iter().zip(expected) {
-                let rows = candidates(&mut conn, Some("github.com"), limit).await;
-                let actual: Vec<_> = rows.iter().map(|row| row.run_id.as_str()).collect();
-                assert_eq!(actual, ids, "{url:?}, limit {limit}");
-            }
+            assert_web_limits(&mut conn, "github.com", Some(url), expected).await;
         }
+    }
+
+    #[tokio::test]
+    async fn candidates_matching_nbsp_authority_consumes_a_slot_before_rejection() {
+        // The expected authority filter checks ASCII whitespace. A matching internal
+        // NBSP survives SQL, then ForgeAuthority rejects it after LIMIT.
+        let authority = "git\u{a0}hub.com";
+        let mut conn = web_candidate_fixture(authority).await;
+        let url = "https://git\u{a0}hub.com/acme/alpha/-/merge_requests/4#note";
+        assert!(PrRef::parse(url).is_none());
+        assert_web_limits(&mut conn, authority, Some(url), [&[], &["c"]]).await;
+
+        // A different host is excluded before LIMIT, leaving both older rows.
+        let other = "https://github.com/acme/alpha/-/merge_requests/4#note";
+        assert_web_limits(&mut conn, authority, Some(other), [&["c"], &["c", "a"]]).await;
     }
 
     #[tokio::test]

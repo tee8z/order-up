@@ -417,6 +417,44 @@ pub enum GitHubPrParseError {
     NumberOverflow,
 }
 
+/// Web URL spelling before authority validation and numeric conversion.
+/// The caller chooses which surrounding whitespace to trim.
+struct WebPrParts<'a> {
+    host: &'a str,
+    path: RepoPath,
+    route: PrRoute,
+    digits: &'a str,
+}
+
+impl<'a> WebPrParts<'a> {
+    fn parse(trimmed: &'a str) -> Option<Self> {
+        if trimmed.contains('\0') {
+            return None;
+        }
+        let without_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))?;
+        let before_qf = without_scheme.split(['?', '#']).next()?;
+        let (host, path) = before_qf.split_once('/')?;
+        if host.is_empty() {
+            return None;
+        }
+        let mut segs = path.split('/');
+        let path = RepoPath::from_parts(segs.next()?, segs.next()?)?;
+        let route = match segs.next()? {
+            "pull" | "pulls" => PrRoute::Pull,
+            "-" if segs.next()? == "merge_requests" => PrRoute::MergeRequest,
+            _ => return None,
+        };
+        Some(Self {
+            host,
+            path,
+            route,
+            digits: pr_number_digits(segs.next()?)?,
+        })
+    }
+}
+
 /// A pull or merge request, parsed once from its web URL.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrRef {
@@ -443,30 +481,10 @@ impl PrRef {
     /// Rejects embedded NULs, userinfo (`@`), empty or malformed authorities, non-PR routes,
     /// zero and zero-prefixed numbers, and numbers that do not fit in a `u64`.
     pub fn parse(raw: &str) -> Option<Self> {
-        if raw.contains('\0') {
-            return None;
-        }
-        let trimmed = raw.trim();
-        let without_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))?;
-        let before_qf = without_scheme.split(['?', '#']).next()?;
-        let (host, path) = before_qf.split_once('/')?;
-        let authority = ForgeAuthority::parse(host)?;
-        let mut segs = path.split('/');
-        let repo_path = RepoPath::from_parts(segs.next()?, segs.next()?)?;
-        let (route, digits) = match segs.next()? {
-            "pull" | "pulls" => (PrRoute::Pull, segs.next()?),
-            "-" => {
-                if segs.next()? != "merge_requests" {
-                    return None;
-                }
-                (PrRoute::MergeRequest, segs.next()?)
-            }
-            _ => return None,
-        };
-        let number: u64 = pr_number_digits(digits)?.parse().ok()?;
-        Self::new(ForgeRepo::new(authority, repo_path), number, route)
+        let parts = WebPrParts::parse(raw.trim())?;
+        let authority = ForgeAuthority::parse(parts.host)?;
+        let repo = ForgeRepo::new(authority, parts.path);
+        Self::new(repo, parts.digits.parse().ok()?, parts.route)
     }
 
     /// Parses the canonical delivery-ledger spelling for numbers that fit in a `u64`
@@ -824,6 +842,45 @@ mod tests {
         assert_eq!(repo_of(named).as_deref(), Some("acme/pulls"));
         let named_mr = "https://gitlab.example.com/acme/pulls/-/merge_requests/9";
         assert_eq!(repo_of(named_mr).as_deref(), Some("acme/pulls"));
+    }
+
+    #[test]
+    fn web_pr_parts_preserve_host_and_decimal_before_pr_ref_validation() {
+        let overflow = "http://GitHub.com/Acme/Alpha/pulls/18446744073709551616/files?x#y";
+        let parts = WebPrParts::parse(overflow).unwrap();
+        assert_eq!(parts.host, "GitHub.com");
+        assert_eq!(parts.path.as_str(), "acme/alpha");
+        assert_eq!(parts.route, PrRoute::Pull);
+        assert_eq!(parts.digits, "18446744073709551616");
+        assert!(PrRef::parse(overflow).is_none());
+
+        let nbsp = "https://git\u{a0}hub.com/acme/alpha/-/merge_requests/4#note";
+        let parts = WebPrParts::parse(nbsp).unwrap();
+        assert_eq!(parts.host, "git\u{a0}hub.com");
+        assert_eq!(parts.route, PrRoute::MergeRequest);
+        assert_eq!(parts.digits, "4");
+        assert!(PrRef::parse(nbsp).is_none());
+    }
+
+    #[test]
+    fn web_pr_parts_respect_caller_trimming_and_reject_nul_even_in_suffixes() {
+        // Match the web scorer's SQLite trim set, including vertical tab.
+        let padding = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+        let padded = "\u{b}https://github.com/acme/alpha/pull/1\u{b}";
+        let parts = WebPrParts::parse(padded.trim_matches(padding)).unwrap();
+        assert_eq!(parts.digits, "1");
+        assert_eq!(PrRef::parse(padded).unwrap().number(), 1);
+
+        for raw in [
+            "\u{a0}https://github.com/acme/alpha/pull/1",
+            "https://github.com/acme/alpha/pull/1\u{2003}",
+        ] {
+            assert!(WebPrParts::parse(raw.trim_matches(padding)).is_none());
+            assert_eq!(PrRef::parse(raw).unwrap().number(), 1);
+        }
+        let raw = "https://github.com/acme/alpha/pull/1?x\0";
+        assert!(WebPrParts::parse(raw).is_none());
+        assert!(PrRef::parse(raw).is_none());
     }
 
     #[test]
