@@ -48,6 +48,38 @@ struct Group {
     peaks: Vec<(f64, f64)>,
     advice: Option<String>,
     had_oom: bool,
+    sizing_note: Option<&'static str>,
+}
+
+// History stores a display command. Recognize visible Nix clients even inside
+// wrappers, without treating a store path to an unrelated binary as a client.
+fn mentions_nix_client(command: &str) -> bool {
+    command
+        .split([';', '|', '&', '(', ')', '`', '\n'])
+        .any(|part| {
+            let mut cargo = false;
+            let mut words = part
+                .split_ascii_whitespace()
+                .map(|s| s.trim_matches(['\'', '"']))
+                .peekable();
+            while let Some(word) = words.next() {
+                match word.rsplit('/').next() {
+                    Some("cargo") if !word.contains('=') => cargo = true,
+                    Some("time") => cargo = false,
+                    Some("nix" | "nix-build" | "nix-shell" | "nix-store") => return true,
+                    // Cargo can select crates named time or nix. In
+                    // `time -p nix build`, -p precedes the executable.
+                    _ if cargo
+                        && matches!(word, "-p" | "--package")
+                        && matches!(words.peek().copied(), Some("nix" | "time")) =>
+                    {
+                        words.next();
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
 }
 
 fn capacity(running: &[(&Record, Option<f64>)]) -> (usize, f64, u64) {
@@ -174,6 +206,17 @@ pub(super) fn report(
             continue;
         }
         g.waits.push((start - q.at).max(0.) / 60.);
+        // Advice covers the whole project/class, which can mix lanes and
+        // commands. A gate's cgroup peak omits builds run by a separate daemon.
+        if q.command.as_deref().is_some_and(mentions_nix_client) {
+            g.sizing_note = Some(
+                "Gate peaks exclude separate Nix daemon workers. Check worker memory before resizing.",
+            );
+        } else if q.lane.as_deref() == Some("exclusive") {
+            g.sizing_note.get_or_insert(
+                "Exclusive gates reserve the full pool. Their peaks cannot size shared runs.",
+            );
+        }
         if let (Some(mem), Some(peak)) = (q.mem_gb, end.memory_peak_bytes) {
             g.peaks.push((mem, peak as f64 / 1073741824.));
         }
@@ -201,7 +244,13 @@ pub(super) fn report(
         let mean_request_gib = (n > 0).then(|| g.peaks.iter().map(|v| v.0).sum::<f64>() / n as f64);
         let mean_peak_gib = (n > 0).then(|| g.peaks.iter().map(|v| v.1).sum::<f64>() / n as f64);
         let advice = g.advice.or_else(|| {
-            if g.had_oom || n < 5 {
+            if g.had_oom {
+                return None;
+            }
+            if let Some(note) = g.sizing_note {
+                return Some(note.to_owned());
+            }
+            if n < 5 {
                 return None;
             }
             let mean_req = mean_request_gib?;
@@ -300,6 +349,119 @@ mod tests {
         assert_eq!(s.starts[0].start_at, Some(190.));
         assert_eq!(s.starts[1].start_at, None);
         assert_eq!(report(&[], &ledger, 200., 0.).starts[0].start_at, None);
+    }
+
+    #[test]
+    fn mixed_groups_keep_gate_peak_statistics_without_unsafe_sizing_advice() {
+        let cases = [
+            (
+                "exclusive",
+                "python gate_phase.py --worker usage.json -- nix build '.#checks.vm.driver'",
+                "Nix daemon",
+            ),
+            (
+                "ordinary",
+                "'/run/current-system/sw/bin/nix-build' default.nix",
+                "Nix daemon",
+            ),
+            (
+                "ordinary",
+                "bash -c 'nix develop -c cargo test'",
+                "Nix daemon",
+            ),
+            ("ordinary", "time -p nix build .#server", "Nix daemon"),
+            (
+                "ordinary",
+                "env CARGO_HOME=/tmp/cargo xargs -p nix build",
+                "Nix daemon",
+            ),
+            ("ordinary", "cargo test -p time -p nix", "Consider ~6 GiB"),
+            (
+                "ordinary",
+                "env CARGO_HOME=/tmp/cargo time -p nix build .#server",
+                "Nix daemon",
+            ),
+            (
+                "ordinary",
+                "cargo run -- /usr/bin/time -p nix build .#server",
+                "Nix daemon",
+            ),
+            ("ordinary", "out=$(nix build .#server)", "Nix daemon"),
+            ("exclusive", "run-vm", "Exclusive gates"),
+            (
+                "ordinary",
+                "/nix/store/hash/bin/cargo test -p nix --package nix-utils",
+                "Consider ~6 GiB",
+            ),
+        ];
+        for (lane, command, expected) in cases {
+            // Keep five measured samples, omitting either the special
+            // command's peak or one of the ordinary Cargo peaks.
+            for missing in [1, 5] {
+                let mut events = Vec::new();
+                for i in 0..6 {
+                    let owner = format!("build-{i}");
+                    let t = 100 * i;
+                    let peak = (i != missing).then_some(4_u64 << 30);
+                    let (lane, command) = if i == 1 {
+                        (lane, command)
+                    } else {
+                        ("ordinary", "cargo test")
+                    };
+                    let rows = [
+                        json!({"event":"queued","at":t,"owner":owner,"project":"app","class":"normal","mem_gb":16,"lane":lane,"command":command}),
+                        json!({"event":"admitted","at":t+5,"owner":owner}),
+                        json!({"event":"finished","at":t+30,"owner":owner,"memory_peak_bytes":peak}),
+                    ];
+                    events.extend(rows.iter().filter_map(Event::from_value));
+                }
+                let admissions = super::super::parse_admissions(&events);
+                let s = report(&admissions, &Ledger::default(), 600., 0.);
+                let [group] = s.groups.as_slice() else {
+                    panic!("expected one group for {command}");
+                };
+                assert_eq!((group.gates, group.peak_samples), (6, 5));
+                assert_eq!(group.mean_request_gib, Some(16.));
+                assert_eq!(group.mean_peak_gib, Some(4.));
+                let advice = group.advice.as_deref().unwrap();
+                assert!(advice.contains(expected), "{command}: {advice}");
+                assert_eq!(
+                    advice.contains("Consider ~"),
+                    expected.starts_with("Consider")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nix_scope_note_respects_window_and_oom_precedence() {
+        let rows = [
+            json!({"event":"queued","at":1,"owner":"old","project":"app","command":"nix build"}),
+            json!({"event":"admitted","at":2,"owner":"old"}),
+            json!({"event":"finished","at":3,"owner":"old"}),
+            json!({"event":"queued","at":10,"owner":"new","project":"app","lane":"exclusive"}),
+            json!({"event":"admitted","at":11,"owner":"new"}),
+            json!({"event":"finished","at":12,"owner":"new"}),
+        ];
+        let mut events = rows
+            .iter()
+            .filter_map(Event::from_value)
+            .collect::<Vec<_>>();
+        let advice = |events: &[Event], from| {
+            let admissions = super::super::parse_admissions(events);
+            report(&admissions, &Ledger::default(), 20., from).groups[0]
+                .advice
+                .clone()
+        };
+        assert!(advice(&events, 0.).unwrap().contains("Nix daemon"));
+        assert!(advice(&events, 5.).unwrap().contains("Exclusive gates"));
+        events[5].oom_killed = true;
+        assert_eq!(advice(&events, 0.), None);
+        events[3].memory_advice = Some("Previous OOM at 16 GiB.".into());
+        assert_eq!(
+            advice(&events, 0.).as_deref(),
+            Some("Previous OOM at 16 GiB.")
+        );
     }
 
     #[test]
