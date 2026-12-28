@@ -1,9 +1,12 @@
 use order_up_db::{
     CompleteLandConflictRecoveryRequest, CompletePublicationRequest, ControllerStore,
-    RecordTerminalPrRequest, UpdateRunFieldsRequest, MIGRATOR,
+    OrderUpWriteDb, RecordTerminalPrRequest, UpdateRunFieldsRequest, MIGRATOR,
 };
-use sqlx::{migrate::Migrator, Connection, SqliteConnection};
+use sole_writer::Writer;
+use sqlx::{migrate::Migrator, sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+use tempfile::TempDir;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 
 const INSERT_RUN: &str = "INSERT INTO runs
     (id, issue_id, identifier, title, instructions, fingerprint, stage, created, updated, pr_url)
@@ -33,6 +36,169 @@ async fn count(conn: &mut SqliteConnection) -> i64 {
         .fetch_one(conn)
         .await
         .unwrap()
+}
+
+// A separate connection models legacy writers. All repairs go through the real writer.
+async fn repair_fixture() -> (TempDir, OrderUpWriteDb, Writer, SqliteConnection) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    (dir, db, writer, conn)
+}
+
+async fn close_writer(writer: Writer) {
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    writer.run(shutdown).await.unwrap();
+}
+
+#[tokio::test]
+async fn repair_bounds_current_pages_and_wraps_after_interruption_and_old_writes() {
+    let (_dir, db, writer, mut conn) = repair_fixture().await;
+    let empty = db.repair_run_pr_observations(None).await.unwrap().unwrap();
+    assert_eq!((empty.scanned, empty.repaired, empty.next), (0, 0, None));
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<33)
+         INSERT INTO runs (rowid,id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated)
+         SELECT n-2, 'r'||n, n, 'T-'||n, 'title', '', 'fp'||n, 'merged', 'c', 'u' FROM seq",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let first = db.repair_run_pr_observations(None).await.unwrap().unwrap();
+    assert_eq!((first.scanned, first.repaired), (32, 32));
+    assert!(first.next.is_some());
+    // Losing the cursor cannot scan past the first page to find a missing row.
+    let replay = db.repair_run_pr_observations(None).await.unwrap().unwrap();
+    assert_eq!(
+        (replay.scanned, replay.repaired, replay.next),
+        (32, 0, first.next)
+    );
+    sqlx::query("UPDATE runs SET pr_url = 'https://github.com/Acme/Repo/pull/9' WHERE id = 'r1'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(INSERT_RUN).execute(&mut conn).await.unwrap();
+    let tail = db
+        .repair_run_pr_observations(first.next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((tail.scanned, tail.repaired, tail.next), (1, 1, None));
+    let wrap = db
+        .repair_run_pr_observations(tail.next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((wrap.scanned, wrap.repaired), (32, 1));
+    let end = db
+        .repair_run_pr_observations(wrap.next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((end.scanned, end.repaired, end.next), (2, 1, None));
+    let intact: bool = sqlx::query_scalar(
+        "SELECT o.number_digits = '9' AND r.pr_url = 'https://github.com/Acme/Repo/pull/9'
+            AND r.created = 'c' AND r.updated = 'u'
+            AND (SELECT count(*) FROM delivery_events) = 34
+            AND NOT EXISTS (SELECT 1 FROM run_provenance)
+         FROM runs r JOIN run_pr_observations o ON o.run_id = r.id WHERE r.id = 'r1'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(intact);
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn repair_skips_stale_identity_storage_bytes_and_newer_observations() {
+    let (_dir, db, writer, mut conn) = repair_fixture().await;
+    sqlx::query(
+        "WITH seed(n, id, url) AS (VALUES
+            (1, 'first', NULL), (2, 'deleted', NULL), (3, 'renamed', NULL),
+            (4, 'nullable', NULL), (5, 'type', 'x'), (6, 'suffix', 'x'||char(0)||'a'),
+            (7, 'newer', NULL), (8, 'web', char(11)||'https://A'||char(160)||
+                'B/Org/Repo/pulls/18446744073709551616'))
+         INSERT INTO runs (rowid,id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated,pr_url)
+         SELECT n, id, n, 'T-'||n, 'title', '', id, 'merged', 'c', 'u', url FROM seed",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // Inject changes after the page snapshot inside the same transaction.
+    sqlx::query(
+        "CREATE TRIGGER change_page AFTER INSERT ON run_pr_observations
+         WHEN NEW.run_id = 'first' BEGIN
+            DELETE FROM runs WHERE id = 'deleted';
+            UPDATE runs SET id = 'changed' WHERE id = 'renamed';
+            UPDATE runs SET pr_url = '' WHERE id = 'nullable';
+            UPDATE runs SET pr_url = CAST(pr_url AS BLOB) WHERE id = 'type';
+            UPDATE runs SET pr_url = 'x'||char(0)||'b' WHERE id = 'suffix';
+            INSERT INTO run_pr_observations (run_id, parser_version, state)
+                VALUES ('newer', 2, 'blank');
+         END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let page = db.repair_run_pr_observations(None).await.unwrap().unwrap();
+    assert_eq!((page.scanned, page.repaired, page.next), (8, 2, None));
+    let observed: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT run_id, parser_version, state FROM run_pr_observations ORDER BY run_id",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        observed,
+        [
+            ("first".to_owned(), 1, "blank".to_owned()),
+            ("newer".to_owned(), 2, "blank".to_owned()),
+            ("web".to_owned(), 1, "parsed".to_owned()),
+        ]
+    );
+    let digits: String = sqlx::query_scalar(
+        "SELECT number_digits FROM run_pr_observations
+         WHERE run_id = 'web' AND observed_authority = 'a'||char(160)||'b'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(digits, "18446744073709551616");
+    let next = db.repair_run_pr_observations(None).await.unwrap().unwrap();
+    assert_eq!((next.scanned, next.repaired), (7, 4));
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn repair_rolls_back_the_whole_page_and_tolerates_an_absent_table() {
+    let (_dir, db, writer, mut conn) = repair_fixture().await;
+    sqlx::query(INSERT_RUN).execute(&mut conn).await.unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated)
+         VALUES ('second', 2, 'T-2', 'title', '', 'other', 'merged', 'c', 'u')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_second BEFORE INSERT ON run_pr_observations
+         WHEN NEW.run_id = 'second' AND EXISTS (SELECT 1 FROM run_pr_observations WHERE run_id = 'r')
+         BEGIN SELECT RAISE(ABORT, 'forced page failure'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let err = db.repair_run_pr_observations(None).await.unwrap_err();
+    assert!(err.to_string().contains("forced page failure"));
+    assert_eq!(count(&mut conn).await, 0);
+    MIGRATOR.undo(&mut conn, 43 - 1).await.unwrap();
+    assert!(db.repair_run_pr_observations(None).await.unwrap().is_none());
+    close_writer(writer).await;
 }
 
 #[tokio::test]
