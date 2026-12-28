@@ -450,10 +450,10 @@ Execution hold, unreadable hold settings, worker ownership and a changed stop pr
 A failed PR lookup leaves the stop summary intact.
 `GET /api/v1/runs/{id}` and bound `GET /api/v1/paseo/threads/runs/{id}` expose an optional `reconciliation_issue`.
 Values are `pr_not_found` (404), `pr_timeout` (deadline) or `pr_unavailable` (other failure, including uncertain identity).
-A successful lookup or a new stop clears the diagnostic. No adapter text is stored.
-Migration 0044 backfills stop identities and maintains them with triggers.
-For rollback, stop the new controller before reverting binaries. Older writers can leave the compatible table in place.
-The down migration drops the triggers and transient diagnostics. Previously closed runs stay closed.
+The controller saves one diagnostic per run in settings. It records the delivery event ID, a digest of stop details and the reason.
+The API hides stale diagnostics immediately. A successful lookup clears the current reason.
+Every entry into `needs_you` has a distinct `delivery_events.id`, even within a single second on the same attempt.
+The writer checks that event and the run snapshot again before applying evidence.
 
 ## Answer a worker question in a Paseo decision chat
 

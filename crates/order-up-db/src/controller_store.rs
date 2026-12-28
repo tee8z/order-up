@@ -1897,10 +1897,11 @@ impl ControllerStore {
         }
         // An answered latest question means delivery to the worker may be in
         // flight; leave the run to the answer path.
-        let previous: Option<String> = sqlx::query_scalar(
-            "SELECT r.summary FROM runs r
+        let previous = sqlx::query(
+            "SELECT r.* FROM runs r
              WHERE r.id = ? AND r.attempt = ? AND r.stage = 'needs_you' AND r.cancel = 0
-               AND EXISTS (SELECT 1 FROM needs_you_stops s WHERE s.run_id = r.id AND s.generation = ?)
+               AND (SELECT MAX(id) FROM delivery_events
+                    WHERE run_id = r.id AND attempt = r.attempt) = ?
                AND COALESCE((SELECT q.status FROM run_questions q
                              WHERE q.run_id = r.id AND q.attempt = r.attempt
                              ORDER BY q.created DESC, q.rowid DESC LIMIT 1), '') <> 'answered'",
@@ -1911,23 +1912,25 @@ impl ControllerStore {
         .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
-        let Some(previous_summary) = previous else {
+        if previous.as_ref().map(run_from_row).as_ref() != Some(&stop.run) {
             return Ok(false);
-        };
+        }
+        let previous_summary = &stop.run.summary;
         // Dispatch requires leaving needs_you through this same writer.
         // Check the live supervisor after the last read, before mutating.
         if owned(run_id) {
             return Ok(false);
         }
+        let key = crate::needs_you::diagnostic_key(run_id);
         let resolution = match observation {
             Observation::Close(resolution) => resolution,
             Observation::Lookup(issue) => {
-                sqlx::query("UPDATE needs_you_stops SET lookup_issue = ? WHERE generation = ?")
-                    .bind(issue.as_ref().map(crate::needs_you::LookupIssue::code))
-                    .bind(stop.generation)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(db_err)?;
+                if let Some(issue) = issue {
+                    let diagnostic = crate::needs_you::Diagnostic::new(stop, *issue);
+                    self.set_setting_typed(conn, &key, &diagnostic).await?;
+                } else {
+                    self.delete_setting(conn, key.as_str()).await?;
+                }
                 return Ok(false);
             }
         };
@@ -1945,6 +1948,7 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        self.delete_setting(conn, key.as_str()).await?;
         let _ = crate::paseo_threads::supersede_pending_questions(conn, run_id, "superseded", now)
             .await?;
         // Keep the history, but do not deliver an obsolete owner prompt.

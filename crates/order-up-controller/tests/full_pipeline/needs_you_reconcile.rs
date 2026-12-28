@@ -452,6 +452,21 @@ async fn same_attempt_resume_and_live_ownership_defeat_stale_evidence() {
     })
     .await
     .unwrap();
+    *h.github.fail_view.lock().unwrap() = true;
+    assert_eq!(
+        h.controller
+            .reconcile_needs_you_now()
+            .await
+            .unwrap()
+            .lookup_errors,
+        1
+    );
+    *h.github.fail_view.lock().unwrap() = false;
+    let original_stop = stop(&h, &id).await;
+    assert_eq!(
+        original_stop.lookup_issue.as_deref(),
+        Some("pr_unavailable")
+    );
     *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
     let barrier = pause_lookup(&h);
     let (report, ()) = tokio::join!(h.controller.reconcile_needs_you_now(), async {
@@ -470,6 +485,16 @@ async fn same_attempt_resume_and_live_ownership_defeat_stale_evidence() {
         .await
         .unwrap();
         assert_eq!(run(&h, &id).await, first);
+        let next_stop = stop(&h, &id).await;
+        assert!(next_stop.generation > original_stop.generation);
+        assert!(next_stop.lookup_issue.is_none());
+        let detail =
+            h.db.read_handle()
+                .run_detail(&id, &[])
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(detail.reconciliation_issue.is_none());
         barrier.wait().await;
     });
     assert_eq!(report.unwrap().closed, 0);
@@ -779,5 +804,61 @@ async fn merged_pr_settles_both_stops_without_rewriting_their_heads() {
         assert_eq!(row.head, Some(head));
         assert!(row.summary.contains("was merged"));
     }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn field_updates_invalidate_old_lookups_on_reentry_or_changed_evidence() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let id = waiting_run(&h, 92, "LAB-92", "needs_you", "field-update").await;
+    set_pr(&h, &id).await;
+    let original = run(&h, &id).await;
+    *h.github.fail_view.lock().unwrap() = true;
+    let barrier = pause_lookup(&h);
+    let (report, ()) = tokio::join!(h.controller.reconcile_needs_you_now(), async {
+        barrier.wait().await;
+        for stage in ["coding", "needs_you"] {
+            h.db.update_run_fields(UpdateRunFieldsRequest {
+                run_id: id.clone(),
+                stage: Some(stage.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        barrier.wait().await;
+    });
+    assert_eq!(report.unwrap().lookup_errors, 1);
+    assert!(stop(&h, &id).await.lookup_issue.is_none());
+    assert_eq!(
+        h.controller
+            .reconcile_needs_you_now()
+            .await
+            .unwrap()
+            .lookup_errors,
+        1
+    );
+    let before = stop(&h, &id).await;
+    assert_eq!(before.lookup_issue.as_deref(), Some("pr_unavailable"));
+
+    *h.github.fail_view.lock().unwrap() = false;
+    *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
+    let barrier = pause_lookup(&h);
+    let (report, ()) = tokio::join!(h.controller.reconcile_needs_you_now(), async {
+        barrier.wait().await;
+        h.db.update_run_fields(UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            pr_url: Some("https://github.com/example/demo/pull/8".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        barrier.wait().await;
+    });
+    assert_eq!(report.unwrap().closed, 0);
+    let after = stop(&h, &id).await;
+    assert_eq!(before.generation, after.generation);
+    assert_eq!(after.run.summary, original.summary);
+    assert!(after.lookup_issue.is_none());
     close_writer(h.writer).await;
 }

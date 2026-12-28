@@ -1,6 +1,7 @@
 //! Snapshot and commit guards for asynchronous owner-stop reconciliation.
 use crate::controller_store::run_from_row;
 use order_up_core::{model::RunRow, OrderUpError, Result};
+use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
 use std::sync::Arc;
 
@@ -17,9 +18,13 @@ pub enum Observation {
     Lookup(Option<LookupIssue>),
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum LookupIssue {
+    #[serde(rename = "pr_not_found")]
     NotFound,
+    #[serde(rename = "pr_unavailable")]
     Unavailable,
+    #[serde(rename = "pr_timeout")]
     Timeout,
 }
 
@@ -48,35 +53,91 @@ pub async fn held(conn: &mut SqliteConnection) -> Result<bool> {
     }))
 }
 
+// The delivery ledger appends on insertion and every stage or attempt
+// change. run_transitions only records the first visit to each stage.
+// Select the event and run together so even an identical same-second
+// re-entry gets a different identity. Missing evidence fails closed.
 pub async fn waiting(pool: &sqlx::SqlitePool) -> Result<Vec<Stop>> {
     let mut conn = pool.acquire().await.map_err(db_err)?;
     if held(&mut conn).await? {
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT runs.*, s.generation, s.lookup_issue FROM runs
-        JOIN needs_you_stops s ON s.run_id = runs.id WHERE stage = 'needs_you' AND cancel = 0",
+        "SELECT r.*, e.id AS generation, s.value AS diagnostic FROM runs r
+         JOIN delivery_events e ON e.id = (
+            SELECT MAX(id) FROM delivery_events WHERE run_id = r.id AND attempt = r.attempt
+         )
+         LEFT JOIN settings s ON s.key = 'needs_you_lookup:' || r.id
+         WHERE r.stage = 'needs_you' AND e.stage = r.stage AND r.cancel = 0",
     )
     .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(rows
         .iter()
-        .map(|row| Stop {
-            run: run_from_row(row),
-            generation: row.get("generation"),
-            lookup_issue: row.get("lookup_issue"),
+        .map(|row| {
+            let run = run_from_row(row);
+            let generation = row.get("generation");
+            let lookup_issue = current_issue(row.get("diagnostic"), &run, generation);
+            Stop {
+                run,
+                generation,
+                lookup_issue,
+            }
         })
         .collect())
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Diagnostic {
+    event: i64,
+    revision: String,
+    issue: LookupIssue,
+}
+
+pub(crate) fn diagnostic_key(id: &str) -> order_up_core::settings::SettingKey<Diagnostic> {
+    order_up_core::settings::SettingKey::dynamic_key(format!("needs_you_lookup:{id}"))
+}
+
+impl Diagnostic {
+    pub(crate) fn new(stop: &Stop, issue: LookupIssue) -> Self {
+        Self {
+            event: stop.generation,
+            revision: revision(&stop.run),
+            issue,
+        }
+    }
+}
+
+// A head, URL or summary can also change in place without a stage transition.
+fn revision(run: &RunRow) -> String {
+    let fields = serde_json::json!([run.attempt, run.head, run.pr_url, run.summary]);
+    order_up_core::workstreams::decision_text_hash(&fields.to_string())
+}
+
+fn current_issue(raw: Option<&str>, run: &RunRow, generation: i64) -> Option<String> {
+    let saved: Diagnostic = serde_json::from_str(raw?).ok()?;
+    (saved.event == generation && saved.revision == revision(run))
+        .then(|| saved.issue.code().to_owned())
 }
 
 pub(crate) async fn lookup_issue(
     conn: &mut SqliteConnection,
     run: &RunRow,
 ) -> Result<Option<String>> {
-    if run.stage != "needs_you" || !crate::scorers::has_table(conn, "needs_you_stops").await? {
+    if run.stage != "needs_you" || run.is_cancelled() {
         return Ok(None);
     }
-    sqlx::query_scalar("SELECT lookup_issue FROM needs_you_stops WHERE run_id = ? AND lookup_issue IN ('pr_not_found','pr_unavailable','pr_timeout')")
-        .bind(&run.id).fetch_optional(conn).await.map_err(db_err)
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT s.value, e.id FROM settings s JOIN delivery_events e ON e.id = (
+            SELECT MAX(id) FROM delivery_events WHERE run_id = ? AND attempt = ?
+         ) WHERE s.key = ? AND e.stage = 'needs_you'",
+    )
+    .bind(&run.id)
+    .bind(run.attempt)
+    .bind(diagnostic_key(&run.id).as_str())
+    .fetch_optional(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(row.and_then(|(raw, event)| current_issue(Some(&raw), run, event)))
 }
