@@ -520,6 +520,14 @@ struct MockPaseo {
     stopped_agents: Mutex<Vec<Uuid>>,
     review_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     coder_launch_hook: Mutex<Option<CoderLaunchHook>>,
+    track_cook_paseo_resources: AtomicBool,
+    archive_marker: Mutex<Option<PathBuf>>,
+    tracked_workspaces: Mutex<BTreeMap<String, PathBuf>>,
+    tracked_projects: Mutex<BTreeMap<String, PathBuf>>,
+    archived_workspaces: Mutex<Vec<(String, bool)>>,
+    deleted_projects: Mutex<Vec<(String, bool)>>,
+    fail_next_review_inventory: AtomicUsize,
+    stall_first_archive: AtomicBool,
 }
 
 /// Runs inside `launch_coder` with the prompt; an error fails the launch.
@@ -545,6 +553,31 @@ git diff --cached --binary HEAD
         )
         .unwrap();
         std::fs::set_permissions(&collector, std::fs::Permissions::from_mode(0o700)).unwrap();
+        *self.launcher.lock().unwrap() = Some(order_up_adapters::paseo::CookLauncher {
+            root: root.to_owned(),
+            collector,
+        });
+    }
+
+    /// Isolate local cook sessions and enable tracking of Paseo workspaces and
+    /// projects. Also writes a collector script that fails if `archive_agent`
+    /// already created `archive_marker` before collection/checkpoint snapshot ran.
+    fn isolate_with_cleanup_tracking(&self, root: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = root.join("agent-archived.marker");
+        let collector = root.join("fixture-collector");
+        std::fs::write(
+            &collector,
+            format!(
+                "#!/bin/sh\nset -eu\nif [ -e '{}' ]; then\n  echo 'collector ran after archive_agent' >&2\n  exit 42\nfi\ncd \"$1\"\nexport GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\ngit add -A\ngit diff --cached --binary HEAD\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&collector, std::fs::Permissions::from_mode(0o700)).unwrap();
+        *self.archive_marker.lock().unwrap() = Some(marker);
+        self.track_cook_paseo_resources
+            .store(true, Ordering::SeqCst);
         *self.launcher.lock().unwrap() = Some(order_up_adapters::paseo::CookLauncher {
             root: root.to_owned(),
             collector,
@@ -584,6 +617,14 @@ git diff --cached --binary HEAD
             stopped_agents: Mutex::new(Vec::new()),
             review_gate: Mutex::new(None),
             coder_launch_hook: Mutex::new(None),
+            track_cook_paseo_resources: AtomicBool::new(false),
+            archive_marker: Mutex::new(None),
+            tracked_workspaces: Mutex::new(BTreeMap::new()),
+            tracked_projects: Mutex::new(BTreeMap::new()),
+            archived_workspaces: Mutex::new(Vec::new()),
+            deleted_projects: Mutex::new(Vec::new()),
+            fail_next_review_inventory: AtomicUsize::new(0),
+            stall_first_archive: AtomicBool::new(false),
         }
     }
 
@@ -679,6 +720,15 @@ impl Paseo for MockPaseo {
     }
 
     async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
+        if self
+            .fail_next_review_inventory
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(AdapterError::unavailable(
+                "simulated transient review_inventory failure",
+            ));
+        }
         let guard = self.review_agent_ids.lock().unwrap();
         Ok(guard
             .iter()
@@ -1023,7 +1073,99 @@ fn mul_test() {{
     }
 
     async fn archive_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+        if self.stall_first_archive.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.archived_agents.lock().unwrap().push(agent_id);
+        if let Some(marker) = self.archive_marker.lock().unwrap().clone() {
+            let _ = std::fs::write(marker, agent_id.to_string());
+        }
+        Ok(())
+    }
+
+    async fn ensure_run_background_workspace(
+        &self,
+        run_id: Uuid,
+        cwd: &Path,
+        saved_workspace_id: Option<&str>,
+    ) -> AdapterResult<(String, PathBuf)> {
+        let ws_id = saved_workspace_id
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("bg-{}-{}", run_id, Uuid::new_v4()));
+        if self.track_cook_paseo_resources.load(Ordering::SeqCst) {
+            let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            self.tracked_workspaces
+                .lock()
+                .unwrap()
+                .insert(ws_id.clone(), canonical.clone());
+            let proj_id = format!("proj-{}", ws_id);
+            self.tracked_projects
+                .lock()
+                .unwrap()
+                .insert(proj_id, canonical);
+        }
+        Ok((ws_id, cwd.to_path_buf()))
+    }
+
+    async fn workspaces_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
+        if !self.track_cook_paseo_resources.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        Ok(self
+            .tracked_workspaces
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, path)| (path == &canonical).then(|| id.clone()))
+            .collect())
+    }
+
+    async fn archive_workspace(&self, workspace_id: &str) -> AdapterResult<()> {
+        if self.track_cook_paseo_resources.load(Ordering::SeqCst) {
+            let existed = self
+                .tracked_workspaces
+                .lock()
+                .unwrap()
+                .get(workspace_id)
+                .map(|p| p.exists())
+                .unwrap_or(false);
+            self.archived_workspaces
+                .lock()
+                .unwrap()
+                .push((workspace_id.to_owned(), existed));
+        }
+        Ok(())
+    }
+
+    async fn projects_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
+        if !self.track_cook_paseo_resources.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        Ok(self
+            .tracked_projects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, path)| (path == &canonical).then(|| id.clone()))
+            .collect())
+    }
+
+    async fn delete_project(&self, project_id: &str) -> AdapterResult<()> {
+        if self.track_cook_paseo_resources.load(Ordering::SeqCst) {
+            let existed = self
+                .tracked_projects
+                .lock()
+                .unwrap()
+                .get(project_id)
+                .map(|p| p.exists())
+                .unwrap_or(false);
+            self.deleted_projects
+                .lock()
+                .unwrap()
+                .push((project_id.to_owned(), existed));
+        }
         Ok(())
     }
 }
@@ -29860,4 +30002,588 @@ mod lab_492_skill_consolidate_land_queue {
         );
         close_writer(h.writer).await;
     }
+}
+
+async fn enqueue_managed_local_cook_run(h: &TestHarness, title: &str) -> String {
+    let req = order_up_controller::rpc::ControllerRpcRequest::from_value(json!({
+        "action": "enqueue_run",
+        "target_id": "demo",
+        "title": title,
+        "instructions": "Add a multiply helper and keep all existing tests passing."
+    }))
+    .unwrap();
+    let origin = order_up_controller::rpc::TrustedRpcOrigin {
+        verified_paseo_origin: Some(order_up_controller::paseo_origin::VerifiedPaseoOrigin {
+            owner: "owner".to_owned(),
+            server_id: "paseo-test".to_owned(),
+            conversation_agent_id: format!("chat-{}", Uuid::new_v4()),
+            workspace_id: None,
+            submission_id: Uuid::new_v4().to_string(),
+        }),
+        paseo_thread: None,
+    };
+    let queued = h
+        .controller
+        .handle_rpc_with_origin(req, origin)
+        .await
+        .unwrap();
+    queued["run_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn local_cook_coder_error_captures_checkpoint_before_archiving_paseo_resources() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    let id = enqueue_managed_local_cook_run(&h, "Coder error checkpoint order").await;
+
+    // Tick 1: prepare local cook checkout, allocate background workspace, launch coder.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(run.stage, "coding");
+    let cook_paths: Vec<PathBuf> = h
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(cook_paths.len(), 1);
+    assert!(cook_paths[0].exists());
+
+    // Simulate coder error; collector script fails if archive_agent runs before snapshot.
+    *h.paseo.coder_status_override.lock().unwrap() = Some("error".to_owned());
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+
+    let checkpoint =
+        h.db.latest_run_checkpoint(&id, Some(1))
+            .await
+            .unwrap()
+            .expect("coder_error must capture recovery checkpoint before archiving agent");
+    assert_eq!(checkpoint.trigger, "coder_error");
+    assert!(!h.paseo.archived_agents.lock().unwrap().is_empty());
+    let archived_ws = h.paseo.archived_workspaces.lock().unwrap().clone();
+    assert_eq!(archived_ws.len(), 1);
+    assert!(
+        archived_ws[0].1,
+        "workspace must be archived before cook directory is deleted"
+    );
+    let deleted_proj = h.paseo.deleted_projects.lock().unwrap().clone();
+    assert_eq!(deleted_proj.len(), 1);
+    assert!(
+        deleted_proj[0].1,
+        "project must be deleted before cook directory is deleted"
+    );
+    assert!(
+        !cook_paths[0].exists(),
+        "cook directory must be removed after Paseo cleanup"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn local_cook_packaging_collects_patch_before_archiving_and_cleans_on_packaging_error() {
+    // Part 1: normal packaging runs cook.collect BEFORE archive_agent / workspace cleanup.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    let id = enqueue_managed_local_cook_run(&h, "Packaging collect order").await;
+
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let cook_paths: Vec<PathBuf> = h
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(cook_paths.len(), 1);
+
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(
+        run.stage, "verification_queued",
+        "packaging must collect patch before archive_agent: {}",
+        run.summary
+    );
+    assert!(!h.paseo.archived_agents.lock().unwrap().is_empty());
+    let archived_ws = h.paseo.archived_workspaces.lock().unwrap().clone();
+    assert_eq!(archived_ws.len(), 1);
+    assert!(archived_ws[0].1);
+    let deleted_proj = h.paseo.deleted_projects.lock().unwrap().clone();
+    assert_eq!(deleted_proj.len(), 1);
+    assert!(deleted_proj[0].1);
+    assert!(!cook_paths[0].exists());
+    close_writer(h.writer).await;
+
+    // Part 2: terminal packaging error before cook.collect still cleans Paseo resources.
+    let h2 = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h2.paseo.isolate_with_cleanup_tracking(&h2.state_dir);
+    let id2 = enqueue_managed_local_cook_run(&h2, "Packaging error cleanup").await;
+
+    h2.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let cook_paths2: Vec<PathBuf> = h2
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(cook_paths2.len(), 1);
+
+    // Dirty the controller checkout to trigger a pre-collect packaging error.
+    let repo2 = h2.controller.pipeline_context().run_work_dir(&id2, 1);
+    std::fs::write(repo2.join("unexpected-controller-dirty.txt"), "dirty").unwrap();
+
+    h2.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let run2 = h2.db.read_handle().run_by_id(&id2).await.unwrap().unwrap();
+    assert_ne!(run2.stage, "verification_queued");
+    assert!(!h2.paseo.archived_agents.lock().unwrap().is_empty());
+    let archived_ws2 = h2.paseo.archived_workspaces.lock().unwrap().clone();
+    assert_eq!(archived_ws2.len(), 1);
+    assert!(archived_ws2[0].1);
+    let deleted_proj2 = h2.paseo.deleted_projects.lock().unwrap().clone();
+    assert_eq!(deleted_proj2.len(), 1);
+    assert!(deleted_proj2[0].1);
+    assert!(!cook_paths2[0].exists());
+    close_writer(h2.writer).await;
+}
+
+#[tokio::test]
+async fn local_cook_review_cancellation_cleans_workspace_and_project_before_dropping_checkout() {
+    let review_started = Arc::new(tokio::sync::Notify::new());
+    let review_release = Arc::new(tokio::sync::Notify::new());
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    let id = enqueue_managed_local_cook_run(&h, "Cancelled review cleanup").await;
+
+    // Advance through coding -> verification_queued -> review_queued.
+    for _ in 0..6 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        if run.stage == "review_queued" {
+            break;
+        }
+    }
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "review_queued"
+    );
+
+    // Reset tracking before review so we inspect only review resources.
+    h.paseo.tracked_workspaces.lock().unwrap().clear();
+    h.paseo.tracked_projects.lock().unwrap().clear();
+    h.paseo.archived_workspaces.lock().unwrap().clear();
+    h.paseo.deleted_projects.lock().unwrap().clear();
+    h.paseo.stopped_agents.lock().unwrap().clear();
+    h.paseo.archived_agents.lock().unwrap().clear();
+    *h.paseo.review_gate.lock().unwrap() =
+        Some((Arc::clone(&review_started), Arc::clone(&review_release)));
+
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let ctx = h.controller.pipeline_context();
+    let review_handle = tokio::spawn(async move { ctx.step_run(&row, cancel_child).await });
+
+    tokio::time::timeout(Duration::from_secs(15), review_started.notified())
+        .await
+        .expect("reviewer must start");
+
+    // Cancel while the reviewer is blocked on `review_release`.
+    cancel.cancel();
+    review_handle
+        .await
+        .expect("review task must not panic")
+        .expect("cancelled review must return cleanly");
+
+    let review_paths: Vec<PathBuf> = h
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert!(
+        !review_paths.is_empty(),
+        "review must allocate a local cook workspace"
+    );
+    let archived_ws = h.paseo.archived_workspaces.lock().unwrap().clone();
+    assert_eq!(
+        archived_ws.len(),
+        review_paths.len(),
+        "cancelled review workspace must be archived"
+    );
+    assert!(
+        archived_ws.iter().all(|(_, existed)| *existed),
+        "review checkout must remain on disk until Paseo workspace archival finishes"
+    );
+    let deleted_proj = h.paseo.deleted_projects.lock().unwrap().clone();
+    assert_eq!(
+        deleted_proj.len(),
+        review_paths.len(),
+        "cancelled review project must be deleted"
+    );
+    assert!(
+        deleted_proj.iter().all(|(_, existed)| *existed),
+        "review checkout must remain on disk until Paseo project deletion finishes"
+    );
+    assert_eq!(
+        h.paseo.stopped_agents.lock().unwrap().len(),
+        1,
+        "cancelled review agent must be stopped exactly once"
+    );
+    assert_eq!(
+        h.paseo.archived_agents.lock().unwrap().len(),
+        1,
+        "cancelled review agent must be archived exactly once"
+    );
+    assert!(
+        review_paths.iter().all(|p| !p.exists()),
+        "review cook directory must be removed after cancellation cleanup"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn local_cook_loop_recovery_needs_you_subsequent_tick_does_not_double_stop() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.loop_guard = order_up_controller::LoopGuardPolicy {
+                mode: order_up_controller::LoopGuardMode::Recover,
+                max_repeated_tool_errors: 3,
+                ..order_up_controller::LoopGuardPolicy::default()
+            };
+            cfg.recovery_policy.max_auto_recoveries = 0;
+        },
+    )
+    .await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    *h.paseo.agent_log_items.lock().unwrap() = repeating_error_log_items(3);
+
+    let id = enqueue_managed_local_cook_run(&h, "Loop recovery needs_you reconciliation").await;
+
+    // Tick 1: queued -> coding (attempt 1 launched).
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let cook_paths: Vec<PathBuf> = h
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(cook_paths.len(), 1);
+    assert!(cook_paths[0].exists());
+
+    // Tick 2: loop detected -> stops coder, captures checkpoint, cleans Paseo
+    // resources, auto-recovery is disabled so run transitions to `needs_you`
+    // (which queues a `pending_coder_cleanup` row).
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(run.stage, "needs_you", "{}", run.summary);
+    assert_eq!(h.paseo.stopped_agents.lock().unwrap().len(), 1);
+    assert_eq!(h.paseo.archived_agents.lock().unwrap().len(), 1);
+    assert!(!cook_paths[0].exists());
+
+    // Simulate the agent now reporting `idle` in Paseo, then run Tick 3 so
+    // `reconcile_pending_coders` processes the queued pending cleanup row.
+    *h.paseo.coder_status_override.lock().unwrap() = Some("idle".to_owned());
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        h.paseo.stopped_agents.lock().unwrap().len(),
+        1,
+        "subsequent reconciliation tick must not stop already-cleaned coder agent twice"
+    );
+    assert_eq!(
+        h.paseo.archived_agents.lock().unwrap().len(),
+        1,
+        "subsequent reconciliation tick must not archive already-cleaned coder agent twice"
+    );
+    assert!(
+        h.db.pending_coder_cleanups().await.unwrap().is_empty(),
+        "reconciliation must complete the pending coder cleanup row"
+    );
+    let archived_ws = h.paseo.archived_workspaces.lock().unwrap().clone();
+    assert_eq!(archived_ws.len(), 1);
+    assert!(archived_ws[0].1);
+    let deleted_proj = h.paseo.deleted_projects.lock().unwrap().clone();
+    assert_eq!(deleted_proj.len(), 1);
+    assert!(deleted_proj[0].1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn local_cook_review_cancellation_delayed_archive_does_not_repeat_stop_agent() {
+    let review_started = Arc::new(tokio::sync::Notify::new());
+    let review_release = Arc::new(tokio::sync::Notify::new());
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    let id = enqueue_managed_local_cook_run(&h, "Cancelled review delayed archive").await;
+    for _ in 0..6 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if h.db
+            .read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage
+            == "review_queued"
+        {
+            break;
+        }
+    }
+
+    h.paseo.tracked_workspaces.lock().unwrap().clear();
+    h.paseo.tracked_projects.lock().unwrap().clear();
+    h.paseo.archived_workspaces.lock().unwrap().clear();
+    h.paseo.deleted_projects.lock().unwrap().clear();
+    h.paseo.stopped_agents.lock().unwrap().clear();
+    h.paseo.archived_agents.lock().unwrap().clear();
+    // Stall the first `archive_agent` call so `stop_review_session` times out
+    // AFTER `stop_agent` succeeds; the finalizer must archive without stopping twice.
+    h.paseo.stall_first_archive.store(true, Ordering::SeqCst);
+    *h.paseo.review_gate.lock().unwrap() =
+        Some((Arc::clone(&review_started), Arc::clone(&review_release)));
+
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let ctx = h.controller.pipeline_context();
+    let review_handle = tokio::spawn(async move { ctx.step_run(&row, cancel_child).await });
+
+    tokio::time::timeout(Duration::from_secs(15), review_started.notified())
+        .await
+        .expect("reviewer must start");
+    cancel.cancel();
+    review_handle
+        .await
+        .expect("review task must not panic")
+        .expect("cancelled review must return cleanly");
+
+    assert_eq!(
+        h.paseo.stopped_agents.lock().unwrap().len(),
+        1,
+        "timed-out archive_agent after successful stop_agent must not repeat stop_agent"
+    );
+    assert_eq!(
+        h.paseo.archived_agents.lock().unwrap().len(),
+        1,
+        "finalizer must complete archive_agent after cancellation timeout"
+    );
+    let review_paths: Vec<PathBuf> = h
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(
+        h.paseo.archived_workspaces.lock().unwrap().len(),
+        review_paths.len()
+    );
+    assert_eq!(
+        h.paseo.deleted_projects.lock().unwrap().len(),
+        review_paths.len()
+    );
+    assert!(review_paths.iter().all(|p| !p.exists()));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn local_cook_review_cancellation_transient_inventory_failure_recovers_in_finalizer() {
+    let review_started = Arc::new(tokio::sync::Notify::new());
+    let review_release = Arc::new(tokio::sync::Notify::new());
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    let id = enqueue_managed_local_cook_run(&h, "Cancelled review transient lookup").await;
+    for _ in 0..6 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if h.db
+            .read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage
+            == "review_queued"
+        {
+            break;
+        }
+    }
+
+    h.paseo.tracked_workspaces.lock().unwrap().clear();
+    h.paseo.tracked_projects.lock().unwrap().clear();
+    h.paseo.archived_workspaces.lock().unwrap().clear();
+    h.paseo.deleted_projects.lock().unwrap().clear();
+    h.paseo.stopped_agents.lock().unwrap().clear();
+    h.paseo.archived_agents.lock().unwrap().clear();
+    // Fail the first `review_inventory` lookup during `mark_cancelled` / `stop_review_session`
+    // so no agent is torn down initially; the finalizer must retry and tear down the agent.
+    h.paseo
+        .fail_next_review_inventory
+        .store(1, Ordering::SeqCst);
+    *h.paseo.review_gate.lock().unwrap() =
+        Some((Arc::clone(&review_started), Arc::clone(&review_release)));
+
+    let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let ctx = h.controller.pipeline_context();
+    let review_handle = tokio::spawn(async move { ctx.step_run(&row, cancel_child).await });
+
+    tokio::time::timeout(Duration::from_secs(15), review_started.notified())
+        .await
+        .expect("reviewer must start");
+    cancel.cancel();
+    review_handle
+        .await
+        .expect("review task must not panic")
+        .expect("cancelled review must return cleanly");
+
+    assert_eq!(
+        h.paseo.stopped_agents.lock().unwrap().len(),
+        1,
+        "finalizer must stop review agent after transient inventory lookup failure"
+    );
+    assert_eq!(
+        h.paseo.archived_agents.lock().unwrap().len(),
+        1,
+        "finalizer must archive review agent after transient inventory lookup failure"
+    );
+    let review_paths: Vec<PathBuf> = h
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(
+        h.paseo.archived_workspaces.lock().unwrap().len(),
+        review_paths.len()
+    );
+    assert_eq!(
+        h.paseo.deleted_projects.lock().unwrap().len(),
+        review_paths.len()
+    );
+    assert!(review_paths.iter().all(|p| !p.exists()));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn local_cook_pre_persist_launch_failure_cleans_allocated_workspace_and_project() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+    *h.paseo.coder_launch_hook.lock().unwrap() = Some(Arc::new(|_| {
+        Box::pin(async { Err(AdapterError::refused(None, "simulated launch failure")) })
+    }));
+
+    let _id = enqueue_managed_local_cook_run(&h, "Pre-persist launch failure").await;
+
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+
+    let cook_paths: Vec<PathBuf> = h
+        .paseo
+        .tracked_workspaces
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(
+        cook_paths.len(),
+        1,
+        "workspace must be allocated before launch failure"
+    );
+    let archived_ws = h.paseo.archived_workspaces.lock().unwrap().clone();
+    assert_eq!(
+        archived_ws.len(),
+        1,
+        "pre-persist launch failure must archive allocated workspace"
+    );
+    assert!(
+        archived_ws[0].1,
+        "workspace must be archived before unpersisted checkout drops"
+    );
+    let deleted_proj = h.paseo.deleted_projects.lock().unwrap().clone();
+    assert_eq!(
+        deleted_proj.len(),
+        1,
+        "pre-persist launch failure must delete ephemeral project"
+    );
+    assert!(
+        deleted_proj[0].1,
+        "project must be deleted before unpersisted checkout drops"
+    );
+    assert!(
+        !cook_paths[0].exists(),
+        "unpersisted cook checkout must be deleted from disk"
+    );
+    close_writer(h.writer).await;
 }

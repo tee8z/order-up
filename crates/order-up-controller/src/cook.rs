@@ -1,15 +1,18 @@
 //! Local Line Cook sessions. Only a bounded collector patch crosses back into
 //! the controller repository. Never run controller Git in a published checkout.
 use anyhow::{ensure, Context, Result};
-use order_up_adapters::paseo::CookLauncher;
+use order_up_adapters::paseo::{CookLauncher, Paseo};
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_PATCH: u64 = 8 * 1024 * 1024;
+const PASEO_CLEANUP_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Raw attempt bound for retry, review revision, conflict recovery and
 /// auto-recovery writers. Local cook sessions exist only when the runtime is
@@ -222,6 +225,59 @@ impl Checkout {
     pub fn persist(mut self) {
         self.0.take();
     }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.0.as_ref().map(|session| session.path.as_path())
+    }
+}
+
+/// Best-effort cleanup of Paseo agents, workspaces, and ephemeral projects tied
+/// to a throwaway local cook checkout before `Checkout::drop` deletes the
+/// directory from disk. Prevents lingering cook provider processes and `ENOENT`
+/// working-tree watcher churn inside `paseo.service`.
+pub(crate) async fn cleanup_paseo_resources(
+    paseo: &dyn Paseo,
+    checkout_dir: &Path,
+    agent_ids: &[Uuid],
+    extra_workspace_ids: &[&str],
+) {
+    let unique_agents: BTreeSet<Uuid> = agent_ids.iter().copied().collect();
+    for id in unique_agents {
+        let _ = tokio::time::timeout(PASEO_CLEANUP_RPC_TIMEOUT, paseo.stop_agent(id)).await;
+        let _ = tokio::time::timeout(PASEO_CLEANUP_RPC_TIMEOUT, paseo.archive_agent(id)).await;
+    }
+
+    let canonical =
+        std::fs::canonicalize(checkout_dir).unwrap_or_else(|_| checkout_dir.to_path_buf());
+    let mut ws_ids: BTreeSet<String> = extra_workspace_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Ok(Ok(found)) = tokio::time::timeout(
+        PASEO_CLEANUP_RPC_TIMEOUT,
+        paseo.workspaces_for_cwd(&canonical),
+    )
+    .await
+    {
+        ws_ids.extend(found);
+    }
+    for ws in ws_ids {
+        let _ = tokio::time::timeout(PASEO_CLEANUP_RPC_TIMEOUT, paseo.archive_workspace(&ws)).await;
+    }
+
+    if let Ok(Ok(proj_ids)) = tokio::time::timeout(
+        PASEO_CLEANUP_RPC_TIMEOUT,
+        paseo.projects_for_cwd(&canonical),
+    )
+    .await
+    {
+        for proj in proj_ids.into_iter().collect::<BTreeSet<_>>() {
+            let _ =
+                tokio::time::timeout(PASEO_CLEANUP_RPC_TIMEOUT, paseo.delete_project(&proj)).await;
+        }
+    }
 }
 
 impl Drop for Checkout {
@@ -377,5 +433,161 @@ mod tests {
         let session = Session::new(launcher, run, 2, Role::Review, id).unwrap();
         assert!(session.parents(true).is_err());
         assert!(!target.path().join("2").exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_paseo_resources_archives_agents_workspaces_and_projects_before_drop() {
+        use async_trait::async_trait;
+        use order_up_adapters::paseo::{
+            AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
+            LaunchStructuredTurnRequest, ObserveReviewQuery, ObservedSession, ProviderFailure,
+            ProviderInfo, ProviderModel, ReviewInventoryEntry, StructuredTurnResult,
+        };
+        use order_up_adapters::AdapterResult;
+        use serde_json::{json, Value};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct CleanupMockPaseo {
+            stopped: Mutex<Vec<Uuid>>,
+            archived_agents: Mutex<Vec<Uuid>>,
+            archived_workspaces: Mutex<Vec<String>>,
+            deleted_projects: Mutex<Vec<String>>,
+            seen_cwds: Mutex<Vec<PathBuf>>,
+        }
+
+        #[async_trait]
+        impl Paseo for CleanupMockPaseo {
+            async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+                Ok(vec![])
+            }
+            async fn provider_models(&self, _provider: &str) -> AdapterResult<Vec<ProviderModel>> {
+                Ok(vec![])
+            }
+            async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+                Ok(AgentInspection {
+                    id: agent_id.to_string(),
+                    status: "idle".into(),
+                    provider: "codex".into(),
+                    model: "gpt-6.2-astra".into(),
+                    cwd: String::new(),
+                    archived: false,
+                    pending_permissions: false,
+                    last_usage: None,
+                    created_at: None,
+                    updated_at: None,
+                    workspace_id: None,
+                    background: false,
+                    labels: std::collections::BTreeMap::new(),
+                })
+            }
+            async fn wait_provider_failure(
+                &self,
+                _agent_id: Uuid,
+            ) -> AdapterResult<Option<ProviderFailure>> {
+                Ok(None)
+            }
+            async fn stop_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+                self.stopped.lock().unwrap().push(agent_id);
+                Ok(())
+            }
+            async fn stop_run(&self, _run_id: Uuid) -> AdapterResult<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
+                Ok(vec![])
+            }
+            async fn review_sessions(
+                &self,
+                _run_id: Uuid,
+                _session: Uuid,
+            ) -> AdapterResult<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn find_coder(
+                &self,
+                _query: &FindSessionQuery,
+            ) -> AdapterResult<Option<ObservedSession>> {
+                Ok(None)
+            }
+            async fn observe_review(
+                &self,
+                _query: &ObserveReviewQuery,
+            ) -> AdapterResult<Option<ObservedSession>> {
+                Ok(None)
+            }
+            async fn agent_logs(&self, _agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
+                Ok(AgentLogs {
+                    agent_id: None,
+                    items: vec![],
+                })
+            }
+            async fn launch_coder(&self, _req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
+                Ok(Uuid::new_v4())
+            }
+            async fn launch_structured_review(
+                &self,
+                _req: &LaunchReviewRequest,
+            ) -> AdapterResult<Value> {
+                Ok(json!({}))
+            }
+            async fn launch_structured_turn(
+                &self,
+                _req: &LaunchStructuredTurnRequest,
+            ) -> AdapterResult<StructuredTurnResult> {
+                Ok(StructuredTurnResult {
+                    agent_id: None,
+                    payload: json!({}),
+                })
+            }
+            async fn archive_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
+                self.archived_agents.lock().unwrap().push(agent_id);
+                Ok(())
+            }
+            async fn workspaces_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
+                self.seen_cwds.lock().unwrap().push(cwd.to_path_buf());
+                Ok(vec!["wks_review_1".into(), "wks_review_1".into()])
+            }
+            async fn archive_workspace(&self, workspace_id: &str) -> AdapterResult<()> {
+                self.archived_workspaces
+                    .lock()
+                    .unwrap()
+                    .push(workspace_id.to_owned());
+                Ok(())
+            }
+            async fn projects_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
+                self.seen_cwds.lock().unwrap().push(cwd.to_path_buf());
+                Ok(vec!["prj_review_1".into(), "prj_review_1".into()])
+            }
+            async fn delete_project(&self, project_id: &str) -> AdapterResult<()> {
+                self.deleted_projects
+                    .lock()
+                    .unwrap()
+                    .push(project_id.to_owned());
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = CleanupMockPaseo::default();
+        let agent = Uuid::new_v4();
+
+        cleanup_paseo_resources(&mock, dir.path(), &[agent, agent], &["wks_bg_extra", "  "]).await;
+
+        assert_eq!(*mock.stopped.lock().unwrap(), vec![agent]);
+        assert_eq!(*mock.archived_agents.lock().unwrap(), vec![agent]);
+        assert_eq!(
+            *mock.archived_workspaces.lock().unwrap(),
+            vec!["wks_bg_extra".to_string(), "wks_review_1".to_string()]
+        );
+        assert_eq!(
+            *mock.deleted_projects.lock().unwrap(),
+            vec!["prj_review_1".to_string()]
+        );
+        assert_eq!(
+            *mock.seen_cwds.lock().unwrap(),
+            vec![canonical.clone(), canonical]
+        );
     }
 }

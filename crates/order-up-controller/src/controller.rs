@@ -3836,7 +3836,25 @@ impl Controller {
                         let _ = self.deps.paseo.stop_agent(id).await;
                         continue;
                     }
-                    let _cleanup = cook.map(crate::cook::Session::cleanup);
+                    let _cleanup = cook.clone().map(crate::cook::Session::cleanup);
+                    // Only clean up when the cook checkout still exists on disk:
+                    // if loop-recovery or coder-error handling already cleaned
+                    // Paseo resources and deleted the checkout before transitioning
+                    // to `needs_you`, avoid stopping or archiving the agent twice.
+                    // Because `status` is already `idle` or `error`, never call
+                    // `stop_agent` again here.
+                    if let Some(ref cook_session) = cook {
+                        if cook_session.path.exists() {
+                            let _ = self.deps.paseo.archive_agent(id).await;
+                            crate::cook::cleanup_paseo_resources(
+                                self.deps.paseo.as_ref(),
+                                &cook_session.path,
+                                &[],
+                                &[],
+                            )
+                            .await;
+                        }
+                    }
                     let _ = self
                         .deps
                         .db
