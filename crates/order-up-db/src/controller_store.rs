@@ -1896,6 +1896,8 @@ impl ControllerStore {
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT r.summary FROM runs r
              WHERE r.id = ? AND r.attempt = ? AND r.stage = 'needs_you' AND r.cancel = 0
+               AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'execution_hold'
+                               AND json_type(value, '$.enabled') IS NOT 'false')
                AND COALESCE((SELECT q.status FROM run_questions q
                              WHERE q.run_id = r.id AND q.attempt = r.attempt
                              ORDER BY q.created DESC, q.rowid DESC LIMIT 1), '') <> 'answered'",

@@ -133,6 +133,16 @@ async fn only_a_merged_pr_closes_an_implementation_run() {
         .unwrap();
     assert_eq!(asked.status, "superseded");
 
+    let mut conn = h.db.readers().acquire().await.unwrap();
+    let events = order_up_db::paseo_threads::thread_events_since(&mut conn, &id, 0, 200)
+        .await
+        .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&events.last().unwrap().payload_json).unwrap();
+    assert_eq!(saved["previous_stage"], "needs_you");
+    assert_eq!(saved["pr_url"], PR_URL);
+    assert!(saved["previous_summary"].is_string());
+    drop(conn);
     // Closed runs leave the inbox for good.
     let report = h.controller.reconcile_needs_you_now().await.unwrap();
     assert_eq!(report.inspected, 0);
@@ -288,5 +298,65 @@ async fn close_only_applies_to_the_current_waiting_attempt() {
             .unwrap();
     assert!(!closed);
     assert_ne!(run(&h, &cancelled).await.stage, "closed");
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn trackerless_sweep_respects_hold_cancel_and_shared_pr() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let a = waiting_run(&h, -101, "PA-abc", "needs_you", "first").await;
+    let b = waiting_run(&h, -102, "PA-def", "needs_you", "second").await;
+    for id in [&a, &b] {
+        set_pr(&h, id).await;
+    }
+    let owned = std::collections::HashSet::new();
+    let sweep = || {
+        order_up_controller::needs_you_reconcile::sweep(
+            &h.db,
+            h.github.as_ref(),
+            &order_up_adapters::tracker::NoopTracker,
+            &owned,
+            50,
+            None,
+        )
+    };
+    *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
+    h.db.set_setting("execution_hold".into(), json!({"enabled":true}))
+        .await
+        .unwrap();
+    assert_eq!(sweep().await.unwrap().inspected, 0);
+    let evidence = NeedsYouResolution::PrResolved(PrResolved {
+        pr_url: PR_URL.into(),
+        merged: true,
+        at: None,
+    });
+    assert!(!h
+        .db
+        .close_resolved_needs_you(a.clone(), 1, evidence)
+        .await
+        .unwrap());
+    h.db.set_setting("execution_hold".into(), json!({"enabled":false}))
+        .await
+        .unwrap();
+    let busy = std::collections::HashSet::from([a.clone(), b.clone()]);
+    let report = order_up_controller::needs_you_reconcile::sweep(
+        &h.db,
+        h.github.as_ref(),
+        &order_up_adapters::tracker::NoopTracker,
+        &busy,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.inspected, 0);
+    *h.github.fail_view.lock().unwrap() = true;
+    let report = sweep().await.unwrap();
+    assert_eq!((report.lookup_errors, report.closed), (2, 0));
+    *h.github.fail_view.lock().unwrap() = false;
+    *h.github.cancel_on_view.lock().unwrap() = Some((h.db.clone(), a.clone()));
+    assert_eq!(sweep().await.unwrap().closed, 1);
+    assert!(run(&h, &a).await.is_cancelled());
+    assert_eq!(run(&h, &b).await.stage, "closed");
     close_writer(h.writer).await;
 }

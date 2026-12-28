@@ -59,11 +59,18 @@ pub async fn sweep(
     db: &OrderUpWriteDb,
     github: &dyn GitHub,
     tracker: &dyn Tracker,
+    owned: &std::collections::HashSet<String>,
     limit: usize,
     after: Option<&str>,
 ) -> Result<SweepReport> {
+    if let Some(value) = db.setting_value("execution_hold").await? {
+        let hold = serde_json::from_value::<order_up_core::settings::ExecutionHoldSetting>(value);
+        if !matches!(hold, Ok(setting) if !setting.enabled) {
+            return Ok(SweepReport::default());
+        }
+    }
     let mut waiting = db.runs_in_stages(&["needs_you"]).await?;
-    waiting.retain(|run| !run.is_cancelled());
+    waiting.retain(|run| !run.is_cancelled() && !owned.contains(&run.id));
     let window = rotation_window(waiting, limit, after);
 
     let mut report = SweepReport {
@@ -160,6 +167,9 @@ async fn resolve(
                 tracing::debug!(run_id = %run.id, error = %err, "needs_you PR lookup failed");
             }
         }
+        // A linked PR needs its own evidence. Tracker completion cannot
+        // settle an open draft, a failed lookup or an abandoned implementation.
+        return (None, errors);
     }
 
     match issue_resolution(tracker, run).await {

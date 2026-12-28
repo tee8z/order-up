@@ -1750,6 +1750,7 @@ struct MockGitHub {
     pr_state: Mutex<PullRequestState>,
     lose_pr_reply: AtomicBool,
     fail_comment: AtomicBool,
+    fail_view: Mutex<bool>,
     cancel_on_view: Mutex<Option<(Arc<OrderUpWriteDb>, String)>>,
     draft_race: Mutex<Option<DraftRace>>,
     created_prs: Mutex<Vec<String>>,
@@ -1791,6 +1792,7 @@ impl MockGitHub {
             pr_state: Mutex::new(PullRequestState::Open),
             lose_pr_reply: AtomicBool::new(false),
             fail_comment: AtomicBool::new(false),
+            fail_view: Mutex::new(false),
             cancel_on_view: Mutex::new(None),
             draft_race: Mutex::new(None),
             created_prs: Mutex::new(Vec::new()),
@@ -1860,6 +1862,9 @@ impl GitHub for MockGitHub {
     }
 
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
+        if *self.fail_view.lock().unwrap() {
+            return Err(AdapterError::unavailable("PR unavailable"));
+        }
         let cancel = self.cancel_on_view.lock().unwrap().take();
         if let Some((db, run_id)) = cancel {
             db.request_cancel(run_id).await.unwrap();

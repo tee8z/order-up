@@ -1190,10 +1190,12 @@ impl Controller {
     /// Run one needs-you reconciliation sweep immediately. Test entry point.
     #[doc(hidden)]
     pub async fn reconcile_needs_you_now(&self) -> Result<crate::needs_you_reconcile::SweepReport> {
+        let owned = self.lock_tick_state().supervisor.owned_run_ids();
         crate::needs_you_reconcile::sweep(
             &self.deps.db,
             self.deps.github.as_ref(),
             self.deps.tracker.as_ref(),
+            &owned,
             crate::needs_you_reconcile::SWEEP_LIMIT,
             None,
         )
@@ -3516,23 +3518,15 @@ impl Controller {
                 let db = self.deps.db.clone();
                 let github = self.deps.github.clone();
                 let tracker = self.deps.tracker.clone();
+                let owned = st.supervisor.owned_run_ids();
                 let cursor = st.needs_you_sweep_cursor.clone();
                 st.needs_you_sweep_task = Some(tokio::spawn(async move {
-                    let held = db
-                        .setting_value("execution_hold")
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
-                        .unwrap_or(false);
-                    if held {
-                        return;
-                    }
                     let after = cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let sweep = crate::needs_you_reconcile::sweep(
                         &db,
                         github.as_ref(),
                         tracker.as_ref(),
+                        &owned,
                         crate::needs_you_reconcile::SWEEP_LIMIT,
                         after.as_deref(),
                     );
