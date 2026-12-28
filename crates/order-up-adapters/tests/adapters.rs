@@ -2921,13 +2921,12 @@ async fn hosted_coder_failures_come_from_the_current_identified_turn() {
     let found = observe_hosted_coder("idle", stale, agent_id).await.unwrap();
     assert_eq!(observed(found), ("idle".to_owned(), None));
 
-    // Another session's log, or an unreadable one, is never classified.
+    // Another session's log, or an unreadable one, is never classified. The
+    // session stays identified so no second worker is launched for it.
     let mismatched = coder_logs(Uuid::new_v4(), json!([denial]));
-    assert!(observe_hosted_coder("error", mismatched, agent_id)
-        .await
-        .is_err());
     let failed = Err(AdapterError::unavailable("synthetic log failure"));
-    assert!(observe_hosted_coder("error", failed, agent_id)
-        .await
-        .is_err());
+    for logs in [mismatched, failed] {
+        let found = observe_hosted_coder("error", logs, agent_id).await.unwrap();
+        assert_eq!(observed(found), ("reply_unread".to_owned(), None));
+    }
 }

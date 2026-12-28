@@ -335,6 +335,126 @@ async fn a_reported_head_that_is_not_the_branch_tip_is_rejected_without_delivery
     close_writer(h.writer).await;
 }
 
+async fn tick(h: &TestHarness) {
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+}
+
+/// A hosted run whose worker is launched and not yet observed.
+async fn launched_consolidation(h: &TestHarness) -> String {
+    let id = queue_consolidation(h).await;
+    let (stage, summary) = run_until_stage(h, &id, "coding", 5).await;
+    assert_eq!(stage, "coding", "{summary}");
+    id
+}
+
+/// Put the run back where restart recovery leaves an interrupted launch.
+async fn interrupt_launch(h: &TestHarness, id: &str) {
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: id.to_owned(),
+        stage: "queued".to_owned(),
+        summary: "Synthetic restart.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+}
+
+async fn stage_of(h: &TestHarness, id: &str) -> (String, String) {
+    let run = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    (run.stage, run.summary)
+}
+
+fn launches(h: &TestHarness) -> usize {
+    h.paseo.coder_prompts.lock().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_restart_with_an_unread_reply_adopts_the_worker_without_relaunching() {
+    let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
+    script_worker_error(&h, "publication_unavailable");
+    let id = launched_consolidation(&h).await;
+    interrupt_launch(&h, &id).await;
+    h.paseo.unread_replies.store(1, Ordering::SeqCst);
+    let (stage, summary) = run_until_stage(&h, &id, "needs_you", 5).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    assert!(summary.contains("publication_unavailable"), "{summary}");
+    assert_eq!(h.paseo.unread_replies.load(Ordering::SeqCst), 0);
+    assert_eq!(launches(&h), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn a_restart_that_cannot_look_up_the_worker_never_launches_another() {
+    for failures in [1, 100] {
+        let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
+        let id = launched_consolidation(&h).await;
+        interrupt_launch(&h, &id).await;
+        h.paseo.failed_lookups.store(failures, Ordering::SeqCst);
+        for _ in 0..12 {
+            tick(&h).await;
+        }
+        let (stage, summary) = stage_of(&h, &id).await;
+        assert_eq!(launches(&h), 1, "{summary}");
+        if failures == 1 {
+            assert_ne!(stage, "queued", "{summary}");
+        } else {
+            assert_eq!(stage, "needs_you", "{summary}");
+            assert!(
+                summary.contains("Category: worker_lookup_failed"),
+                "{summary}"
+            );
+            assert!(summary.ends_with(&format!("/runs/{id}")), "{summary}");
+        }
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn transient_unread_replies_keep_the_worker_until_its_denial_arrives() {
+    let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
+    script_worker_error(&h, "publication_unavailable");
+    let id = launched_consolidation(&h).await;
+    h.paseo.unread_replies.store(9, Ordering::SeqCst);
+    for _ in 0..9 {
+        tick(&h).await;
+        let (stage, summary) = stage_of(&h, &id).await;
+        assert_eq!(stage, "coding", "{summary}");
+    }
+    tick(&h).await;
+    let (stage, summary) = stage_of(&h, &id).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    assert!(
+        summary.contains("Category: publication_unavailable"),
+        "{summary}"
+    );
+    assert_eq!(launches(&h), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn a_persistently_unread_reply_stops_with_a_category_and_history() {
+    let h = harness(RuntimeMode::Remote, CoderBehavior::AwaitStartup, false).await;
+    let id = launched_consolidation(&h).await;
+    h.paseo.unread_replies.store(100, Ordering::SeqCst);
+    for _ in 0..9 {
+        tick(&h).await;
+    }
+    assert_eq!(stage_of(&h, &id).await.0, "coding");
+    tick(&h).await;
+    let (stage, summary) = stage_of(&h, &id).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    assert!(summary.contains("Category: reply_unreadable"), "{summary}");
+    assert!(summary.ends_with(&format!("/runs/{id}")), "{summary}");
+    assert_eq!(launches(&h), 1);
+    assert_eq!(unconsolidated(&h).await, 1);
+    close_writer(h.writer).await;
+}
+
 /// Which head GitHub reports for the merged PR.
 enum Merged {
     VerifiedCandidate,

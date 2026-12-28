@@ -101,6 +101,11 @@ The link is absolute when `public_url` is set.
 | `worker_reported_error` | The worker reported another failure. |
 | `coding_session_error` | The session failed without a result block. |
 | `rejected_handoff` | The reported branch, commit or draft did not pass the controller's checks. |
+| `reply_unreadable` | The worker's reply could not be read on ten observations in a row. |
+| `worker_lookup_failed` | After a restart, ten lookups in a row could not say whether the earlier worker exists. |
+
+A failed read or lookup never launches another worker. The retry count is held in memory, so a controller restart starts it again.
+On Buzz, a result block stays current until the next launch or resume in that thread.
 
 The worker's free-text reason is not copied into the run summary. Attempt events can still hold worker text.
 A merged PR consolidates lessons only when its head is the run's verified candidate or a head the Land Queue verified.
