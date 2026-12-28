@@ -226,6 +226,7 @@ struct TransientVerifierUnit {
 struct VerifierInvocation {
     argv: Vec<String>,
     transient: Option<TransientVerifierUnit>,
+    memory_limit_gb: Option<usize>,
 }
 
 /// Host systemd environment inputs used to decide whether to wrap `DEFAULT_SUDO_BIN`.
@@ -415,6 +416,7 @@ fn wrap_verifier_argv_with(
         return VerifierInvocation {
             argv: argv.to_vec(),
             transient: None,
+            memory_limit_gb: None,
         };
     }
     let (Some(systemd_run), Some(systemctl), Some(gate_cleanup)) =
@@ -423,6 +425,7 @@ fn wrap_verifier_argv_with(
         return VerifierInvocation {
             argv: argv.to_vec(),
             transient: None,
+            memory_limit_gb: None,
         };
     };
 
@@ -477,6 +480,7 @@ fn wrap_verifier_argv_with(
             gate_cleanup_bin: gate_cleanup.to_string(),
             cgroup_dir,
         }),
+        memory_limit_gb: usize::try_from(env.memory.max_gib).ok(),
     }
 }
 
@@ -485,6 +489,7 @@ async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> 
         return VerifierInvocation {
             argv: argv.to_vec(),
             transient: None,
+            memory_limit_gb: None,
         };
     }
     let has_session = has_user_systemd_session(
@@ -495,6 +500,7 @@ async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> 
         return VerifierInvocation {
             argv: argv.to_vec(),
             transient: None,
+            memory_limit_gb: None,
         };
     }
     let path_env = std::env::var_os("PATH");
@@ -517,6 +523,7 @@ async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> 
         return VerifierInvocation {
             argv: argv.to_vec(),
             transient: None,
+            memory_limit_gb: None,
         };
     };
     let manager_reachable = probe_user_systemd_manager(&systemctl_bin, SYSTEMD_PROBE_TIMEOUT).await;
@@ -524,6 +531,7 @@ async fn resolve_verifier_run_invocation(argv: &[String], timeout: Duration) -> 
         return VerifierInvocation {
             argv: argv.to_vec(),
             transient: None,
+            memory_limit_gb: None,
         };
     }
     let supervising_service = std::fs::read_to_string("/proc/self/cgroup")
@@ -1913,6 +1921,905 @@ impl KitchenCheckRunner {
     }
 }
 
+/// Polling interval while waiting for `lab-gate` admission behind an exclusive
+/// or memory-saturated builder pool.
+const VERIFIER_GATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Payload for a normally completed verifier gate lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifierGateFinished {
+    exit: Option<i32>,
+    memory_peak_bytes: Option<u64>,
+}
+
+/// Payload for a wall-clock timed-out verifier gate lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifierGateTimedOut {
+    memory_peak_bytes: Option<u64>,
+}
+
+/// Typed terminal outcome recorded when a [`VerifierGateLease`] finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifierGateOutcome {
+    Finished(VerifierGateFinished),
+    TimedOut(VerifierGateTimedOut),
+    Cancelled,
+}
+
+const VERIFIER_SIGTERM_GRACE: Duration = Duration::from_secs(15);
+
+fn pid_confirmed_gone(pid: Option<u32>) -> bool {
+    let Some(pid) = pid else {
+        return false;
+    };
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Confirm whether a `wait`/`try_wait` outcome proves the child has been reaped
+/// (or no longer exists). Transient or unexpected wait errors (`EINTR`, etc.) do
+/// not prove termination unless `ECHILD` or `kill(pid, 0) == ESRCH` confirms it.
+fn child_reaped_from_wait_result(
+    res: std::io::Result<Option<std::process::ExitStatus>>,
+    pid: Option<u32>,
+) -> bool {
+    match res {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(err) => err.raw_os_error() == Some(libc::ECHILD) || pid_confirmed_gone(pid),
+    }
+}
+
+const HELPER_REAP_BOUND: Duration = Duration::from_millis(250);
+
+/// Kill a timed-out/failed helper's process group and poll `try_wait()` up to
+/// `HELPER_REAP_BOUND`. If the child still has not exited (e.g. uninterruptible
+/// sleep), hand reaping off to a detached OS thread so cleanup never stalls.
+fn kill_and_reap_helper_bounded(mut child: std::process::Child, pid: u32) {
+    crate::command::kill_process_group(Some(pid));
+    let _ = child.kill();
+    let reap_deadline = Instant::now() + HELPER_REAP_BOUND;
+    while Instant::now() < reap_deadline {
+        if child_reaped_from_wait_result(child.try_wait(), Some(pid)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::spawn(move || {
+        let mut last_kill = Instant::now();
+        loop {
+            if child_reaped_from_wait_result(child.try_wait(), Some(pid)) {
+                break;
+            }
+            if last_kill.elapsed() >= Duration::from_secs(1) {
+                crate::command::kill_process_group(Some(pid));
+                let _ = child.kill();
+                last_kill = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// Run a helper command synchronously with a wall-clock timeout covering BOTH
+/// process exit and stdout EOF (preventing an inherited stdout pipe in a
+/// descendant from blocking indefinitely), killing its process group and
+/// boundedly reaping on timeout.
+fn run_bounded_output_sync(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|err| format!("spawn failed: {err}"))?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_and_reap_helper_bounded(child, pid);
+                    break Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                kill_and_reap_helper_bounded(child, pid);
+                break Err(format!("wait failed: {err}"));
+            }
+        }
+    }?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(stdout) => Ok(std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        }),
+        Err(_) => {
+            // A descendant retained the stdout pipe past the deadline: kill the
+            // helper's process group and fail closed without blocking.
+            crate::command::kill_process_group(Some(pid));
+            Err(format!("stdout timed out after {}s", timeout.as_secs()))
+        }
+    }
+}
+
+fn run_bounded_status_sync(program: &str, args: &[&str], timeout: Duration) -> bool {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let pid = child.id();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_and_reap_helper_bounded(child, pid);
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                kill_and_reap_helper_bounded(child, pid);
+                return false;
+            }
+        }
+    }
+}
+
+fn is_transient_unit_inactive_or_unloaded_sync(transient: &TransientVerifierUnit) -> bool {
+    let args = [
+        "--user",
+        "show",
+        transient.unit.as_str(),
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+    ];
+    let Ok(out) = run_bounded_output_sync(&transient.systemctl_bin, &args, SYSTEMCTL_SHOW_TIMEOUT)
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    parse_transient_unit_inactive_or_unloaded(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn stop_transient_verifier_unit_sync(transient: &TransientVerifierUnit) -> bool {
+    let stop_ok = run_bounded_status_sync(
+        &transient.systemctl_bin,
+        &["--user", "stop", transient.unit.as_str()],
+        SYSTEMCTL_STOP_TIMEOUT,
+    );
+    if !stop_ok {
+        let _ = run_bounded_status_sync(
+            &transient.systemctl_bin,
+            &[
+                "--user",
+                "kill",
+                "--kill-who=all",
+                "--signal=SIGKILL",
+                transient.unit.as_str(),
+            ],
+            SYSTEMCTL_KILL_TIMEOUT,
+        );
+    }
+    let _ = run_bounded_status_sync(
+        &transient.sudo_bin,
+        &[
+            "-k",
+            "-n",
+            transient.gate_cleanup_bin.as_str(),
+            "--unit",
+            transient.unit.as_str(),
+        ],
+        GATE_CLEANUP_TIMEOUT,
+    );
+    // Confirm terminal unit state BEFORE checking cgroup drainage so a cgroup
+    // populated while `systemctl show` ran cannot be masked by a stale read.
+    is_transient_unit_inactive_or_unloaded_sync(transient)
+        && is_cgroup_drained(&transient.cgroup_dir)
+}
+
+fn run_drain_supervisor_sync(
+    budget: order_up_gate::slots::GateBudgetGuard,
+    transient: TransientVerifierUnit,
+    poll_interval: Duration,
+) {
+    let _budget = budget;
+    loop {
+        if is_transient_unit_inactive_or_unloaded_sync(&transient)
+            && is_cgroup_drained(&transient.cgroup_dir)
+        {
+            break;
+        }
+        if stop_transient_verifier_unit_sync(&transient) {
+            break;
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
+fn run_abandonment_supervisor_sync(
+    mut child: tokio::process::Child,
+    pid: Option<u32>,
+    transient: Option<TransientVerifierUnit>,
+    budget: order_up_gate::slots::GateBudgetGuard,
+    poll_interval: Duration,
+) {
+    let wait_poll = poll_interval.min(Duration::from_millis(25));
+    // Defense-in-depth: confirm the launcher has not already been reaped before
+    // signaling its process group, avoiding signaling a reused PID.
+    let mut reaped = child_reaped_from_wait_result(child.try_wait(), pid);
+    if !reaped {
+        if let Some(pid) = pid {
+            if let Ok(pgid) = i32::try_from(pid) {
+                // SAFETY: child runs in its own process group created via `process_group(0)`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+            }
+        }
+        let grace_deadline = Instant::now() + VERIFIER_SIGTERM_GRACE;
+        while Instant::now() < grace_deadline {
+            if child_reaped_from_wait_result(child.try_wait(), pid) {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(wait_poll);
+        }
+    }
+    if !reaped {
+        let mut last_kill = Instant::now() - Duration::from_secs(1);
+        loop {
+            if last_kill.elapsed() >= Duration::from_secs(1) {
+                crate::command::kill_process_group(pid);
+                let _ = child.start_kill();
+                last_kill = Instant::now();
+            }
+            if child_reaped_from_wait_result(child.try_wait(), pid) {
+                break;
+            }
+            std::thread::sleep(wait_poll);
+        }
+    }
+    if let Some(transient) = transient {
+        run_drain_supervisor_sync(budget, transient, poll_interval);
+    } else {
+        drop(budget);
+    }
+}
+
+/// Retain a `lab-gate` pool claim on a dedicated OS thread (surviving Tokio
+/// runtime shutdown) until the transient unit is confirmed inactive/unloaded
+/// and its cgroup is drained.
+fn spawn_drain_supervisor(
+    budget: order_up_gate::slots::GateBudgetGuard,
+    transient: TransientVerifierUnit,
+    poll_interval: Duration,
+) {
+    std::thread::spawn(move || {
+        run_drain_supervisor_sync(budget, transient, poll_interval);
+    });
+}
+
+/// Transfer an abandoned verifier subprocess and its `lab-gate` pool claim to
+/// a dedicated OS thread (surviving Tokio runtime shutdown) that terminates &
+/// reaps the process group (for both transient and production `sudo` fallback
+/// runs) and confirms transient unit inactivity + cgroup drainage before
+/// dropping `budget`.
+fn spawn_abandonment_supervisor(
+    child: tokio::process::Child,
+    pid: Option<u32>,
+    transient: Option<TransientVerifierUnit>,
+    budget: order_up_gate::slots::GateBudgetGuard,
+    poll_interval: Duration,
+) {
+    std::thread::spawn(move || {
+        run_abandonment_supervisor_sync(child, pid, transient, budget, poll_interval);
+    });
+}
+
+/// Active `lab-gate` pool claim held by a production `order-up-expo` verifier
+/// run. Dropping or completing the lease releases the pool flock only once the
+/// verifier cgroup is confirmed drained and inactive (retaining ownership in a
+/// background drain supervisor if teardown fails or the future is abandoned).
+struct VerifierGateLease {
+    budget: Option<order_up_gate::slots::GateBudgetGuard>,
+    home: PathBuf,
+    owner: String,
+    started_at: Instant,
+    limit_s: u64,
+    /// Enforced unit `MemoryMax` ceiling (GiB), distinct from the admission reservation.
+    memory_limit_gb: Option<usize>,
+    drain_target: Option<TransientVerifierUnit>,
+    drain_poll_interval: Duration,
+    terminal_recorded: bool,
+}
+
+impl VerifierGateLease {
+    fn attach_drain_target(&mut self, transient: TransientVerifierUnit) {
+        self.drain_target = Some(transient);
+    }
+
+    fn record_terminal(&mut self, outcome: VerifierGateOutcome) {
+        if self.terminal_recorded {
+            return;
+        }
+        self.terminal_recorded = true;
+        let event = match outcome {
+            VerifierGateOutcome::Finished(finished) => {
+                order_up_gate::history::GateHistoryEvent::Finished(
+                    order_up_gate::history::FinishedEvent {
+                        exit: finished.exit,
+                        memory_peak_bytes: finished.memory_peak_bytes,
+                        oom_killed: None,
+                        memory_limit_gb: self.memory_limit_gb,
+                        oom_reason: None,
+                        timed_out: None,
+                        timeout_kind: None,
+                        timeout_reason: None,
+                        elapsed_s: Some(self.started_at.elapsed().as_secs()),
+                        limit_s: Some(self.limit_s),
+                        hung_tests: Vec::new(),
+                        failed_tests: Vec::new(),
+                    },
+                )
+            }
+            VerifierGateOutcome::TimedOut(timed_out) => {
+                order_up_gate::history::GateHistoryEvent::Finished(
+                    order_up_gate::history::FinishedEvent {
+                        exit: Some(order_up_gate::gate::TIMEOUT_EXIT_CODE),
+                        memory_peak_bytes: timed_out.memory_peak_bytes,
+                        oom_killed: None,
+                        memory_limit_gb: self.memory_limit_gb,
+                        oom_reason: None,
+                        timed_out: Some(true),
+                        timeout_kind: Some("wall_clock".to_string()),
+                        timeout_reason: None,
+                        elapsed_s: Some(self.started_at.elapsed().as_secs()),
+                        limit_s: Some(self.limit_s),
+                        hung_tests: Vec::new(),
+                        failed_tests: Vec::new(),
+                    },
+                )
+            }
+            VerifierGateOutcome::Cancelled => order_up_gate::history::GateHistoryEvent::Cancelled(
+                order_up_gate::history::CancelledEvent {
+                    during: Some(order_up_gate::history::GateLifecyclePhase::Running),
+                },
+            ),
+        };
+        order_up_gate::history::record(&self.home, &self.owner, event);
+    }
+
+    /// Consume the lease, record the typed terminal history event, and release
+    /// the pool claim immediately if `drained` is true or hand it to a drain
+    /// supervisor if the transient unit could not be confirmed drained/inactive.
+    fn complete(mut self, outcome: VerifierGateOutcome, drained: bool) {
+        self.record_terminal(outcome);
+        let budget = self.budget.take();
+        let target = self.drain_target.take();
+        if !drained {
+            if let (Some(budget), Some(target)) = (budget, target) {
+                spawn_drain_supervisor(budget, target, self.drain_poll_interval);
+            }
+        }
+    }
+
+    /// Record `Cancelled` and take ownership of the underlying `GateBudgetGuard`
+    /// and poll interval for handoff to [`spawn_abandonment_supervisor`].
+    fn take_budget_on_abandonment(
+        &mut self,
+    ) -> Option<(order_up_gate::slots::GateBudgetGuard, Duration)> {
+        self.record_terminal(VerifierGateOutcome::Cancelled);
+        self.drain_target.take();
+        self.budget.take().map(|b| (b, self.drain_poll_interval))
+    }
+}
+
+impl Drop for VerifierGateLease {
+    fn drop(&mut self) {
+        if !self.terminal_recorded {
+            self.record_terminal(VerifierGateOutcome::Cancelled);
+        }
+        if let (Some(budget), Some(target)) = (self.budget.take(), self.drain_target.take()) {
+            spawn_drain_supervisor(budget, target, self.drain_poll_interval);
+        }
+    }
+}
+
+struct RunningLauncher {
+    child: tokio::process::Child,
+    pid: Option<u32>,
+}
+
+/// Explicit lifecycle state of the verifier launcher process so abandonment
+/// after reaping never signals a potentially reused PID and instead transfers
+/// only the transient-unit drain obligation.
+enum SupervisedLauncher {
+    Running(RunningLauncher),
+    Reaped,
+}
+
+/// Owns a spawned verifier child alongside its optional transient unit and
+/// `lab-gate` lease so future abandonment hands both child termination and
+/// pool-claim retention to [`spawn_abandonment_supervisor`] (or only the
+/// drain obligation to [`spawn_drain_supervisor`] once the launcher is reaped).
+struct SupervisedVerifier {
+    launcher: SupervisedLauncher,
+    transient: Option<TransientVerifierUnit>,
+    gate_lease: Option<VerifierGateLease>,
+}
+
+impl SupervisedVerifier {
+    fn new(
+        child: tokio::process::Child,
+        transient: Option<TransientVerifierUnit>,
+        gate_lease: Option<VerifierGateLease>,
+    ) -> Self {
+        let pid = child.id();
+        Self {
+            launcher: SupervisedLauncher::Running(RunningLauncher { child, pid }),
+            transient,
+            gate_lease,
+        }
+    }
+
+    fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        match &mut self.launcher {
+            SupervisedLauncher::Running(running) => running.child.stdin.take(),
+            SupervisedLauncher::Reaped => None,
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut tokio::process::Child {
+        match &mut self.launcher {
+            SupervisedLauncher::Running(running) => &mut running.child,
+            SupervisedLauncher::Reaped => {
+                panic!("SupervisedVerifier launcher is already reaped")
+            }
+        }
+    }
+
+    fn transient(&self) -> Option<&TransientVerifierUnit> {
+        self.transient.as_ref()
+    }
+
+    /// Record that the launcher process has already been reaped so any
+    /// subsequent cancellation/abandonment during unit cleanup transfers only
+    /// the drain obligation and never signals a potentially reused PID.
+    fn mark_launcher_reaped(&mut self) {
+        self.launcher = SupervisedLauncher::Reaped;
+    }
+
+    fn finish_after_exit(mut self, outcome: VerifierGateOutcome, drained: bool) {
+        self.mark_launcher_reaped();
+        if let Some(lease) = self.gate_lease.take() {
+            lease.complete(outcome, drained);
+        }
+    }
+
+    async fn terminate_and_release(
+        mut self,
+        outcome: VerifierGateOutcome,
+        program: &str,
+        reason: &str,
+        normal_err: AdapterError,
+    ) -> AdapterError {
+        // Keep `launcher`, `transient`, and `gate_lease` owned by `self` while
+        // awaiting SIGTERM grace and unit teardown so abandoning this future
+        // still triggers `Drop` with the exact remaining obligation.
+        let launcher_reaped = match &mut self.launcher {
+            SupervisedLauncher::Running(running) => {
+                terminate_and_reap_launcher(&mut running.child, running.pid).await
+            }
+            SupervisedLauncher::Reaped => true,
+        };
+        if !launcher_reaped {
+            // Launcher could not be confirmed reaped: record outcome and let
+            // `Drop` transfer `Running` + `transient` + `gate_lease` to
+            // `spawn_abandonment_supervisor` so the claim is never released early.
+            if let Some(lease) = self.gate_lease.as_mut() {
+                lease.record_terminal(outcome);
+            }
+            return transient_teardown_error(program, reason, self.transient.as_ref());
+        }
+        // Launcher is confirmed reaped: clear its PID BEFORE awaiting transient
+        // unit stop so abandonment during unit cleanup only runs drain supervision.
+        self.mark_launcher_reaped();
+        let unit_drained = match self.transient.as_ref() {
+            Some(transient) => stop_transient_verifier_unit(transient).await,
+            None => true,
+        };
+        let transient = self.transient.take();
+        if let Some(lease) = self.gate_lease.take() {
+            lease.complete(outcome, unit_drained);
+        }
+        if unit_drained {
+            normal_err
+        } else {
+            transient_teardown_error(program, reason, transient.as_ref())
+        }
+    }
+}
+
+impl Drop for SupervisedVerifier {
+    fn drop(&mut self) {
+        let launcher = std::mem::replace(&mut self.launcher, SupervisedLauncher::Reaped);
+        let transient = self.transient.take();
+        let abandonment_budget = self
+            .gate_lease
+            .as_mut()
+            .and_then(VerifierGateLease::take_budget_on_abandonment);
+        match launcher {
+            SupervisedLauncher::Running(mut running) => {
+                if let Some((budget, poll_interval)) = abandonment_budget {
+                    spawn_abandonment_supervisor(
+                        running.child,
+                        running.pid,
+                        transient,
+                        budget,
+                        poll_interval,
+                    );
+                } else if !child_reaped_from_wait_result(running.child.try_wait(), running.pid) {
+                    crate::command::kill_process_group(running.pid);
+                    let _ = running.child.start_kill();
+                }
+            }
+            SupervisedLauncher::Reaped => {
+                if let (Some((budget, poll_interval)), Some(transient)) =
+                    (abandonment_budget, transient)
+                {
+                    spawn_drain_supervisor(budget, transient, poll_interval);
+                }
+            }
+        }
+    }
+}
+
+fn verifier_gate_project(request: &VerifierRequest) -> String {
+    request
+        .payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            request
+                .target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("order-up-verifier")
+        .to_lowercase()
+}
+
+fn verifier_gate_owner_and_limit(
+    argv: &[String],
+    invocation: &VerifierInvocation,
+) -> Option<(String, Option<usize>)> {
+    if let Some(ref transient) = invocation.transient {
+        return Some((transient.unit.clone(), invocation.memory_limit_gb));
+    }
+    if argv.first().map(String::as_str) == Some(DEFAULT_SUDO_BIN) {
+        // Production `sudo -u order-up-expo` fallback (for example when the user
+        // systemd manager is temporarily unreachable) must still coordinate with
+        // `lab-gate` so it cannot overlap an `--exclusive` builder gate.
+        return Some((next_verifier_unit_name(), None));
+    }
+    None
+}
+
+fn read_cgroup_memory_peak_bytes(cgroup_dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup_dir.join("memory.peak"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+async fn run_blocking_cancellable<T, F>(
+    cancel: &CancellationToken,
+    f: F,
+) -> Result<Result<T, tokio::task::JoinError>, ()>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let mut handle = tokio::task::spawn_blocking(f);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            // Reap the blocking task asynchronously so any returned RAII guard
+            // (ticket or budget flock) is dropped immediately once pool.lock clears.
+            tokio::spawn(async move {
+                let _ = handle.await;
+            });
+            Err(())
+        }
+        res = &mut handle => Ok(res),
+    }
+}
+
+/// Acquire a `lab-gate` admission slot before spawning a production verifier
+/// so `order-up-expo` never overlaps with an `--exclusive` builder gate or
+/// exceeds live available host RAM.
+#[allow(clippy::too_many_arguments)]
+async fn acquire_verifier_gate_lease_in(
+    home: &Path,
+    owner: &str,
+    memory_limit_gb: Option<usize>,
+    request: &VerifierRequest,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    host_override: Option<order_up_gate::slots::HostMemory>,
+    poll_interval: Duration,
+) -> AdapterResult<VerifierGateLease> {
+    use order_up_gate::history::{
+        self, AdmittedEvent, CancelledEvent, ErrorEvent, GateHistoryEvent, GateLifecyclePhase,
+        QueuedEvent, WaitingEvent,
+    };
+    use order_up_gate::slots::{
+        classify, gate_admission, gate_budget, gate_request, load_policy, monotonic_ns, AdmitError,
+        RequestedLane, StageContract, DEFAULT_UNMEASURED_MEMORY_GB,
+    };
+
+    if cancel.is_cancelled() {
+        history::record(
+            home,
+            owner,
+            GateHistoryEvent::Cancelled(CancelledEvent {
+                during: Some(GateLifecyclePhase::Queued),
+            }),
+        );
+        return Err(AdapterError::Cancelled {
+            operation: "verification".into(),
+        });
+    }
+
+    let project = verifier_gate_project(request);
+    let label = format!("verifier {}", request.phase.as_str());
+    let command_summary = format!("order-up-expo ({})", request.phase.as_str());
+    let policy = load_policy(None, false)
+        .unwrap_or_else(|_| order_up_gate::slots::GatePolicy::default_policy());
+    let classification = classify(
+        &policy,
+        &project,
+        std::slice::from_ref(&command_summary),
+        Some(owner),
+        None,
+    )
+    .map_err(|err| AdapterError::unavailable(format!("lab-gate policy error: {err}")))?;
+
+    let stage = StageContract {
+        mem_per_shard_gb: Some(DEFAULT_UNMEASURED_MEMORY_GB),
+        ..StageContract::default()
+    };
+    let resources = host_override.as_ref().map(|h| (h.cores, h.total_gb));
+    let mut admission = gate_admission(&stage, RequestedLane::Ordinary, resources, &[])
+        .map_err(|err| AdapterError::unavailable(format!("lab-gate admission error: {err}")))?;
+    admission.owner = Some(owner.to_string());
+    admission.label = Some(label);
+    admission.command = Some(command_summary);
+    admission.timeout_seconds = Some(timeout.as_secs());
+    admission.class = Some(classification.class);
+    admission.priority = Some(classification.priority);
+    // Verifiers do not watch `pool/bump-<owner>.json`; never advertise bumpable=true.
+    admission.bumpable = Some(false);
+    admission.bumps = Some(classification.bumps);
+
+    let order = monotonic_ns();
+    let home_owned = home.to_path_buf();
+    let project_for_req = project.clone();
+    let admission_for_req = admission.clone();
+    let ticket = match run_blocking_cancellable(cancel, move || {
+        gate_request(
+            &home_owned,
+            &project_for_req,
+            Some(&admission_for_req),
+            Some(order),
+        )
+    })
+    .await
+    {
+        Err(()) => {
+            history::record(
+                home,
+                owner,
+                GateHistoryEvent::Cancelled(CancelledEvent {
+                    during: Some(GateLifecyclePhase::Queued),
+                }),
+            );
+            return Err(AdapterError::Cancelled {
+                operation: "verification".into(),
+            });
+        }
+        Ok(res) => res
+            .map_err(|err| AdapterError::unavailable(format!("lab-gate queue task failed: {err}")))?
+            .map_err(|err| {
+                AdapterError::unavailable(format!("lab-gate queue ticket failed: {err}"))
+            })?,
+    };
+
+    history::record(
+        home,
+        owner,
+        GateHistoryEvent::Queued(Box::new(QueuedEvent {
+            ticket: Some(ticket.file_name()),
+            project: Some(project.clone()),
+            admission: admission.without_owner(),
+        })),
+    );
+
+    let mut last_wait_reason: Option<String> = None;
+    loop {
+        if cancel.is_cancelled() {
+            history::record(
+                home,
+                owner,
+                GateHistoryEvent::Cancelled(CancelledEvent {
+                    during: Some(GateLifecyclePhase::Queued),
+                }),
+            );
+            return Err(AdapterError::Cancelled {
+                operation: "verification".into(),
+            });
+        }
+
+        let home_attempt = home.to_path_buf();
+        let stage_attempt = stage.clone();
+        let project_attempt = project.clone();
+        let ticket_path = ticket.path().to_path_buf();
+        let admission_attempt = admission.clone();
+        let host_attempt = host_override;
+
+        let attempt = match run_blocking_cancellable(cancel, move || {
+            gate_budget(
+                &home_attempt,
+                &stage_attempt,
+                &project_attempt,
+                RequestedLane::Ordinary,
+                host_attempt,
+                Some(&ticket_path),
+                &[],
+                Some(&admission_attempt),
+            )
+        })
+        .await
+        {
+            Err(()) => {
+                history::record(
+                    home,
+                    owner,
+                    GateHistoryEvent::Cancelled(CancelledEvent {
+                        during: Some(GateLifecyclePhase::Queued),
+                    }),
+                );
+                return Err(AdapterError::Cancelled {
+                    operation: "verification".into(),
+                });
+            }
+            Ok(res) => res.map_err(|err| {
+                AdapterError::unavailable(format!("lab-gate admission task failed: {err}"))
+            })?,
+        };
+
+        match attempt {
+            Ok(budget) => {
+                if cancel.is_cancelled() {
+                    drop(budget);
+                    drop(ticket);
+                    history::record(
+                        home,
+                        owner,
+                        GateHistoryEvent::Cancelled(CancelledEvent {
+                            during: Some(GateLifecyclePhase::Queued),
+                        }),
+                    );
+                    return Err(AdapterError::Cancelled {
+                        operation: "verification".into(),
+                    });
+                }
+                let (_, mem_gb, jobs) = budget.shape;
+                drop(ticket);
+                history::record(
+                    home,
+                    owner,
+                    GateHistoryEvent::Admitted(AdmittedEvent {
+                        mem_gb: Some(mem_gb),
+                        swap_max_gb: None,
+                        jobs: Some(jobs),
+                        timeout_seconds: Some(timeout.as_secs()),
+                    }),
+                );
+                return Ok(VerifierGateLease {
+                    budget: Some(budget),
+                    home: home.to_path_buf(),
+                    owner: owner.to_string(),
+                    started_at: Instant::now(),
+                    limit_s: timeout.as_secs(),
+                    memory_limit_gb,
+                    drain_target: None,
+                    drain_poll_interval: poll_interval,
+                    terminal_recorded: false,
+                });
+            }
+            Err(AdmitError::Blocked(msg)) | Err(AdmitError::BumpRequested(msg)) => {
+                if last_wait_reason.as_deref() != Some(msg.as_str()) {
+                    last_wait_reason = Some(msg.clone());
+                    history::record(
+                        home,
+                        owner,
+                        GateHistoryEvent::Waiting(WaitingEvent { reason: msg }),
+                    );
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        history::record(
+                            home,
+                            owner,
+                            GateHistoryEvent::Cancelled(CancelledEvent {
+                                during: Some(GateLifecyclePhase::Queued),
+                            }),
+                        );
+                        return Err(AdapterError::Cancelled {
+                            operation: "verification".into(),
+                        });
+                    }
+                    _ = tokio::time::sleep(poll_interval) => {}
+                }
+            }
+            Err(AdmitError::Fatal(err)) => {
+                let msg = format!("lab-gate admission failed: {err}");
+                history::record(
+                    home,
+                    owner,
+                    GateHistoryEvent::Error(ErrorEvent {
+                        during: Some(GateLifecyclePhase::Queued),
+                        error: Some(msg.clone()),
+                    }),
+                );
+                return Err(AdapterError::unavailable(msg));
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Verifier for KitchenCheckRunner {
     async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>> {
@@ -2000,19 +2907,69 @@ impl Verifier for KitchenCheckRunner {
         let stderr_stdio = Stdio::from(log_file.try_clone()?);
 
         let invocation = resolve_verifier_run_invocation(&argv, limits.timeout).await;
+        let mut gate_lease = match verifier_gate_owner_and_limit(&argv, &invocation) {
+            Some((owner, memory_limit_gb)) => {
+                let home = order_up_gate::builder_slot::home_dir().map_err(|err| {
+                    AdapterError::unavailable(format!("resolve lab-gate home failed: {err}"))
+                })?;
+                Some(
+                    acquire_verifier_gate_lease_in(
+                        &home,
+                        &owner,
+                        memory_limit_gb,
+                        request,
+                        limits.timeout,
+                        &cancel,
+                        None,
+                        VERIFIER_GATE_POLL_INTERVAL,
+                    )
+                    .await?,
+                )
+            }
+            None => None,
+        };
+
+        if cancel.is_cancelled() {
+            if let Some(lease) = gate_lease {
+                lease.complete(VerifierGateOutcome::Cancelled, true);
+            }
+            return Err(AdapterError::Cancelled {
+                operation: "verification".into(),
+            });
+        }
+
+        if let (Some(lease), Some(transient)) = (gate_lease.as_mut(), invocation.transient.as_ref())
+        {
+            lease.attach_drain_target(transient.clone());
+        }
+
         let mut cmd = Command::new(&invocation.argv[0]);
         cmd.args(&invocation.argv[1..])
             .stdin(Stdio::piped())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio)
-            .kill_on_drop(true)
+            .kill_on_drop(gate_lease.is_none())
             .process_group(0);
 
         let deadline = Instant::now() + limits.timeout;
-        let mut child = cmd.spawn()?;
-        let pid = child.id();
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(lease) = gate_lease {
+                    lease.complete(
+                        VerifierGateOutcome::Finished(VerifierGateFinished {
+                            exit: None,
+                            memory_peak_bytes: None,
+                        }),
+                        true,
+                    );
+                }
+                return Err(AdapterError::Io(err));
+            }
+        };
+        let mut supervised = SupervisedVerifier::new(child, invocation.transient, gate_lease);
 
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = supervised.take_stdin() {
             enum StdinOutcome {
                 Done(std::io::Result<()>),
                 Cancelled,
@@ -2032,42 +2989,50 @@ impl Verifier for KitchenCheckRunner {
                 StdinOutcome::Done(Ok(())) => {}
                 StdinOutcome::Done(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
                 StdinOutcome::Done(Err(err)) => {
-                    return Err(terminate_or_teardown_err(
-                        &mut child,
-                        pid,
-                        invocation.transient.as_ref(),
-                        &argv[0],
-                        "failed while writing stdin",
-                        AdapterError::Io(err),
-                    )
-                    .await);
+                    let peak_bytes = supervised
+                        .transient()
+                        .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Finished(VerifierGateFinished {
+                                exit: None,
+                                memory_peak_bytes: peak_bytes,
+                            }),
+                            &argv[0],
+                            "failed while writing stdin",
+                            AdapterError::Io(err),
+                        )
+                        .await);
                 }
                 StdinOutcome::Cancelled => {
-                    return Err(terminate_or_teardown_err(
-                        &mut child,
-                        pid,
-                        invocation.transient.as_ref(),
-                        &argv[0],
-                        "was cancelled during stdin delivery",
-                        AdapterError::Cancelled {
-                            operation: "verification".into(),
-                        },
-                    )
-                    .await);
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Cancelled,
+                            &argv[0],
+                            "was cancelled during stdin delivery",
+                            AdapterError::Cancelled {
+                                operation: "verification".into(),
+                            },
+                        )
+                        .await);
                 }
                 StdinOutcome::TimedOut => {
-                    return Err(terminate_or_teardown_err(
-                        &mut child,
-                        pid,
-                        invocation.transient.as_ref(),
-                        &argv[0],
-                        "timed out during stdin delivery",
-                        AdapterError::Timeout {
-                            operation: "verification".into(),
-                            timeout: limits.timeout,
-                        },
-                    )
-                    .await);
+                    let peak_bytes = supervised
+                        .transient()
+                        .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::TimedOut(VerifierGateTimedOut {
+                                memory_peak_bytes: peak_bytes,
+                            }),
+                            &argv[0],
+                            "timed out during stdin delivery",
+                            AdapterError::Timeout {
+                                operation: "verification".into(),
+                                timeout: limits.timeout,
+                            },
+                        )
+                        .await);
                 }
             }
         }
@@ -2075,35 +3040,59 @@ impl Verifier for KitchenCheckRunner {
         let status = loop {
             let waited = match tokio::select! {
                 biased;
-                result = child.wait() => result.map(Some),
+                result = supervised.child_mut().wait() => result.map(Some),
                 _ = cancel.cancelled() => Ok(None),
                 _ = tokio::time::sleep(limits.poll_interval.min(deadline.saturating_duration_since(Instant::now()))) => Ok(None),
             } {
                 Ok(w) => w,
                 Err(err) => {
-                    return Err(terminate_or_teardown_err(
-                        &mut child,
-                        pid,
-                        invocation.transient.as_ref(),
-                        &argv[0],
-                        "failed while waiting for process exit",
-                        AdapterError::Io(err),
-                    )
-                    .await);
+                    let peak_bytes = supervised
+                        .transient()
+                        .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Finished(VerifierGateFinished {
+                                exit: None,
+                                memory_peak_bytes: peak_bytes,
+                            }),
+                            &argv[0],
+                            "failed while waiting for process exit",
+                            AdapterError::Io(err),
+                        )
+                        .await);
                 }
             };
             if let Some(exit) = waited {
-                if let Some(ref transient) = invocation.transient {
-                    if !ensure_transient_unit_cleaned_up(transient, &exit).await {
-                        return Err(AdapterError::CommandFailed {
-                            program: argv[0].clone(),
-                            code: exit.code(),
-                            stderr_tail: format!(
-                                "Transient verifier unit `{}` could not be confirmed stopped and drained.",
-                                transient.unit
-                            ),
-                        });
-                    }
+                // Launcher has already been reaped by `child.wait()`; clear its
+                // PID before awaiting transient unit cleanup so abandonment
+                // during cleanup transfers only the drain obligation.
+                supervised.mark_launcher_reaped();
+                let peak_bytes = supervised
+                    .transient()
+                    .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                let drained = match supervised.transient() {
+                    Some(transient) => ensure_transient_unit_cleaned_up(transient, &exit).await,
+                    None => true,
+                };
+                let unit_name = supervised
+                    .transient()
+                    .map(|t| t.unit.clone())
+                    .unwrap_or_else(|| "<unknown-transient-unit>".to_string());
+                supervised.finish_after_exit(
+                    VerifierGateOutcome::Finished(VerifierGateFinished {
+                        exit: exit.code(),
+                        memory_peak_bytes: peak_bytes,
+                    }),
+                    drained,
+                );
+                if !drained {
+                    return Err(AdapterError::CommandFailed {
+                        program: argv[0].clone(),
+                        code: exit.code(),
+                        stderr_tail: format!(
+                            "Transient verifier unit `{unit_name}` could not be confirmed stopped and drained."
+                        ),
+                    });
                 }
                 let log_now = log_file.seek(SeekFrom::End(0))?;
                 if log_now.saturating_sub(log_start) > limits.max_log_bytes {
@@ -2121,62 +3110,75 @@ impl Verifier for KitchenCheckRunner {
             let log_now = match log_file.seek(SeekFrom::End(0)) {
                 Ok(pos) => pos,
                 Err(err) => {
-                    return Err(terminate_or_teardown_err(
-                        &mut child,
-                        pid,
-                        invocation.transient.as_ref(),
-                        &argv[0],
-                        "failed while checking log size",
-                        AdapterError::Io(err),
-                    )
-                    .await);
+                    let peak_bytes = supervised
+                        .transient()
+                        .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Finished(VerifierGateFinished {
+                                exit: None,
+                                memory_peak_bytes: peak_bytes,
+                            }),
+                            &argv[0],
+                            "failed while checking log size",
+                            AdapterError::Io(err),
+                        )
+                        .await);
                 }
             };
             if log_now.saturating_sub(log_start) > limits.max_log_bytes {
-                return Err(terminate_or_teardown_err(
-                    &mut child,
-                    pid,
-                    invocation.transient.as_ref(),
-                    &argv[0],
-                    "exceeded its log limit",
-                    AdapterError::refused(
-                        None,
-                        format!(
-                            "Verification exceeded its {} MiB log limit",
-                            limits.max_log_bytes / (1024 * 1024)
+                let peak_bytes = supervised
+                    .transient()
+                    .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                return Err(supervised
+                    .terminate_and_release(
+                        VerifierGateOutcome::Finished(VerifierGateFinished {
+                            exit: None,
+                            memory_peak_bytes: peak_bytes,
+                        }),
+                        &argv[0],
+                        "exceeded its log limit",
+                        AdapterError::refused(
+                            None,
+                            format!(
+                                "Verification exceeded its {} MiB log limit",
+                                limits.max_log_bytes / (1024 * 1024)
+                            ),
                         ),
-                    ),
-                )
-                .await);
+                    )
+                    .await);
             }
 
             if cancel.is_cancelled() {
-                return Err(terminate_or_teardown_err(
-                    &mut child,
-                    pid,
-                    invocation.transient.as_ref(),
-                    &argv[0],
-                    "was cancelled",
-                    AdapterError::Cancelled {
-                        operation: "verification".into(),
-                    },
-                )
-                .await);
+                return Err(supervised
+                    .terminate_and_release(
+                        VerifierGateOutcome::Cancelled,
+                        &argv[0],
+                        "was cancelled",
+                        AdapterError::Cancelled {
+                            operation: "verification".into(),
+                        },
+                    )
+                    .await);
             }
 
             if Instant::now() >= deadline {
-                return Err(terminate_or_teardown_err(
-                    &mut child,
-                    pid,
-                    invocation.transient.as_ref(),
-                    &argv[0],
-                    "timed out",
-                    AdapterError::Timeout {
-                        operation: "verification".into(),
-                        timeout: limits.timeout,
-                    },
-                )
-                .await);
+                let peak_bytes = supervised
+                    .transient()
+                    .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                return Err(supervised
+                    .terminate_and_release(
+                        VerifierGateOutcome::TimedOut(VerifierGateTimedOut {
+                            memory_peak_bytes: peak_bytes,
+                        }),
+                        &argv[0],
+                        "timed out",
+                        AdapterError::Timeout {
+                            operation: "verification".into(),
+                            timeout: limits.timeout,
+                        },
+                    )
+                    .await);
             }
         };
 
@@ -2627,6 +3629,19 @@ impl Verifier for RemoteCiVerifier {
     }
 }
 
+fn parse_transient_unit_inactive_or_unloaded(stdout: &str) -> bool {
+    let mut load_state: Option<&str> = None;
+    let mut active_state: Option<&str> = None;
+    for line in stdout.lines() {
+        if let Some(val) = line.strip_prefix("LoadState=") {
+            load_state = Some(val.trim());
+        } else if let Some(val) = line.strip_prefix("ActiveState=") {
+            active_state = Some(val.trim());
+        }
+    }
+    matches!(load_state, Some("not-found")) || matches!(active_state, Some("inactive" | "failed"))
+}
+
 async fn is_transient_unit_inactive_or_unloaded(transient: &TransientVerifierUnit) -> bool {
     let args = [
         "--user",
@@ -2644,17 +3659,7 @@ async fn is_transient_unit_inactive_or_unloaded(transient: &TransientVerifierUni
     if !out.status.success() {
         return false;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut load_state: Option<&str> = None;
-    let mut active_state: Option<&str> = None;
-    for line in stdout.lines() {
-        if let Some(val) = line.strip_prefix("LoadState=") {
-            load_state = Some(val.trim());
-        } else if let Some(val) = line.strip_prefix("ActiveState=") {
-            active_state = Some(val.trim());
-        }
-    }
-    matches!(load_state, Some("not-found")) || matches!(active_state, Some("inactive" | "failed"))
+    parse_transient_unit_inactive_or_unloaded(&String::from_utf8_lossy(&out.stdout))
 }
 
 async fn stop_transient_verifier_unit(transient: &TransientVerifierUnit) -> bool {
@@ -2678,8 +3683,8 @@ async fn stop_transient_verifier_unit(transient: &TransientVerifierUnit) -> bool
         Err(err) => (false, Some(err)),
     };
 
-    let (kill_ok, kill_err) = if stop_ok {
-        (false, None)
+    let kill_err = if stop_ok {
+        None
     } else {
         // Escalate to SIGKILL for all processes in the transient unit's cgroup.
         let kill_args = [
@@ -2691,16 +3696,13 @@ async fn stop_transient_verifier_unit(transient: &TransientVerifierUnit) -> bool
         ];
         match run_bounded_output(&transient.systemctl_bin, &kill_args, SYSTEMCTL_KILL_TIMEOUT).await
         {
-            Ok(out) if out.status.success() => (true, None),
-            Ok(out) => (
-                false,
-                Some(format!(
-                    "exit {:?}: {}",
-                    out.status.code(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )),
-            ),
-            Err(err) => (false, Some(err)),
+            Ok(out) if out.status.success() => None,
+            Ok(out) => Some(format!(
+                "exit {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(err) => Some(err),
         }
     };
 
@@ -2727,18 +3729,20 @@ async fn stop_transient_verifier_unit(transient: &TransientVerifierUnit) -> bool
             Err(err) => (false, Some(err)),
         };
 
+    // Always verify explicit inactive/unloaded state BEFORE checking cgroup
+    // drainage: a missing cgroup can become populated while `systemctl show`
+    // runs and then transition to `failed`/`inactive` with live descendants.
+    let unit_inactive = is_transient_unit_inactive_or_unloaded(transient).await;
     let cgroup_drained = is_cgroup_drained(&transient.cgroup_dir);
-    let unit_stopped =
-        stop_ok || kill_ok || is_transient_unit_inactive_or_unloaded(transient).await;
-    if cgroup_drained && unit_stopped {
+    if unit_inactive && cgroup_drained {
         return true;
     }
 
     eprintln!(
-        "warning: failed to drain transient verifier unit `{}` (cgroup_drained={}, unit_stopped={}, stop={}, kill={}, cleanup={})",
+        "warning: failed to drain transient verifier unit `{}` (cgroup_drained={}, unit_inactive={}, stop={}, kill={}, cleanup={})",
         transient.unit,
         cgroup_drained,
-        unit_stopped,
+        unit_inactive,
         stop_err.as_deref().unwrap_or("ok"),
         if stop_ok {
             "skipped"
@@ -2763,8 +3767,8 @@ async fn ensure_transient_unit_cleaned_up(
 ) -> bool {
     let abnormal_launcher_exit = exit.code().is_none();
     if !abnormal_launcher_exit
-        && is_cgroup_drained(&transient.cgroup_dir)
         && is_transient_unit_inactive_or_unloaded(transient).await
+        && is_cgroup_drained(&transient.cgroup_dir)
     {
         return true;
     }
@@ -2788,32 +3792,14 @@ fn transient_teardown_error(
     }
 }
 
-async fn terminate_or_teardown_err(
-    child: &mut tokio::process::Child,
-    pid: Option<u32>,
-    transient: Option<&TransientVerifierUnit>,
-    program: &str,
-    reason: &str,
-    normal_err: AdapterError,
-) -> AdapterError {
-    if terminate_verifier(child, pid, transient).await {
-        normal_err
-    } else {
-        transient_teardown_error(program, reason, transient)
+/// Terminate and reap the verifier launcher subprocess (SIGTERM with grace,
+/// escalating to process-group SIGKILL + `start_kill` followed by a bounded
+/// verified wait loop). Never blocks unboundedly in `Child::kill().await` and
+/// never treats unchecked wait errors as reaped.
+async fn terminate_and_reap_launcher(child: &mut tokio::process::Child, pid: Option<u32>) -> bool {
+    if child_reaped_from_wait_result(child.try_wait(), pid) {
+        return true;
     }
-}
-
-/// Terminate and reap the verifier subprocess, and if running in a transient
-/// systemd unit, stop and drain its cgroup. Returns `true` when there is no
-/// transient unit or teardown is confirmed stopped and drained, and `false`
-/// when transient unit cleanup could not be confirmed.
-async fn terminate_verifier(
-    child: &mut tokio::process::Child,
-    pid: Option<u32>,
-    transient: Option<&TransientVerifierUnit>,
-) -> bool {
-    // 1. Terminate and reap the launcher/direct child process FIRST so `systemd-run`
-    //    cannot finish submitting the transient unit after cleanup begins.
     if let Some(pid) = pid {
         if let Ok(pgid) = i32::try_from(pid) {
             // SAFETY: child runs in its own process group created via `process_group(0)`.
@@ -2822,21 +3808,52 @@ async fn terminate_verifier(
             }
         }
     }
-    match tokio::time::timeout(Duration::from_secs(15), child.wait()).await {
-        Ok(_) => {}
-        Err(_) => {
-            crate::command::kill_process_group(pid);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    let grace_deadline = Instant::now() + VERIFIER_SIGTERM_GRACE;
+    let mut launcher_reaped = false;
+    while let Some(remaining) = grace_deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, child.wait()).await {
+            Ok(res) => {
+                if child_reaped_from_wait_result(res.map(Some), pid) {
+                    launcher_reaped = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => break,
         }
     }
-
-    // 2. Now that the launcher is reaped, stop the transient unit and drain
-    //    any cross-UID `order-up-expo` descendants from its cgroup.
-    match transient {
-        Some(transient) => stop_transient_verifier_unit(transient).await,
-        None => true,
+    if !launcher_reaped {
+        crate::command::kill_process_group(pid);
+        // Use non-blocking `start_kill()` rather than `kill().await` so a child
+        // stuck after SIGKILL cannot bypass the 5-second reaping deadline.
+        let _ = child.start_kill();
+        let kill_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child_reaped_from_wait_result(child.try_wait(), pid) {
+                launcher_reaped = true;
+                break;
+            }
+            let Some(remaining) = kill_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            if let Ok(res) =
+                tokio::time::timeout(remaining.min(Duration::from_millis(100)), child.wait()).await
+            {
+                if child_reaped_from_wait_result(res.map(Some), pid) {
+                    launcher_reaped = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
     }
+    launcher_reaped
 }
 
 #[cfg(test)]
@@ -4204,6 +5221,7 @@ echo "systemctl $*" >> "{}"
 case "$2" in
   stop) exit 1 ;;
   kill) exit 0 ;;
+  show) printf 'LoadState=loaded\nActiveState=inactive\n'; exit 0 ;;
   *) exit 1 ;;
 esac
 "#,
@@ -4245,6 +5263,7 @@ exit 0
                 &format!(
                     "sudo -k -n {RESOLVED_CLEANUP_BIN} --unit lab-gate-verifier-test-1.service"
                 ),
+                "systemctl --user show lab-gate-verifier-test-1.service -p LoadState -p ActiveState",
             ]
         );
 
@@ -4309,7 +5328,13 @@ wait $!
             dir.path(),
             "fake-systemctl",
             &format!(
-                "#!/bin/sh\necho \"systemctl-$2\" >> \"{}\"\nexit 0\n",
+                r#"#!/bin/sh
+echo "systemctl-$2" >> "{}"
+case "$2" in
+  show) printf 'LoadState=not-found\nActiveState=inactive\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
                 order_log.display()
             ),
         );
@@ -4330,8 +5355,7 @@ wait $!
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .process_group(0);
-        let mut child = cmd.spawn().unwrap();
-        let pid = child.id();
+        let child = cmd.spawn().unwrap();
 
         // Wait until the launcher has installed its SIGTERM trap.
         for _ in 0..100 {
@@ -4350,7 +5374,17 @@ wait $!
             cgroup_dir: dir.path().join("cgroup-missing"),
         };
 
-        assert!(terminate_verifier(&mut child, pid, Some(&transient)).await);
+        let err = SupervisedVerifier::new(child, Some(transient), None)
+            .terminate_and_release(
+                VerifierGateOutcome::Cancelled,
+                DEFAULT_SUDO_BIN,
+                "was cancelled",
+                AdapterError::Cancelled {
+                    operation: "verification".into(),
+                },
+            )
+            .await;
+        assert!(matches!(err, AdapterError::Cancelled { .. }));
 
         let events: Vec<String> = std::fs::read_to_string(&order_log)
             .unwrap()
@@ -4359,18 +5393,35 @@ wait $!
             .collect();
         assert_eq!(
             events,
-            vec!["launcher-exited", "systemctl-stop", "sudo-cleanup"]
+            vec![
+                "launcher-exited",
+                "systemctl-stop",
+                "sudo-cleanup",
+                "systemctl-show"
+            ]
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn terminate_or_teardown_err_surfaces_command_failed_when_cleanup_fails() {
+    async fn terminate_and_release_gate_surfaces_command_failed_and_retains_claim_when_cleanup_fails(
+    ) {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
         let dir = tempfile::tempdir().unwrap();
-        let systemctl_ok = write_exec_script(dir.path(), "systemctl-ok", "#!/bin/sh\nexit 0\n");
+        let home = tempfile::tempdir().unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+        let systemctl_ok = write_exec_script(
+            dir.path(),
+            "systemctl-ok",
+            "#!/bin/sh\ncase \"$2\" in\n  show) printf 'LoadState=loaded\\nActiveState=inactive\\n'; exit 0 ;;\n  *) exit 0 ;;\nesac\n",
+        );
         let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
 
-        // Populated cgroup causes stop_transient_verifier_unit -> false -> CommandFailed.
+        // Populated cgroup causes stop_transient_verifier_unit -> false -> CommandFailed,
+        // and the drain supervisor must keep holding the lab-gate claim until drained.
         let stuck_cgroup = dir.path().join("cgroup-stuck");
         std::fs::create_dir_all(&stuck_cgroup).unwrap();
         std::fs::write(
@@ -4383,30 +5434,44 @@ wait $!
             systemctl_bin: systemctl_ok.to_string_lossy().into_owned(),
             sudo_bin: sudo_noop.to_string_lossy().into_owned(),
             gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
-            cgroup_dir: stuck_cgroup,
+            cgroup_dir: stuck_cgroup.clone(),
         };
 
-        let mut child1 = Command::new("sh")
-            .args(["-c", "sleep 30"])
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let mut stuck_lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            &stuck_transient.unit,
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        stuck_lease.attach_drain_target(stuck_transient.clone());
+
+        let child1 = Command::new("sleep")
+            .arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(false)
             .process_group(0)
             .spawn()
             .unwrap();
-        let pid1 = child1.id();
-        let err = terminate_or_teardown_err(
-            &mut child1,
-            pid1,
-            Some(&stuck_transient),
-            DEFAULT_SUDO_BIN,
-            "was cancelled",
-            AdapterError::Cancelled {
-                operation: "verification".into(),
-            },
-        )
-        .await;
+        let err = SupervisedVerifier::new(child1, Some(stuck_transient), Some(stuck_lease))
+            .terminate_and_release(
+                VerifierGateOutcome::Cancelled,
+                DEFAULT_SUDO_BIN,
+                "was cancelled",
+                AdapterError::Cancelled {
+                    operation: "verification".into(),
+                },
+            )
+            .await;
         match err {
             AdapterError::CommandFailed {
                 program,
@@ -4421,7 +5486,55 @@ wait $!
             other => panic!("expected CommandFailed on failed teardown, got {other:?}"),
         }
 
-        // Drained cgroup preserves the original Cancelled error.
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "exclusive gate must stay blocked while stuck verifier cgroup remains populated"
+        );
+
+        // Drain the stuck cgroup so the background supervisor releases the claim.
+        std::fs::write(
+            stuck_cgroup.join("cgroup.events"),
+            "populated 0\nfrozen 0\n",
+        )
+        .unwrap();
+        let mut drained_claim = false;
+        for _ in 0..40 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                drained_claim = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(drained_claim, "claim must release once stuck cgroup drains");
+
+        // Drained cgroup preserves the original Cancelled error and releases immediately.
         let drained_transient = TransientVerifierUnit {
             unit: "lab-gate-verifier-clean-1.service".to_string(),
             systemctl_bin: systemctl_ok.to_string_lossy().into_owned(),
@@ -4429,28 +5542,54 @@ wait $!
             gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
             cgroup_dir: dir.path().join("cgroup-missing"),
         };
-        let mut child2 = Command::new("sh")
-            .args(["-c", "sleep 30"])
+        let mut clean_lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            &drained_transient.unit,
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        clean_lease.attach_drain_target(drained_transient.clone());
+
+        let child2 = Command::new("sleep")
+            .arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(false)
             .process_group(0)
             .spawn()
             .unwrap();
-        let pid2 = child2.id();
-        let ok_err = terminate_or_teardown_err(
-            &mut child2,
-            pid2,
-            Some(&drained_transient),
-            DEFAULT_SUDO_BIN,
-            "was cancelled",
-            AdapterError::Cancelled {
-                operation: "verification".into(),
-            },
-        )
-        .await;
+        let ok_err = SupervisedVerifier::new(child2, Some(drained_transient), Some(clean_lease))
+            .terminate_and_release(
+                VerifierGateOutcome::Cancelled,
+                DEFAULT_SUDO_BIN,
+                "was cancelled",
+                AdapterError::Cancelled {
+                    operation: "verification".into(),
+                },
+            )
+            .await;
         assert!(matches!(ok_err, AdapterError::Cancelled { .. }));
+        assert!(
+            gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok(),
+            "drained teardown must release lab-gate claim immediately"
+        );
     }
 
     #[cfg(unix)]
@@ -4460,6 +5599,7 @@ wait $!
 
         let dir = tempfile::tempdir().unwrap();
         let calls_log = dir.path().join("calls.log");
+        let stopped_marker = dir.path().join("stopped");
         let systemctl_script = write_exec_script(
             dir.path(),
             "fake-systemctl",
@@ -4467,12 +5607,21 @@ wait $!
                 r#"#!/bin/sh
 echo "$2" >> "{}"
 case "$2" in
-  show) printf 'LoadState=loaded\nActiveState=active\n'; exit 0 ;;
-  stop) exit 0 ;;
+  show)
+    if [ -e "{}" ]; then
+      printf 'LoadState=loaded\nActiveState=inactive\n'
+    else
+      printf 'LoadState=loaded\nActiveState=active\n'
+    fi
+    exit 0
+    ;;
+  stop) touch "{}"; exit 0 ;;
   *) exit 1 ;;
 esac
 "#,
-                calls_log.display()
+                calls_log.display(),
+                stopped_marker.display(),
+                stopped_marker.display()
             ),
         );
 
@@ -4493,7 +5642,7 @@ esac
             cgroup_dir: dir.path().join("cgroup-missing"),
         };
 
-        // Even on exit code 0, if the unit is still active, stop + cleanup must run.
+        // Even on exit code 0, if the unit is still active, stop + cleanup + re-check must run.
         let ok_status = std::process::ExitStatus::from_raw(0);
         assert!(ensure_transient_unit_cleaned_up(&transient, &ok_status).await);
         let calls: Vec<String> = std::fs::read_to_string(&calls_log)
@@ -4501,9 +5650,10 @@ esac
             .lines()
             .map(ToString::to_string)
             .collect();
-        assert_eq!(calls, vec!["show", "stop", "cleanup"]);
+        assert_eq!(calls, vec!["show", "stop", "cleanup", "show"]);
 
-        // On signal-terminated launcher (abnormal exit), stop + cleanup run immediately.
+        // On signal-terminated launcher (abnormal exit), stop + cleanup + show run immediately.
+        let _ = std::fs::remove_file(&stopped_marker);
         std::fs::write(&calls_log, "").unwrap();
         let sigterm_status = std::process::ExitStatus::from_raw(libc::SIGTERM);
         assert!(ensure_transient_unit_cleaned_up(&transient, &sigterm_status).await);
@@ -4512,7 +5662,7 @@ esac
             .lines()
             .map(ToString::to_string)
             .collect();
-        assert_eq!(sig_calls, vec!["stop", "cleanup"]);
+        assert_eq!(sig_calls, vec!["stop", "cleanup", "show"]);
     }
 
     #[test]
@@ -5575,5 +6725,1689 @@ esac
                 "expected mismatch rejection for rec={rec} exit_code={exit_code}"
             );
         }
+    }
+
+    fn sample_verifier_request(target: &str, repository: Option<&str>) -> VerifierRequest {
+        let mut payload = serde_json::Map::new();
+        if let Some(repo) = repository {
+            payload.insert("repository".to_string(), json!(repo));
+        }
+        VerifierRequest {
+            head: "a".repeat(40),
+            phase: VerifierPhase::Verification,
+            target_id: Some(target.to_string()),
+            expected_stages: vec!["tests".to_string()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: Some(1),
+            payload,
+        }
+    }
+
+    #[tokio::test]
+    async fn verifier_gate_waits_behind_exclusive_claim_and_admits_on_release() {
+        use order_up_gate::slots::{gate_budget, HostMemory, RequestedLane, StageContract};
+
+        let home = tempfile::tempdir().unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        let exclusive = gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "adbatch/trupe",
+            RequestedLane::Exclusive,
+            Some(host),
+            None,
+            &[],
+            None,
+        )
+        .expect("exclusive claim should admit on idle pool");
+
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let home_path = home.path().to_path_buf();
+        let cancel_clone = cancel.clone();
+        let handle = tokio::spawn(async move {
+            acquire_verifier_gate_lease_in(
+                &home_path,
+                "lab-gate-verifier-test-excl.service",
+                Some(28),
+                &req,
+                Duration::from_secs(600),
+                &cancel_clone,
+                Some(host),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !handle.is_finished(),
+            "verifier must stay queued while an exclusive lab-gate claim holds the host"
+        );
+
+        drop(exclusive);
+        let lease = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("verifier should admit promptly once exclusive claim releases")
+            .unwrap()
+            .expect("verifier admission should succeed");
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn exclusive_claim_is_blocked_while_verifier_holds_gate_lease() {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+
+        let lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            "lab-gate-verifier-test-hold.service",
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("verifier should admit on idle pool");
+
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "exclusive lab-gate must block while a verifier holds a pool claim"
+        );
+
+        drop(lease);
+        let exclusive = gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "adbatch/trupe",
+            RequestedLane::Exclusive,
+            Some(host),
+            None,
+            &[],
+            None,
+        )
+        .expect("exclusive lab-gate should admit once verifier lease drops");
+        drop(exclusive);
+    }
+
+    #[tokio::test]
+    async fn verifier_gate_cancels_cleanly_while_queued_behind_exclusive() {
+        use order_up_gate::slots::{
+            gate_budget, waiting, HostMemory, RequestedLane, StageContract, POOL_DIR,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        let _exclusive = gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "adbatch/trupe",
+            RequestedLane::Exclusive,
+            Some(host),
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let home_path = home.path().to_path_buf();
+        let cancel_clone = cancel.clone();
+        let handle = tokio::spawn(async move {
+            acquire_verifier_gate_lease_in(
+                &home_path,
+                "lab-gate-verifier-test-cancel.service",
+                Some(28),
+                &req,
+                Duration::from_secs(600),
+                &cancel_clone,
+                Some(host),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(waiting(&home.path().join(POOL_DIR)).len(), 1);
+
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("queued verifier should unwind promptly on cancellation")
+            .unwrap();
+        assert!(matches!(res, Err(AdapterError::Cancelled { .. })));
+        assert!(
+            waiting(&home.path().join(POOL_DIR)).is_empty(),
+            "wait ticket must be removed after cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn verifier_gate_bounds_concurrency_against_live_host_memory() {
+        use order_up_gate::slots::HostMemory;
+
+        let home = tempfile::tempdir().unwrap();
+        // 10 GiB available minus 3 GiB OS floor = 7 GiB live headroom (< 8 GiB
+        // verifier budget), so while the first verifier is active the second must wait.
+        let tight_host = HostMemory::fixed(24, 32, 10);
+        let req1 = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let req2 = sample_verifier_request("trupe", Some("adbatch/trupe"));
+        let cancel = CancellationToken::new();
+
+        let lease1 = acquire_verifier_gate_lease_in(
+            home.path(),
+            "lab-gate-verifier-test-mem1.service",
+            Some(28),
+            &req1,
+            Duration::from_secs(600),
+            &cancel,
+            Some(tight_host),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("first verifier should admit");
+
+        let home_path = home.path().to_path_buf();
+        let cancel_clone = cancel.clone();
+        let handle2 = tokio::spawn(async move {
+            acquire_verifier_gate_lease_in(
+                &home_path,
+                "lab-gate-verifier-test-mem2.service",
+                Some(28),
+                &req2,
+                Duration::from_secs(600),
+                &cancel_clone,
+                Some(tight_host),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !handle2.is_finished(),
+            "second verifier must wait when available host RAM only covers one budget"
+        );
+
+        drop(lease1);
+        let lease2 = tokio::time::timeout(Duration::from_secs(5), handle2)
+            .await
+            .expect("second verifier should admit once first drops")
+            .unwrap()
+            .expect("second verifier admission should succeed");
+        drop(lease2);
+    }
+
+    #[tokio::test]
+    async fn verifier_gate_retains_claim_until_populated_cgroup_drains() {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let cg_dir = tempfile::tempdir().unwrap();
+        std::fs::write(cg_dir.path().join("cgroup.events"), "populated 1\n").unwrap();
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("Tee8z/Order-Up"));
+        let cancel = CancellationToken::new();
+
+        let mut lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            "lab-gate-verifier-test-drain.service",
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("verifier should admit");
+
+        let dir = tempfile::tempdir().unwrap();
+        let systemctl_ok = write_exec_script(
+            dir.path(),
+            "systemctl-ok",
+            "#!/bin/sh\ncase \"$2\" in\n  show) printf 'LoadState=loaded\\nActiveState=inactive\\n'; exit 0 ;;\n  *) exit 0 ;;\nesac\n",
+        );
+        let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
+
+        lease.attach_drain_target(TransientVerifierUnit {
+            unit: "lab-gate-verifier-test-drain.service".to_string(),
+            systemctl_bin: systemctl_ok.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: "/bin/false".to_string(),
+            cgroup_dir: cg_dir.path().to_path_buf(),
+        });
+
+        // Simulate failed teardown (`drained = false`): supervisor must keep holding the flock.
+        lease.complete(
+            VerifierGateOutcome::Finished(VerifierGateFinished {
+                exit: Some(1),
+                memory_peak_bytes: Some(1024),
+            }),
+            false,
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "exclusive gate must remain blocked while undrained verifier cgroup stays populated"
+        );
+
+        // Once the cgroup drains, the background supervisor drops the claim.
+        std::fs::write(cg_dir.path().join("cgroup.events"), "populated 0\n").unwrap();
+        let mut admitted = false;
+        for _ in 0..40 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            admitted,
+            "exclusive gate must admit promptly once the verifier cgroup drains"
+        );
+    }
+
+    #[tokio::test]
+    async fn verifier_gate_cancels_promptly_under_pool_lock_contention() {
+        use order_up_gate::slots::{flock_ex, waiting, HostMemory, POOL_DIR};
+
+        let home = tempfile::tempdir().unwrap();
+        let pool_dir = home.path().join(POOL_DIR);
+        std::fs::create_dir_all(&pool_dir).unwrap();
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(pool_dir.join("pool.lock"))
+            .unwrap();
+        flock_ex(&lock_file).unwrap();
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let home_path = home.path().to_path_buf();
+        let cancel_clone = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            acquire_verifier_gate_lease_in(
+                &home_path,
+                "lab-gate-verifier-test-lock.service",
+                Some(28),
+                &req,
+                Duration::from_secs(600),
+                &cancel_clone,
+                Some(host),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+
+        // Must unwind promptly even while `pool.lock` is still held by another process.
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancellation must not block on pool.lock")
+            .unwrap();
+        assert!(matches!(res, Err(AdapterError::Cancelled { .. })));
+
+        // Releasing `pool.lock` allows the detached reaper to drop any ticket/claim cleanly.
+        drop(lock_file);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(waiting(&pool_dir).is_empty());
+    }
+
+    #[test]
+    fn verifier_gate_owner_covers_production_sudo_fallback_and_excludes_test_mocks() {
+        let sudo_argv = vec![
+            DEFAULT_SUDO_BIN.to_string(),
+            "-u".to_string(),
+            "order-up-expo".to_string(),
+        ];
+        let fallback_inv = VerifierInvocation {
+            argv: sudo_argv.clone(),
+            transient: None,
+            memory_limit_gb: None,
+        };
+        let (owner, limit) = verifier_gate_owner_and_limit(&sudo_argv, &fallback_inv)
+            .expect("production sudo fallback must still require lab-gate admission");
+        assert!(owner.starts_with("lab-gate-verifier-"));
+        assert_eq!(limit, None);
+
+        let mock_argv = vec!["/bin/sh".to_string(), "-c".to_string(), "true".to_string()];
+        let mock_inv = VerifierInvocation {
+            argv: mock_argv.clone(),
+            transient: None,
+            memory_limit_gb: None,
+        };
+        assert!(verifier_gate_owner_and_limit(&mock_argv, &mock_inv).is_none());
+    }
+
+    #[tokio::test]
+    async fn verifier_gate_records_explicit_outcomes_and_enforced_memory_limit() {
+        use order_up_gate::history::{
+            GateHistoryEvent, GateHistoryRecord, GateLifecyclePhase, HISTORY_DIR,
+        };
+        use order_up_gate::slots::HostMemory;
+
+        let home = tempfile::tempdir().unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("Tee8z/Order-Up"));
+        assert_eq!(verifier_gate_project(&req), "tee8z/order-up");
+
+        let cancel = CancellationToken::new();
+        let lease_cancel = acquire_verifier_gate_lease_in(
+            home.path(),
+            "lab-gate-verifier-hist-cancel.service",
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        lease_cancel.complete(VerifierGateOutcome::Cancelled, true);
+
+        let lease_timeout = acquire_verifier_gate_lease_in(
+            home.path(),
+            "lab-gate-verifier-hist-timeout.service",
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        lease_timeout.complete(
+            VerifierGateOutcome::TimedOut(VerifierGateTimedOut {
+                memory_peak_bytes: Some(2 * 1024 * 1024 * 1024),
+            }),
+            true,
+        );
+
+        let hist_dir = home.path().join(HISTORY_DIR);
+        let mut records = Vec::new();
+        for entry in std::fs::read_dir(&hist_dir).unwrap() {
+            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in content.lines() {
+                if let Some(rec) = GateHistoryRecord::from_json_str_tolerant(line) {
+                    records.push(rec);
+                }
+            }
+        }
+
+        assert!(records.iter().any(|r| {
+            r.owner.as_deref() == Some("lab-gate-verifier-hist-cancel.service")
+                && matches!(
+                    r.event,
+                    GateHistoryEvent::Cancelled(ref ev)
+                        if ev.during == Some(GateLifecyclePhase::Running)
+                )
+        }));
+        assert!(records.iter().any(|r| {
+            r.owner.as_deref() == Some("lab-gate-verifier-hist-timeout.service")
+                && matches!(
+                    r.event,
+                    GateHistoryEvent::Finished(ref ev)
+                        if ev.exit == Some(order_up_gate::gate::TIMEOUT_EXIT_CODE)
+                            && ev.timed_out == Some(true)
+                            && ev.timeout_kind.as_deref() == Some("wall_clock")
+                            && ev.memory_limit_gb == Some(28)
+                )
+        }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifier_gate_abandonment_before_cgroup_creation_waits_for_unit_inactive() {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("unit-state");
+        let observed_activating = dir.path().join("observed-activating");
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=activating\n").unwrap();
+
+        // Even when `systemctl stop` returns 0, `stop_transient_verifier_unit` must
+        // explicitly observe inactive/unloaded via `systemctl show` before releasing.
+        let systemctl_state = write_exec_script(
+            dir.path(),
+            "systemctl-state",
+            &format!(
+                r#"#!/bin/sh
+if [ "$2" = "show" ]; then
+  state=$(cat "{}")
+  printf '%s\n' "$state"
+  case "$state" in
+    *ActiveState=activating*) touch "{}" ;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+                state_file.display(),
+                observed_activating.display()
+            ),
+        );
+        let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+
+        // Transient unit whose cgroup has NOT been created yet (`cgroup-not-yet-created`).
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-startup-abandon.service".to_string(),
+            systemctl_bin: systemctl_state.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-not-yet-created"),
+        };
+
+        let mut lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            &transient.unit,
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        lease.attach_drain_target(transient.clone());
+
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+
+        // Abandon the supervised verifier while the cgroup doesn't exist yet and systemd
+        // still reports `ActiveState=activating`.
+        let supervised = SupervisedVerifier::new(child, Some(transient), Some(lease));
+        drop(supervised);
+
+        // Synchronize on the supervisor observing `ActiveState=activating` via `systemctl show`.
+        let mut saw_activating = false;
+        for _ in 0..100 {
+            if observed_activating.exists() {
+                saw_activating = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_activating,
+            "supervisor must query systemctl show and observe ActiveState=activating"
+        );
+        // Give one more poll cycle to prove the supervisor did not release after observing activating.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "claim must remain held while abandoned transient unit is still activating even before cgroup exists"
+        );
+
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=inactive\n").unwrap();
+        let mut admitted = false;
+        for _ in 0..40 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            admitted,
+            "claim must release once abandoned transient unit becomes inactive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifier_gate_abandoning_terminate_and_release_during_sigterm_grace_supervises_child_and_claim(
+    ) {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let got_term = dir.path().join("got-term");
+        let allow_exit = dir.path().join("allow-exit");
+        let child_script = write_exec_script(
+            dir.path(),
+            "sigterm-hold",
+            &format!(
+                r#"#!/bin/sh
+trap 'touch "{}"' TERM
+touch "{}"
+while [ ! -e "{}" ]; do
+  sleep 0.05
+done
+exit 0
+"#,
+                got_term.display(),
+                ready.display(),
+                allow_exit.display()
+            ),
+        );
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            "lab-gate-verifier-grace-abandon.service",
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+
+        let child = Command::new(&child_script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().expect("child must have pid");
+
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(ready.exists(), "child must install SIGTERM trap");
+
+        // Start `terminate_and_release` on a fallback (non-transient) verifier, wait
+        // until it has sent SIGTERM and is awaiting the 15s grace period, then drop it.
+        let supervised = SupervisedVerifier::new(child, None, Some(lease));
+        {
+            let term_fut = supervised.terminate_and_release(
+                VerifierGateOutcome::Cancelled,
+                DEFAULT_SUDO_BIN,
+                "was cancelled",
+                AdapterError::Cancelled {
+                    operation: "verification".into(),
+                },
+            );
+            tokio::pin!(term_fut);
+            let mut saw_term = false;
+            for _ in 0..100 {
+                let notified = tokio::select! {
+                    _ = &mut term_fut => panic!("terminate_and_release must wait during SIGTERM grace"),
+                    _ = tokio::time::sleep(Duration::from_millis(15)) => got_term.exists(),
+                };
+                if notified {
+                    saw_term = true;
+                    break;
+                }
+            }
+            assert!(saw_term, "terminate_and_release must send SIGTERM");
+            // Drop `term_fut` mid-grace-period: `SupervisedVerifier::drop` must still own
+            // `child` and `gate_lease` and hand them to `spawn_abandonment_supervisor`.
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "exclusive gate must stay blocked when terminate_and_release is abandoned during SIGTERM grace"
+        );
+
+        // Allow the child to exit; abandonment supervisor must reap it and release the claim.
+        std::fs::write(&allow_exit, "1").unwrap();
+        let mut admitted = false;
+        for _ in 0..60 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            admitted,
+            "claim must release after abandonment supervisor reaps the fallback child"
+        );
+        // SAFETY: `kill(pid, 0)` only probes process existence.
+        assert_eq!(unsafe { libc::kill(child_pid as i32, 0) }, -1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifier_gate_abandonment_outside_tokio_runtime_reaps_child_and_waits_for_unit_inactive(
+    ) {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("unit-state");
+        let observed_activating = dir.path().join("observed-activating");
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=activating\n").unwrap();
+
+        let systemctl_state = write_exec_script(
+            dir.path(),
+            "systemctl-thread-state",
+            &format!(
+                r#"#!/bin/sh
+if [ "$2" = "show" ]; then
+  state=$(cat "{}")
+  printf '%s\n' "$state"
+  case "$state" in
+    *ActiveState=activating*) touch "{}" ;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+                state_file.display(),
+                observed_activating.display()
+            ),
+        );
+        let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-non-tokio-abandon.service".to_string(),
+            systemctl_bin: systemctl_state.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-not-yet-created"),
+        };
+
+        let mut lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            &transient.unit,
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        lease.attach_drain_target(transient.clone());
+
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().expect("child must have pid");
+
+        // Drop `SupervisedVerifier` on an OS thread with NO active Tokio runtime.
+        let supervised = SupervisedVerifier::new(child, Some(transient), Some(lease));
+        std::thread::spawn(move || drop(supervised))
+            .join()
+            .expect("drop thread must not panic");
+
+        let mut saw_activating = false;
+        for _ in 0..100 {
+            if observed_activating.exists() {
+                saw_activating = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_activating,
+            "non-Tokio abandonment supervisor must query systemctl show and observe activating"
+        );
+        // SAFETY: `kill(pid, 0)` only probes process existence; launcher must already be reaped.
+        assert_eq!(
+            unsafe { libc::kill(child_pid as i32, 0) },
+            -1,
+            "non-Tokio abandonment supervisor must reap launcher before checking unit state"
+        );
+
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "claim must remain held outside Tokio runtime while unit is still activating"
+        );
+
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=inactive\n").unwrap();
+        let mut admitted = false;
+        for _ in 0..50 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            admitted,
+            "claim must release once non-Tokio abandonment supervisor observes inactive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifier_gate_fallback_abandonment_terminates_child_before_releasing_claim() {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let term_marker = dir.path().join("term-seen");
+
+        // Child traps SIGTERM, waits 120ms, writes marker, then exits so we can prove
+        // the claim stays held until the fallback child actually terminates.
+        let script = write_exec_script(
+            dir.path(),
+            "fallback-child",
+            &format!(
+                "#!/bin/sh\ntrap 'sleep 0.12; touch \"{}\"; exit 0' TERM\ntouch \"{}\"\nwhile true; do sleep 0.05; done\n",
+                term_marker.display(),
+                ready.display()
+            ),
+        );
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            "lab-gate-verifier-fallback-abandon.service",
+            None,
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+
+        let child = Command::new(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+
+        for _ in 0..40 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready.exists(), "fallback child must start before drop");
+
+        let supervised = SupervisedVerifier::new(child, None, Some(lease));
+        drop(supervised);
+
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        // Immediately after drop, child is still running its 120ms SIGTERM handler.
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "fallback abandonment must retain claim while child is still exiting"
+        );
+
+        let mut admitted = false;
+        for _ in 0..60 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(admitted, "claim must release after fallback child exits");
+        assert!(
+            term_marker.exists(),
+            "fallback abandonment supervisor must terminate and reap child before releasing claim"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_transient_verifier_unit_checks_cgroup_drainage_after_terminal_unit_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cgroup_dir = dir.path().join("cgroup-materialized-during-show");
+        let populate_once = dir.path().join("populate-once");
+        std::fs::write(&populate_once, "1").unwrap();
+
+        // Simulate the startup race: cgroup does not exist before `systemctl show`,
+        // becomes populated WHILE `systemctl show` runs, and the unit reports `failed`.
+        let systemctl_race = write_exec_script(
+            dir.path(),
+            "systemctl-cgroup-race",
+            &format!(
+                r#"#!/bin/sh
+if [ "$2" = "show" ]; then
+  if [ -e "{}" ]; then
+    mkdir -p "{}"
+    printf 'populated 1\nfrozen 0\n' > "{}/cgroup.events"
+    rm -f "{}"
+  fi
+  printf 'LoadState=loaded\nActiveState=failed\n'
+  exit 0
+fi
+exit 0
+"#,
+                populate_once.display(),
+                cgroup_dir.display(),
+                cgroup_dir.display(),
+                populate_once.display()
+            ),
+        );
+        let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
+
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-cgroup-race.service".to_string(),
+            systemctl_bin: systemctl_race.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: cgroup_dir.clone(),
+        };
+
+        assert!(!cgroup_dir.exists(), "cgroup starts missing");
+        assert!(
+            !stop_transient_verifier_unit(&transient).await,
+            "async teardown must check cgroup drainage AFTER terminal unit state"
+        );
+        assert!(
+            cgroup_dir.join("cgroup.events").exists(),
+            "show script must have populated the cgroup during the query"
+        );
+
+        // Reset and test the synchronous cleanup path for the exact same transition.
+        std::fs::remove_dir_all(&cgroup_dir).unwrap();
+        std::fs::write(&populate_once, "1").unwrap();
+        assert!(
+            !stop_transient_verifier_unit_sync(&transient),
+            "sync teardown must check cgroup drainage AFTER terminal unit state"
+        );
+
+        // Once descendants drain, both paths confirm teardown.
+        std::fs::write(cgroup_dir.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert!(stop_transient_verifier_unit(&transient).await);
+        assert!(stop_transient_verifier_unit_sync(&transient));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verifier_gate_abandonment_survives_tokio_runtime_shutdown() {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let got_term = dir.path().join("got-term");
+        let allow_exit = dir.path().join("allow-exit");
+        let child_script = write_exec_script(
+            dir.path(),
+            "runtime-shutdown-child",
+            &format!(
+                r#"#!/bin/sh
+trap 'touch "{}"' TERM
+touch "{}"
+while [ ! -e "{}" ]; do
+  sleep 0.05
+done
+exit 0
+"#,
+                got_term.display(),
+                ready.display(),
+                allow_exit.display()
+            ),
+        );
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let child_pid = rt.block_on(async {
+            let lease = acquire_verifier_gate_lease_in(
+                home.path(),
+                "lab-gate-verifier-rt-shutdown.service",
+                None,
+                &req,
+                Duration::from_secs(600),
+                &cancel,
+                Some(host),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+            let child = Command::new(&child_script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(false)
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = child.id().expect("child must have pid");
+            for _ in 0..100 {
+                if ready.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(ready.exists(), "child must install SIGTERM trap");
+
+            let task_started = Arc::new(tokio::sync::Notify::new());
+            let task_started_c = Arc::clone(&task_started);
+            let supervised = SupervisedVerifier::new(child, None, Some(lease));
+            tokio::spawn(async move {
+                let _held = supervised;
+                task_started_c.notify_one();
+                std::future::pending::<()>().await;
+            });
+            task_started.notified().await;
+            pid
+        });
+
+        // Shut down the Tokio runtime while the spawned task still holds `SupervisedVerifier`.
+        drop(rt);
+
+        // Wait until the OS-thread abandonment supervisor delivers SIGTERM to the child.
+        let mut saw_term = false;
+        for _ in 0..100 {
+            if got_term.exists() {
+                saw_term = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_term,
+            "OS-thread abandonment supervisor must survive runtime shutdown and signal child"
+        );
+
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(
+            matches!(
+                gate_budget(
+                    home.path(),
+                    &exclusive_stage,
+                    "adbatch/trupe",
+                    RequestedLane::Exclusive,
+                    Some(host),
+                    None,
+                    &[],
+                    None,
+                ),
+                Err(AdmitError::Blocked(_))
+            ),
+            "exclusive gate must stay blocked after runtime shutdown while fallback child is alive"
+        );
+
+        std::fs::write(&allow_exit, "1").unwrap();
+        let mut admitted = false;
+        for _ in 0..80 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            admitted,
+            "claim must release after OS-thread supervisor reaps child post runtime shutdown"
+        );
+        // SAFETY: `kill(pid, 0)` only probes process existence.
+        assert_eq!(unsafe { libc::kill(child_pid as i32, 0) }, -1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_reaped_from_wait_result_and_sync_abandonment_supervisor_direct_coverage() {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+        use std::os::unix::process::ExitStatusExt;
+
+        // Direct unit coverage of `child_reaped_from_wait_result`.
+        let live_pid = Some(std::process::id());
+        assert!(child_reaped_from_wait_result(
+            Ok(Some(std::process::ExitStatus::from_raw(0))),
+            live_pid,
+        ));
+        assert!(!child_reaped_from_wait_result(Ok(None), live_pid));
+        assert!(child_reaped_from_wait_result(
+            Err(std::io::Error::from_raw_os_error(libc::ECHILD)),
+            live_pid,
+        ));
+        assert!(
+            !child_reaped_from_wait_result(
+                Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                live_pid,
+            ),
+            "EINTR on a live pid must never be treated as reaped"
+        );
+        assert!(
+            !child_reaped_from_wait_result(
+                Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                live_pid,
+            ),
+            "arbitrary wait error on a live pid must never be treated as reaped"
+        );
+        // A PID that exited and was reaped returns ESRCH on kill(pid, 0).
+        let mut short_lived = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_pid = short_lived.id();
+        let _ = short_lived.wait().await;
+        assert!(
+            child_reaped_from_wait_result(
+                Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                dead_pid,
+            ),
+            "ESRCH confirms the process no longer exists"
+        );
+
+        // Direct coverage of `run_abandonment_supervisor_sync`: reaps launcher,
+        // confirms unit state BEFORE drainage, holds claim while activating, releases once drained.
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("unit-state");
+        let observed_activating = dir.path().join("observed-activating");
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=activating\n").unwrap();
+
+        let systemctl_state = write_exec_script(
+            dir.path(),
+            "systemctl-sync-direct",
+            &format!(
+                r#"#!/bin/sh
+if [ "$2" = "show" ]; then
+  state=$(cat "{}")
+  printf '%s\n' "$state"
+  case "$state" in
+    *ActiveState=activating*) touch "{}" ;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+                state_file.display(),
+                observed_activating.display()
+            ),
+        );
+        let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-sync-direct.service".to_string(),
+            systemctl_bin: systemctl_state.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-sync-direct"),
+        };
+
+        let mut lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            &transient.unit,
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        let (budget, poll_interval) = lease.take_budget_on_abandonment().unwrap();
+
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        let handle = std::thread::spawn(move || {
+            run_abandonment_supervisor_sync(child, pid, Some(transient), budget, poll_interval);
+        });
+
+        let mut saw_activating = false;
+        for _ in 0..100 {
+            if observed_activating.exists() {
+                saw_activating = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(saw_activating);
+        assert!(
+            pid_confirmed_gone(pid),
+            "sync abandonment supervisor must reap launcher before checking unit state"
+        );
+
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(matches!(
+            gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            ),
+            Err(AdmitError::Blocked(_))
+        ));
+
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=inactive\n").unwrap();
+        handle.join().expect("sync supervisor thread must finish");
+        assert!(gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "adbatch/trupe",
+            RequestedLane::Exclusive,
+            Some(host),
+            None,
+            &[],
+            None,
+        )
+        .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_sync_helpers_kill_and_reap_hung_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_pid_file = dir.path().join("hung-out.pid");
+        let status_pid_file = dir.path().join("hung-status.pid");
+
+        let hung_out = write_exec_script(
+            dir.path(),
+            "hung-out",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                out_pid_file.display()
+            ),
+        );
+        let hung_status = write_exec_script(
+            dir.path(),
+            "hung-status",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                status_pid_file.display()
+            ),
+        );
+
+        let started_out = Instant::now();
+        let res = run_bounded_output_sync(
+            hung_out.to_string_lossy().as_ref(),
+            &[],
+            Duration::from_millis(150),
+        );
+        assert!(res.is_err(), "hung output helper must time out");
+        assert!(
+            started_out.elapsed() < Duration::from_secs(3),
+            "bounded sync output must not block for full sleep duration"
+        );
+        if let Ok(raw) = std::fs::read_to_string(&out_pid_file) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                assert!(
+                    pid_confirmed_gone(Some(pid)),
+                    "timed-out sync output helper must be killed and reaped"
+                );
+            }
+        }
+
+        let started_status = Instant::now();
+        assert!(
+            !run_bounded_status_sync(
+                hung_status.to_string_lossy().as_ref(),
+                &[],
+                Duration::from_millis(150),
+            ),
+            "hung status helper must time out and return false"
+        );
+        assert!(
+            started_status.elapsed() < Duration::from_secs(3),
+            "bounded sync status must not block for full sleep duration"
+        );
+        if let Ok(raw) = std::fs::read_to_string(&status_pid_file) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                assert!(
+                    pid_confirmed_gone(Some(pid)),
+                    "timed-out sync status helper must be killed and reaped"
+                );
+            }
+        }
+
+        // Helper exits 0 immediately while a background descendant retains the stdout pipe.
+        let descendant_pid_file = dir.path().join("descendant.pid");
+        let inherited_stdout = write_exec_script(
+            dir.path(),
+            "inherited-stdout",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\necho 'LoadState=loaded'\nexit 0\n",
+                descendant_pid_file.display()
+            ),
+        );
+        let started_pipe = Instant::now();
+        let pipe_res = run_bounded_output_sync(
+            inherited_stdout.to_string_lossy().as_ref(),
+            &[],
+            Duration::from_millis(150),
+        );
+        assert!(
+            pipe_res.is_err(),
+            "inherited stdout pipe held past deadline must time out instead of blocking"
+        );
+        assert!(
+            started_pipe.elapsed() < Duration::from_secs(3),
+            "stdout collection must be bounded by the same deadline"
+        );
+        if let Ok(raw) = std::fs::read_to_string(&descendant_pid_file) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                let mut gone = false;
+                for _ in 0..40 {
+                    if pid_confirmed_gone(Some(pid)) {
+                        gone = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(
+                    gone,
+                    "descendant retaining stdout pipe must be killed via process group on timeout"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abandonment_after_launcher_reaped_transfers_only_drain_without_signaling_pid() {
+        use order_up_gate::slots::{
+            gate_budget, AdmitError, HostMemory, RequestedLane, StageContract,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("unit-state");
+        let observed_activating = dir.path().join("observed-activating");
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=activating\n").unwrap();
+
+        let systemctl_state = write_exec_script(
+            dir.path(),
+            "systemctl-reaped-drop",
+            &format!(
+                r#"#!/bin/sh
+if [ "$2" = "show" ]; then
+  state=$(cat "{}")
+  printf '%s\n' "$state"
+  case "$state" in
+    *ActiveState=activating*) touch "{}" ;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+                state_file.display(),
+                observed_activating.display()
+            ),
+        );
+        let sudo_noop = write_exec_script(dir.path(), "sudo-noop", "#!/bin/sh\nexit 0\n");
+
+        let host = HostMemory::fixed(24, 32, 28);
+        let req = sample_verifier_request("order-up", Some("tee8z/order-up"));
+        let cancel = CancellationToken::new();
+        let transient = TransientVerifierUnit {
+            unit: "lab-gate-verifier-reaped-abandon.service".to_string(),
+            systemctl_bin: systemctl_state.to_string_lossy().into_owned(),
+            sudo_bin: sudo_noop.to_string_lossy().into_owned(),
+            gate_cleanup_bin: RESOLVED_CLEANUP_BIN.to_string(),
+            cgroup_dir: dir.path().join("cgroup-reaped-abandon"),
+        };
+
+        let mut lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            &transient.unit,
+            Some(28),
+            &req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(host),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        lease.attach_drain_target(transient.clone());
+
+        // Spawn a launcher that stays alive until we explicitly clean it up, then
+        // mark it reaped (simulating post-wait abandonment before PID reuse).
+        let term_marker = dir.path().join("unexpected-sigterm");
+        let ready = dir.path().join("ready");
+        let sentinel_script = write_exec_script(
+            dir.path(),
+            "sentinel-pid",
+            &format!(
+                "#!/bin/sh\ntrap 'touch \"{}\"; exit 0' TERM\ntouch \"{}\"\nwhile true; do sleep 0.05; done\n",
+                term_marker.display(),
+                ready.display()
+            ),
+        );
+        let sentinel = Command::new(&sentinel_script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let sentinel_pid = sentinel.id().expect("sentinel pid");
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready.exists());
+
+        let mut supervised = SupervisedVerifier::new(sentinel, Some(transient), Some(lease));
+        // Transition to `Reaped` (as done immediately after `child.wait()` or
+        // `terminate_and_reap_launcher`) and drop while unit is still activating.
+        supervised.mark_launcher_reaped();
+        drop(supervised);
+
+        let mut saw_activating = false;
+        for _ in 0..100 {
+            if observed_activating.exists() {
+                saw_activating = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_activating,
+            "drain supervisor must still run when abandoned after launcher reaping"
+        );
+        assert!(
+            !term_marker.exists(),
+            "abandonment after launcher reaping must NEVER signal the saved PID"
+        );
+
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        assert!(matches!(
+            gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            ),
+            Err(AdmitError::Blocked(_))
+        ));
+
+        std::fs::write(&state_file, "LoadState=loaded\nActiveState=inactive\n").unwrap();
+        let mut admitted = false;
+        for _ in 0..60 {
+            if gate_budget(
+                home.path(),
+                &exclusive_stage,
+                "adbatch/trupe",
+                RequestedLane::Exclusive,
+                Some(host),
+                None,
+                &[],
+                None,
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(admitted, "claim must release once unit becomes inactive");
+
+        // Clean up and reap the sentinel process we deliberately left running.
+        crate::command::kill_process_group(Some(sentinel_pid));
+        // SAFETY: `sentinel_pid` is a direct child spawned above and not yet reaped.
+        let _ = unsafe { libc::waitpid(sentinel_pid as i32, std::ptr::null_mut(), 0) };
     }
 }

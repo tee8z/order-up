@@ -1608,6 +1608,7 @@ dependencies = [
  "hex",
  "libc",
  "order-up-core",
+ "order-up-gate",
  "percent-encoding",
  "proptest",
  "regex",
