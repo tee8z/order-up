@@ -205,7 +205,6 @@ export function VerifiedAutonomyPanel({
               key={`${row.line_cook_provider}:${row.line_cook_model}:${row.sous_chef_provider ?? "none"}:${row.sous_chef_model ?? "none"}`}
               style={{
                 flexDirection: "row",
-                flexWrap: "wrap",
                 justifyContent: "space-between",
                 alignItems: "center",
                 paddingVertical: 6,
@@ -213,7 +212,7 @@ export function VerifiedAutonomyPanel({
                 borderTopColor: c.surface2,
               }}
             >
-              <View style={{ flexShrink: 1, marginRight: 8 }}>
+              <View style={{ flex: 1, minWidth: 0, marginRight: 10 }}>
                 <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600" }}>
                   {row.line_cook_family} ({row.line_cook_model}) ×{" "}
                   {row.sous_chef_family
@@ -227,7 +226,7 @@ export function VerifiedAutonomyPanel({
                   {fmtUnitPct(row.metrics.unassisted_rate)}
                 </Text>
               </View>
-              <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700" }}>
+              <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700", flexShrink: 0 }}>
                 {fmtUnitPct(row.metrics.verified_autonomy_score)}
               </Text>
             </View>

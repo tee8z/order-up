@@ -1072,13 +1072,32 @@ test("expired cursor triggers a snapshot and duplicate-free convergence after a 
   }
 });
 
+test("builder board accepts payloads above 256 KiB up to MAX_RESPONSE_BYTES", async () => {
+  const srv = await listen((_req, res) => {
+    const payload = JSON.stringify({
+      ...cloudBoard(10, "large"),
+      pad: "x".repeat(320 * 1024),
+    });
+    assert.ok(Buffer.byteLength(payload) > 256 * 1024);
+    assert.ok(Buffer.byteLength(payload) < MAX_RESPONSE_BYTES);
+    res.end(payload);
+  });
+  try {
+    const summary = await readBuilderBoard({ ORDER_UP_BOARD_API: srv.url });
+    assert.equal(summary.reachable, true);
+    assert.equal(summary.remote?.total, 10);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("multibyte wire frame over the byte cap falls back to polling", { timeout: 6000 }, async () => {
   const abort = new AbortController();
   const pushed = [];
   let polls = 0;
   const srv = await listen((req, res) => {
     if (req.url === "/api/events") {
-      const frame = `event: board\ndata: ${JSON.stringify({ ...cloudBoard(5000, "bad"), extra: "猫".repeat(90000) })}\n\n`;
+      const frame = `event: board\ndata: ${JSON.stringify({ ...cloudBoard(5000, "bad"), extra: "猫".repeat(Math.floor(MAX_RESPONSE_BYTES / 2)) })}\n\n`;
       assert.ok(frame.length < MAX_RESPONSE_BYTES && Buffer.byteLength(frame) > MAX_RESPONSE_BYTES);
       res.writeHead(200, { "content-type": "text/event-stream" }).write(frame);
     } else {

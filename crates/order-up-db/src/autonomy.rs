@@ -508,54 +508,41 @@ pub async fn verified_autonomy_from_db_scoped(
     };
 
     let has_order_id = has_column(conn, "runs", "order_id").await?;
+    let has_task_spec = has_column(conn, "runs", "task_spec").await?;
     let join_provenance = has_table(conn, "run_provenance").await?;
-    let runs_sql = match (has_order_id, join_provenance) {
-        (true, true) => {
-            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, r.order_id,
-                    rp.repository AS prov_repository, rp.forge_authority AS prov_forge_authority
-             FROM runs r
-             LEFT JOIN run_provenance rp ON rp.run_id = r.id
-             WHERE r.updated >= ?
-               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
-               AND (? IS NULL OR r.target_id = ?)
-             ORDER BY r.updated DESC"
-        }
-        (false, true) => {
-            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, NULL AS order_id,
-                    rp.repository AS prov_repository, rp.forge_authority AS prov_forge_authority
-             FROM runs r
-             LEFT JOIN run_provenance rp ON rp.run_id = r.id
-             WHERE r.updated >= ?
-               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
-               AND (? IS NULL OR r.target_id = ?)
-             ORDER BY r.updated DESC"
-        }
-        (true, false) => {
-            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, r.order_id,
-                    NULL AS prov_repository, NULL AS prov_forge_authority
-             FROM runs r
-             WHERE r.updated >= ?
-               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
-               AND (? IS NULL OR r.target_id = ?)
-             ORDER BY r.updated DESC"
-        }
-        (false, false) => {
-            "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, NULL AS order_id,
-                    NULL AS prov_repository, NULL AS prov_forge_authority
-             FROM runs r
-             WHERE r.updated >= ?
-               AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')
-               AND (? IS NULL OR r.target_id = ?)
-             ORDER BY r.updated DESC"
-        }
-    };
-    let run_rows = sqlx::query(runs_sql)
-        .bind(&cutoff)
-        .bind(target_filter_clean.as_deref())
-        .bind(target_filter_clean.as_deref())
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT r.id, r.target_id, r.stage, r.attempt, r.pr_url, ",
+    );
+    if has_order_id {
+        qb.push("r.order_id, ");
+    } else {
+        qb.push("NULL AS order_id, ");
+    }
+    if join_provenance {
+        qb.push(
+            "rp.repository AS prov_repository, rp.forge_authority AS prov_forge_authority \
+             FROM runs r \
+             LEFT JOIN run_provenance rp ON rp.run_id = r.id ",
+        );
+    } else {
+        qb.push("NULL AS prov_repository, NULL AS prov_forge_authority FROM runs r ");
+    }
+    qb.push("WHERE r.updated >= ");
+    qb.push_bind(&cutoff);
+    qb.push(" AND r.stage IN ('merged', 'done', 'closed', 'failed', 'interrupted', 'cancelled')");
+    if let Some(target) = target_filter_clean.as_deref() {
+        qb.push(" AND r.target_id = ");
+        qb.push_bind(target);
+    }
+    // Read-only `pr-review` runs never author or merge code (they finish in `stage = 'done'`
+    // with no Line Cook), so exclude them from Verified Autonomy just like `interruptions.sql`.
+    if has_task_spec {
+        qb.push(
+            " AND coalesce(CASE WHEN json_valid(r.task_spec) THEN json_extract(r.task_spec, '$.inputs.kind') END, '') <> 'pr-review'",
+        );
+    }
+    qb.push(" ORDER BY r.updated DESC");
+    let run_rows = qb.build().fetch_all(&mut *conn).await.map_err(db_err)?;
 
     let mut runs_by_id: BTreeMap<String, RunAccum> = BTreeMap::new();
     let mut order_to_runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1547,6 +1534,64 @@ mod tests {
         assert_eq!(report.overall.assisted_verified_runs, 2);
         assert_eq!(report.overall.unassisted_rate, Some(0.0));
         assert_eq!(report.overall.verified_autonomy_score, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn excludes_read_only_pr_review_runs_from_autonomy_totals() {
+        let mut conn = setup_db().await;
+        let now = OffsetDateTime::from_unix_timestamp(1_797_500_000).unwrap();
+        let stamp = format_utc_seconds(now - time::Duration::hours(1));
+        let repos = BTreeMap::from([("order-up".to_owned(), "tee8z/order-up".to_owned())]);
+
+        let review_spec = r#"{"inputs":{"kind":"pr-review","pr_number":303,"pr_url":"https://github.com/tee8z/order-up/pull/303"}}"#;
+        sqlx::query(
+            "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage, attempt, created, updated, target_id, pr_url, task_spec)
+             VALUES ('r_code', 1, 'OU-1', 'Feature', '', 'fp-code', 'merged', 1, ?, ?, 'order-up', 'https://github.com/tee8z/order-up/pull/10', NULL),
+                    ('r_rev_done', 0, 'PA-1', 'Review PR #303', '', 'fp-r1', 'done', 1, ?, ?, 'order-up', 'https://github.com/tee8z/order-up/pull/303', ?),
+                    ('r_rev_cancel', 0, 'PA-2', 'Review PR #303', '', 'fp-r2', 'cancelled', 1, ?, ?, 'order-up', 'https://github.com/tee8z/order-up/pull/303', ?)",
+        )
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(review_spec)
+        .bind(&stamp)
+        .bind(&stamp)
+        .bind(review_spec)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO coding_sessions (run_id, attempt, session, base, bundle, provider, model, preferences, deadline, coder_family)
+             VALUES ('r_code', 1, 's1', 'abc', '', 'kitchen-antigravity', 'gemini-4-neon-high', '{}', 0, 'google')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO rounds (run_id, attempt, round, kind, outcome, reviewer_provider, detail)
+             VALUES ('r_code', 1, 1, 'full', 'pass', NULL, NULL),
+                    ('r_code', 1, 1, 'review', 'pass', 'kitchen-codex', '{\"reviewer\":{\"provider\":\"kitchen-codex\",\"model\":\"gpt-6.3-astra\"}}'),
+                    ('r_rev_done', 1, 1, 'review', 'pass', 'kitchen-codex', '{\"reviewer\":{\"provider\":\"kitchen-codex\",\"model\":\"gpt-6.3-astra\"}}')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let report = verified_autonomy_from_db(&mut conn, &repos, 30, None, now)
+            .await
+            .expect("compute autonomy report");
+
+        assert_eq!(report.overall.terminal_runs, 1);
+        assert_eq!(report.overall.verified_merged_runs, 1);
+        assert_eq!(report.overall.unverified_merged_runs, 0);
+        assert_eq!(report.overall.cancelled_runs, 0);
+        assert_eq!(report.overall.verified_autonomy_score, Some(1.0));
+        assert_eq!(report.by_pairing.len(), 1);
+        assert_eq!(
+            report.by_pairing[0].line_cook_provider,
+            "kitchen-antigravity"
+        );
     }
 
     #[test]

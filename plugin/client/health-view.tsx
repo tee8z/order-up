@@ -98,7 +98,17 @@ function SwimlaneGantt({
 
   return (
     <View style={{ marginTop: 10 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          justifyContent: "space-between",
+          alignItems: "center",
+          columnGap: 10,
+          rowGap: 2,
+          marginBottom: 6,
+        }}
+      >
         <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.6 }}>
           LAST {timelineHours}H BUILDER SWIMLANE
         </Text>
@@ -997,10 +1007,20 @@ export function HealthView({
             marginBottom: 14,
           }}
         >
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              alignItems: "center",
+              columnGap: 8,
+              rowGap: 2,
+              marginBottom: 6,
+            }}
+          >
             <Text
               accessibilityRole="header"
-              style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8 }}
+              style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.8, flexShrink: 1 }}
             >
               03 · <Text style={{ color: brassText }}>HARNESS</Text> · MODELS & PROVIDERS
             </Text>
@@ -1011,7 +1031,7 @@ export function HealthView({
                 style={({ pressed }) => ({
                   minHeight: 44,
                   justifyContent: "center",
-                  paddingHorizontal: 8,
+                  paddingHorizontal: 4,
                   opacity: pressed ? 0.72 : 1,
                 })}
               >
