@@ -519,7 +519,7 @@ struct MockPaseo {
     review_agent_ids: Mutex<BTreeMap<Uuid, (Uuid, Uuid)>>,
     review_role_agent_ids: Mutex<BTreeMap<String, Uuid>>,
     coder_status_override: Mutex<Option<String>>,
-    coder_failure: Mutex<Option<order_up_adapters::buzz::CoderFailureCategory>>,
+    cancel_on_agent_logs: Mutex<Option<(Arc<OrderUpWriteDb>, String)>>,
     stopped_agents: Mutex<Vec<Uuid>>,
     review_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     coder_launch_hook: Mutex<Option<CoderLaunchHook>>,
@@ -619,7 +619,7 @@ git diff --cached --binary HEAD
             review_agent_ids: Mutex::new(BTreeMap::new()),
             review_role_agent_ids: Mutex::new(BTreeMap::new()),
             coder_status_override: Mutex::new(None),
-            coder_failure: Mutex::new(None),
+            cancel_on_agent_logs: Mutex::new(None),
             stopped_agents: Mutex::new(Vec::new()),
             review_gate: Mutex::new(None),
             coder_launch_hook: Mutex::new(None),
@@ -645,6 +645,17 @@ git diff --cached --binary HEAD
             .lock()
             .unwrap()
             .insert(role.to_owned(), verdict);
+    }
+}
+
+impl MockPaseo {
+    /// Classify the scripted transcript with the adapter's own result parser.
+    fn logged_failure(&self) -> Option<order_up_adapters::buzz::CoderFailureCategory> {
+        let items = self.agent_log_items.lock().unwrap();
+        match order_up_adapters::paseo::parse_remote_coder_from_logs(&items) {
+            order_up_adapters::buzz::CoderThreadState::Error(category) => Some(category),
+            _ => None,
+        }
     }
 }
 
@@ -773,6 +784,7 @@ impl Paseo for MockPaseo {
                 status,
                 recovered_verdict: None,
                 remote_candidate,
+                failure: self.logged_failure(),
             }))
     }
 
@@ -785,6 +797,10 @@ impl Paseo for MockPaseo {
     }
 
     async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
+        let cancel = self.cancel_on_agent_logs.lock().unwrap().take();
+        if let Some((db, run_id)) = cancel {
+            db.request_cancel(run_id).await.unwrap();
+        }
         let items = self.agent_log_items.lock().unwrap().clone();
         Ok(AgentLogs {
             agent_id: Some(agent_id.to_string()),
@@ -798,13 +814,6 @@ impl Paseo for MockPaseo {
         }
         self.replies.lock().unwrap().push((id, prompt.to_owned()));
         Ok(())
-    }
-
-    async fn coder_failure_category(
-        &self,
-        _id: Uuid,
-    ) -> AdapterResult<Option<order_up_adapters::buzz::CoderFailureCategory>> {
-        Ok(*self.coder_failure.lock().unwrap())
     }
 
     async fn request_coder_result(&self, id: Uuid) -> AdapterResult<bool> {
@@ -31541,6 +31550,7 @@ models = ["claude-opus-4-6"]
                 "within_task_scope": true
             })),
             remote_candidate: None,
+            failure: None,
         });
         *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(|_req| {
             Box::pin(async {

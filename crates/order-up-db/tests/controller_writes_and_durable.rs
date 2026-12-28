@@ -1233,6 +1233,7 @@ async fn work_lessons_atomic_merge_stamping_on_terminal_pr_settlement() {
                 attempt: 1,
                 expected_stage: "pr_open".to_owned(),
                 expected_pr_url: Some(closed_url.clone()),
+                merged_head: None,
                 terminal_stage: "closed".to_owned(),
                 pr_url: closed_url,
                 opened_at: "2026-12-12T20:00:00+00:00".to_owned(),
@@ -1269,6 +1270,7 @@ async fn work_lessons_atomic_merge_stamping_on_terminal_pr_settlement() {
     db.update_run_fields(UpdateRunFieldsRequest {
         run_id: merged_run.run_id.clone(),
         pr_url: Some(merged_url.clone()),
+        head: Some("a".repeat(40)),
         ..Default::default()
     })
     .await
@@ -1280,6 +1282,7 @@ async fn work_lessons_atomic_merge_stamping_on_terminal_pr_settlement() {
                 attempt: 1,
                 expected_stage: "pr_open".to_owned(),
                 expected_pr_url: Some(merged_url.clone()),
+                merged_head: Some("a".repeat(40)),
                 terminal_stage: "merged".to_owned(),
                 pr_url: merged_url,
                 opened_at: "2026-12-12T20:00:00+00:00".to_owned(),
@@ -1312,8 +1315,16 @@ async fn work_lessons_atomic_merge_stamping_on_terminal_pr_settlement() {
         })
         .await
         .unwrap();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: existing_run.run_id.clone(),
+        head: Some("c".repeat(40)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     db.settle_existing_terminal_pr(
         "https://github.com/example/order-up/pull/903".to_owned(),
+        "c".repeat(40),
         RecordRunEventRequest {
             run_id: existing_run.run_id,
             stage: "merged".to_owned(),

@@ -327,6 +327,7 @@ async fn replacement_waits_for_merge_and_preserves_unrelated_attention() {
                 attempt: current.attempt,
                 expected_stage: current.stage,
                 expected_pr_url: Some(url.clone()),
+                merged_head: None,
                 terminal_stage: "merged".into(),
                 pr_url: url,
                 opened_at: current.created,

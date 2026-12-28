@@ -52,11 +52,11 @@ pub use coder_friction::{
     RecordCoderFrictionRequest,
 };
 pub use controller_store::{
-    verifier_identity, AbandonPublicationRequest, AbandonedPublicationRow,
-    BrowserReviewCheckRequest, BrowserReviewReplyRequest, ClaimPublicationRequest,
-    CodingSessionRow, CompleteLandConflictRecoveryRequest, CompletePublicationRequest,
-    ControllerStore, EnqueueLandOutcome, EnqueueLandRequest, EnqueueOutboxRequest,
-    InsertRunOutcome, InsertRunRequest, LandQueueHeadGuardOutcome,
+    verified_landing_head_key, verifier_identity, AbandonPublicationRequest,
+    AbandonedPublicationRow, BrowserReviewCheckRequest, BrowserReviewReplyRequest,
+    ClaimPublicationRequest, CodingSessionRow, CompleteLandConflictRecoveryRequest,
+    CompletePublicationRequest, ControllerStore, EnqueueLandOutcome, EnqueueLandRequest,
+    EnqueueOutboxRequest, InsertRunOutcome, InsertRunRequest, LandQueueHeadGuardOutcome,
     MarkChangeIdentityReviewedRequest, MarkOutboxSentRequest, OfferTickOutcome, OutboxRow,
     PendingCoderCleanupRow, PhaseActivityRequest, PrEvidenceRecords, PrEvidenceRoundRow,
     PrFlakeCheckRequest, PrFlakeProposalRow, PublicationClaimRow, QueueLandConflictOutcome,

@@ -1187,6 +1187,22 @@ pub(super) enum SkillAdmissionOutcome {
     Refuse(String),
 }
 
+/// Remember the verified head before merging it, so that settlement can tell
+/// Order Up's own rebase from a replaced head. A failed write only delays
+/// lesson consolidation; it never affects the merge.
+async fn record_verified_landing_head(deps: &LandQueueDeps, entry: &LandQueueEntry, head: &str) {
+    let Some(run_id) = entry.run_id.as_deref() else {
+        return;
+    };
+    if let Err(error) = deps
+        .db
+        .set_setting(order_up_db::verified_landing_head_key(run_id), json!(head))
+        .await
+    {
+        tracing::warn!(entry_id = entry.id, %error, "could not record the verified landing head");
+    }
+}
+
 async fn load_pending_push_head(deps: &LandQueueDeps, entry_id: i64) -> Option<String> {
     deps.db
         .setting_value(&pending_push_setting_key(entry_id))
@@ -2417,6 +2433,7 @@ async fn land_on_forge(
         ))
     };
     let commit_body = commit_body_owned.as_deref();
+    record_verified_landing_head(deps, entry, expected_head).await;
     match verified_candidate
         .execute_merge(|auth| async move {
             deps.github

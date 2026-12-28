@@ -52,6 +52,11 @@ pub const ACTIVE_STAGES: &[&str] = &[
     "pr_open",
 ];
 
+/// Setting that holds the last head the Land Queue verified before merging.
+pub fn verified_landing_head_key(run_id: &str) -> String {
+    format!("verified_landing_head:{run_id}")
+}
+
 /// Terminal run stages.
 pub const TERMINAL_STAGES: &[&str] = &[
     "done",
@@ -578,6 +583,9 @@ pub struct RecordTerminalPrRequest {
     pub attempt: i64,
     pub expected_stage: String,
     pub expected_pr_url: Option<String>,
+    /// Head that GitHub reported for a merged PR.
+    #[serde(default)]
+    pub merged_head: Option<String>,
     pub terminal_stage: String,
     pub pr_url: String,
     pub opened_at: String,
@@ -2669,7 +2677,16 @@ impl ControllerStore {
             now,
         )
         .await?;
-        if req.terminal_stage == "merged" {
+        if req.terminal_stage == "merged"
+            && self
+                .verified_delivery(
+                    conn,
+                    &req.run_id,
+                    &req.expected_stage,
+                    req.merged_head.as_deref(),
+                )
+                .await?
+        {
             self.mark_run_consolidated_lessons_on_merge(
                 conn,
                 &req.run_id,
@@ -2694,6 +2711,91 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         Ok(())
+    }
+
+    pub async fn run_stage(&self, conn: &mut SqliteConnection, run_id: &str) -> Result<String> {
+        sqlx::query_scalar("SELECT stage FROM runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)
+    }
+
+    /// Whether a merged head is one that Order Up verified: the candidate of a
+    /// run at or past publication, or a head the Land Queue verified and merged.
+    pub async fn verified_delivery(
+        &self,
+        conn: &mut SqliteConnection,
+        run_id: &str,
+        stage: &str,
+        merged_head: Option<&str>,
+    ) -> Result<bool> {
+        let Some(merged_head) = merged_head.filter(|head| !head.is_empty()) else {
+            return Ok(false);
+        };
+        let candidate: Option<String> = sqlx::query_scalar("SELECT head FROM runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?
+            .flatten();
+        let published = matches!(
+            stage,
+            "ready"
+                | "publish_queued"
+                | "publishing"
+                | "publication_retry"
+                | "publication_attention"
+                | "pr_open"
+        );
+        if published && candidate.as_deref() == Some(merged_head) {
+            return Ok(true);
+        }
+        let landed: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+            .bind(verified_landing_head_key(run_id))
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        Ok(landed
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+            .is_some_and(|head| head == merged_head))
+    }
+
+    /// Stop a coding attempt for the owner, finishing its worker session in the
+    /// same transaction. Returns `false`, writing nothing, when the run was
+    /// cancelled or has moved past this attempt's coding stage.
+    pub async fn stop_coding_for_owner(
+        &self,
+        conn: &mut SqliteConnection,
+        attempt: i64,
+        agent_id: &str,
+        event: &RecordRunEventRequest,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let active: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM runs WHERE id = ? AND attempt = ? AND stage = 'coding' AND cancel = 0",
+        )
+        .bind(&event.run_id)
+        .bind(attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if active.is_none() {
+            return Ok(false);
+        }
+        crate::paseo_threads::update_worker_session_by_agent(
+            conn,
+            &event.run_id,
+            attempt,
+            "implement",
+            agent_id,
+            "failed",
+            event.notice.as_deref(),
+            now,
+        )
+        .await?;
+        self.record_run_event(conn, event, now).await?;
+        Ok(true)
     }
 
     pub async fn record_late_abandoned_pr(
