@@ -135,6 +135,24 @@ impl Session {
         .await?
     }
 
+    /// Prepares a synthetic read-only session checkout directly inside the cook
+    /// work root (used by local reviewer evals when `order-up-cook` is active).
+    pub fn prepare_synthetic_sync<F>(&self, populate: F) -> Result<Checkout>
+    where
+        F: FnOnce(&Path) -> Result<()>,
+    {
+        ensure!(
+            self.role != Role::Implement,
+            "Synthetic cook checkouts are read-only review sessions"
+        );
+        let setgid = self.parents(true)?;
+        DirBuilder::new().mode(0o700).create(&self.path)?;
+        let checkout = Checkout(Some(self.clone()));
+        populate(&self.path)?;
+        publish(&self.path, false, setgid)?;
+        Ok(checkout)
+    }
+
     // The sticky, setgid root protects owned entries. Check each parent before
     // descending, including on restart, and never follow a pre-created link.
     fn parents(&self, create: bool) -> Result<u32> {

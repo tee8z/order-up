@@ -359,8 +359,57 @@ impl Summary {
     }
 }
 
+struct CookCheckout {
+    checkout: Option<crate::cook::Checkout>,
+    root: PathBuf,
+    path: PathBuf,
+}
+
+impl CookCheckout {
+    fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+}
+
+impl Drop for CookCheckout {
+    fn drop(&mut self) {
+        // Drop the inner cook checkout first so `<run>/1/review/<session>` is removed,
+        // then best-effort prune the disposable per-trial `<run>/1/review` parent shells.
+        drop(self.checkout.take());
+        let mut parent = self.path.parent();
+        for _ in 0..3 {
+            let Some(dir) = parent else { break };
+            if dir == self.root {
+                break;
+            }
+            match std::fs::remove_dir(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => break,
+            }
+            parent = dir.parent();
+        }
+    }
+}
+
+enum CheckoutStorage {
+    Temp(tempfile::TempDir),
+    Cook(CookCheckout),
+}
+
+impl CheckoutStorage {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temp(dir) => dir.path(),
+            Self::Cook(cook) => cook.path(),
+        }
+    }
+}
+
 struct Checkout {
-    dir: tempfile::TempDir,
+    storage: CheckoutStorage,
+    run_id: Uuid,
+    session_id: Uuid,
     canonical_dir: PathBuf,
     base: String,
     head: String,
@@ -368,7 +417,62 @@ struct Checkout {
 }
 
 impl Checkout {
+    #[cfg(test)]
     fn new(case: &Case) -> Result<Self> {
+        Self::new_for_trial(case, None, false)
+    }
+
+    fn new_for_trial(
+        case: &Case,
+        cook_launcher: Option<order_up_adapters::paseo::CookLauncher>,
+        inline_fixture: bool,
+    ) -> Result<Self> {
+        let run_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let schema_bytes = serde_json::to_vec(&ordered_review_schema(&verdict_schema(&[])))?;
+
+        if let (Some(launcher), false) = (cook_launcher, inline_fixture) {
+            let root = launcher.root.clone();
+            let session = crate::cook::Session::new(
+                launcher,
+                run_id,
+                1,
+                crate::cook::Role::Review,
+                session_id,
+            )?;
+            // Install the eval cleanup guard before fallible preparation so any setup,
+            // schema-write, or publication error still prunes `<run>/1/review`.
+            let mut cook_checkout = CookCheckout {
+                checkout: None,
+                root,
+                path: session.path.clone(),
+            };
+            let mut prepared: Option<(PathBuf, String, String, PathBuf)> = None;
+            let checkout = session.prepare_synthetic_sync(|dir| {
+                let canonical_dir = std::fs::canonicalize(dir)
+                    .context("Canonicalizing reviewer eval cook checkout")?;
+                let (base, head) = case
+                    .prepare(&canonical_dir)
+                    .with_context(|| format!("Preparing case {}", case.id))?;
+                let schema_path = canonical_dir.join(".git/order-up-review-schema.json");
+                std::fs::write(&schema_path, &schema_bytes)?;
+                prepared = Some((canonical_dir, base, head, schema_path));
+                Ok(())
+            })?;
+            cook_checkout.checkout = Some(checkout);
+            let (canonical_dir, base, head, schema_path) =
+                prepared.expect("synthetic checkout populated");
+            return Ok(Self {
+                storage: CheckoutStorage::Cook(cook_checkout),
+                run_id,
+                session_id,
+                canonical_dir,
+                base,
+                head,
+                schema_path,
+            });
+        }
+
         let dir = tempfile::tempdir().context("Creating a reviewer eval checkout")?;
         let canonical_dir =
             std::fs::canonicalize(dir.path()).context("Canonicalizing reviewer eval checkout")?;
@@ -376,12 +480,11 @@ impl Checkout {
             .prepare(&canonical_dir)
             .with_context(|| format!("Preparing case {}", case.id))?;
         let schema_path = canonical_dir.join(".git/order-up-review-schema.json");
-        std::fs::write(
-            &schema_path,
-            serde_json::to_vec(&ordered_review_schema(&verdict_schema(&[])))?,
-        )?;
+        std::fs::write(&schema_path, &schema_bytes)?;
         Ok(Self {
-            dir,
+            storage: CheckoutStorage::Temp(dir),
+            run_id,
+            session_id,
             canonical_dir,
             base,
             head,
@@ -390,13 +493,13 @@ impl Checkout {
     }
 
     fn verify_identity(&self) -> Result<()> {
-        let meta = std::fs::symlink_metadata(self.dir.path())
+        let meta = std::fs::symlink_metadata(self.storage.path())
             .context("Inspecting reviewer eval checkout before cleanup")?;
         ensure!(
             meta.file_type().is_dir(),
             "Reviewer eval checkout is no longer a regular directory"
         );
-        let current = std::fs::canonicalize(self.dir.path())
+        let current = std::fs::canonicalize(self.storage.path())
             .context("Canonicalizing reviewer eval checkout before cleanup")?;
         ensure!(
             current == self.canonical_dir,
@@ -430,8 +533,8 @@ async fn run_trial(
         prompt.push_str(instructions);
     }
     let request = LaunchReviewRequest {
-        run_id: Uuid::new_v4(),
-        session: Uuid::new_v4(),
+        run_id: checkout.run_id,
+        session: checkout.session_id,
         role: "review-eval".to_owned(),
         head: checkout.head.clone(),
         provider: reviewer.provider.clone(),
@@ -912,8 +1015,19 @@ async fn execute_suite_inner(
                             }
                             let spec = unit.input;
                             let case_for_checkout = Arc::clone(&spec.case);
+                            let cook_launcher = spec
+                                .reviewer
+                                .provider
+                                .starts_with(crate::config::ISOLATED_PREFIX)
+                                .then(|| paseo.cook_launcher())
+                                .flatten();
+                            let inline_fixture = spec.reviewer.inline_fixture;
                             let checkout = match tokio::task::spawn_blocking(move || {
-                                Checkout::new(&case_for_checkout)
+                                Checkout::new_for_trial(
+                                    &case_for_checkout,
+                                    cook_launcher,
+                                    inline_fixture,
+                                )
                             })
                             .await
                             {
@@ -1349,7 +1463,7 @@ mod tests {
             assert_ne!(first.base, first.head);
             assert_eq!(
                 git(
-                    first.dir.path(),
+                    first.storage.path(),
                     &["diff", "--name-only", &first.base, &first.head]
                 )
                 .unwrap(),
@@ -1474,6 +1588,7 @@ mod tests {
         archived_agents: Arc<std::sync::Mutex<Vec<Uuid>>>,
         archived_workspaces: Arc<std::sync::Mutex<Vec<String>>>,
         deleted_projects: Arc<std::sync::Mutex<Vec<String>>>,
+        cook_launcher: Option<order_up_adapters::paseo::CookLauncher>,
     }
 
     impl MockEvalPaseo {
@@ -1497,12 +1612,16 @@ mod tests {
                 archived_agents: Arc::new(std::sync::Mutex::new(Vec::new())),
                 archived_workspaces: Arc::new(std::sync::Mutex::new(Vec::new())),
                 deleted_projects: Arc::new(std::sync::Mutex::new(Vec::new())),
+                cook_launcher: None,
             }
         }
     }
 
     #[async_trait::async_trait]
     impl Paseo for MockEvalPaseo {
+        fn cook_launcher(&self) -> Option<order_up_adapters::paseo::CookLauncher> {
+            self.cook_launcher.clone()
+        }
         async fn providers(&self) -> order_up_adapters::AdapterResult<Vec<ProviderInfo>> {
             Ok(serde_json::from_value(json!([
                 {
@@ -1514,6 +1633,20 @@ mod tests {
                 },
                 {
                     "provider": "claude",
+                    "status": "available",
+                    "enabled": "Enabled",
+                    "defaultMode": "plan",
+                    "modes": "Build, Plan"
+                },
+                {
+                    "provider": "kitchen-codex",
+                    "status": "available",
+                    "enabled": "Enabled",
+                    "defaultMode": "auto-review",
+                    "modes": "Default Permissions, Auto-review, Full Access"
+                },
+                {
+                    "provider": "kitchen-claude",
                     "status": "available",
                     "enabled": "Enabled",
                     "defaultMode": "plan",
@@ -2083,5 +2216,162 @@ mod tests {
         assert_eq!(paseo.archived_agents.lock().unwrap().len(), 2);
         assert_eq!(paseo.archived_workspaces.lock().unwrap().len(), 2);
         assert_eq!(paseo.deleted_projects.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn review_eval_prepares_cook_session_checkout_when_cook_launcher_present() {
+        let cook_root = tempfile::tempdir().unwrap();
+        let canonical_root = std::fs::canonicalize(cook_root.path()).unwrap();
+        let mut mock = MockEvalPaseo::new(None);
+        mock.cook_launcher = Some(order_up_adapters::paseo::CookLauncher {
+            root: canonical_root.clone(),
+            collector: canonical_root.join("collector"),
+        });
+        let paseo = Arc::new(mock);
+
+        let params = ReviewEvalParams {
+            baseline_provider: "kitchen-codex".into(),
+            baseline_model: "base-model".into(),
+            challenger_provider: "kitchen-claude".into(),
+            challenger_model: "challenger-model".into(),
+            repeats: 1,
+            case_id: Some("premature-acknowledgment".into()),
+            challenger_instructions: None,
+        };
+        let cancel = CancellationToken::new();
+        let exec = execute_suite_inner(
+            paseo.clone(),
+            &params,
+            Some("eval-cook-checkout".into()),
+            "test",
+            &cancel,
+            Suite::Standard,
+            None,
+            EVAL_TEARDOWN_GRACE,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(exec.record.status, EvalRunStatus::Completed);
+        assert_eq!(exec.record.error_trials, 0);
+        let cwds = paseo.cwds.lock().unwrap().clone();
+        assert_eq!(cwds.len(), 2);
+        for cwd in &cwds {
+            let rel = cwd
+                .strip_prefix(&canonical_root)
+                .expect("eval cwd must be inside cook launcher root");
+            let parts: Vec<_> = rel
+                .components()
+                .map(|c| c.as_os_str().to_str().unwrap())
+                .collect();
+            assert_eq!(parts.len(), 4, "expected <run>/1/review/<session>: {rel:?}");
+            assert!(Uuid::parse_str(parts[0]).is_ok());
+            assert_eq!(parts[1], "1");
+            assert_eq!(parts[2], "review");
+            assert!(Uuid::parse_str(parts[3]).is_ok());
+            assert!(!cwd.exists(), "cook checkout should be cleaned up on drop");
+        }
+        assert_eq!(
+            std::fs::read_dir(&canonical_root).unwrap().count(),
+            0,
+            "empty cook run parent directories should be pruned"
+        );
+    }
+
+    #[test]
+    fn review_eval_cook_checkout_failure_prunes_disposable_parent_directories() {
+        let cook_root = tempfile::tempdir().unwrap();
+        let canonical_root = std::fs::canonicalize(cook_root.path()).unwrap();
+        let launcher = order_up_adapters::paseo::CookLauncher {
+            root: canonical_root.clone(),
+            collector: canonical_root.join("collector"),
+        };
+        let invalid_case = Case {
+            id: "broken-path".into(),
+            task: "Fail during fixture setup".into(),
+            path: PathBuf::from("../escape.rs"),
+            before: "fn a() {}\n".into(),
+            after: "fn a() { let _ = 1; }\n".into(),
+            expected: None,
+        };
+        let err = Checkout::new_for_trial(&invalid_case, Some(launcher), false)
+            .err()
+            .expect("invalid case path must fail setup");
+        assert!(
+            err.to_string().contains("Preparing case broken-path"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&canonical_root).unwrap().count(),
+            0,
+            "failed cook checkout setup must leave cook root empty"
+        );
+
+        // Partial parent chain (e.g. `<run>/1` created before failing prior to `review/`):
+        // drop must continue past NotFound and prune existing empty ancestors.
+        let run_dir = canonical_root.join(Uuid::new_v4().to_string());
+        let attempt_dir = run_dir.join("1");
+        std::fs::create_dir_all(&attempt_dir).unwrap();
+        let partial_path = attempt_dir.join("review").join(Uuid::new_v4().to_string());
+        let guard = CookCheckout {
+            checkout: None,
+            root: canonical_root.clone(),
+            path: partial_path,
+        };
+        drop(guard);
+        assert_eq!(
+            std::fs::read_dir(&canonical_root).unwrap().count(),
+            0,
+            "partial parent chain must be pruned when review directory was not created"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_eval_uses_temp_checkout_for_ordinary_provider_when_cook_root_unavailable() {
+        let missing_parent = tempfile::tempdir().unwrap();
+        let unavailable_root = missing_parent.path().join("missing-cook-root");
+        let mut mock = MockEvalPaseo::new(None);
+        mock.cook_launcher = Some(order_up_adapters::paseo::CookLauncher {
+            root: unavailable_root.clone(),
+            collector: unavailable_root.join("collector"),
+        });
+        let paseo = Arc::new(mock);
+
+        let params = ReviewEvalParams {
+            baseline_provider: "codex".into(),
+            baseline_model: "base-model".into(),
+            challenger_provider: "claude".into(),
+            challenger_model: "challenger-model".into(),
+            repeats: 1,
+            case_id: Some("premature-acknowledgment".into()),
+            challenger_instructions: None,
+        };
+        let cancel = CancellationToken::new();
+        let exec = execute_suite_inner(
+            paseo.clone(),
+            &params,
+            Some("eval-ordinary-provider".into()),
+            "test",
+            &cancel,
+            Suite::Standard,
+            None,
+            EVAL_TEARDOWN_GRACE,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(exec.record.status, EvalRunStatus::Completed);
+        assert_eq!(exec.record.error_trials, 0);
+        let cwds = paseo.cwds.lock().unwrap().clone();
+        assert_eq!(cwds.len(), 2);
+        for cwd in &cwds {
+            assert!(
+                !cwd.starts_with(&unavailable_root),
+                "ordinary providers must use temporary checkouts, not cook root: {cwd:?}"
+            );
+        }
+        assert!(!unavailable_root.exists());
     }
 }
