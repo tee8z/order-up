@@ -1590,6 +1590,14 @@ impl ControllerStore {
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
 
+        // Includes live question replies and retained PR verification. Direct
+        // retry SQL uses the same guard before incrementing the attempt.
+        if TERMINAL_STAGES.contains(&run.stage.as_str())
+            && ACTIVE_STAGES.contains(&req.stage.as_str())
+        {
+            crate::dream_batches::check_retry(conn, &run).await?;
+        }
+
         // A retry can reproduce the rejected commit. Preserve the owner's retry
         // path instead of advertising a candidate that can never be published.
         let rejection;
@@ -1662,17 +1670,15 @@ impl ControllerStore {
             // Retry increments attempt. A new stop on the same attempt supersedes
             // its old cause, even if it is now an owner question.
             let key = format!("dream_stop:{}:{}", run.id, run.attempt);
-            if req.stage == "needs_you" {
-                if let Some(stop) = crate::dream_batches::Stop::from_notice(req.notice.as_deref()) {
-                    self.set_setting(conn, &key, &serde_json::json!(stop))
-                        .await?;
+            if matches!(req.stage.as_str(), "needs_you" | "interrupted") {
+                use crate::dream_batches::Stop;
+                let stop = if req.stage == "interrupted" {
+                    Stop::Interrupted
                 } else {
-                    sqlx::query("DELETE FROM settings WHERE key=?")
-                        .bind(key)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(db_err)?;
-                }
+                    Stop::from_notice(req.notice.as_deref()).unwrap_or(Stop::Owner)
+                };
+                self.set_setting(conn, &key, &serde_json::json!(stop))
+                    .await?;
             } else if req.stage == "cancelled" {
                 sqlx::query("DELETE FROM settings WHERE key=?")
                     .bind(key)
@@ -2410,7 +2416,7 @@ impl ControllerStore {
                 "Run changed. Refresh before resuming.".into(),
             ));
         }
-        crate::dream_batches::check_retry(conn, expected).await?;
+
         // A failed review response is recoverable. Never clear an owner's
         // decision, a cancellation, a failed check or an actual review verdict.
         if !expected.retained_review_interruption()

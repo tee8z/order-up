@@ -1353,6 +1353,10 @@ pub async fn answer_run_question(
         )));
     }
 
+    // An upgraded home may already have competing work. Refuse before
+    // committing the answer that authorizes delivery to a live worker.
+    crate::dream_batches::check_retry(conn, &run).await?;
+
     // Clearing a tracker wait is a remote call. Recheck the binding inside
     // the answer write so a replacement cannot revive the previous worker.
     if let Some(issue_id) = req.decision_issue_id {

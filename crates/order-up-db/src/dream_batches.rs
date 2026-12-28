@@ -94,6 +94,11 @@ enum Draft {
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Stop {
+    #[serde(rename = "owner_stop")]
+    Owner,
+    Interrupted,
+    ReplyUnreadable,
+    WorkerLookupFailed,
     CodingSessionError,
     PublicationUnavailable,
     InvalidResult,
@@ -122,6 +127,8 @@ impl Stop {
             "invalid_result",
             "missing_result",
             "rejected_handoff",
+            "reply_unreadable",
+            "worker_lookup_failed",
             "worker_reported_error",
         ]
         .into_iter()
@@ -136,6 +143,7 @@ struct Attempt {
     stage: String,
     updated: String,
     draft: Draft,
+    question: bool,
     stop: Option<Stop>,
     publishing: bool,
 }
@@ -147,14 +155,17 @@ impl Attempt {
         self.draft == Draft::Open
     }
     fn active(&self) -> bool {
-        self.publishing
+        self.question
+            || self.publishing
             || (crate::ACTIVE_STAGES.contains(&self.stage.as_str())
                 && !(self.stage == "pr_open"
                     && matches!(self.draft, Draft::Closed | Draft::Merged)))
     }
     fn category(&self) -> Option<&'static str> {
         match self.stop? {
-            Stop::CodingSessionError => None,
+            Stop::Owner | Stop::Interrupted | Stop::CodingSessionError => None,
+            Stop::ReplyUnreadable => Some("reply_unreadable"),
+            Stop::WorkerLookupFailed => Some("worker_lookup_failed"),
             Stop::PublicationUnavailable => Some("publication_unavailable"),
             Stop::InvalidResult => Some("invalid_result"),
             Stop::MissingResult => Some("missing_result"),
@@ -163,7 +174,7 @@ impl Attempt {
         }
     }
     fn transient(&self) -> bool {
-        self.stage == "interrupted"
+        (self.stage == "interrupted" && self.stop == Some(Stop::Interrupted))
             || (matches!(self.stage.as_str(), "needs_you" | "failed")
                 && self.stop == Some(Stop::CodingSessionError))
     }
@@ -181,7 +192,7 @@ async fn history(
         && (!crate::scorers::has_table(conn, "publication_claims").await?
             || !crate::scorers::has_table(conn, "order_up_delivery_prs").await?);
     let sql = if legacy {
-        "SELECT rowid,target_id,task_spec,id,stage,updated,pr_url,summary,0,NULL,NULL FROM runs
+        "SELECT rowid,target_id,task_spec,id,stage,updated,pr_url,summary,0,NULL,NULL,0 FROM runs
          WHERE task_spec LIKE '%skill-consolidate%' ORDER BY rowid DESC"
     } else {
         "SELECT r.rowid,r.target_id,r.task_spec,r.id,r.stage,r.updated,r.pr_url,r.summary,
@@ -190,7 +201,9 @@ async fn history(
                       WHEN d.closed_at IS NOT NULL THEN 'closed' ELSE 'open' END
           FROM order_up_delivery_prs d WHERE d.issue_ref=r.identifier AND d.url=r.pr_url
           ORDER BY d.observed_at DESC LIMIT 1),
-         (SELECT value FROM settings WHERE key='dream_stop:'||r.id||':'||r.attempt)
+         (SELECT value FROM settings WHERE key='dream_stop:'||r.id||':'||r.attempt),
+         r.stage='needs_you' AND EXISTS(SELECT 1 FROM run_questions q
+           WHERE q.run_id=r.id AND q.attempt=r.attempt AND q.status IN ('pending','answered'))
          FROM runs r WHERE r.task_spec LIKE '%skill-consolidate%' AND (? IS NULL OR r.target_id = ?)
          ORDER BY r.rowid DESC"
     };
@@ -206,6 +219,7 @@ async fn history(
         bool,
         Option<String>,
         Option<String>,
+        bool,
     );
     let query = sqlx::query_as::<_, Row>(sql);
     let rows = if legacy {
@@ -216,8 +230,20 @@ async fn history(
     .fetch_all(conn)
     .await
     .map_err(|e| OrderUpError::Database(e.to_string()))?;
-    for (sequence, target, spec, id, stage, updated, pr, summary, publishing, observed, stored) in
-        rows
+    for (
+        sequence,
+        target,
+        spec,
+        id,
+        stage,
+        updated,
+        pr,
+        summary,
+        publishing,
+        observed,
+        stored,
+        question,
+    ) in rows
     {
         if let Some(key) = Key::parse(&target, &spec) {
             let draft = match (stage.as_str(), observed.as_deref()) {
@@ -233,7 +259,10 @@ async fn history(
                 updated,
                 draft,
                 sequence,
-                stop: if matches!(stage.as_str(), "needs_you" | "failed" | "interrupted") {
+                question,
+                stop: if question {
+                    Some(Stop::Owner)
+                } else if matches!(stage.as_str(), "needs_you" | "failed" | "interrupted") {
                     stored.map_or_else(
                         || Stop::legacy(&summary),
                         |raw| serde_json::from_str(&raw).ok(),
@@ -419,10 +448,11 @@ pub(crate) async fn check_retry(
         return Ok(());
     };
     let groups = history(conn, Some(&key.target)).await?;
-    if groups
-        .values()
-        .flatten()
-        .any(|r| r.id != run.id && (r.active() || r.draft()))
+    if run.is_cancelled()
+        || groups
+            .values()
+            .flatten()
+            .any(|r| r.id != run.id && (r.active() || r.draft()))
         || groups
             .get(&key)
             .is_some_and(|v| v.iter().any(|r| r.merged()))
@@ -451,6 +481,7 @@ mod tests {
             stage: "needs_you".into(),
             updated: "2026-12-10T00:00:00Z".into(),
             draft: Draft::None,
+            question: false,
             stop: Stop::legacy(summary),
             publishing: false,
         };
@@ -469,6 +500,8 @@ mod tests {
             "missing_result",
             "invalid_result",
             "rejected_handoff",
+            "reply_unreadable",
+            "worker_lookup_failed",
             "worker_reported_error",
         ] {
             let prior = attempt(&format!("Stopped. Category: {category}."));
