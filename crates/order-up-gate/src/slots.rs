@@ -1472,6 +1472,7 @@ pub fn check_turn(
         mut live_gb,
         mut promise_gb,
     } = budget;
+    let mut before_exclusive = None;
     for (position, _, queued) in ahead {
         if position >= mine {
             break;
@@ -1495,6 +1496,8 @@ pub fn check_turn(
         if exclusive {
             // An older exclusive (or unreadable/malformed fail-closed) ticket claims
             // the entire pool and cannot be backfilled around by younger requests.
+            // Keep the first reservation's prior headroom for diagnostics only.
+            before_exclusive.get_or_insert((live_gb, promise_gb));
             promise_gb = 0;
             live_gb = 0;
             continue;
@@ -1506,15 +1509,16 @@ pub fn check_turn(
         }
     }
     let wanted = current.mem_gb;
-    if wanted > live_gb {
-        return Err(AdmitError::Blocked(format!(
-            "Waiting for {wanted} GiB of host RAM"
-        )));
-    }
-    if wanted > promise_gb {
-        return Err(AdmitError::Blocked(
-            "An older gate request is waiting for capacity".to_string(),
-        ));
+    if wanted > live_gb || wanted > promise_gb {
+        let (live, promised) = before_exclusive.unwrap_or((live_gb, promise_gb));
+        let reason = if wanted > live {
+            format!("Waiting for {wanted} GiB of host RAM")
+        } else if wanted > promised {
+            "An older gate request is waiting for capacity".to_string()
+        } else {
+            "An exclusive gate is queued ahead of this request".to_string()
+        };
+        return Err(AdmitError::Blocked(reason));
     }
     Ok(())
 }
@@ -2572,6 +2576,128 @@ priority = 50
     }
 
     #[test]
+    fn queued_exclusive_then_running_exclusive_have_distinct_wait_history() {
+        use crate::history::{self, GateHistoryEvent, WaitingEvent};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = tmp.path().join(POOL_DIR);
+        let vm = gate_admission(
+            &StageContract::default(),
+            RequestedLane::Exclusive,
+            Some((24, 31)),
+            &[],
+        )
+        .unwrap();
+        let ticket = gate_request(tmp.path(), "vm", Some(&vm), Some(1)).unwrap();
+        let ordinary = |mem| {
+            gate_admission(
+                &measured(mem, 2),
+                RequestedLane::Ordinary,
+                Some((24, 31)),
+                &[],
+            )
+            .unwrap()
+        };
+        let check = ordinary(6);
+        let mine = gate_request(tmp.path(), "check", Some(&check), Some(2)).unwrap();
+        let admit = |available, running: &[GateClaim]| {
+            admit_now(
+                &pool,
+                Some(mine.path()),
+                &host(available),
+                running,
+                &check,
+                0,
+                50,
+            )
+        };
+        let record_wait = |result, expected: &str| {
+            let Err(AdmitError::Blocked(reason)) = result else {
+                panic!("expected a blocked gate: {result:?}");
+            };
+            assert_eq!(reason, expected);
+            history::record(
+                tmp.path(),
+                "check",
+                GateHistoryEvent::Waiting(WaitingEvent { reason }),
+            );
+            assert_eq!(history::wait_reasons(tmp.path(), None)["check"], expected);
+        };
+
+        let running = [GateClaim {
+            admission: ordinary(8),
+            ..Default::default()
+        }];
+        // The 28 GiB pool has 20 GiB unclaimed, but the live budget still matters.
+        record_wait(admit(8, &running), "Waiting for 6 GiB of host RAM");
+        record_wait(
+            admit(24, &running),
+            "An exclusive gate is queued ahead of this request",
+        );
+        drop(ticket);
+        let active = [GateClaim {
+            admission: vm,
+            ..Default::default()
+        }];
+        record_wait(admit(24, &active), "An exclusive gate holds the host");
+        assert_eq!(admit(24, &[]).unwrap(), (1, 6, 2));
+    }
+
+    #[test]
+    fn queued_exclusive_respects_priority_earlier_promises_and_worktree_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = tmp.path().join(POOL_DIR);
+        let mut check = GateAdmission {
+            mem_gb: 6,
+            locks: locks("/wt/check"),
+            ..Default::default()
+        };
+        let turn = |current: &GateAdmission| {
+            check_turn(
+                &pool,
+                None,
+                &[],
+                current,
+                50,
+                TurnBudget {
+                    live_gb: 10,
+                    promise_gb: 20,
+                },
+            )
+        };
+        let vm = GateAdmission {
+            lane: Some(RequestedLane::Exclusive),
+            ..Default::default()
+        };
+        let first = gate_request(tmp.path(), "vm", Some(&vm), Some(2)).unwrap();
+        let second = gate_request(tmp.path(), "vm2", Some(&vm), Some(3)).unwrap();
+        check.priority = Some(100);
+        assert!(turn(&check).is_ok());
+        check.priority = None;
+        assert!(
+            matches!(turn(&check), Err(AdmitError::Blocked(msg)) if msg == "An exclusive gate is queued ahead of this request")
+        );
+
+        // A prior ordinary request cannot start yet but already needs the ledger.
+        let large = GateAdmission {
+            mem_gb: 16,
+            ..Default::default()
+        };
+        let promise = gate_request(tmp.path(), "large", Some(&large), Some(1)).unwrap();
+        assert!(
+            matches!(turn(&check), Err(AdmitError::Blocked(msg)) if msg == "An older gate request is waiting for capacity")
+        );
+        drop(promise);
+        let same = gate_request(tmp.path(), "same", Some(&check), Some(4)).unwrap();
+        assert!(
+            matches!(turn(&check), Err(AdmitError::Blocked(msg)) if msg == "An older request for this worktree goes first")
+        );
+        drop(same);
+        drop((first, second));
+        assert!(turn(&check).is_ok());
+    }
+
+    #[test]
     fn exclusive_is_opt_in_and_unmeasured_commands_share_the_host() {
         let unmeasured = gate_admission(
             &StageContract::default(),
@@ -2860,9 +2986,6 @@ priority = 50
             .open(&corrupt_wait_path)
             .unwrap();
         assert!(flock_ex_nb(&corrupt_wait).unwrap());
-        corrupt_wait.write_all(b"{corrupt-ticket").unwrap();
-        corrupt_wait.flush().unwrap();
-
         let younger_adm = gate_admission(
             &measured(2, 2),
             RequestedLane::Ordinary,
@@ -2872,16 +2995,26 @@ priority = 50
         .unwrap();
         let younger_ticket =
             gate_request(tmp.path(), "young", Some(&younger_adm), Some(2)).unwrap();
-        assert!(matches!(
-            ordinary_gate(
-                tmp.path(),
-                &measured(2, 2),
-                "young",
-                31,
-                &locks("/wt/young"),
-                Some(younger_ticket.path()),
-            ),
-            Err(AdmitError::Blocked(_))
-        ));
+        // Both unreadable JSON and invalid reservation fields fail closed.
+        for body in [
+            "{corrupt-ticket",
+            r#"{"order":1,"lane":"ordinary","mem_gb":"invalid"}"#,
+        ] {
+            corrupt_wait.rewind().unwrap();
+            corrupt_wait.set_len(0).unwrap();
+            corrupt_wait.write_all(body.as_bytes()).unwrap();
+            corrupt_wait.flush().unwrap();
+            assert!(matches!(
+                ordinary_gate(
+                    tmp.path(),
+                    &measured(2, 2),
+                    "young",
+                    31,
+                    &locks("/wt/young"),
+                    Some(younger_ticket.path()),
+                ),
+                Err(AdmitError::Blocked(msg)) if msg == "An exclusive gate is queued ahead of this request"
+            ));
+        }
     }
 }
