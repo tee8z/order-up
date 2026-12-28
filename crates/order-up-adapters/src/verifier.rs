@@ -4863,6 +4863,10 @@ mod remote_ci_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../test-support/process_state.rs"]
+mod process_state;
+
 #[cfg(test)]
 mod systemd_slice_tests {
     use super::*;
@@ -8239,22 +8243,26 @@ exit 0
             started_pipe.elapsed() < Duration::from_secs(3),
             "stdout collection must be bounded by the same deadline"
         );
-        if let Ok(raw) = std::fs::read_to_string(&descendant_pid_file) {
-            if let Ok(pid) = raw.trim().parse::<u32>() {
-                let mut gone = false;
-                for _ in 0..40 {
-                    if pid_confirmed_gone(Some(pid)) {
-                        gone = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                assert!(
-                    gone,
-                    "descendant retaining stdout pipe must be killed via process group on timeout"
-                );
+        let pid = std::fs::read_to_string(&descendant_pid_file)
+            .expect("helper must record the descendant PID")
+            .trim()
+            .parse::<u32>()
+            .expect("expected a numeric descendant PID");
+        let killed = (0..40).any(|_| {
+            if pid_confirmed_gone(Some(pid)) {
+                return true;
             }
-        }
+            #[cfg(target_os = "linux")]
+            if process_state::is_zombie(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            false
+        });
+        assert!(
+            killed,
+            "descendant retaining stdout pipe must be killed via process group on timeout"
+        );
     }
 
     #[cfg(unix)]

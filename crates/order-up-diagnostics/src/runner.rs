@@ -704,6 +704,10 @@ fn first_nonempty_excerpt(stderr: &str, stdout: &str) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join(" | "))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../test-support/process_state.rs"]
+mod process_state;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,10 +978,15 @@ mod tests {
             .parse()
             .expect("valid pid");
         let desc_pid = Pid::from_raw(desc_pid_num).unwrap();
-        // Give the kernel a few milliseconds to reap the SIGKILLed descendant.
+        // Allow time for the descendant to exit after SIGKILL.
         let mut dead = false;
         for _ in 0..20 {
-            if test_kill_process(desc_pid).is_err() {
+            if test_kill_process(desc_pid) == Err(rustix::io::Errno::SRCH) {
+                dead = true;
+                break;
+            }
+            #[cfg(target_os = "linux")]
+            if process_state::is_zombie(desc_pid_num as u32) {
                 dead = true;
                 break;
             }
