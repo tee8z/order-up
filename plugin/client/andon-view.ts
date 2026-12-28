@@ -641,6 +641,9 @@ function classifyKitchenAttention(item: Attention): {
   priority: number;
 } {
   const stage = item.stage ?? "";
+  if (item.action === "decide" && stage === "needs_you") {
+    return { signal: "decision", badgeLabel: "YOUR CALL", priority: 0 };
+  }
   if (stage === "watcher_escalation") {
     return { signal: "stopped", badgeLabel: "WATCHER · ESCALATION", priority: 1 };
   }

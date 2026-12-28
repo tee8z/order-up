@@ -3,7 +3,7 @@ import test from "node:test";
 import {register} from "node:module";
 import fixture from "./fixtures/focus.json" with {type:"json"};
 register("./tsx-test-loader.mjs", import.meta.url);
-const {focusBoard,markCard,sections} = await import("../client/focus.ts");
+const {focusBoard,markCard,sections,staleObservation} = await import("../client/focus.ts");
 const {buildAndonBoard,sidebarAttentionCount} = await import("../client/andon-view.ts");
 const {buildCatchupBoard} = await import("../client/catchup-view.ts");
 
@@ -13,6 +13,9 @@ test("one API fixture drives tiles, sidebar and disjoint section filters",()=>{
   }))},projects:[],workspaces:[],agents:[],builder:null,nowMs:fixture.nowMs};
   const andon = buildAndonBoard(input);
   const model = buildCatchupBoard({...input,andon});
+  const question=model.cards.find(c=>c.runId==="four");
+  assert.equal(question.statusLine,"YOUR CALL");
+  assert.equal(question.action,"decide");
   assert.equal(model.cards.length,fixture.counts.unresolved);
   assert.equal(sidebarAttentionCount(input),fixture.counts.now);
   assert.equal(andon.projects.reduce((n,p)=>n+p.attentionCount,0),fixture.counts.now);
@@ -37,4 +40,11 @@ test("viewer marks survive refresh, expire and resurface on revisions",()=>{
     {statusTone:"danger"},{statusLine:"failure"},{blocks:[{type:"ask"}]}]){
     assert.equal(visible(first,3,change),1);
   }
+});
+
+test("a fresh RPC cannot make an old controller snapshot writable",()=>{
+  assert.equal(staleObservation(null,fixture.nowMs),true);
+  assert.equal(staleObservation("invalid",fixture.nowMs),true);
+  assert.equal(staleObservation("2026-12-31T23:56:59Z",fixture.nowMs),true);
+  assert.equal(staleObservation("2026-12-31T23:59:00Z",fixture.nowMs),false);
 });

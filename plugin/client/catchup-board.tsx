@@ -1362,7 +1362,7 @@ export function CatchupBoard({
               accessibilityRole="tablist"
               style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}
             >
-              {phonePills.map((pill) => {
+              {phonePills.filter(pill=>!callbacks.onSnooze || pill.count>0 || pill.id===phoneFilter).map((pill) => {
                 const selected = phoneFilter === pill.id;
                 const pillTone = pill.count > 0 ? toneColor(pill.tone, c) : c.foregroundMuted;
                 return (

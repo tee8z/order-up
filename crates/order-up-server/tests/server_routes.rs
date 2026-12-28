@@ -658,6 +658,10 @@ async fn serves_loopback_json_api_ready_and_metrics() {
     assert_eq!(status, StatusCode::OK);
     let summary: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(summary["needsYouCount"], 1);
+    assert_eq!(
+        summary["attentionCounts"],
+        json!({"now":1,"waiting":0,"maintenance":0,"earlier":0,"unresolved":1})
+    );
     assert_eq!(summary["openOrders"], 1);
     assert_eq!(summary["builderRunning"], 1);
 

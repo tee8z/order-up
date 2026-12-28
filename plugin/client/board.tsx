@@ -21,7 +21,7 @@ import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeA
 import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
 import {FocusStrip} from "./focus-strip";
-import {focusBoard,markCard,type Marks,type Section} from "./focus";
+import {focusBoard,staleObservation,markCard,type Marks,type Section} from "./focus";
 import {createCatchupStore} from "./catchup-store";
 import {
   buildCatchupBoard,
@@ -441,7 +441,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, catchupSnap.state, nowMs]);
   const stale = shown.isError || !!shown.data?.pending || gitQueue.isError || builder.isError ||
     !!catchupSnap.loadError || !catchupSnap.hasLoaded || !shown.data ||
-    nowMs - shown.dataUpdatedAt > 60_000;
+    nowMs - shown.dataUpdatedAt > 60_000 || staleObservation(boardData?.observed,nowMs);
 
   const focus = focusBoard(unfilteredCatchupModel, viewerMarks, section);
   const projectSummaries = summarizeCatchupProjects(focus.model);

@@ -95,3 +95,27 @@ The lead can credit an implementation or visual worker from this attempt by supp
 - The tool posts to `/api/v1/runs/{id}/shares` with the signed conversation headers. The daemon supplies the owner as `recipient`. Retry the same content with the same revision. Increment the revision to replace an item and request fresh feedback.
 - Read the latest item and answer at `GET /api/v1/runs/{id}/shares/{item_id}` or in the bound run snapshot’s `shares` list.
 - The owner bridge posts `item_id`, `revision`, `attempt`, `recipient`, `conversation_agent_id` and `answer` to `/api/v1/runs/{id}/reply`. Retry the same answer after a lost acknowledgement. Refresh on conflict. Feedback appears in the original conversation without starting a turn or approving a merge or release.
+
+## Now and Ghost Kitchen attention counts
+
+Read `GET /api/v1/summary` for `attentionCounts`. A null value means the stored board is pending or unavailable. Do not render that as zero.
+
+Each `GET /api/v1/workstreams` entry in `needsYou` contributes once to its `section`. Count entries by key, never by title or PR URL.
+
+- `now` includes pending questions on the current attempt, publication decisions, escalations and unclassified attention.
+- `maintenance` includes other skill consolidation stops.
+- `earlier` includes other stops whose `movedAt` is at least 72 hours old.
+- `waiting` includes remaining stops, including stops without a usable timestamp.
+- `unresolved` sums those four fields. Age only changes presentation.
+
+Use `attentionCounts.now` for the controller contribution to project and sidebar attention badges. The legacy `needsYouCount` also considers offers and overview counts.
+
+The client adds live activity, agent decisions, builder alerts, pass items and viewer reminders. History includes recent completions and acknowledged cards. These client totals can differ from controller counts.
+
+Last sync records the latest successful board read. Last work uses visible source activity across sections. Controller snapshots older than three minutes show as read-only.
+
+Acknowledge moves eligible updates to History. Snooze moves them to Waiting for one hour. Both belong to the current viewer session on this host and reset when the client restarts.
+Open only navigates. No reminder changes a run, removes an owner question or records a host-wide acknowledgement.
+
+Upgrade the controller and server before the plugin. Allow one board refresh for maintenance and attempt metadata. Older clients ignore the additional fields.
+Rollback restores the previous plugin and binaries without a database migration.

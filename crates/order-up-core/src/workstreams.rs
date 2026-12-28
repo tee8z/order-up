@@ -205,30 +205,41 @@ struct AttentionInput {
     maintenance: bool,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Section {
+    Now,
+    Waiting,
+    Maintenance,
+    Earlier,
+}
+
 impl AttentionInput {
-    fn section(&self, now: OffsetDateTime, questions: &BTreeSet<(String, i64)>) -> &'static str {
+    fn pending_question(&self, questions: &BTreeSet<(String, i64)>) -> bool {
+        self.run_id
+            .clone()
+            .zip(self.raw_attempt)
+            .is_some_and(|key| questions.contains(&key))
+    }
+
+    fn section(&self, now: OffsetDateTime) -> Section {
         if !matches!(
             self.stage.as_deref(),
             Some("needs_you" | "failed" | "interrupted")
         ) || matches!(self.action.as_deref(), Some("publish" | "decide"))
-            || self
-                .run_id
-                .clone()
-                .zip(self.raw_attempt)
-                .is_some_and(|key| questions.contains(&key))
         {
-            return "now";
+            return Section::Now;
         }
         if self.maintenance {
-            return "maintenance";
+            return Section::Maintenance;
         }
         let moved = self.moved_at.as_deref().and_then(|s| {
             OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
         });
         if moved.is_some_and(|at| now - at >= time::Duration::hours(72)) {
-            "earlier"
+            Section::Earlier
         } else {
-            "waiting"
+            Section::Waiting
         }
     }
 }
@@ -254,17 +265,23 @@ impl StoredBoard {
     ) -> AttentionCounts {
         let mut counts = AttentionCounts::default();
         for item in &mut self.needs_you {
-            let section = serde_json::from_value::<AttentionInput>(item.clone())
-                .map_or("now", |row| row.section(now, questions));
+            let section = match serde_json::from_value::<AttentionInput>(item.clone()) {
+                Ok(row) if row.pending_question(questions) => {
+                    item["action"] = json!("decide");
+                    Section::Now
+                }
+                Ok(row) => row.section(now),
+                Err(_) => Section::Now,
+            };
             if let Some(fields) = item.as_object_mut() {
                 fields.insert("section".into(), json!(section));
             }
             counts.unresolved += 1;
             match section {
-                "waiting" => counts.waiting += 1,
-                "maintenance" => counts.maintenance += 1,
-                "earlier" => counts.earlier += 1,
-                _ => counts.now += 1,
+                Section::Waiting => counts.waiting += 1,
+                Section::Maintenance => counts.maintenance += 1,
+                Section::Earlier => counts.earlier += 1,
+                Section::Now => counts.now += 1,
             }
         }
         counts
@@ -938,5 +955,29 @@ mod tests {
             .expect("FCAST project bucket");
         assert_eq!(fcast["label"], "Demo Suite");
         assert!(fcast["workstreams"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn section_counts_match_plugin_filters() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../plugin/tests/fixtures/focus.json"))
+                .unwrap();
+        let now =
+            OffsetDateTime::from_unix_timestamp(fixture["nowMs"].as_i64().unwrap() / 1000).unwrap();
+        let mut board = StoredBoard::from_setting(None);
+        board.needs_you = fixture["items"].as_array().unwrap().clone();
+        for item in &mut board.needs_you {
+            item.as_object_mut().unwrap().remove("section");
+        }
+        let counts = board.focus(now, &BTreeSet::from([("four".to_string(), 2)]));
+        assert_eq!(json!(counts), fixture["counts"]);
+        for (item, expected) in board
+            .needs_you
+            .iter()
+            .zip(fixture["items"].as_array().unwrap())
+        {
+            assert_eq!(item["section"], expected["section"]);
+        }
+        assert_eq!(board.needs_you[3]["action"], "decide");
     }
 }

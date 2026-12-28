@@ -27,6 +27,7 @@ export function markCard(marks: Marks, card: CatchupCard, until: number | null):
 export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Section) {
   const counts = {now:0,waiting:0,maintenance:0,earlier:0,history:0};
   const visible = new Set<string>();
+  const labels = new Map<string,string>();
   let activity = 0;
   const recent: CatchupCard[] = [];
   for (const card of model.cards) {
@@ -37,14 +38,31 @@ export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Sect
       group = "history";
       recent.push(card);
     } else if (canDefer(card) && mark && mark.revision === revision(card)) {
-      if (mark.until === null) group = "history";
-      else if (mark.until > model.nowMs) group = "waiting";
+      if (mark.until === null) {
+        group = "history";
+        labels.set(card.key,"Acknowledged");
+      } else if (mark.until > model.nowMs) {
+        group = "waiting";
+        labels.set(card.key,"Snoozed until "+new Date(mark.until).toLocaleTimeString());
+      }
     } else if (card.bucket === "ready_to_check" && !card.unseen && !hasBlockingBlock(card.blocks)) {
       group = "waiting";
     }
     counts[group]++;
     if (group === section) visible.add(card.key);
   }
+  const cards = model.cards.map(card => {
+    const label = labels.get(card.key);
+    if (!label) return card;
+    return {...card,statusLine:label+" · "+card.statusLine,canCheck:false,unseen:false,
+      bucket:section==="history" ? "done_today" as const : card.bucket};
+  });
   return {counts,activity,recent:recent.sort((a,b)=>b.activityMs-a.activityMs).slice(0,3),
-    model:filterCatchupBoardModel(model,null,visible)};
+    model:filterCatchupBoardModel({...model,cards},null,visible)};
+}
+
+// The controller rebuilds the stored snapshot once per minute, independently of RPC success.
+export function staleObservation(observed:string|null|undefined, nowMs:number):boolean {
+  const at = Date.parse(observed ?? "");
+  return !Number.isFinite(at) || nowMs-at > 180_000;
 }
