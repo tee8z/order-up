@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -520,6 +520,10 @@ struct MockPaseo {
     review_role_agent_ids: Mutex<BTreeMap<String, Uuid>>,
     coder_status_override: Mutex<Option<String>>,
     cancel_on_agent_logs: Mutex<Option<(Arc<OrderUpWriteDb>, String)>>,
+    /// How many of the next coder observations cannot read the reply.
+    unread_replies: AtomicU32,
+    /// How many of the next coder lookups fail outright.
+    failed_lookups: AtomicU32,
     stopped_agents: Mutex<Vec<Uuid>>,
     review_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     coder_launch_hook: Mutex<Option<CoderLaunchHook>>,
@@ -629,6 +633,8 @@ git diff --cached --binary HEAD
             review_role_agent_ids: Mutex::new(BTreeMap::new()),
             coder_status_override: Mutex::new(None),
             cancel_on_agent_logs: Mutex::new(None),
+            unread_replies: AtomicU32::new(0),
+            failed_lookups: AtomicU32::new(0),
             stopped_agents: Mutex::new(Vec::new()),
             review_gate: Mutex::new(None),
             coder_launch_hook: Mutex::new(None),
@@ -788,6 +794,15 @@ impl Paseo for MockPaseo {
         {
             return override_res.map_err(AdapterError::unavailable);
         }
+        let take = |count: &AtomicU32| {
+            count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        if take(&self.failed_lookups) {
+            return Err(AdapterError::malformed("synthetic lookup failure"));
+        }
+        let unread = take(&self.unread_replies);
         let guard = self.launched.lock().unwrap();
         if self.cook_launcher().is_some() {
             if let Some((_, cwd)) = guard.get(&query.session) {
@@ -801,15 +816,24 @@ impl Paseo for MockPaseo {
             .unwrap()
             .clone()
             .unwrap_or_else(|| "idle".to_owned());
-        Ok(guard
-            .get(&query.session)
-            .map(|(agent_id, _)| ObservedSession::Found {
+        Ok(guard.get(&query.session).map(|(agent_id, _)| {
+            let (status, remote_candidate, failure) = if unread {
+                (
+                    order_up_adapters::paseo::REPLY_UNREAD_STATUS.to_owned(),
+                    None,
+                    None,
+                )
+            } else {
+                (status, remote_candidate, self.logged_failure())
+            };
+            ObservedSession::Found {
                 id: *agent_id,
                 status,
                 recovered_verdict: None,
                 remote_candidate,
-                failure: self.logged_failure(),
-            }))
+                failure,
+            }
+        }))
     }
 
     async fn observe_review(

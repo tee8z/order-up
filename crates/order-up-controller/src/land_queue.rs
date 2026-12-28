@@ -1188,8 +1188,8 @@ pub(super) enum SkillAdmissionOutcome {
 }
 
 /// Remember the verified head before merging it, so that settlement can tell
-/// Order Up's own rebase from a replaced head. A failed write only delays
-/// lesson consolidation; it never affects the merge.
+/// Order Up's own rebase from a replaced head. A failed write never affects the
+/// merge, but it can leave the run's lessons unconsolidated for good.
 async fn record_verified_landing_head(deps: &LandQueueDeps, entry: &LandQueueEntry, head: &str) {
     let Some(run_id) = entry.run_id.as_deref() else {
         return;
