@@ -1187,17 +1187,30 @@ impl Controller {
         }
     }
 
+    fn sweep_ownership(&self) -> order_up_db::needs_you::Ownership {
+        let state = Arc::downgrade(&self.tick_state);
+        Arc::new(move |id| {
+            state.upgrade().is_none_or(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .supervisor
+                    .owns(id)
+            })
+        })
+    }
+
     /// Run one needs-you reconciliation sweep immediately. Test entry point.
     #[doc(hidden)]
     pub async fn reconcile_needs_you_now(&self) -> Result<crate::needs_you_reconcile::SweepReport> {
-        let owned = self.lock_tick_state().supervisor.owned_run_ids();
+        let owned = self.sweep_ownership();
         crate::needs_you_reconcile::sweep(
             &self.deps.db,
             self.deps.github.as_ref(),
             self.deps.tracker.as_ref(),
-            &owned,
+            owned,
             crate::needs_you_reconcile::SWEEP_LIMIT,
-            None,
+            Arc::default(),
         )
         .await
     }
@@ -3518,17 +3531,16 @@ impl Controller {
                 let db = self.deps.db.clone();
                 let github = self.deps.github.clone();
                 let tracker = self.deps.tracker.clone();
-                let owned = st.supervisor.owned_run_ids();
+                let owned = self.sweep_ownership();
                 let cursor = st.needs_you_sweep_cursor.clone();
                 st.needs_you_sweep_task = Some(tokio::spawn(async move {
-                    let after = cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let sweep = crate::needs_you_reconcile::sweep(
                         &db,
                         github.as_ref(),
                         tracker.as_ref(),
-                        &owned,
+                        owned,
                         crate::needs_you_reconcile::SWEEP_LIMIT,
-                        after.as_deref(),
+                        cursor,
                     );
                     // A hung lookup must not block every later sweep.
                     let budget = std::time::Duration::from_secs(
@@ -3547,7 +3559,6 @@ impl Controller {
                                     "needs_you sweep finished"
                                 );
                             }
-                            *cursor.lock().unwrap_or_else(|e| e.into_inner()) = report.next_after;
                         }
                         Err(err) => tracing::warn!(error = %err, "needs_you sweep unavailable"),
                     }

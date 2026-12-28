@@ -32,6 +32,7 @@ pub mod harness;
 pub mod health;
 pub mod history;
 pub mod migrations;
+pub mod needs_you;
 pub mod paseo_threads;
 mod replacements;
 pub mod review_checks;

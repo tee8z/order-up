@@ -1881,35 +1881,58 @@ impl ControllerStore {
     /// superseded and undelivered owner prompts are retired from chat delivery.
     /// Worker tokens and sandbox receipts are revoked as for a cancel. Retained
     /// candidates and work directories are left for normal cleanup.
-    pub async fn close_resolved_needs_you(
+    pub async fn reconcile_needs_you(
         &self,
         conn: &mut SqliteConnection,
-        run_id: &str,
-        attempt: i64,
-        resolution: &order_up_core::needs_you::NeedsYouResolution,
+        stop: &crate::needs_you::Stop,
+        owned: &crate::needs_you::Ownership,
+        observation: &crate::needs_you::Observation,
         now: OffsetDateTime,
     ) -> Result<bool> {
-        let stamp = format_utc_seconds(now);
-        let summary = resolution.summary();
+        use crate::needs_you::Observation;
+        let run_id = stop.run.id.as_str();
+        let attempt = stop.run.attempt;
+        if crate::needs_you::held(conn).await? {
+            return Ok(false);
+        }
         // An answered latest question means delivery to the worker may be in
         // flight; leave the run to the answer path.
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT r.summary FROM runs r
              WHERE r.id = ? AND r.attempt = ? AND r.stage = 'needs_you' AND r.cancel = 0
-               AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'execution_hold'
-                               AND json_type(value, '$.enabled') IS NOT 'false')
+               AND EXISTS (SELECT 1 FROM needs_you_stops s WHERE s.run_id = r.id AND s.generation = ?)
                AND COALESCE((SELECT q.status FROM run_questions q
                              WHERE q.run_id = r.id AND q.attempt = r.attempt
                              ORDER BY q.created DESC, q.rowid DESC LIMIT 1), '') <> 'answered'",
         )
         .bind(run_id)
         .bind(attempt)
+        .bind(stop.generation)
         .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
         let Some(previous_summary) = previous else {
             return Ok(false);
         };
+        // Dispatch requires leaving needs_you through this same writer.
+        // Check the live supervisor after the last read, before mutating.
+        if owned(run_id) {
+            return Ok(false);
+        }
+        let resolution = match observation {
+            Observation::Close(resolution) => resolution,
+            Observation::Lookup(issue) => {
+                sqlx::query("UPDATE needs_you_stops SET lookup_issue = ? WHERE generation = ?")
+                    .bind(issue.as_ref().map(crate::needs_you::LookupIssue::code))
+                    .bind(stop.generation)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+                return Ok(false);
+            }
+        };
+        let stamp = format_utc_seconds(now);
+        let summary = resolution.summary();
         sqlx::query(
             "UPDATE runs SET stage = ?, summary = ?, updated = ?
              WHERE id = ? AND attempt = ? AND stage = 'needs_you' AND cancel = 0",

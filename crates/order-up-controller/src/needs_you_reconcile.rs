@@ -24,10 +24,20 @@ use order_up_core::needs_you::{
     is_implementation_run, is_pr_review_run, is_tracker_ref, replaces_older_run, IssueResolved,
     NeedsYouResolution, PrResolved, Superseded,
 };
+use order_up_db::needs_you::{LookupIssue, Observation, Ownership, Stop};
 use order_up_db::OrderUpWriteDb;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::timeout;
+
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+
+// Leave room for local reads and writes inside the five-minute sweep.
+const LOOKUP_BUDGET: Duration = Duration::from_secs(4);
 
 /// Seconds between production sweeps.
 pub const SWEEP_INTERVAL_SECS: i64 = 600;
@@ -59,65 +69,69 @@ pub async fn sweep(
     db: &OrderUpWriteDb,
     github: &dyn GitHub,
     tracker: &dyn Tracker,
-    owned: &std::collections::HashSet<String>,
+    owned: Ownership,
     limit: usize,
-    after: Option<&str>,
+    cursor: Arc<Mutex<Option<String>>>,
 ) -> Result<SweepReport> {
-    if let Some(value) = db.setting_value("execution_hold").await? {
-        let hold = serde_json::from_value::<order_up_core::settings::ExecutionHoldSetting>(value);
-        if !matches!(hold, Ok(setting) if !setting.enabled) {
-            return Ok(SweepReport::default());
-        }
-    }
-    let mut waiting = db.runs_in_stages(&["needs_you"]).await?;
-    waiting.retain(|run| !run.is_cancelled() && !owned.contains(&run.id));
-    let window = rotation_window(waiting, limit, after);
+    let mut waiting = order_up_db::needs_you::waiting(db.readers()).await?;
+    waiting.retain(|stop| !owned(&stop.run.id));
+    let after = cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let window = rotation_window(waiting, limit, after.as_deref());
 
     let mut report = SweepReport {
         next_after: window.next_after,
         ..SweepReport::default()
     };
-    for run in window.runs {
+    for stop in window.runs {
+        let id = stop.run.id.clone();
+        // Even cancellation of the outer timeout must advance the next sweep.
+        *cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.clone());
         report.inspected += 1;
-        let (resolution, errors) = resolve(db, github, tracker, &run).await;
+        let (observation, errors) = resolve(db, github, tracker, &stop.run).await;
         report.lookup_errors += errors;
-        let Some(resolution) = resolution else {
-            continue;
+        let reason = match &observation {
+            Observation::Close(resolution) => resolution.reason(),
+            Observation::Lookup(issue) => {
+                if issue.as_ref().map(LookupIssue::code) == stop.lookup_issue.as_deref() {
+                    continue;
+                }
+                "lookup status"
+            }
         };
-        let reason = resolution.reason();
         match db
-            .close_resolved_needs_you(run.id.clone(), run.attempt, resolution)
+            .reconcile_needs_you(stop, owned.clone(), observation)
             .await
         {
             Ok(true) => {
                 report.closed += 1;
-                tracing::info!(run_id = %run.id, identifier = %run.identifier, reason, "closed resolved needs_you run");
+                tracing::info!(run_id = %id, reason, "closed resolved needs_you run");
             }
             Ok(false) => {}
             Err(err) => {
-                tracing::warn!(run_id = %run.id, error = %err, "could not close resolved needs_you run");
+                tracing::warn!(run_id = %id, error = %err, "could not reconcile needs_you run")
             }
         }
     }
+    *cursor.lock().unwrap_or_else(|e| e.into_inner()) = report.next_after.clone();
     Ok(report)
 }
 
 struct Window {
-    runs: Vec<RunRow>,
+    runs: Vec<Stop>,
     next_after: Option<String>,
 }
 
 /// Up to `limit` runs in id order, starting after `after` and wrapping.
-fn rotation_window(mut runs: Vec<RunRow>, limit: usize, after: Option<&str>) -> Window {
-    runs.sort_by(|a, b| a.id.cmp(&b.id));
+fn rotation_window(mut runs: Vec<Stop>, limit: usize, after: Option<&str>) -> Window {
+    runs.sort_by(|a, b| a.run.id.cmp(&b.run.id));
     let start = after.map_or(0, |after| {
-        runs.partition_point(|run| run.id.as_str() <= after)
+        runs.partition_point(|run| run.run.id.as_str() <= after)
     });
     runs.rotate_left(start);
     let truncated = runs.len() > limit;
     runs.truncate(limit);
     let next_after = truncated
-        .then(|| runs.last().map(|run| run.id.clone()))
+        .then(|| runs.last().map(|run| run.run.id.clone()))
         .flatten();
     Window { runs, next_after }
 }
@@ -129,11 +143,16 @@ async fn resolve(
     github: &dyn GitHub,
     tracker: &dyn Tracker,
     run: &RunRow,
-) -> (Option<NeedsYouResolution>, usize) {
+) -> (Observation, usize) {
     let mut errors = 0;
 
     match superseded_by(db, run).await {
-        Ok(Some(found)) => return (Some(NeedsYouResolution::Superseded(found)), errors),
+        Ok(Some(found)) => {
+            return (
+                Observation::Close(NeedsYouResolution::Superseded(found)),
+                errors,
+            )
+        }
         Ok(None) => {}
         Err(err) => {
             errors += 1;
@@ -142,8 +161,8 @@ async fn resolve(
     }
 
     if let Some(url) = run.pr_url.as_deref().filter(|u| !u.trim().is_empty()) {
-        match github.view_pr(url).await {
-            Ok(view) => {
+        match timeout(LOOKUP_BUDGET, github.view_pr(url)).await {
+            Ok(Ok(view)) => {
                 let resolved = match view.state {
                     PullRequestState::Merged => Some((true, view.merged_at)),
                     PullRequestState::Closed if is_pr_review_run(run.task_spec.as_deref()) => {
@@ -153,7 +172,7 @@ async fn resolve(
                 };
                 if let Some((merged, at)) = resolved {
                     return (
-                        Some(NeedsYouResolution::PrResolved(PrResolved {
+                        Observation::Close(NeedsYouResolution::PrResolved(PrResolved {
                             pr_url: url.to_owned(),
                             merged,
                             at: at.map(format_utc_seconds),
@@ -162,22 +181,28 @@ async fn resolve(
                     );
                 }
             }
-            Err(err) => {
-                errors += 1;
-                tracing::debug!(run_id = %run.id, error = %err, "needs_you PR lookup failed");
+            Ok(Err(err)) => {
+                let issue = if err.status_code() == Some(404) {
+                    LookupIssue::NotFound
+                } else {
+                    LookupIssue::Unavailable
+                };
+                return (Observation::Lookup(Some(issue)), errors + 1);
             }
+            Err(_) => return (Observation::Lookup(Some(LookupIssue::Timeout)), errors + 1),
         }
-        // A linked PR needs its own evidence. Tracker completion cannot
-        // settle an open draft, a failed lookup or an abandoned implementation.
-        return (None, errors);
+        // Tracker completion cannot settle a linked open PR (including drafts)
+        // or an abandoned implementation. A successful read clears old errors.
+        return (Observation::Lookup(None), errors);
     }
 
-    match issue_resolution(tracker, run).await {
-        Ok(found) => (found.map(NeedsYouResolution::IssueResolved), errors),
-        Err(err) => {
-            tracing::debug!(run_id = %run.id, error = %err, "needs_you tracker lookup failed");
-            (None, errors + 1)
-        }
+    match timeout(LOOKUP_BUDGET, issue_resolution(tracker, run)).await {
+        Ok(Ok(Some(found))) => (
+            Observation::Close(NeedsYouResolution::IssueResolved(found)),
+            errors,
+        ),
+        Ok(Ok(None)) => (Observation::Lookup(None), errors),
+        _ => (Observation::Lookup(None), errors + 1),
     }
 }
 
@@ -296,12 +321,21 @@ mod tests {
     }
 
     fn ids(window: &Window) -> Vec<&str> {
-        window.runs.iter().map(|r| r.id.as_str()).collect()
+        window.runs.iter().map(|r| r.run.id.as_str()).collect()
     }
 
     #[test]
     fn rotation_window_resumes_after_the_cursor_and_wraps() {
-        let runs = || vec![row("d"), row("a"), row("c"), row("b")];
+        let runs = || {
+            ["d", "a", "c", "b"]
+                .into_iter()
+                .map(|id| Stop {
+                    run: row(id),
+                    generation: 1,
+                    lookup_issue: None,
+                })
+                .collect()
+        };
 
         let first = rotation_window(runs(), 2, None);
         assert_eq!(ids(&first), ["a", "b"]);
