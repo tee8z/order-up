@@ -13,6 +13,7 @@ use std::path::Path;
 use crate::config::SourceBinding;
 use anyhow::{ensure, Context, Result};
 use order_up_core::digest::{build_activity_digest_from_map, ActivityDigest, FleetLandQueueItem};
+use order_up_core::forge::PrRef;
 use order_up_core::land_queue::LandQueueState;
 use order_up_core::model::RunRow;
 use order_up_core::test_health::{TestOutcome, TestOutcomeObservation};
@@ -1197,12 +1198,17 @@ async fn extract_from_conn(
             if !source.allows(&repo) {
                 continue;
             }
+            let Some(pr) = PrRef::parse_github_canonical(&raw) else {
+                continue;
+            };
+            let Ok(number) = u64::try_from(number) else {
+                continue;
+            };
             let repository = repo.to_ascii_lowercase();
-            let url = format!("https://github.com/{repository}/pull/{number}");
-            if order_up_core::delivery::canonical_pr_url(&raw).as_ref() == Some(&url) {
+            if pr.repo().path().as_str() == repository && pr.number() == number {
                 imported_merges.push(ImportedMerge {
                     repository,
-                    url,
+                    url: pr.canonical_url(),
                     merged_at,
                 });
             }
