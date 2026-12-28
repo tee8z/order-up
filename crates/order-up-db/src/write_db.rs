@@ -1081,6 +1081,29 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn)]
+    pub async fn complete_unlaunched_over_limit_coder_cleanup(
+        &self,
+        proof: crate::unlaunched_coder_cleanup::UnlaunchedOverLimitCleanupProof,
+    ) -> std::result::Result<
+        crate::controller_store::UnlaunchedOverLimitCleanupOutcome,
+        OrderWriteError,
+    > {
+        self.controller
+            .complete_unlaunched_over_limit_coder_cleanup(conn, proof)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn hold_contradictory_coder_cleanup(
+        &self,
+        hold: crate::unlaunched_coder_cleanup::ContradictoryCleanupHold,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .hold_contradictory_coder_cleanup(conn, hold)
+            .await
+    }
+
+    #[sole_writer::write(conn)]
     pub async fn mark_pending_coder_cleanup_manual(
         &self,
         session: String,
@@ -1940,6 +1963,17 @@ impl OrderUpWriteDb {
     ) -> order_up_core::Result<Vec<PendingCoderCleanupRow>> {
         self.controller
             .pending_coder_cleanups(self.db.readers())
+            .await
+    }
+
+    pub(crate) async fn is_unlaunched_over_limit_coder_cleanup(
+        &self,
+        run_id: &str,
+        attempt: i64,
+        session: &str,
+    ) -> order_up_core::Result<bool> {
+        self.controller
+            .is_unlaunched_over_limit_coder_cleanup(self.db.readers(), run_id, attempt, session)
             .await
     }
 

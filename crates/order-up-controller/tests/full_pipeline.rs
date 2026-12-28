@@ -530,7 +530,16 @@ struct MockPaseo {
     stall_first_archive: AtomicBool,
     observe_review_override: Mutex<Option<ObservedSession>>,
     observe_review_calls: AtomicUsize,
+    find_coder_overrides:
+        Mutex<BTreeMap<Uuid, std::result::Result<Option<ObservedSession>, String>>>,
+    find_coder_hook: Mutex<Option<FindCoderHook>>,
 }
+
+/// Runs inside `find_coder` before evaluating overrides; used to test write-time
+/// precondition rechecks during in-flight Paseo lookups.
+type FindCoderHook = Arc<
+    dyn Fn(Uuid) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 /// Runs inside `launch_coder` with the prompt; an error fails the launch.
 type CoderLaunchHook = Arc<
@@ -629,6 +638,8 @@ git diff --cached --binary HEAD
             stall_first_archive: AtomicBool::new(false),
             observe_review_override: Mutex::new(None),
             observe_review_calls: AtomicUsize::new(0),
+            find_coder_overrides: Mutex::new(BTreeMap::new()),
+            find_coder_hook: Mutex::new(None),
         }
     }
 
@@ -749,6 +760,19 @@ impl Paseo for MockPaseo {
     }
 
     async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>> {
+        let hook = self.find_coder_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(query.session).await;
+        }
+        if let Some(override_res) = self
+            .find_coder_overrides
+            .lock()
+            .unwrap()
+            .get(&query.session)
+            .cloned()
+        {
+            return override_res.map_err(AdapterError::unavailable);
+        }
         let guard = self.launched.lock().unwrap();
         if self.cook_launcher().is_some() {
             if let Some((_, cwd)) = guard.get(&query.session) {
@@ -32592,5 +32616,1012 @@ models = ["deepseek-r1"]
         let detail: Value = serde_json::from_str(latest.detail.as_deref().unwrap()).unwrap();
         assert_eq!(detail["tie_breaker"]["status"], "uncertain_prior_reviewers");
         close_writer(h.writer).await;
+    }
+}
+
+mod unlaunched_over_limit_coder_cleanup_tests {
+    use super::*;
+    use order_up_controller::builder_watcher::{
+        collect_diagnostic_snapshot, evaluate_tripwire, PendingSlotDiag,
+    };
+    use order_up_core::model::{
+        invalid_cook_attempt_message, AttemptCeiling, LOCAL_COOK_MAX_ATTEMPT,
+    };
+    use order_up_core::needs_you::{NeedsYouResolution, Superseded};
+    use order_up_db::{
+        InsertRunRequest, RecordAttemptEventRequest, RecordCodingSessionRequest,
+        RecordRoundRequest, RecordRunCheckpointRequest, RecordRunEventRequest,
+        UpdateRunFieldsRequest,
+    };
+
+    struct SeededFixture {
+        run_id: String,
+        attempt: i64,
+        session: Uuid,
+        work_candidate: PathBuf,
+        bundle_path: PathBuf,
+    }
+
+    async fn probe_occupied_providers(db: &OrderUpWriteDb) -> Vec<String> {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_c = Arc::clone(&captured);
+        let res = db
+            .begin_coding_assignment_selecting::<(), _>(move |busy| {
+                *captured_c.lock().unwrap() = busy.to_vec();
+                Err(order_up_core::OrderUpError::InvalidData(
+                    "occupancy probe".to_owned(),
+                ))
+            })
+            .await;
+        assert!(res.is_err(), "probe callback always aborts before writing");
+        let out = captured.lock().unwrap().clone();
+        out
+    }
+
+    async fn seed_closed_local_cook_attempt(
+        h: &TestHarness,
+        issue_id: i64,
+        attempt: i64,
+        provider: &str,
+        model: &str,
+        failure_summary: &str,
+    ) -> SeededFixture {
+        let inserted =
+            h.db.insert_run(InsertRunRequest {
+                run_id: None,
+                issue_id,
+                identifier: format!("SYN-{issue_id}"),
+                title: format!("Synthetic attempt {attempt} cleanup fixture"),
+                instructions: "Synthetic fixture for unlaunched coder cleanup.".to_owned(),
+                fingerprint: format!("fp-{issue_id}"),
+                target_id: "demo".to_owned(),
+                profile_hash: "prof-syn".to_owned(),
+                stage_id: String::new(),
+                stage_hash: Some("stage-syn".to_owned()),
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "needs_you".to_owned(),
+                initial_summary: "Initial failure before legacy retries.".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = inserted.run_id;
+
+        // Seed a verified attempt-1 checkpoint so we verify it is never deleted.
+        h.db.record_run_checkpoint(RecordRunCheckpointRequest {
+            id: None,
+            run_id: run_id.clone(),
+            attempt: 1,
+            created_at: None,
+            trigger: "verify_fail".to_owned(),
+            storage_kind: "local_patch".to_owned(),
+            base_sha: "1".repeat(40),
+            head_sha: Some("2".repeat(40)),
+            tree_sha: Some("3".repeat(40)),
+            patch_path: Some(
+                h.state_dir
+                    .join("inputs")
+                    .join(format!("{run_id}-att1.patch"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            remote_branch: None,
+            buzz_channel_id: None,
+            buzz_thread_root: None,
+            buzz_agent_pubkey: None,
+            buzz_sandbox_name: None,
+            buzz_checkpoint_key: None,
+            buzz_checkpoint_src: None,
+            provider: Some(provider.to_owned()),
+            model: Some(model.to_owned()),
+            profile_hash: "prof-syn".to_owned(),
+            stage_hash: Some("stage-syn".to_owned()),
+            fingerprint: format!("fp-{issue_id}"),
+            changed_paths: vec!["src/lib.rs".to_owned()],
+            diffstat: Some("1 file changed".to_owned()),
+            progress_json: "{}".to_owned(),
+            verification_status: "valid".to_owned(),
+            invalidation_reason: None,
+            verified_at: Some("2026-12-26T10:00:00+00:00".to_owned()),
+        })
+        .await
+        .unwrap();
+
+        // Advance through legacy unbounded retries until reaching `attempt`.
+        for cur in 1..attempt {
+            h.db.queue_retry(
+                run_id.clone(),
+                10,
+                10,
+                AttemptCeiling::Unbounded,
+                "prof-syn".to_owned(),
+                format!("fp-{issue_id}"),
+            )
+            .await
+            .unwrap();
+            if cur + 1 < attempt {
+                h.db.record_run_event(RecordRunEventRequest {
+                    run_id: run_id.clone(),
+                    stage: "needs_you".to_owned(),
+                    summary: format!("Synthetic attempt {} stopped", cur + 1),
+                    stamp: None,
+                    notice: None,
+                    emit_outbox: false,
+                })
+                .await
+                .unwrap();
+            }
+        }
+
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: run_id.clone(),
+            stage: "preparing".to_owned(),
+            summary: "Preparing clean checkout of `main`.".to_owned(),
+            stamp: None,
+            notice: Some("queued".to_owned()),
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+
+        // Create work-dir candidate files and base bundle that must survive reconciliation.
+        let work_dir = h
+            .state_dir
+            .join("work")
+            .join(&run_id)
+            .join(attempt.to_string());
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let work_candidate = work_dir.join("restored-candidate.txt");
+        std::fs::write(&work_candidate, "preserve candidate worktree state\n").unwrap();
+        let bundle_path = h
+            .state_dir
+            .join("inputs")
+            .join(format!("{run_id}-{attempt}-base.bundle"));
+        std::fs::write(&bundle_path, b"synthetic-bundle").unwrap();
+
+        let session = Uuid::new_v4();
+        let session_str = session.to_string();
+        h.db.begin_coding_assignment(
+            (provider.to_owned(), model.to_owned()),
+            RecordCodingSessionRequest {
+                run_id: run_id.clone(),
+                attempt,
+                session: session_str.clone(),
+                base: "a".repeat(40),
+                bundle: bundle_path.to_string_lossy().into_owned(),
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                preferences_json: "{}".to_owned(),
+                deadline_unix: 1_798_300_509.0,
+                agent_id: None,
+                coder_family: Some("synthetic".to_owned()),
+            },
+            RecordRoundRequest {
+                run_id: run_id.clone(),
+                attempt,
+                round: 1,
+                kind: "coder_assignment".to_owned(),
+                head: None,
+                started: String::new(),
+                finished: None,
+                outcome: Some("assigned".to_owned()),
+                detail: Some(
+                    json!({
+                        "assignment_version": 1,
+                        "role": "implement",
+                        "session": session_str,
+                        "coder": { "provider": provider, "model": model },
+                    })
+                    .to_string(),
+                ),
+                reviewer_provider: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        h.db.append_attempt_events(
+            run_id.clone(),
+            attempt,
+            vec![RecordAttemptEventRequest {
+                ts: None,
+                source: "controller".to_owned(),
+                kind: "checkpoint".to_owned(),
+                tool_name: Some("recover".to_owned()),
+                target: Some(format!("patch:{}", work_candidate.display())),
+                status: Some("restored".to_owned()),
+                summary: "Restored verified checkpoint before cook_session.".to_owned(),
+                digest: Some("3".repeat(40)),
+                source_event_id: format!("checkpoint:recover:{attempt}:fixture"),
+            }],
+        )
+        .await
+        .unwrap();
+
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: run_id.clone(),
+            stage: "needs_you".to_owned(),
+            summary: failure_summary.to_owned(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+
+        let closed =
+            h.db.close_resolved_needs_you(
+                run_id.clone(),
+                attempt,
+                NeedsYouResolution::Superseded(Superseded {
+                    replacement_run_id: Uuid::new_v4().to_string(),
+                    replacement_identifier: format!("SYN-{issue_id}-NEW"),
+                    replacement_stage: "pr_open".to_owned(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(closed, "synthetic fixture must close and queue cleanup");
+
+        SeededFixture {
+            run_id,
+            attempt,
+            session,
+            work_candidate,
+            bundle_path,
+        }
+    }
+
+    async fn watcher_orphan_snapshot(
+        config: &ControllerConfig,
+        state_dir: &Path,
+        db: &OrderUpWriteDb,
+    ) -> (Vec<PendingSlotDiag>, bool) {
+        let now = db.now() + time::Duration::minutes(45);
+        let runs = db.read_handle().all_runs().await.unwrap();
+        let pending_slots = db.pending_coder_cleanups().await.unwrap();
+        let policy = config.load_agent_policy();
+        let prefs = policy.effective_preferences(None);
+        let snap = collect_diagnostic_snapshot(
+            now,
+            state_dir,
+            0,
+            false,
+            &runs,
+            &pending_slots,
+            &[],
+            &policy,
+            &prefs,
+            &[],
+            &BTreeMap::new(),
+            None,
+            None,
+        );
+        let alerts = evaluate_tripwire(&snap);
+        let has_orphan_alert = alerts.iter().any(|a| a.code == "orphaned_coder_slot");
+        (snap.pending_coder_slots, has_orphan_alert)
+    }
+
+    #[tokio::test]
+    async fn local_cook_reconciles_unlaunched_over_limit_cleanup_records_and_converges_diagnostics()
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+        let a4_unreleased = seed_closed_local_cook_attempt(
+            &h,
+            901,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        let a4_released = seed_closed_local_cook_attempt(
+            &h,
+            902,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        let a5_unreleased = seed_closed_local_cook_attempt(
+            &h,
+            903,
+            5,
+            "kitchen-beta",
+            "model-beta",
+            &invalid_cook_attempt_message(5),
+        )
+        .await;
+        let a5_released = seed_closed_local_cook_attempt(
+            &h,
+            904,
+            5,
+            "kitchen-beta",
+            "model-beta",
+            &invalid_cook_attempt_message(5),
+        )
+        .await;
+
+        h.db.release_coder_slot(a4_released.run_id.clone(), a4_released.session.to_string())
+            .await
+            .unwrap();
+        h.db.release_coder_slot(a5_released.run_id.clone(), a5_released.session.to_string())
+            .await
+            .unwrap();
+
+        // Pre-reconciliation state: 4 pending records (2 unreleased + 2 released),
+        // 2 occupied coding slots, both providers marked busy, and watcher alerts active.
+        assert_eq!(h.db.pending_coder_cleanups().await.unwrap().len(), 4);
+        assert_eq!(h.db.coding_slots_used().await.unwrap(), 2);
+        let busy_before = probe_occupied_providers(&h.db).await;
+        assert!(busy_before.iter().any(|p| p == "kitchen-alpha"));
+        assert!(busy_before.iter().any(|p| p == "kitchen-beta"));
+        let (watcher_slots_before, orphan_alert_before) =
+            watcher_orphan_snapshot(h.controller.config(), &h.state_dir, &h.db).await;
+        assert_eq!(watcher_slots_before.len(), 4);
+        assert!(orphan_alert_before);
+
+        // Tick 1: reconciles all 4 unlaunched over-limit records cleanly.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+
+        assert!(h.db.pending_coder_cleanups().await.unwrap().is_empty());
+        assert_eq!(h.db.coding_slots_used().await.unwrap(), 0);
+        assert!(probe_occupied_providers(&h.db).await.is_empty());
+        let (watcher_slots_after, orphan_alert_after) =
+            watcher_orphan_snapshot(h.controller.config(), &h.state_dir, &h.db).await;
+        assert!(watcher_slots_after.is_empty());
+        assert!(!orphan_alert_after);
+        let rpc_slots = h
+            .controller
+            .handle_rpc(json!({ "action": "coder_slots" }))
+            .await
+            .unwrap();
+        assert!(rpc_slots.as_array().unwrap().is_empty());
+        assert!(h.paseo.stopped_agents.lock().unwrap().is_empty());
+        assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+
+        // Candidate files, bundles, checkpoints, recovery events, and run history remain intact.
+        for fixture in [&a4_unreleased, &a4_released, &a5_unreleased, &a5_released] {
+            assert!(
+                fixture.work_candidate.is_file(),
+                "candidate file in run work dir must be preserved"
+            );
+            assert!(
+                fixture.bundle_path.is_file(),
+                "base bundle must be preserved"
+            );
+            assert!(
+                h.db.latest_run_checkpoint(&fixture.run_id, Some(1))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "prior checkpoint must be preserved"
+            );
+            assert_eq!(
+                h.db.list_attempt_events(&fixture.run_id, Some(fixture.attempt), 20)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "recovery event must be preserved"
+            );
+            assert!(
+                h.db.coding_session(&fixture.run_id, fixture.attempt)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "coding_sessions history must be preserved"
+            );
+            let run =
+                h.db.read_handle()
+                    .run_by_id(&fixture.run_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(run.stage, "closed");
+            assert_eq!(run.attempt, fixture.attempt);
+        }
+
+        // Preserve the checkout limit for retries at LOCAL_COOK_MAX_ATTEMPT.
+        let capped_err =
+            h.db.queue_retry(
+                a4_unreleased.run_id.clone(),
+                10,
+                10,
+                AttemptCeiling::LocalCook,
+                "prof-syn".to_owned(),
+                "fp-901".to_owned(),
+            )
+            .await
+            .unwrap_err();
+        assert!(capped_err.to_string().contains("limited to 3 attempts"));
+
+        // Tick 2 (repeated tick): idempotent.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert!(h.db.pending_coder_cleanups().await.unwrap().is_empty());
+
+        // Simulated restart: close writer, reopen DB, construct a fresh Controller, run Tick 3.
+        let db_path = h.db_path.clone();
+        let state_dir = h.state_dir.clone();
+        let restart_cfg = h.controller.config().clone();
+        let tracker = Arc::clone(&h.tracker);
+        let github = Arc::clone(&h.github);
+        let paseo = Arc::clone(&h.paseo);
+        let verifier = Arc::clone(&h.verifier);
+        let channel = Arc::clone(&h._channel);
+        drop(h.controller);
+        drop(h.db);
+        close_writer(h.writer).await;
+
+        let (reopened_db, reopened_writer) =
+            OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let reopened_db = Arc::new(reopened_db);
+        let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+        let restarted = Controller::new(ControllerDeps {
+            config: Arc::new(restart_cfg),
+            db: reopened_db.clone(),
+            tracker,
+            github,
+            paseo,
+            verifier,
+            git: GitOps::new(runner.clone()),
+            runner,
+            channels: vec![channel],
+            inputs_dir: Arc::from(state_dir.join("inputs")),
+            enforce_signing: false,
+            enforce_secret_scan: false,
+            rollout_owner_uid: None,
+            cluster_capacity: None,
+            sandbox_control: None,
+            remote_execution: None,
+        });
+
+        restarted
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert!(reopened_db
+            .pending_coder_cleanups()
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(reopened_db.coding_slots_used().await.unwrap(), 0);
+        assert!(probe_occupied_providers(&reopened_db).await.is_empty());
+        let (watcher_slots_restarted, orphan_alert_restarted) =
+            watcher_orphan_snapshot(restarted.config(), &state_dir, &reopened_db).await;
+        assert!(watcher_slots_restarted.is_empty());
+        assert!(!orphan_alert_restarted);
+
+        drop(restarted);
+        drop(reopened_db);
+        close_writer(reopened_writer).await;
+    }
+
+    #[tokio::test]
+    async fn local_cook_unlaunched_over_limit_cleanup_preserves_negative_controls_and_write_races()
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+        // 1. Valid boundary (attempt == LOCAL_COOK_MAX_ATTEMPT == 3): must NOT bypass ordinary cleanup.
+        let valid_boundary = seed_closed_local_cook_attempt(
+            &h,
+            951,
+            LOCAL_COOK_MAX_ATTEMPT,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(LOCAL_COOK_MAX_ATTEMPT),
+        )
+        .await;
+
+        // 2. Manual hold on attempt 4.
+        let manual_hold = seed_closed_local_cook_attempt(
+            &h,
+            952,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.db.mark_pending_coder_cleanup_manual(manual_hold.session.to_string())
+            .await
+            .unwrap();
+
+        // 3. Bound agent on runs.agent_id for attempt 4.
+        let bound_run = seed_closed_local_cook_attempt(
+            &h,
+            953,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.db.update_run_fields(UpdateRunFieldsRequest {
+            run_id: bound_run.run_id.clone(),
+            agent_id: Some(Uuid::new_v4().to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // 4. Missing positive pre-launch failure evidence (missing agent_id alone is insufficient).
+        let missing_evidence = seed_closed_local_cook_attempt(
+            &h,
+            954,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            "Preparing timed out before coder started",
+        )
+        .await;
+
+        // 5. Changed session (coding_sessions overwritten with a different session UUID).
+        let changed_session = seed_closed_local_cook_attempt(
+            &h,
+            955,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.db.record_coding_session(RecordCodingSessionRequest {
+            run_id: changed_session.run_id.clone(),
+            attempt: changed_session.attempt,
+            session: Uuid::new_v4().to_string(),
+            base: "a".repeat(40),
+            bundle: changed_session.bundle_path.to_string_lossy().into_owned(),
+            provider: "kitchen-alpha".to_owned(),
+            model: "model-alpha".to_owned(),
+            preferences_json: "{}".to_owned(),
+            deadline_unix: 1_798_300_509.0,
+            agent_id: None,
+            coder_family: Some("synthetic".to_owned()),
+        })
+        .await
+        .unwrap();
+
+        // 6. Uncertain Paseo lookup (Err) on an otherwise eligible attempt 4.
+        let uncertain_paseo = seed_closed_local_cook_attempt(
+            &h,
+            956,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            uncertain_paseo.session,
+            Err("simulated paseo outage".to_owned()),
+        );
+
+        // 7. Potentially live / late-arriving session reported by Paseo (`Found`).
+        let late_arriving = seed_closed_local_cook_attempt(
+            &h,
+            957,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            late_arriving.session,
+            Ok(Some(ObservedSession::Found {
+                id: Uuid::new_v4(),
+                status: "running".to_owned(),
+                recovered_verdict: None,
+                remote_candidate: None,
+            })),
+        );
+
+        // 8. Ambiguous / conflicting session reported by Paseo (`Conflict`).
+        let conflict_paseo = seed_closed_local_cook_attempt(
+            &h,
+            958,
+            5,
+            "kitchen-beta",
+            "model-beta",
+            &invalid_cook_attempt_message(5),
+        )
+        .await;
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            conflict_paseo.session,
+            Ok(Some(ObservedSession::Conflict(
+                "Multiple agents claim the same coding session".to_owned(),
+            ))),
+        );
+
+        // 9. Existing cook attempt directory on disk.
+        let existing_cook_dir = seed_closed_local_cook_attempt(
+            &h,
+            959,
+            5,
+            "kitchen-beta",
+            "model-beta",
+            &invalid_cook_attempt_message(5),
+        )
+        .await;
+        let cook_attempt_path = h
+            .state_dir
+            .join(&existing_cook_dir.run_id)
+            .join(existing_cook_dir.attempt.to_string());
+        std::fs::create_dir_all(&cook_attempt_path).unwrap();
+
+        // 10. Write-time race: manual hold is flipped during the in-flight Paseo lookup.
+        let write_race = seed_closed_local_cook_attempt(
+            &h,
+            960,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        let db_for_hook = Arc::clone(&h.db);
+        let race_session = write_race.session;
+        *h.paseo.find_coder_hook.lock().unwrap() = Some(Arc::new(move |sess| {
+            let db_for_hook = Arc::clone(&db_for_hook);
+            Box::pin(async move {
+                if sess == race_session {
+                    db_for_hook
+                        .mark_pending_coder_cleanup_manual(race_session.to_string())
+                        .await
+                        .unwrap();
+                }
+            })
+        }));
+
+        // Tick 1: ALL 10 negative controls must be preserved.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+
+        let remaining_sessions: BTreeSet<String> =
+            h.db.pending_coder_cleanups()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.session)
+                .collect();
+        for expected_preserved in [
+            valid_boundary.session,
+            manual_hold.session,
+            bound_run.session,
+            missing_evidence.session,
+            changed_session.session,
+            uncertain_paseo.session,
+            late_arriving.session,
+            conflict_paseo.session,
+            existing_cook_dir.session,
+            write_race.session,
+        ] {
+            assert!(
+                remaining_sessions.contains(&expected_preserved.to_string()),
+                "negative control session {expected_preserved} must be preserved"
+            );
+        }
+        assert_eq!(remaining_sessions.len(), 10);
+
+        // Tick 2: once Paseo recovers for `uncertain_paseo` (returns Ok(None)) and
+        // reports an idle agent for valid boundary `attempt == 3`, those two converge
+        // through their respective paths while the other 8 stay preserved.
+        h.paseo
+            .find_coder_overrides
+            .lock()
+            .unwrap()
+            .remove(&uncertain_paseo.session);
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            valid_boundary.session,
+            Ok(Some(ObservedSession::Found {
+                id: Uuid::new_v4(),
+                status: "idle".to_owned(),
+                recovered_verdict: None,
+                remote_candidate: None,
+            })),
+        );
+
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+
+        let after_recovery: BTreeSet<String> =
+            h.db.pending_coder_cleanups()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.session)
+                .collect();
+        assert!(
+            !after_recovery.contains(&uncertain_paseo.session.to_string()),
+            "previously uncertain over-limit record should reconcile once Paseo confirms Ok(None)"
+        );
+        assert!(
+            !after_recovery.contains(&valid_boundary.session.to_string()),
+            "ordinary cleanup for valid attempt 3 must remain functional"
+        );
+        assert_eq!(after_recovery.len(), 8);
+
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn local_cook_contradictory_observations_and_checkout_race_persist_hold_across_restart() {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+        // 1. Paseo reports `Found` on Tick 1, then `None` on later ticks and after restart.
+        let found_then_gone = seed_closed_local_cook_attempt(
+            &h,
+            971,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            found_then_gone.session,
+            Ok(Some(ObservedSession::Found {
+                id: Uuid::new_v4(),
+                status: "running".to_owned(),
+                recovered_verdict: None,
+                remote_candidate: None,
+            })),
+        );
+
+        // 2. Paseo reports `Conflict` on Tick 1, then `None` on later ticks and after restart.
+        let conflict_then_gone = seed_closed_local_cook_attempt(
+            &h,
+            972,
+            5,
+            "kitchen-beta",
+            "model-beta",
+            &invalid_cook_attempt_message(5),
+        )
+        .await;
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            conflict_then_gone.session,
+            Ok(Some(ObservedSession::Conflict(
+                "Multiple agents claim the same coding session".to_owned(),
+            ))),
+        );
+
+        // 3. Cook attempt directory appears DURING the async Paseo lookup right before
+        // Paseo returns `Ok(None)`; post-lookup recheck must catch it and persist manual=1.
+        let checkout_race = seed_closed_local_cook_attempt(
+            &h,
+            973,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        let race_session = checkout_race.session;
+        let race_cook_dir = h
+            .state_dir
+            .join(&checkout_race.run_id)
+            .join(checkout_race.attempt.to_string());
+
+        // 4. Combined race + outage: cook attempt directory appears DURING the async Paseo
+        // lookup AND Paseo returns `Err(...)`. Checkout presence must take precedence over
+        // transient uncertainty and persist manual=1 so removing the directory before the
+        // next successful `Ok(None)` lookup cannot delete the row.
+        let checkout_race_with_outage = seed_closed_local_cook_attempt(
+            &h,
+            976,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            checkout_race_with_outage.session,
+            Err("transient paseo disconnect during checkout creation".to_owned()),
+        );
+        let outage_race_session = checkout_race_with_outage.session;
+        let outage_race_cook_dir = h
+            .state_dir
+            .join(&checkout_race_with_outage.run_id)
+            .join(checkout_race_with_outage.attempt.to_string());
+
+        let race_dir_for_hook = race_cook_dir.clone();
+        let outage_race_dir_for_hook = outage_race_cook_dir.clone();
+        *h.paseo.find_coder_hook.lock().unwrap() = Some(Arc::new(move |sess| {
+            let race_dir_for_hook = race_dir_for_hook.clone();
+            let outage_race_dir_for_hook = outage_race_dir_for_hook.clone();
+            Box::pin(async move {
+                if sess == race_session {
+                    std::fs::create_dir_all(&race_dir_for_hook).unwrap();
+                } else if sess == outage_race_session {
+                    std::fs::create_dir_all(&outage_race_dir_for_hook).unwrap();
+                }
+            })
+        }));
+
+        // 5. Cook attempt directory already existed before Tick 1, then disappears before Tick 2.
+        let pre_existing_dir = seed_closed_local_cook_attempt(
+            &h,
+            974,
+            5,
+            "kitchen-beta",
+            "model-beta",
+            &invalid_cook_attempt_message(5),
+        )
+        .await;
+        let pre_dir_path = h
+            .state_dir
+            .join(&pre_existing_dir.run_id)
+            .join(pre_existing_dir.attempt.to_string());
+        std::fs::create_dir_all(&pre_dir_path).unwrap();
+
+        // 6. Control: transient Paseo error (`Err`) with absent checkout must NOT set manual=1
+        // and must reconcile once Paseo recovers to `Ok(None)`.
+        let transient_outage = seed_closed_local_cook_attempt(
+            &h,
+            975,
+            4,
+            "kitchen-alpha",
+            "model-alpha",
+            &invalid_cook_attempt_message(4),
+        )
+        .await;
+        h.paseo.find_coder_overrides.lock().unwrap().insert(
+            transient_outage.session,
+            Err("transient paseo disconnect".to_owned()),
+        );
+
+        // Tick 1: contradictory cases (including combined race+outage) persist manual=1;
+        // pure transient outage stays manual=0.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+
+        let after_tick1: BTreeMap<String, i64> =
+            h.db.pending_coder_cleanups()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.session, r.manual))
+                .collect();
+        assert_eq!(after_tick1.len(), 6);
+        for held in [
+            found_then_gone.session,
+            conflict_then_gone.session,
+            checkout_race.session,
+            checkout_race_with_outage.session,
+            pre_existing_dir.session,
+        ] {
+            assert_eq!(
+                after_tick1.get(&held.to_string()),
+                Some(&1),
+                "contradictory session {held} must persist manual=1"
+            );
+        }
+        assert_eq!(
+            after_tick1.get(&transient_outage.session.to_string()),
+            Some(&0),
+            "transient lookup error must stay non-manual so it can retry"
+        );
+
+        // Clear all Paseo overrides, remove all cook directories, and clear the hook so Paseo
+        // now reports `Ok(None)` and disk shows absent checkouts for all 6 rows.
+        h.paseo.find_coder_overrides.lock().unwrap().clear();
+        *h.paseo.find_coder_hook.lock().unwrap() = None;
+        std::fs::remove_dir_all(&race_cook_dir).unwrap();
+        std::fs::remove_dir_all(&outage_race_cook_dir).unwrap();
+        std::fs::remove_dir_all(&pre_dir_path).unwrap();
+
+        // Tick 2: transient outage reconciles; all 5 previously contradictory rows stay held.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+
+        let after_tick2: BTreeMap<String, i64> =
+            h.db.pending_coder_cleanups()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.session, r.manual))
+                .collect();
+        assert_eq!(after_tick2.len(), 5);
+        assert!(!after_tick2.contains_key(&transient_outage.session.to_string()));
+        for held in [
+            found_then_gone.session,
+            conflict_then_gone.session,
+            checkout_race.session,
+            checkout_race_with_outage.session,
+            pre_existing_dir.session,
+        ] {
+            assert_eq!(after_tick2.get(&held.to_string()), Some(&1));
+        }
+
+        // Simulated restart: reopen DB + construct fresh Controller, run Tick 3 with Paseo
+        // returning Ok(None) and absent cook dirs; all 5 holds must survive restart.
+        let db_path = h.db_path.clone();
+        let state_dir = h.state_dir.clone();
+        let restart_cfg = h.controller.config().clone();
+        let tracker = Arc::clone(&h.tracker);
+        let github = Arc::clone(&h.github);
+        let paseo = Arc::clone(&h.paseo);
+        let verifier = Arc::clone(&h.verifier);
+        let channel = Arc::clone(&h._channel);
+        drop(h.controller);
+        drop(h.db);
+        close_writer(h.writer).await;
+
+        let (reopened_db, reopened_writer) =
+            OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let reopened_db = Arc::new(reopened_db);
+        let runner: Arc<dyn CommandRunner> = Arc::new(TokioCommandRunner::new());
+        let restarted = Controller::new(ControllerDeps {
+            config: Arc::new(restart_cfg),
+            db: reopened_db.clone(),
+            tracker,
+            github,
+            paseo,
+            verifier,
+            git: GitOps::new(runner.clone()),
+            runner,
+            channels: vec![channel],
+            inputs_dir: Arc::from(state_dir.join("inputs")),
+            enforce_signing: false,
+            enforce_secret_scan: false,
+            rollout_owner_uid: None,
+            cluster_capacity: None,
+            sandbox_control: None,
+            remote_execution: None,
+        });
+
+        restarted
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+
+        let after_restart: BTreeMap<String, i64> = reopened_db
+            .pending_coder_cleanups()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.session, r.manual))
+            .collect();
+        assert_eq!(after_restart.len(), 5);
+        for held in [
+            found_then_gone.session,
+            conflict_then_gone.session,
+            checkout_race.session,
+            checkout_race_with_outage.session,
+            pre_existing_dir.session,
+        ] {
+            assert_eq!(
+                after_restart.get(&held.to_string()),
+                Some(&1),
+                "contradictory hold for {held} must persist across restart"
+            );
+        }
+
+        drop(restarted);
+        drop(reopened_db);
+        close_writer(reopened_writer).await;
     }
 }
