@@ -857,12 +857,30 @@ pub struct PrObservationPage {
     pub next: Option<PrObservationCursor>,
 }
 
+/// One page as it was read. The write compares each URL again.
+struct PrObservationSnapshot {
+    scanned: usize,
+    next: Option<PrObservationCursor>,
+    /// Run ID, storage class and exact bytes of each row to observe.
+    rows: Vec<(String, String, Option<Vec<u8>>)>,
+}
+
 /// Limit the indexed run range, not the number of missing observations. Freeze
 /// the upper bound so continuous appends cannot starve older invalidations.
 pub(crate) async fn repair_run_pr_observations(
     conn: &mut SqliteConnection,
     cursor: Option<PrObservationCursor>,
 ) -> Result<Option<PrObservationPage>> {
+    match read_pr_observation_page(conn, cursor).await? {
+        Some(page) => write_pr_observation_page(conn, page).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn read_pr_observation_page(
+    conn: &mut SqliteConnection,
+    cursor: Option<PrObservationCursor>,
+) -> Result<Option<PrObservationSnapshot>> {
     if !crate::scorers::has_table(conn, "run_pr_observations").await? {
         return Ok(None);
     }
@@ -877,9 +895,11 @@ pub(crate) async fn repair_run_pr_observations(
             (i64::MIN, last.unwrap_or(i64::MIN))
         }
     };
-    // Already current rows advance the cursor without copying their URLs.
-    // Snapshot the page before writing. Invalid or absent legacy IDs cannot
-    // name an observation but must still count against the scan budget.
+    // Snapshot the page before writing. No trigger invalidates a row, so one
+    // at this parser version can be stale after an earlier release wrote the
+    // URL. Re-read every row this parser may replace. A newer parser's row only
+    // advances the cursor. Invalid or absent legacy IDs cannot name an
+    // observation but must still count against the scan budget.
     let rows = sqlx::query(
         "SELECT r.rowid AS position,
                 CASE WHEN o.run_id IS NULL AND typeof(r.id) = 'text'
@@ -887,7 +907,7 @@ pub(crate) async fn repair_run_pr_observations(
                 typeof(r.pr_url) AS kind,
                 CASE WHEN o.run_id IS NULL THEN CAST(r.pr_url AS BLOB) END AS raw
          FROM runs r LEFT JOIN run_pr_observations o
-           ON o.run_id = r.id AND o.parser_version >= ?
+           ON o.run_id = r.id AND o.parser_version > ?
          WHERE r.rowid BETWEEN ? AND ?
          ORDER BY r.rowid LIMIT ?",
     )
@@ -909,47 +929,100 @@ pub(crate) async fn repair_run_pr_observations(
         }
         _ => None,
     };
-    let mut repaired = 0;
+    let mut snapshot = Vec::with_capacity(scanned);
     for row in rows {
         let id: Option<&[u8]> = row.try_get("repair_id").map_err(db_err)?;
         let Some(run_id) = id.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
             continue;
         };
-        let kind: &str = row.try_get("kind").map_err(db_err)?;
-        let raw: Option<&[u8]> = row.try_get("raw").map_err(db_err)?;
-        repaired += apply_pr_observation(conn, run_id, kind, raw).await?;
+        snapshot.push((
+            run_id.to_owned(),
+            row.try_get("kind").map_err(db_err)?,
+            row.try_get("raw").map_err(db_err)?,
+        ));
     }
-    Ok(Some(PrObservationPage {
+    Ok(Some(PrObservationSnapshot {
         scanned,
-        repaired,
         next,
+        rows: snapshot,
     }))
 }
 
-/// Read after the statement (including triggers), in the caller's write transaction.
-/// Migration 0043 invalidates on raw changes. A surviving observation describes
-/// these same bytes, so only an older parser's result may be replaced.
-async fn observe_run_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result<()> {
-    if !crate::scorers::has_table(conn, "run_pr_observations").await? {
-        return Ok(());
+async fn write_pr_observation_page(
+    conn: &mut SqliteConnection,
+    page: PrObservationSnapshot,
+) -> Result<PrObservationPage> {
+    let mut repaired = 0;
+    for (run_id, kind, raw) in page.rows {
+        repaired += apply_pr_observation(conn, &run_id, &kind, raw.as_deref()).await?;
     }
-    // Do not ask SQLx to decode malformed legacy TEXT or coerce a BLOB to a URL.
-    let Some((kind, raw)) = sqlx::query_as::<_, (String, Option<Vec<u8>>)>(
-        "SELECT typeof(pr_url), CAST(pr_url AS BLOB) FROM runs WHERE id = ?",
-    )
-    .bind(run_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?
-    else {
-        return Ok(());
-    };
-    apply_pr_observation(conn, run_id, &kind, raw.as_deref()).await?;
-    Ok(())
+    Ok(PrObservationPage {
+        scanned: page.scanned,
+        repaired,
+        next: page.next,
+    })
+}
+
+/// Storage class and exact bytes of one run's `pr_url`. `None` means no run.
+/// SQLx is not asked to decode malformed legacy TEXT or coerce a BLOB to a URL.
+type StoredPrUrl = Option<(String, Option<Vec<u8>>)>;
+
+async fn stored_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result<StoredPrUrl> {
+    sqlx::query_as("SELECT typeof(pr_url), CAST(pr_url AS BLOB) FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_err)
+}
+
+/// Brackets one statement that inserts a run or writes `runs.pr_url`. Call
+/// `begin` before it and `finish` after it, in the same write transaction.
+/// Every such statement needs this: no trigger invalidates observations.
+///
+/// Nothing in the application deletes a run or changes its ID. A new statement
+/// that does must also delete the observation.
+#[must_use = "call finish after the statement"]
+pub(crate) struct PrUrlWrite<'a> {
+    run_id: &'a str,
+    before: StoredPrUrl,
+}
+
+impl<'a> PrUrlWrite<'a> {
+    pub(crate) async fn begin(conn: &mut SqliteConnection, run_id: &'a str) -> Result<Self> {
+        let before = if crate::scorers::has_table(conn, "run_pr_observations").await? {
+            stored_pr_url(conn, run_id).await?
+        } else {
+            None
+        };
+        Ok(Self { run_id, before })
+    }
+
+    /// Drop the observation if the stored bytes changed, then observe them.
+    /// Bytes that did not change keep a newer parser's result. A result of
+    /// this or an older parser is replaced, which repairs a row left behind by
+    /// an earlier release.
+    pub(crate) async fn finish(self, conn: &mut SqliteConnection) -> Result<()> {
+        if !crate::scorers::has_table(conn, "run_pr_observations").await? {
+            return Ok(());
+        }
+        let after = stored_pr_url(conn, self.run_id).await?;
+        if after != self.before {
+            sqlx::query("DELETE FROM run_pr_observations WHERE run_id = ?")
+                .bind(self.run_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        }
+        if let Some((kind, raw)) = after {
+            apply_pr_observation(conn, self.run_id, &kind, raw.as_deref()).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Compare identity, storage class and exact bytes (including NULL) again in
-/// the write. A stale snapshot or a newer parser result is a no-op.
+/// the write. A stale snapshot, an identical result or a newer parser's result
+/// is a no-op.
 async fn apply_pr_observation(
     conn: &mut SqliteConnection,
     run_id: &str,
@@ -984,7 +1057,12 @@ async fn apply_pr_observation(
             parser_version = excluded.parser_version, state = excluded.state,
             observed_authority = excluded.observed_authority, repository = excluded.repository,
             route = excluded.route, number_digits = excluded.number_digits
-         WHERE run_pr_observations.parser_version < excluded.parser_version",
+         WHERE run_pr_observations.parser_version <= excluded.parser_version
+           AND (run_pr_observations.parser_version, run_pr_observations.state,
+                run_pr_observations.observed_authority, run_pr_observations.repository,
+                run_pr_observations.route, run_pr_observations.number_digits)
+               IS NOT (excluded.parser_version, excluded.state, excluded.observed_authority,
+                excluded.repository, excluded.route, excluded.number_digits)",
     )
     .bind(PR_OBSERVATION_VERSION)
     .bind(state)
@@ -1112,6 +1190,7 @@ impl ControllerStore {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let stamp = format_utc_seconds(now);
 
+        let url_write = PrUrlWrite::begin(conn, &run_id).await?;
         let insert_res = sqlx::query(
             "INSERT INTO runs (
                 id, issue_id, identifier, title, instructions, fingerprint, stage,
@@ -1149,7 +1228,7 @@ impl ControllerStore {
             db_err(err)
         })?;
         if inserted.rows_affected() != 0 {
-            observe_run_pr_url(conn, &run_id).await?;
+            url_write.finish(conn).await?;
         }
 
         if req.initial_stage == "needs_you" {
@@ -1419,6 +1498,10 @@ impl ControllerStore {
         now: OffsetDateTime,
     ) -> Result<()> {
         let stamp = format_utc_seconds(now);
+        let url_write = match req.pr_url {
+            Some(_) => Some(PrUrlWrite::begin(conn, &req.run_id).await?),
+            None => None,
+        };
         let updated = sqlx::query(
             "UPDATE runs SET
                 stage = COALESCE(?, stage),
@@ -1449,8 +1532,8 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
-        if req.pr_url.is_some() && updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, &req.run_id).await?;
+        if let Some(url_write) = url_write.filter(|_| updated.rows_affected() != 0) {
+            url_write.finish(conn).await?;
         }
         Ok(())
     }
@@ -2018,6 +2101,7 @@ impl ControllerStore {
         if closed.rows_affected() == 0 {
             return Ok(false);
         }
+        let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let updated = sqlx::query(
             "UPDATE runs
              SET pr_url = ?, published_branch = ?, published_head = ?, updated = ?
@@ -2034,7 +2118,7 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, &req.run_id).await?;
+            url_write.finish(conn).await?;
         }
         self.record_run_event(
             conn,
@@ -2698,6 +2782,7 @@ impl ControllerStore {
             .run_by_id(conn, &req.run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let updated = sqlx::query("UPDATE runs SET pr_url = ? WHERE id = ?")
             .bind(&req.pr_url)
             .bind(&req.run_id)
@@ -2705,7 +2790,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, &req.run_id).await?;
+            url_write.finish(conn).await?;
         }
         sqlx::query("DELETE FROM publication_claims WHERE run_id = ?")
             .bind(&req.run_id)
@@ -2821,6 +2906,7 @@ impl ControllerStore {
         req: &RecordTerminalPrRequest,
         now: OffsetDateTime,
     ) -> Result<bool> {
+        let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let accepted = sqlx::query(
             "UPDATE runs SET pr_url = ?
              WHERE id = ? AND attempt = ? AND stage = ? AND pr_url IS ?",
@@ -2838,7 +2924,7 @@ impl ControllerStore {
         if accepted == 0 {
             return Ok(false);
         }
-        observe_run_pr_url(conn, &req.run_id).await?;
+        url_write.finish(conn).await?;
 
         for sql in [
             "DELETE FROM pr_ci_observations WHERE run_id = ? AND attempt = ?",
@@ -3030,6 +3116,7 @@ impl ControllerStore {
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
+        let url_write = PrUrlWrite::begin(conn, run_id).await?;
         let updated = sqlx::query("UPDATE runs SET pr_url = ?, updated = ? WHERE id = ?")
             .bind(url)
             .bind(&stamp)
@@ -3038,7 +3125,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, run_id).await?;
+            url_write.finish(conn).await?;
         }
         let content = format!(
             "A previously abandoned draft appeared on GitHub ({state_lower}): {url}\n\n<!-- kitchen:{}:{}:late-publication -->",
@@ -6797,5 +6884,95 @@ impl ControllerStore {
         )
         .await?;
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod pr_observation_tests {
+    use super::{read_pr_observation_page, write_pr_observation_page};
+    use sqlx::{Connection, SqliteConnection};
+
+    async fn run(conn: &mut SqliteConnection, sql: &'static str) {
+        sqlx::raw_sql(sql).execute(conn).await.unwrap();
+    }
+
+    async fn observations(conn: &mut SqliteConnection) -> Vec<(String, i64, String)> {
+        sqlx::query_as(
+            "SELECT run_id, parser_version, state FROM run_pr_observations ORDER BY run_id",
+        )
+        .fetch_all(conn)
+        .await
+        .unwrap()
+    }
+
+    fn rows(expected: &[(&str, i64, &str)]) -> Vec<(String, i64, String)> {
+        expected
+            .iter()
+            .map(|(id, version, state)| ((*id).to_owned(), *version, (*state).to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_page_write_skips_runs_that_changed_after_the_read() {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        crate::MIGRATOR.run(&mut conn).await.unwrap();
+        run(
+            &mut conn,
+            "WITH seed(n, id, url) AS (VALUES
+                (1, 'first', NULL), (2, 'deleted', NULL), (3, 'renamed', NULL),
+                (4, 'nullable', NULL), (5, 'type', 'x'), (6, 'suffix', 'x'||char(0)||'a'),
+                (7, 'newer', NULL), (8, 'web', char(11)||'https://A'||char(160)||
+                    'B/Org/Repo/pulls/18446744073709551616'),
+                (9, 'stale-deleted', 'x'), (10, 'stale-changed', 'x'))
+             INSERT INTO runs (rowid,id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated,pr_url)
+             SELECT n, id, n, 'T-'||n, 'title', '', id, 'merged', 'c', 'u', url FROM seed;
+             INSERT INTO run_pr_observations (run_id, parser_version, state)
+                VALUES ('stale-deleted', 1, 'blank'), ('stale-changed', 1, 'blank');",
+        )
+        .await;
+        let page = read_pr_observation_page(&mut conn, None)
+            .await
+            .unwrap()
+            .unwrap();
+        run(
+            &mut conn,
+            "DELETE FROM runs WHERE id IN ('deleted', 'stale-deleted');
+             UPDATE runs SET id = 'changed' WHERE id = 'renamed';
+             UPDATE runs SET pr_url = '' WHERE id = 'nullable';
+             UPDATE runs SET pr_url = CAST(pr_url AS BLOB) WHERE id = 'type';
+             UPDATE runs SET pr_url = 'x'||char(0)||'b' WHERE id = 'suffix';
+             UPDATE runs SET pr_url = NULL WHERE id = 'stale-changed';
+             INSERT INTO run_pr_observations (run_id, parser_version, state)
+                VALUES ('newer', 2, 'blank');",
+        )
+        .await;
+        let page = write_pr_observation_page(&mut conn, page).await.unwrap();
+        assert_eq!((page.scanned, page.repaired, page.next), (10, 2, None));
+        // The changed run keeps its old row until the next sweep reads it.
+        assert_eq!(
+            observations(&mut conn).await,
+            rows(&[
+                ("first", 1, "blank"),
+                ("newer", 2, "blank"),
+                ("stale-changed", 1, "blank"),
+                ("web", 1, "parsed"),
+            ])
+        );
+        let digits: String = sqlx::query_scalar(
+            "SELECT number_digits FROM run_pr_observations
+             WHERE run_id = 'web' AND observed_authority = 'a'||char(160)||'b'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(digits, "18446744073709551616");
+
+        // 'stale-changed' is already blank, which now matches its NULL URL.
+        let next = read_pr_observation_page(&mut conn, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let next = write_pr_observation_page(&mut conn, next).await.unwrap();
+        assert_eq!((next.scanned, next.repaired), (8, 4));
     }
 }
