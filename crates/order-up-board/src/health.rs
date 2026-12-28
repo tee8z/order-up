@@ -906,7 +906,13 @@ pub fn build(
                 "Long coding turn ({}m)",
                 last_activity_minutes.unwrap_or(0.0).round() as u64
             ))
-        } else if requires_attention {
+        } else if requires_attention
+            && !(status == "idle"
+                && attention_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|r| r.eq_ignore_ascii_case("finished")))
+        {
             Some(
                 attention_reason
                     .as_deref()
@@ -1619,5 +1625,43 @@ mod tests {
             .position(|a| a.agent_id == "agent-long")
             .unwrap();
         assert!(long_idx < archived_idx);
+    }
+
+    #[test]
+    fn idle_finished_agent_without_active_gate_does_not_inflate_stuck_count() {
+        let agents = vec![
+            PaseoAgent {
+                id: "agent-finished-chat".into(),
+                title: Some("Completed chat".into()),
+                status: "idle".into(),
+                requires_attention: true,
+                attention_reason: Some(" finished ".into()),
+                last_activity_at: Some(NOW - 300.0),
+                ..PaseoAgent::default()
+            },
+            PaseoAgent {
+                id: "agent-permission".into(),
+                title: Some("Needs approval".into()),
+                status: "idle".into(),
+                requires_attention: true,
+                attention_reason: Some("permission".into()),
+                last_activity_at: Some(NOW - 300.0),
+                ..PaseoAgent::default()
+            },
+        ];
+        let report = build(&[], &Ledger::default(), &agents, NOW, 24, None, None);
+        let finished = report
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "agent-finished-chat")
+            .unwrap();
+        assert_eq!(finished.stuck_reason, None);
+        let perm = report
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "agent-permission")
+            .unwrap();
+        assert_eq!(perm.stuck_reason.as_deref(), Some("Waiting: permission"));
+        assert_eq!(report.stuck_agent_count, 1);
     }
 }

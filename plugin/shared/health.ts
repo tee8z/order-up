@@ -79,6 +79,15 @@ export const projectHealthRow = z.object({
   unmeasuredOffender: z.boolean(),
 });
 
+export const ramAdviceStat = z.object({
+  project: z.string(),
+  gateClass: z.string(),
+  gates: z.number().int().nonnegative(),
+  meanRequestGib: z.number().nonnegative().nullable(),
+  meanPeakGib: z.number().nonnegative().nullable(),
+  advice: z.string(),
+});
+
 export const builderHealthReport = z.object({
   reachable: z.boolean(),
   errorMessage: z.string().nullable().default(null),
@@ -110,6 +119,7 @@ export const builderHealthReport = z.object({
   agents: z.array(agentHealthRow),
   models: z.array(modelHealthRow),
   projects: z.array(projectHealthRow),
+  ramAdvice: z.array(ramAdviceStat).default([]),
 });
 
 export type WaitCauseStat = z.infer<typeof waitCauseStat>;
@@ -117,6 +127,7 @@ export type TimelineSpan = z.infer<typeof timelineSpan>;
 export type AgentHealthRow = z.infer<typeof agentHealthRow>;
 export type ModelHealthRow = z.infer<typeof modelHealthRow>;
 export type ProjectHealthRow = z.infer<typeof projectHealthRow>;
+export type RamAdviceStat = z.infer<typeof ramAdviceStat>;
 export type BuilderHealthReport = z.infer<typeof builderHealthReport>;
 
 export const orderUpHealth = defineRpc({

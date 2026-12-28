@@ -243,3 +243,35 @@ test("health duration and percent formatters stay concise", () => {
   assert.equal(formatHealthPct(27.6), "28%");
   assert.equal(formatHealthPct(null), "—");
 });
+
+test("parseHealthPayload extracts RAM budget advice from scheduling groups", () => {
+  const parsed = parseHealthPayload({
+    window_hours: 24,
+    total_gates: 31,
+    scheduling: {
+      groups: [
+        {
+          project: "adbatch/trupe",
+          class: "normal",
+          gates: 31,
+          mean_request_gib: 15.3,
+          mean_peak_gib: 5.0,
+          advice: "Over-requested: 15.3 GiB avg vs 5.0 GiB avg peak (max 6.2 GiB across 31 gates). Consider ~9 GiB.",
+        },
+        {
+          project: "tee8z/noaa-oracle",
+          class: "normal",
+          gates: 10,
+          mean_request_gib: 6.0,
+          mean_peak_gib: 3.8,
+          advice: null,
+        },
+      ],
+    },
+  });
+  assert.equal(parsed.ramAdvice.length, 1);
+  assert.equal(parsed.ramAdvice[0].project, "adbatch/trupe");
+  assert.equal(parsed.ramAdvice[0].gateClass, "normal");
+  assert.equal(parsed.ramAdvice[0].gates, 31);
+  assert.match(parsed.ramAdvice[0].advice, /Consider ~9 GiB/);
+});
