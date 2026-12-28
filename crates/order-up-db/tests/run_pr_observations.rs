@@ -1,6 +1,6 @@
 use order_up_db::{
     CompleteLandConflictRecoveryRequest, CompletePublicationRequest, ControllerStore,
-    RecordTerminalPrRequest, UpdateRunFieldsRequest, MIGRATOR,
+    InsertRunRequest, RecordTerminalPrRequest, UpdateRunFieldsRequest, MIGRATOR,
 };
 use sqlx::{migrate::Migrator, Connection, SqliteConnection};
 use time::OffsetDateTime;
@@ -320,43 +320,133 @@ async fn observations_require_complete_lexical_fields_without_bounding_the_numbe
     }
 }
 
+async fn set_url(conn: &mut SqliteConnection, url: &str) {
+    let req = UpdateRunFieldsRequest {
+        run_id: "r".into(),
+        pr_url: Some(url.into()),
+        ..Default::default()
+    };
+    ControllerStore::default()
+        .update_run_fields(conn, &req, OffsetDateTime::UNIX_EPOCH)
+        .await
+        .unwrap();
+}
+
+/// A row no write of this release can produce, so only removing it clears it.
+async fn observe_as_newer_parser(conn: &mut SqliteConnection) {
+    sqlx::query("DELETE FROM run_pr_observations")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    observe(conn).await;
+    sqlx::query("UPDATE run_pr_observations SET parser_version = 2")
+        .execute(conn)
+        .await
+        .unwrap();
+}
+
+async fn observation(conn: &mut SqliteConnection) -> Option<(i64, String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT parser_version, state, number_digits FROM run_pr_observations WHERE run_id = 'r'",
+    )
+    .fetch_optional(conn)
+    .await
+    .unwrap()
+}
+
+fn parsed(version: i64, number: &str) -> Option<(i64, String, Option<String>)> {
+    Some((version, "parsed".into(), Some(number.into())))
+}
+
 #[tokio::test]
-async fn legacy_updates_invalidate_only_on_exact_url_or_identity_change() {
+async fn application_writes_replace_an_observation_only_when_url_bytes_change() {
     let mut conn = fresh().await;
     for (before, after) in [
-        (None, Some("")),
-        (Some(""), None),
-        (Some("A"), Some("a")),
-        (Some("a\0x"), Some("a\0y")),
+        (
+            "https://github.com/acme/repo/pull/1",
+            "https://github.com/Acme/repo/pull/1",
+        ),
+        (
+            "https://github.com/acme/repo/pull/1#a\0x",
+            "https://github.com/acme/repo/pull/1#a\0y",
+        ),
     ] {
-        sqlx::query("UPDATE runs SET pr_url = ?")
-            .bind(before)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        observe(&mut conn).await;
-        sqlx::query("UPDATE runs SET id = id, pr_url = ?, summary = 'new'")
-            .bind(before)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(count(&mut conn).await, 1);
-        sqlx::query("UPDATE runs SET pr_url = ?")
-            .bind(after)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(count(&mut conn).await, 0, "{before:?} -> {after:?}");
+        set_url(&mut conn, before).await;
+        observe_as_newer_parser(&mut conn).await;
+        set_url(&mut conn, before).await;
+        assert_eq!(observation(&mut conn).await, parsed(2, "1"), "{before:?}");
+        set_url(&mut conn, after).await;
+        let replaced = observation(&mut conn).await.unwrap();
+        assert_eq!(replaced.0, 1, "{before:?} -> {after:?}");
     }
+}
 
-    observe(&mut conn).await;
-    sqlx::query("UPDATE runs SET pr_url = CAST(pr_url AS BLOB)")
+#[tokio::test]
+async fn a_url_write_repairs_a_row_left_stale_by_an_earlier_release() {
+    let mut conn = fresh().await;
+    set_url(&mut conn, "https://github.com/acme/repo/pull/1").await;
+    // An earlier release writes the URL and leaves the observation alone.
+    sqlx::query("UPDATE runs SET pr_url = 'https://github.com/acme/repo/pull/2'")
         .execute(&mut conn)
         .await
         .unwrap();
-    assert_eq!(count(&mut conn).await, 0);
+    assert_eq!(observation(&mut conn).await, parsed(1, "1"));
+    set_url(&mut conn, "https://github.com/acme/repo/pull/2").await;
+    assert_eq!(observation(&mut conn).await, parsed(1, "2"));
+}
+
+#[tokio::test]
+async fn insert_clears_an_orphan_and_delete_cascades() {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    MIGRATOR.run(&mut conn).await.unwrap();
+    // A connection without foreign keys can leave an observation behind.
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    observe_as_newer_parser(&mut conn).await;
+    ControllerStore::default()
+        .insert_run(
+            &mut conn,
+            &InsertRunRequest {
+                run_id: Some("r".into()),
+                issue_id: 1,
+                identifier: "T-1".into(),
+                title: "title".into(),
+                instructions: String::new(),
+                fingerprint: "fp".into(),
+                target_id: "demo".into(),
+                profile_hash: String::new(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "queued".into(),
+                initial_summary: String::new(),
+            },
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        observation(&mut conn).await,
+        Some((1, "blank".into(), None))
+    );
+
+    // Application connections enforce foreign keys, which cascade the delete.
+    let mut conn = fresh().await;
     observe(&mut conn).await;
-    sqlx::query("UPDATE runs SET id = 'new'")
+    sqlx::query("DELETE FROM run_provenance")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM delivery_events")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM runs WHERE id = 'r'")
         .execute(&mut conn)
         .await
         .unwrap();
@@ -364,36 +454,81 @@ async fn legacy_updates_invalidate_only_on_exact_url_or_identity_change() {
 }
 
 #[tokio::test]
-async fn insert_same_id_replace_and_delete_invalidate_without_recursive_triggers_or_foreign_keys() {
+async fn every_url_writer_removes_the_previous_observation() {
     let mut conn = fresh().await;
-    sqlx::raw_sql("PRAGMA recursive_triggers = OFF; PRAGMA foreign_keys = OFF;")
+    let store = ControllerStore::default();
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let url = |n: u32| format!("https://github.com/acme/repo/pull/{n}");
+    sqlx::query("UPDATE runs SET head = 'h'")
         .execute(&mut conn)
         .await
         .unwrap();
-    for pragma in ["PRAGMA recursive_triggers", "PRAGMA foreign_keys"] {
-        let enabled: i64 = sqlx::query_scalar(pragma)
+    sqlx::query(
+        "INSERT INTO rounds (id, run_id, attempt, round, kind, outcome)
+         VALUES (1, 'r', 1, 1, 'land_conflict', 'queued')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    observe_as_newer_parser(&mut conn).await;
+    set_url(&mut conn, &url(2)).await;
+    assert_eq!(observation(&mut conn).await, parsed(1, "2"));
+
+    observe_as_newer_parser(&mut conn).await;
+    let recovery = CompleteLandConflictRecoveryRequest {
+        run_id: "r".into(),
+        attempt: 1,
+        round_id: 1,
+        head: "h".into(),
+        branch: "topic".into(),
+        pr_url: url(3),
+        summary: "resolved".into(),
+    };
+    store
+        .complete_land_conflict_recovery(&mut conn, &recovery, now)
+        .await
+        .unwrap();
+    assert_eq!(observation(&mut conn).await, parsed(1, "3"));
+
+    observe_as_newer_parser(&mut conn).await;
+    let publication = CompletePublicationRequest {
+        run_id: "r".into(),
+        pr_url: url(4),
+        summary: "published".into(),
+    };
+    store
+        .complete_publication(&mut conn, &publication, now)
+        .await
+        .unwrap();
+    assert_eq!(observation(&mut conn).await, parsed(1, "4"));
+
+    observe_as_newer_parser(&mut conn).await;
+    store
+        .record_late_abandoned_pr(&mut conn, "r", &url(5), "open", now)
+        .await
+        .unwrap();
+    assert_eq!(observation(&mut conn).await, parsed(1, "5"));
+
+    observe_as_newer_parser(&mut conn).await;
+    let terminal = RecordTerminalPrRequest {
+        run_id: "r".into(),
+        attempt: 1,
+        expected_stage: sqlx::query_scalar("SELECT stage FROM runs")
             .fetch_one(&mut conn)
             .await
-            .unwrap();
-        assert_eq!(enabled, 0);
-    }
-    observe(&mut conn).await;
-    sqlx::query("INSERT OR REPLACE INTO runs SELECT * FROM runs WHERE id = 'r'")
-        .execute(&mut conn)
+            .unwrap(),
+        expected_pr_url: Some(url(5)),
+        terminal_stage: "closed".into(),
+        pr_url: url(6),
+        opened_at: "2026-01-01T00:00:00Z".into(),
+        finished_at: "2026-01-02T00:00:00Z".into(),
+    };
+    assert!(store
+        .record_terminal_pr(&mut conn, &terminal, now)
         .await
-        .unwrap();
-    assert_eq!(count(&mut conn).await, 0);
-    observe(&mut conn).await;
-    sqlx::query("DELETE FROM runs WHERE id = 'r'")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(count(&mut conn).await, 0);
-
-    // Even an orphan left by a legacy connection cannot bind to a reused ID.
-    observe(&mut conn).await;
-    sqlx::query(INSERT_RUN).execute(&mut conn).await.unwrap();
-    assert_eq!(count(&mut conn).await, 0);
+        .unwrap());
+    assert_eq!(observation(&mut conn).await, parsed(1, "6"));
 }
 
 async fn assert_evidence(conn: &mut SqliteConnection, url: Option<&str>) {
@@ -444,7 +579,7 @@ async fn upgrade_legacy_write_rollback_down_and_reapply_preserve_evidence() {
     let upgrade = Migrator::with_migrations(
         MIGRATOR
             .iter()
-            .filter(|m| m.version <= 41 || m.version == 43)
+            .filter(|m| m.version <= 41 || m.version >= 43)
             .cloned()
             .collect(),
     );
@@ -466,11 +601,8 @@ async fn upgrade_legacy_write_rollback_down_and_reapply_preserve_evidence() {
         .await
         .unwrap();
     let mut tx = conn.begin().await.unwrap();
-    sqlx::query("UPDATE runs SET pr_url = NULL WHERE id = 'r'")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    assert_eq!(count(&mut tx).await, 0);
+    set_url(&mut tx, "https://github.com/Acme/Repo/pull/2").await;
+    assert_eq!(observation(&mut tx).await, parsed(1, "2"));
     tx.rollback().await.unwrap();
     assert_eq!(count(&mut conn).await, 1);
     assert_evidence(&mut conn, original).await;
@@ -492,20 +624,13 @@ async fn upgrade_legacy_write_rollback_down_and_reapply_preserve_evidence() {
     assert_eq!(count(&mut conn).await, 0);
     assert_evidence(&mut conn, None).await;
 
-    sqlx::query(
-        "INSERT INTO run_pr_observations (run_id, parser_version, state) VALUES ('r', 1, 'blank')",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    assert_eq!(count(&mut conn).await, 1);
-    sqlx::query("UPDATE runs SET pr_url = ? WHERE id = 'r'")
-        .bind(original)
-        .execute(&mut conn)
+    set_url(&mut conn, original.unwrap()).await;
+    assert_eq!(observation(&mut conn).await, parsed(1, "1"));
+    let stored: Option<String> = sqlx::query_scalar("SELECT pr_url FROM runs WHERE id = 'r'")
+        .fetch_one(&mut conn)
         .await
         .unwrap();
-    assert_eq!(count(&mut conn).await, 0);
-    assert_evidence(&mut conn, original).await;
+    assert_eq!(stored.as_deref(), original);
 }
 
 #[tokio::test]
@@ -542,10 +667,7 @@ async fn migrator_fills_41_after_43_without_losing_observations_or_invalidation(
         "{err}"
     );
 
-    MIGRATOR
-        .run_direct(Some(43), &mut conn, false)
-        .await
-        .unwrap();
+    MIGRATOR.run_direct(None, &mut conn, false).await.unwrap();
     let after: Vec<i64> = sqlx::query_scalar(VERSIONS)
         .fetch_all(&mut conn)
         .await
@@ -560,9 +682,6 @@ async fn migrator_fills_41_after_43_without_losing_observations_or_invalidation(
     .await
     .unwrap();
     assert_eq!(digits, "1");
-    sqlx::query("UPDATE runs SET pr_url = NULL WHERE id = 'r'")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(count(&mut conn).await, 0);
+    set_url(&mut conn, "https://github.com/Acme/Repo/pull/2").await;
+    assert_eq!(observation(&mut conn).await, parsed(1, "2"));
 }

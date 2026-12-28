@@ -1807,12 +1807,14 @@ impl OrderUpWriteDb {
         run_id: String,
         pr_url: String,
     ) -> std::result::Result<(), OrderWriteError> {
+        let url_write = crate::controller_store::PrUrlWrite::begin(conn, &run_id).await?;
         sqlx::query("UPDATE runs SET pr_url = ? WHERE id = ?")
             .bind(&pr_url)
             .bind(&run_id)
             .execute(&mut *conn)
             .await
             .map_err(OrderWriteError::from)?;
+        url_write.finish(conn).await?;
         Ok(())
     }
 

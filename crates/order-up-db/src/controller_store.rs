@@ -833,25 +833,70 @@ async fn identify_owner_call(
 
 const PR_OBSERVATION_VERSION: i64 = 1;
 
-/// Read after the statement (including triggers), in the caller's write transaction.
-/// Migration 0043 invalidates on raw changes. A surviving observation describes
-/// these same bytes, so only an older parser's result may be replaced.
-async fn observe_run_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result<()> {
-    if !crate::scorers::has_table(conn, "run_pr_observations").await? {
-        return Ok(());
+/// Storage class and exact bytes of one run's `pr_url`. `None` means no run.
+/// SQLx is not asked to decode malformed legacy TEXT or coerce a BLOB to a URL.
+type StoredPrUrl = Option<(String, Option<Vec<u8>>)>;
+
+async fn stored_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result<StoredPrUrl> {
+    sqlx::query_as("SELECT typeof(pr_url), CAST(pr_url AS BLOB) FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_err)
+}
+
+/// Brackets one statement that inserts a run or writes `runs.pr_url`. Call
+/// `begin` before it and `finish` after it, in the same write transaction.
+/// Every such statement needs this: no trigger invalidates observations.
+///
+/// Nothing in the application deletes a run or changes its ID. A new statement
+/// that does must also delete the observation.
+#[must_use = "call finish after the statement"]
+pub(crate) struct PrUrlWrite<'a> {
+    run_id: &'a str,
+    before: StoredPrUrl,
+}
+
+impl<'a> PrUrlWrite<'a> {
+    pub(crate) async fn begin(conn: &mut SqliteConnection, run_id: &'a str) -> Result<Self> {
+        let before = if crate::scorers::has_table(conn, "run_pr_observations").await? {
+            stored_pr_url(conn, run_id).await?
+        } else {
+            None
+        };
+        Ok(Self { run_id, before })
     }
-    // Do not ask SQLx to decode malformed legacy TEXT or coerce a BLOB to a URL.
-    let Some((kind, raw)) = sqlx::query_as::<_, (String, Option<Vec<u8>>)>(
-        "SELECT typeof(pr_url), CAST(pr_url AS BLOB) FROM runs WHERE id = ?",
-    )
-    .bind(run_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?
-    else {
-        return Ok(());
-    };
-    let observation = match (kind.as_str(), raw.as_deref()) {
+
+    /// Drop the observation if the stored bytes changed, then observe them.
+    /// Bytes that did not change keep a newer parser's result. A result of
+    /// this or an older parser is replaced, which repairs a row left behind by
+    /// an earlier release.
+    pub(crate) async fn finish(self, conn: &mut SqliteConnection) -> Result<()> {
+        if !crate::scorers::has_table(conn, "run_pr_observations").await? {
+            return Ok(());
+        }
+        let after = stored_pr_url(conn, self.run_id).await?;
+        if after != self.before {
+            sqlx::query("DELETE FROM run_pr_observations WHERE run_id = ?")
+                .bind(self.run_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        }
+        match after {
+            Some((kind, raw)) => observe_pr_url(conn, self.run_id, &kind, raw.as_deref()).await,
+            None => Ok(()),
+        }
+    }
+}
+
+async fn observe_pr_url(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    kind: &str,
+    raw: Option<&[u8]>,
+) -> Result<()> {
+    let observation = match (kind, raw) {
         ("null", None) => PrUrlObservation::Blank,
         ("text", Some(bytes)) => match std::str::from_utf8(bytes) {
             Ok(url) => PrUrlObservation::parse(Some(url)),
@@ -879,7 +924,7 @@ async fn observe_run_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result
             parser_version = excluded.parser_version, state = excluded.state,
             observed_authority = excluded.observed_authority, repository = excluded.repository,
             route = excluded.route, number_digits = excluded.number_digits
-         WHERE run_pr_observations.parser_version < excluded.parser_version",
+         WHERE run_pr_observations.parser_version <= excluded.parser_version",
     )
     .bind(PR_OBSERVATION_VERSION)
     .bind(state)
@@ -889,7 +934,7 @@ async fn observe_run_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result
     .bind(digits)
     .bind(run_id)
     .bind(kind)
-    .bind(raw.as_deref())
+    .bind(raw)
     .execute(conn)
     .await
     .map_err(db_err)?;
@@ -1007,6 +1052,7 @@ impl ControllerStore {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let stamp = format_utc_seconds(now);
 
+        let url_write = PrUrlWrite::begin(conn, &run_id).await?;
         let insert_res = sqlx::query(
             "INSERT INTO runs (
                 id, issue_id, identifier, title, instructions, fingerprint, stage,
@@ -1044,7 +1090,7 @@ impl ControllerStore {
             db_err(err)
         })?;
         if inserted.rows_affected() != 0 {
-            observe_run_pr_url(conn, &run_id).await?;
+            url_write.finish(conn).await?;
         }
 
         if req.initial_stage == "needs_you" {
@@ -1280,6 +1326,10 @@ impl ControllerStore {
         now: OffsetDateTime,
     ) -> Result<()> {
         let stamp = format_utc_seconds(now);
+        let url_write = match req.pr_url {
+            Some(_) => Some(PrUrlWrite::begin(conn, &req.run_id).await?),
+            None => None,
+        };
         let updated = sqlx::query(
             "UPDATE runs SET
                 stage = COALESCE(?, stage),
@@ -1310,8 +1360,8 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
-        if req.pr_url.is_some() && updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, &req.run_id).await?;
+        if let Some(url_write) = url_write.filter(|_| updated.rows_affected() != 0) {
+            url_write.finish(conn).await?;
         }
         Ok(())
     }
@@ -1878,6 +1928,7 @@ impl ControllerStore {
         if closed.rows_affected() == 0 {
             return Ok(false);
         }
+        let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let updated = sqlx::query(
             "UPDATE runs
              SET pr_url = ?, published_branch = ?, published_head = ?, updated = ?
@@ -1894,7 +1945,7 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, &req.run_id).await?;
+            url_write.finish(conn).await?;
         }
         self.record_run_event(
             conn,
@@ -2557,6 +2608,7 @@ impl ControllerStore {
             .run_by_id(conn, &req.run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let updated = sqlx::query("UPDATE runs SET pr_url = ? WHERE id = ?")
             .bind(&req.pr_url)
             .bind(&req.run_id)
@@ -2564,7 +2616,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, &req.run_id).await?;
+            url_write.finish(conn).await?;
         }
         sqlx::query("DELETE FROM publication_claims WHERE run_id = ?")
             .bind(&req.run_id)
@@ -2680,6 +2732,7 @@ impl ControllerStore {
         req: &RecordTerminalPrRequest,
         now: OffsetDateTime,
     ) -> Result<bool> {
+        let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let accepted = sqlx::query(
             "UPDATE runs SET pr_url = ?
              WHERE id = ? AND attempt = ? AND stage = ? AND pr_url IS ?",
@@ -2697,7 +2750,7 @@ impl ControllerStore {
         if accepted == 0 {
             return Ok(false);
         }
-        observe_run_pr_url(conn, &req.run_id).await?;
+        url_write.finish(conn).await?;
 
         for sql in [
             "DELETE FROM pr_ci_observations WHERE run_id = ? AND attempt = ?",
@@ -2795,6 +2848,7 @@ impl ControllerStore {
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
+        let url_write = PrUrlWrite::begin(conn, run_id).await?;
         let updated = sqlx::query("UPDATE runs SET pr_url = ?, updated = ? WHERE id = ?")
             .bind(url)
             .bind(&stamp)
@@ -2803,7 +2857,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            observe_run_pr_url(conn, run_id).await?;
+            url_write.finish(conn).await?;
         }
         let content = format!(
             "A previously abandoned draft appeared on GitHub ({state_lower}): {url}\n\n<!-- kitchen:{}:{}:late-publication -->",
