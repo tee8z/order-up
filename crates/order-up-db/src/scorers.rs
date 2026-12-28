@@ -1603,34 +1603,35 @@ pub async fn list_quality_scorer_candidates_sql(
     let has_run_provenance = has_table(conn, "run_provenance").await?;
     let has_verification_phase_telemetry = has_table(conn, "verification_phase_telemetry").await?;
     let has_land_queue = has_table(conn, "land_queue").await?;
-    let pr_url_repo_valid = i64::from(auth_lc.is_some() && is_normalized_pr_repository(&repo_lc));
-    let expected_auth_bind = auth_lc.clone().unwrap_or_default();
-    let expected_rp_auth = expected_auth_bind.clone();
-    let has_trusted_auth: i64 = i64::from(auth_lc.is_some());
-    let repo_char_len = repo_lc.chars().count() as i64;
+    let expected_rp_auth = auth_lc.clone().unwrap_or_default();
 
-    // Apply exact PR URL parsing and repository provenance filtering inside SQL
-    // BEFORE `LIMIT` so any number of newer malformed PR URLs or mismatched runs
-    // can never starve an older verified candidate.
+    // Only web targets use URL evidence before LIMIT. Local targets still need
+    // the raw URL to redact it from the title and summary after selection.
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         "WITH base_runs AS (
              SELECT r.id, r.target_id, r.identifier, r.title, r.stage, r.attempt,
-                    r.pr_url, r.head, r.summary, r.created, r.updated,
+                    r.pr_url, r.head, r.summary, r.created, r.updated",
+    );
+    if auth_lc.is_some() {
+        qb.push(
+            ",
                     CASE
                         WHEN r.pr_url IS NOT NULL
                              AND instr(CAST(r.pr_url AS BLOB), X'00') > 0
                         THEN 1
                         ELSE 0
                     END AS pr_has_nul,
-                    trim(coalesce(r.pr_url, ''), ' ' || char(9, 10, 11, 12, 13)) AS pr_trim
-             FROM runs r
-             WHERE r.target_id = ",
-    );
-    qb.push_bind(target_id.trim().to_owned())
+                    trim(coalesce(r.pr_url, ''), ' ' || char(9, 10, 11, 12, 13)) AS pr_trim",
+        );
+    }
+    qb.push(" FROM runs r WHERE r.target_id = ")
+        .push_bind(target_id.trim().to_owned())
         .push(" AND r.updated >= ")
         .push_bind(since_iso.to_owned())
-        .push(" AND r.stage IN ('merged', 'done', 'pr_open', 'failed', 'closed', 'interrupted', 'cancelled')
-         ),
+        .push(" AND r.stage IN ('merged', 'done', 'pr_open', 'failed', 'closed', 'interrupted', 'cancelled'))");
+    let candidate_source = if let Some(authority) = auth_lc.as_deref() {
+        let repo_char_len = repo_lc.chars().count() as i64;
+        qb.push(",
          pr_stripped AS (
              SELECT b.*,
                     CASE
@@ -1672,40 +1673,40 @@ pub async fn list_quality_scorer_candidates_sql(
              SELECT p.*,
                     CASE
                         WHEN ")
-        .push_bind(pr_url_repo_valid)
-        .push(" = 0 OR p.url_path IS NULL OR p.url_authority IS NULL OR p.url_authority != ")
-        .push_bind(expected_auth_bind)
-        .push(" THEN NULL
+            .push_bind(i64::from(is_normalized_pr_repository(&repo_lc)))
+            .push(" = 0 OR p.url_path IS NULL OR p.url_authority IS NULL OR p.url_authority != ")
+            .push_bind(authority)
+            .push(" THEN NULL
                         WHEN lower(substr(p.url_path, 1, ")
-        .push_bind(repo_char_len)
-        .push(")) = ")
-        .push_bind(repo_lc.clone())
-        .push(" AND substr(p.url_path, ")
-        .push_bind(repo_char_len + 1)
-        .push(", 18) = '/-/merge_requests/'
+            .push_bind(repo_char_len)
+            .push(")) = ")
+            .push_bind(repo_lc.clone())
+            .push(" AND substr(p.url_path, ")
+            .push_bind(repo_char_len + 1)
+            .push(", 18) = '/-/merge_requests/'
                         THEN substr(p.url_path, ")
-        .push_bind(repo_char_len + 19)
-        .push(")
+            .push_bind(repo_char_len + 19)
+            .push(")
                         WHEN lower(substr(p.url_path, 1, ")
-        .push_bind(repo_char_len)
-        .push(")) = ")
-        .push_bind(repo_lc.clone())
-        .push(" AND substr(p.url_path, ")
-        .push_bind(repo_char_len + 1)
-        .push(", 7) = '/pulls/'
+            .push_bind(repo_char_len)
+            .push(")) = ")
+            .push_bind(repo_lc.clone())
+            .push(" AND substr(p.url_path, ")
+            .push_bind(repo_char_len + 1)
+            .push(", 7) = '/pulls/'
                         THEN substr(p.url_path, ")
-        .push_bind(repo_char_len + 8)
-        .push(")
+            .push_bind(repo_char_len + 8)
+            .push(")
                         WHEN lower(substr(p.url_path, 1, ")
-        .push_bind(repo_char_len)
-        .push(")) = ")
-        .push_bind(repo_lc.clone())
-        .push(" AND substr(p.url_path, ")
-        .push_bind(repo_char_len + 1)
-        .push(", 6) = '/pull/'
+            .push_bind(repo_char_len)
+            .push(")) = ")
+            .push_bind(repo_lc.clone())
+            .push(" AND substr(p.url_path, ")
+            .push_bind(repo_char_len + 1)
+            .push(", 6) = '/pull/'
                         THEN substr(p.url_path, ")
-        .push_bind(repo_char_len + 7)
-        .push(")
+            .push_bind(repo_char_len + 7)
+            .push(")
                         ELSE NULL
                     END AS url_tail
              FROM pr_path p
@@ -1731,20 +1732,26 @@ pub async fn list_quality_scorer_candidates_sql(
                         ELSE 0
                     END AS pr_url_matches_repo
              FROM pr_num n
-         )
-         SELECT r.id, r.target_id, r.identifier, r.title, r.stage, r.attempt,
-                r.pr_url, r.head, r.summary, r.created, r.updated
-         FROM pr_eval r
-         WHERE ");
+         )");
+        "pr_eval"
+    } else {
+        "base_runs"
+    };
+    qb.push(
+        " SELECT r.id, r.target_id, r.identifier, r.title, r.stage, r.attempt,
+                r.pr_url, r.head, r.summary, r.created, r.updated FROM ",
+    )
+    .push(candidate_source)
+    .push(" r WHERE ");
 
     // Require at least one positive provenance source BEFORE LIMIT:
-    // - For web-forge targets (`has_trusted_auth == 1`), require forge-qualified evidence
+    // - For web-forge targets, require forge-qualified evidence
     //   (`run_provenance` matching `(repository, forge_authority)` OR a verified matching PR URL)
     //   so slug-only legacy telemetry/land_queue/prior scores can never cross a same-slug
     //   forge reassignment.
-    // - For local/non-web remotes (`has_trusted_auth == 0`), durable repository provenance
+    // - For local/non-web remotes, durable repository provenance
     //   authorizes the run while unverified PR URLs never qualify as positive provenance.
-    if has_trusted_auth == 1 {
+    if auth_lc.is_some() {
         qb.push("(");
         if has_run_provenance {
             qb.push("EXISTS (SELECT 1 FROM run_provenance rp WHERE rp.run_id = r.id AND lower(trim(rp.repository)) = ")
@@ -1794,8 +1801,7 @@ pub async fn list_quality_scorer_candidates_sql(
     // Reject any run with disagreeing provenance in any durable table (including a
     // disagreeing creation-time forge authority). When a trusted web forge authority
     // is configured, also reject any non-empty PR URL that fails exact authority+repo
-    // matching; for local/non-web remotes (`has_trusted_auth = 0`), durable provenance
-    // still authorizes the run while the unverified PR URL is excluded from evidence.
+    // matching.
     if has_run_provenance {
         qb.push(" AND NOT EXISTS (SELECT 1 FROM run_provenance rp WHERE rp.run_id = r.id AND ((trim(rp.repository) != '' AND lower(trim(rp.repository)) != ")
             .push_bind(repo_lc.clone())
@@ -1815,9 +1821,10 @@ pub async fn list_quality_scorer_candidates_sql(
     }
     qb.push(" AND NOT EXISTS (SELECT 1 FROM post_run_quality_scores pq WHERE pq.run_id = r.id AND pq.repository IS NOT NULL AND trim(pq.repository) != '' AND lower(trim(pq.repository)) != ")
         .push_bind(repo_lc.clone())
-        .push(") AND (")
-        .push_bind(has_trusted_auth)
-        .push(" = 0 OR (r.pr_has_nul = 0 AND (r.pr_trim = '' OR r.pr_url_matches_repo = 1)))");
+        .push(")");
+    if auth_lc.is_some() {
+        qb.push(" AND r.pr_has_nul = 0 AND (r.pr_trim = '' OR r.pr_url_matches_repo = 1)");
+    }
 
     // Filter runs that still have pending rubrics BEFORE applying LIMIT.
     qb.push(
@@ -2712,6 +2719,45 @@ mod tests {
                     assert_eq!(row.summary, "Summary [redacted-unverified-url]");
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn candidates_filter_local_conflicts_before_limit_and_redact_unverified_urls() {
+        for raw in [
+            "https://GitHub.com/Acme/Alpha/pull/invalid",
+            "https://GitHub.com/Acme/Alpha/pull/18446744073709551616",
+        ] {
+            let mut conn = setup_db().await;
+            let now = OffsetDateTime::UNIX_EPOCH;
+            for (id, url, stamp) in [("older", Some(raw), 1), ("newer", None, 2)] {
+                seed_candidate(&mut conn, id, url, stamp).await;
+                record_run_repository_sql(&mut conn, id, "alpha", "acme/alpha", None, now)
+                    .await
+                    .unwrap();
+            }
+            let initial = candidates(&mut conn, None, 1).await;
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].run_id, "newer");
+
+            // A different rubric conflicts with the newer run's creation provenance
+            // while leaving the requested efficiency rubric pending.
+            let prior = base_req("prior", "acme/other", "newer", "quality");
+            record_quality_score_sql(&mut conn, &prior, now)
+                .await
+                .unwrap();
+
+            let rows = candidates(&mut conn, None, 1).await;
+            assert_eq!(rows.len(), 1, "{raw}");
+            let row = &rows[0];
+            assert_eq!(row.run_id, "older");
+            assert_eq!(row.pr_url, None);
+            assert_eq!(row.title, "Title [redacted-unverified-url]");
+            assert_eq!(row.summary, "Summary [redacted-unverified-url]");
+            assert!(row
+                .evidence_refs
+                .iter()
+                .all(|e| e.kind != "pr" && e.ref_id != raw));
         }
     }
 
