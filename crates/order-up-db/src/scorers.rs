@@ -2521,6 +2521,207 @@ mod tests {
         assert_eq!(summary_eff.scored_count, 1);
     }
 
+    async fn seed_candidate(
+        conn: &mut SqliteConnection,
+        id: &str,
+        url: Option<&str>,
+        updated: i64,
+    ) {
+        let stamp = format_utc_seconds(OffsetDateTime::from_unix_timestamp(updated).unwrap());
+        let text = url.unwrap_or_default().trim();
+        sqlx::query(
+            "INSERT INTO runs (id, issue_id, identifier, title, instructions, fingerprint, stage,
+                               created, updated, target_id, summary, pr_url)
+             VALUES (?1, 1, ?1, ?2, '', ?1, 'merged', ?3, ?3, 'alpha', ?4, ?5)",
+        )
+        .bind(id)
+        .bind(format!("Title {text}"))
+        .bind(stamp)
+        .bind(format!("Summary {}", text.to_ascii_lowercase()))
+        .bind(url)
+        .execute(conn)
+        .await
+        .unwrap();
+    }
+
+    async fn candidates(
+        conn: &mut SqliteConnection,
+        authority: Option<&str>,
+        limit: i64,
+    ) -> Vec<QualityScorerCandidate> {
+        list_quality_scorer_candidates_sql(
+            conn,
+            "alpha",
+            "acme/alpha",
+            authority,
+            &format_utc_seconds(OffsetDateTime::UNIX_EPOCH),
+            &[("efficiency".to_owned(), "v1".to_owned())],
+            limit,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn candidates_distinguish_url_exclusion_from_post_limit_rejection() {
+        let mut conn = setup_db().await;
+        // The older rows tie on updated. The id tie-break puts c before a.
+        for (id, stamp) in [("a", 1), ("c", 1), ("b", 2)] {
+            seed_candidate(&mut conn, id, None, stamp).await;
+            record_run_repository_sql(
+                &mut conn,
+                id,
+                "alpha",
+                "Acme/Alpha",
+                Some("github.com"),
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Observed results at limits 1 and 2. SQL trims ASCII whitespace and accepts
+        // unbounded decimal digits. A later u64 parse can drop a row without refilling.
+        let accepted: [&[&str]; 2] = [&["b"], &["b", "c"]];
+        let excluded: [&[&str]; 2] = [&["c"], &["c", "a"]];
+        let overflow: [&[&str]; 2] = [&[], &["c"]];
+        for (url, expected) in [
+            ("", accepted),
+            (" \t\n\u{b}\u{c}\r", accepted),
+            ("\t https://GitHub.com/Acme/Alpha/pull/1 \r\n", accepted),
+            (
+                "https://github.com/acme/alpha/pull/18446744073709551615",
+                accepted,
+            ),
+            (
+                "https://github.com/acme/alpha/pull/18446744073709551616",
+                overflow,
+            ),
+            ("http://github.com/acme/alpha/pulls/3/files?x#y", accepted),
+            (
+                "https://github.com/acme/alpha/-/merge_requests/4#note",
+                accepted,
+            ),
+            ("https://github.com/acme/alpha/pull/5?query#note", accepted),
+            ("\u{a0}https://github.com/acme/alpha/pull/1", excluded),
+            ("https://github.com/acme/alpha/pull/1\u{2003}", excluded),
+            ("\u{a0}", excluded),
+            ("https://github.com/acme/alpha/pull/0", excluded),
+            ("https://github.com/acme/alpha/pull/01", excluded),
+            ("https://github.com/acme/alpha/pull/1x", excluded),
+            ("https://github.com/acme/alpha/pull/1?x\0", excluded),
+            ("https://github.com/acme/alpha/Pull/1", excluded),
+            ("HTTPS://github.com/acme/alpha/pull/1", excluded),
+            ("https://github.com/acme/other/pull/1", excluded),
+            ("https://other.example/acme/alpha/pull/1", excluded),
+        ] {
+            sqlx::query("UPDATE runs SET pr_url = ? WHERE id = 'b'")
+                .bind(url)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            for (limit, ids) in [1, 2].into_iter().zip(expected) {
+                let rows = candidates(&mut conn, Some("github.com"), limit).await;
+                let actual: Vec<_> = rows.iter().map(|row| row.run_id.as_str()).collect();
+                assert_eq!(actual, ids, "{url:?}, limit {limit}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn candidates_distinguish_web_and_local_provenance_and_url_evidence() {
+        let mut conn = setup_db().await;
+        let raw = " https://GitHub.com/Acme/Alpha/pull/7/?X#Y\t";
+        for (id, url) in [
+            ("url", Some(raw)),
+            ("missing", None),
+            ("web", None),
+            ("local", Some(raw)),
+            ("other-forge", Some(raw)),
+            ("queue", None),
+            ("phase", None),
+            ("score", None),
+            ("phase-conflict", Some(raw)),
+            ("queue-conflict", Some(raw)),
+            ("score-conflict", Some(raw)),
+        ] {
+            seed_candidate(&mut conn, id, url, 1).await;
+        }
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for (id, authority) in [
+            ("web", Some("github.com")),
+            ("local", None),
+            ("other-forge", Some("other.example")),
+        ] {
+            record_run_repository_sql(&mut conn, id, "alpha", "acme/alpha", authority, now)
+                .await
+                .unwrap();
+        }
+        // Each conflict has a matching web URL and a matching local source, so only
+        // the disagreeing durable record can exclude it from both result sets.
+        sqlx::query(
+            "INSERT INTO land_queue (run_id, repository, target_id, pr_number, pr_url, branch,
+                                     base_branch, queued_head, state, queued_at, updated_at)
+             SELECT id, CASE WHEN id = 'queue-conflict' THEN 'acme/other' ELSE 'Acme/Alpha' END,
+                    'alpha', 7, ?, 'topic', 'main', 'h', 'merged', created, updated
+             FROM runs WHERE id IN ('queue', 'queue-conflict', 'phase-conflict', 'other-forge')",
+        )
+        .bind(raw)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO verification_phase_telemetry
+                (run_id, repository, target_id, source, tier, stage_key, phase_name, outcome, recorded_at)
+             SELECT id, CASE WHEN id = 'phase-conflict' THEN 'acme/other' ELSE 'acme/alpha' END,
+                    'alpha', 'pipeline', 'full', 'test', 'unit', 'passed', updated
+             FROM runs WHERE id IN ('phase', 'phase-conflict', 'queue-conflict', 'score-conflict')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        // A different rubric supplies legacy repository evidence without satisfying efficiency.
+        for (id, repo) in [("score", "acme/alpha"), ("score-conflict", "acme/other")] {
+            let prior = base_req(id, repo, id, "quality");
+            record_quality_score_sql(&mut conn, &prior, now)
+                .await
+                .unwrap();
+        }
+
+        for (authority, expected) in [
+            (Some("github.com"), &["web", "url"][..]),
+            (None, &["score", "queue", "phase", "local"][..]),
+        ] {
+            let rows = candidates(&mut conn, authority, 20).await;
+            let ids: Vec<_> = rows.iter().map(|row| row.run_id.as_str()).collect();
+            assert_eq!(ids, expected, "{authority:?}");
+            for row in rows {
+                let urls: Vec<_> = row
+                    .evidence_refs
+                    .iter()
+                    .filter(|reference| reference.kind == "pr")
+                    .map(|reference| reference.ref_id.as_str())
+                    .collect();
+                if row.run_id == "url" {
+                    assert_eq!(row.pr_url.as_deref(), Some(raw));
+                    assert_eq!(urls, [raw]);
+                    assert_eq!(row.title, format!("Title {}", raw.trim()));
+                    assert_eq!(
+                        row.summary,
+                        format!("Summary {}", raw.trim().to_ascii_lowercase())
+                    );
+                } else {
+                    assert_eq!(row.pr_url, None);
+                    assert!(urls.is_empty());
+                }
+                if row.run_id == "local" {
+                    assert_eq!(row.title, "Title [redacted-unverified-url]");
+                    assert_eq!(row.summary, "Summary [redacted-unverified-url]");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn candidates_select_pending_before_limit_and_scope_evidence_to_current_attempt() {
         let mut conn = setup_db().await;
