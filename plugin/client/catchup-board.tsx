@@ -1479,7 +1479,7 @@ export function CatchupBoard({
               ) : loading ? (
                 <Text style={{ color: c.foregroundMuted, fontWeight: "600" }}>Loading…</Text>
               ) : errorText ? (
-                <Text style={{ color: c.statusDanger, fontWeight: "700" }}>! Server unreachable</Text>
+                <Text style={{ color: c.statusDanger, fontWeight: "700" }}>{errorText}</Text>
               ) : (
                 <>
                   <Text style={{ color: c.statusSuccess, fontWeight: "700" }}>{callbacks.section ? "No decisions here" : "✓ Pass clear"}</Text>

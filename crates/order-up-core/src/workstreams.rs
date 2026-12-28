@@ -216,18 +216,25 @@ enum Section {
 
 impl AttentionInput {
     fn pending_question(&self, questions: &BTreeSet<(String, i64)>) -> bool {
-        self.run_id
-            .clone()
-            .zip(self.raw_attempt)
-            .is_some_and(|key| questions.contains(&key))
+        let Some(id) = &self.run_id else { return false };
+        match self.raw_attempt {
+            Some(attempt) => questions.contains(&(id.clone(), attempt)),
+            None => questions.iter().any(|(run, _)| run == id),
+        }
     }
 
     fn section(&self, now: OffsetDateTime) -> Section {
-        if !matches!(
-            self.stage.as_deref(),
-            Some("needs_you" | "failed" | "interrupted")
-        ) || matches!(self.action.as_deref(), Some("publish" | "decide"))
-        {
+        if matches!(self.action.as_deref(), Some("publish" | "decide")) {
+            return Section::Now;
+        }
+        let stage = self.stage.as_deref().unwrap_or_default();
+        if matches!(
+            stage,
+            "queued" | "verification_queued" | "review_queued" | "publish_queued"
+        ) {
+            return Section::Waiting;
+        }
+        if !STALLED.contains(&stage) {
             return Section::Now;
         }
         if self.maintenance {
@@ -239,7 +246,7 @@ impl AttentionInput {
         if moved.is_some_and(|at| now - at >= time::Duration::hours(72)) {
             Section::Earlier
         } else {
-            Section::Waiting
+            Section::Now
         }
     }
 }
@@ -969,7 +976,11 @@ mod tests {
         for item in &mut board.needs_you {
             item.as_object_mut().unwrap().remove("section");
         }
-        let counts = board.focus(now, &BTreeSet::from([("four".to_string(), 2)]));
+        board.needs_you[3]["action"] = json!("retry");
+        let counts = board.focus(
+            now,
+            &BTreeSet::from([("four".to_string(), 2), ("one".to_string(), 2)]),
+        );
         assert_eq!(json!(counts), fixture["counts"]);
         for (item, expected) in board
             .needs_you

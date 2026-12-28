@@ -18,10 +18,13 @@ export function FocusStrip({focus,selected,select,synced,stale,c}:{
           borderWidth:1,borderColor:id===selected ? c.accent : c.border,
           backgroundColor:id===selected ? c.surface2 : c.surface1}}>
         <Text style={{fontSize:14,fontWeight:"700",color:id===selected ? c.foreground : c.foregroundMuted}}>
-          {id[0].toUpperCase()+id.slice(1)} · {focus.counts[id]}
+          {id==="now" ? "Now · "+focus.now.attention+" attention" : id[0].toUpperCase()+id.slice(1)+" · "+focus.counts[id]}
         </Text>
       </Pressable>)}
     </View>
+    {selected==="now" && <Text style={{color:c.foregroundMuted,marginTop:10}}>
+      {focus.now.running} running · {focus.now.updates} updates
+    </Text>}
     {selected==="now" && !stale && synced>0 && focus.counts.now===0 &&
       <Text style={{color:c.foreground,marginTop:12}}>No current work or owner decisions. Check Waiting, Maintenance and Earlier for unresolved stops.</Text>}
     {selected==="now" && focus.recent.length>0 && <Text style={{color:c.statusSuccess,marginTop:10}}>

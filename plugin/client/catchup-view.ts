@@ -37,7 +37,7 @@ import type {
 import { formatProviderModel } from "./provider-format";
 
 export type GitQueueEntry = {
-  readonly id?: string | null;
+  readonly id?: string | number | null;
   readonly run_id?: string | null;
   readonly target: string;
   readonly state: string;
@@ -50,6 +50,23 @@ export type GitQueueEntry = {
   readonly can_approve?: boolean;
   readonly can_enqueue?: boolean;
 };
+
+// Use the same queue eligibility and run deduplication for cards and tiles.
+export function visiblePassRows(queue: readonly GitQueueEntry[] | null | undefined,
+  covered: Iterable<string>) {
+  const seen = new Set(covered);
+  return (queue ?? []).filter(row => {
+    if (row.state === "merged" || row.state === "cancelled") return false;
+    if (!row.run_id) return true;
+    if (seen.has(row.run_id)) return false;
+    seen.add(row.run_id);
+    return true;
+  });
+}
+
+export function needsApproval(row: GitQueueEntry) {
+  return Boolean(row.can_approve || row.can_enqueue);
+}
 
 export type CatchupLane = {
   readonly key: string;
@@ -238,7 +255,7 @@ function prShortLabel(url: string | null): string | null {
   return match ? `PR #${match[1]}` : "PR open";
 }
 
-function normalizeProjectKey(label: string): string {
+export function normalizeProjectKey(label: string): string {
   return label
     .trim()
     .toLowerCase()
@@ -572,9 +589,7 @@ export function buildCatchupBoard(input: {
   }
 
   // 2. Active Pass / Land Queue items -> `ready_to_check` (actionable approval/merge queue).
-  for (const row of gitQueue ?? []) {
-    if (row.state === "merged" || row.state === "cancelled") continue;
-    if (row.run_id && coveredRunIds.has(row.run_id)) continue;
+  for (const row of visiblePassRows(gitQueue, coveredRunIds)) {
     const projKey = normalizeProjectKey(row.target);
     if (projectFilter && projKey !== projectFilter) continue;
     if (row.run_id) coveredRunIds.add(row.run_id);
@@ -588,7 +603,7 @@ export function buildCatchupBoard(input: {
       row.message?.trim() ||
       `${row.source_ref} → ${row.target_ref} · ${row.source_head.slice(0, 12)}`;
     const passActivityMs = parseIsoMs(linkedWs?.row.movedAt);
-    const passNeedsAction = Boolean(row.can_approve || row.can_enqueue);
+    const passNeedsAction = needsApproval(row);
     const passSourceOfTruth = passNeedsAction
       ? sanitizeCatchupSourceContext({
           kind: "pr",
@@ -697,6 +712,7 @@ export function buildCatchupBoard(input: {
 
     cards.push({
       key: row.key,
+      section: row.signal === "waiting" ? "waiting" : "now",
       bucket: "in_progress",
       priority: row.sortOrder,
       containerKey,

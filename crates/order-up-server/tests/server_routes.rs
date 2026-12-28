@@ -2152,3 +2152,46 @@ async fn run_assumptions_separate_disclosures_and_escape_agent_text() {
     assert_eq!(json["assumptions"]["coder_disclosures"], json!([coder]));
     assert!(!json.to_string().contains("Internal metadata"));
 }
+
+#[tokio::test]
+async fn summary_and_workstreams_share_owner_attention_with_legacy_questions() {
+    let (tmp, mut state) = seed_fixture().await;
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../plugin/tests/fixtures/focus.json")).unwrap();
+    state.make_mut().fixed_now = Some(
+        time::OffsetDateTime::from_unix_timestamp(fixture["nowMs"].as_i64().unwrap() / 1000)
+            .unwrap(),
+    );
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+    conn.execute("CREATE TABLE run_questions(run_id TEXT, attempt INTEGER, status TEXT)")
+        .await
+        .unwrap();
+    conn.execute("INSERT INTO run_questions VALUES ('four',2,'pending'),('one',2,'pending')")
+        .await
+        .unwrap();
+    let mut items = fixture["items"].clone();
+    for item in items.as_array_mut().unwrap() {
+        item.as_object_mut().unwrap().remove("section");
+    }
+    items[3]["action"] = json!("retry");
+    sqlx::query("UPDATE settings SET value=? WHERE key='order_up_board'")
+        .bind(json!({"projects":[],"unfiled":[],"needsYou":items,"needsYouCount":5}).to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for route in ["/api/v1/summary", "/api/v1/workstreams"] {
+        let (status, _, body) =
+            send(&state, Method::GET, route, Some("127.0.0.1:8741"), false).await;
+        assert_eq!(status, StatusCode::OK);
+        let data: Value = serde_json::from_slice(&body).unwrap();
+        if route.ends_with("summary") {
+            assert_eq!(data["attentionCounts"], fixture["counts"]);
+        } else {
+            assert_eq!(data["needsYou"], fixture["items"]);
+        }
+    }
+}

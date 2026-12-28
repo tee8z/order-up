@@ -1089,7 +1089,7 @@ impl OrderUpReadDb {
         res
     }
 
-    /// Reads the controller-built workstreams board from `settings['order_up_board']`.
+    /// Classify stored work and pending questions in one consistent snapshot.
     pub async fn focused_workstreams(
         &self,
         now: time::OffsetDateTime,
@@ -1116,6 +1116,7 @@ impl OrderUpReadDb {
         Ok((board, counts))
     }
 
+    /// Reads the controller-built workstreams board from `settings['order_up_board']`.
     pub async fn stored_workstreams_board(&self) -> Result<StoredBoard> {
         let mut snap = self.acquire_snapshot().await?;
         let saved = self.store.setting_json(snap.conn(), "order_up_board").await;

@@ -1,5 +1,5 @@
 import {hasBlockingBlock, type CatchupCard} from "../shared/catchup";
-import {filterCatchupBoardModel, type CatchupBoardModel} from "./catchup-view";
+import {filterCatchupBoardModel, summarizeCatchupProjects, type CatchupBoardModel} from "./catchup-view";
 
 export const sections = ["now", "waiting", "maintenance", "earlier", "history"] as const;
 export type Section = typeof sections[number];
@@ -11,10 +11,23 @@ export function canDefer(card: CatchupCard): boolean {
     card.statusTone !== "danger" && !hasBlockingBlock(card.blocks);
 }
 
+// Workstream timestamps also move on bookkeeping writes. Retain stage and
+// PR identity, and keep actual turn timestamps for agent-only updates.
+function stableRevision(key:string, value:string):string {
+  if (!key.startsWith("workstream:")) return value;
+  try {
+    const parts = JSON.parse(value);
+    if (!Array.isArray(parts)) return value;
+    if (typeof parts[2] === "string") parts[2] = parts[2].replace(/^t:\d+\|?/, "");
+    parts[3] = null;
+    return JSON.stringify(parts);
+  } catch { return value; }
+}
+
 export function revision(card: CatchupCard): string {
-  return JSON.stringify([card.runId, card.agentId, card.watermarkId, card.activityMs,
+  return stableRevision(card.key,JSON.stringify([card.runId, card.agentId, card.watermarkId, card.activityMs,
     card.revision, card.statusLine, card.prUrl, card.passHead, card.statusTone,
-    card.blocks?.map(b => [b.id,b.revision,b.updatedAtMs])]);
+    card.blocks?.map(b => [b.id,b.revision,b.updatedAtMs])]));
 }
 
 export function markCard(marks: Marks, card: CatchupCard, until: number | null): Marks {
@@ -26,6 +39,7 @@ export function markCard(marks: Marks, card: CatchupCard, until: number | null):
 
 export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Section) {
   const counts = {now:0,waiting:0,maintenance:0,earlier:0,history:0};
+  const now = {attention:0,running:0,updates:0};
   const visible = new Set<string>();
   const labels = new Map<string,string>();
   let activity = 0;
@@ -37,7 +51,7 @@ export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Sect
     if (card.bucket === "done_today") {
       group = "history";
       recent.push(card);
-    } else if (canDefer(card) && mark && mark.revision === revision(card)) {
+    } else if (canDefer(card) && mark && stableRevision(card.key,mark.revision) === revision(card)) {
       if (mark.until === null) {
         group = "history";
         labels.set(card.key,"Acknowledged");
@@ -48,6 +62,7 @@ export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Sect
     } else if (card.bucket === "ready_to_check" && !card.unseen && !hasBlockingBlock(card.blocks)) {
       group = "waiting";
     }
+    if (group === "now") now[nowCategory(card)]++;
     counts[group]++;
     if (group === section) visible.add(card.key);
   }
@@ -57,7 +72,7 @@ export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Sect
     return {...card,viewerMarked:true,statusLine:label+" · "+card.statusLine,canCheck:false,unseen:false,
       bucket:section==="history" ? "done_today" as const : card.bucket};
   });
-  return {counts,activity,recent:recent.sort((a,b)=>b.activityMs-a.activityMs).slice(0,3),
+  return {counts,now,activity,recent:recent.sort((a,b)=>b.activityMs-a.activityMs).slice(0,3),
     model:filterCatchupBoardModel({...model,cards},null,visible)};
 }
 
@@ -65,4 +80,28 @@ export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Sect
 export function staleObservation(observed:string|null|undefined, nowMs:number):boolean {
   const at = Date.parse(observed ?? "");
   return !Number.isFinite(at) || nowMs-at > 180_000;
+}
+
+
+function nowCategory(card: CatchupCard) {
+  if (card.bucket === "needs_you" || card.action === "approve_pass") return "attention";
+  return card.bucket === "in_progress" ? "running" : "updates";
+}
+
+export function focusProjects(model: CatchupBoardModel, section: Section) {
+  const breakdown = new Map<string, {attention:number;running:number;updates:number}>();
+  for (const card of model.cards) {
+    const counts = breakdown.get(card.containerKey) ?? {attention:0,running:0,updates:0};
+    counts[nowCategory(card)]++;
+    breakdown.set(card.containerKey,counts);
+  }
+  return summarizeCatchupProjects(model,section === "history").map(project => {
+    const counts = breakdown.get(project.key)!;
+    const label = section === "now" ? [
+      counts.attention && counts.attention+" attention",
+      counts.running && counts.running+" running",
+      counts.updates && counts.updates+" updates",
+    ].filter(Boolean).join(" · ") : String(counts.attention+counts.running+counts.updates);
+    return {...project, labelCounts:label, now:counts};
+  });
 }

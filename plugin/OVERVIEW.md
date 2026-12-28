@@ -102,15 +102,22 @@ Read `GET /api/v1/summary` for `attentionCounts`. A null value means the stored 
 
 Each `GET /api/v1/workstreams` entry in `needsYou` contributes once to its `section`. Count entries by key, never by title or PR URL.
 
-- `now` includes pending questions on the current attempt, publication decisions, escalations and unclassified attention.
+- `now` counts owner actions. Include publication decisions, escalations, unknown sections and fresh owner stops, including Retry, Queue and Open.
+- Pending questions override age and maintenance. Match the run and raw attempt. For older snapshots missing the raw attempt, match the run ID alone.
 - `maintenance` includes other `skill-consolidate` stops. Nightly `regression-fix` and `dependency-update` stops follow the regular attention rules.
 - `earlier` includes other stops whose `movedAt` is at least 72 hours old.
-- `waiting` includes remaining stops, including stops without a usable timestamp.
+- `waiting` covers work queued for another worker or system. An owner stop without a usable timestamp stays in Now.
 - `unresolved` sums those four fields. Age only changes presentation.
 
 Use `attentionCounts.now` for the controller contribution to project and sidebar attention badges. The legacy `needsYouCount` also considers offers and overview counts.
 
-The client adds live activity, agent decisions, builder alerts, pass items and viewer reminders. History includes recent completions and acknowledged cards. These client totals can differ from controller counts.
+Attention means a visible owner action in Now. Add live permission requests, agent errors, other owner requests, uncovered builder alerts and actionable Pass approvals to the controller count.
+A linked stop never consumes a permission request or agent error. Count a Pass row only once per run and exclude rows already represented by an attention card.
+The summary API cannot observe local Paseo agents or device preferences. The shared fixture in `tests/fixtures/focus.json` gives three controller actions and seven combined actions.
+
+Show running work and unseen finished updates separately. Neither contributes to attention. Waiting also includes passive queue rows and viewer snoozes.
+Tiles, sidebar and the Now badge use the same owner actions. Acknowledging or snoozing an update removes it from update counts on all three surfaces.
+History includes recent completions and acknowledged cards. A workstream timestamp change alone does not invalidate a viewer choice.
 
 Last sync records the latest successful board read. Last work uses visible source activity across sections. Controller snapshots older than three minutes show as read-only.
 
@@ -125,7 +132,8 @@ The plugin screen supplies no verified account ID. The viewer is the local Paseo
 Paseo stores `now-focus` version 1 in device settings. Reloads and restarts preserve marks. Profiles do not sync across devices. People sharing one profile and host share its marks.
 
 Existing host Checked timestamps, acknowledgements and watermarks remain effective. Reopening a legacy check overrides only that exact record for this viewer.
-The plugin leaves the host catch-up file unchanged by viewer actions. Storage errors disable viewer changes until settings reload.
+The plugin leaves the host catch-up file unchanged by viewer actions. Storage errors pause viewer changes until settings reload. Resetting invalid settings requires confirmation and clears Now choices across hosts on this device.
+The optional `missingSince` field tracks a missing card across complete snapshots. Pruning requires two successful observations at least one day apart. Failed or partial reads never trigger pruning.
 
 Upgrade the controller and server before the plugin. Allow one board refresh for maintenance and attempt metadata. Older clients ignore the additional fields.
 Rollback restores the previous plugin and binaries without a database migration. Older plugins ignore the device settings and continue reading host Checked records.

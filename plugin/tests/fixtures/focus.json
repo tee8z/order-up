@@ -1,11 +1,26 @@
 {
   "nowMs": 1798761600000,
-  "counts": {"now":2,"earlier":1,"waiting":1,"maintenance":1,"unresolved":5},
+  "counts": {"now":3,"earlier":1,"waiting":0,"maintenance":1,"unresolved":5},
+  "agents": [
+    {"id":"permission","issueRef":"DEMO-1","status":"idle","requiresAttention":true,"attentionReason":"permission"},
+    {"id":"error","runId":"three","status":"error"},
+    {"id":"coding","status":"running"},
+    {"id":"finished","status":"idle","requiresAttention":true,"attentionReason":"finished"},
+    {"id":"seen","status":"idle","requiresAttention":true,"attentionReason":"finished"}
+  ],
+  "acknowledged":"agent:seen",
+  "gitQueue":[
+    {"run_id":"approve","target":"demo","state":"ready","source_ref":"topic","target_ref":"main","source_head":"abcdef","can_approve":true},
+    {"run_id":"queued","target":"demo","state":"running","source_ref":"branch","target_ref":"main","source_head":"fedcba"}
+  ],
+  "builder":{"reachable":true,"activeUnits":[],"staleGates":[{"project":"demo","title":"Gate stopped","minutes":3}]},
+  "viewerCounts":{"attention":7,"running":1,"updates":1},
+  "sections":{"now":9,"waiting":1,"maintenance":1,"earlier":1,"history":1},
   "items": [
-    {"key":"one","runId":"one","stage":"needs_you","rawAttempt":1,"movedAt":"2026-12-29T00:00:00Z","section":"earlier"},
-    {"key":"two","runId":"two","stage":"failed","movedAt":"2026-12-29T00:00:01Z","section":"waiting"},
-    {"key":"three","runId":"three","stage":"needs_you","maintenance":true,"section":"maintenance"},
-    {"key":"four","runId":"four","stage":"needs_you","maintenance":true,"rawAttempt":2,"action":"decide","section":"now"},
+    {"key":"one","issueRef":"DEMO-1","runId":"one","stage":"needs_you","rawAttempt":1,"movedAt":"2026-12-29T00:00:00Z","section":"earlier"},
+    {"key":"two","runId":"two","stage":"failed","movedAt":"2026-12-29T00:00:01Z","section":"now"},
+    {"key":"three","issueRef":"DEMO-3","runId":"three","stage":"needs_you","maintenance":true,"section":"maintenance"},
+    {"key":"four","runId":"four","stage":"needs_you","maintenance":true,"action":"decide","section":"now"},
     {"key":"five","runId":"five","stage":"ready","action":"publish","movedAt":"2026-12-01T00:00:00Z","section":"now"}
   ]
 }

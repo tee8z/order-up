@@ -22,15 +22,13 @@ import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeA
 import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
 import {FocusStrip} from "./focus-strip";
-import {focusBoard,staleObservation,type Section} from "./focus";
-import {applyChoice,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice} from "./focus-settings";
+import {focusBoard,focusProjects,staleObservation,type Section} from "./focus";
+import {applyChoice,pruneChoices,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice} from "./focus-settings";
 import {createCatchupStore} from "./catchup-store";
 import {
   buildCatchupBoard,
   filterCatchupBoardModel,
   selectReceiptBackfillAgentIds,
-  summarizeCatchupProjects,
-  type CatchupProjectSummary,
   type GitQueueEntry,
 } from "./catchup-view";
 import {EvalsView} from "./evals-view";
@@ -148,7 +146,7 @@ function ProjectFilterStrip({
   onSelect,
   c,
 }: {
-  projects: readonly CatchupProjectSummary[];
+  projects: ReturnType<typeof focusProjects>;
   selectedKey: string | null;
   onSelect: (key: string | null) => void;
   c: Colors;
@@ -195,18 +193,13 @@ function ProjectFilterStrip({
             : proj.needsYouCount > 0 || proj.readyToCheckCount > 0
               ? c.statusWarning
               : c.accent;
-        const countText =
-          proj.historyCount ? String(proj.historyCount) : proj.waitingCount > 0
-            ? `${proj.waitingCount}`
-            : proj.inProgressCount > 0
-              ? `${proj.inProgressCount}`
-              : null;
+        const countText = proj.labelCounts;
         return (
           <Pressable
             key={proj.key}
             accessibilityRole="button"
             accessibilityState={{ selected }}
-            accessibilityLabel={`${proj.label}${proj.waitingCount > 0 ? `, ${proj.waitingCount} waiting` : ""}${proj.inProgressCount > 0 ? `, ${proj.inProgressCount} moving` : ""}`}
+            accessibilityLabel={`${proj.label}, ${countText}`}
             onPress={() => onSelect(selected ? null : proj.key)}
             style={({ pressed }) => ({
               minHeight: 44,
@@ -387,7 +380,11 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const catchupStore = useMemo(
     () =>
       createCatchupStore({
-        fetchState: () => catchupRpcsRef.current.fetchState({ agentIds: backfillAgentIdsRef.current }),
+        fetchState: () => cache.fetchQuery({
+          queryKey:["order-up.catchup.state",host.id],
+          queryFn:() => catchupRpcsRef.current.fetchState({agentIds:backfillAgentIdsRef.current}),
+          retry:false,
+        }),
         checkRpc: (input) => catchupRpcsRef.current.check(input),
         uncheckRpc: (input) => catchupRpcsRef.current.uncheck(input),
         formatError: formatCatchupError,
@@ -416,9 +413,10 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     workspaces,
     agents,
     board:boardData,
+    gitQueue:gitQueue.data?.git_queue,
     builder:builder.data,
     nowMs,
-  }), [projects, workspaces, agents, boardData, builder.data, nowMs]);
+  }), [projects, workspaces, agents, boardData, builder.data, gitQueue.data, nowMs]);
 
   const rows = everyRow<Workstream>(shown.data);
   const openHistoryByRun = (runId:string) => {
@@ -457,8 +455,32 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     settings.status !== "ready" && "Device settings unavailable · viewer changes paused",
   ].filter(Boolean).join(" · ");
 
+  const [confirmReset,setConfirmReset] = useState(false);
+  const resetPreferences = async () => {
+    if (settings.status !== "invalid" || settings.saving) return;
+    if (!confirmReset) { setConfirmReset(true); return; }
+    setConfirmReset(false);
+    if (!await settings.reset()) setNotice("Could not reset viewer settings. Try again.");
+    await settings.reload();
+  };
+  const complete = !errors.board && !errors.builder && !errors.queue && !errors.viewer &&
+    !shown.isFetching && !gitQueue.isFetching && !catchupSnap.loading && !!gitQueue.data?.git_queue &&
+    builder.data?.reachable === true && boardData?.needsYouCount === boardData?.needsYou.length;
+  useEffect(() => {
+    if (!complete || settings.status !== "ready" || saving.current) return;
+    const keys = new Set(unfilteredCatchupModel.cards.map(card=>card.key));
+    // Keep entries for temporarily covered threads and workstreams.
+    for (const agent of agents) keys.add("agent:"+agent.id);
+    for (const row of rows) keys.add("workstream:"+(row.issueRef ?? row.runId));
+    const next = pruneChoices(settings.values,host.id,keys,Date.parse(boardData?.observed ?? ""),complete);
+    if (next === settings.values) return;
+    saving.current = true;
+    void settings.save(next,settings.revision).then(ok=>{ if (!ok) void settings.reload(); })
+      .finally(()=>{saving.current=false;});
+  },[complete,boardData?.observed,host.id,settings.status==="ready" ? settings.revision : null]);
+
   const focus = focusBoard(unfilteredCatchupModel, viewerMarks, section);
-  const projectSummaries = summarizeCatchupProjects(focus.model,section==="history");
+  const projectSummaries = focusProjects(focus.model,section);
   const activeFilter = selectedProject && projectSummaries.some(p=>p.key===selectedProject) ? selectedProject : null;
   const catchupModel = filterCatchupBoardModel(focus.model,activeFilter);
   const saveChoice = async (card:CatchupCard, choice:Choice) => {
@@ -485,11 +507,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   useLayoutEffect(() => { committed.current = snapshot; });
   const openCard = openAgent ? (agentId:string,card:CatchupCard) =>
     openViewerCard(catchupStore,agentId,card,openAgent,()=>committed.current) : undefined;
-  const current = section==="now" ? focus.model : focusBoard(unfilteredCatchupModel,viewerMarks,"now").model;
-  const headerStoppedCount = current.stoppedCount;
-  const headerWaitingCount = current.waitingCount;
-  const headerNeedsYouOnlyCount = current.counts.needs_you - headerStoppedCount;
-
   const hostDisplay = resolveHostDisplayAlias({
     configuredAlias:hostInfo.data?.alias,
     hostLabel:host.label,
@@ -521,15 +538,10 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           <Text style={{color:c.statusDanger, fontSize:12, fontWeight:"700"}}>
             ! Server unreachable</Text>
         </View>}
-        {!serverError && !serverLoading && headerStoppedCount > 0 && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
-            borderWidth:1, borderColor:c.statusDanger, marginRight:6, marginTop:2}}>
-          <Text style={{color:c.statusDanger, fontSize:12, fontWeight:"700", fontVariant:["tabular-nums"]}}>
-            ■ {headerStoppedCount} stopped</Text>
-        </View>}
-        {!serverError && !serverLoading && (headerNeedsYouOnlyCount > 0 || current.counts.ready_to_check > 0) && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
+        {!serverLoading && focus.now.attention > 0 && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
             borderWidth:1, borderColor:c.statusWarning, marginRight:6, marginTop:2}}>
           <Text style={{color:c.statusWarning, fontSize:12, fontWeight:"700", fontVariant:["tabular-nums"]}}>
-            ! {headerWaitingCount} at the pass</Text>
+            {focus.now.attention} need attention</Text>
         </View>}
         {showBuilderPulse && pulse && pulseLabel && <Pressable accessibilityRole="button"
             accessibilityLabel={"Open " + builderPulseA11y(pulse)}
@@ -575,7 +587,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     <View accessibilityRole="tablist" style={{flexDirection:"row", flexWrap:"wrap", marginTop:6}}>
       {visibleTabs.map(name => {
         const active = !taskOverlay && activeTab === name;
-        const suffix = name === "Now" && !serverError && !serverLoading && headerWaitingCount > 0 ? ` (${headerWaitingCount})` : "";
+        const suffix = name === "Now" && !serverLoading && focus.now.attention > 0 ? ` (${focus.now.attention})` : "";
         return <Pressable key={name} accessibilityRole="tab" accessibilityState={{selected:active}}
           onPress={() => {
             setTab(name);
@@ -697,6 +709,12 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
         {!!warnings && <Text accessibilityRole="alert" style={{color:c.statusWarning,marginBottom:8}}>
           {warnings}
         </Text>}
+        {settings.status==="invalid" && <Pressable accessibilityRole="button" disabled={settings.saving}
+          style={{minHeight:44,justifyContent:"center"}} onPress={()=>void resetPreferences()}>
+          <Text style={{color:c.statusWarning,fontWeight:"700"}}>{confirmReset
+            ? "Confirm reset of Now choices for all hosts on this device"
+            : "Reset invalid Now settings"}</Text>
+        </Pressable>}
         <ProjectFilterStrip
           projects={projectSummaries}
           selectedKey={activeFilter}

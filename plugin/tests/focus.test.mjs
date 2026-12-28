@@ -148,3 +148,50 @@ test("changes to workstream stage, attempt, head, failure and owner questions ov
     }
   }
 });
+
+const {focusProjects} = await import("../client/focus.ts");
+const {pruneChoices} = await import("../client/focus-settings.ts");
+const {orderUpBoardDocument} = await import("../shared/workstreams.ts");
+test("mixed API fixture counts owner actions separately from running work and viewer updates",()=>{
+  const input = {projects:[],workspaces:[],nowMs:now,builder:fixture.builder,gitQueue:fixture.gitQueue,
+    agents:fixture.agents.map(a=>({title:a.id,workspaceId:a.id,provider:"demo",lastActivityAt:new Date(now).toISOString(),...a})),
+    board:{projects:[],unfiled:[],pending:false,needsYouCount:fixture.counts.unresolved,observed:null,
+      needsYou:fixture.items.map(item=>({title:"Same title",action:"retry",issueRef:null,owner:"owner",reason:"Stopped",...item}))}};
+  const andon = buildAndonBoard(input);
+  const model = buildCatchupBoard({...input,andon});
+  const seen = model.cards.find(c=>c.key===fixture.acknowledged);
+  const marks = markCard(new Map(),seen,null);
+  const focus = focusBoard(model,marks,"now");
+  assert.deepEqual(focus.now,fixture.viewerCounts);
+  assert.deepEqual(focus.counts,fixture.sections);
+  assert.equal(andon.projects.reduce((n,p)=>n+p.attentionCount,0),focus.now.attention);
+  assert.equal(sidebarAttentionCount(input),focus.now.attention);
+  assert.equal(focus.now.attention,fixture.counts.now+2+1+1);
+  assert.deepEqual(focusBoard(model,new Map(),"now").now,{...fixture.viewerCounts,updates:2});
+  const tiles=focusProjects(focus.model,"now");
+  for(const [key,count] of Object.entries(focus.now)) assert.equal(tiles.reduce((n,p)=>n+p.now[key],0),count);
+  for(const section of sections) assert.equal(focusBoard(model,marks,section).model.cards.length,fixture.sections[section]);
+  assert.ok(focus.model.cards.some(c=>c.key==="agent:permission" && c.statusLine==="PERMISSION"));
+  assert.ok(focus.model.cards.some(c=>c.key==="agent:error" && c.statusTone==="danger"));
+  input.board.needsYou[0].section="future";
+  assert.equal(orderUpBoardDocument.parse(input.board).needsYou[0].section,"now");
+});
+
+test("bookkeeping timestamp changes leave a workstream acknowledged",()=>{
+  const card={...update,key:"workstream:demo",agentId:null,revision:"same",watermarkId:"t:50|s:pr"};
+  const marks=markCard(new Map(),card,null);
+  const changed={...card,activityMs:now+5000,watermarkId:"t:55|s:pr"};
+  assert.equal(focusBoard({cards:[changed],nowMs:now+5000},marks,"history").counts.history,1);
+});
+
+test("pruning needs repeated complete reads a day apart and respects other hosts and recovered cards",()=>{
+  const saved=applyChoice(applyChoice(empty(),"other",legacy,update,"acknowledge",now),"host",legacy,update,"snooze",now);
+  const absent=new Set(), present=new Set([update.key]);
+  const first=pruneChoices(saved,"host",absent,now,true);
+  assert.equal(first.entries.length,2);
+  assert.equal(pruneChoices(first,"host",absent,now+86400000,false),first);
+  assert.equal(pruneChoices(first,"host",absent,now+20000,true),first);
+  const recovered=pruneChoices(first,"host",present,now+86400000,true);
+  assert.equal(pruneChoices(recovered,"host",absent,now+172800000,true).entries.length,2);
+  assert.deepEqual(pruneChoices(first,"host",absent,now+86400000,true).entries.map(r=>r.host),["other"]);
+});

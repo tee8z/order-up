@@ -359,12 +359,12 @@ test("pull queue orders live error -> permission -> stopped kitchen run / stale 
       ["demo", "stopped", 1, 1],
       ["suite", "stopped", 1, 1],
       ["nixos-config", "stopped", 1, 0],
-      ["orderup", "decision", 0, 2],
+
     ],
   );
   assert.deepEqual(
     model.clearProjects.map((p) => [p.label, p.signal]),
-    [["investigation", "idle"]],
+    [["investigation", "idle"], ["orderup", "idle"]],
   );
   assert.equal(model.overallSignal, "stopped");
   assert.equal(sidebarAttentionCount({ board, builder: b, agents }), model.needsYouCount);
@@ -391,11 +391,11 @@ test("pending controller board never hides live Paseo agents needing attention",
     nowMs: NOW,
   });
 
-  assert.equal(model.needsYouCount, 1);
+  assert.equal(model.needsYouCount, 0); // An update, not an owner decision.
   assert.equal(model.attention[0].agentId, "a-1");
   assert.equal(model.inFlight.length, 1);
   assert.equal(model.inFlight[0].statusLabel, "Coding");
-  assert.equal(sidebarAttentionCount({ board: pendingBoard, builder: null, agents: [a1, a2] }), 1);
+  assert.equal(sidebarAttentionCount({ board: pendingBoard, builder: null, agents: [a1, a2] }), 0);
 });
 
 test("standalone builder gates appear once in In flight and unify with matching Paseo projects", () => {
@@ -885,11 +885,13 @@ test("worker completions leave decisions to the run on both Now and the sidebar"
   assert.deepEqual(model.attention.map(card => card.agentId).sort(),
     ["chat", "error", "no-session", "permission", "question", "watcher"]);
   assert.equal(model.attention.find(card => card.agentId === "question").reason, "Which repository?");
-  assert.equal(sidebarAttentionCount(input), 6);
-  for (const unavailable of [null, { ...board, pending: true }, liveBoardData({ data: board, isError: true })]) {
+  assert.equal(sidebarAttentionCount(input), 3);
+  assert.equal(sidebarAttentionCount({...input,board:liveBoardData({data:board,isError:true})}),3);
+  for (const unavailable of [null, { ...board, pending: true }]) {
     const fallback = { ...input, board: unavailable };
-    assert.equal(buildAndonBoard(fallback).needsYouCount, agents.length);
-    assert.equal(sidebarAttentionCount(fallback), agents.length);
+    assert.equal(buildAndonBoard(fallback).attention.length, agents.length);
+    assert.equal(buildAndonBoard(fallback).needsYouCount, 2);
+    assert.equal(sidebarAttentionCount(fallback), 2);
   }
   assert.equal(liveBoardData({ data: board, isError: false }), board);
 });
@@ -1123,4 +1125,26 @@ test("builder watcher escalations surface at priority 1 with WATCHER · ESCALATI
     sidebarAttentionCount({ board, builder: null, agents: [watcherAgent] }),
     1,
   );
+});
+
+test("live permission and error survive old and maintenance stops by issue or run",()=>{
+  for (const section of ["earlier","maintenance","now"]) {
+    for (const reason of ["permission","error"]) {
+      for(const link of [{issueRef:"DEMO-1"},{runId:"old"}]){
+        const live = agent("live","ws",{...link,requiresAttention:true,attentionReason:reason});
+        const item = {key:"old",runId:"old",issueRef:"DEMO-1",stage:"failed",action:"retry",
+          title:"Failed run",reason:"Retry",section,maintenance:section==="maintenance",
+          movedAt:new Date(NOW-5*86400000).toISOString()};
+        const input = {projects:[],workspaces:[],agents:[live],builder:null,nowMs:NOW,
+          board:{pending:false,projects:[],unfiled:[],needsYou:[item],needsYouCount:1}};
+        const board = buildAndonBoard(input);
+        const expected = section==="now" ? 2 : 1;
+        assert.equal(board.needsYouCount,expected);
+        assert.equal(sidebarAttentionCount(input),expected);
+        assert.equal(board.projects.reduce((n,p)=>n+p.attentionCount,0),expected);
+        assert.equal(board.attention.find(row=>row.key==="agent:live")?.badgeLabel,
+          reason==="permission"?"PERMISSION":"STOPPED");
+      }
+    }
+  }
 });

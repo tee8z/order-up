@@ -11,6 +11,7 @@ const preference = z.object({
   mark: z.object({revision: z.string(), until: z.number().int().nullable()}).optional(),
   // A local Reopen suppresses only the particular legacy check the viewer saw.
   reopened: z.string().optional(),
+  missingSince: z.number().int().optional(),
 });
 
 export const focusSettings = defineSettings({
@@ -36,6 +37,30 @@ export function viewerState(values: Preferences, host: string, state: CatchupSta
     if (state && entry.reopened === legacyVersion(state, entry.key)) delete checked[entry.key];
   }
   return {marks, state: state && {...state, checked}};
+}
+
+// A single missed snapshot (or any number of failed reads) cannot erase
+// choices. Use controller observation time, never a rerender or a local timer.
+export function pruneChoices(values: Preferences, host: string, keys: ReadonlySet<string>,
+  observed: number, complete: boolean): Preferences {
+  if (!complete || !Number.isFinite(observed)) return values;
+  let changed = false;
+  const entries = values.entries.flatMap(row => {
+    if (row.host !== host) return [row];
+    if (keys.has(row.key)) {
+      if (row.missingSince === undefined) return [row];
+      changed = true;
+      return [{...row,missingSince:undefined}];
+    }
+    if (row.missingSince === undefined) {
+      changed = true;
+      return [{...row,missingSince:observed}];
+    }
+    if (observed - row.missingSince < 86_400_000) return [row];
+    changed = true;
+    return [];
+  });
+  return changed ? {entries} : values;
 }
 
 export function applyChoice(values: Preferences, host: string, state: CatchupState,
