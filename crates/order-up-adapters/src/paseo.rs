@@ -3014,6 +3014,9 @@ impl WorkspaceEntry {
     }
 }
 
+/// Observed status of an identified coder whose reply could not be read.
+pub const REPLY_UNREAD_STATUS: &str = "reply_unread";
+
 /// What one hosted coder observation learned from a single log read.
 struct RemoteCoderObservation {
     status: String,
@@ -3033,23 +3036,20 @@ impl RemoteCoderObservation {
 
 impl PaseoCliClient {
     /// Apply the current turn's result block to an idle or errored session.
-    /// A failed or misaddressed read fails the observation, so no retry
-    /// decision is ever made without the worker's reply.
-    async fn observe_remote_reply(
-        &self,
-        agent_id: Uuid,
-        observation: &mut RemoteCoderObservation,
-    ) -> AdapterResult<()> {
+    /// A failed or misaddressed read leaves the session identified but its
+    /// reply unread, so no decision is made from it.
+    async fn observe_remote_reply(&self, agent_id: Uuid, observation: &mut RemoteCoderObservation) {
         let errored = observation.status == "error";
         if observation.status != "idle" && !errored {
-            return Ok(());
+            return;
         }
-        let logs = self.agent_logs(agent_id, 50).await?;
-        if logs.agent_id.as_deref() != Some(agent_id.to_string().as_str()) {
-            return Err(AdapterError::malformed(
-                "coder logs did not identify the observed session",
-            ));
-        }
+        let logs = match self.agent_logs(agent_id, 50).await {
+            Ok(logs) if logs.agent_id.as_deref() == Some(agent_id.to_string().as_str()) => logs,
+            _ => {
+                observation.status = REPLY_UNREAD_STATUS.to_owned();
+                return;
+            }
+        };
         let turn = logs
             .items
             .rsplit(|item| item["type"] == "user_message")
@@ -3070,7 +3070,6 @@ impl PaseoCliClient {
             crate::buzz::CoderThreadState::Running
             | crate::buzz::CoderThreadState::NeedsInput(_) => {}
         }
-        Ok(())
     }
 
     pub fn new(runner: Arc<dyn CommandRunner>, config: PaseoConfig) -> Self {
@@ -3645,8 +3644,7 @@ impl Paseo for PaseoCliClient {
         }
         let mut observation = RemoteCoderObservation::new(detail.status);
         if self.config.remote_mode && !query.for_cleanup {
-            self.observe_remote_reply(agent_id, &mut observation)
-                .await?;
+            self.observe_remote_reply(agent_id, &mut observation).await;
         }
         let RemoteCoderObservation {
             status,
@@ -3671,8 +3669,7 @@ impl Paseo for PaseoCliClient {
         }
         let mut observation = RemoteCoderObservation::new(detail.status);
         if self.config.remote_mode {
-            self.observe_remote_reply(agent_id, &mut observation)
-                .await?;
+            self.observe_remote_reply(agent_id, &mut observation).await;
         }
         let RemoteCoderObservation {
             status,

@@ -3845,6 +3845,9 @@ impl Controller {
                             continue;
                         }
                     }
+                    if status == order_up_adapters::paseo::REPLY_UNREAD_STATUS {
+                        continue;
+                    }
                     if status != "idle" && status != "error" {
                         let _ = self.deps.paseo.stop_agent(id).await;
                         continue;

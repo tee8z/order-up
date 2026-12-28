@@ -34,7 +34,7 @@ use order_up_adapters::paseo::{
     extract_attempt_events, ordered_review_schema, provider_limit_notice, summarize_agent_logs,
     tie_breaker_schema, verdict_schema_for_review_with_disputes, CoderResumeTarget,
     FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
-    ProviderFailure, ReviewFinding, FRICTION_FIELDS,
+    ProviderFailure, ReviewFinding, FRICTION_FIELDS, REPLY_UNREAD_STATUS,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -1281,6 +1281,8 @@ const CODER_EVENT_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const CODER_PERIODIC_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
 /// Short backoff for a coder whose subscription is reserved by another thread.
 const SUBSCRIPTION_BUSY_COOLDOWN_SECS: u64 = 10 * 60;
+/// Failed observations of one worker before the run stops for the owner.
+const MAX_UNREAD_OBSERVATIONS: u32 = 10;
 const MAX_ATTEMPT_POLL_TRACKER: usize = 4096;
 
 /// Bounded, self-pruning poll throttle keyed by `(run_id, attempt)`.
@@ -1467,6 +1469,8 @@ impl AttemptPollTracker {
 pub(crate) struct CoderPollTrackers {
     events: AttemptPollTracker,
     checkpoints: AttemptPollTracker,
+    /// Consecutive failed observations of one attempt's worker.
+    unread: BTreeMap<(String, i64), u32>,
 }
 
 impl CoderPollTrackers {
@@ -1474,12 +1478,31 @@ impl CoderPollTrackers {
         Self {
             events: AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER),
             checkpoints: AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER),
+            unread: BTreeMap::new(),
         }
     }
 
     fn remove_attempt(&mut self, run_id: &str, attempt: i64) {
         self.checkpoints.remove(run_id, attempt);
         self.events.remove(run_id, attempt);
+        self.clear_unread(run_id, attempt);
+    }
+
+    /// Count one failed observation. True once the retry bound is reached,
+    /// which also resets the count.
+    fn unread_bound_reached(&mut self, run_id: &str, attempt: i64) -> bool {
+        let key = (run_id.to_owned(), attempt);
+        let count = self.unread.entry(key.clone()).or_default();
+        *count += 1;
+        let reached = *count >= MAX_UNREAD_OBSERVATIONS;
+        if reached {
+            self.unread.remove(&key);
+        }
+        reached
+    }
+
+    fn clear_unread(&mut self, run_id: &str, attempt: i64) {
+        self.unread.remove(&(run_id.to_owned(), attempt));
     }
 }
 
@@ -3461,11 +3484,27 @@ impl PipelineContext {
                 for_cleanup: false,
             })
             .await;
+        // Only a confirmed absence permits another launch.
         let agent_id = match observed {
             Ok(Some(ObservedSession::Found { id, .. })) => id,
-            Ok(Some(ObservedSession::Conflict(message))) if cook.is_some() => bail!("{message}"),
-            Err(err) if cook.is_some() => return Err(err.into()),
-            _ => return Ok(false),
+            Ok(Some(ObservedSession::Conflict(message))) => bail!("{message}"),
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                tracing::warn!(run_id = %run.id, %error, "could not look up the earlier coder");
+                let reached = self
+                    .coder_poll_trackers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unread_bound_reached(&run.id, run.attempt);
+                if !reached {
+                    // Leave the run queued and look again on the next tick.
+                    return Ok(true);
+                }
+                bail!(
+                    "Order Up could not confirm whether the earlier worker exists, so it did not launch another. Category: worker_lookup_failed. Attempt history: {}",
+                    self.attempt_history_link(&run.id)
+                );
+            }
         };
         let saved_ws = self
             .db
@@ -5147,6 +5186,56 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         Ok(self.paseo.request_coder_result(agent_id).await?)
     }
 
+    /// Keep the same worker while its reply cannot be read. At the bound, stop
+    /// for the owner: without the reply, no retry is safe to decide.
+    async fn wait_for_unread_reply(
+        &self,
+        run: &RunRow,
+        session: &order_up_db::CodingSessionRow,
+        repo: &Path,
+        agent_id: Uuid,
+    ) -> Result<()> {
+        let reached = self
+            .coder_poll_trackers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unread_bound_reached(&run.id, run.attempt);
+        if !reached {
+            return Ok(());
+        }
+        self.capture_checkpoint_best_effort(
+            run,
+            repo,
+            &session.base,
+            "coder_error",
+            Some(&session.session),
+            Some(&session.provider),
+            Some(&session.model),
+            Some("The worker reply could not be read."),
+            false,
+        )
+        .await;
+        // A cancel or a newer attempt wins: the guarded write then does nothing.
+        self.db
+            .stop_coding_for_owner(
+                run.attempt,
+                agent_id.to_string(),
+                RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "needs_you".to_owned(),
+                    summary: format!(
+                        "Order Up could not read the worker's reply, so it recorded no result and started no retry. Check the worker, then retry. Category: reply_unreadable. Attempt history: {}",
+                        self.attempt_history_link(&run.id)
+                    ),
+                    stamp: None,
+                    notice: Some("reply_unreadable".to_owned()),
+                    emit_outbox: true,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Observe an active coding session; when `idle`, package, scan, integrity-check,
     /// sign commit, stage candidate bundle, and enqueue `verification_queued`.
     async fn step_observe_coder(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
@@ -5204,6 +5293,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .update_coding_session_agent(run.id.clone(), run.attempt, agent_id.to_string())
                 .await?;
         }
+        if status == REPLY_UNREAD_STATUS {
+            return self
+                .wait_for_unread_reply(run, &session, &repo, agent_id)
+                .await;
+        }
+        self.coder_poll_trackers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_unread(&run.id, run.attempt);
         if status == "subscription_busy" && self.is_remote_runtime() {
             self.ingest_coder_attempt_events(run, agent_id, true).await;
             self.db
