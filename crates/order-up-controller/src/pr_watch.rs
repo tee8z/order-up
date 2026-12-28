@@ -424,6 +424,7 @@ pub async fn watch_open_prs(
                     attempt: run.attempt,
                     expected_stage: run.stage.clone(),
                     expected_pr_url: run.pr_url.clone(),
+                    merged_head: Some(pr.head_ref_oid.clone()),
                     terminal_stage: terminal_stage.to_owned(),
                     pr_url: url.clone(),
                     opened_at: format_utc_seconds(opened),

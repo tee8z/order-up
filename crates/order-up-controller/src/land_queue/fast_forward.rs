@@ -469,6 +469,7 @@ pub(super) async fn land(
             source: head,
             head,
         };
+        super::record_verified_landing_head(deps, entry, head).await;
         let outcome = verified_candidate
             .execute_merge(|auth| async move {
                 candidate

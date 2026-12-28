@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +52,8 @@ use uuid::Uuid;
 mod draft_actions;
 #[path = "full_pipeline/fanout_review.rs"]
 mod fanout_review;
+#[path = "full_pipeline/handoff.rs"]
+mod handoff;
 #[path = "full_pipeline/parallel_notify.rs"]
 mod parallel_notify;
 #[path = "full_pipeline/sandbox.rs"]
@@ -517,6 +519,11 @@ struct MockPaseo {
     review_agent_ids: Mutex<BTreeMap<Uuid, (Uuid, Uuid)>>,
     review_role_agent_ids: Mutex<BTreeMap<String, Uuid>>,
     coder_status_override: Mutex<Option<String>>,
+    cancel_on_agent_logs: Mutex<Option<(Arc<OrderUpWriteDb>, String)>>,
+    /// How many of the next coder observations cannot read the reply.
+    unread_replies: AtomicU32,
+    /// How many of the next coder lookups fail outright.
+    failed_lookups: AtomicU32,
     stopped_agents: Mutex<Vec<Uuid>>,
     review_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     coder_launch_hook: Mutex<Option<CoderLaunchHook>>,
@@ -616,6 +623,9 @@ git diff --cached --binary HEAD
             review_agent_ids: Mutex::new(BTreeMap::new()),
             review_role_agent_ids: Mutex::new(BTreeMap::new()),
             coder_status_override: Mutex::new(None),
+            cancel_on_agent_logs: Mutex::new(None),
+            unread_replies: AtomicU32::new(0),
+            failed_lookups: AtomicU32::new(0),
             stopped_agents: Mutex::new(Vec::new()),
             review_gate: Mutex::new(None),
             coder_launch_hook: Mutex::new(None),
@@ -641,6 +651,17 @@ git diff --cached --binary HEAD
             .lock()
             .unwrap()
             .insert(role.to_owned(), verdict);
+    }
+}
+
+impl MockPaseo {
+    /// Classify the scripted transcript with the adapter's own result parser.
+    fn logged_failure(&self) -> Option<order_up_adapters::buzz::CoderFailureCategory> {
+        let items = self.agent_log_items.lock().unwrap();
+        match order_up_adapters::paseo::parse_remote_coder_from_logs(&items) {
+            order_up_adapters::buzz::CoderThreadState::Error(category) => Some(category),
+            _ => None,
+        }
     }
 }
 
@@ -749,6 +770,15 @@ impl Paseo for MockPaseo {
     }
 
     async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>> {
+        let take = |count: &AtomicU32| {
+            count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        if take(&self.failed_lookups) {
+            return Err(AdapterError::malformed("synthetic lookup failure"));
+        }
+        let unread = take(&self.unread_replies);
         let guard = self.launched.lock().unwrap();
         if self.cook_launcher().is_some() {
             if let Some((_, cwd)) = guard.get(&query.session) {
@@ -762,14 +792,24 @@ impl Paseo for MockPaseo {
             .unwrap()
             .clone()
             .unwrap_or_else(|| "idle".to_owned());
-        Ok(guard
-            .get(&query.session)
-            .map(|(agent_id, _)| ObservedSession::Found {
+        Ok(guard.get(&query.session).map(|(agent_id, _)| {
+            let (status, remote_candidate, failure) = if unread {
+                (
+                    order_up_adapters::paseo::REPLY_UNREAD_STATUS.to_owned(),
+                    None,
+                    None,
+                )
+            } else {
+                (status, remote_candidate, self.logged_failure())
+            };
+            ObservedSession::Found {
                 id: *agent_id,
                 status,
                 recovered_verdict: None,
                 remote_candidate,
-            }))
+                failure,
+            }
+        }))
     }
 
     async fn observe_review(
@@ -781,6 +821,10 @@ impl Paseo for MockPaseo {
     }
 
     async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
+        let cancel = self.cancel_on_agent_logs.lock().unwrap().take();
+        if let Some((db, run_id)) = cancel {
+            db.request_cancel(run_id).await.unwrap();
+        }
         let items = self.agent_log_items.lock().unwrap().clone();
         Ok(AgentLogs {
             agent_id: Some(agent_id.to_string()),
@@ -31530,6 +31574,7 @@ models = ["claude-opus-4-6"]
                 "within_task_scope": true
             })),
             remote_candidate: None,
+            failure: None,
         });
         *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(|_req| {
             Box::pin(async {

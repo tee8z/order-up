@@ -667,6 +667,7 @@ impl OrderUpWriteDb {
     pub async fn settle_existing_terminal_pr(
         &self,
         pr_url: String,
+        merged_head: String,
         event: RecordRunEventRequest,
     ) -> std::result::Result<RunRow, OrderWriteError> {
         self.controller
@@ -680,11 +681,16 @@ impl OrderUpWriteDb {
                 now,
             )
             .await?;
+        let previous = self.controller.run_stage(conn, &event.run_id).await?;
+        let verified = self
+            .controller
+            .verified_delivery(conn, &event.run_id, &previous, Some(&merged_head))
+            .await?;
         let row = self.controller.record_run_event(conn, &event, now).await?;
         self.controller
             .delete_publication_claim(conn, &event.run_id)
             .await?;
-        if event.stage == "merged" {
+        if event.stage == "merged" && verified {
             self.controller
                 .mark_run_consolidated_lessons_on_merge(
                     conn,
@@ -903,6 +909,18 @@ impl OrderUpWriteDb {
     ) -> std::result::Result<(), OrderWriteError> {
         self.controller
             .mark_abandoned_checked(conn, &run_id, checked_unix)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn stop_coding_for_owner(
+        &self,
+        attempt: i64,
+        agent_id: String,
+        event: RecordRunEventRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .stop_coding_for_owner(conn, attempt, &agent_id, &event, now)
             .await
     }
 
