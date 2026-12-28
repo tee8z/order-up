@@ -509,6 +509,8 @@ pub struct FastRunsResponse {
 /// Latest `skill-consolidate` maintenance run + backlog counters for `GET /api/v1/schedule`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillConsolidateSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batches: Vec<DreamBatch>,
     pub unconsolidated_lessons: i64,
     pub repeat_violations: i64,
     pub deterministic_candidates: i64,
@@ -549,4 +551,19 @@ pub struct ScheduleSnapshotResponse {
 
 fn default_true() -> bool {
     true
+}
+
+/// A single consolidation decision with links to all contributing runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamBatch {
+    /// The newest attempt for this target requires an explicit owner retry.
+    #[serde(default)]
+    pub blocks_target: bool,
+    pub target_id: String,
+    pub area: Option<String>,
+    pub run_ids: Vec<String>,
+    pub run_id: String,
+    pub stage: String,
+    pub reason: String,
+    pub next_eligible: Option<String>,
 }

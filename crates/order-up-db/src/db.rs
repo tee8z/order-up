@@ -277,6 +277,13 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn dreams_held(&self) -> Result<bool> {
+        let mut snap = self.acquire_snapshot().await?;
+        let result = crate::dream_batches::held(snap.conn()).await;
+        snap.rollback().await;
+        result
+    }
+
     /// Reads the persisted fleet-wide scheduled dreams sweep state inside a read-only snapshot.
     pub async fn dreams_sweep_state(&self) -> Result<order_up_core::dreams::DreamsSweepState> {
         let mut snap = self.acquire_snapshot().await?;

@@ -252,3 +252,6 @@ mod verify_sqlite_tables_tests {
             .expect("valid code-intel schema must pass");
     }
 }
+mod dream_batches;
+
+pub use dream_batches::{DreamIntake, DreamPolicy, DreamSkip, DreamTrigger};

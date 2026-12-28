@@ -13219,6 +13219,14 @@ async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolid
     .await
     .unwrap();
 
+    let draft = h
+        .controller
+        .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+        .await
+        .unwrap();
+    assert_eq!(draft["reason"], "open_draft");
+    assert_eq!(draft["run_id"], run_id);
+
     // 5. Merge the consolidation PR -> watch_open_prs settles the run and stamps sc-1 & sc-2 consolidated.
     *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
     let reg = order_up_core::config::ProjectRegistry::from_toml_str(
@@ -13243,6 +13251,11 @@ async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolid
             .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "sc-3-later");
+
+    let after_merge = h.controller.run_dreams_sweep_now().await.unwrap();
+    assert_eq!(after_merge[0].outcome, "below_threshold");
+    assert_eq!(after_merge[0].unconsolidated_lessons, 1);
+    assert!(after_merge[0].run_id.is_none());
 
     // 6. Explicit mark_lessons_consolidated RPC rejects invalid RFC3339 timestamps
     //    and stamps sc-3-later idempotently when valid.
@@ -21391,6 +21404,410 @@ async fn legacy_job_events_without_sandbox_manager_url_preserves_bind_marker_and
     close_writer(h.writer).await;
 }
 
+async fn queued_dream(h: &TestHarness) -> String {
+    let now = time::macros::datetime!(2026-12-13 12:00 UTC);
+    h.db.mutations().clock().pin(Some(now));
+    seed_dream_batch(h).await;
+    h.controller.run_dreams_sweep_now().await.unwrap()[0]
+        .run_id
+        .clone()
+        .unwrap()
+}
+
+const DREAM_PR: &str = "https://github.com/example/demo/pull/17";
+
+async fn observe_dream_pr(h: &TestHarness, id: &str, closed: bool) {
+    let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+    h.db.upsert_delivery_pr(order_up_db::UpsertDeliveryPrRequest {
+        issue_ref: row.identifier,
+        repository: "example/demo".into(),
+        number: 17,
+        opened_at: "2026-12-13T13:00:00Z".into(),
+        merged_at: None,
+        closed_at: closed.then(|| "2026-12-14T14:00:00Z".into()),
+        url: DREAM_PR.into(),
+        observed_at: if closed {
+            "2026-12-14T15:00:00Z"
+        } else {
+            "2026-12-13T15:00:00Z"
+        }
+        .into(),
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn skill_consolidate_retry_owns_its_draft_and_preserves_the_url() {
+    for with_draft in [false, true] {
+        let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+        let id = queued_dream(&h).await;
+        if with_draft {
+            h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                run_id: id.clone(),
+                pr_url: Some(DREAM_PR.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            observe_dream_pr(&h, &id, false).await;
+        }
+        stop_dream(&h, &id, "needs_you", "Owner decision").await;
+        let h = restart(h).await;
+        if with_draft {
+            let dup = h
+                .controller
+                .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+                .await
+                .unwrap();
+            assert_eq!(dup["reason"], "open_draft");
+        }
+        h.controller
+            .handle_rpc(json!({"action":"retry","run_id":id}))
+            .await
+            .unwrap();
+        let row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(row.stage, "queued");
+        assert_eq!(row.attempt, 2);
+        assert_eq!(row.pr_url.as_deref(), with_draft.then_some(DREAM_PR));
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_dreams_legacy_stopped_pr_and_cancellation() {
+    for stage in ["needs_you", "cancelled"] {
+        let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+        let id = queued_dream(&h).await;
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            pr_url: Some(DREAM_PR.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        stop_dream(&h, &id, "needs_you", "Stopped").await;
+        if stage == "cancelled" {
+            h.db.request_cancel(id.clone()).await.unwrap();
+        }
+        h.db.record_work_lessons(vec![dream_test_lesson(
+            "new",
+            "demo",
+            "2026-12-13T15:00:00Z",
+        )])
+        .await
+        .unwrap();
+        let h = restart(h).await;
+        let day = time::macros::datetime!(2026-12-14 16:00 UTC);
+        h.db.mutations().clock().pin(Some(day));
+        if stage == "needs_you" {
+            let unknown = h.controller.run_dreams_sweep_now().await.unwrap();
+            assert_eq!(unknown[0].outcome, "draft_unconfirmed");
+            assert_eq!(unknown[0].run_id.as_ref(), Some(&id));
+            observe_dream_pr(&h, &id, true).await;
+            h.db.mutations()
+                .clock()
+                .pin(Some(day + time::Duration::days(1)));
+        }
+        let next = h.controller.run_dreams_sweep_now().await.unwrap();
+        assert_eq!(next[0].outcome, "queued");
+        assert_eq!(next[0].unconsolidated_lessons, 4);
+        let previous = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(previous.stage, stage);
+        assert_eq!(previous.pr_url.as_deref(), Some(DREAM_PR));
+        assert!(h
+            .controller
+            .handle_rpc(json!({"action":"retry","run_id":id}))
+            .await
+            .is_err());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_dreams_capability_stop_survives_new_lessons_but_is_target_scoped() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    let id = queued_dream(&h).await;
+    stop_dream(&h, &id, "needs_you", "Category: publication_unavailable.").await;
+    let file = h.controller.config().projects_file.as_ref().unwrap();
+    let projects = std::fs::read_to_string(file).unwrap();
+    let other = projects
+        .split_once("[targets.demo]")
+        .unwrap()
+        .1
+        .replace("example/demo", "example/other")
+        .replace("LAB", "ALT");
+    std::fs::write(file, format!("{projects}\n[targets.other]{other}")).unwrap();
+    let stamp = "2026-12-13T15:00:00Z";
+    h.db.record_work_lessons(vec![
+        dream_test_lesson("delta", "demo", stamp),
+        dream_test_lesson("one", "other", stamp),
+        dream_test_lesson("two", "other", stamp),
+        dream_test_lesson("three", "other", stamp),
+    ])
+    .await
+    .unwrap();
+    let h = restart(h).await;
+    let day = time::macros::datetime!(2026-12-14 16:00 UTC);
+    h.db.mutations().clock().pin(Some(day));
+    let results = h.controller.run_dreams_sweep_now().await.unwrap();
+    let blocked = results.iter().find(|o| o.target_id == "demo").unwrap();
+    assert_eq!(blocked.outcome, "publication_unavailable");
+    assert_eq!(blocked.run_id.as_ref(), Some(&id));
+    assert_eq!(blocked.unconsolidated_lessons, 4);
+    assert_eq!(
+        results
+            .iter()
+            .find(|o| o.target_id == "other")
+            .unwrap()
+            .outcome,
+        "queued"
+    );
+    let snap =
+        h.db.read_handle()
+            .schedule_snapshot_fast(day)
+            .await
+            .unwrap();
+    assert!(snap.skill_consolidate.batches.iter().any(|b| b.run_id == id
+        && b.reason == "publication_unavailable"
+        && b.blocks_target
+        && b.next_eligible.is_none()));
+    let retry = h
+        .controller
+        .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+        .await
+        .unwrap();
+    assert_eq!(retry["queued"], true);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn scheduled_dreams_delivery_and_hold_between_brief_and_insert_are_skips() {
+    use order_up_db::{DreamIntake, DreamPolicy, DreamSkip, DreamTrigger, InsertRunRequest};
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    h.db.mutations()
+        .clock()
+        .pin(Some(time::macros::datetime!(2026-12-13 12:00 UTC)));
+    seed_dream_batch(&h).await;
+    let brief =
+        h.db.read_handle()
+            .area_consolidation_brief_at(Some("demo"), None, 100, h.db.now())
+            .await
+            .unwrap();
+    let request = InsertRunRequest {
+        run_id: None,
+        issue_id: -1,
+        identifier: "SKILLS-test".into(),
+        title: "Consolidate".into(),
+        instructions: brief.markdown,
+        fingerprint: "test".into(),
+        target_id: "demo".into(),
+        profile_hash: "test".into(),
+        stage_id: String::new(),
+        stage_hash: None,
+        stage_spec: None,
+        task_spec: Some(
+            json!({"inputs":{"kind":"skill-consolidate","lesson_ids":brief.lesson_ids}})
+                .to_string(),
+        ),
+        feedback_parent: None,
+        attach_kind: None,
+        initial_stage: "queued".into(),
+        initial_summary: String::new(),
+    };
+    let submit = || {
+        h.db.insert_dream(
+            request.clone(),
+            DreamPolicy {
+                trigger: DreamTrigger::Scheduled,
+                limit: 100,
+                min_lessons: 3,
+            },
+            "example/demo".into(),
+            None,
+        )
+    };
+    for hold in [
+        json!({"enabled":"false"}),
+        json!({}),
+        json!(null),
+        json!({"enabled":true}),
+    ] {
+        h.db.set_setting("execution_hold".into(), hold)
+            .await
+            .unwrap();
+        assert!(h
+            .controller
+            .run_dreams_sweep_now()
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            submit().await.unwrap(),
+            DreamIntake::Skipped(DreamSkip::ExecutionHold)
+        ));
+    }
+    h.db.set_setting("execution_hold".into(), json!({"enabled":false}))
+        .await
+        .unwrap();
+    // A competing delivery consumed a lesson after the read, before the writer.
+    h.db.mark_work_lessons_consolidated(vec![brief.lesson_ids[0].clone()], None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        submit().await.unwrap(),
+        DreamIntake::Skipped(DreamSkip::InputsChanged)
+    ));
+    assert!(h
+        .db
+        .runs_in_stages(order_up_db::ACTIVE_STAGES)
+        .await
+        .unwrap()
+        .is_empty());
+    close_writer(h.writer).await;
+}
+
+async fn seed_dream_batch(h: &TestHarness) {
+    h.db.record_work_lessons(
+        ["alpha", "beta", "gamma"]
+            .map(|id| dream_test_lesson(id, "demo", "2026-12-11T18:00:01+00:00"))
+            .to_vec(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn stop_dream(h: &TestHarness, id: &str, stage: &str, summary: &str) {
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: id.into(),
+        stage: stage.into(),
+        summary: summary.into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_dreams_competing_sweeps_restart_and_owner_retry() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    let t = time::macros::datetime!(2026-12-13 12:00 UTC);
+    h.db.mutations().clock().pin(Some(t));
+    seed_dream_batch(&h).await;
+    let (a, b) = tokio::join!(
+        h.controller.run_dreams_sweep_now(),
+        h.controller.run_dreams_sweep_now()
+    );
+    let queued: Vec<_> = a
+        .unwrap()
+        .into_iter()
+        .chain(b.unwrap())
+        .filter(|o| o.outcome == "queued")
+        .collect();
+    assert_eq!(queued.len(), 1);
+    let id = queued[0].run_id.clone().unwrap();
+    stop_dream(&h, &id, "needs_you", "Category: publication_unavailable.").await;
+    let h = restart(h).await;
+    let index = std::fs::read_dir(h.db_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|f| f.file_name().to_string_lossy().starts_with("dreams-"))
+        .unwrap()
+        .path();
+    std::fs::remove_file(&index).unwrap();
+    for day in [1, 2, 1, 5] {
+        h.db.mutations()
+            .clock()
+            .pin(Some(t + time::Duration::days(day)));
+        let result = h.controller.run_dreams_sweep_now().await.unwrap();
+        assert!(index.exists());
+        assert_eq!(result[0].outcome, "publication_unavailable");
+        assert_eq!(result[0].run_id.as_ref(), Some(&id));
+    }
+    let rpc = json!({"action":"consolidate_skills","target_id":"demo"});
+    let (a, b) = tokio::join!(
+        h.controller.handle_rpc(rpc.clone()),
+        h.controller.handle_rpc(rpc)
+    );
+    let retries = [a.unwrap(), b.unwrap()];
+    assert_eq!(retries.iter().filter(|r| r["queued"] == true).count(), 1);
+    let snap = h.db.read_handle().schedule_snapshot_fast(t).await.unwrap();
+    let batches = snap.skill_consolidate.batches;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].run_ids.len(), 2);
+    assert_eq!(batches[0].reason, "already_active");
+    assert_eq!(batches[0].run_ids[1], id);
+    stop_dream(&h, &batches[0].run_id, "needs_you", "Owner decision").await;
+    h.db.record_work_lessons(vec![dream_test_lesson(
+        "delta",
+        "demo",
+        "2026-12-13T18:00:01+00:00",
+    )])
+    .await
+    .unwrap();
+    h.db.mutations()
+        .clock()
+        .pin(Some(t + time::Duration::days(6)));
+    let changed = h.controller.run_dreams_sweep_now().await.unwrap();
+    assert_eq!(changed[0].outcome, "queued");
+    assert_eq!(changed[0].unconsolidated_lessons, 4);
+    assert_eq!(
+        h.db.read_handle()
+            .schedule_snapshot_fast(t)
+            .await
+            .unwrap()
+            .skill_consolidate
+            .batches
+            .len(),
+        2
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn scheduled_dreams_transient_budget_and_backwards_clock() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    let t = time::macros::datetime!(2026-12-13 12:00 UTC);
+    h.db.mutations().clock().pin(Some(t));
+    seed_dream_batch(&h).await;
+    for (day, expected) in [
+        (0, "queued"),
+        (-1, "backoff"),
+        (1, "queued"),
+        (2, "backoff"),
+        (3, "queued"),
+        (10, "retry_budget_exhausted"),
+    ] {
+        let now = t + time::Duration::days(day);
+        h.db.mutations().clock().pin(Some(now));
+        let result = h.controller.run_dreams_sweep_now().await.unwrap();
+        assert_eq!(result[0].outcome, expected);
+        if expected == "queued" {
+            stop_dream(
+                &h,
+                result[0].run_id.as_deref().unwrap(),
+                "interrupted",
+                "Temporary interruption",
+            )
+            .await;
+        } else {
+            let batches =
+                h.db.read_handle()
+                    .schedule_snapshot_fast(now)
+                    .await
+                    .unwrap()
+                    .skill_consolidate
+                    .batches;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].reason, expected);
+            assert_eq!(batches[0].next_eligible.is_some(), expected == "backoff");
+        }
+    }
+    close_writer(h.writer).await;
+}
+
 fn dream_test_lesson(id: &str, target_id: &str, created_at: &str) -> RecordWorkLessonRequest {
     RecordWorkLessonRequest {
         id: Some(id.to_owned()),
@@ -22130,6 +22547,18 @@ async fn scheduled_dreams_respects_hold_opt_out_global_disable_inline_and_prunin
         .unwrap();
     let opt_out_outcomes = h_opt_out.controller.run_dreams_sweep_now().await.unwrap();
     assert!(opt_out_outcomes.is_empty());
+    let h_opt_out = restart(h_opt_out).await;
+    h_opt_out
+        .db
+        .mutations()
+        .clock()
+        .pin(Some(t0 + time::Duration::days(1)));
+    assert!(h_opt_out
+        .controller
+        .run_dreams_sweep_now()
+        .await
+        .unwrap()
+        .is_empty());
     assert!(h_opt_out
         .db
         .runs_in_stages(order_up_db::ACTIVE_STAGES)

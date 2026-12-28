@@ -50,6 +50,19 @@ Every 24 hours (`interval_secs = 86400`), the controller checks each enabled tar
 It skips targets with an active `skill-consolidate` run and defers during an execution hold or builder reservation.
 When a target qualifies, the controller queues a draft PR run for review.
 
+Health groups runs by target, consolidation task, area and the set of included lesson IDs.
+Changing their order does not create a new batch. Open drafts and active runs reserve the target.
+An owner decision or deterministic handoff failure blocks automatic replay of that batch.
+A latest failure of `publication_unavailable` pauses all scheduled batches for that target, even when lessons change.
+After restoring publication access, use **Retry** on the stopped run or **Consolidate** for the current lesson set.
+**Retry** keeps the run’s own draft. A different active run or confirmed open draft prevents competing retries.
+A legacy stopped run with an unconfirmed PR pauses scheduling. Check the linked PR before choosing **Consolidate**.
+Cancellation releases the reservation and retains the prior PR link. A recorded closure also releases the draft reservation.
+A malformed execution hold pauses scheduling. A hold or lesson change during intake skips the check without counting a failure.
+Other failed or interrupted batches can retry after one day, then two days, with three runs total.
+Health shows the earliest retry time in UTC. Execution still requires a due sweep.
+Suppressed checks refresh the history index and preserve all prior runs.
+
 Configure or opt out per target in `projects.toml`:
 
 ```toml
