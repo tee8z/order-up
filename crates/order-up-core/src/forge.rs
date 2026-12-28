@@ -417,9 +417,40 @@ pub enum GitHubPrParseError {
     NumberOverflow,
 }
 
+/// Lexical evidence only. Even a parsed URL may fail authority or number checks.
+pub enum PrUrlObservation<'a> {
+    Blank,
+    Invalid,
+    Parsed(WebPrParts<'a>),
+}
+
+impl<'a> PrUrlObservation<'a> {
+    /// Match the web candidate query's outer trim, including vertical tab.
+    pub fn parse(raw: Option<&'a str>) -> Self {
+        let trimmed = raw
+            .unwrap_or_default()
+            .trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+        if trimmed.is_empty() {
+            return Self::Blank;
+        }
+        let Some(parts) = WebPrParts::parse(trimmed) else {
+            return Self::Invalid;
+        };
+        // Delimiters were split off by the parser. Keep internal non-ASCII
+        // whitespace observable without treating the host as a ForgeAuthority.
+        if parts
+            .host
+            .bytes()
+            .any(|b| b.is_ascii_control() || matches!(b, b' ' | b'@'))
+        {
+            return Self::Invalid;
+        }
+        Self::Parsed(parts)
+    }
+}
+
 /// Web URL spelling before authority validation and numeric conversion.
-/// The caller chooses which surrounding whitespace to trim.
-struct WebPrParts<'a> {
+pub struct WebPrParts<'a> {
     host: &'a str,
     path: RepoPath,
     route: PrRoute,
@@ -427,6 +458,22 @@ struct WebPrParts<'a> {
 }
 
 impl<'a> WebPrParts<'a> {
+    pub fn observed_authority(&self) -> String {
+        self.host.to_ascii_lowercase()
+    }
+
+    pub fn repository(&self) -> &RepoPath {
+        &self.path
+    }
+
+    pub fn route(&self) -> PrRoute {
+        self.route
+    }
+
+    pub fn number_digits(&self) -> &'a str {
+        self.digits
+    }
+
     fn parse(trimmed: &'a str) -> Option<Self> {
         if trimmed.contains('\0') {
             return None;
@@ -842,6 +889,42 @@ mod tests {
         assert_eq!(repo_of(named).as_deref(), Some("acme/pulls"));
         let named_mr = "https://gitlab.example.com/acme/pulls/-/merge_requests/9";
         assert_eq!(repo_of(named_mr).as_deref(), Some("acme/pulls"));
+    }
+
+    #[test]
+    fn observations_distinguish_blank_invalid_and_untrusted_web_spelling() {
+        for raw in [None, Some(""), Some(" \t\n\x0b\x0c\r")] {
+            assert!(matches!(
+                PrUrlObservation::parse(raw),
+                PrUrlObservation::Blank
+            ));
+        }
+        for raw in [
+            "\u{a0}",
+            "\u{a0}https://host/a/b/pull/1",
+            "https://user@host/a/b/pull/1",
+            "https://ho st/a/b/pull/1",
+            "https://ho\x01st/a/b/pull/1",
+            "https://ho\x7fst/a/b/pull/1",
+            "https://host/a/b/pull/1/files#x\0y",
+            "https://host/a/b/pull/0",
+            "https://host/a/b/pull/01",
+        ] {
+            assert!(matches!(
+                PrUrlObservation::parse(Some(raw)),
+                PrUrlObservation::Invalid
+            ));
+        }
+        let raw =
+            "\x0bhttps://Git\u{a0}Lab:8443/A/B/-/merge_requests/18446744073709551616/files?x\r";
+        let PrUrlObservation::Parsed(parts) = PrUrlObservation::parse(Some(raw)) else {
+            panic!("expected lexical evidence");
+        };
+        assert_eq!(parts.observed_authority(), "git\u{a0}lab:8443");
+        assert_eq!(parts.repository().as_str(), "a/b");
+        assert_eq!(parts.route(), PrRoute::MergeRequest);
+        assert_eq!(parts.number_digits(), "18446744073709551616");
+        assert!(PrRef::parse(raw).is_none());
     }
 
     #[test]
