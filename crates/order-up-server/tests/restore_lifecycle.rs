@@ -11,12 +11,15 @@ use std::time::Duration;
 use order_up_controller::ControllerLock;
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(20);
+const MIGRATE_WAIT: Duration = Duration::from_secs(45);
+const REAP_WAIT: Duration = Duration::from_secs(3);
 const SERVER: &[&str] = &[
     "--listen",
     "127.0.0.1:0",
@@ -69,14 +72,64 @@ fn server(root: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-async fn run(mut cmd: Command, code: i32, message: &str) {
-    let output = timeout(WAIT, cmd.output())
+async fn checked_exit(
+    phase: &'static str,
+    mut cmd: Command,
+    limit: Duration,
+    code: i32,
+) -> Vec<u8> {
+    // Never print arguments or child output. Both can contain the fixture token.
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{phase}: spawn failed ({:?})", e.kind()));
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut bytes = Vec::new();
+    let result = timeout(limit, async {
+        tokio::try_join!(child.wait(), stderr.read_to_end(&mut bytes))
+    })
+    .await;
+    let status = match result {
+        Ok(Ok((status, _))) => status,
+        failure => {
+            let reason = if failure.is_ok() {
+                "wait or stderr read failed"
+            } else if child.id().is_none() {
+                "stderr deadline after exit"
+            } else {
+                "exit deadline exceeded"
+            };
+            // Retain the child across cancellation. Tokio kill also waits for exit.
+            let cleanup = match timeout(REAP_WAIT, child.kill()).await {
+                Ok(Ok(())) => "reaped",
+                Ok(Err(_)) => "kill or reap failed",
+                Err(_) => "reap timed out",
+            };
+            panic!("{phase}: {reason} (limit {limit:?}, child {cleanup})");
+        }
+    };
+    assert_eq!(status.code(), Some(code), "{phase}: unexpected exit");
+    bytes
+}
+
+async fn migrate(root: &Path, state: &Path, phase: &'static str) {
+    // Limit concurrent cold schema creation in this test binary. Each case still
+    // creates its own real database. Release the guard before any server boot.
+    static MIGRATION: Mutex<()> = Mutex::const_new(());
+    let _guard = timeout(MIGRATE_WAIT + REAP_WAIT, MIGRATION.lock())
         .await
-        .expect("command timed out")
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(code), "{stderr}");
-    assert!(stderr.contains(message), "expected {message:?} in {stderr}");
+        .unwrap_or_else(|_| panic!("{phase}: migration slot timed out"));
+    let mut cmd = server(root, &["migrate", "up", "--database"]);
+    cmd.arg(state.join("runs.sqlite3")).arg("--create");
+    checked_exit(phase, cmd, MIGRATE_WAIT, 0).await;
+}
+
+async fn run(phase: &'static str, cmd: Command, code: i32, message: &str) {
+    let stderr = checked_exit(phase, cmd, WAIT, code).await;
+    assert!(
+        String::from_utf8_lossy(&stderr).contains(message),
+        "{phase}: expected diagnostic missing"
+    );
 }
 
 async fn get(port: u16, path: &str) -> Value {
@@ -161,13 +214,11 @@ async fn restore_survives_restart_and_refuses_a_changed_kitchen_on_every_boot() 
     fs::create_dir(&source).unwrap();
     fs::create_dir(root.join("bin")).unwrap();
     configure(root, &source);
-    let mut migrate = server(root, &["migrate", "up", "--database"]);
-    migrate.arg(source.join("runs.sqlite3")).arg("--create");
-    run(migrate, 0, "").await;
+    migrate(root, &source, "restore/migrate").await;
 
     let (first, kitchen) = start(root).await;
-    run(server(root, SERVER), 2, "controller lock").await;
-    run(server(root, INIT), 2, "controller lock").await;
+    run("lock/server", server(root, SERVER), 2, "controller lock").await;
+    run("lock/restore", server(root, INIT), 2, "controller lock").await;
     terminate(first, &source).await;
 
     // Restore into a different volume with no local database or identity pin.
@@ -186,9 +237,9 @@ exec "$COPY_PROGRAM" "$HOME/source/runs.sqlite3" "$4"
     fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
     let mut wrong_path = server(root, SERVER);
     wrong_path.args(["--restore-from", "file:///fixture", "--db", "other.db"]);
-    run(wrong_path, 2, "omit --db").await;
+    run("restore/wrong-db", wrong_path, 2, "omit --db").await;
     assert!(!root.join("other.db").exists());
-    run(server(root, INIT), 0, "").await;
+    run("restore/copy", server(root, INIT), 0, "").await;
     let pin = target.join("runs.sqlite3.kitchen-id");
     assert_eq!(
         fs::read_to_string(&pin).unwrap().trim(),
@@ -210,8 +261,8 @@ exec "$COPY_PROGRAM" "$HOME/source/runs.sqlite3" "$4"
     assert_eq!(changed.rows_affected(), 1);
     conn.close().await.unwrap();
     for _ in 0..2 {
-        run(server(root, INIT), 2, "kitchen identity").await;
-        run(server(root, SERVER), 2, "kitchen identity").await;
+        run("id/restore", server(root, INIT), 2, "kitchen identity").await;
+        run("id/server", server(root, SERVER), 2, "kitchen identity").await;
         assert_eq!(
             fs::read_to_string(&pin).unwrap().trim(),
             kitchen.to_string()
@@ -227,9 +278,7 @@ async fn projected_api_token_is_required_and_read_once_per_boot() {
     let state = root.join("state");
     fs::create_dir(&state).unwrap();
     configure(root, &state);
-    let mut migrate = server(root, &["migrate", "up", "--database"]);
-    migrate.arg(state.join("runs.sqlite3")).arg("--create");
-    run(migrate, 0, "").await;
+    migrate(root, &state, "token/migrate").await;
     let path = root.join("projected");
     let first = "a".repeat(32);
     let next = "b".repeat(32);
@@ -286,12 +335,9 @@ async fn invalid_api_credentials_stop_startup_without_printing_contents() {
         if let Some(raw) = raw {
             fs::write(&path, raw).unwrap();
         }
-        let output = timeout(WAIT, server(root, &["--api-token-file", "token"]).output())
-            .await
-            .unwrap()
-            .unwrap();
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2));
+        let cmd = server(root, &["--api-token-file", "token"]);
+        let stderr = checked_exit("token/invalid-file", cmd, WAIT, 2).await;
+        let err = String::from_utf8_lossy(&stderr);
         assert!(err.contains("invalid or unreadable --api-token-file"));
         assert!(!err.contains(&token));
     }
@@ -301,6 +347,6 @@ async fn invalid_api_credentials_stop_startup_without_printing_contents() {
         ["--api-token-file", "token", "--api-token", &token],
         ["--api-token-file", "token", "--api-token-file", "token"],
     ] {
-        run(server(root, &args), 2, "only one API token").await;
+        run("token/flags", server(root, &args), 2, "only one API token").await;
     }
 }
