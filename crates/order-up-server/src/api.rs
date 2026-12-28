@@ -2631,7 +2631,7 @@ pub async fn evals_preflight(
     });
     let benchmark_blocker = match (&common, controller) {
         (None, Some(_)) if suites.is_empty() => Some(Blocker::NoValidSuites),
-        (None, Some(c)) if c.config().repositories.is_empty() => Some(Blocker::NoConfiguredTarget),
+        (None, Some(c)) if !c.config().has_benchmark_target() => Some(Blocker::NoConfiguredTarget),
         (None, Some(c)) => c
             .benchmark_verifier_blocker()
             .await

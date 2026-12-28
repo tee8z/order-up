@@ -34,6 +34,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "areas",
     "dreams",
     "nightly",
+    "scorers",
 ];
 
 fn project_id_re() -> &'static Regex {
@@ -895,6 +896,55 @@ deployment = "Manual."
 [targets.bad.dreams]
 enabled = true
 interval_secs = 60
+"#,
+        )
+        .unwrap();
+        assert!(load_registry(&path).is_err());
+        assert!(order_up_core::config::ProjectRegistry::from_file(&path).is_err());
+    }
+
+    #[test]
+    fn scorers_config_validates_and_preserves_digest_parity_in_core_and_verifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let raw = r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "acme/demo"
+branch = "main"
+deployment = "Manual."
+
+[targets.demo.scorers]
+enabled = true
+sampling_rate = 50
+judge_provider = "codex"
+judge_model = "gpt-6.3-astra"
+allow_uncapped_spend = true
+max_runs_per_day = 20
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+        let ver_reg = load_registry(&path).unwrap();
+        assert_eq!(core_reg.targets["demo"].digest(), digest(&ver_reg["demo"]));
+
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+
+[targets.bad.scorers]
+enabled = true
+sampling_rate = 101
 "#,
         )
         .unwrap();

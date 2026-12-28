@@ -5731,16 +5731,15 @@ impl Controller {
                         )
                     })?
                     .to_owned();
-                let configured_repo =
-                    self.deps
-                        .config
-                        .repositories
-                        .get(&target_id)
-                        .ok_or_else(|| {
-                            order_up_core::OrderUpError::InvalidInput(format!(
+                let configured_repo = self
+                    .deps
+                    .config
+                    .benchmark_repository_path(&target_id)
+                    .ok_or_else(|| {
+                        order_up_core::OrderUpError::InvalidInput(format!(
                             "target_id `{target_id}` is not configured in controller repositories"
                         ))
-                        })?;
+                    })?;
                 if let Some(blocker) = self.benchmark_verifier_blocker().await {
                     return Err(blocker.conflict());
                 }

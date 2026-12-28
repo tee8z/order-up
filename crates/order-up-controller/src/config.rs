@@ -736,6 +736,54 @@ impl ControllerConfig {
         self.buzz.is_some() || self.runtime == RuntimeMode::Remote
     }
 
+    /// Resolves a local Git checkout path for benchmark runs, preferring explicit
+    /// local `repositories` entries and falling back to `worktree_hygiene.checkout_paths`
+    /// (by literal target ID or case-insensitive enrolled `owner/repo` alias).
+    pub fn benchmark_repository_path(&self, target_id: &str) -> Option<PathBuf> {
+        let is_local_path = |p: &Path| {
+            let s = p.to_string_lossy();
+            !crate::worktree_hygiene::looks_like_remote_url(&s)
+        };
+        if let Some(raw) = self.repositories.get(target_id) {
+            let trimmed = raw.trim();
+            if !crate::worktree_hygiene::looks_like_remote_url(trimmed) {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(path) = self
+            .worktree_hygiene
+            .checkout_paths
+            .get(target_id)
+            .filter(|p| is_local_path(p))
+        {
+            return Some(path.clone());
+        }
+        let registry = self.load_registry();
+        if let Some(profile) = registry.targets.get(target_id) {
+            if let Some((_, path)) = self
+                .worktree_hygiene
+                .checkout_paths
+                .iter()
+                .find(|(k, p)| k.eq_ignore_ascii_case(&profile.repository) && is_local_path(p))
+            {
+                return Some(path.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns true when at least one target has a configured local repository path
+    /// available for benchmark execution.
+    pub fn has_benchmark_target(&self) -> bool {
+        self.repositories
+            .values()
+            .any(|v| !crate::worktree_hygiene::looks_like_remote_url(v))
+            || self.worktree_hygiene.checkout_paths.values().any(|p| {
+                let s = p.to_string_lossy();
+                !crate::worktree_hygiene::looks_like_remote_url(&s)
+            })
+    }
+
     pub(crate) fn source_remote(&self, target_id: &str, profile: &TargetProfile) -> String {
         if profile.uses_git_queue() {
             return profile.git_remote();
@@ -4142,5 +4190,116 @@ models = ["claude-sonnet-5"]
             serde_json::json!(["kitchen-claude", "kitchen-codex"])
         );
         assert_eq!(persisted["future_ext"], serde_json::json!({"flag": true}));
+    }
+
+    #[test]
+    fn benchmark_repository_path_falls_back_to_worktree_hygiene_checkout_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let projects_path = dir.path().join("projects.toml");
+        std::fs::write(
+            &projects_path,
+            r#"
+version = 2
+[targets.trupe]
+name = "Trupe"
+project = "TRUPE"
+repository = "adbatch/trupe"
+branch = "main"
+deployment = "Staging."
+
+[targets.order-up-public]
+name = "Order Up"
+project = "OUOSS"
+repository = "tee8z/order-up"
+branch = "main"
+deployment = "Autodeploy."
+"#,
+        )
+        .unwrap();
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "state": dir.path().join("state"),
+                "lific_url": "http://127.0.0.1:9999",
+                "key_file": dir.path().join("key"),
+                "owner": "alice",
+                "projects_file": projects_path
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cfg = ControllerConfig::from_json_file(&cfg_path).expect("config");
+        assert!(!cfg.has_benchmark_target());
+        assert_eq!(cfg.benchmark_repository_path("trupe"), None);
+
+        // Remote Git URLs (including username-free SCP remotes) do not count as local targets.
+        cfg.repositories.insert(
+            "trupe".to_owned(),
+            "https://github.com/adbatch/trupe.git".to_owned(),
+        );
+        assert!(!cfg.has_benchmark_target());
+        assert_eq!(cfg.benchmark_repository_path("trupe"), None);
+
+        cfg.repositories.insert(
+            "trupe".to_owned(),
+            "github.com:adbatch/trupe.git".to_owned(),
+        );
+        assert!(!cfg.has_benchmark_target());
+        assert_eq!(cfg.benchmark_repository_path("trupe"), None);
+
+        cfg.repositories
+            .insert("trupe".to_owned(), "x:adbatch/trupe.git".to_owned());
+        assert!(!cfg.has_benchmark_target());
+        assert_eq!(cfg.benchmark_repository_path("trupe"), None);
+
+        cfg.repositories.insert(
+            "trupe".to_owned(),
+            ".deploy@host:adbatch/trupe.git".to_owned(),
+        );
+        assert!(!cfg.has_benchmark_target());
+        assert_eq!(cfg.benchmark_repository_path("trupe"), None);
+
+        // Independent literal checkout key works even when the registry only lists other targets.
+        cfg.worktree_hygiene.checkout_paths.insert(
+            "custom-bench".to_owned(),
+            PathBuf::from("/tmp/custom-bench"),
+        );
+        assert!(cfg.has_benchmark_target());
+        assert_eq!(
+            cfg.benchmark_repository_path("custom-bench"),
+            Some(PathBuf::from("/tmp/custom-bench"))
+        );
+
+        // Case-insensitive `owner/repo` key as the sole local checkout passes preflight and
+        // resolves through the target registry.
+        cfg.worktree_hygiene.checkout_paths.clear();
+        cfg.worktree_hygiene.checkout_paths.insert(
+            "Tee8z/Order-Up".to_owned(),
+            PathBuf::from("/tmp/order-up-alias"),
+        );
+        assert!(cfg.has_benchmark_target());
+        assert_eq!(
+            cfg.benchmark_repository_path("order-up-public"),
+            Some(PathBuf::from("/tmp/order-up-alias"))
+        );
+
+        // With a remote URL in `repositories`, fallback still resolves local `checkout_paths`.
+        cfg.worktree_hygiene
+            .checkout_paths
+            .insert("trupe".to_owned(), PathBuf::from("/tmp/trupe-hygiene"));
+        assert!(cfg.has_benchmark_target());
+        assert_eq!(
+            cfg.benchmark_repository_path("trupe"),
+            Some(PathBuf::from("/tmp/trupe-hygiene"))
+        );
+
+        // Explicit local `repositories` entry takes precedence over `checkout_paths`.
+        cfg.repositories
+            .insert("trupe".to_owned(), "/tmp/trupe-explicit".to_owned());
+        assert_eq!(
+            cfg.benchmark_repository_path("trupe"),
+            Some(PathBuf::from("/tmp/trupe-explicit"))
+        );
     }
 }

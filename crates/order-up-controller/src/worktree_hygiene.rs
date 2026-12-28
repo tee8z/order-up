@@ -477,10 +477,22 @@ pub fn looks_like_remote_url(raw: &str) -> bool {
     if trimmed.contains("://") || trimmed.starts_with("git@") {
         return true;
     }
-    // SCP-like remote syntax: `user@host:org/repo.git` (colon before any path separator).
+    // SCP-like remote syntax: `[user@]host:org/repo.git` (colon before any path separator,
+    // excluding Windows single-letter drive prefixes like `C:\...` and relative paths).
     if let Some(colon_idx) = trimmed.find(':') {
         let before_colon = &trimmed[..colon_idx];
-        if !before_colon.is_empty() && !before_colon.contains('/') && before_colon.contains('@') {
+        let after_colon = &trimmed[colon_idx + 1..];
+        let is_windows_drive = before_colon.len() == 1
+            && before_colon.as_bytes()[0].is_ascii_alphabetic()
+            && after_colon.starts_with(['\\', '/']);
+        if !before_colon.is_empty()
+            && !after_colon.is_empty()
+            && !before_colon.contains('/')
+            && !before_colon.contains('\\')
+            && before_colon != "."
+            && before_colon != ".."
+            && !is_windows_drive
+        {
             return true;
         }
     }
