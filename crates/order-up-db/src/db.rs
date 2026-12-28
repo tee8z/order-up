@@ -1099,12 +1099,17 @@ impl OrderUpReadDb {
             .store
             .setting_json(snap.conn(), "order_up_board")
             .await?;
-        let questions = sqlx::query_as::<_, (String, i64)>(
-            "SELECT run_id, attempt FROM run_questions WHERE status='pending'",
-        )
-        .fetch_all(snap.conn())
-        .await
-        .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        // Older read replicas can have a stored board without worker questions.
+        let questions = if crate::scorers::has_table(snap.conn(), "run_questions").await? {
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT run_id, attempt FROM run_questions WHERE status='pending'",
+            )
+            .fetch_all(snap.conn())
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?
+        } else {
+            Vec::new()
+        };
         snap.rollback().await;
         let mut board = StoredBoard::from_setting(saved);
         let counts = board.focus(now, &questions.into_iter().collect());
