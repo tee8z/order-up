@@ -32,6 +32,7 @@ use super::spec::{
     TaskSpec,
 };
 use crate::config::{AgentActor, AgentPolicy};
+use crate::handoff::Handoff;
 use crate::integrity::{
     compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_task,
     requires_attention, scan_commit_range_secrets, scan_staged_secrets,
@@ -3951,14 +3952,19 @@ fn build_benchmark_coder_prompt(
         discussion_parts.push(prior_feedback.trim().to_owned());
     }
     let discussion = discussion_parts.join("\n\n");
-    render_prompt_template(
-        template,
-        &[
-            ("identifier", &task.slug),
-            ("title", &task.title),
-            ("instructions", &task.instructions),
-            ("discussion", &discussion),
-        ],
+    // Benchmark trials share a local checkout, so the runner collects the change.
+    format!(
+        "{}\n\n{}",
+        Handoff::ControllerCollects.contract(false),
+        render_prompt_template(
+            template,
+            &[
+                ("identifier", &task.slug),
+                ("title", &task.title),
+                ("instructions", &task.instructions),
+                ("discussion", &discussion),
+            ],
+        )
     )
 }
 

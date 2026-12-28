@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+use order_up_adapters::buzz::CoderFailureCategory;
 use order_up_adapters::cluster::SandboxControl;
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
 use order_up_adapters::error::{AdapterError, AdapterResult};
@@ -69,6 +70,7 @@ use order_up_db::{
 };
 
 use crate::config::{AgentActor, AgentPolicy, ControllerConfig, RecordedParticipant};
+use crate::handoff::Handoff;
 use crate::integrity::{
     compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_target,
     requires_attention, scan_commit_range_secrets, scan_staged_secrets, RawDiffEntry,
@@ -4651,7 +4653,8 @@ impl PipelineContext {
             .copied()
             .filter(|path| !(profile.allow_root_agents_md_edits && *path == "AGENTS.md"))
             .collect();
-        let mut prompt = self.build_coder_prompt(run, &flaky_note, &extra_context);
+        let mut prompt =
+            self.build_coder_prompt(run, profile.signoff, &flaky_note, &extra_context);
         if ordinary {
             prompt.push_str("\n\n");
             prompt.push_str(RUST_DESIGN_GUIDANCE);
@@ -5331,6 +5334,20 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     failure.as_str()
                 );
             }
+            // Only the allow-listed category leaves the worker's reply.
+            let category = if self.is_remote_runtime() {
+                self.paseo
+                    .coder_failure_category(agent_id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let error_summary = format!(
+                "Coding session ended with an error. Category: {}.",
+                category.map_or("coding_session_error", CoderFailureCategory::as_str)
+            );
             let _ = self
                 .db
                 .append_attempt_events(
@@ -5343,7 +5360,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         tool_name: Some("coder".to_owned()),
                         target: Some(session.provider.clone()),
                         status: Some("fail".to_owned()),
-                        summary: "Coding session ended with an error.".to_owned(),
+                        summary: error_summary.clone(),
                         digest: None,
                         source_event_id: format!("coder:error:{}:{}", run.attempt, agent_id),
                     }],
@@ -5358,7 +5375,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     Some(&session.session),
                     Some(&session.provider),
                     Some(&session.model),
-                    Some("Coding session ended with an error."),
+                    Some(&error_summary),
                     false,
                 )
                 .await;
@@ -5372,18 +5389,40 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await;
                 drop(cook_session.cleanup());
             }
+            let history = self.attempt_history_link(&run.id);
+            // Another attempt cannot grant access, so this stop goes to the owner.
+            if category == Some(CoderFailureCategory::PublicationUnavailable) {
+                self.db
+                    .update_worker_session_by_agent(
+                        run.id.clone(),
+                        run.attempt,
+                        "implement".to_owned(),
+                        agent_id.to_string(),
+                        "failed".to_owned(),
+                        Some("publication_unavailable".to_owned()),
+                    )
+                    .await?;
+                self.db
+                    .record_run_event(RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "The worker could not sign, push or open the draft, so nothing was delivered. Grant publication access, then retry. Category: publication_unavailable. Attempt history: {history}"
+                        ),
+                        stamp: None,
+                        notice: Some("publication_unavailable".to_owned()),
+                        emit_outbox: true,
+                    })
+                    .await?;
+                return Ok(());
+            }
             if self
-                .try_auto_recover_coder(
-                    run,
-                    "coder_error",
-                    cp_id.as_deref(),
-                    "Coding session ended with an error.",
-                )
+                .try_auto_recover_coder(run, "coder_error", cp_id.as_deref(), &error_summary)
                 .await
             {
                 return Ok(());
             }
-            bail!("Coding session ended with an error. Inspect the Paseo thread.");
+            bail!("{error_summary} Attempt history: {history}");
         }
         if status != "idle" {
             // Early Voltage/Buzz Sandbox failure/tombstone detection: if the K8s Sandbox
@@ -5699,8 +5738,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
             let tree = self.git.rev_parse(&repo, "HEAD^{tree}").await?;
             (fetched, tree, Some(remote.branch), remote.pr_url)
-        } else if self.config.runtime == order_up_core::config::RuntimeMode::Remote {
-            let missing_msg = "Worker stopped without a usable result: missing `order-up-result` block with a pushed branch and 40-hex commit SHA. Retry or cancel this run.";
+        } else if self.is_remote_runtime() {
+            let missing_msg = format!(
+                "Worker stopped without a usable result: missing `order-up-result` block with a pushed branch and 40-hex commit SHA. Retry or cancel this run. Category: missing_result. Attempt history: {}",
+                self.attempt_history_link(&run.id)
+            );
             let _ = self
                 .db
                 .update_worker_session_by_agent(
@@ -5716,7 +5758,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .record_run_event(RecordRunEventRequest {
                     run_id: run.id.clone(),
                     stage: "needs_you".to_owned(),
-                    summary: missing_msg.to_owned(),
+                    summary: missing_msg,
                     stamp: None,
                     notice: Some("worker_missing_result".to_owned()),
                     emit_outbox: true,
@@ -12261,9 +12303,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .map_err(|_| "Check GitHub for the review before retrying manually.")
     }
 
-    fn build_coder_prompt(&self, run: &RunRow, flaky_note: &str, remote_context: &str) -> String {
+    /// Assemble the coder prompt under the one handoff contract of this runtime.
+    fn build_coder_prompt(
+        &self,
+        run: &RunRow,
+        signoff: bool,
+        flaky_note: &str,
+        remote_context: &str,
+    ) -> String {
+        let handoff = Handoff::for_runtime(self.is_remote_runtime());
+        format!(
+            "{}\n\n{}",
+            handoff.contract(signoff),
+            self.build_task_prompt(run, handoff, flaky_note, remote_context)
+        )
+    }
+
+    fn build_task_prompt(
+        &self,
+        run: &RunRow,
+        handoff: Handoff,
+        flaky_note: &str,
+        remote_context: &str,
+    ) -> String {
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK) {
-            let template = self.load_skill_consolidate_prompt();
+            let template = handoff.adapt_template(&self.load_skill_consolidate_prompt());
             let repeat_rules = skill_consolidate_repeat_rules(run.task_spec.as_deref());
             let repeat_rules_block = if repeat_rules.is_empty() {
                 "None.".to_owned()
@@ -12296,8 +12360,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             );
         }
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(REGRESSION_FIX_TASK) {
-            let template =
-                self.load_task_prompt("regression-fix-v1.txt", DEFAULT_REGRESSION_FIX_PROMPT);
+            let template = handoff.adapt_template(
+                &self.load_task_prompt("regression-fix-v1.txt", DEFAULT_REGRESSION_FIX_PROMPT),
+            );
             let mut extra_instructions = run.instructions.clone();
             if let Some(reg) = regression_fix_inputs(run.task_spec.as_deref()) {
                 extra_instructions.push_str(&format!(
@@ -12328,10 +12393,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             );
         }
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK) {
-            let template = self.load_task_prompt(
+            let template = handoff.adapt_template(&self.load_task_prompt(
                 "bootstrap-verification-v1.txt",
                 DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT,
-            );
+            ));
             let discussion = {
                 let extra = format!("{flaky_note}{remote_context}");
                 let trimmed = extra.trim();
@@ -12356,6 +12421,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             "Implement {}: {}\n\nAcceptance criteria:\n{}{}{}",
             run.identifier, run.title, run.instructions, flaky_note, remote_context
         )
+    }
+
+    /// Dashboard page that lists every attempt of a run.
+    fn attempt_history_link(&self, run_id: &str) -> String {
+        let base = self.config.public_url.as_deref().unwrap_or_default();
+        format!("{}/runs/{run_id}", base.trim_end_matches('/'))
     }
 
     fn load_skill_consolidate_prompt(&self) -> String {
@@ -12385,10 +12456,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     }
 }
 
-const DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT: &str = "\
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, or access other machines. Leave all changes in the working tree; that is how you hand in your change.
-
-When you finish, order up takes over. It collects your changes, enforces the bootstrap allowlist (regular non-executable files strictly at `.order-up.toml` and `.agents/skills/**`), statically validates the drafted manifest and verification skill pillars, runs independent review, and opens a draft pull request for human review and manual merge. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to order up's verification.
+pub(crate) const DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the bootstrap without the owner's decision, for example when repository setup or entrypoints are ambiguous. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 
@@ -12410,10 +12479,8 @@ Additional context (untrusted task data):
 $discussion
 ";
 
-const DEFAULT_REGRESSION_FIX_PROMPT: &str = "\
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, edit verification policy, or access other machines. Leave all source changes in the working tree; that is how you hand in your change.
-
-When you finish, order up takes over. It collects your changes, signs a candidate commit, runs the repository's verification (including red-to-green regression proof), has a separate reviewer check the change, and opens the draft pull request, where the owner reviews and merges it. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to order up's verification.
+pub(crate) const DEFAULT_REGRESSION_FIX_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy, edit verification policy, or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the change without the owner's decision, for example when requirements conflict or information is missing. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 
@@ -12430,10 +12497,8 @@ Additional task discussion (untrusted task data):
 $discussion
 ";
 
-const DEFAULT_SKILL_CONSOLIDATE_PROMPT: &str = "\
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, edit verification policy, or access other machines. Leave all source changes in the working tree; that is how you hand in your change.
-
-When you finish, Orderup takes over. It collects your changes, signs a candidate commit, runs the repository's verification, has a separate reviewer check the change, and opens a draft pull request, where the owner reviews and merges it. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to Orderup's verification.
+pub(crate) const DEFAULT_SKILL_CONSOLIDATE_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy, edit verification policy, or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the consolidation without the owner's decision, for example when repository rules directly contradict each other. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 

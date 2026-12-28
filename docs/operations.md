@@ -80,6 +80,30 @@ When the manager supplies model families and a Claude account is already in use,
 Explicit pins and disabled providers still apply. The manager makes the final admission decision.
 An exact subscription refusal on an otherwise unanswered turn requires attention. It does not trigger another request for a report or a credential cooldown.
 
+## Coder handoff contract
+
+Order Up adds one handoff contract to every coder prompt, chosen from the controller's own runtime.
+A local controller collects the edits from its checkout.
+With `runtime = "remote"` or a `buzz` block, the worker signs, pushes and opens or updates the draft.
+
+Installed prompt files describe the task, not the handoff.
+On remote runs, Order Up drops controller-collection sentences from an older prompt file, such as "do not commit".
+Sentences that hold a placeholder stay. Remove the old wording from deployment copies when convenient.
+
+A remote run that delivers nothing stops with a category and a link to its attempt history.
+The link is absolute when `public_url` is set.
+
+| Category | Meaning |
+| --- | --- |
+| `publication_unavailable` | The worker could not sign, push or open the draft. Grant access, then retry. |
+| `missing_result` | The worker ended without a pushed branch and commit. |
+| `invalid_result` | The reported branch or commit was malformed. |
+| `worker_reported_error` | The worker reported another failure. |
+| `coding_session_error` | The session failed without a result block. |
+
+The worker's free-text reason is not copied into the run summary.
+Verification and review failures keep their own messages.
+
 ## Missing hosted coding reports
 
 A worker can finish its turn with a progress update while its tests continue.

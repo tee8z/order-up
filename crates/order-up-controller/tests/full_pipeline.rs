@@ -52,6 +52,8 @@ use uuid::Uuid;
 mod draft_actions;
 #[path = "full_pipeline/fanout_review.rs"]
 mod fanout_review;
+#[path = "full_pipeline/handoff.rs"]
+mod handoff;
 #[path = "full_pipeline/parallel_notify.rs"]
 mod parallel_notify;
 #[path = "full_pipeline/sandbox.rs"]
@@ -517,6 +519,7 @@ struct MockPaseo {
     review_agent_ids: Mutex<BTreeMap<Uuid, (Uuid, Uuid)>>,
     review_role_agent_ids: Mutex<BTreeMap<String, Uuid>>,
     coder_status_override: Mutex<Option<String>>,
+    coder_failure: Mutex<Option<order_up_adapters::buzz::CoderFailureCategory>>,
     stopped_agents: Mutex<Vec<Uuid>>,
     review_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     coder_launch_hook: Mutex<Option<CoderLaunchHook>>,
@@ -616,6 +619,7 @@ git diff --cached --binary HEAD
             review_agent_ids: Mutex::new(BTreeMap::new()),
             review_role_agent_ids: Mutex::new(BTreeMap::new()),
             coder_status_override: Mutex::new(None),
+            coder_failure: Mutex::new(None),
             stopped_agents: Mutex::new(Vec::new()),
             review_gate: Mutex::new(None),
             coder_launch_hook: Mutex::new(None),
@@ -794,6 +798,13 @@ impl Paseo for MockPaseo {
         }
         self.replies.lock().unwrap().push((id, prompt.to_owned()));
         Ok(())
+    }
+
+    async fn coder_failure_category(
+        &self,
+        _id: Uuid,
+    ) -> AdapterResult<Option<order_up_adapters::buzz::CoderFailureCategory>> {
+        Ok(*self.coder_failure.lock().unwrap())
     }
 
     async fn request_coder_result(&self, id: Uuid) -> AdapterResult<bool> {
