@@ -2595,6 +2595,13 @@ pub trait Paseo: Send + Sync {
 
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid>;
 
+    /// Why an errored remote coder delivered nothing, when its reply says.
+    async fn coder_failure_category(
+        &self,
+        _agent_id: Uuid,
+    ) -> AdapterResult<Option<crate::buzz::CoderFailureCategory>> {
+        Ok(None)
+    }
     /// Ask an existing hosted session for its missing handoff, without relaunching work.
     async fn request_coder_result(&self, _agent_id: Uuid) -> AdapterResult<bool> {
         Ok(false)
@@ -3773,6 +3780,20 @@ impl Paseo for PaseoCliClient {
         })
     }
 
+    async fn coder_failure_category(
+        &self,
+        agent_id: Uuid,
+    ) -> AdapterResult<Option<crate::buzz::CoderFailureCategory>> {
+        let logs = self.agent_logs(agent_id, 50).await?;
+        Ok(crate::buzz::coder_failure_in_messages(
+            logs.items
+                .iter()
+                .rev()
+                .filter(|item| item["type"] == "assistant_message")
+                .filter_map(|item| item["text"].as_str()),
+        ))
+    }
+
     async fn request_coder_result(&self, agent_id: Uuid) -> AdapterResult<bool> {
         if !self.config.remote_mode {
             return Ok(false);
@@ -3793,6 +3814,7 @@ impl Paseo for PaseoCliClient {
                  If your signed branch and draft PR are ready for independent checks, return the \
                  exact pushed branch, full 40-hex head and draft PR URL in the original fenced `order-up-result` JSON block with status done. \
                  State any pending checks separately. Otherwise return a fenced `order-up-result` JSON block with status error and a concise reason. \
+                 If signing, pushing or opening the draft was unavailable, add \"category\":\"publication_unavailable\". \
                  Never guess a ref or report an incomplete change as done.".into(),
                 "--behavior".into(),
                 "queue".into(),
@@ -3819,7 +3841,7 @@ impl Paseo for PaseoCliClient {
                 "{prefixed_body}\n\n\
                  Ending the turn ends this coding attempt. Do not end with a progress update or wait for a background notification. \
                  Finish required local checks in this turn. Do not poll or wait for external CI. Report pending checks separately and return the result immediately after opening or updating the draft PR. Order Up verifies CI independently.\n\
-                 When finished, push your signed branch to origin, open a draft PR (do not merge), and end your reply with a fenced `{fence}` JSON block:\n\
+                 When finished, push your signed branch to origin, open or update a draft PR (do not merge; omit `pr_url` only if the forge has no pull requests), and end your reply with a fenced `{fence}` JSON block:\n\
                  ```{fence}\n\
                  {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<draft-pr-url>\"}}\n\
                  ```\n\
