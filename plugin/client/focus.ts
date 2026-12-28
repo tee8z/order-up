@@ -11,7 +11,7 @@ export function canDefer(card: CatchupCard): boolean {
     card.statusTone !== "danger" && !hasBlockingBlock(card.blocks);
 }
 
-function revision(card: CatchupCard): string {
+export function revision(card: CatchupCard): string {
   return JSON.stringify([card.runId, card.agentId, card.watermarkId, card.activityMs,
     card.revision, card.statusLine, card.prUrl, card.passHead, card.statusTone,
     card.blocks?.map(b => [b.id,b.revision,b.updatedAtMs])]);
@@ -54,7 +54,7 @@ export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Sect
   const cards = model.cards.map(card => {
     const label = labels.get(card.key);
     if (!label) return card;
-    return {...card,statusLine:label+" · "+card.statusLine,canCheck:false,unseen:false,
+    return {...card,viewerMarked:true,statusLine:label+" · "+card.statusLine,canCheck:false,unseen:false,
       bucket:section==="history" ? "done_today" as const : card.bucket};
   });
   return {counts,activity,recent:recent.sort((a,b)=>b.activityMs-a.activityMs).slice(0,3),

@@ -22,7 +22,7 @@ See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fle
 
 ## Daily workflow
 
-1. Open **Now** to triage blockers, review finished threads, and track active work across projects. **Now** opens in **Board** layout by default; switch to **List** for the classic Andon view. In **Board** layout, blocking cards display an inline source-of-truth excerpt and typed visual blocks (`Show`, at most one `Ask`, or `Unstick`) so you can verify context before acting. Mark a finished item **✓ Checked** to move it to **Done today** until newer activity arrives.
+1. Open **Now** to triage blockers, review finished threads, and track active work across projects. **Now** opens in **Board** layout by default; switch to **List** for the classic Andon view. In **Board** layout, blocking cards display an inline source-of-truth excerpt and typed visual blocks (`Show`, at most one `Ask`, or `Unstick`) so you can verify context before acting. Use **Acknowledge** to move an eligible update to **History** until newer activity arrives.
 2. Use **+ New task** to create work. Check the target and branch before submitting.
 3. Follow the Kitchen Brigade in **Builder**. The Pass shows queued pull requests and recent failures.
 4. Use **Health** to investigate repeated failures. Compare results in **Evals** before changing **Providers**.
@@ -103,7 +103,7 @@ Read `GET /api/v1/summary` for `attentionCounts`. A null value means the stored 
 Each `GET /api/v1/workstreams` entry in `needsYou` contributes once to its `section`. Count entries by key, never by title or PR URL.
 
 - `now` includes pending questions on the current attempt, publication decisions, escalations and unclassified attention.
-- `maintenance` includes other skill consolidation stops.
+- `maintenance` includes other `skill-consolidate` stops. Nightly `regression-fix` and `dependency-update` stops follow the regular attention rules.
 - `earlier` includes other stops whose `movedAt` is at least 72 hours old.
 - `waiting` includes remaining stops, including stops without a usable timestamp.
 - `unresolved` sums those four fields. Age only changes presentation.
@@ -114,8 +114,18 @@ The client adds live activity, agent decisions, builder alerts, pass items and v
 
 Last sync records the latest successful board read. Last work uses visible source activity across sections. Controller snapshots older than three minutes show as read-only.
 
-Acknowledge moves eligible updates to History. Snooze moves them to Waiting for one hour. Both belong to the current viewer session on this host and reset when the client restarts.
-Open only navigates. No reminder changes a run, removes an owner question or records a host-wide acknowledgement.
+Acknowledge moves eligible updates to History. Snooze moves them to Waiting for one hour. Reopen undoes either choice. Hard blockers cannot be acknowledged or snoozed.
+
+Opening a thread acknowledges the displayed update after successful navigation dispatch. Asynchronous navigation must resolve. Failed navigation, cached updates and changed evidence leave the update unread.
+Cached workstreams still allow navigation to tasks, history and links. Builder failures pause escalation dismissal. Queue failures pause approvals.
+
+### Viewer storage and rollback
+
+The plugin screen supplies no verified account ID. The viewer is the local Paseo device profile, partitioned by host ID.
+Paseo stores `now-focus` version 1 in device settings. Reloads and restarts preserve marks. Profiles do not sync across devices. People sharing one profile and host share its marks.
+
+Existing host Checked timestamps, acknowledgements and watermarks remain effective. Reopening a legacy check overrides only that exact record for this viewer.
+The plugin leaves the host catch-up file unchanged by viewer actions. Storage errors disable viewer changes until settings reload.
 
 Upgrade the controller and server before the plugin. Allow one board refresh for maintenance and attempt metadata. Older clients ignore the additional fields.
-Rollback restores the previous plugin and binaries without a database migration.
+Rollback restores the previous plugin and binaries without a database migration. Older plugins ignore the device settings and continue reading host Checked records.

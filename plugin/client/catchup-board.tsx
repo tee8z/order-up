@@ -41,6 +41,7 @@ export type CatchupBoardCallbacks = {
   readonly onOpenTask?: (issueId: number) => void;
   readonly onOpenHistory?: (runId: string) => void;
   readonly onOpenUrl?: (url: string) => void;
+  readonly viewerWritable?: (card:CatchupCard) => boolean;
   readonly onSnooze?: (card: CatchupCard) => void;
   readonly onCheck?: (card: CatchupCard) => void;
   readonly onUncheck?: (card: CatchupCard) => void;
@@ -532,7 +533,7 @@ function CatchupCardView({
   const isChecking = Boolean(
     callbacks.checkingKeys?.has(card.key) || callbacks.checkingKey === card.key,
   );
-  const checkDisabled = isChecking || catchupUnavailable;
+  const checkDisabled = isChecking || catchupUnavailable || callbacks.viewerWritable?.(card) === false;
   const isRetrying = Boolean(card.runId && callbacks.retryingRunId === card.runId);
   const isApproving = Boolean(card.runId && callbacks.approvingRunId === card.runId);
   const isDismissing = Boolean(
@@ -775,7 +776,7 @@ function CatchupCardView({
             onPress={() => callbacks.onCheck!(card)}
           />
         )}
-        {card.bucket === "done_today" && card.checkedAtMs !== null && callbacks.onUncheck && (
+        {(card.viewerMarked || (card.bucket === "done_today" && card.checkedAtMs !== null)) && callbacks.onUncheck && (
           <CardActionButton
             label={isChecking ? "Saving…" : "Reopen"}
             tone="subtle"

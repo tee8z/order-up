@@ -9,7 +9,7 @@ export function FocusStrip({focus,selected,select,synced,stale,c}:{
   const stamp = (ms:number) => ms ? new Date(ms).toLocaleString() : "unknown";
   return <View style={{marginBottom:12}}>
     <Text style={{color:stale ? c.statusWarning : c.foregroundMuted,fontSize:12,marginBottom:8}}>
-      {stale ? "Cached · read-only · " : ""}Last sync {stamp(synced)} · Last work {stamp(focus.activity)}
+      {stale ? "Cached workstreams · read-only · " : ""}Last sync {stamp(synced)} · Last work {stamp(focus.activity)}
     </Text>
     <View style={{flexDirection:"row",flexWrap:"wrap",gap:6}}>
       {sections.map(id => <Pressable key={id} accessibilityRole="button"

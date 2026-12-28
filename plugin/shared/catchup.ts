@@ -162,6 +162,7 @@ export type CatchupUnstickBlock = CatchupBlockBase & {
 export type CatchupBlock = CatchupShowBlock | CatchupAskBlock | CatchupUnstickBlock;
 
 export type CatchupCard = {
+  readonly viewerMarked?: boolean;
   readonly section?: "now" | "waiting" | "maintenance" | "earlier";
   readonly revision?: string;
   readonly key: string;
