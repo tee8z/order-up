@@ -90,6 +90,19 @@ Weekday triage points to the private digest and keeps previews out of tracker re
 
 In the conversation that started a run, use `order_up_share_result` with the run ID, attempt, stable `item_id`, positive integer `revision` and summary. Add a question, recommendation and labeled options when feedback would help. Keep routine updates in the team thread. Use the existing decision flow when work must stop for an answer.
 
+When an item includes a `recommendation` on a local host, **RunFeedback** promotes it to a one-click primary button and folds free-form replies behind **Custom reply**.
+
+## Action Briefs in chat and Now
+
+Interactive sessions also receive the `order_up_post_brief` tool. Use it to post a scannable card instead of a long prose summary:
+
+- One-sentence `lead` with optional clickable `lead_link`.
+- Up to 6 uniform `rows` (`primary` metric or signal, optional `secondary` detail, optional `@actor` pill, optional external `url`).
+- One-sentence concrete `proposal`.
+- Strictly at most one prominent `primary_action` (such as a one-click reply or link) and one subtle `secondary_action` drill-down.
+
+Action Briefs appear at turn end in the chat timeline and mirror into **Now** as typed `Show` and `Ask` blocks. One-click brief replies execute idempotently through `order-up.brief.act` and reject production release approvals, rollback approvals, admin merges, and formal `Decision:` replies.
+
 The lead can credit an implementation or visual worker from this attempt by supplying its `author_agent_id` and an immutable `artifact_ref`. The reference grants no access to the artifact.
 
 - The tool posts to `/api/v1/runs/{id}/shares` with the signed conversation headers. The daemon supplies the owner as `recipient`. Retry the same content with the same revision. Increment the revision to replace an item and request fresh feedback.

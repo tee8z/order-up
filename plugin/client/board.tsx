@@ -8,6 +8,7 @@ import {builderPulse, builderPulseA11y, builderPulseLabel, orderUpWebUrl,
   type BuilderSummary} from "../shared/builder-board";
 import {resolveHostDisplayAlias} from "../shared/host";
 import {kitchenRpc} from "../shared/contracts";
+import {orderUpBriefAct} from "../shared/action-brief";
 import {
   orderUpCatchupCheck,
   orderUpCatchupState,
@@ -259,6 +260,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const catchupStateRpc = useRpc(orderUpCatchupState);
   const catchupCheckRpc = useRpc(orderUpCatchupCheck);
   const catchupUncheckRpc = useRpc(orderUpCatchupUncheck);
+  const briefActRpc = useRpc(orderUpBriefAct);
   const cache = useQueryClient();
   const boardKey = ["order-up.board", host.id];
   const [tab, setTab] = useState<OrderUpTab>(() => parseOrderUpTab(props.params?.tab) ?? DEFAULT_ORDER_UP_TAB);
@@ -333,6 +335,21 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     onSuccess:() => {
       setNotice("Escalation dismissed.");
       void cache.invalidateQueries({queryKey:boardKey});
+    },
+    onError:(error:Error) => setNotice(cleanRpcError(error.message)),
+  });
+  const briefAct = useMutation({
+    mutationFn:(input:{agentId:string; briefId:string; slot:"primary"|"secondary"}) =>
+      briefActRpc(input),
+    onSuccess:(res) => {
+      if (res.status === "sent") {
+        setNotice(res.actedLabel ? `Sent: ${res.actedLabel}.` : "Action sent to agent.");
+      } else if (res.status === "already_acted") {
+        setNotice(res.actedLabel ? `Already sent: ${res.actedLabel}.` : "Already acted.");
+      } else {
+        setNotice("Brief action is no longer available on this host.");
+      }
+      void catchupStore.refresh();
     },
     onError:(error:Error) => setNotice(cleanRpcError(error.message)),
   });
@@ -691,12 +708,14 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             onOpenUrl: openUrl,
             onRetry: runId => retry.mutate(runId),
             onApprovePass: (runId, head) => approve.mutate({run_id: runId, head}),
+            onBriefAct: (agentId, briefId, slot) => briefAct.mutate({agentId, briefId, slot}),
             onDismissEscalation: fp => dismissEscalation.mutate(fp),
             onOpenBuilder: openBuilderTab,
             onOpenHealth: openHealthTab,
             checkingKeys: catchupSnap.busyKeys,
             retryingRunId: retry.isPending ? (retry.variables ?? null) : null,
             approvingRunId: approve.isPending ? (approve.variables?.run_id ?? null) : null,
+            actingBriefId: briefAct.isPending ? (briefAct.variables?.briefId ?? null) : null,
             dismissingFingerprint: dismissEscalation.isPending ? (dismissEscalation.variables ?? null) : null,
           }}
         />

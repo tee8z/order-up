@@ -7,6 +7,7 @@
 // Ghost Kitchen (software + non-software personas) share the exact same board UI.
 
 import type { BuilderSummary } from "../shared/builder-board";
+import { stripInlineEmphasis, type ActionBriefSummary } from "../shared/action-brief";
 import {
   CATCHUP_BUCKETS,
   buildCardWatermarkId,
@@ -849,7 +850,19 @@ export function buildCatchupBoard(input: {
 
     const key = `agent:${agent.id}`;
     const receiptEntry = lookupReceipt(catchupState, [key]);
-    const activityMs = Math.max(parseIsoMs(agent.lastActivityAt), receiptEntry?.at ?? 0);
+    const rawBrief: ActionBriefSummary | null = catchupState?.briefs?.[key] ?? null;
+    const nonBriefActivityMs = Math.max(parseIsoMs(agent.lastActivityAt), receiptEntry?.at ?? 0);
+    // Keep a persisted Action Brief active only while it matches the agent's latest turn/activity,
+    // so later normal turns cleanly retire an older brief instead of re-displaying stale actions.
+    const briefFresh = Boolean(
+      rawBrief &&
+        rawBrief.createdAtMs >= dayStartMs &&
+        (rawBrief.turnId && receiptEntry?.turnId
+          ? rawBrief.turnId === receiptEntry.turnId
+          : nonBriefActivityMs === 0 || rawBrief.createdAtMs + 60_000 >= nonBriefActivityMs),
+    );
+    const brief: ActionBriefSummary | null = briefFresh ? rawBrief : null;
+    const activityMs = Math.max(nonBriefActivityMs, brief?.createdAtMs ?? 0);
     if (activityMs < dayStartMs) continue;
 
     const ws = workspaceById.get(agent.workspaceId) ?? null;
@@ -869,50 +882,117 @@ export function buildCatchupBoard(input: {
       agent.title?.trim() ||
       ws?.name?.trim() ||
       "Untitled thread";
+
+    // Build agent-authored Show / Ask blocks when a fresh Action Brief is present for this agent.
+    const briefBlocksRaw: CatchupBlock[] = [];
+    if (brief && brief.createdAtMs >= dayStartMs) {
+      if (brief.rows.length > 0) {
+        briefBlocksRaw.push({
+          id: `brief-show-${brief.briefId.slice(0, 48)}`,
+          revision: 1,
+          updatedAtMs: brief.createdAtMs,
+          type: "show",
+          variant: "metric",
+          title: null,
+          rows: brief.rows.map((row) => ({
+            label: row.actor ?? row.secondary ?? "Detail",
+            value: row.primary,
+            secondary: row.secondary ?? null,
+            actor: row.actor ?? null,
+            url: row.url ?? null,
+            tone: row.tone,
+          })),
+        });
+      }
+      if (brief.primaryAction?.kind === "reply" && !brief.actedSlot) {
+        briefBlocksRaw.push({
+          id: `brief-ask-${brief.briefId.slice(0, 48)}`,
+          revision: 1,
+          updatedAtMs: brief.createdAtMs,
+          type: "ask",
+          prompt: stripInlineEmphasis(brief.proposal ?? brief.lead),
+          actionLabel: brief.primaryAction.label,
+          actionKind: "brief_act",
+          tone:
+            brief.primaryAction.tone === "warning"
+              ? "warning"
+              : brief.primaryAction.tone === "primary"
+                ? "primary"
+                : "commit",
+          briefId: brief.briefId,
+          briefSlot: "primary",
+        });
+      }
+    }
+    const briefBlocks = sanitizeCatchupBlocks(briefBlocksRaw);
+    const hasPendingBriefAsk = briefBlocks.some((b) => b.type === "ask");
+    const briefArtifactUrl =
+      brief?.secondaryAction?.kind === "open_url"
+        ? sanitizeNonLoopbackExternalUrl(brief.secondaryAction.url)
+        : brief?.primaryAction?.kind === "open_url"
+          ? sanitizeNonLoopbackExternalUrl(brief.primaryAction.url)
+          : brief?.leadLink?.url
+            ? sanitizeNonLoopbackExternalUrl(brief.leadLink.url)
+            : null;
+    const effectiveReceipt = brief
+      ? brief.actedLabel
+        ? `✓ ${brief.actedLabel} · ${stripInlineEmphasis(brief.lead)}`
+        : stripInlineEmphasis(brief.lead)
+      : (receiptEntry?.text ?? null);
+
     const { checkedAtMs, checkedWatermarkId } = lookupCheckedState(catchupState, [key]);
     const watermarkId = buildCardWatermarkId({
       activityMs,
-      turnId: receiptEntry?.turnId ?? null,
+      turnId: receiptEntry?.turnId ?? brief?.turnId ?? null,
+      stage: brief?.actedSlot ? `acted-${brief.actedSlot}` : null,
+      blocks: briefBlocks.length > 0 ? briefBlocks : null,
     });
-    const checked = isWatermarkChecked({
-      activityMs,
-      checkedAtMs,
-      watermarkId,
-      checkedWatermarkId,
-    });
+    const checked =
+      !hasPendingBriefAsk &&
+      isWatermarkChecked({
+        activityMs,
+        checkedAtMs,
+        watermarkId,
+        checkedWatermarkId,
+      });
     const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
 
     cards.push({
       key,
       bucket,
-      priority: checked ? 25 : 12,
+      priority: hasPendingBriefAsk ? 4 : checked ? 25 : 12,
       containerKey,
       containerLabel: rawLabel,
       actor: buildRuntimeActor(agent, null, null),
       title,
       subtitle: null,
       context: agent.issueRef ?? ws?.branch ?? null,
-      statusLine: checked ? "Checked · Idle" : "Finished · Unseen",
+      statusLine: hasPendingBriefAsk
+        ? "Action ready"
+        : checked
+          ? "Checked · Idle"
+          : "Finished · Unseen",
       statusTone: checked ? "success" : "warning",
-      receipt: receiptEntry?.text ?? null,
-      receiptSource: receiptEntry?.source ?? null,
+      receipt: effectiveReceipt,
+      receiptSource: brief ? "summary" : (receiptEntry?.source ?? null),
       activityMs,
       watermarkId,
       workStartedAtMs: null,
       waitingSinceMs: activityMs > 0 ? activityMs : null,
       ageText: formatAgeMs(activityMs, nowMs),
       unseen: !checked,
-      canCheck: !checked,
+      canCheck: !checked && !hasPendingBriefAsk,
       checkedAtMs,
       agentId: agent.id,
       runId: agent.runId,
       issueRef: agent.issueRef,
       issueId: null,
       prUrl: null,
-      artifactUrl: null,
-      action: null,
+      artifactUrl: briefArtifactUrl,
+      action: hasPendingBriefAsk ? "brief_act" : null,
       passHead: null,
       hasHistory: false,
+      blocks: briefBlocks.length > 0 ? briefBlocks : null,
     });
     coveredAgentIds.add(agent.id);
   }
