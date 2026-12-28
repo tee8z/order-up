@@ -575,7 +575,8 @@ async fn upgrade_legacy_write_rollback_down_and_reapply_preserve_evidence() {
     .execute(&mut conn)
     .await
     .unwrap();
-    let original = Some("https://GitHub.com/Acme/Repo/pull/1");
+    let url = "https://GitHub.com/Acme/Repo/pull/1";
+    let original = Some(url);
     let upgrade = Migrator::with_migrations(
         MIGRATOR
             .iter()
@@ -624,7 +625,7 @@ async fn upgrade_legacy_write_rollback_down_and_reapply_preserve_evidence() {
     assert_eq!(count(&mut conn).await, 0);
     assert_evidence(&mut conn, None).await;
 
-    set_url(&mut conn, original.unwrap()).await;
+    set_url(&mut conn, url).await;
     assert_eq!(observation(&mut conn).await, parsed(1, "1"));
     let stored: Option<String> = sqlx::query_scalar("SELECT pr_url FROM runs WHERE id = 'r'")
         .fetch_one(&mut conn)
