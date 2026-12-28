@@ -21800,6 +21800,114 @@ async fn scheduled_dreams_competing_sweeps_restart_and_owner_retry() {
 }
 
 #[tokio::test]
+async fn scheduled_dreams_coder_error_budget() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    *h.paseo.coder_status_override.lock().unwrap() = Some("error".into());
+    let t = time::macros::datetime!(2026-12-13 12:00 UTC);
+    h.db.mutations().clock().pin(Some(t));
+    seed_dream_batch(&h).await;
+    for (day, expected) in [
+        (0, "queued"),
+        (1, "queued"),
+        (2, "backoff"),
+        (3, "queued"),
+        (10, "retry_budget_exhausted"),
+    ] {
+        h.db.mutations()
+            .clock()
+            .pin(Some(t + time::Duration::days(day)));
+        let result = h.controller.run_dreams_sweep_now().await.unwrap();
+        assert_eq!(result[0].outcome, expected, "day {day}");
+        if expected == "queued" {
+            let id = result[0].run_id.as_deref().unwrap();
+            let (stage, summary) = run_until_stage(&h, id, "needs_you", 15).await;
+            assert_eq!(stage, "needs_you", "{summary}");
+            assert!(
+                summary.contains("Category: coding_session_error."),
+                "{summary}"
+            );
+        }
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn scheduled_dreams_pending_merge_and_closed_batch_require_owner() {
+    for stage in ["merged", "closed"] {
+        let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+        let id = queued_dream(&h).await;
+        stop_dream(&h, &id, stage, "External settlement").await;
+        let day = time::macros::datetime!(2026-12-15 12:00 UTC);
+        h.db.mutations().clock().pin(Some(day));
+        let result = h.controller.run_dreams_sweep_now().await.unwrap();
+        assert_eq!(
+            result[0].outcome,
+            if stage == "merged" {
+                "merged"
+            } else {
+                "stopped"
+            }
+        );
+        let snap =
+            h.db.read_handle()
+                .schedule_snapshot_fast(day)
+                .await
+                .unwrap();
+        if stage == "merged" {
+            assert_eq!(
+                snap.skill_consolidate.batches[0].reason,
+                "merged_pending_lessons"
+            );
+        }
+        let b = h
+            .controller
+            .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+            .await
+            .unwrap();
+        assert_eq!(b["queued"], true, "{b}");
+        let row =
+            h.db.read_handle()
+                .run_by_id(b["run_id"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(row.summary.contains(&id));
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_dreams_health_respects_other_batch() {
+    let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
+    let id = queued_dream(&h).await;
+    stop_dream(&h, &id, "interrupted", "Temporary interruption").await;
+    let day = time::macros::datetime!(2026-12-15 12:00 UTC);
+    h.db.mutations().clock().pin(Some(day));
+    h.db.record_work_lessons(vec![dream_test_lesson(
+        "delta",
+        "demo",
+        "2026-12-13T18:00:01+00:00",
+    )])
+    .await
+    .unwrap();
+    assert_eq!(
+        h.controller.run_dreams_sweep_now().await.unwrap()[0].outcome,
+        "queued"
+    );
+    let snap =
+        h.db.read_handle()
+            .schedule_snapshot_fast(day)
+            .await
+            .unwrap();
+    assert!(snap
+        .skill_consolidate
+        .batches
+        .iter()
+        .any(|b| b.run_id == id && b.reason == "target_paused" && b.next_eligible.is_none()));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn scheduled_dreams_transient_budget_and_backwards_clock() {
     let h = setup_harness(CoderBehavior::UpdateSkillsAndAgents, true).await;
     let t = time::macros::datetime!(2026-12-13 12:00 UTC);
@@ -22776,7 +22884,14 @@ async fn retry_of_legacy_paseo_envelope_requires_an_explicit_resume() {
     check_pr_resume(true, "Invalid structured review: unknown field `agentId`").await;
 }
 
+#[tokio::test]
+async fn skill_consolidate_competitor_prevents_both_review_resumes() {
+    exercise_resume(false, "Invalid structured review: unknown field", true).await;
+}
 async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
+    exercise_resume(from_other_chat, interruption, false).await;
+}
+async fn exercise_resume(from_other_chat: bool, interruption: &str, dreams: bool) {
     let h = landing_harness("merge='review'", false).await;
     let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
     let branch = "order-up/retained";
@@ -22784,8 +22899,12 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
         &h.bare_repo,
         branch,
         Some(&base),
-        "tests/ok.rs",
-        "#[test] fn ok() {}",
+        if dreams { "AGENTS.md" } else { "tests/ok.rs" },
+        if dreams {
+            "# Guidance\nRun formatting checks.\n"
+        } else {
+            "#[test] fn ok() {}"
+        },
         "test: cover retained draft",
     );
     let mut draft = register_open_pr(&h.github, 77, branch, &head);
@@ -22810,7 +22929,9 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
         workspace_id: None,
         submission_id: "test-resume".to_owned(),
     };
-    let queued = if from_other_chat {
+    let queued = if dreams {
+        json!({"run_id": queued_dream(&h).await})
+    } else if from_other_chat {
         let typed = order_up_controller::rpc::ControllerRpcRequest::from_value(json!({
             "action":"enqueue_run", "target_id":"demo", "title":"Retained PR",
             "instructions":"Fix the existing PR."
@@ -22877,6 +22998,32 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
     draft.is_cross_repository = Some(false);
     h.github.landing_prs.lock().unwrap().insert(77, draft);
     let retry = json!({"action":"retry","run_id":id});
+    if dreams {
+        let b = h
+            .controller
+            .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo"}))
+            .await
+            .unwrap();
+        assert_eq!(b["queued"], true, "{b}");
+        for rpc in [retry, request] {
+            let err = h.controller.handle_rpc(rpc).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Consolidation already active"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            "needs_you"
+        );
+        close_writer(h.writer).await;
+        return;
+    }
     // A transport failure may leave the original worker active. A generic
     // retry must never start a new coder or automatically repeat the review.
     if from_other_chat {

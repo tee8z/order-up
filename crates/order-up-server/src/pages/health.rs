@@ -836,6 +836,13 @@ fn render_self_correction_and_schedule(
 
                     @if let Some(sched) = schedule {
                         @for batch in &sched.skill_consolidate.batches {
+                            @if batch.reason == "merged_pending_lessons" {
+                                div class="small" {
+                                    (batch.target_id) " · Lessons remain pending after "
+                                    a href=(format!("/runs/{}",encode_segment(&batch.run_id))) { "this merge" }
+                                    ". Automatic replay is blocked. Check the merged changes, then choose Consolidate if needed."
+                                }
+                            }
                             @if batch.blocks_target {
                                 div class="small" {
                                     (batch.target_id) " · publication_unavailable · All scheduled batches paused. Restore publishing access, then retry "

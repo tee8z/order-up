@@ -22,6 +22,7 @@ use tracing::Instrument as _;
 use uuid::Uuid;
 
 use order_up_adapters::buzz::CoderFailureCategory;
+
 use order_up_adapters::cluster::SandboxControl;
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
 use order_up_adapters::error::{AdapterError, AdapterResult};
@@ -83,6 +84,18 @@ use crate::pr_evidence::{
 };
 use crate::pr_revise::parse_pr_in_repository;
 use crate::stages::plan_from_repo_with_fallback;
+
+#[derive(Debug)]
+struct CodingStop {
+    notice: &'static str,
+    summary: String,
+}
+impl std::fmt::Display for CodingStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+impl std::error::Error for CodingStop {}
 
 /// Maximum automatic coder revision rounds triggered by an independent review
 /// returning `verdict = "changes"` before escalating to `needs_you`.
@@ -3387,7 +3400,9 @@ impl PipelineContext {
                     stage: next_stage.to_owned(),
                     summary: msg,
                     stamp: None,
-                    notice: None,
+                    notice: err
+                        .downcast_ref::<CodingStop>()
+                        .map(|stop| stop.notice.to_owned()),
                     emit_outbox: true,
                 })
                 .await;
@@ -5410,7 +5425,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             {
                 return Ok(());
             }
-            bail!("{error_summary} Attempt history: {history}");
+            bail!(CodingStop {
+                notice: failure.map_or("coding_session_error", CoderFailureCategory::as_str),
+                summary: format!("{error_summary} Attempt history: {history}"),
+            });
         }
         if status != "idle" {
             // Early Voltage/Buzz Sandbox failure/tombstone detection: if the K8s Sandbox
