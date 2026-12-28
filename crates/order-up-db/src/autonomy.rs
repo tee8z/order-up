@@ -16,6 +16,7 @@ use std::fmt;
 use order_up_core::autonomy::{
     build_verified_autonomy_report, RunAutonomyInput, VerifiedAutonomyReport,
 };
+use order_up_core::forge::PrRef;
 use order_up_core::{format_utc_seconds, OrderUpError, Result};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
@@ -330,11 +331,14 @@ impl RunAccum {
         if expected_repo.is_empty() || expected_auth.is_empty() {
             return false;
         }
-        let Some((ident, _)) = order_up_core::scorers::extract_pr_url_canonical(url) else {
+        let Some(pr) = PrRef::parse(url) else {
             return false;
         };
-        ident.authority.eq_ignore_ascii_case(expected_auth)
-            && ident.repository.eq_ignore_ascii_case(expected_repo)
+        let repo = pr.repo();
+        repo.authority()
+            .as_str()
+            .eq_ignore_ascii_case(expected_auth)
+            && repo.path().as_str().eq_ignore_ascii_case(expected_repo)
     }
 
     /// Legacy fallback ONLY for already-merged/done pre-0031 runs that lack `run_provenance`
@@ -348,11 +352,12 @@ impl RunAccum {
         if expected_repo.is_empty() {
             return false;
         }
-        let Some((ident, _)) = order_up_core::scorers::extract_pr_url_canonical(url) else {
+        let Some(pr) = PrRef::parse(url) else {
             return false;
         };
-        ident.authority.eq_ignore_ascii_case("github.com")
-            && ident.repository.eq_ignore_ascii_case(expected_repo)
+        let repo = pr.repo();
+        repo.authority().is_github_dotcom()
+            && repo.path().as_str().eq_ignore_ascii_case(expected_repo)
     }
 
     /// Appends merge-evidence PR/MR URL only when it agrees with this run's verified
@@ -584,12 +589,14 @@ pub async fn verified_autonomy_from_db_scoped(
                 }
                 if let Some((repo_lc, auth_lc)) = prov_pair {
                     (Some(repo_lc), Some(auth_lc))
-                } else if let Some(ident) = pr_url
-                    .as_deref()
-                    .and_then(order_up_core::scorers::extract_pr_url_identity)
-                    .filter(|ident| repo.is_none_or(|r| ident.repository.eq_ignore_ascii_case(r)))
-                {
-                    (Some(ident.repository), Some(ident.authority))
+                } else if let Some(pr) = pr_url.as_deref().and_then(PrRef::parse).filter(|pr| {
+                    repo.is_none_or(|r| pr.repo().path().as_str().eq_ignore_ascii_case(r))
+                }) {
+                    let parsed = pr.repo();
+                    (
+                        Some(parsed.path().as_str().to_owned()),
+                        Some(parsed.authority().as_str().to_owned()),
+                    )
                 } else {
                     let mapped_repo = repo
                         .map(|r| r.trim().to_ascii_lowercase())
@@ -1174,6 +1181,29 @@ mod tests {
         conn
     }
 
+    #[test]
+    fn secondary_evidence_preserves_spelling_and_distinguishes_local_from_legacy() {
+        let url = "http://GitHub.COM/Org/Alpha/pulls/7?view=diff#note";
+        for (stage, authority, merged, urls) in [
+            ("failed", Some(" GITHUB.com "), true, vec![url]),
+            ("failed", Some("github.com:8443"), false, vec![]),
+            ("failed", None, false, vec![]),
+            ("done", Some(""), true, vec![]),
+            ("done", None, true, vec![url]),
+        ] {
+            let mut run = RunAccum {
+                stage: stage.into(),
+                merged: stage == "done",
+                resolved_repository: Some(" org/ALPHA ".into()),
+                resolved_forge_authority: authority.map(str::to_owned),
+                ..Default::default()
+            };
+            run.record_secondary_merge_evidence(Some(format!(" {url} ")));
+            assert_eq!(run.merged, merged, "{stage} {authority:?}");
+            assert_eq!(run.merged_pr_urls, urls, "{stage} {authority:?}");
+        }
+    }
+
     #[tokio::test]
     async fn autonomy_requires_merge_evidence_for_done_runs_and_retains_historical_pr_identity() {
         let mut conn = setup_db().await;
@@ -1194,6 +1224,19 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
+        // Without provenance the primary URL may supply an unmapped identity,
+        // but it cannot override a different mapped repository.
+        let unmapped = verified_autonomy_from_db(&mut conn, &BTreeMap::new(), 30, None, now)
+            .await
+            .unwrap();
+        assert_eq!(unmapped.overall.merged_prs, 1);
+        let other = BTreeMap::from([("alpha".to_owned(), "org/other".to_owned())]);
+        let mismatched = verified_autonomy_from_db(&mut conn, &other, 30, None, now)
+            .await
+            .unwrap();
+        assert_eq!(mismatched.overall.terminal_runs, 1);
+        assert_eq!(mismatched.overall.merged_prs, 0);
+
         sqlx::query("UPDATE runs SET stage = 'done', pr_url = NULL WHERE id = 'r'")
             .execute(&mut conn)
             .await

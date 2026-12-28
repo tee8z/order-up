@@ -69,42 +69,6 @@ pub fn is_allowed_read_only_judge_mode(mode: &str) -> bool {
     ALLOWED_READ_ONLY_JUDGE_MODES.contains(&mode)
 }
 
-/// Parsed forge authority (`host[:port]`) and `<owner>/<repo>` identity extracted from a PR/MR URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrUrlIdentity {
-    pub authority: String,
-    pub repository: String,
-}
-
-/// Extracts the normalized lowercase forge authority (`host[:port]`), `<owner>/<repo>`
-/// repository slug, and scheme-/route-spelling-independent canonical PR/MR identity key
-/// (`<authority>/<owner>/<repo>/<pull|mr>/<n>`) from a forge PR/MR URL.
-/// Rejects embedded NULs, userinfo (`@`), empty/malformed authorities, and non-PR routes.
-pub fn extract_pr_url_canonical(raw: &str) -> Option<(PrUrlIdentity, String)> {
-    let pr = PrRef::parse(raw)?;
-    let repo = pr.repo();
-    Some((
-        PrUrlIdentity {
-            authority: repo.authority().as_str().to_owned(),
-            repository: repo.path().as_str().to_owned(),
-        },
-        pr.identity_key(),
-    ))
-}
-
-/// Extracts the normalized lowercase forge authority (`host[:port]`) and `<owner>/<repo>`
-/// repository slug from a forge PR/MR URL (`https://<host>/<owner>/<repo>/pull/<n>`,
-/// `/pulls/<n>`, or `/-/merge_requests/<n>`). Rejects embedded NULs, userinfo (`@`),
-/// empty/malformed authorities, and non-PR routes.
-pub fn extract_pr_url_identity(raw: &str) -> Option<PrUrlIdentity> {
-    let pr = PrRef::parse(raw)?;
-    let repo = pr.repo();
-    Some(PrUrlIdentity {
-        authority: repo.authority().as_str().to_owned(),
-        repository: repo.path().as_str().to_owned(),
-    })
-}
-
 /// Extracts the trusted lowercase forge authority (`host[:port]`) from a configured Git
 /// remote URL (`https://`, `http://`, `ssh://`, or SCP-style `user@host:owner/repo.git`).
 /// Returns `None` for local filesystem paths, `file://` URLs, non-default SSH ports, or
@@ -1837,16 +1801,11 @@ mod tests {
         assert!(PrRef::parse("https://evil.example/?x=/acme/beta/pull/1").is_none());
         assert!(PrRef::parse("https:///acme/beta/pull/1").is_none());
         assert!(PrRef::parse("https://github.com/acme/beta/pull/1\0x").is_none());
-        assert!(
-            extract_pr_url_identity("https://github.com@evil.example/acme/beta/pull/1").is_none()
-        );
-        assert_eq!(
-            extract_pr_url_identity("https://GitLab.Example.com:8443/Acme/Beta/-/merge_requests/9"),
-            Some(PrUrlIdentity {
-                authority: "gitlab.example.com:8443".to_owned(),
-                repository: "acme/beta".to_owned(),
-            })
-        );
+        assert!(PrRef::parse("https://github.com@evil.example/acme/beta/pull/1").is_none());
+        let mr = PrRef::parse("https://GitLab.Example.com:8443/Acme/Beta/-/merge_requests/9")
+            .expect("valid GitLab MR URL with port");
+        assert_eq!(mr.repo().authority().as_str(), "gitlab.example.com:8443");
+        assert_eq!(mr.repo().path().as_str(), "acme/beta");
         assert_eq!(
             extract_remote_forge_authority("https://gitlab.example.com/acme/beta.git").as_deref(),
             Some("gitlab.example.com")
