@@ -190,6 +190,7 @@ pub struct Event {
     pub mem_gb: Option<f64>,
     pub memory_peak_bytes: Option<u64>,
     pub memory_advice: Option<String>,
+    pub oom_killed: bool,
     pub late_secs: Option<u64>,
     pub typical_secs: Option<u64>,
     pub window_secs: Option<u64>,
@@ -567,6 +568,8 @@ struct RawEvent {
     memory_peak_bytes: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_string")]
     memory_advice: Option<String>,
+    #[serde(default, deserialize_with = "de_bool_lenient")]
+    oom_killed: bool,
     #[serde(default, deserialize_with = "de_opt_whole")]
     late_secs: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_whole")]
@@ -629,6 +632,7 @@ impl Event {
                 mem_gb: raw.mem_gb,
                 memory_peak_bytes: raw.memory_peak_bytes,
                 memory_advice: raw.memory_advice,
+                oom_killed: raw.oom_killed,
                 late_secs: raw.late_secs,
                 typical_secs: raw.typical_secs,
                 window_secs: raw.window_secs,
@@ -666,6 +670,10 @@ impl Event {
             mem_gb: number(object, "mem_gb"),
             memory_peak_bytes: whole(object, "memory_peak_bytes"),
             memory_advice: text(object, "memory_advice"),
+            oom_killed: object
+                .get("oom_killed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             late_secs: whole(object, "late_secs"),
             typical_secs: whole(object, "typical_secs"),
             window_secs: whole(object, "window_secs"),

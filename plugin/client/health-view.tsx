@@ -10,6 +10,7 @@ import {
   type HealthWindowHours,
   type ModelHealthRow,
   type ProjectHealthRow,
+  type RamAdviceStat,
   type TimelineSpan,
   type WaitCauseStat,
 } from "../shared/health";
@@ -279,6 +280,42 @@ function WaitCausesPanel({ causes, c }: { causes: readonly WaitCauseStat[]; c: C
           </View>
         );
       })}
+    </View>
+  );
+}
+
+function RamAdvicePanel({ advice, c }: { advice: RamAdviceStat[]; c: Colors }) {
+  if (advice.length === 0) return null;
+  return (
+    <View style={{ marginTop: 10 }}>
+      <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "700", letterSpacing: 0.6, marginBottom: 6 }}>
+        RAM BUDGET ADVICE
+      </Text>
+      {advice.map((row) => (
+        <View
+          key={`${row.project}:${row.gateClass}`}
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 8,
+            padding: 9,
+            borderWidth: 1,
+            borderColor: c.border,
+            marginBottom: 6,
+          }}
+        >
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+            <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600", flex: 1, minWidth: 0 }}>
+              {row.project}
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11, flexShrink: 0 }}>
+              {row.gateClass} · {row.gates} gates
+            </Text>
+          </View>
+          <Text style={{ color: c.statusWarning, fontSize: 11.5, marginTop: 3 }}>
+            {row.advice}
+          </Text>
+        </View>
+      ))}
     </View>
   );
 }
@@ -989,6 +1026,7 @@ export function HealthView({
         )}
 
         <WaitCausesPanel causes={data.waitCauses} c={c} />
+        <RamAdvicePanel advice={data.ramAdvice} c={c} />
         <SwimlaneGantt spans={visibleTimeline} timelineHours={data.timelineHours} c={c} />
       </View>
 

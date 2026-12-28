@@ -5,6 +5,7 @@ import {
   type HealthWindowHours,
   type ModelHealthRow,
   type ProjectHealthRow,
+  type RamAdviceStat,
   type TimelineSpan,
   type WaitCauseStat,
 } from "../shared/health";
@@ -73,6 +74,7 @@ function unreachableHealth(
     agents: [],
     models: [],
     projects: [],
+    ramAdvice: [],
   };
 }
 
@@ -249,6 +251,27 @@ function parseProjects(raw: unknown): ProjectHealthRow[] {
   return out;
 }
 
+function parseRamAdvice(rawScheduling: unknown): RamAdviceStat[] {
+  if (!isRecord(rawScheduling) || !Array.isArray(rawScheduling.groups)) return [];
+  const out: RamAdviceStat[] = [];
+  for (const item of rawScheduling.groups) {
+    if (out.length >= MAX_PROJECT_ROWS) break;
+    if (!isRecord(item)) continue;
+    const project = optionalString(item.project);
+    const advice = optionalString(item.advice);
+    if (!project || !advice) continue;
+    out.push({
+      project,
+      gateClass: optionalString(item.class) ?? "normal",
+      gates: nonNegInt(item.gates),
+      meanRequestGib: nonNegNumber(item.mean_request_gib),
+      meanPeakGib: nonNegNumber(item.mean_peak_gib),
+      advice,
+    });
+  }
+  return out;
+}
+
 export function parseHealthPayload(
   payload: unknown,
   fallbackWindowHours: HealthWindowHours = 48,
@@ -291,6 +314,7 @@ export function parseHealthPayload(
     agents: parseAgents(payload.agents),
     models: parseModels(payload.models),
     projects: parseProjects(payload.projects),
+    ramAdvice: parseRamAdvice(payload.scheduling),
   });
 }
 

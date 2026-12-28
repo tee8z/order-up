@@ -47,6 +47,7 @@ struct Group {
     waits: Vec<f64>,
     peaks: Vec<(f64, f64)>,
     advice: Option<String>,
+    had_oom: bool,
 }
 
 fn capacity(running: &[(&Record, Option<f64>)]) -> (usize, f64, u64) {
@@ -161,6 +162,11 @@ pub(super) fn report(
         if q.at >= from && q.memory_advice.is_some() {
             g.advice = q.memory_advice.clone()
         }
+        if a.end
+            .is_some_and(|e| e.at >= from && e.at <= now && e.oom_killed)
+        {
+            g.had_oom = true;
+        }
         let (Some(start), Some(end)) = (a.admitted_at, a.end) else {
             continue;
         };
@@ -192,16 +198,34 @@ pub(super) fn report(
         }
         let gates = g.waits.len();
         prepare_percentiles(&mut g.waits);
+        let mean_request_gib = (n > 0).then(|| g.peaks.iter().map(|v| v.0).sum::<f64>() / n as f64);
+        let mean_peak_gib = (n > 0).then(|| g.peaks.iter().map(|v| v.1).sum::<f64>() / n as f64);
+        let advice = g.advice.or_else(|| {
+            if g.had_oom || n < 5 {
+                return None;
+            }
+            let mean_req = mean_request_gib?;
+            let mean_peak = mean_peak_gib?;
+            let max_peak = g.peaks.iter().map(|v| v.1).fold(0.0_f64, f64::max);
+            let suggested_gib = (max_peak * 1.35).ceil().max(2.0);
+            if mean_req >= 6.0 && suggested_gib + 1.0 <= mean_req && mean_peak <= mean_req * 0.55 {
+                Some(format!(
+                    "Over-requested: {mean_req:.1} GiB avg vs {mean_peak:.1} GiB avg peak (max {max_peak:.1} GiB across {n} gates). Consider ~{suggested_gib:.0} GiB."
+                ))
+            } else {
+                None
+            }
+        });
         out.groups.push(QueueGroup {
             project: project.into(),
             class: class.into(),
             gates,
             wait_p50: percentile_sorted(&g.waits, 0.5),
             wait_p95: percentile_sorted(&g.waits, 0.95),
-            mean_request_gib: (n > 0).then(|| g.peaks.iter().map(|v| v.0).sum::<f64>() / n as f64),
-            mean_peak_gib: (n > 0).then(|| g.peaks.iter().map(|v| v.1).sum::<f64>() / n as f64),
+            mean_request_gib,
+            mean_peak_gib,
             peak_samples: n,
-            advice: g.advice,
+            advice,
         });
     }
     out
@@ -276,5 +300,100 @@ mod tests {
         assert_eq!(s.starts[0].start_at, Some(190.));
         assert_eq!(s.starts[1].start_at, None);
         assert_eq!(report(&[], &ledger, 200., 0.).starts[0].start_at, None);
+    }
+
+    #[test]
+    fn emits_safe_ram_right_sizing_advice_for_over_requested_groups_without_oom() {
+        let gib = 1073741824_u64;
+        let mut raw = Vec::new();
+        // 5 gates for "overreq" requesting 16 GiB while peaking at 4-5 GiB -> advice ~7 GiB.
+        for i in 0..5 {
+            let t = 100 + i * 100;
+            let owner = format!("over-{i}");
+            let peak = if i == 4 { 5 * gib } else { 4 * gib };
+            raw.push(json!({"event":"queued","at":t,"owner":owner,"project":"overreq","class":"normal","mem_gb":16}));
+            raw.push(json!({"event":"admitted","at":t + 10,"owner":owner}));
+            raw.push(
+                json!({"event":"finished","at":t + 60,"owner":owner,"memory_peak_bytes":peak}),
+            );
+        }
+        // 5 gates for "boundary" requesting 6 GiB while peaking at 3 GiB -> safe 5 GiB advice.
+        for i in 0..5 {
+            let t = 100 + i * 100;
+            let owner = format!("bound-{i}");
+            raw.push(json!({"event":"queued","at":t,"owner":owner,"project":"boundary","class":"normal","mem_gb":6}));
+            raw.push(json!({"event":"admitted","at":t + 10,"owner":owner}));
+            raw.push(
+                json!({"event":"finished","at":t + 60,"owner":owner,"memory_peak_bytes":3 * gib}),
+            );
+        }
+        // 5 gates for "spiky" requesting 12 GiB with one 10 GiB spike -> max*1.35=14 -> no shrink advice.
+        for i in 0..5 {
+            let t = 100 + i * 100;
+            let owner = format!("spike-{i}");
+            let peak = if i == 4 { 10 * gib } else { 3 * gib };
+            raw.push(json!({"event":"queued","at":t,"owner":owner,"project":"spiky","class":"normal","mem_gb":12}));
+            raw.push(json!({"event":"admitted","at":t + 10,"owner":owner}));
+            raw.push(
+                json!({"event":"finished","at":t + 60,"owner":owner,"memory_peak_bytes":peak}),
+            );
+        }
+        // 5 low-peak completions followed by an OOM completion without peak or queued advice ->
+        // shrink advice must be suppressed.
+        for i in 0..5 {
+            let t = 100 + i * 100;
+            let owner = format!("oomfin-{i}");
+            raw.push(json!({"event":"queued","at":t,"owner":owner,"project":"oomfin","class":"normal","mem_gb":16}));
+            raw.push(json!({"event":"admitted","at":t + 10,"owner":owner}));
+            raw.push(
+                json!({"event":"finished","at":t + 60,"owner":owner,"memory_peak_bytes":4 * gib}),
+            );
+        }
+        raw.push(json!({"event":"queued","at":700,"owner":"oomfin-5","project":"oomfin","class":"normal","mem_gb":16}));
+        raw.push(json!({"event":"admitted","at":710,"owner":"oomfin-5"}));
+        raw.push(
+            json!({"event":"finished","at":760,"owner":"oomfin-5","exit":137,"oom_killed":true}),
+        );
+        // 5 gates for "oomed" with explicit OOM advice -> OOM advice preserved.
+        for i in 0..5 {
+            let t = 100 + i * 100;
+            let owner = format!("oom-{i}");
+            let mut q = json!({"event":"queued","at":t,"owner":owner,"project":"oomed","class":"normal","mem_gb":16});
+            if i == 4 {
+                q["memory_advice"] = json!("Previous OOM at 16 GiB.");
+            }
+            raw.push(q);
+            raw.push(json!({"event":"admitted","at":t + 10,"owner":owner}));
+            raw.push(
+                json!({"event":"finished","at":t + 60,"owner":owner,"memory_peak_bytes":4 * gib}),
+            );
+        }
+        let events: Vec<_> = raw.iter().filter_map(Event::from_value).collect();
+        let admissions = super::super::parse_admissions(&events);
+        let s = report(&admissions, &Ledger::default(), 2000., 0.);
+
+        let overreq = s.groups.iter().find(|g| g.project == "overreq").unwrap();
+        let advice = overreq
+            .advice
+            .as_deref()
+            .expect("expected over-request advice");
+        assert!(advice.contains("Over-requested:"), "{advice}");
+        assert!(advice.contains("Consider ~7 GiB."), "{advice}");
+
+        let boundary = s.groups.iter().find(|g| g.project == "boundary").unwrap();
+        let bound_advice = boundary
+            .advice
+            .as_deref()
+            .expect("expected 1 GiB savings advice at 6 GiB / 3 GiB boundary");
+        assert!(bound_advice.contains("Consider ~5 GiB."), "{bound_advice}");
+
+        let spiky = s.groups.iter().find(|g| g.project == "spiky").unwrap();
+        assert_eq!(spiky.advice, None);
+
+        let oomfin = s.groups.iter().find(|g| g.project == "oomfin").unwrap();
+        assert_eq!(oomfin.advice, None);
+
+        let oomed = s.groups.iter().find(|g| g.project == "oomed").unwrap();
+        assert_eq!(oomed.advice.as_deref(), Some("Previous OOM at 16 GiB."));
     }
 }
