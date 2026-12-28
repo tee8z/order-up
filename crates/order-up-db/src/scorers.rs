@@ -8,12 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use order_up_core::forge::{PrRef, RepoPath};
+use order_up_core::forge::RepoPath;
 use order_up_core::scorers::{
-    sanitize_bounded, EvidenceState, JudgeUsage, QualityEvidenceRef, QualityScoreRecord,
-    QualityScoreStatus, QualityScoreSummary, QualityScorerTrendRow, RecordQualityScoreRequest,
-    TargetQualityScoreSummary, MAX_SCORE_EVIDENCE_REFS, MAX_SCORE_REASON_CHARS,
-    QUALITY_SCORE_SCHEMA_VERSION,
+    optional_pr_url_agrees, sanitize_bounded, EvidenceState, JudgeUsage, QualityEvidenceRef,
+    QualityScoreRecord, QualityScoreStatus, QualityScoreSummary, QualityScorerTrendRow,
+    RecordQualityScoreRequest, TargetQualityScoreSummary, MAX_SCORE_EVIDENCE_REFS,
+    MAX_SCORE_REASON_CHARS, QUALITY_SCORE_SCHEMA_VERSION,
 };
 use order_up_core::{format_utc_seconds, OrderUpError, Result};
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
@@ -1849,16 +1849,8 @@ pub async fn list_quality_scorer_candidates_sql(
     for row in rows {
         if let Some(ref expected_auth) = auth_lc {
             let pr_url: Option<String> = row.try_get("pr_url").map_err(db_err)?;
-            if let Some(url) = pr_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let Some(pr) = PrRef::parse(url) else {
-                    continue;
-                };
-                let repo = pr.repo();
-                if repo.authority().as_str() != expected_auth.as_str()
-                    || repo.path().as_str() != repo_lc.as_str()
-                {
-                    continue;
-                }
+            if !optional_pr_url_agrees(pr_url.as_deref(), &repo_lc, expected_auth) {
+                continue;
             }
         }
         accepted_rows.push(row);
@@ -2201,6 +2193,7 @@ pub async fn list_quality_scorer_candidates_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use order_up_core::forge::PrRef;
     use sqlx::Connection;
 
     #[test]

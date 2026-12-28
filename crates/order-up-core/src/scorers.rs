@@ -986,6 +986,22 @@ pub fn resolve_scoped_repository_identities(
     Some(resolved)
 }
 
+/// Checks an optional PR/MR URL against an already normalized web repository and authority.
+/// Missing or blank evidence is consistent but cannot establish provenance on its own.
+pub fn optional_pr_url_agrees(
+    pr_url: Option<&str>,
+    repository: &str,
+    forge_authority: &str,
+) -> bool {
+    let Some(url) = pr_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return true;
+    };
+    PrRef::parse(url).is_some_and(|pr| {
+        let repo = pr.repo();
+        repo.path().as_str() == repository && repo.authority().as_str() == forge_authority
+    })
+}
+
 /// Resolves a single run's verified lowercase `(repository, forge_authority)` identity
 /// from creation-time `run_provenance` and/or its historical `pr_url` without falling
 /// back to the target's *current* mapping.
@@ -1001,30 +1017,19 @@ pub fn resolve_run_scoped_identity(
     provenance: Option<&(String, String)>,
     pr_url: Option<&str>,
 ) -> Option<(String, String)> {
-    let parsed_pr = pr_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PrRef::parse);
-
     if let Some((prov_repo, prov_auth)) = provenance {
         let repo_lc = prov_repo.trim().to_ascii_lowercase();
         if repo_lc.is_empty() {
             return None;
         }
         let auth_lc = prov_auth.trim().to_ascii_lowercase();
-        if !auth_lc.is_empty() {
-            if let Some(maybe_pr) = parsed_pr {
-                let pr = maybe_pr?;
-                let repo = pr.repo();
-                if repo.path().as_str() != repo_lc || repo.authority().as_str() != auth_lc {
-                    return None;
-                }
-            }
+        if !auth_lc.is_empty() && !optional_pr_url_agrees(pr_url, &repo_lc, &auth_lc) {
+            return None;
         }
         return Some((repo_lc, auth_lc));
     }
 
-    let pr = parsed_pr??;
+    let pr = PrRef::parse(pr_url?)?;
     let repo = pr.repo();
     Some((
         repo.path().as_str().to_owned(),
@@ -1750,6 +1755,59 @@ mod tests {
         assert!((summary.judge_reported_cost_usd - 0.015).abs() < 1e-9);
         assert_eq!(summary.by_target.len(), 1);
         assert_eq!(summary.by_target[0].repository, "org/alpha");
+    }
+
+    #[test]
+    fn optional_pr_url_agrees_only_with_matching_web_identity_or_absent_evidence() {
+        let provenance = (" Acme/Alpha ".to_owned(), " Forge.Example:8443 ".to_owned());
+        let matching = "https://FORGE.example:8443/Acme/Alpha/pulls/7/files?x#y";
+        for (url, agrees) in [
+            (None, true),
+            (Some(" \t\u{2003}"), true),
+            (Some(matching), true),
+            (
+                Some("\u{a0}http://forge.example:8443/acme/alpha/-/merge_requests/3\n"),
+                true,
+            ),
+            (Some("https://forge.example/acme/alpha/pull/7"), false),
+            (Some("https://forge.example:8443/acme/beta/pull/7"), false),
+            (
+                Some("https://forge.example:8443/acme/alpha/pull/18446744073709551616"),
+                false,
+            ),
+            (Some("malformed"), false),
+        ] {
+            assert_eq!(
+                resolve_run_scoped_identity(Some(&provenance), url),
+                agrees.then(|| ("acme/alpha".to_owned(), "forge.example:8443".to_owned())),
+                "{url:?}"
+            );
+        }
+        for (repo, auth) in [
+            ("Acme/Alpha", "forge.example:8443"),
+            ("acme/alpha", "Forge.Example:8443"),
+        ] {
+            assert!(!optional_pr_url_agrees(Some(matching), repo, auth));
+        }
+    }
+
+    #[test]
+    fn scoped_identity_keeps_local_provenance_and_requires_a_valid_legacy_url() {
+        let local = ("acme/alpha".to_owned(), String::new());
+        let foreign = "https://other.example/acme/beta/pull/1";
+        for url in [None, Some("\u{a0}"), Some("malformed"), Some(foreign)] {
+            assert_eq!(
+                resolve_run_scoped_identity(Some(&local), url),
+                Some(local.clone())
+            );
+        }
+        for url in [None, Some("\u{a0}"), Some("malformed")] {
+            assert_eq!(resolve_run_scoped_identity(None, url), None);
+        }
+        assert_eq!(
+            resolve_run_scoped_identity(None, Some(foreign)),
+            Some(("acme/beta".to_owned(), "other.example".to_owned()))
+        );
     }
 
     #[test]
