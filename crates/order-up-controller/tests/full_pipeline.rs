@@ -7071,12 +7071,21 @@ deployment = "Manual."
     };
 
     let shared_a_started = Arc::new(tokio::sync::Notify::new());
-    let release_shared_a = Arc::new(tokio::sync::Notify::new());
-    let verifier = Arc::new(MockVerifier::new(true).with_target_gate(
-        "shared-a",
-        shared_a_started.clone(),
-        release_shared_a.clone(),
-    ));
+    let other_started = Arc::new(tokio::sync::Notify::new());
+    let verifier = Arc::new(
+        MockVerifier::new(true)
+            .with_target_gate("shared-a", shared_a_started.clone(), Arc::default())
+            .with_target_gate("other", other_started.clone(), Arc::default()),
+    );
+    let release_target = |target: &str| {
+        let (_, release) = verifier
+            .target_gates
+            .lock()
+            .unwrap()
+            .remove(target)
+            .unwrap();
+        release.notify_one();
+    };
     let github = Arc::new(MockGitHub::new());
     github
         .bare_repos
@@ -7211,6 +7220,30 @@ deployment = "Manual."
         order_up_db::EnqueueLandOutcome::AlreadyQueued(e) => e.id,
     };
 
+    // Capture A's durable state before B starts checkout. Later inspections must
+    // never overwrite evidence of an early start.
+    let a_at_first_b_inspection = Arc::new(tokio::sync::OnceCell::new());
+    let observed = Arc::clone(&a_at_first_b_inspection);
+    let inspection_db = Arc::clone(&db);
+    *github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_, info| {
+        let observed = Arc::clone(&observed);
+        let db = Arc::clone(&inspection_db);
+        Box::pin(async move {
+            if info.number == 902 {
+                observed
+                    .get_or_init(|| async {
+                        db.get_land_queue_entry(entry_a_id)
+                            .await
+                            .unwrap()
+                            .expect("shared-a entry must still exist")
+                            .state
+                    })
+                    .await;
+            }
+            info
+        })
+    }));
+
     let tick_controller = Arc::clone(&controller);
     let tick_handle = tokio::spawn(async move {
         tick_controller
@@ -7218,20 +7251,24 @@ deployment = "Manual."
             .await
     });
 
-    // Wait for `shared-a` to block inside its verifier.
-    tokio::time::timeout(LAND_GIT_TIMEOUT, shared_a_started.notified())
-        .await
-        .expect("shared-a verifier should start");
+    // Neither verifier can finish until both independent repositories have started.
+    tokio::time::timeout(LAND_GIT_TIMEOUT, async {
+        tokio::join!(shared_a_started.notified(), other_started.notified());
+    })
+    .await
+    .expect("shared-a and other must reach verification concurrently");
 
-    // Distinct repository (`owner/other`) must merge concurrently while `shared-a` is blocked.
-    let other_merged = tokio::time::timeout(Duration::from_secs(5), async {
+    // Subscribe before releasing the other repository, then reread after each commit.
+    let mut commits = db.subscribe_commits();
+    release_target("other");
+    let other_merged = tokio::time::timeout(LAND_GIT_TIMEOUT, async {
         loop {
             if let Some(entry) = db.get_land_queue_entry(entry_other_id).await.unwrap() {
                 if entry.state == LandQueueState::Merged {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            commits.changed().await.expect("database writer stopped");
         }
     })
     .await;
@@ -7250,15 +7287,29 @@ deployment = "Manual."
         LandQueueState::Queued,
         "second target on the same repository must wait until first target finishes"
     );
+    assert!(
+        !verifier
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.target_id.as_deref() == Some("shared-b")),
+        "shared-b must not request verification while shared-a is blocked"
+    );
 
     // Release `shared-a`; then `shared-a` finishes and `shared-b` runs sequentially after it.
-    release_shared_a.notify_one();
-    let report = tokio::time::timeout(Duration::from_secs(5), tick_handle)
+    release_target("shared-a");
+    let report = tokio::time::timeout(LAND_GIT_TIMEOUT, tick_handle)
         .await
         .expect("tick should finish once shared-a is released")
         .expect("tick task should not panic")
         .expect("tick should succeed");
 
+    assert_eq!(
+        a_at_first_b_inspection.get(),
+        Some(&LandQueueState::Merged),
+        "shared-b must be inspected and only after shared-a durably merged"
+    );
     assert_eq!(report.land_merged, 3);
     assert_eq!(report.land_dequeued, 0);
     assert_eq!(
