@@ -573,14 +573,19 @@ async fn hung_first_lookup_does_not_starve_run_51() {
             Arc::clone(&cursor),
         )
     };
-    let barrier = pause_lookup(&h);
-    let (first, ()) = tokio::join!(inspect(), async {
-        barrier.wait().await;
+    // Advance only the remote wait. SQLx needs the real clock for pool timeouts.
+    let expire = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            h.github.hung_lookup.notified(),
+        )
+        .await
+        .unwrap();
         tokio::time::pause();
-        barrier.wait().await;
         tokio::time::advance(std::time::Duration::from_secs(5)).await;
         tokio::time::resume();
-    });
+    };
+    let (first, ()) = tokio::join!(inspect(), expire());
     let first = first.unwrap();
     assert_eq!((first.inspected, first.lookup_errors), (50, 1));
     assert_eq!(first.next_after.as_ref(), Some(&ids[49]));
@@ -589,18 +594,67 @@ async fn hung_first_lookup_does_not_starve_run_51() {
         Some("pr_timeout")
     );
     *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
-    let barrier = pause_lookup(&h);
-    let (second, ()) = tokio::join!(inspect(), async {
-        barrier.wait().await;
-        assert_eq!(cursor.lock().unwrap().as_ref(), Some(&ids[50]));
-        tokio::time::pause();
-        barrier.wait().await;
-        tokio::time::resume();
-    });
+    let (second, ()) = tokio::join!(inspect(), expire());
     assert_eq!(second.unwrap().closed, 49);
     assert_eq!(run(&h, &ids[50]).await.stage, "closed");
     assert_eq!(run(&h, &ids[0]).await.stage, "needs_you");
+
+    // Drop a sweep mid-read as the outer deadline would. The previously
+    // completed sweep left the cursor elsewhere, so this must be a checkpoint.
+    tokio::select! {
+        _ = h.github.hung_lookup.notified() => {}
+        _ = inspect() => panic!("the first lookup should still be pending"),
+    }
+    assert_eq!(cursor.lock().unwrap().as_ref(), Some(&ids[0]));
     close_writer(h.writer).await;
+}
+
+// Exercise the adapter's actual draft projection and HTTP error mapping.
+async fn inspect_response(
+    h: &TestHarness,
+    status: &str,
+    body: serde_json::Value,
+) -> order_up_controller::needs_you_reconcile::SweepReport {
+    use order_up_adapters::github_http::{HttpGitHubClient, HttpGitHubConfig};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let github = HttpGitHubClient::new(HttpGitHubConfig {
+        api_base_url: format!("http://{}", listener.local_addr().unwrap()),
+        read_only: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with("GET /repos/example/demo/pulls/7 "));
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+        }
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}");
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let inspect = sweep(
+        &h.db,
+        &github,
+        h.tracker.as_ref(),
+        Arc::new(|_| false),
+        50,
+        Arc::default(),
+    );
+    let (report, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(inspect, serve)
+    })
+    .await
+    .unwrap();
+    report.unwrap()
 }
 
 #[tokio::test]
@@ -633,25 +687,31 @@ async fn completed_issue_cannot_settle_open_draft_or_unavailable_pr() {
         h.tracker.issues.lock().unwrap()[&original.issue_id].status,
         "done"
     );
-    // GitHub's view_pr projects both regular and draft PRs to Open.
-    let mut pr = register_open_pr(&h.github, 7, "feature", "abcd");
     for draft in [false, true] {
-        pr.is_draft = draft;
-        h.github.landing_prs.lock().unwrap().insert(7, pr.clone());
-        *h.github.pr_state.lock().unwrap() = pr.state;
+        let report = inspect_response(
+            &h,
+            "200 OK",
+            json!({
+                "html_url":PR_URL, "state":"open", "draft":draft, "head":{"sha":"abcd"}
+            }),
+        )
+        .await;
         assert_eq!(
-            h.controller.reconcile_needs_you_now().await.unwrap().closed,
-            0
+            (report.inspected, report.closed, report.lookup_errors),
+            (1, 0, 0)
         );
     }
-    for (missing, expected) in [
-        (false, "pr_unavailable"),
-        (false, "pr_unavailable"),
-        (true, "pr_not_found"),
+    for (status, expected) in [
+        ("503 Service Unavailable", "pr_unavailable"),
+        ("503 Service Unavailable", "pr_unavailable"),
+        ("404 Not Found", "pr_not_found"),
     ] {
-        *h.github.fail_view.lock().unwrap() = !missing;
-        h.github.missing_view.store(missing, Ordering::SeqCst);
-        let report = h.controller.reconcile_needs_you_now().await.unwrap();
+        let report = inspect_response(
+            &h,
+            status,
+            json!({"message":"synthetic detail must stay private"}),
+        )
+        .await;
         assert_eq!((report.closed, report.lookup_errors), (0, 1));
         let detail =
             h.db.read_handle()
@@ -675,7 +735,7 @@ async fn completed_issue_cannot_settle_open_draft_or_unavailable_pr() {
             assert!(!json.to_string().contains("synthetic detail"));
         }
     }
-    h.github.missing_view.store(false, Ordering::SeqCst);
+    *h.github.pr_state.lock().unwrap() = PullRequestState::Open;
     assert_eq!(
         h.controller.reconcile_needs_you_now().await.unwrap().closed,
         0

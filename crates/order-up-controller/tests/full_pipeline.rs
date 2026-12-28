@@ -1752,7 +1752,7 @@ struct MockGitHub {
     fail_comment: AtomicBool,
     view_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     hung_url: Mutex<Option<String>>,
-    missing_view: AtomicBool,
+    hung_lookup: tokio::sync::Notify,
     fail_view: Mutex<bool>,
     cancel_on_view: Mutex<Option<(Arc<OrderUpWriteDb>, String)>>,
     draft_race: Mutex<Option<DraftRace>>,
@@ -1797,7 +1797,7 @@ impl MockGitHub {
             fail_comment: AtomicBool::new(false),
             view_barrier: Mutex::default(),
             hung_url: Mutex::default(),
-            missing_view: AtomicBool::new(false),
+            hung_lookup: tokio::sync::Notify::new(),
             fail_view: Mutex::new(false),
             cancel_on_view: Mutex::new(None),
             draft_race: Mutex::new(None),
@@ -1874,13 +1874,8 @@ impl GitHub for MockGitHub {
             barrier.wait().await;
         }
         if self.hung_url.lock().unwrap().as_deref() == Some(url) {
+            self.hung_lookup.notify_one();
             return std::future::pending().await;
-        }
-        if self.missing_view.load(Ordering::SeqCst) {
-            return Err(AdapterError::refused(
-                Some(404),
-                "synthetic detail must stay private",
-            ));
         }
         if *self.fail_view.lock().unwrap() {
             return Err(AdapterError::unavailable("PR unavailable"));
