@@ -6,6 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use order_up_core::assumptions::{parse_assumptions, Assumption, MAX_ASSUMPTIONS};
 use order_up_core::model::REVIEW_INTERRUPTED;
+use order_up_core::review_disputes::{
+    parse_coder_review_responses, CoderFindingResponse, DisputeResolution, FindingId,
+    TieBreakerVerdict, MAX_RESOLUTION_RATIONALE_CHARS, MAX_TIE_BREAKER_SUMMARY_CHARS,
+};
 use order_up_core::usage::{EfficiencyCategory, EfficiencyImpact, EfficiencyRating};
 pub use order_up_core::usage::{SessionChurnStats, SessionUsage};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -258,6 +262,23 @@ pub fn verdict_schema_for_review(
     review_checks: &[String],
     require_decisions_honored: bool,
 ) -> Value {
+    verdict_schema_for_review_with_disputes(
+        browser_criteria,
+        review_checks,
+        &[],
+        require_decisions_honored,
+    )
+}
+
+/// Build the structured review JSON Schema with optional `browser_criteria`,
+/// base-branch diff-triggered `review_checks`, active `dispute_ids`, and
+/// `decisions_honored`.
+pub fn verdict_schema_for_review_with_disputes(
+    browser_criteria: &[String],
+    review_checks: &[String],
+    dispute_ids: &[String],
+    require_decisions_honored: bool,
+) -> Value {
     let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
@@ -406,7 +427,56 @@ pub fn verdict_schema_for_review(
             "properties": check_props,
         });
     }
+    if !dispute_ids.is_empty() {
+        schema["required"]
+            .as_array_mut()
+            .expect("required is array")
+            .push(json!("dispute_resolutions"));
+        schema["properties"]["dispute_resolutions"] = json!({
+            "type": "array",
+            "minItems": dispute_ids.len(),
+            "maxItems": dispute_ids.len(),
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["finding_id", "decision", "rationale"],
+                "properties": {
+                    "finding_id": {"type": "string", "enum": dispute_ids},
+                    "decision": {"type": "string", "enum": ["accept", "uphold"]},
+                    "rationale": {"type": "string", "minLength": 1, "maxLength": MAX_RESOLUTION_RATIONALE_CHARS}
+                }
+            }
+        });
+    }
     schema
+}
+
+/// Build the strict JSON Schema for an independent tie-breaker session
+/// adjudicating deadlocked findings (`dispute_ids` must be non-empty).
+pub fn tie_breaker_schema(dispute_ids: &[String]) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["resolutions", "summary"],
+        "properties": {
+            "resolutions": {
+                "type": "array",
+                "minItems": dispute_ids.len(),
+                "maxItems": dispute_ids.len(),
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["finding_id", "decision", "rationale"],
+                    "properties": {
+                        "finding_id": {"type": "string", "enum": dispute_ids},
+                        "decision": {"type": "string", "enum": ["accept_coder", "uphold_reviewer"]},
+                        "rationale": {"type": "string", "minLength": 1, "maxLength": MAX_RESOLUTION_RATIONALE_CHARS}
+                    }
+                }
+            },
+            "summary": {"type": "string", "minLength": 1, "maxLength": MAX_TIE_BREAKER_SUMMARY_CHARS}
+        }
+    })
 }
 
 /// Recover the final structured JSON verdict from a reviewer's Paseo timeline
@@ -426,6 +496,18 @@ pub fn recover_verdict_with_checks(
     prompt: &str,
     browser_criteria: &[String],
     review_checks: &[String],
+) -> AdapterResult<Value> {
+    recover_verdict_with_checks_and_disputes(items, prompt, browser_criteria, review_checks, &[])
+}
+
+/// Recover the final structured JSON verdict from a reviewer's Paseo timeline when
+/// `review_checks` and/or active `dispute_ids` are embedded in the schema.
+pub fn recover_verdict_with_checks_and_disputes(
+    items: &[Value],
+    prompt: &str,
+    browser_criteria: &[String],
+    review_checks: &[String],
+    dispute_ids: &[String],
 ) -> AdapterResult<Value> {
     let mut source: Option<&str> = None;
     let mut response: Option<&str> = None;
@@ -489,7 +571,12 @@ pub fn recover_verdict_with_checks(
         (false, true, false),
         (true, true, false),
     ] {
-        let mut schema = verdict_schema_for_review(browser_criteria, review_checks, required);
+        let mut schema = verdict_schema_for_review_with_disputes(
+            browser_criteria,
+            review_checks,
+            dispute_ids,
+            required,
+        );
         if legacy {
             schema["properties"]
                 .as_object_mut()
@@ -535,8 +622,105 @@ pub fn recover_verdict_with_checks(
         .captures(text)
         .and_then(|caps| caps.get(1).map(|m| m.as_str()))
         .unwrap_or(text);
-    serde_json::from_str(payload)
+    crate::buzz::parse_strict_json_value(payload)
         .map_err(|err| AdapterError::malformed(format!("Invalid reviewer verdict JSON: {err}")))
+}
+
+/// Recover the final structured JSON tie-breaker verdict from a tie-breaker's
+/// Paseo timeline by matching `tie_breaker_schema(dispute_ids)`.
+pub fn recover_tie_breaker_verdict(
+    items: &[Value],
+    prompt: &str,
+    dispute_ids: &[String],
+) -> AdapterResult<Value> {
+    if dispute_ids.is_empty() {
+        return Err(AdapterError::malformed(
+            "Tie-breaker recovery requires at least one expected dispute ID",
+        ));
+    }
+    let mut source: Option<&str> = None;
+    let mut response: Option<&str> = None;
+    for item in items {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "user_message" => {
+                source = item.get("text").and_then(Value::as_str);
+                response = None;
+            }
+            "tool_call" => {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                if matches!(
+                    name,
+                    "agent_message" | "heartbeat" | "change_request_update"
+                ) {
+                    let msg = item.get("agentMessage");
+                    source = if name == "agent_message"
+                        && msg.and_then(|m| m.get("event")).and_then(Value::as_str)
+                            == Some("message")
+                    {
+                        msg.and_then(|m| m.get("text")).and_then(Value::as_str)
+                    } else {
+                        None
+                    };
+                    response = None;
+                }
+            }
+            "assistant_message" => {
+                response = item.get("text").and_then(Value::as_str);
+            }
+            _ => {}
+        }
+    }
+    let Some(src) = source else {
+        return Err(AdapterError::malformed(
+            "Missing original structured prompt",
+        ));
+    };
+    const SCHEMA_PREFIX: &str =
+        "\n\nYou must respond with JSON only that matches this JSON Schema:\n";
+    let Some(after_prompt) = src
+        .strip_prefix(prompt.trim())
+        .and_then(|rest| rest.strip_prefix(SCHEMA_PREFIX))
+    else {
+        return Err(AdapterError::malformed(
+            "Missing original structured prompt",
+        ));
+    };
+    let schema = tie_breaker_schema(dispute_ids);
+    let schema_pretty = serde_json::to_string_pretty(&schema)
+        .map_err(|err| AdapterError::malformed(format!("cannot serialize schema: {err}")))?;
+    let suffix = after_prompt
+        .strip_prefix(&schema_pretty)
+        .ok_or_else(|| AdapterError::malformed("Missing original structured prompt"))?;
+    let valid_retry_suffix = suffix
+        .starts_with("\n\nPrevious response was invalid with validation errors:\n")
+        .then_some(())
+        .filter(|_| suffix.ends_with("\n\nRespond again with JSON only that matches the schema."))
+        .is_some();
+    if !suffix.is_empty() && !valid_retry_suffix {
+        return Err(AdapterError::malformed("Unexpected structured prompt"));
+    }
+    let Some(resp) = response else {
+        return Err(AdapterError::malformed(
+            "Missing or oversized final response",
+        ));
+    };
+    if resp.is_empty() || resp.len() > MAX_VERDICT_BYTES {
+        return Err(AdapterError::malformed(
+            "Missing or oversized final response",
+        ));
+    }
+    let text = resp.trim();
+    static TB_FENCE_RE: OnceLock<Regex> = OnceLock::new();
+    let fence_re = TB_FENCE_RE.get_or_init(|| {
+        Regex::new(r"(?s)^```(?:json)?[ \t]*\r?\n(.+?)\r?\n```$").expect("valid fence regex")
+    });
+    let payload = fence_re
+        .captures(text)
+        .and_then(|caps| caps.get(1).map(|m| m.as_str()))
+        .unwrap_or(text);
+    crate::buzz::parse_strict_json_value(payload)
+        .map_err(|err| AdapterError::malformed(format!("Invalid tie-breaker verdict JSON: {err}")))
 }
 
 fn is_false(value: &bool) -> bool {
@@ -625,6 +809,8 @@ pub struct ReviewVerdict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_checks: Option<BTreeMap<String, ReviewCheckVerdict>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_resolutions: Option<Vec<DisputeResolution>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efficiency: Option<ReviewEfficiency>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Assumption>,
@@ -666,6 +852,29 @@ pub fn evaluate_verdict_for_review(
     expected_review_checks: Option<&[String]>,
     require_decisions_honored: bool,
 ) -> AdapterResult<(ReviewVerdict, String)> {
+    evaluate_verdict_for_review_with_disputes(
+        raw,
+        browser_criteria,
+        expected_review_checks,
+        None,
+        require_decisions_honored,
+    )
+}
+
+/// Validate a raw verdict value with optional exact-key enforcement for base-branch
+/// diff-triggered `review_checks` and active coder `dispute_resolutions`.
+pub fn evaluate_verdict_for_review_with_disputes(
+    raw: &Value,
+    browser_criteria: &[String],
+    expected_review_checks: Option<&[String]>,
+    expected_dispute_ids: Option<&[String]>,
+    require_decisions_honored: bool,
+) -> AdapterResult<(ReviewVerdict, String)> {
+    if !raw.is_object() {
+        return Err(AdapterError::malformed(
+            "Invalid structured review: expected JSON object",
+        ));
+    }
     let mut core_raw = raw.clone();
     let raw_assumptions = core_raw
         .as_object_mut()
@@ -738,7 +947,9 @@ pub fn evaluate_verdict_for_review(
                     "Invalid structured review: unexpected browser criterion result",
                 ));
             }
-            if answer.observation.trim().is_empty() || answer.observation.chars().count() > 1000 {
+            let canonical_obs =
+                order_up_core::review_disputes::sanitize_untrusted_text(&answer.observation, 600);
+            if canonical_obs.is_empty() || answer.observation.trim().chars().count() > 1000 {
                 return Err(AdapterError::malformed(
                     "Every browser criterion needs a bounded reviewer observation",
                 ));
@@ -780,7 +991,9 @@ pub fn evaluate_verdict_for_review(
                 ));
             }
             let proof = answer.proof.trim();
-            if proof.is_empty() || proof.chars().count() > 400 {
+            let canonical_proof =
+                order_up_core::review_disputes::sanitize_untrusted_text(&answer.proof, 400);
+            if canonical_proof.is_empty() || proof.chars().count() > 400 {
                 return Err(AdapterError::malformed(
                     "Every review check needs a bounded proof (1..=400 chars)",
                 ));
@@ -817,6 +1030,59 @@ pub fn evaluate_verdict_for_review(
         }
     }
 
+    let mut has_upheld_dispute = false;
+    match expected_dispute_ids {
+        Some([]) if verdict.dispute_resolutions.is_some() => {
+            return Err(AdapterError::malformed(
+                "Invalid structured review: unexpected dispute_resolutions",
+            ));
+        }
+        Some([]) | None => {}
+        Some(expected_ids) => {
+            let Some(ref observed) = verdict.dispute_resolutions else {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: missing dispute_resolutions",
+                ));
+            };
+            let expected: BTreeSet<FindingId> = expected_ids
+                .iter()
+                .map(|raw_id| {
+                    FindingId::parse(raw_id).ok_or_else(|| {
+                        AdapterError::malformed(format!(
+                            "Invalid expected dispute finding_id `{raw_id}`"
+                        ))
+                    })
+                })
+                .collect::<AdapterResult<_>>()?;
+            let mut seen = BTreeSet::new();
+            for res in observed {
+                if !seen.insert(res.finding_id()) {
+                    return Err(AdapterError::malformed(
+                        "Invalid structured review: duplicate dispute_resolutions finding_id",
+                    ));
+                }
+            }
+            if expected != seen {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: dispute_resolutions finding_id mismatch",
+                ));
+            }
+        }
+    }
+    if let Some(ref observed) = verdict.dispute_resolutions {
+        let mut seen = BTreeSet::new();
+        for res in observed {
+            if !seen.insert(res.finding_id()) {
+                return Err(AdapterError::malformed(
+                    "Invalid structured review: duplicate dispute_resolutions finding_id",
+                ));
+            }
+            if res.is_upheld() {
+                has_upheld_dispute = true;
+            }
+        }
+    }
+
     if !verdict.within_task_scope
         || verdict.test_integrity.weakened
         || verdict.test_integrity.hardcoded_or_special_cased
@@ -832,12 +1098,111 @@ pub fn evaluate_verdict_for_review(
 
     let decision = if escalate {
         "escalate".to_string()
-    } else if !failed_review_checks.is_empty() && verdict.verdict == "pass" {
+    } else if (!failed_review_checks.is_empty() || has_upheld_dispute) && verdict.verdict == "pass"
+    {
         "changes".to_string()
     } else {
         verdict.verdict.clone()
     };
     Ok((verdict, decision))
+}
+
+/// Linear validator-issued proof binding a validated [`TieBreakerVerdict`] to
+/// the exact deadlocked [`FindingId`] set it was validated against.
+///
+/// Constructed exclusively by [`evaluate_tie_breaker_verdict`] and consumed by
+/// value so an unvalidated verdict cannot authorize a pass override and a
+/// validated proof cannot be reused.
+///
+/// ```compile_fail
+/// use order_up_adapters::paseo::evaluate_tie_breaker_verdict;
+/// use serde_json::json;
+///
+/// let raw = json!({
+///     "resolutions": [{
+///         "finding_id": "F1",
+///         "decision": "accept_coder",
+///         "rationale": "Verified invariant."
+///     }],
+///     "summary": "Accepted F1."
+/// });
+/// let proof = evaluate_tie_breaker_verdict(&raw, &["F1".to_owned()]).unwrap();
+/// let _first = proof.into_parts();
+/// let _second = proof.into_parts();
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValidatedTieBreakerVerdict {
+    expected_ids: BTreeSet<FindingId>,
+    verdict: TieBreakerVerdict,
+}
+
+impl ValidatedTieBreakerVerdict {
+    pub fn expected_ids(&self) -> &BTreeSet<FindingId> {
+        &self.expected_ids
+    }
+
+    pub fn verdict(&self) -> &TieBreakerVerdict {
+        &self.verdict
+    }
+
+    pub fn into_parts(self) -> (BTreeSet<FindingId>, TieBreakerVerdict) {
+        (self.expected_ids, self.verdict)
+    }
+}
+
+/// Validate a raw tie-breaker JSON verdict against the exact set of deadlocked
+/// finding IDs (`expected_dispute_ids` must be non-empty).
+pub fn evaluate_tie_breaker_verdict(
+    raw: &Value,
+    expected_dispute_ids: &[String],
+) -> AdapterResult<ValidatedTieBreakerVerdict> {
+    if expected_dispute_ids.is_empty() {
+        return Err(AdapterError::malformed(
+            "Tie-breaker evaluation requires at least one expected dispute ID",
+        ));
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(AdapterError::malformed(
+            "Invalid structured tie-breaker verdict: expected JSON object",
+        ));
+    };
+    if let Some(resolutions) = obj.get("resolutions") {
+        let Some(arr) = resolutions.as_array() else {
+            return Err(AdapterError::malformed(
+                "Invalid structured tie-breaker verdict: resolutions must be a JSON array",
+            ));
+        };
+        if !arr.iter().all(Value::is_object) {
+            return Err(AdapterError::malformed(
+                "Invalid structured tie-breaker verdict: each resolution must be a JSON object",
+            ));
+        }
+    }
+    let parsed: TieBreakerVerdict = serde_json::from_value(raw.clone()).map_err(|err| {
+        AdapterError::malformed(format!("Invalid structured tie-breaker verdict: {err}"))
+    })?;
+    let expected: BTreeSet<FindingId> = expected_dispute_ids
+        .iter()
+        .map(|raw_id| {
+            FindingId::parse(raw_id).ok_or_else(|| {
+                AdapterError::malformed(format!("Invalid expected dispute finding_id `{raw_id}`"))
+            })
+        })
+        .collect::<AdapterResult<_>>()?;
+    let seen: BTreeSet<FindingId> = parsed
+        .resolutions()
+        .iter()
+        .map(|r| r.finding_id())
+        .collect();
+    if expected != seen {
+        return Err(AdapterError::malformed(
+            "Invalid structured tie-breaker verdict: finding_id mismatch",
+        ));
+    }
+    Ok(ValidatedTieBreakerVerdict {
+        expected_ids: expected,
+        verdict: parsed,
+    })
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -1752,6 +2117,7 @@ pub struct ObserveReviewQuery {
     pub prompt: String,
     pub browser_criteria: Vec<String>,
     pub review_checks: Vec<String>,
+    pub dispute_ids: Vec<String>,
 }
 
 /// Remote Git candidate pushed directly by a remote coding Sandbox (e.g. a Buzz
@@ -1785,6 +2151,7 @@ pub struct AgentLogs {
 
 const DISCLOSURE_FENCE: &str = "```order-up-assumptions";
 const FRICTION_FENCE: &str = "```order-up-friction";
+pub const REVIEW_RESPONSES_FENCE: &str = "```order-up-review-responses";
 
 /// Maximum friction complaints accepted per coding attempt ("pick the worst two").
 pub const MAX_CODER_FRICTION_ITEMS: usize = 2;
@@ -1894,7 +2261,7 @@ fn extract_fenced_json_block(text: &str, fence: &str) -> Option<Value> {
     let mut body = String::new();
     for line in lines {
         if line.trim() == "```" {
-            return serde_json::from_str(&body).ok();
+            return crate::buzz::parse_strict_json_value(&body).ok();
         }
         body.push_str(line);
         body.push('\n');
@@ -1921,7 +2288,10 @@ fn final_assigned_coder_reply(logs: &AgentLogs, expected: Uuid) -> Option<&str> 
 }
 
 fn coder_event_summary(text: &str) -> String {
-    if text.contains(DISCLOSURE_FENCE) || text.contains(FRICTION_FENCE) {
+    if text.contains(DISCLOSURE_FENCE)
+        || text.contains(FRICTION_FENCE)
+        || text.contains(REVIEW_RESPONSES_FENCE)
+    {
         // Don't copy raw advisory payloads into the general event stream.
         "Coder response with structured disclosures".to_owned()
     } else {
@@ -1984,6 +2354,25 @@ pub fn coder_friction(logs: &AgentLogs, expected: Uuid) -> Vec<CoderFrictionComp
     };
     extract_fenced_json_block(text, FRICTION_FENCE)
         .map(|items| parse_coder_friction(&items))
+        .unwrap_or_default()
+}
+
+/// Read structured finding responses (`order-up-review-responses` fenced JSON array)
+/// from the assigned coder's final reply. Malformed, oversized, duplicate-fence, or
+/// untrusted-sender blocks return an empty vector (fail-closed).
+pub fn coder_review_responses(logs: &AgentLogs, expected: Uuid) -> Vec<CoderFindingResponse> {
+    let Some(text) = final_assigned_coder_reply(logs, expected) else {
+        return Vec::new();
+    };
+    let fence_count = text
+        .lines()
+        .filter(|line| line.trim() == REVIEW_RESPONSES_FENCE)
+        .count();
+    if fence_count != 1 {
+        return Vec::new();
+    }
+    extract_fenced_json_block(text, REVIEW_RESPONSES_FENCE)
+        .map(|items| parse_coder_review_responses(&items))
         .unwrap_or_default()
 }
 
@@ -2375,7 +2764,79 @@ fn review_system_error(text: &str) -> Option<AdapterError> {
     )))
 }
 
-fn remote_review_result(items: &[Value]) -> AdapterResult<Value> {
+/// Inspect a remote Paseo CLI envelope (`output`, `text`, `result`) for a
+/// role-matching structured review payload.
+///
+/// Preserves the distinction between an absent payload (`Ok(None)`) and an
+/// authoritative malformed fence or bare JSON payload (`Err(AdapterError::Malformed)`)
+/// for BOTH tie-breaker and ordinary reviewer roles so callers stop recovery
+/// immediately instead of falling through to older fields or the fetched timeline.
+fn extract_remote_review_from_envelope(raw: &Value, role: &str) -> AdapterResult<Option<Value>> {
+    for key in ["output", "text", "result"] {
+        match raw.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(text)) => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if let Some(err) = review_system_error(text) {
+                    return Err(err);
+                }
+                if role == "tie-breaker" {
+                    match crate::buzz::extract_review_messages_for_role(
+                        std::iter::once(text.as_str()),
+                        role,
+                    ) {
+                        crate::buzz::RemoteReviewExtraction::Found(verdict) => {
+                            return Ok(Some(verdict.into_value()));
+                        }
+                        crate::buzz::RemoteReviewExtraction::Malformed => {
+                            return Err(AdapterError::malformed(format!(
+                                "{REVIEW_INTERRUPTED}malformed structured tie-breaker verdict."
+                            )));
+                        }
+                        crate::buzz::RemoteReviewExtraction::Missing => {}
+                    }
+                } else {
+                    match crate::buzz::extract_latest_fenced_block(
+                        text,
+                        crate::buzz::REVIEW_RESULT_FENCE,
+                    ) {
+                        Some(Ok(verdict)) => return Ok(Some(verdict)),
+                        Some(Err(())) => {
+                            return Err(AdapterError::malformed(format!(
+                                "{REVIEW_INTERRUPTED}malformed structured review verdict."
+                            )));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Some(val @ Value::Object(_)) => {
+                if role == "tie-breaker" {
+                    return match crate::buzz::ExtractedRemoteReview::parse_for_role(
+                        val.clone(),
+                        role,
+                    ) {
+                        Some(extracted) => Ok(Some(extracted.into_value())),
+                        None => Err(AdapterError::malformed(format!(
+                            "{REVIEW_INTERRUPTED}malformed structured tie-breaker verdict."
+                        ))),
+                    };
+                }
+                return Ok(Some(val.clone()));
+            }
+            Some(_) => {
+                return Err(AdapterError::malformed(format!(
+                    "{REVIEW_INTERRUPTED}unsupported structured {role} envelope field type."
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn remote_review_result_for_role(items: &[Value], role: &str) -> AdapterResult<Value> {
     if let Some(err) = items
         .iter()
         .rev()
@@ -2385,7 +2846,7 @@ fn remote_review_result(items: &[Value]) -> AdapterResult<Value> {
     {
         return Err(err);
     }
-    parse_remote_review_from_logs(items).ok_or_else(|| AdapterError::malformed(
+    parse_remote_review_from_logs_for_role(items, role).ok_or_else(|| AdapterError::malformed(
         format!("{REVIEW_INTERRUPTED}no attributable structured verdict. Check the review session before resuming.")
     ))
 }
@@ -2393,12 +2854,43 @@ fn remote_review_result(items: &[Value]) -> AdapterResult<Value> {
 /// Parse remote structured review verdict (`order-up-review` fenced JSON) from
 /// Paseo `assistant_message` timeline items.
 pub fn parse_remote_review_from_logs(items: &[Value]) -> Option<Value> {
-    crate::buzz::parse_review_messages(items.iter().rev().filter_map(|item| {
-        if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
-            return None;
+    parse_remote_review_from_logs_for_role(items, "review")
+}
+
+/// Parse a role-aware remote structured review or tie-breaker payload
+/// (`order-up-review` fenced JSON) from Paseo `assistant_message` timeline items.
+///
+/// Stops at the latest prompt boundary (`user_message` or prompt-injecting
+/// `tool_call`) so an older verdict from a previous turn can never authorize
+/// an unanswered follow-up, and treats an `assistant_message` with a missing
+/// or non-string `text` field as a terminal extraction failure.
+pub fn parse_remote_review_from_logs_for_role(items: &[Value], role: &str) -> Option<Value> {
+    for item in items.iter().rev() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "user_message" => break,
+            "tool_call"
+                if matches!(
+                    item.get("name").and_then(Value::as_str).unwrap_or_default(),
+                    "agent_message" | "heartbeat" | "change_request_update"
+                ) =>
+            {
+                break;
+            }
+            "assistant_message" => {
+                let text = item.get("text").and_then(Value::as_str)?;
+                match crate::buzz::extract_review_messages_for_role(std::iter::once(text), role) {
+                    crate::buzz::RemoteReviewExtraction::Found(val) => {
+                        return Some(val.into_value());
+                    }
+                    crate::buzz::RemoteReviewExtraction::Malformed => return None,
+                    crate::buzz::RemoteReviewExtraction::Missing => continue,
+                }
+            }
+            _ => continue,
         }
-        item.get("text").and_then(Value::as_str)
-    }))
+    }
+    None
 }
 
 /// Configuration for [`PaseoCliClient`].
@@ -2582,7 +3074,26 @@ impl PaseoCliClient {
         args
     }
 
-    async fn invoke(&self, mut args: Vec<String>, timeout: Duration) -> AdapterResult<Value> {
+    async fn invoke(&self, args: Vec<String>, timeout: Duration) -> AdapterResult<Value> {
+        let out = self.invoke_raw(args, timeout).await?;
+        serde_json::from_slice(&out.stdout)
+            .map_err(|err| AdapterError::malformed(format!("invalid JSON from paseo: {err}")))
+    }
+
+    /// Invoke `paseo --json` and decode stdout with recursive duplicate-key rejection
+    /// before converting to `serde_json::Value` (used for structured review verdicts
+    /// so duplicate `verdict` / `decision` keys cannot collapse silently).
+    async fn invoke_strict(&self, args: Vec<String>, timeout: Duration) -> AdapterResult<Value> {
+        let out = self.invoke_raw(args, timeout).await?;
+        crate::buzz::parse_strict_json_slice(&out.stdout)
+            .map_err(|err| AdapterError::malformed(format!("invalid JSON from paseo: {err}")))
+    }
+
+    async fn invoke_raw(
+        &self,
+        mut args: Vec<String>,
+        timeout: Duration,
+    ) -> AdapterResult<crate::command::CommandOutput> {
         args.push("--json".into());
         match &self.config.host {
             Some(host) => {
@@ -2598,9 +3109,7 @@ impl PaseoCliClient {
             .with_timeout(timeout)
             .without_env("PASEO_AGENT_ID")
             .without_env("PASEO_WORKSPACE_ID");
-        let out = run_checked(self.runner.as_ref(), spec).await?;
-        serde_json::from_slice(&out.stdout)
-            .map_err(|err| AdapterError::malformed(format!("invalid JSON from paseo: {err}")))
+        run_checked(self.runner.as_ref(), spec).await
     }
 
     async fn list_workspaces(&self) -> AdapterResult<Vec<WorkspaceEntry>> {
@@ -3137,7 +3646,7 @@ impl Paseo for PaseoCliClient {
         query: &ObserveReviewQuery,
     ) -> AdapterResult<Option<ObservedSession>> {
         let role = query.base_query.role.as_str();
-        if !matches!(role, "review" | "second-review") {
+        if !matches!(role, "review" | "second-review" | "tie-breaker") {
             return Err(AdapterError::refused(None, "Invalid reviewer role"));
         }
         let mut wanted = BTreeMap::new();
@@ -3196,17 +3705,25 @@ impl Paseo for PaseoCliClient {
                     "The review timeline belongs to a different agent".into(),
                 )));
             }
-            match recover_verdict_with_checks(
-                &logs.items,
-                &query.prompt,
-                &query.browser_criteria,
-                &query.review_checks,
-            ) {
+            let local_recovery = if role == "tie-breaker" {
+                recover_tie_breaker_verdict(&logs.items, &query.prompt, &query.dispute_ids)
+            } else {
+                recover_verdict_with_checks_and_disputes(
+                    &logs.items,
+                    &query.prompt,
+                    &query.browser_criteria,
+                    &query.review_checks,
+                    &query.dispute_ids,
+                )
+            };
+            match local_recovery {
                 Ok(verdict) => recovered = Some(verdict),
-                Err(_) if self.config.remote_mode => match remote_review_result(&logs.items) {
-                    Ok(verdict) => recovered = Some(verdict),
-                    Err(err) => return Ok(Some(ObservedSession::Conflict(err.to_string()))),
-                },
+                Err(_) if self.config.remote_mode => {
+                    match remote_review_result_for_role(&logs.items, role) {
+                        Ok(verdict) => recovered = Some(verdict),
+                        Err(err) => return Ok(Some(ObservedSession::Conflict(err.to_string()))),
+                    }
+                }
                 Err(_) => {
                     return Ok(Some(ObservedSession::Conflict(
                         "The finished reviewer has no attributable structured verdict".into(),
@@ -3225,7 +3742,7 @@ impl Paseo for PaseoCliClient {
 
     async fn agent_logs(&self, agent_id: Uuid, tail: usize) -> AdapterResult<AgentLogs> {
         let raw = self
-            .invoke(
+            .invoke_strict(
                 vec![
                     "agent".into(),
                     "logs".into(),
@@ -3481,7 +3998,7 @@ impl Paseo for PaseoCliClient {
 
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
         let review_label = match req.role.as_str() {
-            "review" | "second-review" => "structured",
+            "review" | "second-review" | "tie-breaker" => "structured",
             "review-eval" => "eval",
             r if r.starts_with("review_specialist:") => "structured",
             _ => {
@@ -3579,11 +4096,17 @@ impl Paseo for PaseoCliClient {
             .map(|secs| Duration::from_secs(secs.saturating_add(60)))
             .unwrap_or_else(|| Duration::from_secs(16 * 60))
             .max(Duration::from_secs(16 * 60));
-        let raw = self.invoke(args, cmd_timeout).await.map_err(|err| {
-            if self.config.remote_mode {
-                AdapterError::unavailable(format!("{REVIEW_INTERRUPTED}Paseo did not confirm completion. Check the review session before resuming."))
-            } else {
+        let raw = self.invoke_strict(args, cmd_timeout).await.map_err(|err| {
+            if !self.config.remote_mode {
                 err
+            } else if let AdapterError::Malformed { message } = err {
+                if message.starts_with(REVIEW_INTERRUPTED) {
+                    AdapterError::malformed(message)
+                } else {
+                    AdapterError::malformed(format!("{REVIEW_INTERRUPTED}{message}"))
+                }
+            } else {
+                AdapterError::unavailable(format!("{REVIEW_INTERRUPTED}Paseo did not confirm completion. Check the review session before resuming."))
             }
         })?;
         if self.config.remote_mode
@@ -3593,23 +4116,13 @@ impl Paseo for PaseoCliClient {
         {
             return Err(AdapterError::unavailable(format!("{REVIEW_INTERRUPTED}Paseo did not confirm completion. Check the review session before resuming.")));
         }
-        if !self.config.remote_mode
-            || (raw.get("agentId").is_none() && raw.get("verdict").is_some())
-        {
+        let is_direct_verdict = raw.get("agentId").is_none()
+            && crate::buzz::ExtractedRemoteReview::parse_for_role(raw.clone(), &req.role).is_some();
+        if !self.config.remote_mode || is_direct_verdict {
             return Ok(raw);
         }
-        for text in ["output", "text", "result"]
-            .iter()
-            .filter_map(|key| raw[*key].as_str())
-        {
-            if let Some(err) = review_system_error(text) {
-                return Err(err);
-            }
-            if let Some(verdict) =
-                crate::buzz::extract_fenced_json(text, crate::buzz::REVIEW_RESULT_FENCE)
-            {
-                return Ok(verdict);
-            }
+        if let Some(verdict) = extract_remote_review_from_envelope(&raw, &req.role)? {
+            return Ok(verdict);
         }
         // The CLI envelope is transport metadata, never a review verdict.
         let agent_id = raw["agentId"]
@@ -3620,15 +4133,23 @@ impl Paseo for PaseoCliClient {
                     "{REVIEW_INTERRUPTED}missing verdict and reviewer identity."
                 ))
             })?;
-        let logs = self.agent_logs(agent_id, 50).await.map_err(|_| AdapterError::unavailable(
-            format!("{REVIEW_INTERRUPTED}could not read the reviewer timeline. Check the session before resuming.")
-        ))?;
+        let logs = self.agent_logs(agent_id, 50).await.map_err(|err| {
+            if let AdapterError::Malformed { message } = err {
+                if message.starts_with(REVIEW_INTERRUPTED) {
+                    AdapterError::malformed(message)
+                } else {
+                    AdapterError::malformed(format!("{REVIEW_INTERRUPTED}{message}"))
+                }
+            } else {
+                AdapterError::unavailable(format!("{REVIEW_INTERRUPTED}could not read the reviewer timeline. Check the session before resuming."))
+            }
+        })?;
         if logs.agent_id.as_deref() != Some(agent_id.to_string().as_str()) {
             return Err(AdapterError::malformed(format!(
                 "{REVIEW_INTERRUPTED}review timeline identity mismatch."
             )));
         }
-        remote_review_result(&logs.items)
+        remote_review_result_for_role(&logs.items, &req.role)
     }
 
     async fn launch_builder_watcher(
@@ -4665,5 +5186,744 @@ mod remote_paseo_tests {
         assert!(recover_verdict(&items, base_prompt, &[]).is_err());
         let recovered = recover_verdict_with_checks(&items, base_prompt, &[], &expected).unwrap();
         assert_eq!(recovered["verdict"], "pass");
+    }
+
+    #[test]
+    fn coder_review_responses_parses_sender_bound_block_and_rejects_duplicates() {
+        let id = Uuid::new_v4();
+        let logs = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![json!({
+                "type": "assistant_message",
+                "text": "Done.\n```order-up-review-responses\n[\
+                    {\"finding_id\":\"F1\",\"disposition\":\"disputed\",\"reason\":\"false_positive\",\"evidence\":\"src/lib.rs:12\",\"rationale\":\"Already validated.\"},\
+                    {\"finding_id\":\"F2\",\"disposition\":\"fixed\",\"note\":\"Added check\"}\
+                ]\n```\n```order-up-result\n{}\n```"
+            })],
+        };
+        let parsed = coder_review_responses(&logs, id);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].as_disputed().is_some());
+        assert!(parsed[1].as_disputed().is_none());
+
+        // Wrong agent ID is rejected.
+        assert!(coder_review_responses(&logs, Uuid::new_v4()).is_empty());
+
+        // Duplicate fence is rejected fail-closed.
+        let dup_logs = AgentLogs {
+            agent_id: Some(id.to_string()),
+            items: vec![json!({
+                "type": "assistant_message",
+                "text": "```order-up-review-responses\n[]\n```\n```order-up-review-responses\n[]\n```"
+            })],
+        };
+        assert!(coder_review_responses(&dup_logs, id).is_empty());
+    }
+
+    #[test]
+    fn dispute_resolutions_and_tie_breaker_schema_and_evaluation() {
+        let dispute_ids = vec!["F1".to_owned(), "F3".to_owned()];
+        let schema = verdict_schema_for_review_with_disputes(&[], &[], &dispute_ids, false);
+        let req = schema["required"].as_array().unwrap();
+        assert!(req.iter().any(|v| v == "dispute_resolutions"));
+
+        let accepted_raw = json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+            "within_task_scope": true,
+            "dispute_resolutions": [
+                {"finding_id": "F1", "decision": "accept", "rationale": "Verified in parser."},
+                {"finding_id": "F3", "decision": "accept", "rationale": "Out of scope for this issue."}
+            ]
+        });
+        let (parsed, dec) = evaluate_verdict_for_review_with_disputes(
+            &accepted_raw,
+            &[],
+            Some(&[]),
+            Some(&dispute_ids),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dec, "pass");
+        assert_eq!(parsed.dispute_resolutions.as_ref().unwrap().len(), 2);
+
+        // Upheld dispute with verdict "pass" must upgrade fail-closed to "changes".
+        let upheld_pass_raw = json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+            "within_task_scope": true,
+            "dispute_resolutions": [
+                {"finding_id": "F1", "decision": "uphold", "rationale": "Still panics on empty input."},
+                {"finding_id": "F3", "decision": "accept", "rationale": "Verified."}
+            ]
+        });
+        let (_, dec_upheld) = evaluate_verdict_for_review_with_disputes(
+            &upheld_pass_raw,
+            &[],
+            Some(&[]),
+            Some(&dispute_ids),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dec_upheld, "changes");
+
+        // Missing or unexpected dispute_resolutions are rejected.
+        assert!(evaluate_verdict_for_review_with_disputes(
+            &accepted_raw,
+            &[],
+            Some(&[]),
+            Some(&[]),
+            false
+        )
+        .is_err());
+        let missing = json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {"weakened": false, "hardcoded_or_special_cased": false, "notes": ""},
+            "within_task_scope": true,
+            "dispute_resolutions": [
+                {"finding_id": "F1", "decision": "accept", "rationale": "Only one."}
+            ]
+        });
+        assert!(evaluate_verdict_for_review_with_disputes(
+            &missing,
+            &[],
+            Some(&[]),
+            Some(&dispute_ids),
+            false
+        )
+        .is_err());
+
+        // Recovery matches embedded schema with disputes.
+        let base_prompt = "Review with disputes.";
+        let embedded = format!(
+            "{base_prompt}\n\nYou must respond with JSON only that matches this JSON Schema:\n{}",
+            serde_json::to_string_pretty(&ordered_review_schema(&schema)).unwrap()
+        );
+        let items = vec![
+            json!({"type": "user_message", "text": embedded}),
+            json!({"type": "assistant_message", "text": serde_json::to_string(&accepted_raw).unwrap()}),
+        ];
+        assert!(recover_verdict_with_checks(&items, base_prompt, &[], &[]).is_err());
+        let recovered =
+            recover_verdict_with_checks_and_disputes(&items, base_prompt, &[], &[], &dispute_ids)
+                .unwrap();
+        assert_eq!(recovered["verdict"], "pass");
+
+        // Tie-breaker schema & evaluation.
+        let tb_ids = vec!["F1".to_owned()];
+        let tb_schema = tie_breaker_schema(&tb_ids);
+        assert_eq!(tb_schema["required"], json!(["resolutions", "summary"]));
+        let tb_raw = json!({
+            "resolutions": [
+                {"finding_id": "F1", "decision": "accept_coder", "rationale": "Checked parser invariant."}
+            ],
+            "summary": "Sided with coder on F1."
+        });
+        let tb = evaluate_tie_breaker_verdict(&tb_raw, &tb_ids).unwrap();
+        assert_eq!(tb.verdict().resolutions().len(), 1);
+        assert!(tb.verdict().resolutions()[0].is_accept_coder());
+        assert!(
+            evaluate_tie_breaker_verdict(&tb_raw, &["F1".to_owned(), "F2".to_owned()]).is_err()
+        );
+        // Positional JSON arrays must be rejected even though Serde's derived struct
+        // deserializer would accept sequence representations.
+        let positional_array = json!([
+            [{
+                "finding_id": "F1",
+                "decision": "accept_coder",
+                "rationale": "Checked invariant."
+            }],
+            "Overturned F1."
+        ]);
+        assert!(
+            evaluate_tie_breaker_verdict(&positional_array, &tb_ids).is_err(),
+            "positional array tie-breaker payload must be rejected"
+        );
+
+        // Remote timeline extraction for `tie-breaker` extracts tie-breaker JSON and
+        // rejects standard review verdict objects.
+        let tb_items = vec![
+            json!({
+                "type": "assistant_message",
+                "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"\"},\"within_task_scope\":true}\n```"
+            }),
+            json!({
+                "type": "assistant_message",
+                "text": "Adjudicated.\n```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"Invariant verified.\"}],\"summary\":\"Overturned F1.\"}\n```"
+            }),
+        ];
+        let remote_tb = parse_remote_review_from_logs_for_role(&tb_items, "tie-breaker")
+            .expect("remote tie-breaker verdict");
+        let validated_remote = evaluate_tie_breaker_verdict(&remote_tb, &tb_ids)
+            .expect("remote tie-breaker passes strict validation");
+        assert!(validated_remote.verdict().resolutions()[0].is_accept_coder());
+        assert!(parse_remote_review_from_logs_for_role(&tb_items[..1], "tie-breaker").is_none());
+
+        // Malformed latest tie-breaker correction fails closed instead of falling back
+        // to an earlier valid `accept_coder` response.
+        let stale_then_malformed = vec![
+            tb_items[1].clone(),
+            json!({
+                "type": "assistant_message",
+                "text": "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"Found crash\"}]}\n```"
+            }),
+        ];
+        assert!(
+            parse_remote_review_from_logs_for_role(&stale_then_malformed, "tie-breaker").is_none(),
+            "remote tie-breaker extraction must fail closed on malformed latest reply"
+        );
+
+        // Same-message multiple fences in a Paseo assistant_message must fail closed.
+        let same_msg_items = vec![json!({
+            "type": "assistant_message",
+            "text": "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"Accept\"}\n```\nCorrection:\n```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"Bug\"}]}\n```"
+        })];
+        assert!(
+            parse_remote_review_from_logs_for_role(&same_msg_items, "tie-breaker").is_none(),
+            "same-message malformed later fence must fail closed in remote Paseo logs"
+        );
+
+        // Remote CLI envelope with a malformed tie-breaker fence in `output` must return
+        // `Err(Malformed)` immediately rather than falling through to an older ruling in `text`.
+        let envelope_malformed_output = json!({
+            "agentId": Uuid::new_v4().to_string(),
+            "output": "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"Missing summary\"}]}\n```",
+            "text": "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"Stale\"}],\"summary\":\"Stale\"}\n```"
+        });
+        assert!(
+            extract_remote_review_from_envelope(&envelope_malformed_output, "tie-breaker").is_err(),
+            "malformed tie-breaker fence in `output` must fail immediately instead of falling through"
+        );
+
+        // Truncated bare JSON in `output` must also fail immediately as Malformed.
+        let envelope_truncated_bare = json!({
+            "agentId": Uuid::new_v4().to_string(),
+            "output": r#"{"resolutions":[{"finding_id":"F1","decision":"uphold_reviewer""#,
+            "text": "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"Stale\"}],\"summary\":\"Stale\"}\n```"
+        });
+        assert!(
+            extract_remote_review_from_envelope(&envelope_truncated_bare, "tie-breaker").is_err(),
+            "truncated bare JSON in `output` must fail immediately instead of falling through"
+        );
+
+        // Ordinary reviewer: an authoritative fenced object in `output` with missing/invalid
+        // `verdict` must be returned for validation (NOT skipped to accept a stale `pass` in `text`).
+        let envelope_regular_malformed = json!({
+            "agentId": Uuid::new_v4().to_string(),
+            "output": "```order-up-review\n{\"findings\":[]}\n```",
+            "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"stale\"},\"within_task_scope\":true}\n```"
+        });
+        let regular_extracted =
+            extract_remote_review_from_envelope(&envelope_regular_malformed, "review")
+                .expect("returns decoded object for downstream validation")
+                .expect("must not treat authoritative output fence as missing");
+        assert!(
+            regular_extracted.get("verdict").is_none(),
+            "must return authoritative `output` object rather than falling through to stale `text`: {regular_extracted}"
+        );
+        assert!(evaluate_verdict(&regular_extracted, &[]).is_err());
+
+        // Ordinary reviewer: truncated/broken JSON in `output` fails closed immediately.
+        let envelope_regular_broken = json!({
+            "agentId": Uuid::new_v4().to_string(),
+            "output": "```order-up-review\n{broken\n```",
+            "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"stale\"},\"within_task_scope\":true}\n```"
+        });
+        assert!(extract_remote_review_from_envelope(&envelope_regular_broken, "review").is_err());
+
+        // JSON-valued `output` object missing `verdict` must be preserved (NOT skipped to
+        // accept a stale passing verdict in `text`), and array-valued `output` must fail.
+        let envelope_object_output = json!({
+            "agentId": Uuid::new_v4().to_string(),
+            "output": {"findings": []},
+            "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"stale\"},\"within_task_scope\":true}\n```"
+        });
+        let obj_extracted = extract_remote_review_from_envelope(&envelope_object_output, "review")
+            .expect("returns structured object for validation")
+            .expect("must not skip structured object output");
+        assert!(obj_extracted.get("verdict").is_none());
+        assert!(evaluate_verdict(&obj_extracted, &[]).is_err());
+        assert!(
+            extract_remote_review_from_envelope(&envelope_object_output, "tie-breaker").is_err()
+        );
+
+        let envelope_array_output = json!({
+            "agentId": Uuid::new_v4().to_string(),
+            "output": ["pass", [], {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"}, true],
+            "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"stale\"},\"within_task_scope\":true}\n```"
+        });
+        assert!(extract_remote_review_from_envelope(&envelope_array_output, "review").is_err());
+
+        // Positional JSON array for ordinary ReviewVerdict must be rejected by evaluate_verdict.
+        let positional_review = json!([
+            "pass",
+            [],
+            {"weakened": false, "hardcoded_or_special_cased": false, "notes": "ok"},
+            true
+        ]);
+        assert!(
+            evaluate_verdict(&positional_review, &[]).is_err(),
+            "positional array ReviewVerdict must be rejected"
+        );
+
+        // Ordinary remote Paseo timeline extraction fails closed on a newer malformed
+        // fence or JSON array after an earlier valid `pass`.
+        let std_timeline_stale_pass = vec![
+            tb_items[0].clone(),
+            json!({
+                "type": "assistant_message",
+                "text": "```order-up-review\n{\"verdict\":\"changes\""
+            }),
+        ];
+        assert!(
+            parse_remote_review_from_logs(&std_timeline_stale_pass).is_none(),
+            "ordinary remote Paseo timeline must fail closed on newer truncated fence"
+        );
+        let std_timeline_array = vec![
+            tb_items[0].clone(),
+            json!({
+                "type": "assistant_message",
+                "text": "```order-up-review\n[\"pass\",[],{},true]\n```"
+            }),
+        ];
+        assert!(
+            parse_remote_review_from_logs(&std_timeline_array).is_none(),
+            "ordinary remote Paseo timeline must fail closed on newer JSON array"
+        );
+
+        // Mixed fenced pass + trailing malformed bare JSON in same remote Paseo message
+        // fails closed for both ordinary review and tie-breaker roles.
+        let mixed_remote_std = vec![json!({
+            "type": "assistant_message",
+            "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"ok\"},\"within_task_scope\":true}\n```\n{\"verdict\":\"changes\""
+        })];
+        assert!(parse_remote_review_from_logs(&mixed_remote_std).is_none());
+        let mixed_remote_tb = vec![json!({
+            "type": "assistant_message",
+            "text": "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"Accept\"}\n```\n{\"resolutions\":[{\"finding_id\":\"F1\""
+        })];
+        assert!(parse_remote_review_from_logs_for_role(&mixed_remote_tb, "tie-breaker").is_none());
+
+        // Separate newer message with prose prefix + valid/truncated bare JSON supersedes
+        // earlier fenced pass or accept_coder across remote Paseo logs.
+        let sep_remote_std_truncated = vec![
+            tb_items[0].clone(),
+            json!({"type": "assistant_message", "text": "Correction:\n{\"verdict\":\"changes\""}),
+        ];
+        assert!(parse_remote_review_from_logs(&sep_remote_std_truncated).is_none());
+        let sep_remote_std_valid = vec![
+            tb_items[0].clone(),
+            json!({"type": "assistant_message", "text": "Correction:\n{\"verdict\":\"changes\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"updated\"},\"within_task_scope\":true}"}),
+        ];
+        assert_eq!(
+            parse_remote_review_from_logs(&sep_remote_std_valid).unwrap()["verdict"],
+            "changes"
+        );
+        let sep_remote_tb_truncated = vec![
+            tb_items[1].clone(),
+            json!({"type": "assistant_message", "text": "Correction:\n{\"resolutions\":[{\"finding_id\":\"F1\""}),
+        ];
+        assert!(
+            parse_remote_review_from_logs_for_role(&sep_remote_tb_truncated, "tie-breaker")
+                .is_none()
+        );
+
+        // Missing or non-string `text` on a newer `assistant_message` (e.g. object-valued
+        // correction, null, or omitted field) must fail closed for BOTH roles instead of
+        // accepting an older fenced pass or accept_coder ruling.
+        for bad_assistant in [
+            json!({"type": "assistant_message"}),
+            json!({"type": "assistant_message", "text": null}),
+            json!({"type": "assistant_message", "text": {"verdict": "changes"}}),
+            json!({"type": "assistant_message", "text": ["changes"]}),
+        ] {
+            let std_items = vec![tb_items[0].clone(), bad_assistant.clone()];
+            assert!(
+                parse_remote_review_from_logs(&std_items).is_none(),
+                "malformed newer assistant_message must fail closed for review: {bad_assistant}"
+            );
+            let tb_bad_items = vec![tb_items[1].clone(), bad_assistant.clone()];
+            assert!(
+                parse_remote_review_from_logs_for_role(&tb_bad_items, "tie-breaker").is_none(),
+                "malformed newer assistant_message must fail closed for tie-breaker: {bad_assistant}"
+            );
+        }
+
+        // Same-line inline structured corrections (valid AND malformed) across remote Paseo logs.
+        let inline_remote_std_valid = vec![
+            tb_items[0].clone(),
+            json!({"type": "assistant_message", "text": "Correction: {\"verdict\":\"changes\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"inline\"},\"within_task_scope\":true}"}),
+        ];
+        assert_eq!(
+            parse_remote_review_from_logs(&inline_remote_std_valid).unwrap()["verdict"],
+            "changes"
+        );
+        let inline_remote_std_malformed = vec![
+            tb_items[0].clone(),
+            json!({"type": "assistant_message", "text": "Correction: {\"verdict\":\"changes\""}),
+        ];
+        assert!(parse_remote_review_from_logs(&inline_remote_std_malformed).is_none());
+        let inline_remote_tb_malformed = vec![
+            tb_items[1].clone(),
+            json!({"type": "assistant_message", "text": "Correction: {\"resolutions\":[{\"finding_id\":\"F1\""}),
+        ];
+        assert!(
+            parse_remote_review_from_logs_for_role(&inline_remote_tb_malformed, "tie-breaker")
+                .is_none()
+        );
+        // Backtick inline-code corrections (valid AND truncated) across remote Paseo logs.
+        let bt_remote_std_valid = vec![
+            tb_items[0].clone(),
+            json!({"type": "assistant_message", "text": "Correction: `{\"verdict\":\"changes\",\"findings\":[],\"test_integrity\":{\"weakened\":false,\"hardcoded_or_special_cased\":false,\"notes\":\"bt\"},\"within_task_scope\":true}`"}),
+        ];
+        assert_eq!(
+            parse_remote_review_from_logs(&bt_remote_std_valid).unwrap()["verdict"],
+            "changes"
+        );
+        let bt_remote_std_truncated = vec![
+            tb_items[0].clone(),
+            json!({"type": "assistant_message", "text": "Correction: `{\"verdict\":\"changes\"`"}),
+        ];
+        assert!(parse_remote_review_from_logs(&bt_remote_std_truncated).is_none());
+        let bt_remote_tb_truncated = vec![
+            tb_items[1].clone(),
+            json!({"type": "assistant_message", "text": "Correction: `{\"resolutions\":[{\"finding_id\":\"F1\"`"}),
+        ];
+        assert!(
+            parse_remote_review_from_logs_for_role(&bt_remote_tb_truncated, "tie-breaker")
+                .is_none()
+        );
+        for bad_inline in [
+            "Correction: `{`",
+            "Correction: `[`",
+            "Correction: [1]",
+            "Correction: [true",
+            "Correction: [tru",
+            "Correction: [fals",
+            "Correction: [nul",
+            "Correction: `[tru`",
+            "Correction: [null]",
+            "Correction: [-1]",
+        ] {
+            let std_brace = vec![
+                tb_items[0].clone(),
+                json!({"type": "assistant_message", "text": bad_inline}),
+            ];
+            assert!(parse_remote_review_from_logs(&std_brace).is_none());
+            let tb_brace = vec![
+                tb_items[1].clone(),
+                json!({"type": "assistant_message", "text": bad_inline}),
+            ];
+            assert!(parse_remote_review_from_logs_for_role(&tb_brace, "tie-breaker").is_none());
+        }
+
+        // Duplicate object keys (fenced or inline) in remote Paseo logs fail closed.
+        let dup_remote_tb = vec![json!({
+            "type": "assistant_message",
+            "text": "```order-up-review\n{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}\n```"
+        })];
+        assert!(parse_remote_review_from_logs_for_role(&dup_remote_tb, "tie-breaker").is_none());
+
+        // Adjacent inline JSON corrections immediately following a consumed JSON object
+        // (`}[tru`, `}[tru]`, or `}{...}`) supersede or fail closed across remote Paseo logs too.
+        for bad_adj in [
+            "{\"verdict\":\"pass\",\"findings\":[]}[tru",
+            "{\"verdict\":\"pass\",\"findings\":[]}[tru]",
+            "{\"verdict\":\"pass\",\"findings\":[]} Correction: [invalid]",
+            "{\"verdict\":\"pass\",\"findings\":[]}. Correction: [invalid]",
+            "{\"verdict\":\"pass\",\"findings\":[]} Correction:\n[invalid]",
+        ] {
+            let adj_remote_std = vec![json!({
+                "type": "assistant_message",
+                "text": bad_adj
+            })];
+            assert!(parse_remote_review_from_logs(&adj_remote_std).is_none());
+        }
+        let adj_remote_std_obj = vec![json!({
+            "type": "assistant_message",
+            "text": "{\"verdict\":\"pass\",\"findings\":[]}{\"verdict\":\"changes\",\"findings\":[]}"
+        })];
+        assert_eq!(
+            parse_remote_review_from_logs(&adj_remote_std_obj).unwrap()["verdict"],
+            "changes"
+        );
+        for bad_adj in [
+            "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}[tru",
+            "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}[tru]",
+            "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"} Correction: [invalid]",
+            "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"}. Correction: [invalid]",
+            "{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}],\"summary\":\"s\"} Correction:\n[invalid]",
+        ] {
+            let adj_remote_tb = vec![json!({
+                "type": "assistant_message",
+                "text": bad_adj
+            })];
+            assert!(
+                parse_remote_review_from_logs_for_role(&adj_remote_tb, "tie-breaker").is_none()
+            );
+        }
+
+        // Standalone `[tru]`, `Correction: [tru]` in a newer message, and post-fence
+        // `[tru]` / `[invalid]` in the same message must fail closed in remote Paseo logs.
+        for bad_sep in [
+            "[tru]",
+            "Correction: [tru]",
+            "Correction: [fals]",
+            "[nul]",
+            "Correction: [invalid]",
+            "Correction: `[invalid]`",
+            "Correction:\n[invalid]",
+            "Correction:\n`[invalid]`",
+            "**Correction:**\n`[invalid]`",
+            "**Correction**: `[invalid]`",
+            "1. **Correction:**\n`[invalid]`",
+            "2) *Correction:* [invalid]",
+            "> 1. **Correction:**\n> `[invalid]`",
+            "> **Correction:**\n>\n> `[invalid]`",
+            "> _Correction:_ [invalid]",
+            "Update: [invalid]",
+            ">{\"verdict\":\"changes\"",
+            ">{\"resolutions\":[{\"finding_id\":\"F1\"",
+            "1. {\"verdict\":\"changes\"",
+            ">[tru]",
+            "Correction: null",
+            "Correction: false",
+            "Correction: true",
+            "Correction: 0",
+            "Correction: \"changes\"",
+            "Correction: `null`",
+            "**Correction:**\n`false`",
+            "1. **Correction:**\n> `null`",
+            "Correction: nul",
+            "Correction: fals",
+            "Correction: f",
+            "Correction: n",
+            "Correction: t",
+            "Correction: -",
+            "Correction: 1.",
+            "Correction: 1e",
+            "Correction: 1e+",
+            "Correction: \"",
+            "Correction:\n-",
+            "Correction:\n1.",
+            "> Correction:\n>\n> -",
+            "> Correction:\n> 1.",
+            "Correction: `0` — withdrawing my previous verdict",
+            "Correction: 0 — withdrawing my previous verdict",
+            "Correction: 0—withdrawn",
+            "Correction: 0_withdrawn",
+            "Correction: 0*withdrawn",
+            "Correction: 0. Withdrawn",
+            "Correction: 42! Retracting my verdict",
+            "Correction: 42: retracting the previous verdict",
+            "Correction: -1, retracting earlier ruling",
+            "Correction: false—withdrawn",
+            "Correction: null: retracting",
+            "Correction: true. Withdrawn",
+            "**Correction:** `42` (retracting earlier pass)",
+            "\"changes\"",
+            "null",
+            "false",
+            "true",
+            "0",
+            "42",
+            "-1.5",
+            "1e400",
+            "-1e400",
+            "`\"changes\"`",
+            "`null`",
+            "`1e400`",
+            "> \"changes\"",
+            "> null",
+            "> null\n>",
+            "> \"changes\"\n>",
+            "> `1e400`\n>",
+            ">\n> false",
+        ] {
+            let sep_std = vec![
+                json!({
+                    "type": "assistant_message",
+                    "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[]}\n```"
+                }),
+                json!({"type": "assistant_message", "text": bad_sep}),
+            ];
+            assert!(parse_remote_review_from_logs(&sep_std).is_none());
+            let sep_tb = vec![
+                tb_items[1].clone(),
+                json!({"type": "assistant_message", "text": bad_sep}),
+            ];
+            assert!(parse_remote_review_from_logs_for_role(&sep_tb, "tie-breaker").is_none());
+        }
+        for valid_std_corr in [
+            ">{\"verdict\":\"changes\",\"findings\":[]}",
+            "1. {\"verdict\":\"changes\",\"findings\":[]}",
+            "- {\"verdict\":\"changes\",\"findings\":[]}",
+        ] {
+            let sep_std = vec![
+                json!({
+                    "type": "assistant_message",
+                    "text": "```order-up-review\n{\"verdict\":\"pass\",\"findings\":[]}\n```"
+                }),
+                json!({"type": "assistant_message", "text": valid_std_corr}),
+            ];
+            let parsed = parse_remote_review_from_logs(&sep_std)
+                .unwrap_or_else(|| panic!("expected `{valid_std_corr}` to supersede earlier pass"));
+            assert_eq!(parsed["verdict"], "changes");
+        }
+        for valid_tb_corr in [
+            ">{\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"confirmed\"}],\"summary\":\"upheld\"}",
+            "1. {\"resolutions\":[{\"finding_id\":\"F1\",\"decision\":\"uphold_reviewer\",\"rationale\":\"confirmed\"}],\"summary\":\"upheld\"}",
+        ] {
+            let sep_tb = vec![
+                tb_items[1].clone(),
+                json!({"type": "assistant_message", "text": valid_tb_corr}),
+            ];
+            let parsed = parse_remote_review_from_logs_for_role(&sep_tb, "tie-breaker")
+                .unwrap_or_else(|| {
+                    panic!("expected `{valid_tb_corr}` to supersede earlier accept_coder")
+                });
+            assert_eq!(parsed["resolutions"][0]["decision"], "uphold_reviewer");
+        }
+        for bad_post_fence in [
+            "[tru]",
+            "[invalid]",
+            "Correction: [tru]",
+            "Correction: [invalid]",
+            "Correction: `[invalid]`",
+            "Correction:\n[invalid]",
+            "Correction: null",
+            "Correction: false",
+            "\"changes\"",
+            "null",
+            "false",
+            "0",
+            "1e400",
+            "`\"changes\"`",
+            "`null`",
+            "> null\n>",
+            "> \"changes\"\n>",
+            "> `1e400`\n>",
+        ] {
+            let pf_std = vec![json!({
+                "type": "assistant_message",
+                "text": format!(
+                    "```order-up-review\n{{\"verdict\":\"pass\",\"findings\":[]}}\n```\n{bad_post_fence}"
+                )
+            })];
+            assert!(parse_remote_review_from_logs(&pf_std).is_none());
+            let pf_tb = vec![json!({
+                "type": "assistant_message",
+                "text": format!(
+                    "```order-up-review\n{{\"resolutions\":[{{\"finding_id\":\"F1\",\"decision\":\"accept_coder\",\"rationale\":\"ok\"}}],\"summary\":\"s\"}}\n```\n{bad_post_fence}"
+                )
+            })];
+            assert!(parse_remote_review_from_logs_for_role(&pf_tb, "tie-breaker").is_none());
+        }
+
+        // Stopping at prompt boundaries: an earlier valid verdict followed by a new
+        // `user_message` or prompt-injecting `tool_call` (`agent_message`, `heartbeat`,
+        // `change_request_update`) with no structured answer (or prose-only reply) must
+        // never authorize the turn. An ordinary `tool_call` preserves the current turn.
+        for boundary in [
+            json!({"type": "user_message", "text": "Re-check after new commit."}),
+            json!({"type": "tool_call", "name": "agent_message", "agentMessage": {"event": "message", "text": "Follow-up prompt"}}),
+            json!({"type": "tool_call", "name": "heartbeat"}),
+            json!({"type": "tool_call", "name": "change_request_update"}),
+        ] {
+            for follow_up in [
+                vec![boundary.clone()],
+                vec![
+                    boundary.clone(),
+                    json!({"type": "assistant_message", "text": "Still checking."}),
+                ],
+            ] {
+                let mut std_unanswered = vec![tb_items[0].clone()];
+                std_unanswered.extend(follow_up.clone());
+                assert!(
+                    parse_remote_review_from_logs(&std_unanswered).is_none(),
+                    "must not scan backward past {boundary} for review"
+                );
+                let mut tb_unanswered = vec![tb_items[1].clone()];
+                tb_unanswered.extend(follow_up);
+                assert!(
+                    parse_remote_review_from_logs_for_role(&tb_unanswered, "tie-breaker").is_none(),
+                    "must not scan backward past {boundary} for tie-breaker"
+                );
+            }
+        }
+        // Ordinary non-prompt tool call after a valid verdict preserves the current turn.
+        let ordinary_tc = json!({"type": "tool_call", "name": "read_file"});
+        let std_with_tc = vec![tb_items[0].clone(), ordinary_tc.clone()];
+        assert_eq!(
+            parse_remote_review_from_logs(&std_with_tc).unwrap()["verdict"],
+            "pass"
+        );
+        let tb_with_tc = vec![tb_items[1].clone(), ordinary_tc];
+        assert_eq!(
+            parse_remote_review_from_logs_for_role(&tb_with_tc, "tie-breaker").unwrap()["summary"],
+            "Overturned F1."
+        );
+    }
+
+    #[test]
+    fn recover_tie_breaker_verdict_enforces_prompt_schema_retry_and_json_boundaries() {
+        let prompt = "Adjudicate disputed finding F1.";
+        let dispute_ids = vec!["F1".to_owned()];
+        let schema_pretty =
+            serde_json::to_string_pretty(&tie_breaker_schema(&dispute_ids)).unwrap();
+        let full_prompt = format!(
+            "{prompt}\n\nYou must respond with JSON only that matches this JSON Schema:\n{schema_pretty}"
+        );
+        let valid_reply = r#"{"resolutions":[{"finding_id":"F1","decision":"accept_coder","rationale":"Verified invariant."}],"summary":"Overturned F1."}"#;
+
+        // Matching prompt and dispute IDs succeed (bare JSON and fenced JSON).
+        let bare_items = vec![
+            json!({"type": "user_message", "text": full_prompt}),
+            json!({"type": "assistant_message", "text": valid_reply}),
+        ];
+        let recovered =
+            recover_tie_breaker_verdict(&bare_items, prompt, &dispute_ids).expect("bare recovery");
+        assert!(evaluate_tie_breaker_verdict(&recovered, &dispute_ids).is_ok());
+
+        let fenced_items = vec![
+            json!({"type": "user_message", "text": full_prompt}),
+            json!({"type": "assistant_message", "text": format!("```json\n{valid_reply}\n```")}),
+        ];
+        let recovered_fenced = recover_tie_breaker_verdict(&fenced_items, prompt, &dispute_ids)
+            .expect("fenced recovery");
+        assert!(evaluate_tie_breaker_verdict(&recovered_fenced, &dispute_ids).is_ok());
+
+        // Valid schema-validation retry suffix is accepted.
+        let retry_prompt = format!(
+            "{full_prompt}\n\nPrevious response was invalid with validation errors:\nmissing summary\n\nRespond again with JSON only that matches the schema."
+        );
+        let retry_items = vec![
+            json!({"type": "user_message", "text": retry_prompt}),
+            json!({"type": "assistant_message", "text": valid_reply}),
+        ];
+        assert!(recover_tie_breaker_verdict(&retry_items, prompt, &dispute_ids).is_ok());
+
+        // Mismatched prompt, mismatched dispute IDs, empty dispute IDs, unexpected suffix,
+        // and malformed final JSON are all rejected.
+        assert!(
+            recover_tie_breaker_verdict(&bare_items, "Different prompt.", &dispute_ids).is_err()
+        );
+        assert!(recover_tie_breaker_verdict(&bare_items, prompt, &["F2".to_owned()]).is_err());
+        assert!(recover_tie_breaker_verdict(&bare_items, prompt, &[]).is_err());
+
+        let bad_suffix_items = vec![
+            json!({"type": "user_message", "text": format!("{full_prompt}\n\nextra tampered text")}),
+            json!({"type": "assistant_message", "text": valid_reply}),
+        ];
+        assert!(recover_tie_breaker_verdict(&bad_suffix_items, prompt, &dispute_ids).is_err());
+
+        let malformed_json_items = vec![
+            json!({"type": "user_message", "text": full_prompt}),
+            json!({"type": "assistant_message", "text": "{not valid json"}),
+        ];
+        assert!(recover_tie_breaker_verdict(&malformed_json_items, prompt, &dispute_ids).is_err());
     }
 }

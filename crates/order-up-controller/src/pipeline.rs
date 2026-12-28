@@ -27,10 +27,12 @@ use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{self, CreateDraftPrRequest, GitHub, PullRequestState};
 use order_up_adapters::paseo::{
-    coder_assumptions_with_status, coder_friction, evaluate_verdict_for_review,
+    coder_assumptions_with_status, coder_friction, coder_review_responses,
+    evaluate_tie_breaker_verdict, evaluate_verdict_for_review_with_disputes,
     extract_attempt_events, ordered_review_schema, provider_limit_notice, summarize_agent_logs,
-    verdict_schema_for_review, CoderResumeTarget, FindSessionQuery, LaunchCoderRequest,
-    LaunchReviewRequest, ObservedSession, Paseo, ProviderFailure, ReviewFinding, FRICTION_FIELDS,
+    tie_breaker_schema, verdict_schema_for_review_with_disputes, CoderResumeTarget,
+    FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
+    ProviderFailure, ReviewFinding, FRICTION_FIELDS,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -49,6 +51,7 @@ use order_up_core::lessons::{
     SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::model::RunRow;
+use order_up_core::review_disputes::{FindingId, REVIEW_RESPONSE_FIELDS};
 use order_up_core::test_health::{
     extract_failing_tests_from_log, summarize_test_health, TestHealthStatus,
 };
@@ -65,7 +68,7 @@ use order_up_db::{
     UpdateRunFieldsRequest,
 };
 
-use crate::config::{AgentActor, AgentPolicy, ControllerConfig};
+use crate::config::{AgentActor, AgentPolicy, ControllerConfig, RecordedParticipant};
 use crate::integrity::{
     compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_target,
     requires_attention, scan_commit_range_secrets, scan_staged_secrets, RawDiffEntry,
@@ -111,6 +114,25 @@ struct ReviewRevisionContext {
     decisions_honored: Option<bool>,
     #[serde(default)]
     findings: Vec<ReviewFinding>,
+    /// Pre-sanitization SHA-256 identity fingerprints parallel to `findings` so
+    /// exact echo matching never aliases findings whose paths or summaries
+    /// collapse under secret redaction or truncation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    finding_fingerprints: Vec<String>,
+    /// Failed base-branch `[[review_checks]]` IDs whose findings cannot be disputed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    non_disputable_rule_refs: Vec<String>,
+    /// 0-based indices into `findings` previously upheld by an independent tie-breaker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    non_disputable_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer_model: Option<String>,
+    /// All reviewers (primary, second-opinion, specialists) that participated in
+    /// the review that raised `findings`, excluded from tie-breaking these findings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    participating_reviewers: Vec<RecordedParticipant>,
 }
 
 /// Checkout state for a `pr-revise` run prepared from an existing PR head.
@@ -142,6 +164,7 @@ struct FreshReviewPlan {
     owner_decisions: Vec<String>,
     coding: order_up_db::CodingSessionRow,
     author: AgentActor,
+    author_participant: RecordedParticipant,
     policy: Arc<AgentPolicy>,
     reviewer: AgentActor,
     independence: crate::config::ReviewIndependence,
@@ -159,18 +182,38 @@ enum PreparedReviewPlan {
 
 struct ExecutedReview {
     parsed: order_up_adapters::paseo::ReviewVerdict,
+    finding_fingerprints: Vec<String>,
     decision: String,
     review_detail: Value,
     started_stamp: String,
     finished_stamp: String,
     reviewer: AgentActor,
+    participating_reviewers: Vec<RecordedParticipant>,
     owner_decisions: Vec<String>,
     target: Option<TargetProfile>,
+    tie_breaker_non_disputable_indices: Vec<usize>,
+    deadlock_needs_human: Option<String>,
 }
 
 enum FreshReviewOutcome {
     Completed(Box<ExecutedReview>),
     BackgroundWorkspaceError(String),
+    Cancelled,
+}
+
+struct TieBreakerResolvedOutcome {
+    record: Value,
+    non_disputable_indices: Vec<usize>,
+}
+
+struct DeadlockHumanEscalation {
+    record: Value,
+    summary: String,
+}
+
+enum DeadlockResolutionOutcome {
+    Resolved(TieBreakerResolvedOutcome),
+    EscalateToHuman(DeadlockHumanEscalation),
     Cancelled,
 }
 
@@ -397,6 +440,7 @@ async fn run_primary_review_unit(
     repo_buf: PathBuf,
     head_owned: String,
     expected_review_checks: &[String],
+    expected_dispute_ids: &[String],
     has_owner_decisions: bool,
 ) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
     let Some(launch_res) = tracker
@@ -408,6 +452,20 @@ async fn run_primary_review_unit(
     let raw_verdict = match launch_res {
         Ok(v) => v,
         Err(launch_err) => {
+            if matches!(
+                launch_err,
+                order_up_adapters::error::AdapterError::Malformed { .. }
+            ) {
+                if tracker.sibling_cancel.is_cancelled() {
+                    return tracker.mark_cancelled().await;
+                }
+                tracker
+                    .record_terminal(None, "failed", Some("invalid_verdict"))
+                    .await;
+                return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(
+                    Err(launch_err.into()),
+                ));
+            }
             let observe_query = order_up_adapters::paseo::ObserveReviewQuery {
                 base_query: FindSessionQuery {
                     run_id: tracker.run_uuid,
@@ -422,6 +480,7 @@ async fn run_primary_review_unit(
                 prompt: request.prompt.clone(),
                 browser_criteria: Vec::new(),
                 review_checks: expected_review_checks.to_vec(),
+                dispute_ids: expected_dispute_ids.to_vec(),
                 expected_agent_id: None,
             };
             let Some(recovered_res) = tracker
@@ -449,10 +508,11 @@ async fn run_primary_review_unit(
             }
         }
     };
-    match evaluate_verdict_for_review(
+    match evaluate_verdict_for_review_with_disputes(
         &raw_verdict,
         &[],
         Some(expected_review_checks),
+        Some(expected_dispute_ids),
         has_owner_decisions,
     ) {
         Ok((parsed, decision)) => {
@@ -511,6 +571,7 @@ async fn run_second_review_unit(
     actor: AgentActor,
     level: crate::config::ReviewIndependence,
     expected_review_checks: &[String],
+    expected_dispute_ids: &[String],
     has_owner_decisions: bool,
 ) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
     let Some(launch_res) = tracker
@@ -533,10 +594,11 @@ async fn run_second_review_unit(
             )));
         }
     };
-    let (other, outcome) = match evaluate_verdict_for_review(
+    let (other, outcome) = match evaluate_verdict_for_review_with_disputes(
         &raw,
         &[],
         Some(expected_review_checks),
+        Some(expected_dispute_ids),
         has_owner_decisions,
     ) {
         Ok(pair) => pair,
@@ -608,6 +670,7 @@ async fn run_specialist_review_unit(
                 lens: assignment.lens,
                 provider: request.provider,
                 model: request.model,
+                bound_agent_id: None,
                 verdict: "error".to_owned(),
                 summary: String::new(),
                 findings: Vec::new(),
@@ -677,6 +740,7 @@ async fn run_specialist_review_unit(
                 lens: assignment.lens,
                 provider: request.provider,
                 model: request.model,
+                bound_agent_id: None,
                 verdict: parsed_sp.verdict,
                 summary: parsed_sp.summary,
                 findings: parsed_sp.findings,
@@ -694,6 +758,7 @@ async fn run_specialist_review_unit(
                 lens: assignment.lens,
                 provider: request.provider,
                 model: request.model,
+                bound_agent_id: None,
                 verdict: "error".to_owned(),
                 summary: String::new(),
                 findings: Vec::new(),
@@ -1019,36 +1084,67 @@ fn format_review_revision_section(
     prior_patch_applied: bool,
     is_remote: bool,
 ) -> String {
-    let mut lines =
-        vec![format!("\n\nIndependent review findings to address (bounded revision round {}/{MAX_REVIEW_FIX_ROUNDS}):",rev.revision.unwrap_or(1))];
+    let mut lines = vec![format!(
+        "\n\nIndependent review findings to address (bounded revision round {}/{MAX_REVIEW_FIX_ROUNDS}):",
+        rev.revision.unwrap_or(1)
+    )];
     if prior_patch_applied {
         lines.push(
-            "Your previous candidate's changes are already applied in this working tree; fix the findings below and leave all updated changes in the working tree."
+            "Your previous candidate's changes are already applied in this working tree; address every finding below and leave all updated changes in the working tree."
                 .to_owned(),
         );
     } else if is_remote {
         if let Some(ref branch) = rev.published_branch {
             lines.push(format!(
-                "Prior candidate commit `{}` on branch `{branch}` needed changes; update it to resolve every finding below.",
+                "Prior candidate commit `{}` on branch `{branch}` needed changes; address every finding below.",
                 &rev.from_head[..rev.from_head.len().min(12)]
             ));
         } else {
             lines.push(format!(
-                "Prior candidate commit `{}` needed changes; resolve every finding below.",
+                "Prior candidate commit `{}` needed changes; address every finding below.",
                 &rev.from_head[..rev.from_head.len().min(12)]
             ));
         }
     }
     if rev.decisions_honored == Some(false) {
         lines.push(
-            "- [blocker] One or more resolved owner decisions were not reflected in the previous diff; implement every owner decision above."
+            "- [blocker, non-disputable] One or more resolved owner decisions were not reflected in the previous diff; implement every owner decision above."
                 .to_owned(),
         );
     }
-    for f in &rev.findings {
+    let mut has_disputable = false;
+    for (idx, f) in rev.findings.iter().enumerate() {
+        let id_prefix = FindingId::from_zero_based(idx)
+            .map(|id| format!("[{id}] "))
+            .unwrap_or_default();
+        let non_disputable = crate::review_disputes::is_finding_non_disputable(
+            idx,
+            f,
+            &rev.non_disputable_rule_refs,
+            &rev.non_disputable_indices,
+        );
+        if !non_disputable && !id_prefix.is_empty() {
+            has_disputable = true;
+        }
+        let (sev, file, summary) = crate::review_disputes::sanitize_finding_for_prompt(f);
+        let sev_tag = if non_disputable {
+            format!("[{sev}, non-disputable]")
+        } else {
+            format!("[{sev}]")
+        };
         lines.push(format!(
-            "- [{}] {}:{} — {}",
-            f.severity, f.file, f.line, f.summary
+            "- {id_prefix}{sev_tag} {file}:{} — {summary}",
+            f.line
+        ));
+    }
+    if has_disputable {
+        lines.push(format!(
+            "\nFix every genuine defect, unmet requirement, and `[non-disputable]` item. \
+             If a numbered finding (`F1`, `F2`, ...) is a false positive, out of scope, pure nitpick, \
+             already guaranteed by an invariant/test, or would regress intended behavior, you may dispute it \
+             with concrete code or test evidence in a fenced `order-up-review-responses` JSON array before any result block \
+             (if every finding is legitimately disputed and no code edits are needed, leave the candidate unchanged alongside the block). \
+             {REVIEW_RESPONSE_FIELDS}"
         ));
     }
     lines.join("\n")
@@ -3662,7 +3758,16 @@ impl PipelineContext {
         let session_uuid = Uuid::new_v4();
         let deadline_unix = now_unix + order_up_db::harness::CODING_WINDOW_SECONDS as f64;
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
-        let preferences_json = serde_json::to_string(&prefs)?;
+        let preferences_value = serde_json::to_value(&prefs)?;
+        let encode_coding_prefs = move |policy: &AgentPolicy, provider: &str| -> Result<String> {
+            let mut val = preferences_value.clone();
+            if let Some(pk) = policy.bound_agent_id(provider) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("coder_bound_agent_id".to_owned(), json!(pk));
+                }
+            }
+            Ok(serde_json::to_string(&val)?)
+        };
         let bundle_str = bundle_path.to_string_lossy().into_owned();
         let session_str = session_uuid.to_string();
 
@@ -3737,39 +3842,43 @@ impl PipelineContext {
             "feedback": run.feedback_parent.is_some(),
             "stage_hash": policy.hash,
         });
-        let describe_assignment =
-            move |coder: &AgentActor, family: Option<&str>, busy: Option<&[String]>| {
-                let selected = candidates
-                    .iter()
-                    .position(|(provider, _)| provider == &coder.provider);
-                detail["routing"]["selected_index"] = json!(selected);
-                if let Some(scores) = comparison.and_then(|input| {
-                    input.scores(time::OffsetDateTime::now_utc().unix_timestamp())
-                }) {
-                    detail["routing"]["learning"] = scores;
-                }
-                detail["routing"]["reason"] = json!(if pinned {
-                    "pinned"
-                } else if selected == Some(0) {
-                    "priority"
-                } else {
-                    "prefer_idle"
-                });
-                detail["routing"]["candidates"] = Value::Array(
-                    candidates
-                        .into_iter()
-                        .map(|(provider, mut entry)| {
-                            if let Some(busy) = busy {
-                                entry["busy"] = json!(busy.contains(&provider));
-                            }
-                            entry
-                        })
-                        .collect(),
-                );
-                detail["coder"] = json!({ "provider": coder.provider, "model": coder.model });
-                detail["coder_family"] = json!(family);
-                detail
-            };
+        let agent_policy_desc = agent_policy.clone();
+        let describe_assignment = move |coder: &AgentActor,
+                                        family: Option<&str>,
+                                        busy: Option<&[String]>| {
+            let selected = candidates
+                .iter()
+                .position(|(provider, _)| provider == &coder.provider);
+            detail["routing"]["selected_index"] = json!(selected);
+            if let Some(scores) = comparison
+                .and_then(|input| input.scores(time::OffsetDateTime::now_utc().unix_timestamp()))
+            {
+                detail["routing"]["learning"] = scores;
+            }
+            detail["routing"]["reason"] = json!(if pinned {
+                "pinned"
+            } else if selected == Some(0) {
+                "priority"
+            } else {
+                "prefer_idle"
+            });
+            detail["routing"]["candidates"] = Value::Array(
+                candidates
+                    .into_iter()
+                    .map(|(provider, mut entry)| {
+                        if let Some(busy) = busy {
+                            entry["busy"] = json!(busy.contains(&provider));
+                        }
+                        entry
+                    })
+                    .collect(),
+            );
+            let coder_part = RecordedParticipant::from_actor(coder, &agent_policy_desc);
+            detail["coder"] = serde_json::to_value(&coder_part)
+                .unwrap_or_else(|_| json!({ "provider": coder.provider, "model": coder.model }));
+            detail["coder_family"] = json!(family);
+            detail
+        };
 
         let actor = if hosted && prefs.coder.is_none() {
             let agent_policy_c = agent_policy.clone();
@@ -3792,6 +3901,10 @@ impl PipelineContext {
                     );
                     let coder_family =
                         agent_policy_c.model_family_for(&chosen.provider, &chosen.model);
+                    let preferences_json = encode_coding_prefs(&agent_policy_c, &chosen.provider)
+                        .map_err(|err| {
+                        order_up_core::OrderUpError::InvalidData(err.to_string())
+                    })?;
                     let assignment_detail =
                         describe_assignment(&chosen, coder_family.as_deref(), Some(busy));
                     let detail = serde_json::to_string(&assignment_detail)
@@ -3830,6 +3943,7 @@ impl PipelineContext {
             chosen
         } else {
             let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
+            let preferences_json = encode_coding_prefs(&agent_policy, &actor.provider)?;
             let assignment_detail = describe_assignment(&actor, coder_family.as_deref(), None);
             self.db
                 .begin_coding_assignment(
@@ -8348,6 +8462,20 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         };
         let policy = self.config.load_agent_policy();
         let stored_coding_prefs = serde_json::from_str::<Value>(&coding.preferences).ok();
+        // Use the historical Buzz pubkey binding captured with the coding
+        // session (never reconstructed from the review-time policy) so a Buzz
+        // provider rebound after coding cannot mask the actual author's key.
+        let author_bound_agent_id = stored_coding_prefs
+            .as_ref()
+            .and_then(|v| v.get("coder_bound_agent_id"))
+            .and_then(Value::as_str)
+            .and_then(crate::config::normalize_buzz_pubkey);
+        let author_participant = RecordedParticipant {
+            provider: coding.provider.clone(),
+            model: coding.model.clone(),
+            family: coding.coder_family.clone(),
+            bound_agent_id: author_bound_agent_id,
+        };
         let prefs = policy.effective_preferences(stored_coding_prefs.as_ref());
 
         let now = self.db.now();
@@ -8455,6 +8583,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             owner_decisions,
             coding,
             author,
+            author_participant,
             policy,
             reviewer,
             independence,
@@ -8685,17 +8814,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .collect();
         let review_checks_note = format_triggered_review_checks_section(&triggered_review_checks);
 
-        let schema_path = repo.join(".git").join("order-up-review-schema.json");
-        tokio::fs::write(
-            &schema_path,
-            serde_json::to_vec(&ordered_review_schema(&verdict_schema_for_review(
-                &[],
-                &triggered_check_ids,
-                has_owner_decisions,
-            )))?,
-        )
-        .await?;
-
         let mode = plan
             .policy
             .mode_for_role(&plan.reviewer.provider, "review")?;
@@ -8725,22 +8843,71 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .count_failed_verification_rounds(&run.id)
             .await
             .unwrap_or(0);
-        let (coder_log_churn, mut disclosures, mut coder_assumptions_unverified) = match plan
-            .coding
-            .agent_id
-            .as_deref()
-            .and_then(|raw| Uuid::parse_str(raw).ok())
-        {
-            Some(coder_agent_id) => match self.paseo.agent_logs(coder_agent_id, 200).await {
-                Ok(logs) => {
-                    let (disclosures, unverified) =
-                        coder_assumptions_with_status(&logs, coder_agent_id);
-                    (Some(summarize_agent_logs(&logs).1), disclosures, unverified)
-                }
-                Err(_) => (None, Vec::new(), true),
-            },
-            None => (None, Vec::new(), true),
+        let prior_revision: Option<ReviewRevisionContext> = if run.attempt > 1 {
+            let prev_attempt = self.previous_work_attempt(run).await?;
+            self.db
+                .review_revision_detail(&run.id, prev_attempt)
+                .await?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+        } else {
+            None
         };
+        let (coder_log_churn, mut disclosures, mut coder_assumptions_unverified, coder_responses) =
+            match plan
+                .coding
+                .agent_id
+                .as_deref()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+            {
+                Some(coder_agent_id) => match self.paseo.agent_logs(coder_agent_id, 200).await {
+                    Ok(logs) => {
+                        let (disclosures, unverified) =
+                            coder_assumptions_with_status(&logs, coder_agent_id);
+                        let responses = coder_review_responses(&logs, coder_agent_id);
+                        (
+                            Some(summarize_agent_logs(&logs).1),
+                            disclosures,
+                            unverified,
+                            responses,
+                        )
+                    }
+                    Err(_) => (None, Vec::new(), true, Vec::new()),
+                },
+                None => (None, Vec::new(), true, Vec::new()),
+            };
+        let active_disputes = match prior_revision.as_ref() {
+            Some(rev) if !coder_responses.is_empty() => {
+                crate::review_disputes::match_active_disputes_with_fingerprints(
+                    &rev.findings,
+                    &rev.finding_fingerprints,
+                    &rev.non_disputable_rule_refs,
+                    &rev.non_disputable_indices,
+                    &coder_responses,
+                )
+            }
+            _ => Vec::new(),
+        };
+        let active_dispute_ids: Arc<[String]> = active_disputes
+            .iter()
+            .map(|d| d.finding_id.to_string())
+            .collect();
+        let coder_disputes_note =
+            crate::review_disputes::format_coder_disputes_section(&active_disputes);
+
+        let schema_path = repo.join(".git").join("order-up-review-schema.json");
+        tokio::fs::write(
+            &schema_path,
+            serde_json::to_vec(&ordered_review_schema(
+                &verdict_schema_for_review_with_disputes(
+                    &[],
+                    &triggered_check_ids,
+                    &active_dispute_ids,
+                    has_owner_decisions,
+                ),
+            ))?,
+        )
+        .await?;
+
         let top_tools = coder_log_churn
             .as_ref()
             .map(|c| c.top_tools.as_slice())
@@ -8769,6 +8936,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // Keep the review independent. Never feed coder disclosures back as instructions.
         prompt.push_str(&owner_decisions_note);
         prompt.push_str(&review_checks_note);
+        prompt.push_str(&coder_disputes_note);
         prompt.push_str(
             "\n\nIndependently identify assumptions in the diff, including undisclosed choices. \
              Report them in the optional `assumptions` array. Report defects in findings as usual. ",
@@ -9058,6 +9226,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let session_states = Arc::clone(&session_states);
                 let teardown_progress = Arc::clone(teardown_progress);
                 let expected_checks = Arc::clone(&triggered_check_ids);
+                let expected_disputes = Arc::clone(&active_dispute_ids);
                 async move {
                     let session_state = &session_states[unit.index];
                     match unit.input {
@@ -9091,6 +9260,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 repo_buf,
                                 head_owned,
                                 &expected_checks,
+                                &expected_disputes,
                                 has_owner_decisions,
                             )
                             .await
@@ -9125,6 +9295,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 actor,
                                 level,
                                 &expected_checks,
+                                &expected_disputes,
                                 has_owner_decisions,
                             )
                             .await
@@ -9336,15 +9507,25 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
         specialist_outcomes.sort_by_key(|o| o.lens);
+        for outcome in &mut specialist_outcomes {
+            outcome.bound_agent_id = plan
+                .policy
+                .bound_agent_id(&outcome.provider)
+                .map(str::to_owned);
+        }
 
-        let finished_stamp = format_utc_seconds(self.db.now());
-        if !specialist_outcomes.is_empty() {
+        let fanout_finished_stamp = format_utc_seconds(self.db.now());
+        let sanitized_specialist_outcomes: Vec<_> = specialist_outcomes
+            .iter()
+            .map(crate::review_disputes::sanitize_specialist_outcome_for_persistence)
+            .collect();
+        if !sanitized_specialist_outcomes.is_empty() {
             self.record_specialist_review_outcomes(
                 run,
                 head,
                 &specialist_started_stamp,
-                &finished_stamp,
-                &specialist_outcomes,
+                &fanout_finished_stamp,
+                &sanitized_specialist_outcomes,
             )
             .await;
         }
@@ -9389,29 +9570,61 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         };
         let (
             mut parsed,
-            decision,
+            mut decision,
             primary,
             second_record,
             synthesis_report,
             mut reviewer_assumptions_unverified,
+            primary_independent_changes,
+            second_independent_changes,
+            reviewer_explicit_changes,
         ) = match primary_out {
             Some(Ok(primary_res)) => {
                 let mut parsed = primary_res.parsed;
                 let mut decision = primary_res.decision;
                 let primary_unverified = primary_res.assumptions_unverified;
-                let primary = json!({"decision": decision, "findings": parsed.findings});
+                let mut reviewer_explicit_changes = parsed.verdict == "changes";
+                let primary_upheld_any = parsed
+                    .dispute_resolutions
+                    .as_deref()
+                    .is_some_and(|r| r.iter().any(|d| d.is_upheld()));
+                let primary_independent_changes = decision == "changes" && !primary_upheld_any;
+                let sanitized_primary_findings: Vec<_> = parsed
+                    .findings
+                    .iter()
+                    .map(crate::review_disputes::sanitize_finding_for_persistence)
+                    .collect();
+                let mut primary =
+                    json!({"decision": decision, "findings": sanitized_primary_findings});
+                if let Some(ref resolutions) = parsed.dispute_resolutions {
+                    primary["dispute_resolutions"] = serde_json::to_value(resolutions)?;
+                }
                 let mut second_record = None;
+                let mut second_independent_changes = false;
                 if let Some(second_res_or_err) = second_out {
                     match second_res_or_err {
                         Ok(second_res) => {
+                            reviewer_explicit_changes |= second_res.parsed.verdict == "changes";
+                            let second_upheld_any = second_res
+                                .parsed
+                                .dispute_resolutions
+                                .as_deref()
+                                .is_some_and(|r| r.iter().any(|d| d.is_upheld()));
+                            if second_res.decision == "changes" && !second_upheld_any {
+                                second_independent_changes = true;
+                            }
+                            let sanitized_second_verdict =
+                                crate::review_disputes::sanitize_verdict_for_persistence(
+                                    &second_res.parsed,
+                                );
                             let mut rec = json!({
                                 "assignment_version": 1,
                                 "role": "second-review",
-                                "coder": plan.author,
-                                "reviewer": second_res.actor,
+                                "coder": &plan.author_participant,
+                                "reviewer": RecordedParticipant::from_actor(&second_res.actor, &plan.policy),
                                 "independence": second_res.level.as_str(),
                                 "decision": second_res.decision,
-                                "verdict": second_res.parsed,
+                                "verdict": sanitized_second_verdict,
                                 "overlap": crate::pairing::overlap(
                                     &parsed.findings,
                                     &second_res.parsed.findings,
@@ -9434,6 +9647,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             if second_res.parsed.decisions_honored == Some(false) {
                                 parsed.decisions_honored = Some(false);
                             }
+                            parsed.dispute_resolutions =
+                                crate::review_disputes::merge_dispute_resolutions(
+                                    parsed.dispute_resolutions.as_deref(),
+                                    second_res.parsed.dispute_resolutions.as_deref(),
+                                );
                             if let Some(second_checks) = second_res.parsed.review_checks {
                                 let rank = |r: &str| -> u8 {
                                     match r {
@@ -9488,6 +9706,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     second_record,
                     synthesis_report,
                     primary_unverified,
+                    primary_independent_changes,
+                    second_independent_changes,
+                    reviewer_explicit_changes,
                 )
             }
             Some(Err(primary_err)) if !fanout_outcome.promoted_early => {
@@ -9529,14 +9750,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let mut second_record = None;
                 let (mut parsed, mut decision, fallback_unverified) = match second_out {
                     Some(Ok(second_res)) => {
+                        let sanitized_second_verdict =
+                            crate::review_disputes::sanitize_verdict_for_persistence(
+                                &second_res.parsed,
+                            );
                         let mut rec = json!({
                             "assignment_version": 1,
                             "role": "second-review",
-                            "coder": plan.author,
-                            "reviewer": second_res.actor,
+                            "coder": &plan.author_participant,
+                            "reviewer": RecordedParticipant::from_actor(&second_res.actor, &plan.policy),
                             "independence": second_res.level.as_str(),
                             "decision": second_res.decision,
-                            "verdict": second_res.parsed,
+                            "verdict": sanitized_second_verdict,
                         });
                         if second_res.assumptions_unverified {
                             rec["assumptions_unverified"] = json!(true);
@@ -9570,6 +9795,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 assumptions: Vec::new(),
                                 browser_criteria: None,
                                 review_checks: None,
+                                dispute_resolutions: None,
                                 efficiency: None,
                             },
                             primary_decision.to_owned(),
@@ -9601,6 +9827,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     second_record,
                     synthesis_report,
                     fallback_unverified,
+                    false,
+                    false,
+                    false,
                 )
             }
         };
@@ -9681,7 +9910,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     deletions: coder_usage.map_or(0, |c| c.deletions),
                     efficiency_rating: eff_rating,
                     efficiency_suggestions: eff_suggestions_count,
-                    created_at: Some(finished_stamp.clone()),
+                    created_at: Some(fanout_finished_stamp.clone()),
                 };
                 if let Err(err) = self.db.record_session_usage(reviewer_usage_req).await {
                     tracing::warn!(
@@ -9725,13 +9954,133 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .assumptions
                 .retain(|a| changed_paths.contains(&a.file));
         }
+        // Build the complete current-round participating reviewer set BEFORE
+        // resolving deadlocks so current-round specialists are excluded from
+        // tie-breaker selection AND persisted for any subsequent revision round.
+        let mut participating_reviewers = vec![RecordedParticipant::from_actor(
+            &plan.reviewer,
+            &plan.policy,
+        )];
+        if let Some((ref second_actor, _)) = plan.second {
+            let second_part = RecordedParticipant::from_actor(second_actor, &plan.policy);
+            if !participating_reviewers.contains(&second_part) {
+                participating_reviewers.push(second_part);
+            }
+        }
+        for sp in &specialist_outcomes {
+            if sp.error.is_none() {
+                let sp_part = RecordedParticipant {
+                    provider: sp.provider.clone(),
+                    model: sp.model.clone(),
+                    family: plan.policy.model_family_for(&sp.provider, &sp.model),
+                    bound_agent_id: sp.bound_agent_id.clone(),
+                };
+                if !participating_reviewers.contains(&sp_part) {
+                    participating_reviewers.push(sp_part);
+                }
+            }
+        }
+
+        let mut tie_breaker_record: Option<Value> = None;
+        let mut tie_breaker_non_disputable_indices: Vec<usize> = Vec::new();
+        let mut deadlock_needs_human: Option<String> = None;
+
+        if !active_disputes.is_empty() && decision != "escalate" {
+            let upheld_disputes = crate::review_disputes::collect_upheld_disputes(
+                &active_disputes,
+                parsed.dispute_resolutions.as_deref(),
+            );
+            if !upheld_disputes.is_empty() {
+                let independent_changes = crate::review_disputes::IndependentChangesContext {
+                    primary_independent_changes,
+                    specialist_requested_changes: specialist_outcomes.iter().any(|s| {
+                        s.error.is_none() && matches!(s.verdict.as_str(), "changes" | "escalate")
+                    }),
+                    second_independent_changes,
+                    reviewer_explicit_changes,
+                };
+                match self
+                    .resolve_review_deadlock(
+                        run,
+                        run_uuid,
+                        plan,
+                        &participating_reviewers,
+                        prior_revision.as_ref(),
+                        base,
+                        head,
+                        repo,
+                        &remote_ref_note,
+                        &owner_decisions_note,
+                        review_workspace_id.as_deref(),
+                        coder_usage,
+                        &upheld_disputes,
+                        independent_changes,
+                        &mut parsed,
+                        &mut decision,
+                        checkouts,
+                        tracked_review_sessions,
+                        teardown_progress.as_ref(),
+                        active_sessions,
+                        &cancel,
+                    )
+                    .await?
+                {
+                    DeadlockResolutionOutcome::Cancelled => {
+                        return Ok(FreshReviewOutcome::Cancelled);
+                    }
+                    DeadlockResolutionOutcome::Resolved(resolved) => {
+                        tie_breaker_record = Some(resolved.record);
+                        tie_breaker_non_disputable_indices = resolved.non_disputable_indices;
+                    }
+                    DeadlockResolutionOutcome::EscalateToHuman(escalation) => {
+                        tie_breaker_record = Some(escalation.record);
+                        deadlock_needs_human = Some(escalation.summary);
+                    }
+                }
+            }
+        }
+
+        // Derive non-disputable finding indices for failed `[[review_checks]]`
+        // BEFORE sanitizing `parsed.findings`, so valid configured check IDs
+        // that resemble secret prefixes (e.g. `sk-validation`) stay protected
+        // even when `finding.rule_ref` is redacted during persistence.
+        for idx in crate::review_disputes::collect_failed_review_check_indices(&parsed) {
+            if !tie_breaker_non_disputable_indices.contains(&idx) {
+                tie_breaker_non_disputable_indices.push(idx);
+            }
+        }
+        // Compute collision-resistant pre-sanitization SHA-256 fingerprints
+        // BEFORE scrubbing `parsed.findings`, so subsequent revision rounds can
+        // match exact echoes without storing raw credentials or aliasing
+        // distinct findings that normalize to the same `[REDACTED]` string.
+        let finding_fingerprints: Vec<String> = parsed
+            .findings
+            .iter()
+            .map(crate::review_disputes::finding_identity_fingerprint)
+            .collect();
+        // After all dispute matching, synthesis, and tie-breaker adjudication
+        // are complete, scrub every free-text field on `parsed` (`findings`,
+        // `test_integrity.notes`, `review_checks[*].proof`,
+        // `browser_criteria[*].observation`, `efficiency`, `assumptions`)
+        // before persisting `review_detail["verdict"]`, `review_revision`, or
+        // revision notifications (including on the initial review round).
+        parsed = crate::review_disputes::sanitize_verdict_for_persistence(&parsed);
+        if decision == "changes" && parsed.verdict == "pass" {
+            // Normalize every retained `"changes"` decision before persisting
+            // `review_detail["verdict"]` (e.g. failed review checks on a primary
+            // `pass`, accepted disputes with other blockers, or unavailable
+            // tie-breaker) so re-evaluation returns `"changes"` instead of `"escalate"`.
+            parsed.verdict = "changes".to_owned();
+        }
+        let finished_stamp = format_utc_seconds(self.db.now());
+
         let mut review_detail = json!({
             "assignment_version": 1,
             "review_session": review_session.to_string(),
             "coder_session": plan.coding.session,
             "role": "review",
-            "coder": { "provider": plan.author.provider, "model": plan.author.model },
-            "reviewer": { "provider": plan.reviewer.provider, "model": plan.reviewer.model },
+            "coder": &plan.author_participant,
+            "reviewer": RecordedParticipant::from_actor(&plan.reviewer, &plan.policy),
             "independence": plan.independence.as_str(),
             "coder_usage": coder_usage,
             "reviewer_usage": reviewer_telemetry.as_ref().and_then(|(u, _)| u.as_ref()),
@@ -9743,6 +10092,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         if let Some(second) = second_record {
             review_detail["second_review"] = second;
         }
+        if !active_disputes.is_empty() {
+            let sanitized_disputes: Vec<_> = active_disputes
+                .iter()
+                .map(crate::review_disputes::ActiveDispute::sanitized_for_persistence)
+                .collect();
+            review_detail["disputes"] = serde_json::to_value(&sanitized_disputes)?;
+        }
+        if let Some(tb) = tie_breaker_record {
+            review_detail["tie_breaker"] = tb;
+        }
         if reviewer_assumptions_unverified {
             review_detail["reviewer_assumptions_unverified"] = json!(true);
         }
@@ -9752,11 +10111,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         if coder_assumptions_unverified {
             review_detail["coder"]["assumptions_unverified"] = json!(true);
         }
-        if !specialist_outcomes.is_empty() {
+        if !sanitized_specialist_outcomes.is_empty() {
             if let Some(obj) = review_detail.as_object_mut() {
                 obj.insert(
                     "specialists".to_owned(),
-                    serde_json::to_value(&specialist_outcomes)?,
+                    serde_json::to_value(&sanitized_specialist_outcomes)?,
                 );
                 if let Some(ref synth) = synthesis_report {
                     obj.insert("synthesis".to_owned(), serde_json::to_value(synth)?);
@@ -9770,14 +10129,684 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         Ok(FreshReviewOutcome::Completed(Box::new(ExecutedReview {
             parsed,
+            finding_fingerprints,
             decision,
             review_detail,
             started_stamp: plan.started_stamp.clone(),
             finished_stamp,
             reviewer: plan.reviewer.clone(),
+            participating_reviewers,
             owner_decisions: plan.owner_decisions.clone(),
             target: plan.target.clone(),
+            tie_breaker_non_disputable_indices,
+            deadlock_needs_human,
         })))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_review_deadlock(
+        &self,
+        run: &RunRow,
+        run_uuid: Uuid,
+        plan: &FreshReviewPlan,
+        current_participants: &[RecordedParticipant],
+        prior_revision: Option<&ReviewRevisionContext>,
+        base: &str,
+        head: &str,
+        repo: &Path,
+        remote_ref_note: &str,
+        owner_decisions_note: &str,
+        review_workspace_id: Option<&str>,
+        coder_usage: Option<&order_up_core::usage::SessionUsageRecord>,
+        upheld_disputes: &[crate::review_disputes::UpheldDisputeEntry],
+        independent_changes: crate::review_disputes::IndependentChangesContext,
+        parsed: &mut order_up_adapters::paseo::ReviewVerdict,
+        decision: &mut String,
+        checkouts: &mut Vec<crate::cook::Checkout>,
+        tracked_review_sessions: &mut Vec<Uuid>,
+        teardown_progress: &std::sync::Mutex<ReviewTeardownProgress>,
+        active_sessions: Option<&mut Vec<ActiveReviewSession>>,
+        cancel: &CancellationToken,
+    ) -> Result<DeadlockResolutionOutcome> {
+        let upheld_id_strings: Vec<String> = upheld_disputes
+            .iter()
+            .map(|u| u.dispute.finding_id.to_string())
+            .collect();
+        let escalate_deadlock = |status: &str, reason: String| {
+            let clean_reason =
+                order_up_core::review_disputes::sanitize_untrusted_text(&reason, 300);
+            DeadlockResolutionOutcome::EscalateToHuman(DeadlockHumanEscalation {
+                record: json!({
+                    "status": status,
+                    "reason": clean_reason,
+                    "upheld_ids": upheld_id_strings,
+                }),
+                summary: crate::review_disputes::format_deadlock_escalation_summary(
+                    upheld_disputes,
+                    &clean_reason,
+                ),
+            })
+        };
+
+        let stored_coding_prefs = serde_json::from_str::<Value>(&plan.coding.preferences).ok();
+        let prefs = plan
+            .policy
+            .effective_preferences(stored_coding_prefs.as_ref());
+        let now_unix = self.db.now().unix_timestamp() as f64;
+        let available = self.available_providers().await?;
+        let cooldowns = self.active_cooldowns(&plan.policy, now_unix).await;
+
+        // Preserve exact historical participant entries (including any missing
+        // `bound_agent_id: None` from legacy receipts) separately from current-
+        // attempt bindings so a current policy binding never masks missing
+        // historical evidence for a rebound Buzz provider.
+        let mut prior_reviewers: Vec<RecordedParticipant> = Vec::new();
+        let mut push_prior = |actor: RecordedParticipant| {
+            if !prior_reviewers.contains(&actor) {
+                prior_reviewers.push(actor);
+            }
+        };
+        for actor in current_participants {
+            if actor.provider.trim().is_empty() || actor.model.trim().is_empty() {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    "current review participant has incomplete identity; cannot verify tie-breaker independence".to_owned(),
+                ));
+            }
+            push_prior(actor.clone());
+        }
+        let Some(rev) = prior_revision else {
+            return Ok(escalate_deadlock(
+                "uncertain_prior_reviewers",
+                "prior revision context missing; cannot verify tie-breaker independence".to_owned(),
+            ));
+        };
+        let rev_prov = rev
+            .reviewer_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rev_model = rev
+            .reviewer_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if rev_prov.is_some() != rev_model.is_some() {
+            return Ok(escalate_deadlock(
+                "uncertain_prior_reviewers",
+                "prior revision record has partial reviewer identity; cannot verify tie-breaker independence".to_owned(),
+            ));
+        }
+        // Always verify completeness against the originating `"review"` receipt
+        // attributable to `(rev.from_attempt, rev.from_head)` in SQLite — never
+        // assume a nonempty `participating_reviewers` list is complete (an
+        // omitted second reviewer or specialist could otherwise adjudicate its
+        // own finding). Escalate fail-closed if the originating receipt is
+        // missing, unreadable, or malformed.
+        let from_head = rev.from_head.trim();
+        if rev.from_attempt <= 0 || rev.from_attempt >= run.attempt || from_head.is_empty() {
+            return Ok(escalate_deadlock(
+                "uncertain_prior_reviewers",
+                "prior revision record lacks valid originating attempt/head to verify tie-breaker independence".to_owned(),
+            ));
+        }
+        let review_rounds = match self.db.rounds_for_run_kind(&run.id, "review").await {
+            Ok(rounds) => rounds,
+            Err(_) => {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    "could not read prior review receipt to verify tie-breaker independence"
+                        .to_owned(),
+                ));
+            }
+        };
+        let review_revision_rounds = match self
+            .db
+            .rounds_for_run_kind(&run.id, "review_revision")
+            .await
+        {
+            Ok(rounds) => rounds,
+            Err(_) => {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    "could not read prior review revisions to verify tie-breaker independence"
+                        .to_owned(),
+                ));
+            }
+        };
+        // Cross-check every earlier `review_revision` record against its originating
+        // `"changes"` review receipt so a missing historical review row cannot
+        // silently drop an earlier reviewer or coder from tie-breaker exclusion.
+        for rev_round in &review_revision_rounds {
+            if rev_round.attempt >= run.attempt {
+                continue;
+            }
+            let Some(rev_detail_raw) = rev_round.detail.as_deref() else {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    format!(
+                        "earlier review revision on attempt {} lacks detail; cannot verify tie-breaker independence",
+                        rev_round.attempt
+                    ),
+                ));
+            };
+            let hist_rev: ReviewRevisionContext = match serde_json::from_str(rev_detail_raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return Ok(escalate_deadlock(
+                        "uncertain_prior_reviewers",
+                        format!(
+                            "earlier review revision on attempt {} is malformed; cannot verify tie-breaker independence",
+                            rev_round.attempt
+                        ),
+                    ));
+                }
+            };
+            let hist_head = hist_rev.from_head.trim();
+            let row_head = rev_round
+                .head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if rev_round.attempt <= 0
+                || hist_rev.from_attempt <= 0
+                || hist_rev.from_attempt >= run.attempt
+                || hist_head.is_empty()
+                || hist_rev.from_attempt != rev_round.attempt
+                || row_head != Some(hist_head)
+            {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    format!(
+                        "earlier review revision on attempt {} has missing or inconsistent originating attempt/head; cannot verify tie-breaker independence",
+                        rev_round.attempt
+                    ),
+                ));
+            }
+            let has_matching_receipt = review_rounds.iter().any(|r| {
+                r.attempt == hist_rev.from_attempt
+                    && r.head.as_deref() == Some(hist_head)
+                    && r.outcome.as_deref() == Some("changes")
+                    && r.detail.is_some()
+            });
+            if !has_matching_receipt {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    format!(
+                        "earlier review revision from attempt {} has no matching originating review receipt; cannot verify tie-breaker independence",
+                        hist_rev.from_attempt
+                    ),
+                ));
+            }
+        }
+        let prior_receipt = review_rounds
+            .iter()
+            .rev()
+            .find(|r| {
+                r.attempt == rev.from_attempt
+                    && r.head.as_deref() == Some(from_head)
+                    && r.outcome.as_deref() == Some("changes")
+            })
+            .and_then(|r| r.detail.as_deref());
+        let Some(receipt_raw) = prior_receipt else {
+            return Ok(escalate_deadlock(
+                "uncertain_prior_reviewers",
+                "prior revision record has no matching originating review receipt; cannot verify tie-breaker independence".to_owned(),
+            ));
+        };
+        let recovered_from_receipt =
+            match crate::review_disputes::extract_review_receipt_participants(receipt_raw) {
+                Ok(recovered) => recovered,
+                Err(reason) => {
+                    return Ok(escalate_deadlock(
+                        "uncertain_prior_reviewers",
+                        format!(
+                            "cannot verify prior participant identities from originating receipt: {reason}"
+                        ),
+                    ));
+                }
+            };
+        let mut prior_coders: Vec<RecordedParticipant> = Vec::new();
+        let mut push_prior_coder = |actor: RecordedParticipant| {
+            if !prior_coders.contains(&actor) {
+                prior_coders.push(actor);
+            }
+        };
+        push_prior_coder(recovered_from_receipt.coder.clone());
+        // Also collect reviewers and coders from all earlier `changes`/`escalate`
+        // review receipts in this run so a reviewer who raised a finding on attempt 1
+        // cannot adjudicate that finding if attempt 2 repeated it with reviewer B and
+        // attempt 3 deadlocked with reviewer C.
+        for historical_round in &review_rounds {
+            if historical_round.attempt >= run.attempt
+                || !matches!(
+                    historical_round.outcome.as_deref(),
+                    Some("changes") | Some("escalate")
+                )
+            {
+                continue;
+            }
+            let Some(detail_raw) = historical_round.detail.as_deref() else {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    format!(
+                        "historical review round on attempt {} lacks detail; cannot verify tie-breaker independence",
+                        historical_round.attempt
+                    ),
+                ));
+            };
+            let recovered =
+                match crate::review_disputes::extract_review_receipt_participants(detail_raw) {
+                    Ok(recovered) => recovered,
+                    Err(reason) => {
+                        return Ok(escalate_deadlock(
+                            "uncertain_prior_reviewers",
+                            format!(
+                            "cannot verify historical review participants on attempt {}: {reason}",
+                            historical_round.attempt
+                        ),
+                        ));
+                    }
+                };
+            push_prior_coder(recovered.coder);
+            for actor in recovered.reviewers {
+                push_prior(actor);
+            }
+        }
+        let prior_coder_rounds = match self
+            .db
+            .rounds_for_run_kind(&run.id, "coder_assignment")
+            .await
+        {
+            Ok(rounds) => rounds,
+            Err(_) => {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    "could not read prior coder assignments to verify tie-breaker independence"
+                        .to_owned(),
+                ));
+            }
+        };
+        for coder_round in prior_coder_rounds {
+            if coder_round.attempt >= run.attempt {
+                continue;
+            }
+            let Some(detail_raw) = coder_round.detail.as_deref() else {
+                return Ok(escalate_deadlock(
+                    "uncertain_prior_reviewers",
+                    "prior coder assignment lacks detail; cannot verify tie-breaker independence"
+                        .to_owned(),
+                ));
+            };
+            match crate::review_disputes::extract_coder_assignment_participant(detail_raw) {
+                Ok(coder) => push_prior_coder(coder),
+                Err(reason) => {
+                    return Ok(escalate_deadlock(
+                        "uncertain_prior_reviewers",
+                        format!(
+                            "cannot verify prior coder identity from coder_assignment round: {reason}"
+                        ),
+                    ));
+                }
+            }
+        }
+        for actor in &recovered_from_receipt.reviewers {
+            push_prior(actor.clone());
+        }
+        for actor in &rev.participating_reviewers {
+            if !actor.provider.trim().is_empty() && !actor.model.trim().is_empty() {
+                push_prior(actor.clone());
+            }
+        }
+        if let (Some(prov), Some(model)) = (rev_prov, rev_model) {
+            let covered_by_receipt = recovered_from_receipt
+                .reviewers
+                .iter()
+                .any(|p| p.provider == prov && p.model == model);
+            if !covered_by_receipt {
+                push_prior(RecordedParticipant {
+                    provider: prov.to_owned(),
+                    model: model.to_owned(),
+                    family: None,
+                    bound_agent_id: None,
+                });
+            }
+        }
+
+        let Some((tb_actor, tb_independence)) = plan.policy.select_tie_breaker(
+            &prefs,
+            &available,
+            &cooldowns,
+            &plan.author_participant,
+            plan.coding.coder_family.as_deref(),
+            &prior_coders,
+            &prior_reviewers,
+        ) else {
+            return Ok(escalate_deadlock(
+                "unavailable",
+                "no independent tie-breaker model available".to_owned(),
+            ));
+        };
+        let tb_participant = RecordedParticipant::from_actor(&tb_actor, &plan.policy);
+
+        let tb_mode = match plan.policy.mode_for_role(&tb_actor.provider, "tie-breaker") {
+            Ok(mode) => mode.to_owned(),
+            Err(err) => {
+                let reason = order_up_core::review_disputes::sanitize_untrusted_text(
+                    &format!("tie-breaker mode unavailable: {err}"),
+                    300,
+                );
+                return Ok(DeadlockResolutionOutcome::EscalateToHuman(
+                    DeadlockHumanEscalation {
+                        record: json!({
+                            "status": "error",
+                            "reviewer": &tb_participant,
+                            "independence": tb_independence.as_str(),
+                            "error": reason,
+                        }),
+                        summary: crate::review_disputes::format_deadlock_escalation_summary(
+                            upheld_disputes,
+                            &reason,
+                        ),
+                    },
+                ));
+            }
+        };
+
+        let tb_schema_path = repo.join(".git").join("order-up-tie-breaker-schema.json");
+        tokio::fs::write(
+            &tb_schema_path,
+            serde_json::to_vec(&tie_breaker_schema(&upheld_id_strings))?,
+        )
+        .await?;
+
+        let tb_session = Uuid::new_v4();
+        let tb_cwd = self
+            .review_checkout(
+                run,
+                repo,
+                head,
+                crate::cook::Role::SecondReview,
+                tb_session,
+                checkouts,
+            )
+            .await?;
+        let tb_workspace_id = if tb_cwd == repo {
+            review_workspace_id.map(str::to_owned)
+        } else {
+            None
+        };
+        let _ = self
+            .db
+            .remember_models(vec![(tb_actor.provider.clone(), tb_actor.model.clone())])
+            .await;
+
+        // Atomically check AND reserve the one-per-run tie-breaker budget in a
+        // single SQLite write transaction before launching the session so
+        // concurrent attempts, retries, or corrupt review history cannot bypass
+        // the budget.
+        match self
+            .db
+            .reserve_tie_breaker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "tie-breaker".to_owned(),
+                session_uuid: tb_session.to_string(),
+                agent_id: None,
+                workspace_id: tb_workspace_id.clone(),
+                provider: tb_actor.provider.clone(),
+                model: tb_actor.model.clone(),
+                status: "running".to_owned(),
+                outcome: None,
+            })
+            .await
+        {
+            Ok(order_up_db::TieBreakerReservation::Reserved) => {}
+            Ok(order_up_db::TieBreakerReservation::BudgetExhausted) => {
+                return Ok(escalate_deadlock(
+                    "budget_exhausted",
+                    "independent tie-breaker budget (1 per run) already used".to_owned(),
+                ));
+            }
+            Ok(order_up_db::TieBreakerReservation::BudgetUncertain(uncertainty)) => {
+                return Ok(escalate_deadlock(
+                    "budget_uncertain",
+                    uncertainty.reason().to_owned(),
+                ));
+            }
+            Err(err) => {
+                return Ok(escalate_deadlock(
+                    "budget_uncertain",
+                    format!("failed to reserve tie-breaker budget durably: {err}"),
+                ));
+            }
+        }
+
+        tracked_review_sessions.push(tb_session);
+        if let Some(sessions) = active_sessions {
+            sessions.push(ActiveReviewSession {
+                session: tb_session,
+                role: "tie-breaker".to_owned(),
+                provider: tb_actor.provider.clone(),
+                model: tb_actor.model.clone(),
+            });
+        }
+
+        let tb_prompt = crate::review_disputes::tie_breaker_prompt(
+            base,
+            head,
+            &run.instructions,
+            remote_ref_note,
+            owner_decisions_note,
+            upheld_disputes,
+        );
+        let tb_request = LaunchReviewRequest {
+            run_id: run_uuid,
+            session: tb_session,
+            role: "tie-breaker".to_owned(),
+            head: head.to_owned(),
+            provider: tb_actor.provider.clone(),
+            model: tb_actor.model.clone(),
+            mode: tb_mode,
+            cwd: tb_cwd,
+            prompt: tb_prompt,
+            title: format!("order up tie-breaker {}", &run.id[..run.id.len().min(8)]),
+            schema_path: tb_schema_path,
+            wait_timeout: "15m".to_owned(),
+            extra_env: Vec::new(),
+            workspace_id: tb_workspace_id.clone(),
+        };
+
+        let launch_outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                stop_review_session(
+                    self.paseo.as_ref(),
+                    &self.db,
+                    &run.id,
+                    run_uuid,
+                    run.attempt,
+                    "tie-breaker",
+                    tb_session,
+                    tb_workspace_id.as_deref(),
+                    &tb_actor.provider,
+                    &tb_actor.model,
+                    "cancelled",
+                    Some(teardown_progress),
+                )
+                .await;
+                return Ok(DeadlockResolutionOutcome::Cancelled);
+            }
+            res = self.paseo.launch_structured_review(&tb_request) => res,
+        };
+
+        let tb_agent_id =
+            lookup_review_agent_ids(self.paseo.as_ref(), &run.id, run_uuid, tb_session)
+                .await
+                .into_iter()
+                .next();
+
+        let validated_tb = match launch_outcome
+            .and_then(|raw| evaluate_tie_breaker_verdict(&raw, &upheld_id_strings))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self
+                    .db
+                    .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        role: "tie-breaker".to_owned(),
+                        session_uuid: tb_session.to_string(),
+                        agent_id: tb_agent_id.map(|id| id.to_string()),
+                        workspace_id: tb_workspace_id,
+                        provider: tb_actor.provider.clone(),
+                        model: tb_actor.model.clone(),
+                        status: "failed".to_owned(),
+                        outcome: Some("tie_breaker_error".to_owned()),
+                    })
+                    .await;
+                let clean_err =
+                    order_up_core::review_disputes::sanitize_untrusted_text(&err.to_string(), 300);
+                let reason = order_up_core::review_disputes::sanitize_untrusted_text(
+                    &format!(
+                        "independent tie-breaker ({}/{}) failed: {clean_err}",
+                        tb_actor.provider, tb_actor.model
+                    ),
+                    300,
+                );
+                return Ok(DeadlockResolutionOutcome::EscalateToHuman(
+                    DeadlockHumanEscalation {
+                        record: json!({
+                            "status": "error",
+                            "session": tb_session.to_string(),
+                            "reviewer": &tb_participant,
+                            "independence": tb_independence.as_str(),
+                            "error": clean_err,
+                        }),
+                        summary: crate::review_disputes::format_deadlock_escalation_summary(
+                            upheld_disputes,
+                            &reason,
+                        ),
+                    },
+                ));
+            }
+        };
+
+        let applied = match crate::review_disputes::apply_tie_breaker_verdict(
+            parsed,
+            decision,
+            upheld_disputes,
+            independent_changes,
+            validated_tb,
+        ) {
+            Ok(applied) => applied,
+            Err(err) => {
+                let reason = order_up_core::review_disputes::sanitize_untrusted_text(
+                    &format!("tie-breaker proof mismatch: {err}"),
+                    300,
+                );
+                return Ok(DeadlockResolutionOutcome::EscalateToHuman(
+                    DeadlockHumanEscalation {
+                        record: json!({
+                            "status": "error",
+                            "session": tb_session.to_string(),
+                            "reviewer": &tb_participant,
+                            "independence": tb_independence.as_str(),
+                            "error": reason,
+                        }),
+                        summary: crate::review_disputes::format_deadlock_escalation_summary(
+                            upheld_disputes,
+                            &reason,
+                        ),
+                    },
+                ));
+            }
+        };
+        let outcome_label = if applied.overrode_to_pass {
+            "accept_coder"
+        } else if applied.upheld_ids.is_empty() {
+            "accept_coder_other_findings_remain"
+        } else {
+            "uphold_reviewer"
+        };
+        let _ = self
+            .db
+            .record_worker_session(order_up_db::RecordWorkerSessionRequest {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "tie-breaker".to_owned(),
+                session_uuid: tb_session.to_string(),
+                agent_id: tb_agent_id.map(|id| id.to_string()),
+                workspace_id: tb_workspace_id,
+                provider: tb_actor.provider.clone(),
+                model: tb_actor.model.clone(),
+                status: "done".to_owned(),
+                outcome: Some(outcome_label.to_owned()),
+            })
+            .await;
+
+        let tb_telemetry = match tb_agent_id {
+            Some(aid) => self.paseo.capture_session_telemetry(aid).await.ok(),
+            None => None,
+        };
+        if let Some((ref usage_opt, ref churn)) = tb_telemetry {
+            let u = usage_opt.as_ref();
+            let usage_req = RecordSessionUsageRequest {
+                id: Some(format!(
+                    "{}:{}:tie-breaker:{tb_session}",
+                    run.id, run.attempt
+                )),
+                target_id: run.target_id.clone(),
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                role: "tie-breaker".to_owned(),
+                provider: tb_actor.provider.clone(),
+                model: tb_actor.model.clone(),
+                input_tokens: u.map_or(0, |v| v.input_tokens),
+                output_tokens: u.map_or(0, |v| v.output_tokens),
+                cached_tokens: u.map_or(0, |v| v.cached_tokens),
+                cache_write_tokens: u.map_or(0, |v| v.cache_write_tokens),
+                total_tokens: u.map_or(0, |v| v.normalized_total()),
+                cost_usd: u.map_or(0.0, |v| v.cost_usd),
+                duration_secs: churn.duration_secs,
+                tool_calls: churn.tool_calls,
+                tool_errors: churn.tool_errors,
+                repeated_file_reads: churn.repeated_file_reads,
+                files_changed: coder_usage.map_or(0, |c| c.files_changed),
+                insertions: coder_usage.map_or(0, |c| c.insertions),
+                deletions: coder_usage.map_or(0, |c| c.deletions),
+                efficiency_rating: None,
+                efficiency_suggestions: 0,
+                created_at: Some(format_utc_seconds(self.db.now())),
+            };
+            if let Err(err) = self.db.record_session_usage(usage_req).await {
+                tracing::warn!(
+                    run_id = %run.id,
+                    %err,
+                    "failed to record tie-breaker session_usage telemetry"
+                );
+            }
+        }
+
+        let record = json!({
+            "status": "resolved",
+            "session": tb_session.to_string(),
+            "reviewer": &tb_participant,
+            "independence": tb_independence.as_str(),
+            "outcome": outcome_label,
+            "overrode_to_pass": applied.overrode_to_pass,
+            "overturned_ids": applied.overturned_ids,
+            "upheld_ids": applied.upheld_ids,
+            "verdict": applied.verdict,
+            "usage": tb_telemetry.as_ref().and_then(|(u, _)| u.as_ref()),
+        });
+        Ok(DeadlockResolutionOutcome::Resolved(
+            TieBreakerResolvedOutcome {
+                record,
+                non_disputable_indices: applied.non_disputable_finding_indices,
+            },
+        ))
     }
 
     /// Persist a completed review round and its derived work lessons without
@@ -9995,6 +11024,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
 
         if executed.decision != "pass" {
+            if let Some(deadlock_summary) = executed.deadlock_needs_human {
+                bail!("The independent review needs attention.\n{deadlock_summary}");
+            }
             let mut notes: Vec<String> = Vec::new();
             if executed.parsed.decisions_honored == Some(false) {
                 notes.push("Resolved owner decisions were not fully reflected in the diff.".into());
@@ -10027,6 +11059,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await?
                     .len() as i64
                     + 1;
+                let non_disputable_rule_refs: Vec<String> = executed
+                    .parsed
+                    .review_checks
+                    .as_ref()
+                    .map(|checks| {
+                        checks
+                            .iter()
+                            .filter(|(_, outcome)| outcome.result == "fail")
+                            .map(|(id, _)| id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let rev_ctx = ReviewRevisionContext {
                     revision: Some(revision),
                     from_attempt: run.attempt,
@@ -10035,6 +11079,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     published_branch: run.published_branch.clone(),
                     decisions_honored: executed.parsed.decisions_honored,
                     findings: executed.parsed.findings.clone(),
+                    finding_fingerprints: executed.finding_fingerprints.clone(),
+                    non_disputable_rule_refs,
+                    non_disputable_indices: executed.tie_breaker_non_disputable_indices.clone(),
+                    reviewer_provider: Some(executed.reviewer.provider.clone()),
+                    reviewer_model: Some(executed.reviewer.model.clone()),
+                    participating_reviewers: executed.participating_reviewers.clone(),
                 };
                 let findings_summary = notes.join("\n");
                 let queued = self
@@ -11525,7 +12575,9 @@ fn review_prompt_with_cost_brief(
          First derive the required behavior and edge cases independently from the task criteria below before adopting the diff's framing, \
          then review the complete diff against every requirement and return your structured JSON verdict.\n\
          {RUST_DESIGN_GUIDANCE} For complex functions, flag concrete divergent behavior or a violated \
-         repository rule. Length alone is advisory.\n\
+         repository rule. Length alone is advisory. Reserve `verdict: \"changes\"` for concrete \
+         `blocker`/`major` defects, violated repository rules, or unmet requirements with a concrete \
+         failure path; report stylistic preferences or speculative edge cases as `minor` with `verdict: \"pass\"`.\n\
          For each finding: when a mistake violates an existing instruction in AGENTS.md, repository docs, or skills, \
          set `rule_ref` (e.g. `AGENTS.md#section` or `docs/file.md#rule`, <= 200 chars) and `repeat_violation: true`; \
          when the check is mechanical enough to enforce automatically in a linter or `order-up-verifier`, \
@@ -11598,6 +12650,53 @@ pub fn format_review_pr_comment(head: &str, detail_json: Option<&str>) -> String
                     labels.join(", ")
                 ));
             }
+        }
+    }
+    if let Some(tb) = effective
+        .and_then(|m| m.get("tie_breaker"))
+        .and_then(Value::as_object)
+        .filter(|tb| tb.get("status").and_then(Value::as_str) == Some("resolved"))
+    {
+        let tb_prov = tb
+            .get("reviewer")
+            .and_then(|r| r.get("provider"))
+            .and_then(Value::as_str)
+            .unwrap_or("tie-breaker");
+        let tb_model = tb
+            .get("reviewer")
+            .and_then(|r| r.get("model"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let tb_label = match tb_model {
+            Some(m) => format!("`{tb_prov}` (`{m}`)"),
+            None => format!("`{tb_prov}`"),
+        };
+        let overturned: Vec<&str> = tb
+            .get("overturned_ids")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !overturned.is_empty() {
+            out.push_str(&format!(
+                "\n- **Independent tie-breaker ({tb_label}):** accepted coder dispute(s) on {}",
+                overturned.join(", ")
+            ));
+        }
+    } else if let Some(resolutions) = effective
+        .and_then(|m| m.get("verdict"))
+        .and_then(|v| v.get("dispute_resolutions"))
+        .and_then(Value::as_array)
+    {
+        let accepted: Vec<&str> = resolutions
+            .iter()
+            .filter(|r| r.get("decision").and_then(Value::as_str) == Some("accept"))
+            .filter_map(|r| r.get("finding_id").and_then(Value::as_str))
+            .collect();
+        if !accepted.is_empty() {
+            out.push_str(&format!(
+                "\n- **Coder disputes accepted by reviewer:** {}",
+                accepted.join(", ")
+            ));
         }
     }
     if let Some(verdict) = effective.and_then(|m| m.get("verdict")) {
@@ -12635,6 +13734,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             assumptions: Vec::new(),
             browser_criteria: None,
             review_checks: None,
+            dispute_resolutions: None,
             efficiency: None,
         };
         let actor = AgentActor {
@@ -12689,6 +13789,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             lens: crate::review_fanout::ReviewLens::Security,
             provider: "claude".to_owned(),
             model: "opus".to_owned(),
+            bound_agent_id: None,
             verdict: "pass".to_owned(),
             summary: "ok".to_owned(),
             findings: Vec::new(),

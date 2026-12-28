@@ -1048,7 +1048,7 @@ pub async fn verified_autonomy_from_db_scoped(
                     acc.insertions = Some(insertions);
                     acc.deletions = Some(deletions);
                 }
-            } else if matches!(role.as_str(), "review" | "second-review")
+            } else if matches!(role.as_str(), "review" | "second-review" | "tie-breaker")
                 && !provider.trim().is_empty()
                 && !model.trim().is_empty()
             {

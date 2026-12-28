@@ -455,6 +455,58 @@ fn default_buzz_timeout_secs() -> u64 {
     30
 }
 
+/// Validate and normalize a 64-hex Nostr public key used to identify a bound
+/// Buzz agent across direct (`buzz`) and hosted (`paseo-buzz`) transports.
+pub(crate) fn normalize_buzz_pubkey(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Normalize a model family identifier for case-insensitive persistence and
+/// independence comparisons.
+pub(crate) fn normalize_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+}
+
+/// Persisted participant identity (coder or reviewer) carrying the validated
+/// Buzz agent pubkey binding captured at execution time, so removing or
+/// rebinding a Buzz provider between attempts can never let the same underlying
+/// pubkey adjudicate its own finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordedParticipant {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_agent_id: Option<String>,
+}
+
+impl RecordedParticipant {
+    pub(crate) fn from_actor(actor: &AgentActor, policy: &AgentPolicy) -> Self {
+        Self {
+            provider: actor.provider.clone(),
+            model: actor.model.clone(),
+            family: policy
+                .model_family_for(&actor.provider, &actor.model)
+                .and_then(|f| normalize_family(&f)),
+            bound_agent_id: policy.bound_agent_id(&actor.provider).map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn as_actor(&self) -> AgentActor {
+        AgentActor {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+        }
+    }
+}
+
 impl BuzzSettings {
     pub fn to_buzz_config(
         &self,
@@ -499,6 +551,7 @@ impl BuzzSettings {
                     family: Some(agent.family.clone()),
                     model_families: BTreeMap::new(),
                     catalog: false,
+                    bound_agent_id: normalize_buzz_pubkey(&agent.pubkey),
                     ..Default::default()
                 }
                 .with_buzz_roles(legacy_buzz_roles(name, "")),
@@ -651,6 +704,7 @@ pub fn parse_buzz_paseo_agents_policy(
                 family: Some(family),
                 model_families: BTreeMap::new(),
                 catalog: false,
+                bound_agent_id: normalize_buzz_pubkey(&entry.agent),
                 ..Default::default()
             }
             .with_buzz_roles(roles),
@@ -1504,6 +1558,13 @@ pub struct ProviderSpec {
     pub advisor: Option<bool>,
     #[serde(default)]
     pub recon: Option<bool>,
+    /// Bound remote execution identity for provider-routed transports (such as
+    /// a direct Buzz agent's Nostr pubkey or a `paseo-buzz` agent ID).
+    /// Populated by transport policy builders so tie-breaker selection never
+    /// routes an independent adjudication back to the same underlying Buzz
+    /// agent under another advertised model name.
+    #[serde(skip)]
+    pub(crate) bound_agent_id: Option<String>,
 }
 
 impl ProviderSpec {
@@ -2313,16 +2374,16 @@ impl AgentPolicy {
         if model_identity(model) != model_identity(&author.model) {
             return false;
         }
-        let actor_fam = self.model_family_for(provider, model);
-        let author_fam_owned;
+        let actor_fam = self
+            .model_family_for(provider, model)
+            .and_then(|f| normalize_family(&f));
         let author_fam = match recorded {
-            Some(r) => Some(r),
-            None => {
-                author_fam_owned = self.model_family_for(&author.provider, &author.model);
-                author_fam_owned.as_deref()
-            }
+            Some(r) => normalize_family(r),
+            None => self
+                .model_family_for(&author.provider, &author.model)
+                .and_then(|f| normalize_family(&f)),
         };
-        match (actor_fam.as_deref(), author_fam) {
+        match (actor_fam.as_deref(), author_fam.as_deref()) {
             (Some(a), Some(b)) => a == b,
             _ => true,
         }
@@ -2344,7 +2405,7 @@ impl AgentPolicy {
     pub fn mode_for_role(&self, provider: &str, role: &str) -> Result<&'static str> {
         let required = match role {
             "implement" => AgentRole::Coder,
-            "review" | "second-review" => AgentRole::Reviewer,
+            "review" | "second-review" | "tie-breaker" => AgentRole::Reviewer,
             "advisor" => AgentRole::Advisor,
             "recon" => AgentRole::Recon,
             _ => bail!("Invalid agent role: {role}"),
@@ -2493,13 +2554,15 @@ impl AgentPolicy {
         author_family: Option<&str>,
     ) -> Result<(AgentActor, ReviewIndependence)> {
         let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
-        let written_by_owned;
-        let written_by = match author_family {
+        let written_by_norm = match author_family {
+            Some(fam) => normalize_family(fam),
+            None => self
+                .model_family_for(&author.provider, &author.model)
+                .and_then(|f| normalize_family(&f)),
+        };
+        let written_by_for_same_model = match author_family {
             Some(fam) => Some(fam),
-            None => {
-                written_by_owned = self.model_family_for(&author.provider, &author.model);
-                written_by_owned.as_deref()
-            }
+            None => written_by_norm.as_deref(),
         };
 
         let candidate_providers: Vec<&str> = match reviewer_pin {
@@ -2548,17 +2611,20 @@ impl AgentPolicy {
             }
         }
 
-        if let Some(written_fam) = written_by {
+        if let Some(ref written_fam) = written_by_norm {
             for actor in &candidates {
-                if let Some(fam) = self.model_family_for(&actor.provider, &actor.model) {
-                    if fam != written_fam {
+                if let Some(fam) = self
+                    .model_family_for(&actor.provider, &actor.model)
+                    .and_then(|f| normalize_family(&f))
+                {
+                    if fam != *written_fam {
                         return Ok((actor.clone(), ReviewIndependence::OtherProvider));
                     }
                 }
             }
         }
         for actor in &candidates {
-            if !self.same_model(actor, author, written_by) {
+            if !self.same_model(actor, author, written_by_for_same_model) {
                 return Ok((actor.clone(), ReviewIndependence::OtherModel));
             }
         }
@@ -2615,6 +2681,249 @@ impl AgentPolicy {
             })
             .unwrap_or_else(|| primary.clone());
         Ok((primary, Some(second)))
+    }
+
+    /// Return the validated bound agent identity (64-hex Nostr pubkey) for a
+    /// Buzz-routed provider, or `None` for non-Buzz or unverified providers.
+    pub(crate) fn bound_agent_id(&self, provider: &str) -> Option<&str> {
+        self.providers
+            .get(provider)
+            .and_then(|spec| spec.bound_agent_id.as_deref())
+    }
+
+    /// Returns `true` when `candidate` cannot be guaranteed to execute on an
+    /// independent agent distinct from `other`.
+    ///
+    /// Checks BOTH the persisted historical `other.bound_agent_id` AND the
+    /// current policy binding for `other.provider`:
+    /// - Same provider name is always excluded for Buzz transports.
+    /// - A Buzz candidate without a validated 64-hex pubkey fails closed.
+    /// - If `other` carries a persisted historical pubkey matching `candidate`,
+    ///   it is excluded even if `other.provider` was removed or rebound.
+    /// - If `other.provider` is currently a Buzz provider, it must have a
+    ///   validated pubkey distinct from `candidate` (failing closed if missing).
+    /// - If `other.provider` is absent from the current policy AND `other` has
+    ///   no persisted historical binding, fail closed because historical
+    ///   independence from a removed Buzz provider cannot be established.
+    fn same_or_unverified_buzz_agent(
+        &self,
+        candidate: &AgentActor,
+        other: &RecordedParticipant,
+    ) -> bool {
+        let cand_spec = self.providers.get(&candidate.provider);
+        let cand_adapter = cand_spec.and_then(|s| s.adapter.as_deref());
+        let cand_is_buzz = matches!(cand_adapter, Some("buzz" | "paseo-buzz"));
+        if !cand_is_buzz {
+            return false;
+        }
+        if candidate.provider == other.provider {
+            return true;
+        }
+        let Some(cand_bound) = cand_spec.and_then(|s| s.bound_agent_id.as_deref()) else {
+            return true;
+        };
+        if let Some(hist_bound) = other.bound_agent_id.as_deref() {
+            let Some(norm_hist) = normalize_buzz_pubkey(hist_bound) else {
+                return true;
+            };
+            if norm_hist == cand_bound {
+                return true;
+            }
+        }
+        match self.providers.get(&other.provider) {
+            Some(other_spec) => {
+                if matches!(other_spec.adapter.as_deref(), Some("buzz" | "paseo-buzz")) {
+                    // Require persisted historical binding evidence for every
+                    // Buzz participant: if `other` lacks `bound_agent_id`, a
+                    // provider rebound from key A to key B could otherwise let
+                    // key A adjudicate its own finding under a new provider name.
+                    if other.bound_agent_id.is_none() {
+                        return true;
+                    }
+                    let Some(cur_bound) = other_spec.bound_agent_id.as_deref() else {
+                        return true;
+                    };
+                    if cur_bound == cand_bound {
+                        return true;
+                    }
+                }
+                false
+            }
+            // Originating provider was removed from the current policy: allow
+            // only if a validated historical binding proved it used a distinct
+            // pubkey; otherwise fail closed.
+            None => other.bound_agent_id.is_none(),
+        }
+    }
+
+    /// Select an independent neutral tie-breaker reviewer to adjudicate a
+    /// deadlock between `author` (current coder), any `prior_coders` (historical
+    /// coders from earlier attempts/originating receipts), and every participating
+    /// reviewer in `prior_reviewers` (current primary, optional second-opinion,
+    /// specialists, and the original reviewers that raised the disputed finding).
+    ///
+    /// Preference order (never returning a model or Buzz agent identical to
+    /// `author`, any actor in `prior_coders`, or any actor in `prior_reviewers`):
+    /// 1. `ThirdPartyFamily`: model family differs from all coders and all prior reviewers.
+    /// 2. `OtherModelDifferentFamilyFromCoder`: family differs from all coders; model differs from all prior reviewers.
+    /// 3. `OtherModel`: distinct model from all coders and all prior reviewers.
+    ///
+    /// Returns `None` when no independent candidate is available (caller fails closed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_tie_breaker(
+        &self,
+        prefs: &AgentPreferences,
+        available_providers: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+        author: &RecordedParticipant,
+        author_family: Option<&str>,
+        prior_coders: &[RecordedParticipant],
+        prior_reviewers: &[RecordedParticipant],
+    ) -> Option<(
+        AgentActor,
+        order_up_core::review_disputes::TieBreakerIndependence,
+    )> {
+        use order_up_core::review_disputes::TieBreakerIndependence;
+
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let author_actor = author.as_actor();
+        let participant_families = |p: &RecordedParticipant,
+                                    override_fam: Option<&str>|
+         -> (Option<String>, Option<String>, bool) {
+            let current_fam = self
+                .model_family_for(&p.provider, &p.model)
+                .and_then(|f| normalize_family(&f));
+            match override_fam.or(p.family.as_deref()) {
+                Some(raw) => {
+                    let norm = normalize_family(raw);
+                    let explicitly_blank = norm.is_none();
+                    (norm, current_fam, explicitly_blank)
+                }
+                None => (current_fam.clone(), current_fam, false),
+            }
+        };
+        let author_fams = participant_families(author, author_family);
+        let prior_coder_actors: Vec<AgentActor> = prior_coders
+            .iter()
+            .map(RecordedParticipant::as_actor)
+            .collect();
+        let prior_coder_fams: Vec<(Option<String>, Option<String>, bool)> = prior_coders
+            .iter()
+            .map(|c| participant_families(c, None))
+            .collect();
+        let reviewer_actors: Vec<AgentActor> = prior_reviewers
+            .iter()
+            .map(RecordedParticipant::as_actor)
+            .collect();
+        let reviewer_fams: Vec<(Option<String>, Option<String>, bool)> = prior_reviewers
+            .iter()
+            .map(|r| participant_families(r, None))
+            .collect();
+
+        let matches_participant =
+            |actor: &AgentActor,
+             other: &RecordedParticipant,
+             other_actor: &AgentActor,
+             fams: &(Option<String>, Option<String>, bool)| {
+                (actor.provider == other.provider
+                    && model_identity(&actor.model) == model_identity(&other.model))
+                    || (fams.2 && model_identity(&actor.model) == model_identity(&other.model))
+                    || self.same_model(actor, other_actor, fams.0.as_deref())
+                    || (fams.1 != fams.0 && self.same_model(actor, other_actor, fams.1.as_deref()))
+                    || self.same_or_unverified_buzz_agent(actor, other)
+            };
+
+        let mut candidates: Vec<AgentActor> = Vec::new();
+        for provider in &prefs.order {
+            if !self.is_enrolled(provider)
+                || disabled.contains(provider.as_str())
+                || cooldowns.contains(provider.as_str())
+                || !available_providers.contains(provider.as_str())
+            {
+                continue;
+            }
+            let spec = &self.providers[provider];
+            if !spec.allows(AgentRole::Reviewer) {
+                continue;
+            }
+            let mut models: Vec<String> = Vec::new();
+            if let Some(pref) = self.preferred_review_model(provider, prefs) {
+                models.push(pref);
+            }
+            for model in &spec.models {
+                if !models.iter().any(|m| m == model) {
+                    models.push(model.clone());
+                }
+            }
+            for model in models {
+                let actor = AgentActor {
+                    provider: provider.clone(),
+                    model,
+                };
+                if matches_participant(&actor, author, &author_actor, &author_fams)
+                    || prior_coders
+                        .iter()
+                        .zip(prior_coder_actors.iter().zip(&prior_coder_fams))
+                        .any(|(coder, (coder_actor, fams))| {
+                            matches_participant(&actor, coder, coder_actor, fams)
+                        })
+                    || prior_reviewers
+                        .iter()
+                        .zip(reviewer_actors.iter().zip(&reviewer_fams))
+                        .any(|(rev, (rev_actor, fams))| {
+                            matches_participant(&actor, rev, rev_actor, fams)
+                        })
+                {
+                    continue;
+                }
+                candidates.push(actor);
+            }
+        }
+
+        let differs_pair = |fam: &str, pair: &(Option<String>, Option<String>, bool)| {
+            !pair.2
+                && pair.0.as_deref().is_some_and(|h| h != fam)
+                && pair.1.as_deref().is_none_or(|c| c != fam)
+        };
+        let differs_all_authors = |fam: &str| {
+            differs_pair(fam, &author_fams)
+                && prior_coder_fams.iter().all(|pair| differs_pair(fam, pair))
+        };
+
+        // Tier 1: True third-party model family (differs from all coders AND all prior reviewers).
+        for actor in &candidates {
+            if let Some(fam) = self
+                .model_family_for(&actor.provider, &actor.model)
+                .and_then(|f| normalize_family(&f))
+            {
+                let differs_all_reviewers =
+                    reviewer_fams.iter().all(|pair| differs_pair(&fam, pair));
+                if differs_all_authors(&fam) && differs_all_reviewers {
+                    return Some((actor.clone(), TieBreakerIndependence::ThirdPartyFamily));
+                }
+            }
+        }
+
+        // Tier 2: Different family from all coders, distinct model from prior reviewers.
+        for actor in &candidates {
+            if self
+                .model_family_for(&actor.provider, &actor.model)
+                .and_then(|f| normalize_family(&f))
+                .as_deref()
+                .is_some_and(differs_all_authors)
+            {
+                return Some((
+                    actor.clone(),
+                    TieBreakerIndependence::OtherModelDifferentFamilyFromCoder,
+                ));
+            }
+        }
+
+        // Tier 3: Any remaining distinct model (different from all coders and all prior reviewers).
+        candidates
+            .into_iter()
+            .next()
+            .map(|actor| (actor, TieBreakerIndependence::OtherModel))
     }
 
     pub fn preferred_model(&self, provider: &str, prefs: &AgentPreferences) -> Option<String> {
@@ -2760,13 +3069,15 @@ impl AgentPolicy {
         require_other_family: bool,
     ) -> Result<(AgentActor, ReviewIndependence)> {
         let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
-        let written_by_owned;
-        let written_by = match author_family {
+        let written_by_norm = match author_family {
+            Some(fam) => normalize_family(fam),
+            None => self
+                .model_family_for(&author.provider, &author.model)
+                .and_then(|f| normalize_family(&f)),
+        };
+        let written_by_for_same_model = match author_family {
             Some(fam) => Some(fam),
-            None => {
-                written_by_owned = self.model_family_for(&author.provider, &author.model);
-                written_by_owned.as_deref()
-            }
+            None => written_by_norm.as_deref(),
         };
 
         let candidate_providers: Vec<&str> = if let Some(pin) = prefs.advisor.as_deref() {
@@ -2811,10 +3122,13 @@ impl AgentPolicy {
             }
         }
 
-        if let Some(written_fam) = written_by {
+        if let Some(ref written_fam) = written_by_norm {
             for actor in &candidates {
-                if let Some(fam) = self.model_family_for(&actor.provider, &actor.model) {
-                    if fam != written_fam {
+                if let Some(fam) = self
+                    .model_family_for(&actor.provider, &actor.model)
+                    .and_then(|f| normalize_family(&f))
+                {
+                    if fam != *written_fam {
                         return Ok((actor.clone(), ReviewIndependence::OtherProvider));
                     }
                 }
@@ -2825,11 +3139,11 @@ impl AgentPolicy {
                 "No cross-family advisor provider is available (coder={}/{}, family={})",
                 author.provider,
                 author.model,
-                written_by.unwrap_or("unknown")
+                written_by_norm.as_deref().unwrap_or("unknown")
             );
         }
         for actor in &candidates {
-            if !self.same_model(actor, author, written_by) {
+            if !self.same_model(actor, author, written_by_for_same_model) {
                 return Ok((actor.clone(), ReviewIndependence::OtherModel));
             }
         }
@@ -4300,6 +4614,852 @@ deployment = "Autodeploy."
         assert_eq!(
             cfg.benchmark_repository_path("trupe"),
             Some(PathBuf::from("/tmp/trupe-explicit"))
+        );
+    }
+
+    #[test]
+    fn select_tie_breaker_prefers_third_party_family_and_fails_closed_when_unavailable() {
+        use order_up_core::review_disputes::TieBreakerIndependence;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agents.toml");
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+enrolled = ["codex", "claude", "gemini"]
+[defaults]
+coder = ["claude", "codex", "gemini"]
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4", "o3"]
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6", "claude-sonnet-4-6"]
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+"#,
+        )
+        .unwrap();
+        let policy = AgentPolicy::load_from_path(&path).expect("policy");
+        let prefs = policy.effective_preferences(None);
+        let author = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "claude".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+            },
+            &policy,
+        );
+        let primary = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "codex".to_owned(),
+                model: "gpt-5.4".to_owned(),
+            },
+            &policy,
+        );
+        let cooldowns = BTreeSet::new();
+
+        // Tier 1: all 3 providers available -> selects 3rd family (gemini/google).
+        let all_avail: BTreeSet<String> = ["claude", "codex", "gemini"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (actor, ind) = policy
+            .select_tie_breaker(
+                &prefs,
+                &all_avail,
+                &cooldowns,
+                &author,
+                None,
+                &[],
+                std::slice::from_ref(&primary),
+            )
+            .expect("third party tie-breaker");
+        assert_eq!(actor.provider, "gemini");
+        assert_eq!(ind, TieBreakerIndependence::ThirdPartyFamily);
+
+        // Coder rotation: attempt 1 was coded by `gemini`, then attempt 2 rotated to
+        // `claude` while `codex` reviewed; BOTH `claude` and `gemini` must be excluded
+        // as authors so `gemini` cannot adjudicate its own unchanged code (picking
+        // `codex/o3` as OtherModelDifferentFamilyFromCoder instead).
+        let original_coder = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "gemini".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+            },
+            &policy,
+        );
+        let (rot_coder_actor, rot_coder_ind) = policy
+            .select_tie_breaker(
+                &prefs,
+                &all_avail,
+                &cooldowns,
+                &author,
+                None,
+                std::slice::from_ref(&original_coder),
+                std::slice::from_ref(&primary),
+            )
+            .expect("must exclude rotated originating coder");
+        assert_eq!(rot_coder_actor.provider, "codex");
+        assert_eq!(rot_coder_actor.model, "o3");
+        assert_eq!(
+            rot_coder_ind,
+            TieBreakerIndependence::OtherModelDifferentFamilyFromCoder
+        );
+
+        // Reviewer rotation: original reviewer (`gemini`) raised the finding, then `codex`
+        // reviewed attempt 2; BOTH must be excluded so `gemini` cannot adjudicate its own finding.
+        let original_reviewer = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "gemini".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+            },
+            &policy,
+        );
+        let (rotated_actor, rotated_ind) = policy
+            .select_tie_breaker(
+                &prefs,
+                &all_avail,
+                &cooldowns,
+                &author,
+                None,
+                &[],
+                &[primary.clone(), original_reviewer],
+            )
+            .expect("must exclude both current and original reviewer");
+        assert_eq!(rotated_actor.provider, "codex");
+        assert_eq!(rotated_actor.model, "o3");
+        assert_eq!(
+            rotated_ind,
+            TieBreakerIndependence::OtherModelDifferentFamilyFromCoder
+        );
+
+        // Tier 2: gemini unavailable -> picks another model on non-coder family (codex/o3).
+        let two_avail: BTreeSet<String> =
+            ["claude", "codex"].into_iter().map(str::to_owned).collect();
+        let (actor, ind) = policy
+            .select_tie_breaker(
+                &prefs,
+                &two_avail,
+                &cooldowns,
+                &author,
+                None,
+                &[],
+                std::slice::from_ref(&primary),
+            )
+            .expect("other model non-coder family");
+        assert_eq!(actor.provider, "codex");
+        assert_eq!(actor.model, "o3");
+        assert_eq!(
+            ind,
+            TieBreakerIndependence::OtherModelDifferentFamilyFromCoder
+        );
+
+        // Tier 3: codex in cooldown, gemini unavailable -> picks distinct model (claude-sonnet).
+        let codex_cool: BTreeSet<String> = ["codex".to_owned()].into_iter().collect();
+        let (actor, ind) = policy
+            .select_tie_breaker(
+                &prefs,
+                &two_avail,
+                &codex_cool,
+                &author,
+                None,
+                &[],
+                std::slice::from_ref(&primary),
+            )
+            .expect("other model fallback");
+        assert_eq!(actor.provider, "claude");
+        assert_eq!(actor.model, "claude-sonnet-4-6");
+        assert_eq!(ind, TieBreakerIndependence::OtherModel);
+
+        // Fail-closed: when only author and primary exact models exist (no 3rd distinct model).
+        let path_two = dir.path().join("agents-two.toml");
+        std::fs::write(
+            &path_two,
+            r#"
+version = 2
+enrolled = ["codex", "claude"]
+[defaults]
+coder = ["claude", "codex"]
+[providers.codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+"#,
+        )
+        .unwrap();
+        let policy_two = AgentPolicy::load_from_path(&path_two).expect("policy_two");
+        let prefs_two = policy_two.effective_preferences(None);
+        assert!(policy_two
+            .select_tie_breaker(
+                &prefs_two,
+                &two_avail,
+                &cooldowns,
+                &author,
+                None,
+                &[],
+                std::slice::from_ref(&primary),
+            )
+            .is_none());
+        assert_eq!(
+            policy.mode_for_role("gemini", "tie-breaker").unwrap(),
+            "plan"
+        );
+        assert_eq!(
+            policy.mode_for_role("codex", "tie-breaker").unwrap(),
+            "read-only"
+        );
+    }
+
+    #[test]
+    fn select_tie_breaker_requires_distinct_bound_buzz_agent_and_fails_closed() {
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "buzz-coder".to_owned(),
+            BuzzAgentConfig {
+                pubkey: "1".repeat(64),
+                family: "openai".to_owned(),
+                models: vec!["gpt-5.4".to_owned(), "gpt-5.4-mini".to_owned()],
+                review_model: None,
+            },
+        );
+        agents.insert(
+            "buzz-reviewer".to_owned(),
+            BuzzAgentConfig {
+                pubkey: "2".repeat(64),
+                family: "anthropic".to_owned(),
+                models: vec!["claude-opus-4-6".to_owned(), "claude-sonnet-4-6".to_owned()],
+                review_model: None,
+            },
+        );
+        // Alias bound to the EXACT same pubkey as `buzz-reviewer`.
+        agents.insert(
+            "buzz-reviewer-alias".to_owned(),
+            BuzzAgentConfig {
+                pubkey: "2".repeat(64),
+                family: "google".to_owned(),
+                models: vec!["gemini-2.5-pro".to_owned()],
+                review_model: None,
+            },
+        );
+        let settings = BuzzSettings {
+            cli_path: PathBuf::from("buzz"),
+            channel_id: "chan-1".to_owned(),
+            notify_channel_id: None,
+            state_file: None,
+            agents: agents.clone(),
+            review_poll_interval_secs: 5,
+            timeout_secs: 30,
+        };
+        let policy = settings.to_agent_policy().expect("buzz policy");
+        let prefs = policy.effective_preferences(None);
+        let avail: BTreeSet<String> = ["buzz-coder", "buzz-reviewer", "buzz-reviewer-alias"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cooldowns = BTreeSet::new();
+        let author = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "buzz-coder".to_owned(),
+                model: "gpt-5.4".to_owned(),
+            },
+            &policy,
+        );
+        let primary = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "buzz-reviewer".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+            },
+            &policy,
+        );
+
+        // Neither `buzz-reviewer` (under second advertised model `claude-sonnet-4-6`),
+        // nor `buzz-coder` (under `gpt-5.4-mini`), nor `buzz-reviewer-alias` (same pubkey)
+        // may adjudicate the deadlock.
+        assert!(
+            policy
+                .select_tie_breaker(
+                    &prefs,
+                    &avail,
+                    &cooldowns,
+                    &author,
+                    None,
+                    &[],
+                    std::slice::from_ref(&primary),
+                )
+                .is_none(),
+            "same Buzz agent or pubkey alias must never be selected as tie-breaker"
+        );
+
+        // Adding a genuinely distinct 3rd Buzz pubkey allows tie-breaker selection.
+        agents.insert(
+            "buzz-third".to_owned(),
+            BuzzAgentConfig {
+                pubkey: "3".repeat(64),
+                family: "google".to_owned(),
+                models: vec!["gemini-2.5-pro".to_owned()],
+                review_model: None,
+            },
+        );
+        let settings3 = BuzzSettings { agents, ..settings };
+        let policy3 = settings3.to_agent_policy().expect("buzz policy 3");
+        let prefs3 = policy3.effective_preferences(None);
+        let avail3: BTreeSet<String> = [
+            "buzz-coder",
+            "buzz-reviewer",
+            "buzz-reviewer-alias",
+            "buzz-third",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (tb, indep) = policy3
+            .select_tie_breaker(
+                &prefs3,
+                &avail3,
+                &cooldowns,
+                &author,
+                None,
+                &[],
+                std::slice::from_ref(&primary),
+            )
+            .expect("distinct 3rd Buzz pubkey should be selected");
+        assert_eq!(tb.provider, "buzz-third");
+        assert_eq!(
+            indep,
+            order_up_core::review_disputes::TieBreakerIndependence::ThirdPartyFamily
+        );
+
+        // A direct `adapter = "buzz"` provider without a bound pubkey fails closed.
+        let mut unbound_policy = policy3;
+        unbound_policy
+            .providers
+            .get_mut("buzz-third")
+            .unwrap()
+            .bound_agent_id = None;
+        assert!(
+            unbound_policy
+                .select_tie_breaker(
+                    &prefs3,
+                    &avail3,
+                    &cooldowns,
+                    &author,
+                    None,
+                    &[],
+                    std::slice::from_ref(&primary),
+                )
+                .is_none(),
+            "unbound direct Buzz provider must fail closed"
+        );
+
+        // Hosted `paseo-buzz` policy must bind `entry.agent` (64-hex pubkey), not
+        // provider ID: two hosted provider IDs pointing to the same pubkey must
+        // NOT tie-break each other, and missing/invalid pubkeys must fail closed.
+        let hosted_alias_json = serde_json::json!([
+            {"id": "hosted-coder", "label": "Codex", "agent": "a".repeat(64), "family": "openai", "models": ["gpt-5.4"]},
+            {"id": "hosted-rev", "label": "Claude", "agent": "b".repeat(64), "family": "anthropic", "models": ["claude-opus-4-6"]},
+            {"id": "hosted-rev-alias", "label": "Gemini", "agent": "B".repeat(64), "family": "google", "models": ["gemini-2.5-pro"]},
+            {"id": "hosted-missing-pk", "label": "NoKey", "agent": "", "family": "google", "models": ["gemini-2.5-flash"]}
+        ])
+        .to_string();
+        let hosted_policy =
+            parse_buzz_paseo_agents_policy(&hosted_alias_json, &BTreeMap::new()).unwrap();
+        let hosted_prefs = hosted_policy.effective_preferences(None);
+        let hosted_avail: BTreeSet<String> = [
+            "hosted-coder",
+            "hosted-rev",
+            "hosted-rev-alias",
+            "hosted-missing-pk",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let hosted_author = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "hosted-coder".to_owned(),
+                model: "gpt-5.4".to_owned(),
+            },
+            &hosted_policy,
+        );
+        let hosted_primary = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "hosted-rev".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+            },
+            &hosted_policy,
+        );
+        assert!(
+            hosted_policy
+                .select_tie_breaker(
+                    &hosted_prefs,
+                    &hosted_avail,
+                    &cooldowns,
+                    &hosted_author,
+                    None,
+                    &[],
+                    std::slice::from_ref(&hosted_primary),
+                )
+                .is_none(),
+            "hosted Buzz alias sharing pubkey or missing pubkey must fail closed"
+        );
+
+        let hosted_distinct_json = serde_json::json!([
+            {"id": "hosted-coder", "label": "Codex", "agent": "a".repeat(64), "family": "openai", "models": ["gpt-5.4"]},
+            {"id": "hosted-rev", "label": "Claude", "agent": "b".repeat(64), "family": "anthropic", "models": ["claude-opus-4-6"]},
+            {"id": "hosted-third", "label": "Gemini", "agent": "c".repeat(64), "family": "google", "models": ["gemini-2.5-pro"]}
+        ])
+        .to_string();
+        let hosted_policy3 =
+            parse_buzz_paseo_agents_policy(&hosted_distinct_json, &BTreeMap::new()).unwrap();
+        let hosted_prefs3 = hosted_policy3.effective_preferences(None);
+        let hosted_avail3: BTreeSet<String> = ["hosted-coder", "hosted-rev", "hosted-third"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (htb, hindep) = hosted_policy3
+            .select_tie_breaker(
+                &hosted_prefs3,
+                &hosted_avail3,
+                &cooldowns,
+                &hosted_author,
+                None,
+                &[],
+                std::slice::from_ref(&hosted_primary),
+            )
+            .expect("hosted Buzz provider with distinct 64-hex pubkey should be selected");
+        assert_eq!(htb.provider, "hosted-third");
+        assert_eq!(
+            hindep,
+            order_up_core::review_disputes::TieBreakerIndependence::ThirdPartyFamily
+        );
+
+        // Historical Buzz binding persisted across provider removal or rebinding:
+        // If `hosted-removed` originally ran on pubkey `ccc...` and was later removed
+        // (while `hosted-third` now uses pubkey `ccc...` under a new name/model),
+        // `hosted-third` MUST be excluded via the persisted historical pubkey.
+        let removed_with_same_pk = RecordedParticipant {
+            provider: "hosted-removed".to_owned(),
+            model: "old-model".to_owned(),
+            family: None,
+            bound_agent_id: Some("c".repeat(64)),
+        };
+        assert!(
+            hosted_policy3
+                .select_tie_breaker(
+                    &hosted_prefs3,
+                    &hosted_avail3,
+                    &cooldowns,
+                    &hosted_author,
+                    None,
+                    &[],
+                    &[hosted_primary.clone(), removed_with_same_pk.clone()],
+                )
+                .is_none(),
+            "renamed Buzz provider reusing a removed reviewer's pubkey must be excluded"
+        );
+        // Same for coder rotation with a rebound/renamed Buzz provider: if attempt 1
+        // was coded by a Buzz agent on pubkey `ccc...` and attempt 2 rotated to
+        // `hosted-coder` (`aaa...`), `hosted-third` (`ccc...`) MUST be excluded via
+        // `prior_coders`.
+        assert!(
+            hosted_policy3
+                .select_tie_breaker(
+                    &hosted_prefs3,
+                    &hosted_avail3,
+                    &cooldowns,
+                    &hosted_author,
+                    None,
+                    std::slice::from_ref(&removed_with_same_pk),
+                    std::slice::from_ref(&hosted_primary),
+                )
+                .is_none(),
+            "Buzz tie-breaker sharing a rotated originating coder's historical pubkey must be excluded"
+        );
+        // Legacy removed provider WITHOUT a persisted historical binding fails closed
+        // for Buzz candidates because historical independence cannot be established.
+        let removed_legacy_unverified = RecordedParticipant {
+            provider: "hosted-removed".to_owned(),
+            model: "old-model".to_owned(),
+            family: None,
+            bound_agent_id: None,
+        };
+        assert!(
+            hosted_policy3
+                .select_tie_breaker(
+                    &hosted_prefs3,
+                    &hosted_avail3,
+                    &cooldowns,
+                    &hosted_author,
+                    None,
+                    &[],
+                    &[hosted_primary.clone(), removed_legacy_unverified.clone()],
+                )
+                .is_none(),
+            "removed historical provider lacking persisted pubkey binding must fail closed for Buzz tie-breakers"
+        );
+        // Same for a legacy rotated prior coder lacking persisted historical pubkey.
+        assert!(
+            hosted_policy3
+                .select_tie_breaker(
+                    &hosted_prefs3,
+                    &hosted_avail3,
+                    &cooldowns,
+                    &hosted_author,
+                    None,
+                    std::slice::from_ref(&removed_legacy_unverified),
+                    std::slice::from_ref(&hosted_primary),
+                )
+                .is_none(),
+            "legacy prior coder lacking persisted pubkey binding must fail closed for Buzz tie-breakers"
+        );
+        // Legacy Buzz participant whose provider still exists in the current policy
+        // (e.g. rebound from pubkey `ccc...` to `bbb...`) but lacks historical
+        // `bound_agent_id` MUST fail closed so `hosted-third` (`ccc...`) cannot
+        // adjudicate its own finding.
+        let legacy_rebound_reviewer = RecordedParticipant {
+            provider: "hosted-rev".to_owned(),
+            model: "claude-opus-4-6".to_owned(),
+            family: Some("anthropic".to_owned()),
+            bound_agent_id: None,
+        };
+        assert!(
+            hosted_policy3
+                .select_tie_breaker(
+                    &hosted_prefs3,
+                    &hosted_avail3,
+                    &cooldowns,
+                    &hosted_author,
+                    None,
+                    &[],
+                    &[hosted_primary.clone(), legacy_rebound_reviewer],
+                )
+                .is_none(),
+            "legacy Buzz reviewer lacking historical bound_agent_id must fail closed even when provider still exists"
+        );
+        // Same for a legacy Buzz author lacking persisted coding-time binding.
+        let legacy_author = RecordedParticipant {
+            provider: "hosted-coder".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            family: Some("openai".to_owned()),
+            bound_agent_id: None,
+        };
+        assert!(
+            hosted_policy3
+                .select_tie_breaker(
+                    &hosted_prefs3,
+                    &hosted_avail3,
+                    &cooldowns,
+                    &legacy_author,
+                    None,
+                    &[],
+                    std::slice::from_ref(&hosted_primary),
+                )
+                .is_none(),
+            "legacy Buzz coder lacking coding-time bound_agent_id must fail closed"
+        );
+        // Removed provider WITH a validated distinct historical pubkey (`ddd...`) DOES
+        // allow `hosted-third` (`ccc...`) as an independent tie-breaker.
+        let removed_with_distinct_pk = RecordedParticipant {
+            provider: "hosted-removed".to_owned(),
+            model: "old-model".to_owned(),
+            family: Some("mistral".to_owned()),
+            bound_agent_id: Some("d".repeat(64)),
+        };
+        let (htb_ok, _) = hosted_policy3
+            .select_tie_breaker(
+                &hosted_prefs3,
+                &hosted_avail3,
+                &cooldowns,
+                &hosted_author,
+                None,
+                std::slice::from_ref(&removed_with_distinct_pk),
+                &[hosted_primary, removed_with_distinct_pk.clone()],
+            )
+            .expect("distinct persisted historical pubkey allows independent Buzz tie-breaker");
+        assert_eq!(htb_ok.provider, "hosted-third");
+
+        // Historical family preservation when a provider's family changes between
+        // attempts: if attempt 1 was coded by `codex` (`gpt-5.4`, historical
+        // `family = "openai"`), and before attempt 2 `codex`'s policy family changes
+        // to `"reclassified"` while `openai-mirror` offers the same `gpt-5.4` under
+        // `"openai"`, `openai-mirror/gpt-5.4` MUST be excluded via the persisted
+        // historical `coder_family`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fam_path = dir.path().join("agents-family-drift.toml");
+        std::fs::write(
+            &fam_path,
+            r#"
+version = 2
+enrolled = ["gemini", "claude", "codex", "openai-mirror"]
+[defaults]
+coder = ["gemini", "claude", "codex", "openai-mirror"]
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+[providers.codex]
+adapter = "codex"
+family = "reclassified"
+models = ["gpt-5.4"]
+[providers.openai-mirror]
+adapter = "codex"
+family = "openai"
+models = ["gpt-5.4"]
+"#,
+        )
+        .unwrap();
+        let fam_policy = AgentPolicy::load_from_path(&fam_path).expect("fam_policy");
+        let fam_prefs = fam_policy.effective_preferences(None);
+        let fam_avail: BTreeSet<String> = ["gemini", "claude", "codex", "openai-mirror"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let rotated_author = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "gemini".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+            },
+            &fam_policy,
+        );
+        let fam_reviewer = RecordedParticipant::from_actor(
+            &AgentActor {
+                provider: "claude".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+            },
+            &fam_policy,
+        );
+        let historical_codex = RecordedParticipant {
+            provider: "codex".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            family: Some("openai".to_owned()),
+            bound_agent_id: None,
+        };
+        assert!(
+            fam_policy
+                .select_tie_breaker(
+                    &fam_prefs,
+                    &fam_avail,
+                    &cooldowns,
+                    &rotated_author,
+                    None,
+                    std::slice::from_ref(&historical_codex),
+                    std::slice::from_ref(&fam_reviewer),
+                )
+                .is_none(),
+            "historical coder family must exclude identical model on another provider even after originating provider's family changes"
+        );
+
+        // Case-insensitive family comparison (e.g. `OpenAI` vs `openai`): a provider
+        // recording `OpenAI` must exclude another provider advertising the same model
+        // under `openai` AND prevent a sibling model under `openai` from qualifying as
+        // `ThirdPartyFamily` or `OtherModelDifferentFamilyFromCoder`.
+        let case_path = dir.path().join("agents-family-case.toml");
+        std::fs::write(
+            &case_path,
+            r#"
+version = 2
+enrolled = ["gemini", "claude", "oc-upper", "oc-lower"]
+[defaults]
+coder = ["gemini", "claude", "oc-upper", "oc-lower"]
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+[providers.oc-upper]
+adapter = "opencode"
+family = "Reclassified"
+models = ["gpt-5.4"]
+[providers.oc-lower]
+adapter = "opencode"
+family = "openai"
+models = ["gpt-5.4", "o3"]
+"#,
+        )
+        .unwrap();
+        let case_policy = AgentPolicy::load_from_path(&case_path).expect("case_policy");
+        let case_prefs = case_policy.effective_preferences(None);
+        let case_avail: BTreeSet<String> = ["gemini", "claude", "oc-upper", "oc-lower"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let historical_upper_coder = RecordedParticipant {
+            provider: "oc-upper".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            family: Some("OpenAI".to_owned()),
+            bound_agent_id: None,
+        };
+        let (case_tb, case_indep) = case_policy
+            .select_tie_breaker(
+                &case_prefs,
+                &case_avail,
+                &cooldowns,
+                &rotated_author,
+                None,
+                std::slice::from_ref(&historical_upper_coder),
+                std::slice::from_ref(&fam_reviewer),
+            )
+            .expect("distinct sibling model o3 should fall back to Tier 3 OtherModel");
+        assert_eq!(case_tb.provider, "oc-lower");
+        assert_eq!(
+            case_tb.model, "o3",
+            "same model gpt-5.4 under `openai` must be excluded when historical coder recorded `OpenAI`"
+        );
+        assert_eq!(
+            case_indep,
+            order_up_core::review_disputes::TieBreakerIndependence::OtherModel,
+            "sibling model under `openai` must NOT claim ThirdPartyFamily or OtherModelDifferentFamilyFromCoder against historical `OpenAI`"
+        );
+
+        // Untrimmed policy families (e.g. ` OpenAI `) and whitespace-only families
+        // (`   `) must normalize identically in `same_model_parts` so neither can
+        // evade same-model exclusion via Tier 3.
+        let ws_path = dir.path().join("agents-family-whitespace.toml");
+        std::fs::write(
+            &ws_path,
+            r#"
+version = 2
+enrolled = ["gemini", "claude", "oc-spaced", "oc-blank"]
+[defaults]
+coder = ["gemini", "claude", "oc-spaced", "oc-blank"]
+[providers.gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-2.5-pro"]
+[providers.claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-4-6"]
+[providers.oc-spaced]
+adapter = "opencode"
+family = " OpenAI "
+models = ["gpt-5.4"]
+[providers.oc-blank]
+adapter = "opencode"
+family = "   "
+models = ["gpt-5.4"]
+"#,
+        )
+        .unwrap();
+        let ws_policy = AgentPolicy::load_from_path(&ws_path).expect("ws_policy");
+        let ws_prefs = ws_policy.effective_preferences(None);
+        let ws_avail: BTreeSet<String> = ["gemini", "claude", "oc-spaced", "oc-blank"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let normalized_coder = RecordedParticipant {
+            provider: "oc-orig".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            family: Some("openai".to_owned()),
+            bound_agent_id: None,
+        };
+        assert!(
+            ws_policy
+                .select_tie_breaker(
+                    &ws_prefs,
+                    &ws_avail,
+                    &cooldowns,
+                    &rotated_author,
+                    None,
+                    std::slice::from_ref(&normalized_coder),
+                    std::slice::from_ref(&fam_reviewer),
+                )
+                .is_none(),
+            "untrimmed ` OpenAI ` and whitespace-only policy families must not evade same-model exclusion"
+        );
+
+        // An explicitly recorded whitespace-only family (`Some("   ")`) must NOT
+        // fall through to the current policy family when the provider's family
+        // changed after coding — it must fail closed against identically named
+        // candidates on other families.
+        let blank_recorded_coder = RecordedParticipant {
+            provider: "oc-upper".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            family: Some("   ".to_owned()),
+            bound_agent_id: None,
+        };
+        let (blank_tb, blank_indep) = case_policy
+            .select_tie_breaker(
+                &case_prefs,
+                &case_avail,
+                &cooldowns,
+                &rotated_author,
+                None,
+                std::slice::from_ref(&blank_recorded_coder),
+                std::slice::from_ref(&fam_reviewer),
+            )
+            .expect("only distinct model o3 should remain as Tier 3 OtherModel");
+        assert_eq!(blank_tb.provider, "oc-lower");
+        assert_eq!(
+            blank_tb.model, "o3",
+            "explicitly blank recorded family must fail closed and exclude gpt-5.4 on another family"
+        );
+        assert_eq!(
+            blank_indep,
+            order_up_core::review_disputes::TieBreakerIndependence::OtherModel
+        );
+        assert!(
+            case_policy.same_model(
+                &AgentActor {
+                    provider: "oc-lower".to_owned(),
+                    model: "gpt-5.4".to_owned(),
+                },
+                &blank_recorded_coder.as_actor(),
+                Some("   "),
+            ),
+            "same_model must fail closed for explicitly blank recorded family instead of falling back to current policy"
+        );
+
+        // Ordinary `select_reviewer` must also normalize families and fail closed
+        // when given an explicitly blank recorded author family, never awarding
+        // `OtherProvider` to an identically named model.
+        let single_same_model_avail: BTreeSet<String> =
+            ["oc-lower"].into_iter().map(String::from).collect();
+        let (rev_actor, rev_indep) = case_policy
+            .select_reviewer(
+                &case_prefs,
+                &single_same_model_avail,
+                &cooldowns,
+                &blank_recorded_coder.as_actor(),
+                Some("   "),
+            )
+            .expect("select_reviewer with blank recorded author family");
+        assert_eq!(rev_actor.provider, "oc-lower");
+        assert_eq!(rev_actor.model, "gpt-5.4");
+        assert_eq!(
+            rev_indep,
+            ReviewIndependence::FreshSession,
+            "blank recorded author family must not award OtherProvider or OtherModel to identically named gpt-5.4"
+        );
+        // Same-case-insensitive check on `select_reviewer` with untrimmed `" OpenAI "` vs `"openai"`.
+        let (_, rev_indep_case) = case_policy
+            .select_reviewer(
+                &case_prefs,
+                &single_same_model_avail,
+                &cooldowns,
+                &blank_recorded_coder.as_actor(),
+                Some(" OpenAI "),
+            )
+            .expect("select_reviewer with untrimmed mixed-case author family");
+        assert_eq!(
+            rev_indep_case,
+            ReviewIndependence::FreshSession,
+            "untrimmed mixed-case ` OpenAI ` must match `openai` in select_reviewer"
         );
     }
 }

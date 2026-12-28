@@ -1344,7 +1344,10 @@ impl OrderUpReadStore {
         }
         let mut workers: HashMap<String, Option<WorkingAgent>> = HashMap::new();
         for (run_id, agent_id, session, role) in sessions {
-            if matches!(role.as_str(), "implement" | "review" | "second-review") {
+            if matches!(
+                role.as_str(),
+                "implement" | "review" | "second-review" | "tie-breaker"
+            ) {
                 if workers.contains_key(&run_id) {
                     workers.insert(run_id, None);
                 } else {

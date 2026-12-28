@@ -95,7 +95,7 @@ pub use paseo_threads::{
     AnswerRunQuestionOutcome, AnswerRunQuestionRequest, AppendRunThreadEventRequest,
     CreatePaseoBindingRequest, CreateRunQuestionRequest, InsertBoundRunOutcome,
     RecordWorkerSessionRequest, RunPaseoBinding, RunQuestion, RunThreadEvent, RunThreadSnapshot,
-    RunWorkerSession,
+    RunWorkerSession, TieBreakerBudgetUncertainty, TieBreakerReservation,
 };
 pub use review_checks::{
     evaluate_quiet_checks, QuietReviewCheck, RecordReviewCheckHit, ReviewCheckHitRow,

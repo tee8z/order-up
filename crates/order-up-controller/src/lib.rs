@@ -43,6 +43,7 @@ pub mod pr_revise;
 pub mod pr_watch;
 mod quota_shadow;
 pub mod research_fanout;
+pub mod review_disputes;
 pub mod review_fanout;
 pub mod reviewer_eval;
 pub mod rollout_receipts;

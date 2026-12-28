@@ -6082,7 +6082,7 @@ impl ControllerStore {
         }
         if !matches!(
             req.role.as_str(),
-            "implement" | "review" | "second-review" | "advisor" | "recon"
+            "implement" | "review" | "second-review" | "tie-breaker" | "advisor" | "recon"
         ) {
             return Err(OrderUpError::InvalidInput(format!(
                 "invalid session usage role `{}`",

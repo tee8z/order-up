@@ -652,6 +652,240 @@ pub async fn mark_thread_parent_unavailable(
     Ok(())
 }
 
+/// Structured diagnostic payload explaining why historical review evidence could
+/// not be verified cleanly before reserving the one-per-run tie-breaker budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TieBreakerBudgetUncertainty {
+    reason: String,
+}
+
+impl TieBreakerBudgetUncertainty {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+/// Outcome of atomically checking and reserving the one-per-run independent
+/// tie-breaker budget inside a single SQLite write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TieBreakerReservation {
+    /// Budget was verified unused and durably reserved for this session.
+    Reserved,
+    /// A prior tie-breaker session or review round already consumed the budget.
+    BudgetExhausted,
+    /// Historical review evidence was missing, malformed, or structurally invalid.
+    BudgetUncertain(TieBreakerBudgetUncertainty),
+}
+
+impl TieBreakerReservation {
+    fn uncertain(reason: impl Into<String>) -> Self {
+        Self::BudgetUncertain(TieBreakerBudgetUncertainty::new(reason))
+    }
+}
+
+/// Strict single-layer deserializer for `rounds.detail` budget verification.
+///
+/// Rejects non-objects and duplicate budget-relevant keys (`carried_forward`,
+/// `carried_review_from_head`, `carried_review_from_attempt`, `prior_review_detail`)
+/// before they can be collapsed by `serde_json::Value`.
+struct StrictReviewBudgetLayer {
+    has_tie_breaker: bool,
+    carried_forward: Option<serde_json::Value>,
+    carried_review_from_head: Option<serde_json::Value>,
+    carried_review_from_attempt: Option<serde_json::Value>,
+    prior_review_detail: Option<serde_json::Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for StrictReviewBudgetLayer {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct LayerVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for LayerVisitor {
+            type Value = StrictReviewBudgetLayer;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut layer = StrictReviewBudgetLayer {
+                    has_tie_breaker: false,
+                    carried_forward: None,
+                    carried_review_from_head: None,
+                    carried_review_from_attempt: None,
+                    prior_review_detail: None,
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "tie_breaker" => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                            layer.has_tie_breaker = true;
+                        }
+                        "carried_forward" => {
+                            if layer.carried_forward.is_some() {
+                                return Err(serde::de::Error::duplicate_field("carried_forward"));
+                            }
+                            layer.carried_forward = Some(map.next_value()?);
+                        }
+                        "carried_review_from_head" => {
+                            if layer.carried_review_from_head.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "carried_review_from_head",
+                                ));
+                            }
+                            layer.carried_review_from_head = Some(map.next_value()?);
+                        }
+                        "carried_review_from_attempt" => {
+                            if layer.carried_review_from_attempt.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "carried_review_from_attempt",
+                                ));
+                            }
+                            layer.carried_review_from_attempt = Some(map.next_value()?);
+                        }
+                        "prior_review_detail" => {
+                            if layer.prior_review_detail.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "prior_review_detail",
+                                ));
+                            }
+                            layer.prior_review_detail = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(layer)
+            }
+        }
+
+        deserializer.deserialize_map(LayerVisitor)
+    }
+}
+
+pub async fn reserve_tie_breaker_session(
+    conn: &mut SqliteConnection,
+    req: &RecordWorkerSessionRequest,
+    now: OffsetDateTime,
+) -> Result<TieBreakerReservation> {
+    if req.role != "tie-breaker" {
+        return Err(OrderUpError::InvalidInput(format!(
+            "reserve_tie_breaker_session requires role `tie-breaker`, got `{}`",
+            req.role
+        )));
+    }
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM run_worker_sessions WHERE run_id = ? AND role = 'tie-breaker'",
+    )
+    .bind(&req.run_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if existing > 0 {
+        return Ok(TieBreakerReservation::BudgetExhausted);
+    }
+
+    let review_details: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT detail FROM rounds WHERE run_id = ? AND kind = 'review'")
+            .bind(&req.run_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    const MAX_PRIOR_REVIEW_CHAIN_DEPTH: usize = 8;
+    for detail in review_details {
+        let Some(raw) = detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(TieBreakerReservation::uncertain(
+                "missing prior review detail prevents tie-breaker budget verification",
+            ));
+        };
+        let mut current_raw = raw.to_owned();
+        let mut depth = 0usize;
+        loop {
+            let layer: StrictReviewBudgetLayer = match serde_json::from_str(&current_raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok(TieBreakerReservation::uncertain(format!(
+                        "malformed prior review detail prevents tie-breaker budget verification: {err}"
+                    )));
+                }
+            };
+            if layer.has_tie_breaker {
+                return Ok(TieBreakerReservation::BudgetExhausted);
+            }
+            // Strictly validate carry-forward markers at every nesting level (never
+            // relying on tolerant bool/string decoders that coerce malformed markers).
+            let carried_forward = match layer.carried_forward.as_ref() {
+                None => false,
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Ok(TieBreakerReservation::uncertain(
+                        "malformed carried_forward marker prevents tie-breaker budget verification",
+                    ));
+                }
+            };
+            let carried_from_head = match layer.carried_review_from_head.as_ref() {
+                None => false,
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => true,
+                Some(_) => {
+                    return Ok(TieBreakerReservation::uncertain(
+                        "malformed carried_review_from_head marker prevents tie-breaker budget verification",
+                    ));
+                }
+            };
+            let carried_from_attempt = match layer.carried_review_from_attempt.as_ref() {
+                None => false,
+                Some(serde_json::Value::Number(n)) if n.as_i64().is_some_and(|v| v > 0) => true,
+                Some(_) => {
+                    return Ok(TieBreakerReservation::uncertain(
+                        "malformed carried_review_from_attempt marker prevents tie-breaker budget verification",
+                    ));
+                }
+            };
+            let has_carry_marker = carried_forward || carried_from_head || carried_from_attempt;
+            match layer.prior_review_detail {
+                None => {
+                    if has_carry_marker {
+                        return Ok(TieBreakerReservation::uncertain(
+                            "carried review wrapper is missing required prior_review_detail",
+                        ));
+                    }
+                    break;
+                }
+                Some(serde_json::Value::String(next_raw)) if !next_raw.trim().is_empty() => {
+                    depth += 1;
+                    if depth >= MAX_PRIOR_REVIEW_CHAIN_DEPTH {
+                        return Ok(TieBreakerReservation::uncertain(
+                            "carried review detail chain exceeded maximum depth",
+                        ));
+                    }
+                    current_raw = next_raw;
+                }
+                Some(_) => {
+                    return Ok(TieBreakerReservation::uncertain(
+                        "malformed carried review detail prevents tie-breaker budget verification",
+                    ));
+                }
+            }
+        }
+    }
+
+    record_worker_session(conn, req, now).await?;
+    Ok(TieBreakerReservation::Reserved)
+}
+
 pub async fn record_worker_session(
     conn: &mut SqliteConnection,
     req: &RecordWorkerSessionRequest,
