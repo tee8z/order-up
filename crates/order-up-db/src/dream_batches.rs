@@ -448,17 +448,44 @@ pub(crate) async fn check_retry(
         return Ok(());
     };
     let groups = history(conn, Some(&key.target)).await?;
+    if let Some(other) = groups
+        .values()
+        .flatten()
+        .find(|r| r.id != run.id && (r.active() || r.draft()))
+    {
+        let action = if other.question {
+            "Use Cancel on that waiting run to release the target, then try again."
+        } else {
+            "Resolve that run before retrying."
+        };
+        return Err(OrderUpError::Conflict(format!(
+            "Consolidation already active on /runs/{}. {action}",
+            other.id
+        )));
+    }
     if run.is_cancelled()
         || groups
-            .values()
-            .flatten()
-            .any(|r| r.id != run.id && (r.active() || r.draft()))
-        || groups
             .get(&key)
-            .is_some_and(|v| v.iter().any(|r| r.merged()))
+            .is_some_and(|runs| runs.iter().any(|r| r.id == run.id && r.merged()))
     {
         return Err(OrderUpError::Conflict(
-            "Consolidation already active or delivered".into(),
+            "This consolidation was cancelled or merged.".into(),
+        ));
+    }
+    // A replaced head can merge without delivering anything. Check the frozen
+    // inputs, including partial delivery by a different batch, before resuming.
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_lessons WHERE target_id=? AND consolidated_at IS NULL
+         AND id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&key.target)
+    .bind(serde_json::json!(key.ids).to_string())
+    .fetch_one(conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    if pending != key.ids.len() as i64 {
+        return Err(OrderUpError::Conflict(
+            "Some consolidation lessons are no longer pending. Use Consolidate to refresh the batch.".into(),
         ));
     }
     Ok(())
