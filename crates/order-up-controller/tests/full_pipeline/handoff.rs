@@ -175,6 +175,25 @@ async fn denied_publication(stale: bool) {
     let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
     assert_eq!((run.attempt, run.head), (1, None));
     assert_eq!(unconsolidated(&h).await, 1);
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        summary: Some("Edited summary".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let snapshot =
+        h.db.read_handle()
+            .schedule_snapshot_fast(OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+    assert!(snapshot
+        .skill_consolidate
+        .batches
+        .iter()
+        .any(|batch| batch.run_id == id
+            && batch.blocks_target
+            && batch.reason == "publication_unavailable"));
     // Missing access is not retried automatically.
     assert_eq!(h.paseo.coder_prompts.lock().unwrap().len(), 1);
     retry(&h, &id).await;
@@ -438,5 +457,20 @@ async fn hosted_signed_draft(merged: Merged) {
     let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
     assert_eq!(run.stage, "merged", "{}", run.summary);
     assert_eq!(unconsolidated(&h).await, expected_left);
+    if expected_left > 0 {
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"consolidate_skills","target_id":"demo","min_lessons":1}))
+            .await
+            .unwrap();
+        assert_eq!(queued["queued"], true, "{queued}");
+        let next =
+            h.db.read_handle()
+                .run_by_id(queued["run_id"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(next.summary.contains(&id));
+    }
     close_writer(h.writer).await;
 }

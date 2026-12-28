@@ -91,13 +91,52 @@ enum Draft {
     None,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stop {
+    CodingSessionError,
+    PublicationUnavailable,
+    InvalidResult,
+    MissingResult,
+    RejectedHandoff,
+    WorkerReportedError,
+}
+
+impl Stop {
+    pub(crate) fn from_notice(value: Option<&str>) -> Option<Self> {
+        match value? {
+            "worker_missing_result" => Some(Self::MissingResult),
+            name => serde_json::from_value(serde_json::Value::String(name.into())).ok(),
+        }
+    }
+
+    fn legacy(summary: &str) -> Option<Self> {
+        // Only a controller-generated session error can authorize a retry.
+        if summary.starts_with(
+            "Coding session ended with an error. Category: coding_session_error. Attempt history: ",
+        ) {
+            return Some(Self::CodingSessionError);
+        }
+        [
+            "publication_unavailable",
+            "invalid_result",
+            "missing_result",
+            "rejected_handoff",
+            "worker_reported_error",
+        ]
+        .into_iter()
+        .find(|c| summary.contains(&format!("Category: {c}.")))
+        .and_then(|name| Self::from_notice(Some(name)))
+    }
+}
+
 struct Attempt {
     sequence: i64,
     id: String,
     stage: String,
     updated: String,
     draft: Draft,
-    summary: String,
+    stop: Option<Stop>,
     publishing: bool,
 }
 impl Attempt {
@@ -114,13 +153,19 @@ impl Attempt {
                     && matches!(self.draft, Draft::Closed | Draft::Merged)))
     }
     fn category(&self) -> Option<&'static str> {
-        [
-            "publication_unavailable",
-            "invalid_result",
-            "missing_result",
-        ]
-        .into_iter()
-        .find(|c| self.summary.contains(&format!("Category: {c}.")))
+        match self.stop? {
+            Stop::CodingSessionError => None,
+            Stop::PublicationUnavailable => Some("publication_unavailable"),
+            Stop::InvalidResult => Some("invalid_result"),
+            Stop::MissingResult => Some("missing_result"),
+            Stop::RejectedHandoff => Some("rejected_handoff"),
+            Stop::WorkerReportedError => Some("worker_reported_error"),
+        }
+    }
+    fn transient(&self) -> bool {
+        self.stage == "interrupted"
+            || (matches!(self.stage.as_str(), "needs_you" | "failed")
+                && self.stop == Some(Stop::CodingSessionError))
     }
 }
 
@@ -136,7 +181,7 @@ async fn history(
         && (!crate::scorers::has_table(conn, "publication_claims").await?
             || !crate::scorers::has_table(conn, "order_up_delivery_prs").await?);
     let sql = if legacy {
-        "SELECT rowid,target_id,task_spec,id,stage,updated,pr_url,summary,0,NULL FROM runs
+        "SELECT rowid,target_id,task_spec,id,stage,updated,pr_url,summary,0,NULL,NULL FROM runs
          WHERE task_spec LIKE '%skill-consolidate%' ORDER BY rowid DESC"
     } else {
         "SELECT r.rowid,r.target_id,r.task_spec,r.id,r.stage,r.updated,r.pr_url,r.summary,
@@ -144,7 +189,8 @@ async fn history(
          (SELECT CASE WHEN d.merged_at IS NOT NULL THEN 'merged'
                       WHEN d.closed_at IS NOT NULL THEN 'closed' ELSE 'open' END
           FROM order_up_delivery_prs d WHERE d.issue_ref=r.identifier AND d.url=r.pr_url
-          ORDER BY d.observed_at DESC LIMIT 1)
+          ORDER BY d.observed_at DESC LIMIT 1),
+         (SELECT value FROM settings WHERE key='dream_stop:'||r.id||':'||r.attempt)
          FROM runs r WHERE r.task_spec LIKE '%skill-consolidate%' AND (? IS NULL OR r.target_id = ?)
          ORDER BY r.rowid DESC"
     };
@@ -159,6 +205,7 @@ async fn history(
         String,
         bool,
         Option<String>,
+        Option<String>,
     );
     let query = sqlx::query_as::<_, Row>(sql);
     let rows = if legacy {
@@ -169,7 +216,9 @@ async fn history(
     .fetch_all(conn)
     .await
     .map_err(|e| OrderUpError::Database(e.to_string()))?;
-    for (sequence, target, spec, id, stage, updated, pr, summary, publishing, observed) in rows {
+    for (sequence, target, spec, id, stage, updated, pr, summary, publishing, observed, stored) in
+        rows
+    {
         if let Some(key) = Key::parse(&target, &spec) {
             let draft = match (stage.as_str(), observed.as_deref()) {
                 ("merged", _) | (_, Some("merged")) => Draft::Merged,
@@ -181,11 +230,18 @@ async fn history(
             };
             groups.entry(key).or_default().push(Attempt {
                 id,
-                stage,
                 updated,
                 draft,
                 sequence,
-                summary,
+                stop: if matches!(stage.as_str(), "needs_you" | "failed" | "interrupted") {
+                    stored.map_or_else(
+                        || Stop::legacy(&summary),
+                        |raw| serde_json::from_str(&raw).ok(),
+                    )
+                } else {
+                    None
+                },
+                stage,
                 publishing,
             });
         }
@@ -210,10 +266,10 @@ fn decision(key: &Key, runs: &[Attempt], now: OffsetDateTime) -> DreamBatch {
         (latest, "draft_unconfirmed")
     } else if let Some(r) = runs
         .iter()
-        .find(|r| r.category().is_some() || r.stage == "needs_you")
+        .find(|r| r.category().is_some() || (r.stage == "needs_you" && !r.transient()))
     {
         (r, r.category().unwrap_or("needs_you"))
-    } else if !matches!(latest.stage.as_str(), "failed" | "interrupted") {
+    } else if !latest.transient() {
         (latest, "stopped")
     } else if runs.len() >= 3 {
         (latest, "retry_budget_exhausted")
@@ -255,15 +311,37 @@ pub(crate) async fn summaries(
         let seq = latest.entry(&key.target).or_insert(runs[0].sequence);
         *seq = (*seq).max(runs[0].sequence);
     }
-    Ok(groups
-        .iter()
-        .map(|(key, runs)| {
-            let mut batch = decision(key, runs, now);
-            batch.blocks_target =
-                latest[&key.target] == runs[0].sequence && publication_block(&runs[0]);
-            batch
-        })
-        .collect())
+    let mut paused = BTreeSet::new();
+    let mut batches = Vec::new();
+    for (key, runs) in &groups {
+        let mut batch = decision(key, runs, now);
+        let newest = latest[&key.target] == runs[0].sequence;
+        batch.blocks_target = newest && publication_block(&runs[0]);
+        if batch.blocks_target
+            || runs.iter().any(|r| r.active() || r.draft())
+            || (newest && runs[0].draft == Draft::Unconfirmed && runs[0].stage != "cancelled")
+        {
+            paused.insert(&key.target);
+        }
+        if batch.reason == "merged" {
+            let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_lessons WHERE target_id=? AND consolidated_at IS NULL AND id IN (SELECT value FROM json_each(?)))")
+                .bind(&key.target).bind(serde_json::json!(key.ids).to_string())
+                .fetch_one(&mut *conn).await.map_err(|e| OrderUpError::Database(e.to_string()))?;
+            if pending {
+                batch.reason = "merged_pending_lessons".into();
+            }
+        }
+        batches.push(batch);
+    }
+    for batch in &mut batches {
+        if paused.contains(&batch.target_id)
+            && matches!(batch.reason.as_str(), "eligible" | "backoff")
+        {
+            batch.reason = "target_paused".into();
+            batch.next_eligible = None;
+        }
+    }
+    Ok(batches)
 }
 
 pub(crate) async fn guard(
@@ -315,7 +393,7 @@ pub(crate) async fn guard(
     }
     if let Some(runs) = groups.get(&key) {
         let batch = decision(&key, runs, now);
-        if batch.reason == "merged" || (!manual && batch.reason != "eligible") {
+        if !manual && batch.reason != "eligible" {
             return Ok(Admission::Suppress(batch));
         }
         req.initial_summary
@@ -359,6 +437,48 @@ pub(crate) async fn check_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_session_errors_retry_after_a_coder_stop() {
+        let key = Key {
+            target: "demo".into(),
+            area: None,
+            ids: BTreeSet::from(["lesson".into()]),
+        };
+        let now = time::macros::datetime!(2026-12-15 00:00 UTC);
+        let attempt = |summary: &str| Attempt {
+            sequence: 1,
+            id: "prior".into(),
+            stage: "needs_you".into(),
+            updated: "2026-12-10T00:00:00Z".into(),
+            draft: Draft::None,
+            stop: Stop::legacy(summary),
+            publishing: false,
+        };
+        let session = "Coding session ended with an error. Category: coding_session_error. Attempt history: /runs/demo";
+        assert_eq!(decision(&key, &[attempt(session)], now).reason, "eligible");
+        for summary in [
+            "Owner question",
+            "Verification failed",
+            "Invalid structured review: unknown field",
+            "Category: coding_session_error.",
+            "Unknown",
+        ] {
+            assert_eq!(decision(&key, &[attempt(summary)], now).reason, "needs_you");
+        }
+        for category in [
+            "missing_result",
+            "invalid_result",
+            "rejected_handoff",
+            "worker_reported_error",
+        ] {
+            let prior = attempt(&format!("Stopped. Category: {category}."));
+            assert_eq!(
+                decision(&key, &[attempt(session), prior], now).reason,
+                category
+            );
+        }
+    }
+
     #[test]
     fn batch_identity_uses_target_kind_area_and_set() {
         let a = r#"{"inputs":{"kind":"skill-consolidate","lesson_ids":["a","b"]}}"#;

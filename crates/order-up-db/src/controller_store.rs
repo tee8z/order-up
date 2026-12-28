@@ -1329,6 +1329,34 @@ impl ControllerStore {
             .await?;
         }
 
+        if run
+            .task_spec
+            .as_deref()
+            .is_some_and(|s| s.contains("skill-consolidate"))
+        {
+            // Retry increments attempt. A new stop on the same attempt supersedes
+            // its old cause, even if it is now an owner question.
+            let key = format!("dream_stop:{}:{}", run.id, run.attempt);
+            if req.stage == "needs_you" {
+                if let Some(stop) = crate::dream_batches::Stop::from_notice(req.notice.as_deref()) {
+                    self.set_setting(conn, &key, &serde_json::json!(stop))
+                        .await?;
+                } else {
+                    sqlx::query("DELETE FROM settings WHERE key=?")
+                        .bind(key)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(db_err)?;
+                }
+            } else if req.stage == "cancelled" {
+                sqlx::query("DELETE FROM settings WHERE key=?")
+                    .bind(key)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+
         if req.stage == "needs_you" {
             identify_owner_call(conn, &req.run_id, &req.summary, &stamp).await?;
         }
@@ -2057,6 +2085,7 @@ impl ControllerStore {
                 "Run changed. Refresh before resuming.".into(),
             ));
         }
+        crate::dream_batches::check_retry(conn, expected).await?;
         // A failed review response is recoverable. Never clear an owner's
         // decision, a cancellation, a failed check or an actual review verdict.
         if !expected.retained_review_interruption()
