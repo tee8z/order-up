@@ -1968,6 +1968,14 @@ mod tests {
     #[tokio::test]
     async fn active_process_in_clean_merged_worktree_stays_alive_and_unpruned() {
         struct ChildGuard(std::process::Child);
+        impl ChildGuard {
+            fn assert_running(&mut self, phase: &str) {
+                if let Some(status) = self.0.try_wait().expect("check worktree child status") {
+                    panic!("worktree child exited early {phase} ({status})");
+                }
+            }
+        }
+
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 let _ = self.0.kill();
@@ -1979,17 +1987,15 @@ mod tests {
         let (main_wt, wt_merged, _wt_dirty, _wt_unmerged) =
             init_isolated_repo_with_worktrees(tmp.path());
 
+        // The guard holds the pipe open so cat blocks throughout both active checks.
         let mut child_guard = ChildGuard(
-            Command::new("sleep")
-                .arg("30")
+            Command::new("cat")
+                .stdin(std::process::Stdio::piped())
                 .current_dir(&wt_merged)
                 .spawn()
-                .expect("spawn sleep in clean merged worktree"),
+                .expect("spawn cat in clean merged worktree"),
         );
-        assert!(
-            child_guard.0.try_wait().unwrap().is_none(),
-            "child process must be running"
-        );
+        child_guard.assert_running("after spawn");
 
         let state_dir = tmp.path().join("state");
         let db_path = state_dir.join("runs.sqlite3");
@@ -2019,10 +2025,7 @@ mod tests {
         );
         assert_eq!(spawned, 1);
         runtime.drain_post_merge().await;
-        assert!(
-            child_guard.0.try_wait().unwrap().is_none(),
-            "automated post-merge prune must never signal or kill live processes"
-        );
+        child_guard.assert_running("after post-merge prune");
         assert!(
             wt_merged.is_dir(),
             "clean merged worktree with active process must not be pruned"
@@ -2040,14 +2043,11 @@ mod tests {
         )
         .await
         .unwrap();
+        child_guard.assert_running("after periodic sweep");
         assert_eq!(sweep_active.repos_scanned, 1);
         assert_eq!(sweep_active.pruned_count, 0);
         assert_eq!(sweep_active.error_count, 0);
         assert!(sweep_active.prune_skipped_count >= 1);
-        assert!(
-            child_guard.0.try_wait().unwrap().is_none(),
-            "periodic sweep must never signal or kill live processes"
-        );
         assert!(wt_merged.is_dir());
         assert!(list_trash(&main_wt).unwrap().is_empty());
 
