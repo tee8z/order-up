@@ -1540,6 +1540,53 @@ pub(crate) fn parse_coder_messages<'a>(
     CoderThreadState::Running
 }
 
+/// Allow-listed reason that a remote coder reported no usable candidate.
+///
+/// Worker prose can hold private data, so only this category is surfaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoderFailureCategory {
+    PublicationUnavailable,
+    InvalidResult,
+    WorkerReported,
+}
+
+impl CoderFailureCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PublicationUnavailable => "publication_unavailable",
+            Self::InvalidResult => "invalid_result",
+            Self::WorkerReported => "worker_reported_error",
+        }
+    }
+}
+
+/// Classify the newest result block, mirroring [`parse_coder_messages`].
+pub(crate) fn coder_failure_in_messages<'a>(
+    messages_rev: impl Iterator<Item = &'a str>,
+) -> Option<CoderFailureCategory> {
+    for content in messages_rev {
+        let Some(val) = extract_fenced_json(content, CODER_RESULT_FENCE) else {
+            continue;
+        };
+        match parse_coder_messages(std::iter::once(content)) {
+            CoderThreadState::Running => continue,
+            CoderThreadState::Done(_) | CoderThreadState::NeedsInput(_) => return None,
+            CoderThreadState::Error(_) => {}
+        }
+        return Some(match val.get("status").and_then(Value::as_str) {
+            Some("error" | "failed") => {
+                if val.get("category").and_then(Value::as_str) == Some("publication_unavailable") {
+                    CoderFailureCategory::PublicationUnavailable
+                } else {
+                    CoderFailureCategory::WorkerReported
+                }
+            }
+            _ => CoderFailureCategory::InvalidResult,
+        });
+    }
+    None
+}
+
 /// Inspect a Buzz thread for a structured review verdict authored strictly by
 /// `expected_pubkey`.
 pub fn parse_review_reply(events: &[BuzzEvent], expected_pubkey: &str) -> Option<Value> {
@@ -2906,13 +2953,32 @@ impl Paseo for BuzzRelayClient {
         })
     }
 
+    async fn coder_failure_category(
+        &self,
+        agent_id: Uuid,
+    ) -> AdapterResult<Option<CoderFailureCategory>> {
+        let Some(binding) = self.get_binding(agent_id) else {
+            return Ok(None);
+        };
+        let events = self
+            .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
+            .await?;
+        Ok(coder_failure_in_messages(
+            events
+                .iter()
+                .rev()
+                .filter(|event| event.pubkey == binding.agent_pubkey)
+                .map(|event| event.content.as_str()),
+        ))
+    }
+
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
         let agent = self.agent_for_provider(&req.provider)?;
         let prompt = format!(
             "order up task `{title}` (run `{run}`, session `{session}`, model `{model}`).\n\n\
              {body}\n\n\
              For long tasks, you may post a fenced `{cp_fence}` JSON block (`completed_steps`, `verified_checks`, `next_step`, and optional pushed WIP `branch`/`head`) so recovery resumes cleanly without repeating work.\n\
-             When finished, push your signed branch to origin (and open a draft PR if running under a read-only daemon; do not merge) and reply in this thread with a fenced `{fence}` JSON block:\n\
+             When finished, push your signed branch to origin, open or update a draft PR (do not merge; omit `pr_url` only if the forge has no pull requests) and reply in this thread with a fenced `{fence}` JSON block:\n\
              ```{fence}\n\
              {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<optional-draft-pr-url>\"}}\n\
              ```\n\
@@ -3159,6 +3225,33 @@ impl NotifyChannel for BuzzNotifyClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coder_failure_categories_never_carry_worker_prose() {
+        let block = |body: &str| format!("```{CODER_RESULT_FENCE}\n{body}\n```");
+        let classify =
+            |body: &str| super::coder_failure_in_messages([block(body).as_str()].into_iter());
+        use super::CoderFailureCategory as Category;
+        assert_eq!(
+            classify(
+                r#"{"status":"error","category":"publication_unavailable","reason":"private"}"#
+            ),
+            Some(Category::PublicationUnavailable)
+        );
+        assert_eq!(
+            classify(r#"{"status":"error","category":"private text","reason":"private"}"#),
+            Some(Category::WorkerReported)
+        );
+        assert_eq!(
+            classify(r#"{"status":"done","head":"abc","branch":"feat/x"}"#),
+            Some(Category::InvalidResult)
+        );
+        assert_eq!(classify(r#"{"status":"needs_input","question":"?"}"#), None);
+        assert_eq!(
+            super::coder_failure_in_messages(["no block"].into_iter()),
+            None
+        );
+    }
+
     use super::*;
 
     #[test]

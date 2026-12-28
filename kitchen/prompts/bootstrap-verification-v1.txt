@@ -1,6 +1,4 @@
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, or access other machines. Leave all changes in the working tree; that is how you hand in your change.
-
-When you finish, order up takes over. It collects your changes, enforces the bootstrap allowlist (regular non-executable files strictly at `.order-up.toml` and `.agents/skills/**`), statically validates the drafted manifest and verification skill pillars, runs independent review, and opens a draft pull request for human review and manual merge. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to order up's verification.
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the bootstrap without the owner's decision, for example when repository setup or entrypoints are ambiguous. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 
