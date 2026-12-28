@@ -4543,6 +4543,237 @@ mod remote_paseo_tests {
     use super::*;
     use serde_json::json;
 
+    // Keep the wire text intact. A Value would erase duplicate keys before extraction.
+    #[derive(Clone, Copy)]
+    struct ReviewFixture {
+        role: &'static str,
+        original: &'static str,
+        correction: &'static str,
+        wrong_role: &'static str,
+        duplicate: &'static str,
+    }
+
+    fn review_fixtures() -> [ReviewFixture; 3] {
+        const PASS: &str = concat!(
+            r#"{"verdict":"pass","findings":[],"test_integrity":{"weakened":false,"#,
+            r#""hardcoded_or_special_cased":false,"notes":"ok"},"within_task_scope":true,"#,
+            r#""dispute_resolutions":[{"finding_id":"F1","decision":"accept","#,
+            r#""rationale":"Verified."}]}"#,
+        );
+        const ACCEPT: &str = concat!(
+            r#"{"resolutions":[{"finding_id":"F1","decision":"accept_coder","#,
+            r#""rationale":"Verified."}],"summary":"Accept F1."}"#,
+        );
+        let review = ReviewFixture {
+            role: "review",
+            original: PASS,
+            correction: concat!(
+                r#"{"verdict":"changes","findings":[],"test_integrity":{"weakened":false,"#,
+                r#""hardcoded_or_special_cased":false,"notes":"ok"},"within_task_scope":true,"#,
+                r#""dispute_resolutions":[{"finding_id":"F1","decision":"uphold","#,
+                r#""rationale":"Still fails."}]}"#,
+            ),
+            wrong_role: ACCEPT,
+            duplicate: r#"{"verdict":"changes","verdict":"pass"}"#,
+        };
+        [
+            review,
+            ReviewFixture {
+                role: "second-review",
+                ..review
+            },
+            ReviewFixture {
+                role: "tie-breaker",
+                original: ACCEPT,
+                correction: concat!(
+                    r#"{"resolutions":[{"finding_id":"F1","decision":"uphold_reviewer","#,
+                    r#""rationale":"Still fails."}],"summary":"Uphold F1."}"#,
+                ),
+                wrong_role: PASS,
+                duplicate: concat!(
+                    r#"{"resolutions":[{"finding_id":"F1","decision":"uphold_reviewer","#,
+                    r#""decision":"accept_coder","rationale":"Conflict."}],"summary":"Conflict."}"#,
+                ),
+            },
+        ]
+    }
+
+    // Keep the exponent as wire text. Its JSON syntax is valid even outside f64 range.
+    const STANDALONE_SCALARS: [&str; 5] = [
+        r#""changes""#,
+        "null",
+        "false",
+        "-9.75E+999",
+        "> `-9.75E+999`\n>",
+    ];
+
+    #[test]
+    fn review_fixture_remote_message_parity() {
+        use crate::buzz::{parse_review_reply_for_role, BuzzEvent};
+
+        let sender = "a".repeat(64);
+        for fixture in review_fixtures() {
+            let role = fixture.role;
+            let check = |messages: &[&str], expected: Option<&Value>| {
+                let events: Vec<_> = messages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| BuzzEvent {
+                        id: format!("{i:064x}"),
+                        pubkey: sender.clone(),
+                        content: (*text).to_owned(),
+                        created_at: i as i64,
+                    })
+                    .collect();
+                let logs: Vec<_> = messages
+                    .iter()
+                    .map(|text| json!({"type":"assistant_message","text":text}))
+                    .collect();
+                let buzz = parse_review_reply_for_role(&events, &sender, role);
+                let paseo = parse_remote_review_from_logs_for_role(&logs, role);
+                assert_eq!(buzz.as_ref(), expected, "Buzz {role} {messages:?}");
+                assert_eq!(paseo.as_ref(), expected, "Paseo {role} {messages:?}");
+            };
+            let original: Value = serde_json::from_str(fixture.original).unwrap();
+            let corrected: Value = serde_json::from_str(fixture.correction).unwrap();
+            let first = format!("```order-up-review\n{}\n```", fixture.original);
+            check(&["Still checking."], None);
+            check(&[&first], Some(&original));
+            check(&[&first, "Still checking."], Some(&original));
+            let check_tail = |tail: &str, expected: Option<&Value>| {
+                check(&[&first, tail], expected);
+                check(&[&format!("{first}\n{tail}")], expected);
+                check(&[&format!("{}\n{tail}", fixture.original)], expected);
+            };
+            for scalar in STANDALONE_SCALARS {
+                check_tail(scalar, None);
+            }
+            // A labeled scalar invalidates the stale ruling. Prose keeps the exact payload.
+            for (tail, expected) in [
+                ("> **Correction:**\n>\n> `tru`", None),
+                ("Update: _nu_", None),
+                ("Ruling: `-2.5E-`", None),
+                ("Final verdict: **false**, previous ruling withdrawn.", None),
+                ("Correction: `-2.5E-1`, previous ruling withdrawn.", None),
+                ("Update: nullable fields documented.", Some(&original)),
+                ("Correction: 2FA is enabled.", Some(&original)),
+                ("Example: `-2.5E-1`", Some(&original)),
+                ("-9.75E+999 samples", Some(&original)),
+            ] {
+                check_tail(tail, expected);
+            }
+            for (raw, expected) in [
+                (fixture.correction, Some(&corrected)),
+                (fixture.wrong_role, None),
+                (fixture.duplicate, None),
+                ("[true]", None),
+                ("[tru", None),
+                ("{\"broken\":", None),
+            ] {
+                check(&[&first, raw], expected);
+                check(&[&format!("{first}\n{raw}")], expected);
+                check(&[&format!("{first}\n```json\n{raw}\n```")], expected);
+                check(&[&format!("{first}\nCorrection: `{raw}`")], expected);
+                check(&[&first, &format!("> 1. **Correction:** {raw}")], expected);
+                check(&[&format!("{}{raw}", fixture.original)], expected);
+            }
+            check(&[&first, &format!("```json\n{}", fixture.correction)], None);
+        }
+    }
+
+    #[test]
+    fn review_fixture_envelope_precedence() {
+        for fixture in review_fixtures() {
+            let role = fixture.role;
+            let original: Value = serde_json::from_str(fixture.original).unwrap();
+            let corrected: Value = serde_json::from_str(fixture.correction).unwrap();
+            let extract = |value: Value| extract_remote_review_from_envelope(&value, role);
+            let output = |value: Value| extract(json!({"output":value,"text":original}));
+            assert_eq!(extract(json!({"output":"Still checking."})).unwrap(), None);
+            // A null field is absent. Text containing the JSON literal null is authoritative.
+            assert_eq!(output(Value::Null).unwrap(), Some(original.clone()));
+            for scalar in STANDALONE_SCALARS {
+                let stale = json!({"text":scalar,"result":original});
+                for result in [output(json!(scalar)), extract(stale)] {
+                    assert!(
+                        matches!(result, Err(AdapterError::Malformed { .. })),
+                        "{role} {scalar}"
+                    );
+                }
+            }
+            let last = json!({"text":"Still checking.", "result":original});
+            assert_eq!(extract(last).unwrap(), Some(original.clone()));
+            let broken = json!({"text":fixture.duplicate, "result":original});
+            assert!(matches!(
+                extract(broken),
+                Err(AdapterError::Malformed { .. })
+            ));
+            let fallback = json!({"output":"", "text":fixture.correction, "result":original});
+            assert_eq!(extract(fallback).unwrap(), Some(corrected.clone()));
+            assert_eq!(output(json!(fixture.correction)).unwrap(), Some(corrected));
+            for bad in [
+                json!(fixture.duplicate),
+                json!("{"),
+                json!([true]),
+                json!(false),
+            ] {
+                assert!(matches!(output(bad), Err(AdapterError::Malformed { .. })));
+            }
+
+            // Ordinary review forwards decoded payloads for evaluation, including a fenced
+            // scalar. Tie-breakers reject the wrong shape here. Neither can reuse stale text.
+            let wrong: Value = serde_json::from_str(fixture.wrong_role).unwrap();
+            for (field, expected) in [
+                (wrong.clone(), wrong.clone()),
+                (json!(fixture.wrong_role), wrong),
+                (json!("```json\nfalse\n```"), json!(false)),
+            ] {
+                let result = output(field);
+                if role == "tie-breaker" {
+                    assert!(matches!(result, Err(AdapterError::Malformed { .. })));
+                } else {
+                    let candidate = result.unwrap().unwrap();
+                    assert_eq!(candidate, expected, "{role}");
+                    assert!(evaluate_verdict(&candidate, &[]).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_fixture_role_evaluation() {
+        let expected = ["F1".to_owned()];
+        let unrelated = ["F2".to_owned()];
+        for fixture in review_fixtures() {
+            let role = fixture.role;
+            let original: Value = serde_json::from_str(fixture.original).unwrap();
+            let mut corrected: Value = serde_json::from_str(fixture.correction).unwrap();
+            if role == "tie-breaker" {
+                let first = evaluate_tie_breaker_verdict(&original, &expected).unwrap();
+                let last = evaluate_tie_breaker_verdict(&corrected, &expected).unwrap();
+                assert!(first.verdict().resolutions()[0].is_accept_coder());
+                assert!(last.verdict().resolutions()[0].is_uphold_reviewer());
+                assert!(evaluate_tie_breaker_verdict(&original, &unrelated).is_err());
+            } else {
+                let decide = |value: &Value, ids: &[String]| {
+                    evaluate_verdict_for_review_with_disputes(
+                        value,
+                        &[],
+                        Some(&[]),
+                        Some(ids),
+                        false,
+                    )
+                    .map(|(_, decision)| decision)
+                };
+                assert_eq!(decide(&original, &expected).unwrap(), "pass", "{role}");
+                assert_eq!(decide(&corrected, &expected).unwrap(), "changes", "{role}");
+                assert!(decide(&original, &unrelated).is_err(), "{role}");
+                corrected["verdict"] = json!("pass");
+                assert_eq!(decide(&corrected, &expected).unwrap(), "changes", "{role}");
+            }
+        }
+    }
+
     #[test]
     fn codex_cook_mode_translates_only_isolated_session_presets() {
         let runner = Arc::new(crate::command::TokioCommandRunner);
