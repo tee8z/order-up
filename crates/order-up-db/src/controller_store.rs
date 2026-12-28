@@ -832,6 +832,91 @@ async fn identify_owner_call(
 }
 
 const PR_OBSERVATION_VERSION: i64 = 1;
+const PR_OBSERVATION_PAGE_SIZE: i64 = 32;
+
+/// Volatile position within one sweep. Never use a SQLite rowid as run identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrObservationCursor {
+    start: i64,
+    through: i64,
+}
+
+/// Counts only. A missing next cursor ends this sweep, including on an empty table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrObservationPage {
+    pub scanned: usize,
+    pub repaired: u64,
+    pub next: Option<PrObservationCursor>,
+}
+
+/// Limit the indexed run range, not the number of missing observations. Freeze
+/// the upper bound so continuous appends cannot starve older invalidations.
+pub(crate) async fn repair_run_pr_observations(
+    conn: &mut SqliteConnection,
+    cursor: Option<PrObservationCursor>,
+) -> Result<Option<PrObservationPage>> {
+    if !crate::scorers::has_table(conn, "run_pr_observations").await? {
+        return Ok(None);
+    }
+    let (start, through) = match cursor {
+        Some(cursor) => (cursor.start, cursor.through),
+        None => {
+            let last: Option<i64> =
+                sqlx::query_scalar("SELECT rowid FROM runs ORDER BY rowid DESC LIMIT 1")
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+            (i64::MIN, last.unwrap_or(i64::MIN))
+        }
+    };
+    // Already current rows advance the cursor without copying their URLs.
+    // Snapshot the page before writing. Invalid or absent legacy IDs cannot
+    // name an observation but must still count against the scan budget.
+    let rows = sqlx::query(
+        "SELECT r.rowid AS position,
+                CASE WHEN o.run_id IS NULL AND typeof(r.id) = 'text'
+                     THEN CAST(r.id AS BLOB) END AS repair_id,
+                typeof(r.pr_url) AS kind,
+                CASE WHEN o.run_id IS NULL THEN CAST(r.pr_url AS BLOB) END AS raw
+         FROM runs r LEFT JOIN run_pr_observations o
+           ON o.run_id = r.id AND o.parser_version >= ?
+         WHERE r.rowid BETWEEN ? AND ?
+         ORDER BY r.rowid LIMIT ?",
+    )
+    .bind(PR_OBSERVATION_VERSION)
+    .bind(start)
+    .bind(through)
+    .bind(PR_OBSERVATION_PAGE_SIZE)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let scanned = rows.len();
+    let next = match rows.last() {
+        Some(last) if scanned == PR_OBSERVATION_PAGE_SIZE as usize => {
+            let position: i64 = last.try_get("position").map_err(db_err)?;
+            (position < through).then(|| PrObservationCursor {
+                start: position + 1,
+                through,
+            })
+        }
+        _ => None,
+    };
+    let mut repaired = 0;
+    for row in rows {
+        let id: Option<&[u8]> = row.try_get("repair_id").map_err(db_err)?;
+        let Some(run_id) = id.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+            continue;
+        };
+        let kind: &str = row.try_get("kind").map_err(db_err)?;
+        let raw: Option<&[u8]> = row.try_get("raw").map_err(db_err)?;
+        repaired += apply_pr_observation(conn, run_id, kind, raw).await?;
+    }
+    Ok(Some(PrObservationPage {
+        scanned,
+        repaired,
+        next,
+    }))
+}
 
 /// Read after the statement (including triggers), in the caller's write transaction.
 /// Migration 0043 invalidates on raw changes. A surviving observation describes
@@ -851,7 +936,19 @@ async fn observe_run_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result
     else {
         return Ok(());
     };
-    let observation = match (kind.as_str(), raw.as_deref()) {
+    apply_pr_observation(conn, run_id, &kind, raw.as_deref()).await?;
+    Ok(())
+}
+
+/// Compare identity, storage class and exact bytes (including NULL) again in
+/// the write. A stale snapshot or a newer parser result is a no-op.
+async fn apply_pr_observation(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    kind: &str,
+    raw: Option<&[u8]>,
+) -> Result<u64> {
+    let observation = match (kind, raw) {
         ("null", None) => PrUrlObservation::Blank,
         ("text", Some(bytes)) => match std::str::from_utf8(bytes) {
             Ok(url) => PrUrlObservation::parse(Some(url)),
@@ -870,7 +967,7 @@ async fn observe_run_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result
             Some(parts.number_digits()),
         ),
     };
-    sqlx::query(
+    let applied = sqlx::query(
         "INSERT INTO run_pr_observations
             (run_id, parser_version, state, observed_authority, repository, route, number_digits)
          SELECT id, ?, ?, ?, ?, ?, ? FROM runs
@@ -889,11 +986,11 @@ async fn observe_run_pr_url(conn: &mut SqliteConnection, run_id: &str) -> Result
     .bind(digits)
     .bind(run_id)
     .bind(kind)
-    .bind(raw.as_deref())
+    .bind(raw)
     .execute(conn)
     .await
     .map_err(db_err)?;
-    Ok(())
+    Ok(applied.rows_affected())
 }
 
 /// Pure SQLite store for controller mutations.

@@ -918,6 +918,18 @@ impl OrderUpWriteDb {
             .await
     }
 
+    /// Repair up to 32 run observations in one transaction. Pass `None` to
+    /// start or restart, then advance only on success. A missing page means
+    /// the schema is unavailable. A page with no next cursor ends the sweep.
+    #[sole_writer::write(conn)]
+    pub async fn repair_run_pr_observations(
+        &self,
+        cursor: Option<crate::controller_store::PrObservationCursor>,
+    ) -> std::result::Result<Option<crate::controller_store::PrObservationPage>, OrderWriteError>
+    {
+        crate::controller_store::repair_run_pr_observations(conn, cursor).await
+    }
+
     #[sole_writer::write(conn)]
     pub async fn record_coding_session(
         &self,
