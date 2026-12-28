@@ -5,6 +5,7 @@ import test from "node:test";
 
 register("./ts-resolve.mjs", import.meta.url);
 const { formatHealthMinutes, formatHealthPct } = await import("../shared/health.ts");
+const { MAX_RESPONSE_BYTES } = await import("../server/builder-board.ts");
 const { parseHealthPayload, readBuilderHealth, resolveHealthApi } = await import(
   "../server/health.ts"
 );
@@ -196,7 +197,7 @@ test("readBuilderHealth fetches loopback JSON and handles 404, bad JSON, and ove
     }
     if (mode === "huge") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(" ".repeat(300 * 1024));
+      res.end(" ".repeat(MAX_RESPONSE_BYTES + 1024));
       return;
     }
     if (req.url === "/api/health.json?hours=24") {
