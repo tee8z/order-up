@@ -329,6 +329,18 @@ configuration diff, not only the sandbox and sudo settings. Deploy a controller
 and verifier that know the `cook-nix` scope before you register it. An older
 build rejects the unknown scope and fails to load the registry for every target.
 
+For a broader NixOS module or flake update, add `scope = "nix-modules"` to the
+reviewed PR record. The diff must change at least one `nix/**/*.nix` file,
+`flake.nix`, or `flake.lock`. Flake files allow in-place `100644` edits only.
+Files under `nix/` must end in `.nix` and stay regular `100644` files.
+Unprotected files in the same PR must also stay regular `100644` files.
+Additions, edits, and deletions are allowed within those paths, so renames
+between allowed paths validate both endpoints under `--no-renames`. Verification
+refuses non-`.nix` scripts under `nix/`, `.order-up.toml`, `justfile`,
+workflows, `AGENTS.md`, executables, symlinks, gitlinks, and mode changes.
+Deploy a controller and verifier that recognize `nix-modules` before
+registering it in `projects.toml`.
+
 1. Update the branch to the current base. Have an independent reviewer inspect
    the exact commits, including every command and script that both policies run.
 2. After approval, the registry operator records the PR number and full lowercase

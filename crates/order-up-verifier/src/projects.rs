@@ -705,7 +705,7 @@ policy_review = { pr = 42, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", he
         assert!(without_review.policy_review.take().is_some());
         assert_ne!(without_review.digest(), digest(&ver_reg["external"]));
         assert!(ver_reg["external"]["policy_review"].get("scope").is_none());
-        for scope in ["doctest-ci", "cook-nix"] {
+        for scope in ["doctest-ci", "cook-nix", "nix-modules"] {
             let scoped = raw.replace("pr = 42,", &format!("pr = 42, scope = \"{scope}\","));
             std::fs::write(&path, scoped).unwrap();
             let controller = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
