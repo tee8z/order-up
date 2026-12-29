@@ -21206,6 +21206,15 @@ async fn check_rejected_draft_retry(still_draft: bool) {
 
 #[tokio::test]
 async fn isolated_allow_root_agents_md_edits_reflected_in_prompt_and_policy() {
+    check_isolated_publish_policy(None).await;
+}
+
+#[tokio::test]
+async fn isolated_pr_revision_pins_the_verified_existing_branch_and_head() {
+    check_isolated_publish_policy(Some(77)).await;
+}
+
+async fn check_isolated_publish_policy(revision: Option<u64>) {
     let dir = TempDir::new().unwrap();
     let roster = dir.path().join("buzz-agents.json");
     let token = dir.path().join("manager.token");
@@ -21248,11 +21257,24 @@ async fn isolated_allow_root_agents_md_edits_reflected_in_prompt_and_policy() {
         mock_manager.clone();
     h.controller = h.controller.with_direct_sandbox_manager(manager.clone());
 
-    let queued = h
-        .controller
-        .handle_rpc(json!({"action":"queue", "issue_id":92, "seq":1, "target_id":"demo"}))
-        .await
-        .unwrap();
+    let (request, expected) = match revision {
+        Some(number) => {
+            let (_, head) = seed_order_up_pr(&h, number, REVISE_BRANCH);
+            (
+                revise_request(number),
+                Some(order_up_adapters::buzz::DirectPrRevision {
+                    number,
+                    branch: REVISE_BRANCH.into(),
+                    head,
+                }),
+            )
+        }
+        None => (
+            json!({"action":"queue", "issue_id":92, "seq":1, "target_id":"demo"}),
+            None,
+        ),
+    };
+    let queued = h.controller.handle_rpc(request).await.unwrap();
     let id = queued["run_id"].as_str().unwrap();
     let (stage, summary) = run_until_stage(&h, id, "coding", 10).await;
     assert_eq!(stage, "coding", "{summary}");
@@ -21284,6 +21306,11 @@ async fn isolated_allow_root_agents_md_edits_reflected_in_prompt_and_policy() {
         .get("ORDER_UP_PUBLISH_POLICY")
         .expect("ORDER_UP_PUBLISH_POLICY env");
     let policy: Value = serde_json::from_str(policy_raw).unwrap();
+    assert_eq!(started[0].job_events.revision, expected);
+    assert_eq!(
+        started[0].job_events.allow_open_revision,
+        revision.is_some()
+    );
     assert_eq!(policy["allow_root_agents_md_edits"], json!(true));
     let paths = policy["protected_paths"].as_array().unwrap();
     assert!(!paths.iter().any(|p| p.as_str() == Some("AGENTS.md")));

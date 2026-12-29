@@ -389,6 +389,15 @@ pub struct DirectJobScope {
     pub project: String,
 }
 
+/// Exact PR checked out by the controller for a direct revision job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectPrRevision {
+    pub number: u64,
+    pub branch: String,
+    pub head: String,
+}
+
 /// Controller-trusted job-event payload for `POST /v1/jobs/start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectJobEventsSpec {
@@ -405,6 +414,8 @@ pub struct DirectJobEventsSpec {
     pub ingest_token: Option<String>,
     #[serde(default)]
     pub allow_open_revision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<DirectPrRevision>,
     #[serde(default = "default_job_event_isolated")]
     pub isolated: bool,
 }
@@ -5057,6 +5068,7 @@ mod tests {
                 ),
                 ingest_token: Some("oue_scoped_token_1".to_owned()),
                 allow_open_revision: false,
+                revision: None,
                 isolated: true,
             },
             env: BTreeMap::new(),
@@ -5087,6 +5099,7 @@ mod tests {
             );
             assert_eq!(payload["job_events"]["ingest_token"], "oue_scoped_token_1");
             assert_eq!(payload["job_events"]["allow_open_revision"], false);
+            assert!(payload["job_events"].get("revision").is_none());
             assert_eq!(payload["job_events"]["isolated"], true);
             assert!(payload["job_events"].get("owner").is_none());
             assert!(payload["job_events"].get("grant").is_none());
