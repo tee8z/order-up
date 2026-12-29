@@ -1555,6 +1555,13 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
     )
     .await
     .unwrap();
+    // Legacy read-only snapshots have no publication journal or area in the task.
+    for (id, lessons) in [("first", vec!["a", "b"]), ("second", vec!["b", "a", "b"])] {
+        sqlx::query("INSERT INTO runs(id, issue_id, identifier, title, instructions, fingerprint, stage, created, updated, task_spec)
+        VALUES (?, -1, ?, ?, '', '', 'needs_you', '2026-12-09T17:00:00Z', '2026-12-09T17:00:00Z', ?)")
+        .bind(id).bind(id).bind(id).bind(serde_json::json!({"inputs":{"kind":"skill-consolidate","lesson_ids":lessons}}).to_string())
+        .execute(&mut conn).await.unwrap();
+    }
     drop(conn);
 
     for (path, expected_fragments) in [
@@ -1589,6 +1596,9 @@ async fn evals_providers_health_and_builder_html_pages_render_under_strict_csp()
                 "Proposed regression checks",
                 "/runs/newer",
                 "/runs/older",
+                "needs_you · 2 runs",
+                "/runs/first",
+                "/runs/second",
                 "Automation &amp; schedule",
                 "Weekday triage",
                 "Builder watcher",

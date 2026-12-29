@@ -53,6 +53,11 @@ pub const ACTIVE_STAGES: &[&str] = &[
     "pr_open",
 ];
 
+/// Setting that holds the last head the Land Queue verified before merging.
+pub fn verified_landing_head_key(run_id: &str) -> String {
+    format!("verified_landing_head:{run_id}")
+}
+
 /// Terminal run stages.
 pub const TERMINAL_STAGES: &[&str] = &[
     "done",
@@ -579,6 +584,9 @@ pub struct RecordTerminalPrRequest {
     pub attempt: i64,
     pub expected_stage: String,
     pub expected_pr_url: Option<String>,
+    /// Head that GitHub reported for a merged PR.
+    #[serde(default)]
+    pub merged_head: Option<String>,
     pub terminal_stage: String,
     pub pr_url: String,
     pub opened_at: String,
@@ -1582,6 +1590,14 @@ impl ControllerStore {
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
 
+        // Includes live question replies and retained PR verification. Direct
+        // retry SQL uses the same guard before incrementing the attempt.
+        if TERMINAL_STAGES.contains(&run.stage.as_str())
+            && ACTIVE_STAGES.contains(&req.stage.as_str())
+        {
+            crate::dream_batches::check_retry(conn, &run).await?;
+        }
+
         // A retry can reproduce the rejected commit. Preserve the owner's retry
         // path instead of advertising a candidate that can never be published.
         let rejection;
@@ -1644,6 +1660,32 @@ impl ControllerStore {
                 &stamp,
             )
             .await?;
+        }
+
+        if run
+            .task_spec
+            .as_deref()
+            .is_some_and(|s| s.contains("skill-consolidate"))
+        {
+            // Retry increments attempt. A new stop on the same attempt supersedes
+            // its old cause, even if it is now an owner question.
+            let key = format!("dream_stop:{}:{}", run.id, run.attempt);
+            if matches!(req.stage.as_str(), "needs_you" | "interrupted") {
+                use crate::dream_batches::Stop;
+                let stop = if req.stage == "interrupted" {
+                    Stop::Interrupted
+                } else {
+                    Stop::from_notice(req.notice.as_deref()).unwrap_or(Stop::Owner)
+                };
+                self.set_setting(conn, &key, &serde_json::json!(stop))
+                    .await?;
+            } else if req.stage == "cancelled" {
+                sqlx::query("DELETE FROM settings WHERE key=?")
+                    .bind(key)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+            }
         }
 
         if req.stage == "needs_you" {
@@ -1945,6 +1987,7 @@ impl ControllerStore {
             .run_by_id(conn, run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{run_id}` not found")))?;
+        crate::dream_batches::check_retry(conn, &run).await?;
         if run.retained_review_interruption() {
             return Err(OrderUpError::InvalidInput(
                 "Review stopped without a verdict. Check the existing worker and use resume_pr on the retained draft.".into(),
@@ -2373,6 +2416,7 @@ impl ControllerStore {
                 "Run changed. Refresh before resuming.".into(),
             ));
         }
+
         // A failed review response is recoverable. Never clear an owner's
         // decision, a cancellation, a failed check or an actual review verdict.
         if !expected.retained_review_interruption()
@@ -3170,7 +3214,16 @@ impl ControllerStore {
             now,
         )
         .await?;
-        if req.terminal_stage == "merged" {
+        if req.terminal_stage == "merged"
+            && self
+                .verified_delivery(
+                    conn,
+                    &req.run_id,
+                    &req.expected_stage,
+                    req.merged_head.as_deref(),
+                )
+                .await?
+        {
             self.mark_run_consolidated_lessons_on_merge(
                 conn,
                 &req.run_id,
@@ -3195,6 +3248,91 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         Ok(())
+    }
+
+    pub async fn run_stage(&self, conn: &mut SqliteConnection, run_id: &str) -> Result<String> {
+        sqlx::query_scalar("SELECT stage FROM runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)
+    }
+
+    /// Whether a merged head is one that Order Up verified: the candidate of a
+    /// run at or past publication, or a head the Land Queue verified and merged.
+    pub async fn verified_delivery(
+        &self,
+        conn: &mut SqliteConnection,
+        run_id: &str,
+        stage: &str,
+        merged_head: Option<&str>,
+    ) -> Result<bool> {
+        let Some(merged_head) = merged_head.filter(|head| !head.is_empty()) else {
+            return Ok(false);
+        };
+        let candidate: Option<String> = sqlx::query_scalar("SELECT head FROM runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?
+            .flatten();
+        let published = matches!(
+            stage,
+            "ready"
+                | "publish_queued"
+                | "publishing"
+                | "publication_retry"
+                | "publication_attention"
+                | "pr_open"
+        );
+        if published && candidate.as_deref() == Some(merged_head) {
+            return Ok(true);
+        }
+        let landed: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+            .bind(verified_landing_head_key(run_id))
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        Ok(landed
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+            .is_some_and(|head| head == merged_head))
+    }
+
+    /// Stop a coding attempt for the owner, finishing its worker session in the
+    /// same transaction. Returns `false`, writing nothing, when the run was
+    /// cancelled or has moved past this attempt's coding stage.
+    pub async fn stop_coding_for_owner(
+        &self,
+        conn: &mut SqliteConnection,
+        attempt: i64,
+        agent_id: &str,
+        event: &RecordRunEventRequest,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let active: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM runs WHERE id = ? AND attempt = ? AND stage = 'coding' AND cancel = 0",
+        )
+        .bind(&event.run_id)
+        .bind(attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if active.is_none() {
+            return Ok(false);
+        }
+        crate::paseo_threads::update_worker_session_by_agent(
+            conn,
+            &event.run_id,
+            attempt,
+            "implement",
+            agent_id,
+            "failed",
+            event.notice.as_deref(),
+            now,
+        )
+        .await?;
+        self.record_run_event(conn, event, now).await?;
+        Ok(true)
     }
 
     pub async fn record_late_abandoned_pr(
@@ -7025,4 +7163,28 @@ pub(crate) async fn has_coder_activity(
     .fetch_one(conn)
     .await
     .map_err(db_err)
+}
+
+impl ControllerStore {
+    pub(crate) async fn insert_with_provenance(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &InsertRunRequest,
+        repository: &str,
+        forge_authority: Option<&str>,
+        now: OffsetDateTime,
+    ) -> std::result::Result<InsertRunOutcome, crate::OrderWriteError> {
+        let target_id = req.target_id.clone();
+        let outcome = self.insert_run(conn, req, now).await?;
+        crate::scorers::record_run_repository_sql(
+            conn,
+            &outcome.run_id,
+            &target_id,
+            repository,
+            forge_authority,
+            now,
+        )
+        .await?;
+        Ok(outcome)
+    }
 }

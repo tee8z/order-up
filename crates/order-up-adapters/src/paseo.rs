@@ -2138,6 +2138,8 @@ pub enum ObservedSession {
         status: String,
         recovered_verdict: Option<Value>,
         remote_candidate: Option<RemoteCandidateRef>,
+        /// Why an errored remote coder delivered nothing, when its reply says.
+        failure: Option<crate::buzz::CoderFailureCategory>,
     },
     Conflict(String),
 }
@@ -2563,6 +2565,7 @@ pub trait Paseo: Send + Sync {
             status: detail.status,
             recovered_verdict: None,
             remote_candidate: None,
+            failure: None,
         }))
     }
 
@@ -3011,7 +3014,64 @@ impl WorkspaceEntry {
     }
 }
 
+/// Observed status of an identified coder whose reply could not be read.
+pub const REPLY_UNREAD_STATUS: &str = "reply_unread";
+
+/// What one hosted coder observation learned from a single log read.
+struct RemoteCoderObservation {
+    status: String,
+    remote_candidate: Option<RemoteCandidateRef>,
+    failure: Option<crate::buzz::CoderFailureCategory>,
+}
+
+impl RemoteCoderObservation {
+    fn new(status: String) -> Self {
+        Self {
+            status,
+            remote_candidate: None,
+            failure: None,
+        }
+    }
+}
+
 impl PaseoCliClient {
+    /// Apply the current turn's result block to an idle or errored session.
+    /// A failed or misaddressed read leaves the session identified but its
+    /// reply unread, so no decision is made from it.
+    async fn observe_remote_reply(&self, agent_id: Uuid, observation: &mut RemoteCoderObservation) {
+        let errored = observation.status == "error";
+        if observation.status != "idle" && !errored {
+            return;
+        }
+        let logs = match self.agent_logs(agent_id, 50).await {
+            Ok(logs) if logs.agent_id.as_deref() == Some(agent_id.to_string().as_str()) => logs,
+            _ => {
+                observation.status = REPLY_UNREAD_STATUS.to_owned();
+                return;
+            }
+        };
+        let turn = logs
+            .items
+            .rsplit(|item| item["type"] == "user_message")
+            .next()
+            .unwrap_or_default();
+        match parse_remote_coder_from_logs(turn) {
+            crate::buzz::CoderThreadState::Error(category) => {
+                observation.status = "error".to_owned();
+                observation.failure = Some(category);
+            }
+            _ if errored => {}
+            crate::buzz::CoderThreadState::Done(candidate) => {
+                observation.remote_candidate = Some(candidate);
+            }
+            crate::buzz::CoderThreadState::Running if declined_subscription(&logs.items) => {
+                observation.status = "subscription_busy".to_owned();
+            }
+            crate::buzz::CoderThreadState::Running
+            | crate::buzz::CoderThreadState::NeedsInput(_) => {}
+        }
+    }
+
     pub fn new(runner: Arc<dyn CommandRunner>, config: PaseoConfig) -> Self {
         Self { runner, config }
     }
@@ -3582,29 +3642,21 @@ impl Paseo for PaseoCliClient {
                 "The original coding session was archived".into(),
             )));
         }
-        let mut status = detail.status;
-        let mut remote_candidate = None;
-        if self.config.remote_mode && status == "idle" && !query.for_cleanup {
-            let logs = self.agent_logs(agent_id, 50).await?;
-            match parse_remote_coder_from_logs(&logs.items) {
-                crate::buzz::CoderThreadState::Done(candidate) => {
-                    remote_candidate = Some(candidate);
-                }
-                crate::buzz::CoderThreadState::NeedsInput(_) => {}
-                crate::buzz::CoderThreadState::Error(_) => {
-                    status = "error".to_owned();
-                }
-                crate::buzz::CoderThreadState::Running if declined_subscription(&logs.items) => {
-                    status = "subscription_busy".to_owned();
-                }
-                crate::buzz::CoderThreadState::Running => {}
-            }
+        let mut observation = RemoteCoderObservation::new(detail.status);
+        if self.config.remote_mode && !query.for_cleanup {
+            self.observe_remote_reply(agent_id, &mut observation).await;
         }
+        let RemoteCoderObservation {
+            status,
+            remote_candidate,
+            failure,
+        } = observation;
         Ok(Some(ObservedSession::Found {
             id: agent_id,
             status,
             recovered_verdict: None,
             remote_candidate,
+            failure,
         }))
     }
 
@@ -3615,29 +3667,21 @@ impl Paseo for PaseoCliClient {
                 "The attached coding session was archived".into(),
             )));
         }
-        let mut status = detail.status;
-        let mut remote_candidate = None;
-        if self.config.remote_mode && status == "idle" {
-            let logs = self.agent_logs(agent_id, 50).await?;
-            match parse_remote_coder_from_logs(&logs.items) {
-                crate::buzz::CoderThreadState::Done(candidate) => {
-                    remote_candidate = Some(candidate);
-                }
-                crate::buzz::CoderThreadState::NeedsInput(_) => {}
-                crate::buzz::CoderThreadState::Error(_) => {
-                    status = "error".to_owned();
-                }
-                crate::buzz::CoderThreadState::Running if declined_subscription(&logs.items) => {
-                    status = "subscription_busy".to_owned();
-                }
-                crate::buzz::CoderThreadState::Running => {}
-            }
+        let mut observation = RemoteCoderObservation::new(detail.status);
+        if self.config.remote_mode {
+            self.observe_remote_reply(agent_id, &mut observation).await;
         }
+        let RemoteCoderObservation {
+            status,
+            remote_candidate,
+            failure,
+        } = observation;
         Ok(Some(ObservedSession::Found {
             id: agent_id,
             status,
             recovered_verdict: None,
             remote_candidate,
+            failure,
         }))
     }
 
@@ -3737,6 +3781,7 @@ impl Paseo for PaseoCliClient {
             status: detail.status,
             recovered_verdict: recovered,
             remote_candidate: None,
+            failure: None,
         }))
     }
 
@@ -3793,6 +3838,7 @@ impl Paseo for PaseoCliClient {
                  If your signed branch and draft PR are ready for independent checks, return the \
                  exact pushed branch, full 40-hex head and draft PR URL in the original fenced `order-up-result` JSON block with status done. \
                  State any pending checks separately. Otherwise return a fenced `order-up-result` JSON block with status error and a concise reason. \
+                 If signing, pushing or opening the draft was unavailable, add \"category\":\"publication_unavailable\". \
                  Never guess a ref or report an incomplete change as done.".into(),
                 "--behavior".into(),
                 "queue".into(),
@@ -3819,7 +3865,7 @@ impl Paseo for PaseoCliClient {
                 "{prefixed_body}\n\n\
                  Ending the turn ends this coding attempt. Do not end with a progress update or wait for a background notification. \
                  Finish required local checks in this turn. Do not poll or wait for external CI. Report pending checks separately and return the result immediately after opening or updating the draft PR. Order Up verifies CI independently.\n\
-                 When finished, push your signed branch to origin, open a draft PR (do not merge), and end your reply with a fenced `{fence}` JSON block:\n\
+                 When finished, push your signed branch to origin, open or update a draft PR (do not merge; omit `pr_url` only if the forge has no pull requests), and end your reply with a fenced `{fence}` JSON block:\n\
                  ```{fence}\n\
                  {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<draft-pr-url>\"}}\n\
                  ```\n\

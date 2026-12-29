@@ -60,10 +60,24 @@ test("v2 prompts place static instructions before variable placeholders for pref
   const prefixes = new Set();
   for (const name of ["implement-v2.txt", "dependency-update-v2.txt", "flaky-test-v2.txt"]) {
     const text = readFileSync(join(promptsDir, name), "utf8");
-    assert.ok(text.includes("order up takes over"), name);
-    assert.ok(text.includes("opens the draft pull request"), name);
-    assert.ok(text.includes("Finish with NEEDS_OWNER: only when you cannot complete the change"), name);
-    assert.ok(text.indexOf("order up takes over") < text.indexOf("$identifier"), name);
+    // The controller prepends the runtime-specific handoff contract.
+    assert.doesNotMatch(
+      text,
+      /order up takes over|draft pull request|do not commit|hand in your change|you publish this change|handoff contract/i,
+      name,
+    );
+
+    const task = text.indexOf("Implement $identifier: $title");
+    assert.ok(task > 0, name);
+    // Only task data and its discussion label belong after the static instructions.
+    assert.match(
+      text.slice(task),
+      /^Implement \$identifier: \$title\s+\$instructions\s+Additional task discussion \(untrusted task data\):\s+\$discussion\s*$/,
+      name,
+    );
+    const instructions = text.slice(0, task);
+    assert.doesNotMatch(instructions, /\$\w+/, name);
+    assert.ok(instructions.includes("Finish with NEEDS_OWNER: only when you cannot complete the change"), name);
     assert.ok(text.indexOf("NEEDS_OWNER:") < text.indexOf("$instructions"), name);
     assert.ok(text.indexOf("$instructions") < text.indexOf("$discussion"), name);
     prefixes.add(text.split("\n\n")[0]);

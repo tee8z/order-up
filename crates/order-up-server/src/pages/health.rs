@@ -835,6 +835,40 @@ fn render_self_correction_and_schedule(
                     }
 
                     @if let Some(sched) = schedule {
+                        @for batch in &sched.skill_consolidate.batches {
+                            @if batch.reason == "merged_pending_lessons" {
+                                div class="small" {
+                                    (batch.target_id) " · Lessons remain pending after "
+                                    a href=(format!("/runs/{}",encode_segment(&batch.run_id))) { "this merge" }
+                                    ". Automatic replay is blocked. Check the merged changes, then choose Consolidate if needed."
+                                }
+                            }
+                            @if batch.blocks_target {
+                                div class="small" {
+                                    (batch.target_id) " · publication_unavailable · All scheduled batches paused. Restore publishing access, then retry "
+                                    a href=(format!("/runs/{}",encode_segment(&batch.run_id))) { "this run" }
+                                    " or choose Consolidate."
+                                }
+                            }
+                            @if matches!(batch.reason.as_str(),"draft_unconfirmed"|"cancelled_with_pr") {
+                                div class="small" {
+                                    (batch.target_id) " · Check the PR on "
+                                    a href=(format!("/runs/{}",encode_segment(&batch.run_id))) { "the prior run" }
+                                    " before choosing Consolidate. Its status is unconfirmed."
+                                }
+                            }
+                            details class="small" {
+                                summary {
+                                    (batch.target_id) " · " (batch.area.as_deref().unwrap_or("all areas"))
+                                    " · " (batch.reason) " · " (batch.run_ids.len()) " runs"
+                                    " · Next eligible " (batch.next_eligible.as_deref().unwrap_or("—"))
+                                }
+                                @for id in &batch.run_ids {
+                                    a href=(format!("/runs/{}", encode_segment(id))) { "Run " (id) }
+                                    " "
+                                }
+                            }
+                        }
                         @if let Some(pr) = &sched.skill_consolidate.latest_run_pr_url {
                             div class="small" {
                                 "Latest skill-consolidate PR: " (pr_link(pr))

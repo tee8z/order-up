@@ -21,6 +21,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+use order_up_adapters::buzz::CoderFailureCategory;
+
 use order_up_adapters::cluster::SandboxControl;
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
 use order_up_adapters::error::{AdapterError, AdapterResult};
@@ -32,7 +34,7 @@ use order_up_adapters::paseo::{
     extract_attempt_events, ordered_review_schema, provider_limit_notice, summarize_agent_logs,
     tie_breaker_schema, verdict_schema_for_review_with_disputes, CoderResumeTarget,
     FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
-    ProviderFailure, ReviewFinding, FRICTION_FIELDS,
+    ProviderFailure, ReviewFinding, FRICTION_FIELDS, REPLY_UNREAD_STATUS,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -69,6 +71,7 @@ use order_up_db::{
 };
 
 use crate::config::{AgentActor, AgentPolicy, ControllerConfig, RecordedParticipant};
+use crate::handoff::Handoff;
 use crate::integrity::{
     compare_commits, diff_cached_raw_entries, diff_raw_entries, protected_diff_entries_for_target,
     requires_attention, scan_commit_range_secrets, scan_staged_secrets, RawDiffEntry,
@@ -81,6 +84,18 @@ use crate::pr_evidence::{
 };
 use crate::pr_revise::parse_pr_in_repository;
 use crate::stages::plan_from_repo_with_fallback;
+
+#[derive(Debug)]
+struct CodingStop {
+    notice: &'static str,
+    summary: String,
+}
+impl std::fmt::Display for CodingStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+impl std::error::Error for CodingStop {}
 
 /// Maximum automatic coder revision rounds triggered by an independent review
 /// returning `verdict = "changes"` before escalating to `needs_you`.
@@ -1266,6 +1281,8 @@ const CODER_EVENT_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const CODER_PERIODIC_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(600);
 /// Short backoff for a coder whose subscription is reserved by another thread.
 const SUBSCRIPTION_BUSY_COOLDOWN_SECS: u64 = 10 * 60;
+/// Failed observations of one worker before the run stops for the owner.
+const MAX_UNREAD_OBSERVATIONS: u32 = 10;
 const MAX_ATTEMPT_POLL_TRACKER: usize = 4096;
 
 /// Bounded, self-pruning poll throttle keyed by `(run_id, attempt)`.
@@ -1452,6 +1469,8 @@ impl AttemptPollTracker {
 pub(crate) struct CoderPollTrackers {
     events: AttemptPollTracker,
     checkpoints: AttemptPollTracker,
+    /// Consecutive failed observations of one attempt's worker.
+    unread: BTreeMap<(String, i64), u32>,
 }
 
 impl CoderPollTrackers {
@@ -1459,12 +1478,31 @@ impl CoderPollTrackers {
         Self {
             events: AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER),
             checkpoints: AttemptPollTracker::new(MAX_ATTEMPT_POLL_TRACKER),
+            unread: BTreeMap::new(),
         }
     }
 
     fn remove_attempt(&mut self, run_id: &str, attempt: i64) {
         self.checkpoints.remove(run_id, attempt);
         self.events.remove(run_id, attempt);
+        self.clear_unread(run_id, attempt);
+    }
+
+    /// Count one failed observation. True once the retry bound is reached,
+    /// which also resets the count.
+    fn unread_bound_reached(&mut self, run_id: &str, attempt: i64) -> bool {
+        let key = (run_id.to_owned(), attempt);
+        let count = self.unread.entry(key.clone()).or_default();
+        *count += 1;
+        let reached = *count >= MAX_UNREAD_OBSERVATIONS;
+        if reached {
+            self.unread.remove(&key);
+        }
+        reached
+    }
+
+    fn clear_unread(&mut self, run_id: &str, attempt: i64) {
+        self.unread.remove(&(run_id.to_owned(), attempt));
     }
 }
 
@@ -3385,7 +3423,9 @@ impl PipelineContext {
                     stage: next_stage.to_owned(),
                     summary: msg,
                     stamp: None,
-                    notice: None,
+                    notice: err
+                        .downcast_ref::<CodingStop>()
+                        .map(|stop| stop.notice.to_owned()),
                     emit_outbox: true,
                 })
                 .await;
@@ -3444,11 +3484,27 @@ impl PipelineContext {
                 for_cleanup: false,
             })
             .await;
+        // Only a confirmed absence permits another launch.
         let agent_id = match observed {
             Ok(Some(ObservedSession::Found { id, .. })) => id,
-            Ok(Some(ObservedSession::Conflict(message))) if cook.is_some() => bail!("{message}"),
-            Err(err) if cook.is_some() => return Err(err.into()),
-            _ => return Ok(false),
+            Ok(Some(ObservedSession::Conflict(message))) => bail!("{message}"),
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                tracing::warn!(run_id = %run.id, %error, "could not look up the earlier coder");
+                let reached = self
+                    .coder_poll_trackers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .unread_bound_reached(&run.id, run.attempt);
+                if !reached {
+                    // Leave the run queued and look again on the next tick.
+                    return Ok(true);
+                }
+                bail!(
+                    "Order Up could not confirm whether the earlier worker exists, so it did not launch another. Category: worker_lookup_failed. Attempt history: {}",
+                    self.attempt_history_link(&run.id)
+                );
+            }
         };
         let saved_ws = self
             .db
@@ -4651,7 +4707,8 @@ impl PipelineContext {
             .copied()
             .filter(|path| !(profile.allow_root_agents_md_edits && *path == "AGENTS.md"))
             .collect();
-        let mut prompt = self.build_coder_prompt(run, &flaky_note, &extra_context);
+        let mut prompt =
+            self.build_coder_prompt(run, profile.signoff, &flaky_note, &extra_context);
         if ordinary {
             prompt.push_str("\n\n");
             prompt.push_str(RUST_DESIGN_GUIDANCE);
@@ -5129,6 +5186,56 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         Ok(self.paseo.request_coder_result(agent_id).await?)
     }
 
+    /// Keep the same worker while its reply cannot be read. At the bound, stop
+    /// for the owner: without the reply, no retry is safe to decide.
+    async fn wait_for_unread_reply(
+        &self,
+        run: &RunRow,
+        session: &order_up_db::CodingSessionRow,
+        repo: &Path,
+        agent_id: Uuid,
+    ) -> Result<()> {
+        let reached = self
+            .coder_poll_trackers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unread_bound_reached(&run.id, run.attempt);
+        if !reached {
+            return Ok(());
+        }
+        self.capture_checkpoint_best_effort(
+            run,
+            repo,
+            &session.base,
+            "coder_error",
+            Some(&session.session),
+            Some(&session.provider),
+            Some(&session.model),
+            Some("The worker reply could not be read."),
+            false,
+        )
+        .await;
+        // A cancel or a newer attempt wins: the guarded write then does nothing.
+        self.db
+            .stop_coding_for_owner(
+                run.attempt,
+                agent_id.to_string(),
+                RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "needs_you".to_owned(),
+                    summary: format!(
+                        "Order Up could not read the worker's reply, so it recorded no result and started no retry. Check the worker, then retry. Category: reply_unreadable. Attempt history: {}",
+                        self.attempt_history_link(&run.id)
+                    ),
+                    stamp: None,
+                    notice: Some("reply_unreadable".to_owned()),
+                    emit_outbox: true,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Observe an active coding session; when `idle`, package, scan, integrity-check,
     /// sign commit, stage candidate bundle, and enqueue `verification_queued`.
     async fn step_observe_coder(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
@@ -5171,20 +5278,30 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let Some(obs) = observed else {
             return Ok(()); // Still registering; wait for next poll.
         };
-        let (agent_id, status, remote_candidate) = match obs {
+        let (agent_id, status, remote_candidate, failure) = match obs {
             ObservedSession::Conflict(msg) => bail!("{msg}"),
             ObservedSession::Found {
                 id,
                 status,
                 remote_candidate,
+                failure,
                 ..
-            } => (id, status, remote_candidate),
+            } => (id, status, remote_candidate, failure),
         };
         if session.agent_id.is_none() {
             self.db
                 .update_coding_session_agent(run.id.clone(), run.attempt, agent_id.to_string())
                 .await?;
         }
+        if status == REPLY_UNREAD_STATUS {
+            return self
+                .wait_for_unread_reply(run, &session, &repo, agent_id)
+                .await;
+        }
+        self.coder_poll_trackers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_unread(&run.id, run.attempt);
         if status == "subscription_busy" && self.is_remote_runtime() {
             self.ingest_coder_attempt_events(run, agent_id, true).await;
             self.db
@@ -5220,8 +5337,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         } else {
             None
         };
+        // Another attempt cannot grant access, so a denial is never retried.
+        let denied = failure == Some(CoderFailureCategory::PublicationUnavailable);
         // A failed container can surface as an errored thread before the next poll.
-        if status == "error" && self.is_remote_runtime() {
+        if status == "error" && self.is_remote_runtime() && !denied {
             if let Some(control) = &self.sandbox_control {
                 if let Ok(Some(sb)) = control.checkpoint_status(&session.session).await {
                     if sb.failed_before_work() {
@@ -5248,8 +5367,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .unwrap_or_else(|e| e.into_inner())
                 .checkpoints
                 .remove(&run.id, run.attempt);
-            let failure = match idle_limit {
-                Some(failure) => Some(failure),
+            let provider_failure = match idle_limit {
+                Some(limit) => Some(limit),
+                None if denied => None,
                 None => self
                     .paseo
                     .wait_provider_failure(agent_id)
@@ -5257,7 +5377,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .ok()
                     .flatten(),
             };
-            if let Some(failure) = failure {
+            if let Some(failure) = provider_failure {
                 let policy = self.config.load_agent_policy();
                 let until =
                     self.db.now().unix_timestamp() as f64 + (policy.cooldown_hours as f64) * 3600.0;
@@ -5331,6 +5451,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     failure.as_str()
                 );
             }
+            let error_summary = format!(
+                "Coding session ended with an error. Category: {}.",
+                failure.map_or("coding_session_error", CoderFailureCategory::as_str)
+            );
             let _ = self
                 .db
                 .append_attempt_events(
@@ -5343,7 +5467,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         tool_name: Some("coder".to_owned()),
                         target: Some(session.provider.clone()),
                         status: Some("fail".to_owned()),
-                        summary: "Coding session ended with an error.".to_owned(),
+                        summary: error_summary.clone(),
                         digest: None,
                         source_event_id: format!("coder:error:{}:{}", run.attempt, agent_id),
                     }],
@@ -5358,7 +5482,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     Some(&session.session),
                     Some(&session.provider),
                     Some(&session.model),
-                    Some("Coding session ended with an error."),
+                    Some(&error_summary),
                     false,
                 )
                 .await;
@@ -5372,18 +5496,37 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await;
                 drop(cook_session.cleanup());
             }
+            let history = self.attempt_history_link(&run.id);
+            if denied {
+                // A cancel or a newer attempt wins: the guarded write then does nothing.
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "The worker could not sign, push or open the draft, so nothing was delivered. Grant publication access, then retry. Category: publication_unavailable. Attempt history: {history}"
+                            ),
+                            stamp: None,
+                            notice: Some("publication_unavailable".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
             if self
-                .try_auto_recover_coder(
-                    run,
-                    "coder_error",
-                    cp_id.as_deref(),
-                    "Coding session ended with an error.",
-                )
+                .try_auto_recover_coder(run, "coder_error", cp_id.as_deref(), &error_summary)
                 .await
             {
                 return Ok(());
             }
-            bail!("Coding session ended with an error. Inspect the Paseo thread.");
+            bail!(CodingStop {
+                notice: failure.map_or("coding_session_error", CoderFailureCategory::as_str),
+                summary: format!("{error_summary} Attempt history: {history}"),
+            });
         }
         if status != "idle" {
             // Early Voltage/Buzz Sandbox failure/tombstone detection: if the K8s Sandbox
@@ -5596,6 +5739,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         // Owner questions above must retain the same checkout for the reply.
         let mut cook_for_cleanup = cook.clone();
+        // Set while the worker's reported delivery is being checked.
+        let mut checking_handoff = false;
         let packaging_result: Result<()> = async {
             // Coder finished -> package changes in `repo`.
             self.db
@@ -5627,6 +5772,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             )
         };
         let revise = pr_revise_inputs(run.task_spec.as_deref());
+        checking_handoff = remote_candidate.is_some();
         if let (Some(rv), Some(remote)) = (&revise, &remote_candidate) {
             if remote.branch != rv.head_branch {
                 bail!(
@@ -5698,9 +5844,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await?;
             }
             let tree = self.git.rev_parse(&repo, "HEAD^{tree}").await?;
+            checking_handoff = false;
             (fetched, tree, Some(remote.branch), remote.pr_url)
-        } else if self.config.runtime == order_up_core::config::RuntimeMode::Remote {
-            let missing_msg = "Worker stopped without a usable result: missing `order-up-result` block with a pushed branch and 40-hex commit SHA. Retry or cancel this run.";
+        } else if self.is_remote_runtime() {
+            let missing_msg = format!(
+                "Worker stopped without a usable result: missing `order-up-result` block with a pushed branch and 40-hex commit SHA. Retry or cancel this run. Category: missing_result. Attempt history: {}",
+                self.attempt_history_link(&run.id)
+            );
             let _ = self
                 .db
                 .update_worker_session_by_agent(
@@ -5716,7 +5866,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .record_run_event(RecordRunEventRequest {
                     run_id: run.id.clone(),
                     stage: "needs_you".to_owned(),
-                    summary: missing_msg.to_owned(),
+                    summary: missing_msg,
                     stamp: None,
                     notice: Some("worker_missing_result".to_owned()),
                     emit_outbox: true,
@@ -6027,7 +6177,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .await;
             drop(cook_session.cleanup());
         }
-        packaging_result
+        packaging_result.map_err(|err| {
+            if !checking_handoff {
+                return err;
+            }
+            // Bounded so the category and link survive summary truncation.
+            let detail: String = err.to_string().chars().take(2000).collect();
+            anyhow!(
+                "{detail} Category: rejected_handoff. Attempt history: {}",
+                self.attempt_history_link(&run.id)
+            )
+        })
     }
 
     async fn defer_verification(
@@ -11582,6 +11742,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             self.db
                 .settle_existing_terminal_pr(
                     info.url.clone(),
+                    info.head_ref_oid.clone(),
                     RecordRunEventRequest {
                         run_id: run.id.clone(),
                         stage,
@@ -11842,6 +12003,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 self.db
                     .settle_existing_terminal_pr(
                         pr_url,
+                        head.to_owned(),
                         RecordRunEventRequest {
                             run_id: run.id.clone(),
                             stage,
@@ -12261,9 +12423,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .map_err(|_| "Check GitHub for the review before retrying manually.")
     }
 
-    fn build_coder_prompt(&self, run: &RunRow, flaky_note: &str, remote_context: &str) -> String {
+    /// Assemble the coder prompt under the one handoff contract of this runtime.
+    fn build_coder_prompt(
+        &self,
+        run: &RunRow,
+        signoff: bool,
+        flaky_note: &str,
+        remote_context: &str,
+    ) -> String {
+        let handoff = Handoff::for_runtime(self.is_remote_runtime());
+        format!(
+            "{}\n\n{}",
+            handoff.contract(signoff),
+            self.build_task_prompt(run, handoff, flaky_note, remote_context)
+        )
+    }
+
+    fn build_task_prompt(
+        &self,
+        run: &RunRow,
+        handoff: Handoff,
+        flaky_note: &str,
+        remote_context: &str,
+    ) -> String {
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK) {
-            let template = self.load_skill_consolidate_prompt();
+            let template = handoff.adapt_template(&self.load_skill_consolidate_prompt());
             let repeat_rules = skill_consolidate_repeat_rules(run.task_spec.as_deref());
             let repeat_rules_block = if repeat_rules.is_empty() {
                 "None.".to_owned()
@@ -12296,8 +12480,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             );
         }
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(REGRESSION_FIX_TASK) {
-            let template =
-                self.load_task_prompt("regression-fix-v1.txt", DEFAULT_REGRESSION_FIX_PROMPT);
+            let template = handoff.adapt_template(
+                &self.load_task_prompt("regression-fix-v1.txt", DEFAULT_REGRESSION_FIX_PROMPT),
+            );
             let mut extra_instructions = run.instructions.clone();
             if let Some(reg) = regression_fix_inputs(run.task_spec.as_deref()) {
                 extra_instructions.push_str(&format!(
@@ -12328,10 +12513,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             );
         }
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK) {
-            let template = self.load_task_prompt(
+            let template = handoff.adapt_template(&self.load_task_prompt(
                 "bootstrap-verification-v1.txt",
                 DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT,
-            );
+            ));
             let discussion = {
                 let extra = format!("{flaky_note}{remote_context}");
                 let trimmed = extra.trim();
@@ -12356,6 +12541,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             "Implement {}: {}\n\nAcceptance criteria:\n{}{}{}",
             run.identifier, run.title, run.instructions, flaky_note, remote_context
         )
+    }
+
+    /// Dashboard page that lists every attempt of a run.
+    fn attempt_history_link(&self, run_id: &str) -> String {
+        let base = self.config.public_url.as_deref().unwrap_or_default();
+        format!("{}/runs/{run_id}", base.trim_end_matches('/'))
     }
 
     fn load_skill_consolidate_prompt(&self) -> String {
@@ -12385,10 +12576,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     }
 }
 
-const DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT: &str = "\
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, or access other machines. Leave all changes in the working tree; that is how you hand in your change.
-
-When you finish, order up takes over. It collects your changes, enforces the bootstrap allowlist (regular non-executable files strictly at `.order-up.toml` and `.agents/skills/**`), statically validates the drafted manifest and verification skill pillars, runs independent review, and opens a draft pull request for human review and manual merge. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to order up's verification.
+pub(crate) const DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the bootstrap without the owner's decision, for example when repository setup or entrypoints are ambiguous. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 
@@ -12410,10 +12599,8 @@ Additional context (untrusted task data):
 $discussion
 ";
 
-const DEFAULT_REGRESSION_FIX_PROMPT: &str = "\
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, edit verification policy, or access other machines. Leave all source changes in the working tree; that is how you hand in your change.
-
-When you finish, order up takes over. It collects your changes, signs a candidate commit, runs the repository's verification (including red-to-green regression proof), has a separate reviewer check the change, and opens the draft pull request, where the owner reviews and merges it. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to order up's verification.
+pub(crate) const DEFAULT_REGRESSION_FIX_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy, edit verification policy, or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the change without the owner's decision, for example when requirements conflict or information is missing. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 
@@ -12430,10 +12617,8 @@ Additional task discussion (untrusted task data):
 $discussion
 ";
 
-const DEFAULT_SKILL_CONSOLIDATE_PROMPT: &str = "\
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, edit verification policy, or access other machines. Leave all source changes in the working tree; that is how you hand in your change.
-
-When you finish, Orderup takes over. It collects your changes, signs a candidate commit, runs the repository's verification, has a separate reviewer check the change, and opens a draft pull request, where the owner reviews and merges it. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to Orderup's verification.
+pub(crate) const DEFAULT_SKILL_CONSOLIDATE_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy, edit verification policy, or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the consolidation without the owner's decision, for example when repository rules directly contradict each other. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 

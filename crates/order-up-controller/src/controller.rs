@@ -513,6 +513,7 @@ pub struct DreamsTargetSweepOutcome {
 }
 
 struct SkillConsolidateQueueRequest<'a> {
+    trigger: order_up_db::DreamTrigger,
     area: Option<&'a str>,
     profile: &'a order_up_core::config::TargetProfile,
     target_id: &'a str,
@@ -525,13 +526,15 @@ struct SkillConsolidateQueueRequest<'a> {
 }
 
 enum SkillConsolidateQueueOutcome {
+    Skipped(order_up_db::DreamSkip),
     BelowThreshold {
         brief: ConsolidationBrief,
     },
     DryRun {
         brief: ConsolidationBrief,
     },
-    AlreadyActive {
+    Suppressed {
+        reason: String,
         run_id: String,
         stage: String,
         brief: ConsolidationBrief,
@@ -1838,13 +1841,7 @@ impl Controller {
         Self::ensure_direct_queue_allowed()?;
         let now_secs = self.deps.db.now().unix_timestamp();
 
-        let hold_active = self
-            .deps
-            .db
-            .setting_value("execution_hold")
-            .await?
-            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
-            .unwrap_or(false);
+        let hold_active = self.deps.db.read_handle().dreams_held().await?;
         let builder_reserved = if hold_active {
             false
         } else {
@@ -1898,6 +1895,7 @@ impl Controller {
             }
             match self
                 .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                    trigger: order_up_db::DreamTrigger::Scheduled,
                     area: None,
                     profile: &registry.targets[&target_id],
                     target_id: &target_id,
@@ -1945,18 +1943,33 @@ impl Controller {
                         unconsolidated_lessons: brief.total_unconsolidated,
                     });
                 }
-                Ok(SkillConsolidateQueueOutcome::AlreadyActive { run_id, brief, .. }) => {
+                Ok(SkillConsolidateQueueOutcome::Suppressed {
+                    run_id,
+                    brief,
+                    reason,
+                    ..
+                }) => {
                     recorded_checks.push((
                         target_id.clone(),
-                        "already_active".to_owned(),
+                        reason.clone(),
                         Some(run_id.clone()),
                         false,
                     ));
                     outcomes.push(DreamsTargetSweepOutcome {
                         target_id,
-                        outcome: "already_active".to_owned(),
+                        outcome: reason.clone(),
                         run_id: Some(run_id),
                         unconsolidated_lessons: brief.total_unconsolidated,
+                    });
+                }
+                Ok(SkillConsolidateQueueOutcome::Skipped(skip)) => {
+                    let outcome = skip.reason().to_owned();
+                    recorded_checks.push((target_id.clone(), outcome.clone(), None, false));
+                    outcomes.push(DreamsTargetSweepOutcome {
+                        target_id,
+                        outcome,
+                        run_id: None,
+                        unconsolidated_lessons: 0,
                     });
                 }
                 Ok(SkillConsolidateQueueOutcome::DryRun { .. }) => {}
@@ -3847,6 +3860,9 @@ impl Controller {
                                 .await;
                             continue;
                         }
+                    }
+                    if status == order_up_adapters::paseo::REPLY_UNREAD_STATUS {
+                        continue;
                     }
                     if status != "idle" && status != "error" {
                         let _ = self.deps.paseo.stop_agent(id).await;
@@ -7073,6 +7089,38 @@ impl Controller {
         task_spec: Option<String>,
         initial_summary: String,
     ) -> Result<(InsertRunOutcome, String)> {
+        let (req, repository, authority) = self.prepare_trackerless_run(
+            target_id,
+            title,
+            instructions,
+            requested_identifier,
+            ids,
+            attach_kind,
+            task_spec,
+            initial_summary,
+        )?;
+        let identifier = req.identifier.clone();
+        let outcome = self
+            .deps
+            .db
+            .insert_run_with_repository(req, repository, authority)
+            .await?;
+        Ok((outcome, identifier))
+    }
+
+    /// Shared insertion path for trackerless tasks and maintenance runs.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_trackerless_run(
+        &self,
+        target_id: &str,
+        title: String,
+        instructions: String,
+        requested_identifier: Option<&str>,
+        ids: TrackerlessIds,
+        attach_kind: Option<String>,
+        task_spec: Option<String>,
+        initial_summary: String,
+    ) -> Result<(InsertRunRequest, String, Option<String>)> {
         Self::ensure_direct_queue_allowed()?;
         if title.is_empty() || title.chars().count() > 240 {
             bail!("Title is required and must be at most 240 characters.");
@@ -7102,34 +7150,28 @@ impl Controller {
         };
         let fingerprint = trackerless_fingerprint(target_id, &title, &instructions);
 
-        let outcome = self
-            .deps
-            .db
-            .insert_run_with_repository(
-                InsertRunRequest {
-                    run_id: Some(run_id),
-                    issue_id: synthetic_issue_id,
-                    identifier: identifier.clone(),
-                    title,
-                    instructions,
-                    fingerprint,
-                    target_id: target_id.to_owned(),
-                    profile_hash: profile.digest(),
-                    stage_id: String::new(),
-                    stage_hash: None,
-                    stage_spec: None,
-                    task_spec,
-                    feedback_parent: None,
-                    attach_kind,
-                    initial_stage: "queued".to_owned(),
-                    initial_summary,
-                },
-                profile.repository.clone(),
-                profile.trusted_forge_authority(),
-            )
-            .await?;
-
-        Ok((outcome, identifier))
+        Ok((
+            InsertRunRequest {
+                run_id: Some(run_id),
+                issue_id: synthetic_issue_id,
+                identifier,
+                title,
+                instructions,
+                fingerprint,
+                target_id: target_id.to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec,
+                feedback_parent: None,
+                attach_kind,
+                initial_stage: "queued".to_owned(),
+                initial_summary,
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        ))
     }
 
     /// Resolve `(pr_number, pr_url)` for a PR-targeted run from `pr_url` and/or
@@ -7567,18 +7609,6 @@ impl Controller {
             return Ok(SkillConsolidateQueueOutcome::DryRun { brief });
         }
 
-        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
-        if let Some(existing) = active_runs.into_iter().find(|r| {
-            r.target_id == req.target_id
-                && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK)
-        }) {
-            return Ok(SkillConsolidateQueueOutcome::AlreadyActive {
-                run_id: existing.id,
-                stage: existing.stage,
-                brief,
-            });
-        }
-
         let title = req
             .title
             .unwrap_or_else(|| format!("Consolidate Orderup skills for {}", req.target_id));
@@ -7591,27 +7621,55 @@ impl Controller {
         let task_spec = serde_json::to_string(&json!({
             "inputs": {
                 "kind": SKILL_CONSOLIDATE_TASK,
+                "area": req.area,
                 "target_id": req.target_id,
                 "lesson_ids": brief.lesson_ids,
                 "repeat_rules": repeat_rule_lines,
             }
         }))?;
 
-        let (outcome, identifier) = self
-            .enqueue_trackerless_run(
-                req.target_id,
-                title,
-                brief.markdown.clone(),
-                req.requested_identifier,
-                TrackerlessIds::fresh("SKILLS"),
-                attach_kind,
-                Some(task_spec),
-                format!(
-                    "Queued skill consolidation for `{}` ({} lesson(s)).",
-                    req.target_id, brief.included_lessons
-                ),
+        let (request, repository, authority) = self.prepare_trackerless_run(
+            req.target_id,
+            title,
+            brief.markdown.clone(),
+            req.requested_identifier,
+            TrackerlessIds::fresh("SKILLS"),
+            attach_kind,
+            Some(task_spec),
+            format!(
+                "Queued skill consolidation for `{}` ({} lesson(s)).",
+                req.target_id, brief.included_lessons
+            ),
+        )?;
+        let identifier = request.identifier.clone();
+        let outcome = match self
+            .deps
+            .db
+            .insert_dream(
+                request,
+                order_up_db::DreamPolicy {
+                    limit,
+                    min_lessons,
+                    trigger: req.trigger,
+                },
+                repository,
+                authority,
             )
-            .await?;
+            .await?
+        {
+            order_up_db::DreamIntake::Skipped(reason) => {
+                return Ok(SkillConsolidateQueueOutcome::Skipped(reason))
+            }
+            order_up_db::DreamIntake::Queued(outcome) => outcome,
+            order_up_db::DreamIntake::Suppressed(batch) => {
+                return Ok(SkillConsolidateQueueOutcome::Suppressed {
+                    run_id: batch.run_id,
+                    stage: batch.stage,
+                    reason: batch.reason,
+                    brief,
+                })
+            }
+        };
 
         Ok(SkillConsolidateQueueOutcome::Queued {
             run_id: outcome.run_id,
@@ -7659,6 +7717,7 @@ impl Controller {
 
         match self
             .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
+                trigger: order_up_db::DreamTrigger::Owner,
                 area: request.area.as_deref().map(str::trim),
                 profile: &registry.targets[&target_id],
                 target_id: &target_id,
@@ -7671,6 +7730,9 @@ impl Controller {
             })
             .await?
         {
+            SkillConsolidateQueueOutcome::Skipped(reason) => Ok(
+                json!({"queued":false,"reason":reason.reason(),"message":"Refresh the consolidation brief."}),
+            ),
             SkillConsolidateQueueOutcome::BelowThreshold { brief } => Ok(json!({
                 "queued": false,
                 "dry_run": dry_run,
@@ -7700,14 +7762,15 @@ impl Controller {
                     brief.included_lessons
                 ),
             })),
-            SkillConsolidateQueueOutcome::AlreadyActive {
+            SkillConsolidateQueueOutcome::Suppressed {
+                reason,
                 run_id,
                 stage,
                 brief,
             } => Ok(json!({
                 "queued": false,
                 "dry_run": false,
-                "reason": "already_active",
+                "reason": reason,
                 "run_id": run_id,
                 "stage": stage,
                 "target_id": target_id,
@@ -7716,7 +7779,7 @@ impl Controller {
                 "lesson_ids": brief.lesson_ids,
                 "brief": brief,
                 "message": format!(
-                    "A skill-consolidate run (`{run_id}`) is already active for `{target_id}` in stage `{stage}`."
+                    "A skill-consolidate run (`{run_id}`) for `{target_id}` is in stage `{stage}` ({reason})."
                 ),
             })),
             SkillConsolidateQueueOutcome::Queued {

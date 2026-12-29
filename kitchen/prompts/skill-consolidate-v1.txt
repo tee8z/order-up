@@ -1,6 +1,4 @@
-Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, edit verification policy, or access other machines. Leave all source changes in the working tree; that is how you hand in your change.
-
-When you finish, Orderup takes over. It collects your changes, signs a candidate commit, runs the repository's verification, has a separate reviewer check the change, and opens a draft pull request, where the owner reviews and merges it. None of these steps is yours, and none of them is a decision to raise. Leave builds and tests to Orderup's verification.
+Follow repository instructions. Work only in this checkout. Do not deploy, edit verification policy, or access other machines.
 
 Finish with NEEDS_OWNER: only when you cannot complete the consolidation without the owner's decision, for example when repository rules directly contradict each other. Explain the decision and its options. A NEEDS_OWNER answer stops this attempt before verification.
 

@@ -355,6 +355,7 @@ async fn publication_late_and_terminal_writes_observe_only_accepted_changes() {
         attempt: 1,
         expected_stage: "pr_open".into(),
         expected_pr_url: None,
+        merged_head: None,
         terminal_stage: "closed".into(),
         pr_url: "https://github.com/Acme/Repo/pull/4".into(),
         opened_at: "2026-01-01T00:00:00Z".into(),

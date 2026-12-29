@@ -983,6 +983,7 @@ async fn atomic_setting_cas_and_multi_step_writes_prevent_races_and_partial_comm
         attempt: 1,
         expected_stage: "pr_open".to_owned(),
         expected_pr_url: Some(pr_url.clone()),
+        merged_head: None,
         terminal_stage: "merged".to_owned(),
         pr_url: pr_url.clone(),
         opened_at: "2026-12-09T10:00:00Z".to_owned(),
@@ -1415,6 +1416,7 @@ async fn durable_rejection_rolls_back_partial_writes_preflight_prevents_poisonin
     let settled = db
         .settle_existing_terminal_pr(
             pr_url.clone(),
+            String::new(),
             RecordRunEventRequest {
                 run_id: run2.run_id.clone(),
                 stage: "merged".to_owned(),

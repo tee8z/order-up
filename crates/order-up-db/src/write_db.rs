@@ -442,6 +442,29 @@ impl OrderUpWriteDb {
         self.controller.insert_run(conn, &req, now).await
     }
 
+    #[sole_writer::write(conn, now)]
+    pub async fn insert_dream(
+        &self,
+        req: InsertRunRequest,
+        policy: crate::DreamPolicy,
+        repository: String,
+        forge_authority: Option<String>,
+    ) -> std::result::Result<crate::DreamIntake, OrderWriteError> {
+        let mut req = req;
+
+        use crate::dream_batches::Admission;
+        match crate::dream_batches::guard(conn, &mut req, policy, now).await? {
+            Admission::Suppress(batch) => return Ok(crate::DreamIntake::Suppressed(batch)),
+            Admission::Skip(reason) => return Ok(crate::DreamIntake::Skipped(reason)),
+            Admission::Queue => {}
+        }
+        let outcome = self
+            .controller
+            .insert_with_provenance(conn, &req, &repository, forge_authority.as_deref(), now)
+            .await?;
+        Ok(crate::DreamIntake::Queued(outcome))
+    }
+
     /// Atomically inserts a new run row and persists its creation-time repository
     /// provenance in `run_provenance` inside one sole-writer transaction (`LAB-114`).
     #[sole_writer::write(conn, now)]
@@ -451,18 +474,10 @@ impl OrderUpWriteDb {
         repository: String,
         forge_authority: Option<String>,
     ) -> std::result::Result<InsertRunOutcome, OrderWriteError> {
-        let target_id = req.target_id.clone();
-        let outcome = self.controller.insert_run(conn, &req, now).await?;
-        crate::scorers::record_run_repository_sql(
-            conn,
-            &outcome.run_id,
-            &target_id,
-            &repository,
-            forge_authority.as_deref(),
-            now,
-        )
-        .await
-        .map_err(OrderWriteError::from)?;
+        let outcome = self
+            .controller
+            .insert_with_provenance(conn, &req, &repository, forge_authority.as_deref(), now)
+            .await?;
         Ok(outcome)
     }
 
@@ -667,6 +682,7 @@ impl OrderUpWriteDb {
     pub async fn settle_existing_terminal_pr(
         &self,
         pr_url: String,
+        merged_head: String,
         event: RecordRunEventRequest,
     ) -> std::result::Result<RunRow, OrderWriteError> {
         self.controller
@@ -680,11 +696,16 @@ impl OrderUpWriteDb {
                 now,
             )
             .await?;
+        let previous = self.controller.run_stage(conn, &event.run_id).await?;
+        let verified = self
+            .controller
+            .verified_delivery(conn, &event.run_id, &previous, Some(&merged_head))
+            .await?;
         let row = self.controller.record_run_event(conn, &event, now).await?;
         self.controller
             .delete_publication_claim(conn, &event.run_id)
             .await?;
-        if event.stage == "merged" {
+        if event.stage == "merged" && verified {
             self.controller
                 .mark_run_consolidated_lessons_on_merge(
                     conn,
@@ -903,6 +924,18 @@ impl OrderUpWriteDb {
     ) -> std::result::Result<(), OrderWriteError> {
         self.controller
             .mark_abandoned_checked(conn, &run_id, checked_unix)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn stop_coding_for_owner(
+        &self,
+        attempt: i64,
+        agent_id: String,
+        event: RecordRunEventRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .stop_coding_for_owner(conn, attempt, &agent_id, &event, now)
             .await
     }
 

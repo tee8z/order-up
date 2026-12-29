@@ -156,6 +156,7 @@ impl Paseo for RecordingPaseo {
                 status: "running".to_owned(),
                 recovered_verdict: None,
                 remote_candidate: None,
+                failure: None,
             }));
         }
         Ok(None)

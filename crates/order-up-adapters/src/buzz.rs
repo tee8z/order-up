@@ -1320,7 +1320,7 @@ pub enum CoderThreadState {
     Running,
     Done(RemoteCandidateRef),
     NeedsInput(String),
-    Error(String),
+    Error(CoderFailureCategory),
 }
 
 fn is_hex(s: &str, len: usize) -> bool {
@@ -1498,13 +1498,14 @@ pub(crate) fn parse_coder_messages<'a>(
                 return CoderThreadState::NeedsInput(question);
             }
             "error" | "failed" => {
-                let reason = val
-                    .get("reason")
-                    .or_else(|| val.get("error"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("remote Buzz coding agent reported failure")
-                    .to_owned();
-                return CoderThreadState::Error(reason);
+                // Only the allow-listed category leaves the worker's reply.
+                let denied =
+                    val.get("category").and_then(Value::as_str) == Some("publication_unavailable");
+                return CoderThreadState::Error(if denied {
+                    CoderFailureCategory::PublicationUnavailable
+                } else {
+                    CoderFailureCategory::WorkerReported
+                });
             }
             "done" | "ok" | "completed" => {
                 let head = val
@@ -1518,9 +1519,7 @@ pub(crate) fn parse_coder_messages<'a>(
                     .map(str::trim)
                     .unwrap_or("");
                 if !is_hex40(head) || !is_safe_branch_name(branch) {
-                    return CoderThreadState::Error(
-                        "remote Buzz coder returned invalid head SHA or branch name".to_owned(),
-                    );
+                    return CoderThreadState::Error(CoderFailureCategory::InvalidResult);
                 }
                 let pr_url = val
                     .get("pr_url")
@@ -1538,6 +1537,26 @@ pub(crate) fn parse_coder_messages<'a>(
         }
     }
     CoderThreadState::Running
+}
+
+/// Allow-listed reason that a remote coder reported no usable candidate.
+///
+/// Worker prose can hold private data, so only this category is surfaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoderFailureCategory {
+    PublicationUnavailable,
+    InvalidResult,
+    WorkerReported,
+}
+
+impl CoderFailureCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PublicationUnavailable => "publication_unavailable",
+            Self::InvalidResult => "invalid_result",
+            Self::WorkerReported => "worker_reported_error",
+        }
+    }
 }
 
 /// Inspect a Buzz thread for a structured review verdict authored strictly by
@@ -2835,20 +2854,40 @@ impl Paseo for BuzzRelayClient {
         let Some(binding) = self.get_binding(query.session) else {
             return Ok(None);
         };
-        let events = self
+        // The binding identifies the worker even when its thread cannot be read.
+        let events = match self
             .read_thread(&binding.channel_id, &binding.root_event_id, Some(&binding))
-            .await?;
+            .await
+        {
+            Ok(events) => events,
+            Err(_) => {
+                return Ok(Some(ObservedSession::Found {
+                    id: query.session,
+                    status: crate::paseo::REPLY_UNREAD_STATUS.to_owned(),
+                    recovered_verdict: None,
+                    remote_candidate: None,
+                    failure: None,
+                }));
+            }
+        };
+        // `read_thread` already starts at the latest launch or resume message,
+        // so ordinary conversation never hides an earlier result.
+        let mut failure = None;
         let (status, remote_candidate) = match parse_coder_reply(&events, &binding.agent_pubkey) {
             CoderThreadState::Running => ("running".to_owned(), None),
             CoderThreadState::Done(candidate) => ("idle".to_owned(), Some(candidate)),
             CoderThreadState::NeedsInput(_) => ("idle".to_owned(), None),
-            CoderThreadState::Error(_) => ("error".to_owned(), None),
+            CoderThreadState::Error(category) => {
+                failure = Some(category);
+                ("error".to_owned(), None)
+            }
         };
         Ok(Some(ObservedSession::Found {
             id: query.session,
             status,
             recovered_verdict: None,
             remote_candidate,
+            failure,
         }))
     }
 
@@ -2874,6 +2913,7 @@ impl Paseo for BuzzRelayClient {
             status: status.to_owned(),
             recovered_verdict: recovered,
             remote_candidate: None,
+            failure: None,
         }))
     }
 
@@ -2912,7 +2952,7 @@ impl Paseo for BuzzRelayClient {
             "order up task `{title}` (run `{run}`, session `{session}`, model `{model}`).\n\n\
              {body}\n\n\
              For long tasks, you may post a fenced `{cp_fence}` JSON block (`completed_steps`, `verified_checks`, `next_step`, and optional pushed WIP `branch`/`head`) so recovery resumes cleanly without repeating work.\n\
-             When finished, push your signed branch to origin (and open a draft PR if running under a read-only daemon; do not merge) and reply in this thread with a fenced `{fence}` JSON block:\n\
+             When finished, push your signed branch to origin, open or update a draft PR (do not merge; omit `pr_url` only if the forge has no pull requests) and reply in this thread with a fenced `{fence}` JSON block:\n\
              ```{fence}\n\
              {{\"status\":\"done\",\"head\":\"<40-hex-commit-sha>\",\"branch\":\"<pushed-branch>\",\"pr_url\":\"<optional-draft-pr-url>\"}}\n\
              ```\n\
@@ -3159,7 +3199,174 @@ impl NotifyChannel for BuzzNotifyClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coder_failure_categories_never_carry_worker_prose() {
+        use super::{CoderFailureCategory as Category, CoderThreadState as State};
+        let classify = |body: &str| {
+            let message = format!("```{CODER_RESULT_FENCE}\n{body}\n```");
+            super::parse_coder_messages(std::iter::once(message.as_str()))
+        };
+        assert_eq!(
+            classify(
+                r#"{"status":"error","category":"publication_unavailable","reason":"private"}"#
+            ),
+            State::Error(Category::PublicationUnavailable)
+        );
+        assert_eq!(
+            classify(r#"{"status":"error","category":"private text","reason":"private"}"#),
+            State::Error(Category::WorkerReported)
+        );
+        assert_eq!(
+            classify(r#"{"status":"done","head":"abc","branch":"feat/x"}"#),
+            State::Error(Category::InvalidResult)
+        );
+    }
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_finished_reply_survives_conversation_until_the_next_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker = "a".repeat(64);
+        let owner = "b".repeat(64);
+        let root = "c".repeat(64);
+        let cfg = BuzzConfig {
+            cli_path: PathBuf::from("/usr/local/bin/buzz"),
+            channel_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            notify_channel_id: None,
+            state_file: tmp.path().join("threads.json"),
+            agents: std::collections::BTreeMap::from([(
+                "codex-sandbox".to_owned(),
+                BuzzAgentConfig {
+                    pubkey: worker.clone(),
+                    family: "openai".to_owned(),
+                    models: vec!["gpt-5.4".to_owned()],
+                    review_model: None,
+                },
+            )]),
+            review_poll_interval_secs: 1,
+            timeout_secs: 10,
+            job_events: None,
+        };
+        let accepted = |id: &str| format!(r#"{{"event_id":"{id}","accepted":true,"message":""}}"#);
+        let resumed = "d".repeat(64);
+        let runner = Arc::new(StubBuzzRunner::new(vec![
+            accepted(&root),
+            accepted(&resumed),
+        ]));
+        let client = BuzzRelayClient::new(runner.clone(), cfg).unwrap();
+        let event = |id: &str, pubkey: &str, content: &str| BuzzEvent {
+            id: id.to_owned(),
+            pubkey: pubkey.to_owned(),
+            content: content.to_owned(),
+            created_at: 1_700_000_000,
+        };
+        let mut request = LaunchCoderRequest {
+            run_id: Uuid::new_v4(),
+            attempt: 1,
+            session: Uuid::new_v4(),
+            provider: "codex-sandbox".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            mode: "workspace-write".to_owned(),
+            cwd: tmp.path().to_path_buf(),
+            prompt: "Synthetic task".to_owned(),
+            title: "DEMO-1".to_owned(),
+            identifier: None,
+            project_name: None,
+            task_title: None,
+            kitchen_id: None,
+            repository: None,
+            target_id: None,
+            extra_env: Vec::new(),
+            resume: None,
+            workspace_id: None,
+        };
+        client.launch_coder(&request).await.unwrap();
+        let query = |session| FindSessionQuery {
+            run_id: request.run_id,
+            session,
+            role: "implement".to_owned(),
+            provider: "codex-sandbox".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            expected_cwd: tmp.path().to_path_buf(),
+            for_cleanup: false,
+        };
+        let observe = |session| {
+            let query = query(session);
+            let client = &client;
+            async move {
+                match client.find_coder(&query).await.unwrap() {
+                    Some(ObservedSession::Found {
+                        status,
+                        remote_candidate,
+                        failure,
+                        ..
+                    }) => (status, remote_candidate.map(|c| c.head), failure),
+                    other => panic!("unexpected observation: {other:?}"),
+                }
+            }
+        };
+
+        let head = "1".repeat(40);
+        let replies = [
+            (
+                format!(r#"{{"status":"done","head":"{head}","branch":"feat/synthetic"}}"#),
+                ("idle".to_owned(), Some(head.clone()), None),
+            ),
+            (
+                r#"{"status":"error","category":"publication_unavailable"}"#.to_owned(),
+                (
+                    "error".to_owned(),
+                    None,
+                    Some(CoderFailureCategory::PublicationUnavailable),
+                ),
+            ),
+        ];
+        let mut history = Vec::new();
+        for (result, expected) in replies {
+            history = vec![
+                event(&root, &owner, "task"),
+                event(
+                    "result",
+                    &worker,
+                    &format!("```{CODER_RESULT_FENCE}\n{result}\n```"),
+                ),
+                event("comment", &owner, "Thanks, one question."),
+                event("answer", &worker, "Answered in plain text."),
+            ];
+            *runner.thread.lock().unwrap() = Some(history.clone());
+            assert_eq!(observe(request.session).await, expected);
+            let inspected = client.inspect_agent(request.session).await.unwrap();
+            assert_eq!(inspected.status, expected.0);
+        }
+
+        // A resume in the same thread is a new turn: the old result is gone.
+        *runner.thread.lock().unwrap() = None;
+        let first = request.session;
+        request.session = Uuid::new_v4();
+        request.attempt = 2;
+        request.resume = Some(crate::paseo::CoderResumeTarget {
+            buzz_channel_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            buzz_thread_root: root.clone(),
+            buzz_agent_pubkey: worker.clone(),
+        });
+        client.launch_coder(&request).await.unwrap();
+        history.push(event(&resumed, &owner, "resume"));
+        history.push(event("progress", &worker, "Working on it."));
+        *runner.thread.lock().unwrap() = Some(history);
+        assert_ne!(first, request.session);
+        assert_eq!(
+            observe(request.session).await,
+            ("running".to_owned(), None, None)
+        );
+
+        // An unreadable thread keeps the bound worker identified.
+        *runner.thread.lock().unwrap() = None;
+        assert_eq!(
+            observe(request.session).await,
+            (crate::paseo::REPLY_UNREAD_STATUS.to_owned(), None, None)
+        );
+    }
 
     #[test]
     fn parse_coder_reply_ignores_non_agent_messages_and_validates_candidate() {

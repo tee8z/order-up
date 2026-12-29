@@ -2852,3 +2852,81 @@ fn commit_checks_keep_actions_job_identity_and_timing_for_observation() {
         (None, None)
     );
 }
+
+/// Observe one hosted coder whose session reports `status`, with these log replies.
+async fn observe_hosted_coder(
+    status: &str,
+    logs: AdapterResult<CommandOutput>,
+    agent_id: Uuid,
+) -> AdapterResult<Option<ObservedSession>> {
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&json!([{
+                "Id": agent_id.to_string(),
+                "Status": status,
+                "Provider": "codex",
+                "Model": "gpt-5.4",
+                "Cwd": "/tmp/work",
+                "Archived": false
+            }]))
+            .unwrap(),
+        ),
+        logs,
+    ]);
+    PaseoCliClient::new(runner, PaseoConfig::hosted("/tmp/home"))
+        .observe_coder_by_id(agent_id)
+        .await
+}
+
+fn coder_logs(agent_id: Uuid, items: serde_json::Value) -> AdapterResult<CommandOutput> {
+    MockCommandRunner::ok_stdout(
+        serde_json::to_vec(&json!({"agentId": agent_id.to_string(), "items": items})).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn hosted_coder_failures_come_from_the_current_identified_turn() {
+    use order_up_adapters::buzz::CoderFailureCategory;
+    let agent_id = Uuid::new_v4();
+    let denial = json!({"type":"assistant_message","text":
+        "```order-up-result\n{\"status\":\"error\",\"category\":\"publication_unavailable\",\"reason\":\"synthetic\"}\n```"});
+    let observed = |observation| match observation {
+        Some(ObservedSession::Found {
+            status, failure, ..
+        }) => (status, failure),
+        other => panic!("unexpected observation: {other:?}"),
+    };
+
+    for status in ["idle", "error"] {
+        let logs = coder_logs(agent_id, json!([denial.clone()]));
+        let found = observe_hosted_coder(status, logs, agent_id).await.unwrap();
+        assert_eq!(
+            observed(found),
+            (
+                "error".to_owned(),
+                Some(CoderFailureCategory::PublicationUnavailable)
+            )
+        );
+    }
+
+    // A denial from an earlier turn no longer applies.
+    let stale = coder_logs(
+        agent_id,
+        json!([
+            denial.clone(),
+            {"type":"user_message","text":"Continue."},
+            {"type":"assistant_message","text":"Working on it."}
+        ]),
+    );
+    let found = observe_hosted_coder("idle", stale, agent_id).await.unwrap();
+    assert_eq!(observed(found), ("idle".to_owned(), None));
+
+    // Another session's log, or an unreadable one, is never classified. The
+    // session stays identified so no second worker is launched for it.
+    let mismatched = coder_logs(Uuid::new_v4(), json!([denial]));
+    let failed = Err(AdapterError::unavailable("synthetic log failure"));
+    for logs in [mismatched, failed] {
+        let found = observe_hosted_coder("error", logs, agent_id).await.unwrap();
+        assert_eq!(observed(found), ("reply_unread".to_owned(), None));
+    }
+}
