@@ -189,6 +189,10 @@ pub struct ReviewFanoutPolicy {
     /// Per-specialist wait timeout string (default `"8m"`).
     #[serde(default = "default_specialist_timeout")]
     pub wait_timeout: String,
+    /// Optional per-lens preferred provider lists (for example `{ security = ["kitchen-maple"] }`).
+    /// Falls back cleanly to the primary reviewer when no preferred provider is enrolled/available.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lens_providers: BTreeMap<ReviewLens, Vec<String>>,
 }
 
 impl Default for ReviewFanoutPolicy {
@@ -201,6 +205,7 @@ impl Default for ReviewFanoutPolicy {
             targets: Vec::new(),
             specialist_model: None,
             wait_timeout: default_specialist_timeout(),
+            lens_providers: BTreeMap::new(),
         }
     }
 }

@@ -64,8 +64,12 @@ let
         modelFamilies = { };
         catalog = false;
         proxyHosts = defaultProxyHosts.codex;
+        localProxyPort = null;
         credentialFile = null;
         opencodeProvider = "codex";
+        opencodeProviderName = null;
+        opencodePackage = null;
+        opencodeBaseUrl = null;
         opencodeModels = { };
       };
       claude = {
@@ -84,8 +88,12 @@ let
         modelFamilies = { };
         catalog = false;
         proxyHosts = defaultProxyHosts.claude;
+        localProxyPort = null;
         credentialFile = "claude-setup-token";
         opencodeProvider = "claude";
+        opencodeProviderName = null;
+        opencodePackage = null;
+        opencodeBaseUrl = null;
         opencodeModels = { };
       };
     };
@@ -112,7 +120,9 @@ let
         orderUp.reconOrder != null
         || orderUp.advisorOrder != null
         || orderUp.reconPolicy != null
-        || orderUp.advisorPolicy != null;
+        || orderUp.advisorPolicy != null
+        || orderUp.reviewFanout != null
+        || lib.any (f: (f.preferredReviewers or [ ]) != [ ]) (effectiveFloors config);
       isLegacyEntry = name:
         builtins.elem name [ "codex" "claude" ]
         && providers.${name}.adapter == name
@@ -129,6 +139,9 @@ let
 
   allProxyHosts = providers:
     lib.unique (lib.concatLists (lib.mapAttrsToList (_: p: p.proxyHosts) providers));
+
+  allLocalProxyPorts = providers:
+    lib.unique (builtins.filter (port: port != null) (lib.mapAttrsToList (_: p: p.localProxyPort or null) providers));
 
   hasAdapter = adapter: providers:
     lib.any (p: p.adapter == adapter) (builtins.attrValues providers);
@@ -153,6 +166,7 @@ in
     effectiveFloors
     isLegacyOnly
     allProxyHosts
+    allLocalProxyPorts
     hasAdapter
     providerNameRegex
     familyRegex

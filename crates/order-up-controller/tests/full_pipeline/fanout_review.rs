@@ -783,3 +783,150 @@ async fn mandatory_second_review_panic_fails_closed_and_reconciles_worker_sessio
 
     close_writer(h.writer).await;
 }
+
+#[tokio::test]
+async fn security_specialist_routes_to_maple_from_agents_toml_policy() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddMultiDomainFiles,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            let path = cfg.state.join("maple-security.toml");
+            std::fs::write(
+                &path,
+                r#"
+version = 2
+cooldown_hours = 4
+enrolled = ["kitchen-codex", "kitchen-antigravity", "kitchen-maple"]
+
+[defaults]
+coder = ["kitchen-codex", "kitchen-antigravity", "kitchen-maple"]
+reviewer = "other-provider"
+
+[review_fanout]
+enabled = true
+min_changed_files = 1
+lenses = ["security"]
+wait_timeout = "8m"
+
+[review_fanout.lens_providers]
+security = ["kitchen-maple"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+review_model = "gpt-6.3-astra"
+
+[providers.kitchen-antigravity]
+adapter = "antigravity"
+family = "google"
+models = ["gemini-4-neon-high"]
+review_model = "gemini-4-neon-high"
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "moonshotai"
+models = ["maple/kimi-k3-1-pro", "maple/glm-5-3"]
+review_model = "maple/kimi-k3-1-pro"
+
+[providers.kitchen-maple.model_families]
+"maple/glm-5-3" = "zai"
+"#,
+            )
+            .unwrap();
+            cfg.agents_policy_file = Some(path);
+        },
+    )
+    .await;
+
+    *h.paseo.custom_providers.lock().unwrap() = Some(vec![
+        ProviderInfo {
+            provider: "kitchen-codex".to_owned(),
+            available: true,
+            extra: Map::new(),
+        },
+        ProviderInfo {
+            provider: "kitchen-antigravity".to_owned(),
+            available: true,
+            extra: Map::new(),
+        },
+        ProviderInfo {
+            provider: "kitchen-maple".to_owned(),
+            available: true,
+            extra: Map::new(),
+        },
+    ]);
+
+    type DispatchedReview = (String, String, String, String);
+    let dispatched: Arc<Mutex<Vec<DispatchedReview>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let dispatched = Arc::clone(&dispatched);
+        *h.paseo.review_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            dispatched.lock().unwrap().push((
+                req.role.clone(),
+                req.provider.clone(),
+                req.model.clone(),
+                req.mode.clone(),
+            ));
+            Box::pin(async { None })
+        }));
+    }
+
+    h.paseo.set_role_verdict(
+        "review",
+        json!({
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {
+                "weakened": false,
+                "hardcoded_or_special_cased": false,
+                "notes": "ok"
+            },
+            "within_task_scope": true
+        }),
+    );
+    h.paseo.set_role_verdict(
+        "review_specialist:security",
+        json!({
+            "verdict": "pass",
+            "summary": "No security issues",
+            "findings": []
+        }),
+    );
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "ready", 16).await;
+    assert_eq!(stage, "ready", "summary: {summary}");
+
+    let calls = dispatched.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|(role, provider, model, mode)| {
+            role == "review"
+                && provider == "kitchen-antigravity"
+                && model == "gemini-4-neon-high"
+                && mode == "plan"
+        }),
+        "expected primary review on kitchen-antigravity, got: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(role, provider, model, mode)| {
+            role == "review_specialist:security"
+                && provider == "kitchen-maple"
+                && model == "maple/kimi-k3-1-pro"
+                && mode == "plan"
+        }),
+        "expected security specialist routed to kitchen-maple (plan mode), got: {calls:?}"
+    );
+
+    close_writer(h.writer).await;
+}

@@ -158,9 +158,24 @@ let
       };
       proxyHosts = lib.mkOption {
         type = lib.types.listOf lib.types.str;
-        default = providersLib.defaultProxyHosts.${config.adapter};
-        defaultText = lib.literalExpression "default proxy hosts for the chosen adapter";
+        default =
+          if config.localProxyPort != null then [ ]
+          else providersLib.defaultProxyHosts.${config.adapter};
+        defaultText = lib.literalExpression "default proxy hosts for the chosen adapter (empty when localProxyPort is set)";
         description = "HTTPS hostnames the Squid model proxy allows for this provider.";
+      };
+      localProxyPort = lib.mkOption {
+        type = lib.types.nullOr (lib.types.ints.between 1 1023);
+        default = null;
+        description = ''
+          Optional privileged loopback TCP port (`1..1023`, excluding Squid's
+          port `841`) on `127.0.0.1` for a dedicated host-side model proxy
+          (such as `maple-proxy` running with `CAP_NET_BIND_SERVICE`) that
+          `order-up-cook` may connect to directly in `nftables`. Requiring a
+          privileged port prevents unprivileged local users from squatting on
+          the listener while the proxy daemon is stopped or restarting. Used
+          only when `adapter = "opencode"`.
+        '';
       };
       credentialFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -175,12 +190,27 @@ let
       opencodeProvider = lib.mkOption {
         type = lib.types.str;
         default = name;
-        description = "Provider ID inside OpenCode's managed config (for example `openrouter`). Used only when `adapter = \"opencode\"`.";
+        description = "Provider ID inside OpenCode's managed config (for example `openrouter` or `maple`). Used only when `adapter = \"opencode\"`.";
+      };
+      opencodeProviderName = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional display name (`providers.<id>.name`) inside OpenCode's managed config. Used only when `adapter = \"opencode\"`.";
+      };
+      opencodePackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional provider driver package (`providers.<id>.package`, for example `@opencode/ai/providers/openai-compatible`) inside OpenCode's managed config. Used only when `adapter = \"opencode\"`.";
+      };
+      opencodeBaseUrl = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "^https?://(\\[[0-9A-Fa-f:]+]|[A-Za-z0-9._-]+)(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$");
+        default = null;
+        description = "Optional base URL (`providers.<id>.settings.baseURL`, for example `http://127.0.0.1:842/v1`) inside OpenCode's managed config. When `localProxyPort` is set, must be canonical `http://127.0.0.1:<localProxyPort>(/...)`. Used only when `adapter = \"opencode\"`.";
       };
       opencodeModels = lib.mkOption {
         type = lib.types.attrsOf lib.types.anything;
         default = { };
-        description = "Custom OpenCode model definitions (such as pinned provider routing bodies). Used only when `adapter = \"opencode\"`.";
+        description = "Custom OpenCode model definitions (such as pinned provider routing bodies or OpenAI-compatible model entries). Used only when `adapter = \"opencode\"`.";
       };
     };
   });
@@ -200,6 +230,65 @@ let
         type = lib.types.enum [ "two-fresh-reviews" "mixed" ];
         default = "two-fresh-reviews";
         description = "Use two fresh sessions below cross-family independence, or request mixed reviews on every matching change.";
+      };
+      preferredReviewers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = ''
+          Optional ordered list of bare provider names from `services.order-up.providers`
+          prioritized for independent review on matching targets. Falls back cleanly
+          to other enrolled providers when none are enabled or available.
+        '';
+      };
+    };
+  };
+
+  reviewFanoutModule = lib.types.submodule {
+    options = {
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable parallel specialized domain review fan-out (`[review_fanout]` in `agents.toml`).";
+      };
+      minChangedFiles = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 3;
+        description = "Minimum changed files required to trigger specialist fan-out (`0` = always when a lens matches).";
+      };
+      maxSpecialists = lib.mkOption {
+        type = lib.types.ints.between 1 4;
+        default = 3;
+        description = "Maximum concurrent specialist workers per review (1..=4).";
+      };
+      lenses = lib.mkOption {
+        type = lib.types.listOf (lib.types.enum [ "security" "migrations" "concurrency" "test_integrity" ]);
+        default = [ ];
+        description = "Optional explicit allowlist of specialist lenses (empty = all built-in lenses).";
+      };
+      targets = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Optional target ID allowlist (empty = all enrolled targets).";
+      };
+      specialistModel = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional model override when a specialist reuses the primary reviewer's provider.";
+      };
+      waitTimeout = lib.mkOption {
+        type = lib.types.str;
+        default = "8m";
+        description = "Per-specialist wait timeout string (for example `8m`).";
+      };
+      lensProviders = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.listOf lib.types.str);
+        default = { };
+        description = ''
+          Optional per-lens preferred provider lists (lens name -> ordered bare
+          provider names from `services.order-up.providers`), such as
+          `{ security = [ "maple" ]; }`. Falls back cleanly to the primary
+          reviewer when none are enrolled or available.
+        '';
       };
     };
   };
@@ -732,6 +821,14 @@ in
       description = ''
         Optional on-call advisor routing policy emitted under
         `[advisor_policy]` in `/etc/paseo-kitchen/agents.toml` when non-null.
+      '';
+    };
+    reviewFanout = lib.mkOption {
+      type = lib.types.nullOr reviewFanoutModule;
+      default = null;
+      description = ''
+        Optional parallel specialized domain review fan-out policy emitted under
+        `[review_fanout]` in `/etc/paseo-kitchen/agents.toml` when non-null.
       '';
     };
     verifier = {

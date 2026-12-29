@@ -119,6 +119,26 @@ let
       retry_diagnosis = p.retryDiagnosis;
     };
 
+  reviewFanoutToml =
+    let p = orderUp.reviewFanout;
+    in {
+      inherit (p) enabled lenses targets;
+      min_changed_files = p.minChangedFiles;
+      max_specialists = p.maxSpecialists;
+      wait_timeout = p.waitTimeout;
+    } // lib.optionalAttrs (p.specialistModel != null) {
+      specialist_model = p.specialistModel;
+    } // lib.optionalAttrs (p.lensProviders != { }) {
+      lens_providers = lib.mapAttrs (_: names: map (n: "kitchen-${n}") names) p.lensProviders;
+    };
+
+  floorToml = f:
+    {
+      inherit (f) targets second_opinion below_other_provider;
+    } // lib.optionalAttrs ((f.preferredReviewers or [ ]) != [ ]) {
+      preferred_reviewers = map (n: "kitchen-${n}") f.preferredReviewers;
+    };
+
   enrolled = map (name: "kitchen-${name}") (builtins.filter (name: effective.${name}.enable) order);
 
   isolatedPolicy = {
@@ -135,11 +155,14 @@ let
     } // lib.optionalAttrs (orderUp.advisorOrder != null) {
       advisor = map (name: "kitchen-${name}") orderUp.advisorOrder;
     };
-    inherit floors enrolled;
+    floors = map floorToml floors;
+    inherit enrolled;
   } // lib.optionalAttrs (orderUp.reconPolicy != null) {
     recon_policy = reconPolicyToml;
   } // lib.optionalAttrs (orderUp.advisorPolicy != null) {
     advisor_policy = advisorPolicyToml;
+  } // lib.optionalAttrs (orderUp.reviewFanout != null) {
+    review_fanout = reviewFanoutToml;
   };
 
   reconcile = pkgs.replaceVars ./order-up-cook-register.mjs {

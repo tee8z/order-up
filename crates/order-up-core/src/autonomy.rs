@@ -29,12 +29,114 @@ use serde::{Deserialize, Serialize};
 /// Schema version for [`VerifiedAutonomyReport`].
 pub const VERIFIED_AUTONOMY_SCHEMA_VERSION: u32 = 1;
 
+/// Canonicalize equivalent vendor model-family aliases across stored metadata,
+/// catalog vendor segments, and leaf model inference so same-family checks
+/// agree regardless of slug spelling (for example `z-ai` and `zai`, or `x-ai`
+/// and `xai`).
+pub fn canonical_model_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canonical = match trimmed.as_str() {
+        "anthropic" | "claude" => "anthropic",
+        "openai" | "codex" => "openai",
+        "google" | "gemini" => "google",
+        "moonshot" | "moonshotai" | "moonshot-ai" => "moonshotai",
+        "z-ai" | "zai" | "zhipu" | "zhipuai" | "zhipu-ai" => "zai",
+        "x-ai" | "xai" => "x-ai",
+        "meta" | "meta-llama" => "meta",
+        "deepseek" | "deepseek-ai" => "deepseek",
+        "qwen" | "alibaba" => "qwen",
+        "mistral" | "mistralai" | "mistral-ai" => "mistralai",
+        "thinking-machines" | "thinkingmachines" => "thinking-machines",
+        _ => return Some(trimmed),
+    };
+    Some(canonical.to_owned())
+}
+
+/// Infer a canonical model family from the leaf model segment of a catalog
+/// slug (for example `gateway/kimi-k3-1-pro` -> `Some("moonshotai")`,
+/// `gateway/glm-5-3` -> `Some("zai")`). Returns `None` for unrecognized leaves
+/// so callers fail closed on unknown catalog models.
+pub fn infer_catalog_leaf_family(model: &str) -> Option<&'static str> {
+    let leaf = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_ascii_lowercase();
+    infer_leaf_family(&leaf)
+}
+
+fn is_unknown_composition_model(leaf_model: &str) -> bool {
+    leaf_model == "auto"
+        || leaf_model.contains("orchestrator")
+        || leaf_model
+            .strip_prefix("gemini-")
+            .is_some_and(|version| !version.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn infer_leaf_family(leaf_model: &str) -> Option<&'static str> {
+    if is_unknown_composition_model(leaf_model) {
+        return None;
+    }
+    if leaf_model.starts_with("claude") {
+        return Some("anthropic");
+    }
+    if leaf_model.starts_with("gpt")
+        || leaf_model.starts_with("o1")
+        || leaf_model.starts_with("o3")
+        || leaf_model.starts_with("o4")
+        || leaf_model.starts_with("codex")
+    {
+        return Some("openai");
+    }
+    if leaf_model.starts_with("gemma")
+        || leaf_model
+            .strip_prefix("gemini-")
+            .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return Some("google");
+    }
+    if leaf_model.starts_with("kimi") {
+        return Some("moonshotai");
+    }
+    if leaf_model.starts_with("glm") {
+        return Some("zai");
+    }
+    if leaf_model.starts_with("deepseek") {
+        return Some("deepseek");
+    }
+    if leaf_model.starts_with("inkling") {
+        return Some("thinking-machines");
+    }
+    if leaf_model.starts_with("qwen") {
+        return Some("qwen");
+    }
+    if leaf_model.starts_with("llama") {
+        return Some("meta");
+    }
+    if leaf_model.starts_with("grok") {
+        return Some("x-ai");
+    }
+    if leaf_model.starts_with("mistral")
+        || leaf_model.starts_with("mixtral")
+        || leaf_model.starts_with("codestral")
+        || leaf_model.starts_with("devstral")
+    {
+        return Some("mistralai");
+    }
+    None
+}
+
 /// Normalized vendor model family for a `(provider, model)` pair, honoring an
 /// explicitly recorded `stored_family` (for example `coding_sessions.coder_family`)
 /// when present.
 pub fn infer_model_family(provider: &str, model: &str, stored_family: Option<&str>) -> String {
-    if let Some(fam) = stored_family.map(str::trim).filter(|s| !s.is_empty()) {
-        return fam.to_ascii_lowercase();
+    if let Some(fam) = stored_family.and_then(canonical_model_family) {
+        return fam;
     }
 
     let raw_model = model.trim().to_ascii_lowercase();
@@ -45,6 +147,27 @@ pub fn infer_model_family(provider: &str, model: &str, stored_family: Option<&st
         .or_else(|| raw_provider.strip_prefix("shipyard-"))
         .unwrap_or(&raw_provider);
 
+    // Catalog slugs (`openrouter/google/gemini-pro`, `anthropic/claude-opus-4`,
+    // `maple/kimi-k3-1-pro`, or arbitrary OpenCode gateway aliases such as
+    // `gateway/kimi-k3-1-pro`).
+    let parts: Vec<&str> = raw_model.split('/').filter(|p| !p.is_empty()).collect();
+    let (vendor_hint, leaf_model, is_two_part) = match parts.as_slice() {
+        [_, vendor, leaf, ..] => (Some(*vendor), *leaf, false),
+        [vendor, leaf] => (Some(*vendor), *leaf, true),
+        [leaf] => (None, *leaf, false),
+        [] => (None, "", false),
+    };
+
+    // Orchestrator / unknown-composition models (such as `gemini-pro-orchestrator`,
+    // unversioned bare `gemini-pro`, or `auto`) can combine models from multiple
+    // vendors regardless of the configured provider alias (even `kitchen-google`);
+    // fail closed as `"unknown"` before any provider-name fallback.
+    if leaf_model.contains("orchestrator")
+        || (vendor_hint.is_none() && is_unknown_composition_model(leaf_model))
+    {
+        return "unknown".to_owned();
+    }
+
     // Fixed-vendor CLI providers.
     match base_provider {
         "codex" | "openai" => return "openai".to_owned(),
@@ -53,53 +176,32 @@ pub fn infer_model_family(provider: &str, model: &str, stored_family: Option<&st
         _ => {}
     }
 
-    // Catalog slugs (`openrouter/google/gemini-pro` or `anthropic/claude-opus-4`).
-    let parts: Vec<&str> = raw_model.split('/').filter(|p| !p.is_empty()).collect();
-    let (vendor_hint, leaf_model) = match parts.as_slice() {
-        [_, vendor, leaf, ..] => (Some(*vendor), *leaf),
-        [vendor, leaf] => (Some(*vendor), *leaf),
-        [leaf] => (None, *leaf),
-        [] => (None, ""),
-    };
-
-    if let Some(v) = vendor_hint {
-        match v {
-            "anthropic" | "claude" => return "anthropic".to_owned(),
-            "openai" | "codex" => return "openai".to_owned(),
-            "google" | "gemini" => return "google".to_owned(),
-            other => return other.to_owned(),
+    // For 2-part slugs (`<gateway-or-vendor>/<model>`), recognize known model
+    // leaves before trusting the prefix so custom OpenCode gateway names cannot
+    // mask a same-family model as a distinct vendor family.
+    if is_two_part {
+        if let Some(fam) = infer_leaf_family(leaf_model) {
+            return fam.to_owned();
         }
     }
 
-    if leaf_model.starts_with("claude") {
-        return "anthropic".to_owned();
-    }
-    if leaf_model.starts_with("gpt")
-        || leaf_model.starts_with("o1")
-        || leaf_model.starts_with("o3")
-        || leaf_model.starts_with("o4")
-        || leaf_model.starts_with("codex")
-    {
-        return "openai".to_owned();
-    }
-    if leaf_model.starts_with("gemini") {
-        return "google".to_owned();
-    }
-    if leaf_model.starts_with("deepseek") {
-        return "deepseek".to_owned();
-    }
-    if leaf_model.starts_with("llama") {
-        return "meta".to_owned();
-    }
-    if leaf_model.starts_with("grok") {
-        return "x-ai".to_owned();
+    if let Some(v) = vendor_hint {
+        if !matches!(v, "maple" | "openrouter") {
+            if let Some(fam) = canonical_model_family(v) {
+                return fam;
+            }
+        }
     }
 
-    if !base_provider.is_empty() {
-        base_provider.to_owned()
-    } else {
-        "unknown".to_owned()
+    if let Some(fam) = infer_leaf_family(leaf_model) {
+        return fam.to_owned();
     }
+
+    if base_provider == "antigravity" || base_provider.starts_with("antigravity-") {
+        return "unknown".to_owned();
+    }
+
+    canonical_model_family(base_provider).unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// One terminal run's distilled observations used to accumulate Verified Autonomy.
@@ -805,9 +907,86 @@ mod tests {
             infer_model_family("kitchen-antigravity", "gemini-4-neon", None),
             "google"
         );
+        for provider_alias in [
+            "kitchen-antigravity",
+            "kitchen-antigravity-real",
+            "kitchen-google",
+            "kitchen-custom",
+        ] {
+            for unknown_model in ["gemini-pro-orchestrator", "gemini-pro"] {
+                assert_eq!(
+                    infer_model_family(provider_alias, unknown_model, None),
+                    "unknown",
+                    "expected unknown for ({provider_alias}, {unknown_model})"
+                );
+            }
+        }
+        assert_eq!(
+            infer_model_family("kitchen-antigravity-real", "gemini-4-neon", None),
+            "google"
+        );
         assert_eq!(
             infer_model_family("kitchen-openrouter", "openrouter/google/gemini-pro", None),
             "google"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-maple", "maple/kimi-k3-1-pro", None),
+            "moonshotai"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-maple", "maple/glm-5-3", None),
+            "zai"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-maple", "maple/deepseek-v4-1-flash-1214", None),
+            "deepseek"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-maple", "maple/inkling-2-small", None),
+            "thinking-machines"
+        );
+        // Arbitrary OpenCode gateway prefixes must not mask recognized model leaves.
+        assert_eq!(
+            infer_model_family("kitchen-gateway", "gateway/kimi-k3-1-pro", None),
+            "moonshotai"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-gateway", "corp-proxy/glm-5-3", None),
+            "zai"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-gateway", "local-gw/claude-sonnet-5-5", None),
+            "anthropic"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-gateway", "acme/proprietary-model", None),
+            "acme"
+        );
+        // Equivalent vendor family aliases normalize identically across stored,
+        // 3-part catalog, and 2-part gateway paths.
+        assert_eq!(
+            infer_model_family("kitchen-openrouter", "openrouter/z-ai/glm-5-3", None),
+            "zai"
+        );
+        assert_eq!(
+            infer_model_family(
+                "kitchen-openrouter",
+                "openrouter/z-ai/glm-5-3",
+                Some("z-ai")
+            ),
+            "zai"
+        );
+        assert_eq!(
+            infer_model_family(
+                "kitchen-openrouter",
+                "openrouter/meta-llama/llama-4-scout",
+                None
+            ),
+            "meta"
+        );
+        assert_eq!(
+            infer_model_family("kitchen-gateway", "gateway/llama-4-maverick", None),
+            "meta"
         );
         assert_eq!(
             infer_model_family("custom", "any", Some("OpenAI")),

@@ -93,8 +93,23 @@ let
   managedOpencode = name: spec: pkgs.writeText "order-up-opencode-${name}.json" (builtins.toJSON {
     "$schema" = "https://opencode.ai/config.json";
     providers.${spec.opencodeProvider} =
-      lib.optionalAttrs (spec.credentialFile != null) {
-        settings.apiKey = "{file:/etc/opencode-api-key}";
+      let
+        settings =
+          lib.optionalAttrs (spec.credentialFile != null) {
+            apiKey = "{file:/etc/opencode-api-key}";
+          }
+          // lib.optionalAttrs ((spec.opencodeBaseUrl or null) != null) {
+            baseURL = spec.opencodeBaseUrl;
+          };
+      in
+      lib.optionalAttrs ((spec.opencodeProviderName or null) != null) {
+        name = spec.opencodeProviderName;
+      }
+      // lib.optionalAttrs ((spec.opencodePackage or null) != null) {
+        package = spec.opencodePackage;
+      }
+      // lib.optionalAttrs (settings != { }) {
+        inherit settings;
       }
       // lib.optionalAttrs (spec.opencodeModels != { }) {
         models = spec.opencodeModels;

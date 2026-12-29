@@ -264,7 +264,7 @@
                   enable = true;
                   user = "operator";
                   paseo.package = daemon;
-                  defaults.coder = [ "codex" "claude" "openrouter" ];
+                  defaults.coder = [ "codex" "claude" "openrouter" "maple" ];
                   reconOrder = [ "openrouter" "claude" ];
                   advisorOrder = [ "claude" "codex" ];
                   reconPolicy = {
@@ -313,6 +313,331 @@
                       recon = true;
                       advisor = false;
                     };
+                    maple = {
+                      adapter = "opencode";
+                      package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                      enable = false;
+                      label = "order up Maple";
+                      family = "moonshotai";
+                      models = [ "maple/kimi-k3-1-pro" "maple/glm-5-3" ];
+                      reviewModel = "maple/kimi-k3-1-pro";
+                      modelFamilies."maple/glm-5-3" = "zai";
+                      localProxyPort = 842;
+                      opencodeProvider = "maple";
+                      opencodeProviderName = "Maple";
+                      opencodePackage = "@opencode/ai/providers/openai-compatible";
+                      opencodeBaseUrl = "http://127.0.0.1:842/v1";
+                      opencodeModels = {
+                        "kimi-k3-1-pro" = { name = "Kimi K3.1 Pro"; };
+                        "glm-5-3" = { name = "GLM 5.3"; };
+                      };
+                    };
+                  };
+                  floors = [
+                    {
+                      targets = [ "keymeld" "coordinator" ];
+                      second_opinion = true;
+                      below_other_provider = "two-fresh-reviews";
+                      preferredReviewers = [ "maple" ];
+                    }
+                  ];
+                  reviewFanout = {
+                    enabled = true;
+                    minChangedFiles = 1;
+                    lenses = [ "security" ];
+                    lensProviders.security = [ "maple" ];
+                  };
+                };
+              }
+            ];
+            badLoopbackPortSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    localProxyPort = 842;
+                    opencodeBaseUrl = "http://127.0.0.1:9999/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackMissingUrlSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    localProxyPort = 842;
+                  };
+                };
+              }
+            ];
+            badLoopbackRemoteUrlSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    localProxyPort = 842;
+                    opencodeBaseUrl = "https://example.com/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackHttpsUrlSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    localProxyPort = 842;
+                    opencodeBaseUrl = "https://127.0.0.1:842/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackLocalhostUrlSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    localProxyPort = 842;
+                    opencodeBaseUrl = "http://localhost:842/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackNoPortSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    opencodeBaseUrl = "http://localhost:842/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackShortIpSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    opencodeBaseUrl = "http://127.1:842/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackDecIpSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    opencodeBaseUrl = "http://2130706433:842/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackHexIpSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    opencodeBaseUrl = "http://0x7f000001:842/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackIpv6Sys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    opencodeBaseUrl = "http://[::1]:842/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackSubLocalhostSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    opencodeBaseUrl = "http://sub.localhost:842/v1";
+                  };
+                };
+              }
+            ];
+            badRemoteHttpUrlSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.custom = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "custom/kimi-k3-1-pro" ];
+                    reviewModel = "custom/kimi-k3-1-pro";
+                    proxyHosts = [ "api.example.com" ];
+                    opencodeBaseUrl = "http://api.example.com/v1";
+                  };
+                };
+              }
+            ];
+            badRemotePortUrlSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.custom = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "custom/kimi-k3-1-pro" ];
+                    reviewModel = "custom/kimi-k3-1-pro";
+                    proxyHosts = [ "api.example.com" ];
+                    opencodeBaseUrl = "https://api.example.com:8443/v1";
+                  };
+                };
+              }
+            ];
+            goodRemoteBaseUrlSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.custom = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "custom/kimi-k3-1-pro" ];
+                    reviewModel = "custom/kimi-k3-1-pro";
+                    proxyHosts = [ "api.example.com" ];
+                    opencodeBaseUrl = "https://api.example.com/v1";
+                  };
+                };
+              }
+            ];
+            badLoopbackUnprivPortSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  providers.maple = {
+                    adapter = "opencode";
+                    package = pkgs.writeShellScriptBin "opencode" "exit 1";
+                    family = "moonshotai";
+                    models = [ "maple/kimi-k3-1-pro" ];
+                    reviewModel = "maple/kimi-k3-1-pro";
+                    localProxyPort = 8420;
+                    opencodeBaseUrl = "http://127.0.0.1:8420/v1";
+                  };
+                };
+              }
+            ];
+            badLensProviderSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  paseo.package = daemon;
+                  reviewFanout = {
+                    enabled = true;
+                    lensProviders.security = [ "nonexistent" ];
                   };
                 };
               }
@@ -365,6 +690,21 @@
             failedBadReconModel = builtins.filter (a: !a.assertion) badReconModelSys.config.assertions;
             failedBadReconOrder = builtins.filter (a: !a.assertion) badReconOrderSys.config.assertions;
             failedBadAdvisorCheckpoints = builtins.filter (a: !a.assertion) badAdvisorCheckpointsSys.config.assertions;
+            failedBadLoopbackPort = builtins.filter (a: !a.assertion) badLoopbackPortSys.config.assertions;
+            failedBadLoopbackMissingUrl = builtins.filter (a: !a.assertion) badLoopbackMissingUrlSys.config.assertions;
+            failedBadLoopbackRemoteUrl = builtins.filter (a: !a.assertion) badLoopbackRemoteUrlSys.config.assertions;
+            failedBadLoopbackHttpsUrl = builtins.filter (a: !a.assertion) badLoopbackHttpsUrlSys.config.assertions;
+            failedBadLoopbackLocalhostUrl = builtins.filter (a: !a.assertion) badLoopbackLocalhostUrlSys.config.assertions;
+            failedBadLoopbackNoPort = builtins.filter (a: !a.assertion) badLoopbackNoPortSys.config.assertions;
+            failedBadLoopbackShortIp = builtins.filter (a: !a.assertion) badLoopbackShortIpSys.config.assertions;
+            failedBadLoopbackDecIp = builtins.filter (a: !a.assertion) badLoopbackDecIpSys.config.assertions;
+            failedBadLoopbackHexIp = builtins.filter (a: !a.assertion) badLoopbackHexIpSys.config.assertions;
+            failedBadLoopbackIpv6 = builtins.filter (a: !a.assertion) badLoopbackIpv6Sys.config.assertions;
+            failedBadLoopbackSubLocalhost = builtins.filter (a: !a.assertion) badLoopbackSubLocalhostSys.config.assertions;
+            failedBadRemoteHttpUrl = builtins.filter (a: !a.assertion) badRemoteHttpUrlSys.config.assertions;
+            failedBadRemotePortUrl = builtins.filter (a: !a.assertion) badRemotePortUrlSys.config.assertions;
+            failedGoodRemoteBaseUrl = builtins.filter (a: !a.assertion) goodRemoteBaseUrlSys.config.assertions;
+            failedBadLensProvider = builtins.filter (a: !a.assertion) badLensProviderSys.config.assertions;
           in
           assert !(disabledSys.config.systemd.services ? lific);
           assert !(disabledSys.config.systemd.services ? paseo);
@@ -382,6 +722,24 @@
           assert builtins.length failedBadReconModel >= 1;
           assert builtins.length failedBadReconOrder >= 1;
           assert builtins.length failedBadAdvisorCheckpoints >= 1;
+          assert builtins.length failedBadLoopbackPort >= 1;
+          assert builtins.length failedBadLoopbackMissingUrl >= 1;
+          assert builtins.length failedBadLoopbackRemoteUrl >= 1;
+          assert builtins.length failedBadLoopbackHttpsUrl >= 1;
+          assert builtins.length failedBadLoopbackLocalhostUrl >= 1;
+          assert builtins.length failedBadLoopbackNoPort >= 1;
+          assert builtins.length failedBadLoopbackShortIp >= 1;
+          assert builtins.length failedBadLoopbackDecIp >= 1;
+          assert builtins.length failedBadLoopbackHexIp >= 1;
+          assert builtins.length failedBadLoopbackIpv6 >= 1;
+          assert builtins.length failedBadLoopbackSubLocalhost >= 1;
+          assert builtins.length failedBadRemoteHttpUrl >= 1;
+          assert builtins.length failedBadRemotePortUrl >= 1;
+          assert builtins.length failedGoodRemoteBaseUrl == 0;
+          assert !(builtins.tryEval badLoopbackUnprivPortSys.config.services.order-up.providers.maple.localProxyPort).success;
+          assert builtins.length failedBadLensProvider >= 1;
+          assert lib.hasInfix "tcp dport 842 meta skuid \"order-up-cook\" accept" tieredPolicySys.config.networking.nftables.tables.order-up-cook.content;
+          assert lib.hasInfix "tcp dport 842 reject" tieredPolicySys.config.networking.nftables.tables.order-up-cook.content;
           assert lib.all (arg: lib.hasInfix arg allInOneSys.config.systemd.user.services.order-up-server.serviceConfig.ExecStart)
             [ "--read-write" "--controller" "--config" "/home/operator/.config/order-up/config.json" ];
           assert allInOneSys.config.systemd.services ? lific;
@@ -437,6 +795,24 @@
             assert tiered["providers"]["kitchen-openrouter"]["recon_model"] == "openrouter/google/gemini-2.5-flash"
             assert tiered["providers"]["kitchen-openrouter"]["review"] is False
             assert tiered["providers"]["kitchen-openrouter"]["advisor"] is False
+            assert tiered["providers"]["kitchen-maple"]["adapter"] == "opencode"
+            assert tiered["providers"]["kitchen-maple"]["model_families"]["maple/glm-5-3"] == "zai"
+            assert "kitchen-maple" not in tiered["enrolled"]
+            assert tiered["floors"] == [{
+                "targets": ["keymeld", "coordinator"],
+                "second_opinion": True,
+                "below_other_provider": "two-fresh-reviews",
+                "preferred_reviewers": ["kitchen-maple"],
+            }], tiered["floors"]
+            assert tiered["review_fanout"] == {
+                "enabled": True,
+                "min_changed_files": 1,
+                "max_specialists": 3,
+                "lenses": ["security"],
+                "targets": [],
+                "wait_timeout": "8m",
+                "lens_providers": {"security": ["kitchen-maple"]},
+            }, tiered["review_fanout"]
             PY
             touch $out
           '';

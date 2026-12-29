@@ -2083,6 +2083,7 @@ mod tests {
                 run_on_small_first_attempt: true,
                 ..Default::default()
             }),
+            review_fanout: None,
         };
 
         let avail: BTreeSet<String> = ["claude", "codex"].into_iter().map(str::to_owned).collect();
