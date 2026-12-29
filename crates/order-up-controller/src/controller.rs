@@ -3760,14 +3760,17 @@ impl Controller {
                 continue;
             };
             let ctx = self.pipeline_context();
-            let cook = match self
+            let coding_row = match self
                 .deps
                 .db
                 .coding_session(&entry.run_id, entry.attempt)
                 .await
             {
-                Ok(Some(row)) if row.session == entry.session && row.bundle.is_empty() => None,
+                Ok(row) => row,
                 Err(_) => continue,
+            };
+            let cook = match coding_row.as_ref() {
+                Some(row) if row.session == entry.session && row.bundle.is_empty() => None,
                 _ => match ctx.cook_session(
                     run_uuid,
                     entry.attempt,
@@ -3775,7 +3778,20 @@ impl Controller {
                     sess_uuid,
                 ) {
                     Ok(session) => session,
-                    Err(_) => continue,
+                    Err(err) => {
+                        if err
+                            .downcast_ref::<crate::cook::InvalidCookAttemptError>()
+                            .is_some()
+                        {
+                            self.reconcile_unlaunched_over_limit_coder(
+                                &ctx,
+                                &entry,
+                                coding_row.as_ref(),
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
                 },
             };
             let cwd = cook.as_ref().map_or_else(
@@ -3861,6 +3877,132 @@ impl Controller {
                         .complete_pending_coder_cleanup(entry.session)
                         .await;
                 }
+            }
+        }
+    }
+
+    async fn reconcile_unlaunched_over_limit_coder(
+        &self,
+        ctx: &crate::pipeline::PipelineContext,
+        entry: &order_up_db::PendingCoderCleanupRow,
+        coding_row: Option<&order_up_db::CodingSessionRow>,
+    ) {
+        let Some(launcher) = self.deps.paseo.cook_launcher() else {
+            return;
+        };
+        let Some(row) = coding_row else {
+            return;
+        };
+        let Some(candidate) = order_up_db::UnlaunchedCookCandidate::prepare(
+            ctx.attempt_ceiling(),
+            &launcher.root,
+            entry,
+            row,
+        ) else {
+            return;
+        };
+        let awaiting = match candidate.verify_db_and_absent_checkout(&self.deps.db).await {
+            Ok(order_up_db::CheckoutCheckOutcome::ReadyForLookup(next)) => next,
+            Ok(order_up_db::CheckoutCheckOutcome::Contradictory(hold)) => {
+                self.persist_contradictory_coder_hold(entry, hold, "cook checkout exists")
+                    .await;
+                return;
+            }
+            Ok(
+                order_up_db::CheckoutCheckOutcome::Ineligible
+                | order_up_db::CheckoutCheckOutcome::Uncertain,
+            )
+            | Err(_) => return,
+        };
+        let expected_cwd = ctx.run_work_dir(&entry.run_id, entry.attempt);
+        let provider = entry.provider.clone();
+        let model = entry.model.clone();
+        let paseo = Arc::clone(&self.deps.paseo);
+        let proof = match awaiting
+            .verify_session_and_recheck_checkout(|run_uuid, sess_uuid| async move {
+                match paseo
+                    .find_coder(&FindSessionQuery {
+                        run_id: run_uuid,
+                        session: sess_uuid,
+                        role: "implement".to_owned(),
+                        provider,
+                        model,
+                        expected_cwd,
+                        for_cleanup: true,
+                    })
+                    .await
+                {
+                    Ok(None) => order_up_db::CoderLookupObservation::Absent,
+                    Ok(Some(_)) => order_up_db::CoderLookupObservation::Contradictory,
+                    Err(_) => order_up_db::CoderLookupObservation::Uncertain,
+                }
+            })
+            .await
+        {
+            order_up_db::SessionCheckOutcome::Verified(proof) => proof,
+            order_up_db::SessionCheckOutcome::Contradictory(hold) => {
+                self.persist_contradictory_coder_hold(
+                    entry,
+                    hold,
+                    "contradictory session or checkout evidence",
+                )
+                .await;
+                return;
+            }
+            order_up_db::SessionCheckOutcome::Uncertain => return,
+        };
+        match self
+            .deps
+            .db
+            .complete_unlaunched_over_limit_coder_cleanup(proof)
+            .await
+        {
+            Ok(order_up_db::UnlaunchedOverLimitCleanupOutcome::Reconciled) => {
+                tracing::info!(
+                    run_id = %entry.run_id,
+                    attempt = entry.attempt,
+                    session = %entry.session,
+                    "order-up-controller: reconciled unlaunched over-limit local cook cleanup record"
+                );
+            }
+            Ok(order_up_db::UnlaunchedOverLimitCleanupOutcome::Preserved) => {}
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %entry.run_id,
+                    attempt = entry.attempt,
+                    session = %entry.session,
+                    error = %err,
+                    "order-up-controller: failed to reconcile unlaunched over-limit cleanup record"
+                );
+            }
+        }
+    }
+
+    async fn persist_contradictory_coder_hold(
+        &self,
+        entry: &order_up_db::PendingCoderCleanupRow,
+        hold: order_up_db::ContradictoryCleanupHold,
+        reason: &'static str,
+    ) {
+        match self.deps.db.hold_contradictory_coder_cleanup(hold).await {
+            Ok(()) => {
+                tracing::warn!(
+                    run_id = %entry.run_id,
+                    attempt = entry.attempt,
+                    session = %entry.session,
+                    reason,
+                    "order-up-controller: persisted manual hold for over-limit cleanup record"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %entry.run_id,
+                    attempt = entry.attempt,
+                    session = %entry.session,
+                    reason,
+                    error = %err,
+                    "order-up-controller: failed to persist manual hold for over-limit cleanup record"
+                );
             }
         }
     }

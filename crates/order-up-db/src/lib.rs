@@ -44,6 +44,7 @@ pub mod store;
 pub mod throughput;
 pub mod timeline;
 pub mod trace;
+pub mod unlaunched_coder_cleanup;
 pub mod write_db;
 pub mod write_store;
 
@@ -67,9 +68,9 @@ pub use controller_store::{
     RecordTerminalPrRequest, RecordTestOutcomeRequest, RecordVerificationReceiptRequest,
     RecordVerifierExecutionRequest, RecordWorkLessonRequest, RecoveryOutcome,
     ReserveAdvisorRoundOutcome, ReserveAdvisorRoundRequest, RoundRow, RunProviderAssignment,
-    StationTickOutcome, UpdateLandQueueStateRequest, UpdateRunFieldsRequest,
-    UpsertDeliveryPrRequest, UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
-    ACTIVE_STAGES, EXECUTING_STAGES, TERMINAL_STAGES, WAITING_STAGES,
+    StationTickOutcome, UnlaunchedOverLimitCleanupOutcome, UpdateLandQueueStateRequest,
+    UpdateRunFieldsRequest, UpsertDeliveryPrRequest, UpsertPrCiObservationRequest,
+    UpsertPrOwnerFeedbackRequest, ACTIVE_STAGES, EXECUTING_STAGES, TERMINAL_STAGES, WAITING_STAGES,
 };
 pub use db::{OrderLookup, OrderUpReadDb};
 pub use durable_splits::{
@@ -110,6 +111,10 @@ pub use store::{
     MetricsEfficiencyRatingRow, MetricsPhaseTelemetryRow, MetricsPublishedPrRow, MetricsRoundRow,
     MetricsRunRow, MetricsSessionUsageRow, MetricsSnapshotData, MetricsTransitionRow,
     MetricsWorkLessonRow, OrderUpReadStore, RepeatRuleStat, WorkLesson, WorkLessonSummary,
+};
+pub use unlaunched_coder_cleanup::{
+    AwaitingSessionLookup, CheckoutCheckOutcome, CoderLookupObservation, ContradictoryCleanupHold,
+    SessionCheckOutcome, UnlaunchedCookCandidate, UnlaunchedOverLimitCleanupProof,
 };
 pub use write_db::{OrderUpWriteDb, OrderWriteError, DEFAULT_WRITE_CAPACITY};
 pub use write_store::{

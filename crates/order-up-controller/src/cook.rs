@@ -45,6 +45,21 @@ pub(crate) enum Role {
     SecondReview,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvalidCookAttemptError {
+    pub attempt: i64,
+}
+
+impl std::fmt::Display for InvalidCookAttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&order_up_core::model::invalid_cook_attempt_message(
+            self.attempt,
+        ))
+    }
+}
+
+impl std::error::Error for InvalidCookAttemptError {}
+
 #[derive(Clone)]
 pub(crate) struct Session {
     launcher: CookLauncher,
@@ -60,10 +75,9 @@ impl Session {
         role: Role,
         session: Uuid,
     ) -> Result<Self> {
-        ensure!(
-            (1..=order_up_core::model::LOCAL_COOK_MAX_ATTEMPT).contains(&attempt),
-            "Invalid cook attempt {attempt}"
-        );
+        if !order_up_core::model::is_valid_local_cook_attempt(attempt) {
+            return Err(InvalidCookAttemptError { attempt }.into());
+        }
         let path = launcher
             .root
             .join(run.to_string())
@@ -607,5 +621,32 @@ mod tests {
             *mock.seen_cwds.lock().unwrap(),
             vec![canonical.clone(), canonical]
         );
+    }
+
+    #[test]
+    fn session_new_preserves_attempt_bounds_with_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = CookLauncher {
+            root: dir.path().to_path_buf(),
+            collector: dir.path().join("collector"),
+        };
+        let run = Uuid::new_v4();
+        let sess = Uuid::new_v4();
+        for valid in 1..=order_up_core::model::LOCAL_COOK_MAX_ATTEMPT {
+            assert!(
+                Session::new(launcher.clone(), run, valid, Role::Implement, sess).is_ok(),
+                "attempt {valid} must be accepted"
+            );
+        }
+        for invalid in [-1_i64, 0, 4, 5] {
+            let err = Session::new(launcher.clone(), run, invalid, Role::Implement, sess)
+                .err()
+                .expect("out-of-bounds attempt must fail");
+            assert_eq!(
+                err.downcast_ref::<InvalidCookAttemptError>(),
+                Some(&InvalidCookAttemptError { attempt: invalid })
+            );
+            assert_eq!(err.to_string(), format!("Invalid cook attempt {invalid}"));
+        }
     }
 }

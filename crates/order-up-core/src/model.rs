@@ -314,6 +314,18 @@ pub const REVIEW_INTERRUPTED: &str = "Hosted review interrupted: ";
 /// the retry budget that excludes setup and review revision rounds.
 pub const LOCAL_COOK_MAX_ATTEMPT: i64 = 3;
 
+/// True when `attempt` is within the valid raw range accepted by local cook
+/// sessions (`1..=LOCAL_COOK_MAX_ATTEMPT`).
+pub const fn is_valid_local_cook_attempt(attempt: i64) -> bool {
+    attempt >= 1 && attempt <= LOCAL_COOK_MAX_ATTEMPT
+}
+
+/// Exact error message emitted by local cook session setup when an attempt
+/// falls outside `1..=LOCAL_COOK_MAX_ATTEMPT`.
+pub fn invalid_cook_attempt_message(attempt: i64) -> String {
+    format!("Invalid cook attempt {attempt}")
+}
+
 /// Upper bound on the raw `runs.attempt` counter for the active runtime.
 /// Every writer that sets `attempt = attempt + 1` checks it before it writes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

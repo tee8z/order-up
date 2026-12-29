@@ -1000,6 +1000,331 @@ pub struct ControllerStore {
     orders: OrderUpWriteStore,
 }
 
+/// Outcome of attempting to reconcile a `pending_coder_cleanup` row for a
+/// legacy over-limit local-cook attempt rejected before coder launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlaunchedOverLimitCleanupOutcome {
+    /// All write-time preconditions held and the exact cleanup row was removed.
+    Reconciled,
+    /// Preconditions did not hold or the row was already absent; nothing changed.
+    Preserved,
+}
+
+async fn is_provably_unlaunched_over_limit_cook_cleanup(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    session: &str,
+) -> Result<bool> {
+    if attempt <= order_up_core::model::LOCAL_COOK_MAX_ATTEMPT {
+        return Ok(false);
+    }
+
+    let pending: Option<(String, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT provider, model, agent_id, manual
+         FROM pending_coder_cleanup
+         WHERE session = ?1 AND run_id = ?2 AND attempt = ?3",
+    )
+    .bind(session)
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some((pending_provider, pending_model, pending_agent_id, manual)) = pending else {
+        return Ok(false);
+    };
+    if manual != 0 || pending_agent_id.is_some() {
+        return Ok(false);
+    }
+
+    let coding_session: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT session, bundle, provider, model, agent_id
+         FROM coding_sessions
+         WHERE run_id = ?1 AND attempt = ?2",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some((cs_session, bundle, cs_provider, cs_model, cs_agent_id)) = coding_session else {
+        return Ok(false);
+    };
+    if cs_session != session
+        || bundle.is_empty()
+        || cs_agent_id.is_some()
+        || cs_provider != pending_provider
+        || cs_model != pending_model
+    {
+        return Ok(false);
+    }
+
+    let run: Option<(String, i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT stage, attempt, agent_id, summary
+         FROM runs
+         WHERE id = ?1",
+    )
+    .bind(run_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some((run_stage, run_attempt, run_agent_id, run_summary)) = run else {
+        return Ok(false);
+    };
+    if !TERMINAL_STAGES.contains(&run_stage.as_str()) || run_attempt < attempt {
+        return Ok(false);
+    }
+    if run_attempt == attempt
+        && (run_agent_id.is_some()
+            || !matches!(
+                run_stage.as_str(),
+                "needs_you" | "closed" | "cancelled" | "failed" | "interrupted"
+            ))
+    {
+        return Ok(false);
+    }
+
+    // Confirm transition history moved from preparing to a pre-launch terminal
+    // stage without ever entering coding or any post-coding stage.
+    let has_preparing_transition: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM run_transitions
+             WHERE run_id = ?1 AND attempt = ?2 AND stage = 'preparing'
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if !has_preparing_transition {
+        return Ok(false);
+    }
+    let has_post_preparing_transition: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM run_transitions
+             WHERE run_id = ?1 AND attempt = ?2
+               AND stage NOT IN ('queued', 'preparing', 'needs_you', 'closed', 'cancelled', 'failed', 'interrupted')
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_post_preparing_transition {
+        return Ok(false);
+    }
+
+    let first_preparing_delivery_id: Option<i64> = sqlx::query_scalar(
+        "SELECT MIN(id) FROM delivery_events
+         WHERE run_id = ?1 AND attempt = ?2 AND stage = 'preparing'",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some(prep_id) = first_preparing_delivery_id else {
+        return Ok(false);
+    };
+    let has_terminal_delivery_after_preparing: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM delivery_events
+             WHERE run_id = ?1 AND attempt = ?2 AND id > ?3
+               AND stage IN ('needs_you', 'closed', 'cancelled', 'failed', 'interrupted')
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .bind(prep_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if !has_terminal_delivery_after_preparing {
+        return Ok(false);
+    }
+    let has_post_preparing_delivery: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM delivery_events
+             WHERE run_id = ?1 AND attempt = ?2
+               AND stage NOT IN ('queued', 'preparing', 'needs_you', 'closed', 'cancelled', 'failed', 'interrupted')
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_post_preparing_delivery {
+        return Ok(false);
+    }
+
+    // Rule out any recorded worker launch, reported agent, coder activity,
+    // worker questions, attempt checkpoints, or post-assignment rounds.
+    let has_worker_session: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM run_worker_sessions
+             WHERE (run_id = ?1 AND attempt = ?2 AND role = 'implement')
+                OR session_uuid = ?3
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .bind(session)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_worker_session {
+        return Ok(false);
+    }
+
+    let has_reported_agent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM reported_coding_agents
+             WHERE (run_id = ?1 AND attempt = ?2)
+                OR session = ?3
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .bind(session)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_reported_agent {
+        return Ok(false);
+    }
+
+    if has_coder_activity(&mut *conn, run_id, attempt).await? {
+        return Ok(false);
+    }
+    let has_non_controller_events: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM attempt_events
+             WHERE run_id = ?1 AND attempt = ?2 AND source <> 'controller'
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_non_controller_events {
+        return Ok(false);
+    }
+
+    let has_question_or_checkpoint: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM run_questions WHERE run_id = ?1 AND attempt = ?2
+         ) OR EXISTS(
+             SELECT 1 FROM run_checkpoints WHERE run_id = ?1 AND attempt = ?2
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_question_or_checkpoint {
+        return Ok(false);
+    }
+
+    let has_post_launch_or_mismatched_round: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM rounds
+             WHERE run_id = ?1 AND attempt = ?2
+               AND (
+                   kind NOT IN ('coder_assignment', 'setup_retry', 'auto_recovery')
+                   OR (kind = 'coder_assignment'
+                       AND CASE WHEN json_valid(detail)
+                           THEN COALESCE(json_extract(detail, '$.session'), '') NOT IN ('', ?3)
+                           ELSE 0 END)
+               )
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .bind(session)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_post_launch_or_mismatched_round {
+        return Ok(false);
+    }
+
+    // Require positive durable evidence that this exact attempt failed before
+    // launch with the local cook checkout limit error. Missing agent IDs alone
+    // cannot rule out an interrupted launch.
+    let expected_error = order_up_core::model::invalid_cook_attempt_message(attempt);
+    if run_attempt == attempt
+        && matches!(
+            run_stage.as_str(),
+            "needs_you" | "cancelled" | "failed" | "interrupted"
+        )
+        && run_summary.trim() == expected_error
+    {
+        return Ok(true);
+    }
+
+    let has_thread_event_evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM run_thread_events
+             WHERE run_id = ?1 AND attempt = ?2
+               AND (
+                   (stage IN ('needs_you', 'cancelled', 'failed', 'interrupted')
+                    AND trim(summary) = ?3)
+                   OR (stage = 'closed'
+                       AND CASE WHEN json_valid(payload_json)
+                           THEN json_extract(payload_json, '$.previous_stage') = 'needs_you'
+                                AND trim(COALESCE(json_extract(payload_json, '$.previous_summary'), '')) = ?3
+                           ELSE 0 END)
+               )
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .bind(&expected_error)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if has_thread_event_evidence {
+        return Ok(true);
+    }
+
+    let expected_hash = order_up_core::workstreams::decision_text_hash(&expected_error);
+    let has_owner_call_evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM owner_calls oc
+             WHERE oc.run_id = ?1
+               AND oc.stage = 'needs_you'
+               AND oc.revision = ?3
+               AND oc.agent_id IS NULL
+               AND (
+                   EXISTS(
+                       SELECT 1 FROM delivery_events de
+                       WHERE de.run_id = ?1 AND de.attempt = ?2 AND de.stage = 'needs_you'
+                         AND unixepoch(de.stamp) = oc.surfaced
+                   )
+                   OR EXISTS(
+                       SELECT 1 FROM run_transitions rt
+                       WHERE rt.run_id = ?1 AND rt.attempt = ?2 AND rt.stage = 'needs_you'
+                         AND unixepoch(rt.stamp) = oc.surfaced
+                   )
+               )
+         )",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .bind(&expected_hash)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    Ok(has_owner_call_evidence)
+}
+
 impl ControllerStore {
     pub fn new(read: OrderUpReadStore, orders: OrderUpWriteStore) -> Self {
         Self { read, orders }
@@ -3284,6 +3609,70 @@ impl ControllerStore {
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn is_unlaunched_over_limit_coder_cleanup(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+        attempt: i64,
+        session: &str,
+    ) -> Result<bool> {
+        let mut conn = pool.acquire().await.map_err(db_err)?;
+        is_provably_unlaunched_over_limit_cook_cleanup(&mut conn, run_id, attempt, session).await
+    }
+
+    /// Atomically rechecks all pre-launch rejection preconditions at write time
+    /// for a validator-issued proof and deletes only the exact
+    /// `pending_coder_cleanup` row when they hold.
+    pub(crate) async fn complete_unlaunched_over_limit_coder_cleanup(
+        &self,
+        conn: &mut SqliteConnection,
+        proof: crate::unlaunched_coder_cleanup::UnlaunchedOverLimitCleanupProof,
+    ) -> Result<UnlaunchedOverLimitCleanupOutcome> {
+        let run_id = proof.run_id();
+        let attempt = proof.attempt();
+        let session = proof.session();
+        if !is_provably_unlaunched_over_limit_cook_cleanup(&mut *conn, run_id, attempt, session)
+            .await?
+        {
+            return Ok(UnlaunchedOverLimitCleanupOutcome::Preserved);
+        }
+        let res = sqlx::query(
+            "DELETE FROM pending_coder_cleanup
+             WHERE session = ?1 AND run_id = ?2 AND attempt = ?3
+               AND manual = 0 AND agent_id IS NULL",
+        )
+        .bind(session)
+        .bind(run_id)
+        .bind(attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            Ok(UnlaunchedOverLimitCleanupOutcome::Reconciled)
+        } else {
+            Ok(UnlaunchedOverLimitCleanupOutcome::Preserved)
+        }
+    }
+
+    pub(crate) async fn hold_contradictory_coder_cleanup(
+        &self,
+        conn: &mut SqliteConnection,
+        hold: crate::unlaunched_coder_cleanup::ContradictoryCleanupHold,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_coder_cleanup
+             SET manual = 1
+             WHERE session = ?1 AND run_id = ?2 AND attempt = ?3",
+        )
+        .bind(hold.session())
+        .bind(hold.run_id())
+        .bind(hold.attempt())
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
         Ok(())
     }
 
