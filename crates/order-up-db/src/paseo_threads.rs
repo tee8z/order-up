@@ -224,6 +224,8 @@ async fn card_history(conn: &mut SqliteConnection, run: &RunRow) -> Result<CardH
 /// Complete live card snapshot for one Paseo-bound run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunThreadSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_issue: Option<String>,
     pub binding: RunPaseoBinding,
     pub run_id: String,
     pub identifier: String,
@@ -1842,6 +1844,7 @@ pub(crate) async fn snapshot_for_view(
     }
 
     Ok(Some(RunThreadSnapshot {
+        reconciliation_issue: crate::needs_you::lookup_issue(conn, &run).await?,
         history: if matches!(view, ThreadView::Detail(0)) {
             Some(card_history(conn, &run).await?)
         } else {

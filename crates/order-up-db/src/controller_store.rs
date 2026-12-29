@@ -1881,33 +1881,61 @@ impl ControllerStore {
     /// superseded and undelivered owner prompts are retired from chat delivery.
     /// Worker tokens and sandbox receipts are revoked as for a cancel. Retained
     /// candidates and work directories are left for normal cleanup.
-    pub async fn close_resolved_needs_you(
+    pub async fn reconcile_needs_you(
         &self,
         conn: &mut SqliteConnection,
-        run_id: &str,
-        attempt: i64,
-        resolution: &order_up_core::needs_you::NeedsYouResolution,
+        stop: &crate::needs_you::Stop,
+        owned: &crate::needs_you::Ownership,
+        observation: &crate::needs_you::Observation,
         now: OffsetDateTime,
     ) -> Result<bool> {
-        let stamp = format_utc_seconds(now);
-        let summary = resolution.summary();
+        use crate::needs_you::Observation;
+        let run_id = stop.run.id.as_str();
+        let attempt = stop.run.attempt;
+        if crate::needs_you::held(conn).await? {
+            return Ok(false);
+        }
         // An answered latest question means delivery to the worker may be in
         // flight; leave the run to the answer path.
-        let previous: Option<String> = sqlx::query_scalar(
-            "SELECT r.summary FROM runs r
+        let previous = sqlx::query(
+            "SELECT r.* FROM runs r
              WHERE r.id = ? AND r.attempt = ? AND r.stage = 'needs_you' AND r.cancel = 0
+               AND (SELECT MAX(id) FROM delivery_events
+                    WHERE run_id = r.id AND attempt = r.attempt) = ?
                AND COALESCE((SELECT q.status FROM run_questions q
                              WHERE q.run_id = r.id AND q.attempt = r.attempt
                              ORDER BY q.created DESC, q.rowid DESC LIMIT 1), '') <> 'answered'",
         )
         .bind(run_id)
         .bind(attempt)
+        .bind(stop.generation)
         .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
-        let Some(previous_summary) = previous else {
+        if previous.as_ref().map(run_from_row).as_ref() != Some(&stop.run) {
             return Ok(false);
+        }
+        let previous_summary = &stop.run.summary;
+        // Dispatch requires leaving needs_you through this same writer.
+        // Check the live supervisor after the last read, before mutating.
+        if owned(run_id) {
+            return Ok(false);
+        }
+        let key = crate::needs_you::diagnostic_key(run_id);
+        let resolution = match observation {
+            Observation::Close(resolution) => resolution,
+            Observation::Lookup(issue) => {
+                if let Some(issue) = issue {
+                    let diagnostic = crate::needs_you::Diagnostic::new(stop, *issue);
+                    self.set_setting_typed(conn, &key, &diagnostic).await?;
+                } else {
+                    self.delete_setting(conn, key.as_str()).await?;
+                }
+                return Ok(false);
+            }
         };
+        let stamp = format_utc_seconds(now);
+        let summary = resolution.summary();
         sqlx::query(
             "UPDATE runs SET stage = ?, summary = ?, updated = ?
              WHERE id = ? AND attempt = ? AND stage = 'needs_you' AND cancel = 0",
@@ -1920,6 +1948,7 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        self.delete_setting(conn, key.as_str()).await?;
         let _ = crate::paseo_threads::supersede_pending_questions(conn, run_id, "superseded", now)
             .await?;
         // Keep the history, but do not deliver an obsolete owner prompt.

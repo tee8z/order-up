@@ -430,9 +430,10 @@ Every 10 minutes the controller checks up to 50 `needs_you` runs and resumes whe
 It closes an implementation run when a newer one for the same identifier and target has a result.
 A result means the newer run holds a verified candidate, is publishing, or delivered.
 A newer run that also waits on the owner, failed, or is still queued replaces nothing.
-It closes a run when its pull request is merged.
+Each eligible run linked to a merged PR closes independently, even when runs stopped at different heads.
+A merge proves the PR finished. It does not establish that later commits were checked or included.
 A pull request closed without merge closes only a PR review run, because other runs can still republish.
-It closes a run when its tracker issue is `done` or `cancelled` and the issue changed after the run started.
+For runs without a linked PR, it closes a run when its tracker issue is `done` or `cancelled` and the issue changed after the run started.
 A missing or unreadable tracker timestamp leaves the run waiting.
 Any tracker edit updates that timestamp, so a later comment on a closed issue also counts.
 Feedback runs and PR review runs never replace other runs, and the tracker status never closes a feedback run.
@@ -441,8 +442,18 @@ Closed runs move to the `closed` history stage, not `cancelled`.
 The summary starts with `Closed automatically:` and names the evidence.
 Pending questions become `superseded`, worker tokens are revoked, and the Paseo worker is queued for cleanup.
 Retained candidates stay for normal cleanup.
-A failed lookup leaves the run waiting. Each check stops after 5 minutes.
-The check pauses while execution hold is on.
+An open or draft PR stays visible even when the tracker reports completion, unless independent replacement evidence settles the run.
+The sweep also runs without a tracker. Each remote lookup group has four seconds, and the whole sweep has five minutes.
+The controller checkpoints the cursor in memory before each run. A restart resets the cursor.
+Execution hold, unreadable hold settings, worker ownership and a changed stop prevent closure.
+
+A failed PR lookup leaves the stop summary intact.
+`GET /api/v1/runs/{id}` and bound `GET /api/v1/paseo/threads/runs/{id}` expose an optional `reconciliation_issue`.
+Values are `pr_not_found` (404), `pr_timeout` (deadline) or `pr_unavailable` (other failure, including uncertain identity).
+The controller saves one diagnostic per run in settings. It records the delivery event ID, a digest of stop details and the reason.
+The API hides stale diagnostics immediately. A successful lookup clears the current reason.
+Every entry into `needs_you` has a distinct `delivery_events.id`, even within a single second on the same attempt.
+The writer checks that event and the run snapshot again before applying evidence.
 
 ## Answer a worker question in a Paseo decision chat
 

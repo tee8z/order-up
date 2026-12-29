@@ -152,6 +152,8 @@ pub struct ForecastAssessmentRow {
 /// shipped environments, and linked work order detail when present).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_issue: Option<String>,
     pub run: RunRow,
     pub transitions: Vec<RunTransitionRow>,
     #[serde(rename = "deliveryEvents")]

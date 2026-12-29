@@ -1058,6 +1058,7 @@ impl OrderUpReadDb {
                 .run_assumptions(snap.conn(), &run.target_id, &run.id)
                 .await?;
             Ok(Some(RunDetail {
+                reconciliation_issue: crate::needs_you::lookup_issue(snap.conn(), &run).await?,
                 assumptions,
                 run,
                 transitions,

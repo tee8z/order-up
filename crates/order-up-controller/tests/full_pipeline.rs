@@ -1750,6 +1750,10 @@ struct MockGitHub {
     pr_state: Mutex<PullRequestState>,
     lose_pr_reply: AtomicBool,
     fail_comment: AtomicBool,
+    view_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    hung_url: Mutex<Option<String>>,
+    hung_lookup: tokio::sync::Notify,
+    fail_view: Mutex<bool>,
     cancel_on_view: Mutex<Option<(Arc<OrderUpWriteDb>, String)>>,
     draft_race: Mutex<Option<DraftRace>>,
     created_prs: Mutex<Vec<String>>,
@@ -1791,6 +1795,10 @@ impl MockGitHub {
             pr_state: Mutex::new(PullRequestState::Open),
             lose_pr_reply: AtomicBool::new(false),
             fail_comment: AtomicBool::new(false),
+            view_barrier: Mutex::default(),
+            hung_url: Mutex::default(),
+            hung_lookup: tokio::sync::Notify::new(),
+            fail_view: Mutex::new(false),
             cancel_on_view: Mutex::new(None),
             draft_race: Mutex::new(None),
             created_prs: Mutex::new(Vec::new()),
@@ -1860,6 +1868,18 @@ impl GitHub for MockGitHub {
     }
 
     async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
+        let barrier = self.view_barrier.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        if self.hung_url.lock().unwrap().as_deref() == Some(url) {
+            self.hung_lookup.notify_one();
+            return std::future::pending().await;
+        }
+        if *self.fail_view.lock().unwrap() {
+            return Err(AdapterError::unavailable("PR unavailable"));
+        }
         let cancel = self.cancel_on_view.lock().unwrap().take();
         if let Some((db, run_id)) = cancel {
             db.request_cancel(run_id).await.unwrap();
@@ -33749,15 +33769,24 @@ mod unlaunched_over_limit_coder_cleanup_tests {
         .await
         .unwrap();
 
+        let stop = order_up_db::needs_you::waiting(h.db.readers())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|stop| stop.run.id == run_id)
+            .expect("seeded run must be waiting");
+        assert_eq!(stop.run.attempt, attempt);
         let closed =
-            h.db.close_resolved_needs_you(
-                run_id.clone(),
-                attempt,
-                NeedsYouResolution::Superseded(Superseded {
-                    replacement_run_id: Uuid::new_v4().to_string(),
-                    replacement_identifier: format!("SYN-{issue_id}-NEW"),
-                    replacement_stage: "pr_open".to_owned(),
-                }),
+            h.db.reconcile_needs_you(
+                stop,
+                std::sync::Arc::new(|_| false),
+                order_up_db::needs_you::Observation::Close(NeedsYouResolution::Superseded(
+                    Superseded {
+                        replacement_run_id: Uuid::new_v4().to_string(),
+                        replacement_identifier: format!("SYN-{issue_id}-NEW"),
+                        replacement_stage: "pr_open".to_owned(),
+                    },
+                )),
             )
             .await
             .unwrap();
