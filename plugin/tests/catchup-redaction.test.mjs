@@ -802,8 +802,9 @@ test("empty receipt text preserves checked and same-time turn changes on finishe
       assert.equal(card.receipt, "Receipt unavailable.");
       assert.equal(card.activityMs, at);
       assert.equal(card.watermarkId, buildCardWatermarkId({ activityMs: at, turnId }));
-      assert.equal(card.bucket, bucket);
-      assert.equal(card.unseen, turnId !== "turn-1");
+      const expectedBucket = card.key === "agent:idle" ? "done_today" : bucket;
+      assert.equal(card.bucket, expectedBucket);
+      assert.equal(card.unseen, expectedBucket === "ready_to_check");
     }
   }
 });

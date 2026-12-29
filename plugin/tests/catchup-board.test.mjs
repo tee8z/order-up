@@ -487,10 +487,51 @@ test("buildCatchupBoard routes blockers, unseen finishes, checked->done_today, r
   const byActor = groupCatchupCards(boardModel.cards, "actor");
   assert.ok(byActor.some((l) => l.label === "Forger"));
 
-  // 6. Newer activity on a checked agent automatically re-surfaces it to ready_to_check!
-  const resurfaced = buildCatchupBoard({
+  // 6. Newer finished-turn activity on a checked agent resurfaces it to ready_to_check,
+  //    while an idle agent whose Paseo `requiresAttention` is false stays in done_today
+  //    with checkedAtMs=null (so no broken Reopen action is advertised)!
+  const idleCheckedCard = boardModel.byBucket.done_today.find((c) => c.key === "agent:agent-fin-checked");
+  assert.ok(idleCheckedCard);
+  assert.equal(idleCheckedCard.canCheck, false);
+  assert.equal(idleCheckedCard.checkedAtMs, null);
+
+  const idleUnchecked = buildCatchupBoard({
     andon,
     agents,
+    workspaces,
+    board: null,
+    builder: null,
+    catchupState: {
+      checked: {},
+      receipts: {
+        "agent:agent-fin-checked": {
+          text: "Already viewed directly in Paseo.",
+          at: NOW - 2 * 60_000,
+          source: "excerpt",
+        },
+      },
+      updatedAt: NOW,
+    },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  assert.ok(idleUnchecked.byBucket.done_today.some((c) => c.key === "agent:agent-fin-checked"));
+  assert.ok(!idleUnchecked.byBucket.ready_to_check.some((c) => c.key === "agent:agent-fin-checked"));
+
+  const finishedAgainAgents = agents.map((a) =>
+    a.id === "agent-fin-checked" ? { ...a, requiresAttention: true, attentionReason: "finished" } : a,
+  );
+  const finishedAgainAndon = buildAndonBoard({
+    projects,
+    workspaces,
+    agents: finishedAgainAgents,
+    board: null,
+    builder: null,
+    nowMs: NOW,
+  });
+  const resurfaced = buildCatchupBoard({
+    andon: finishedAgainAndon,
+    agents: finishedAgainAgents,
     workspaces,
     board: null,
     builder: null,
@@ -509,6 +550,202 @@ test("buildCatchupBoard routes blockers, unseen finishes, checked->done_today, r
     localDayStartMs: DAY_START,
   });
   assert.ok(resurfaced.byBucket.ready_to_check.some((c) => c.key === "agent:agent-fin-checked"));
+
+  // 7. Unchecked finished turns expire from ready_to_check after 24h, while <24h stays visible,
+  //    and uncovered idle Order Up run workers never enter ready_to_check when the board is ready.
+  const expiryAgents = [
+    {
+      id: "ag-fin-23h",
+      workspaceId: "ws-1",
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      backgroundWorkCount: 0,
+      title: "Recent unread reply",
+      cwd: "/repo/order-up",
+      lastActivityAt: new Date(NOW - 23 * 3_600_000).toISOString(),
+      runId: null,
+      issueRef: null,
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: false,
+      actor: null,
+      channelLabel: null,
+    },
+    {
+      id: "ag-fin-25h",
+      workspaceId: "ws-1",
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      backgroundWorkCount: 0,
+      title: "Stale unread reply",
+      cwd: "/repo/order-up",
+      lastActivityAt: new Date(NOW - 25 * 3_600_000).toISOString(),
+      runId: null,
+      issueRef: null,
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: false,
+      actor: null,
+      channelLabel: null,
+    },
+    {
+      id: "ag-worker-idle",
+      workspaceId: "ws-1",
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      backgroundWorkCount: 0,
+      title: "Completed autonomous worker",
+      cwd: "/repo/order-up",
+      lastActivityAt: new Date(NOW - 5 * 60_000).toISOString(),
+      runId: "run-merged-old",
+      issueRef: "OU-1",
+      projectLabel: "order-up",
+      orderUpTitle: null,
+      isRunWorker: true,
+      actor: null,
+      channelLabel: null,
+    },
+  ];
+  const emptyLiveBoard = { projects: [], unfiled: [], needsYou: [], needsYouCount: 0, observed: new Date(NOW).toISOString(), pending: false };
+  const expiryAndon = buildAndonBoard({
+    projects,
+    workspaces,
+    agents: expiryAgents,
+    board: emptyLiveBoard,
+    builder: null,
+    nowMs: NOW,
+  });
+  const expiryModel = buildCatchupBoard({
+    andon: expiryAndon,
+    agents: expiryAgents,
+    workspaces,
+    board: emptyLiveBoard,
+    builder: null,
+    catchupState: { checked: {}, receipts: {}, updatedAt: NOW },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  assert.deepEqual(
+    expiryModel.byBucket.ready_to_check.map((c) => c.key),
+    ["agent:ag-fin-23h"],
+  );
+  assert.ok(!expiryModel.cards.some((c) => c.key === "agent:ag-fin-25h"));
+  assert.ok(!expiryModel.cards.some((c) => c.key === "agent:ag-worker-idle"));
+
+  // A 25h-old finished turn acknowledged today stays in History with checkedAtMs=null (no broken Reopen).
+  const ackedExpiredModel = buildCatchupBoard({
+    andon: expiryAndon,
+    agents: expiryAgents,
+    workspaces,
+    board: emptyLiveBoard,
+    builder: null,
+    catchupState: {
+      checked: { "agent:ag-fin-25h": NOW - 25 * 3_600_000 },
+      checkedAck: { "agent:ag-fin-25h": NOW - 60_000 },
+      receipts: {},
+      updatedAt: NOW,
+    },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  const ackedExpiredCard = ackedExpiredModel.byBucket.done_today.find((c) => c.key === "agent:ag-fin-25h");
+  assert.ok(ackedExpiredCard);
+  assert.equal(ackedExpiredCard.checkedAtMs, null);
+
+  // 8. An expired non-worker FINISHED thread linked to an open PR or Pass approval must NEVER
+  //    reserve coveredRunIds / coveredIssueRefs and suppress the PR or Pass approval card.
+  const linkedExpiredAgents = [
+    {
+      ...expiryAgents[1],
+      id: "ag-exp-pr",
+      issueRef: "OU-400",
+      runId: "run-pr-open",
+    },
+    {
+      ...expiryAgents[1],
+      id: "ag-exp-pass",
+      issueRef: "OU-401",
+      runId: "run-pass-approve",
+    },
+  ];
+  const linkedBoard = {
+    projects: [
+      {
+        key: "order-up",
+        label: "order-up",
+        repositories: ["tee8z/order-up"],
+        needsYouCount: 0,
+        workstreams: [
+          {
+            issueRef: "OU-400",
+            issueId: 400,
+            title: "Open PR stays visible after linked chat expires",
+            status: "active",
+            stage: "pr",
+            track: { stage: "pr", index: 4, stages: ["shaping", "coding", "verifying", "review", "pr", "merged", "live"] },
+            needsYou: false,
+            runId: "run-pr-open",
+            attempt: 1,
+            deployedTo: null,
+            movedAt: new Date(NOW - 30 * 60_000).toISOString(),
+            prs: ["https://github.com/tee8z/order-up/pull/400"],
+            tracked: true,
+            laneRuns: [],
+          },
+        ],
+      },
+    ],
+    unfiled: [],
+    needsYou: [],
+    needsYouCount: 0,
+    observed: new Date(NOW).toISOString(),
+    pending: false,
+  };
+  const linkedPassQueue = [
+    {
+      id: 401,
+      run_id: "run-pass-approve",
+      target: "order-up",
+      state: "ready",
+      position: 1,
+      source_ref: "feat/ou-401",
+      target_ref: "main",
+      source_head: "abcdef1234567890",
+      can_approve: true,
+    },
+  ];
+  const linkedAndon = buildAndonBoard({
+    projects,
+    workspaces,
+    agents: linkedExpiredAgents,
+    board: linkedBoard,
+    builder: null,
+    gitQueue: linkedPassQueue,
+    nowMs: NOW,
+  });
+  const linkedModel = buildCatchupBoard({
+    andon: linkedAndon,
+    agents: linkedExpiredAgents,
+    workspaces,
+    board: linkedBoard,
+    builder: null,
+    gitQueue: linkedPassQueue,
+    catchupState: { checked: {}, receipts: {}, updatedAt: NOW },
+    nowMs: NOW,
+    localDayStartMs: DAY_START,
+  });
+  assert.ok(linkedModel.byBucket.ready_to_check.some((c) => c.key === "workstream:OU-400"));
+  assert.ok(linkedModel.byBucket.ready_to_check.some((c) => c.action === "approve_pass" && c.runId === "run-pass-approve"));
+  assert.ok(!linkedModel.cards.some((c) => c.key === "agent:ag-exp-pr" || c.key === "agent:ag-exp-pass"));
 
   // 7. Backfill selector returns recent non-closed agents sorted newest-first.
   const backfill = selectReceiptBackfillAgentIds(agents, NOW, DAY_START);
@@ -1763,12 +2000,15 @@ test("OUOSS-60: missing, retargeted or blocked replacements cancel a delayed Ope
 test("OUOSS-60: a committed optimistic Done card permits its own Open unless a blocker arrives", async () => {
   for (const blocked of [false, true]) {
     const { actions, store, writes } = await openFixture();
+    const agents = [{
+      id: "a", workspaceId: "ws-a", status: "idle", title: "Update", provider: "codex", model: null,
+      requiresAttention: true, attentionReason: "finished", backgroundWorkCount: 0,
+      cwd: "/repo/order-up", lastActivityAt: new Date(NOW).toISOString(),
+      runId: null, issueRef: null, projectLabel: "order-up", orderUpTitle: null, isRunWorker: false,
+    }];
+    const andon = buildAndonBoard({ projects: [], workspaces: [], agents, board: null, builder: null, nowMs: NOW });
     const model = () => buildCatchupBoard({
-      andon: { attention: [], inFlight: [] }, workspaces: [],
-      agents: [{
-        id: "a", status: "idle", title: "Update", provider: "codex", model: null,
-        lastActivityAt: new Date(NOW).toISOString(),
-      }],
+      andon, workspaces: [], agents, board: null, builder: null,
       nowMs: NOW, localDayStartMs: DAY_START, catchupState: store.getSnapshot().state,
     });
     let current = model().cards[0];
