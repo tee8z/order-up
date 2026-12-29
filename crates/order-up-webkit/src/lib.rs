@@ -165,10 +165,12 @@ pub fn render_brand_status(counts: &NavCounts, oob: bool) -> Markup {
     let oob_attr = oob.then_some("outerHTML");
     html! {
         @if counts.needs_call > 0 || counts.builder_errors > 0 {
-            a id="brand-status" class="brand-tag bad" href=(if counts.needs_call > 0 { "/calls" } else { "/builder/" }) title="Order waiting at the pass or line stopped" hx-swap-oob=[oob_attr] {
+            a id="brand-status" class="brand-tag bad" href=(if counts.needs_call > 0 { "/calls" } else { "/builder/" }) title="Order needs attention or line stopped" hx-swap-oob=[oob_attr] {
                 "■ "
-                @if counts.needs_call > 0 {
-                    (counts.needs_call) " at the pass"
+                @if counts.needs_call == 1 {
+                    "1 needs attention"
+                } @else if counts.needs_call > 1 {
+                    (counts.needs_call) " need attention"
                 } @else {
                     (counts.builder_errors) " stopped"
                 }
@@ -457,7 +459,7 @@ mod tests {
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(!html.contains("style="), "strict CSP forbids inline styles");
         assert!(html.contains(r#"class="brand-emblem""#));
-        assert!(html.contains("2 at the pass"));
+        assert!(html.contains("2 need attention"));
         assert!(html.contains(HTMX_URL));
         assert!(html.contains("Open Paseo ↗"));
         assert!(html.contains("1+4"));

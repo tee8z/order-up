@@ -164,14 +164,14 @@ pub(crate) async fn build_calls_markup_with_notice(
                 div {
                     div class="meta-row" {
                         h1 { "Needs your call" }
-                        span class="pass-tag" { "At the pass" }
+                        span class="pass-tag" { "Needs attention" }
                         span class=(if actionable.is_empty() { "chip ok" } else { "chip stopped" }) {
                             (actionable.len()) " open"
                         }
                         span class="sse-status" { "live" }
                     }
                     p class="muted small" {
-                        "At the pass — open work orders awaiting a station decision, version offer answer, split resolution, or failure review."
+                        "Open work orders awaiting a station decision, version offer answer, split resolution, or failure review."
                     }
                 }
                 button class="btn small" type="button" hx-get="/fragments/calls" hx-target="#calls-board" hx-swap="outerHTML" {
@@ -199,7 +199,7 @@ pub(crate) async fn build_calls_markup_with_notice(
             (git_calls)
             @if actionable.is_empty() && git_calls.0.is_empty() && land_entries.is_empty() {
                 div class="quiet-empty" {
-                    "Pass is clear — station decisions, route version offers, and paused orders will appear here."
+                    "All clear — station decisions, route version offers, and paused orders will appear here."
                 }
             } @else {
                 div class="station-list" {

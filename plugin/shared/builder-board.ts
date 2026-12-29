@@ -287,7 +287,7 @@ export type BuilderPulse = {
 };
 
 // The board's coding bench also holds agents that stopped with an error or wait on
-// the owner. Those are not coding; the order up row counts them as "at the pass".
+// the owner. Those are not coding; the order up row counts them as needing attention.
 export function builderPulse(summary: PulseSource | null | undefined): BuilderPulse | null {
   if (!summary || !summary.reachable) return null;
   const held = (summary.codingUnits ?? []).filter(

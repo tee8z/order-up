@@ -640,8 +640,8 @@ function HostInbox({
             <>
               <SectionEyebrow
                 num="01"
-                accent="AT THE PASS"
-                tail="NEEDS YOUR CALL"
+                accent="NEEDS ATTENTION"
+                tail="YOUR CALL"
                 right={
                   <Text
                     style={{

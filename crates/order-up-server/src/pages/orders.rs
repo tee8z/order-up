@@ -303,9 +303,9 @@ fn render_orders_board(
             (stat_strip(&stats))
             (git_queue)
 
-            h2 class="section-title" { "At the pass · Needs your call (" (needs_call.len()) ")" }
+            h2 class="section-title" { "Needs attention (" (needs_call.len()) ")" }
             @if needs_call.is_empty() {
-                div class="quiet-empty" { "Pass is clear — no runs are stopped, failed, or paused for decision." }
+                div class="quiet-empty" { "All clear — no runs are stopped, failed, or waiting for a decision." }
             } @else {
                 div class=(if needs_call.len() == 1 { "grid-cards single" } else { "grid-cards" }) {
                     @for run in &needs_call {

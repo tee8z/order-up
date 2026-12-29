@@ -81,7 +81,7 @@ export function AgentWorkstream({params, host, theme}:PluginAgentPanelProps) {
         <Text style={{color:c.foregroundMuted, fontSize:11, fontWeight:"700", letterSpacing:0.6}}>
           <Text style={{color:passBrassText(c)}}>TICKET</Text> · {place.issueRef ?? "WORKSTREAM"}</Text>
         <Text style={{color:place.needsYou ? c.statusWarning : c.accent, fontSize:11, fontWeight:"700"}}>
-          {place.needsYou ? "! At the pass" : signal(place).label}</Text>
+          {place.needsYou ? "! Needs attention" : signal(place).label}</Text>
       </View>
       <ChitDivider marginVertical={6}/>
       <Text style={{color:c.foreground, fontSize:16, fontWeight:"700"}}>{place.title}</Text>

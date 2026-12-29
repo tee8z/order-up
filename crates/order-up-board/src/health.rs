@@ -4,8 +4,8 @@
 //! pool ledger, and Paseo's local agent metadata.
 
 use crate::board::{
-    clip, gate_title, is_thrashing_streak, paseo_app_deep_link, paseo_thread_url,
-    GENERIC_OLDER_WAIT, MAX_GATES, SUBSTANTIAL_FAIL_SECONDS,
+    agent_needs_human_call, clip, gate_title, is_live_agent, is_thrashing_streak,
+    paseo_app_deep_link, paseo_thread_url, GENERIC_OLDER_WAIT, MAX_GATES, SUBSTANTIAL_FAIL_SECONDS,
 };
 use crate::source::{Event, Ledger, PaseoAgent};
 use serde::Serialize;
@@ -759,11 +759,14 @@ pub fn build(
 
     // Also include live active / errored / attention Paseo agents that haven't ended a gate yet.
     for agent in agents {
-        if agent.archived {
+        if !is_live_agent(agent) {
             continue;
         }
-        let active_floor =
-            agent.status == "running" || agent.status == "error" || agent.requires_attention;
+        let on_live_gate = live_gate_agents.contains(agent.id.as_str());
+        let active_floor = agent.status == "running"
+            || agent.status == "error"
+            || agent_needs_human_call(agent, on_live_gate)
+            || on_live_gate;
         if active_floor && !agent_acc_map.contains_key(agent.id.as_str()) {
             agent_acc_map.insert(
                 agent.id.as_str(),
@@ -829,24 +832,14 @@ pub fn build(
                 }
             })
             .unwrap_or_else(|| "ended".to_string());
-        let parked_finished = meta.is_some_and(|m| {
-            on_live_gate
-                && m.status == "idle"
-                && m.requires_attention
-                && m.attention_reason
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(|r| r.is_empty() || r.eq_ignore_ascii_case("finished"))
-        });
-        let requires_attention = meta.is_some_and(|m| m.requires_attention && !parked_finished);
+        let is_live = meta.is_some_and(is_live_agent);
+        let requires_attention = meta.is_some_and(|m| agent_needs_human_call(m, on_live_gate));
         let attention_reason = requires_attention
             .then(|| meta.and_then(|m| m.attention_reason.clone()))
             .flatten();
         let last_activity_minutes = meta
             .and_then(|m| m.last_activity_at.or(m.created_at))
             .map(|ts| round1(((now - ts) / 60.0).max(0.0)));
-
-        let is_live = status != "archived" && status != "ended" && status != "closed";
         let mut fail_streak = 0usize;
         let mut substantial_fails = 0usize;
         let mut trailing_hung = 0usize;
@@ -1661,6 +1654,123 @@ mod tests {
             .iter()
             .find(|a| a.agent_id == "agent-permission")
             .unwrap();
+        assert_eq!(perm.stuck_reason.as_deref(), Some("Waiting: permission"));
+        assert_eq!(report.stuck_agent_count, 1);
+    }
+
+    #[test]
+    fn closed_and_ended_agents_without_gates_are_excluded_from_health_rows() {
+        let agents = vec![
+            PaseoAgent {
+                id: "closed-stale".into(),
+                title: Some("Closed chat".into()),
+                status: "closed".into(),
+                requires_attention: true,
+                attention_reason: Some("finished".into()),
+                ..PaseoAgent::default()
+            },
+            PaseoAgent {
+                id: "ended-stale".into(),
+                title: Some("Ended chat".into()),
+                status: "ended".into(),
+                requires_attention: true,
+                attention_reason: Some("error".into()),
+                ..PaseoAgent::default()
+            },
+            PaseoAgent {
+                id: "live-running".into(),
+                title: Some("Active chat".into()),
+                status: "running".into(),
+                ..PaseoAgent::default()
+            },
+        ];
+        let report = build(&[], &Ledger::default(), &agents, NOW, 24, None, None);
+        assert_eq!(report.agents.len(), 1);
+        assert_eq!(report.agents[0].agent_id, "live-running");
+        assert!(!report.agents[0].requires_attention);
+    }
+
+    #[test]
+    fn finished_run_workers_with_and_without_historical_gates_never_trigger_attention_or_stuck() {
+        let events = vec![
+            Event {
+                event: "queued".into(),
+                at: NOW - 1200.0,
+                owner: Some("gate-hist-1".into()),
+                project: Some("tee8z/order-up".into()),
+                paseo_agent: Some("worker-with-history".into()),
+                ..Event::default()
+            },
+            Event {
+                event: "admitted".into(),
+                at: NOW - 1190.0,
+                owner: Some("gate-hist-1".into()),
+                ..Event::default()
+            },
+            Event {
+                event: "finished".into(),
+                at: NOW - 1000.0,
+                owner: Some("gate-hist-1".into()),
+                exit: Some(0),
+                ..Event::default()
+            },
+        ];
+        let agents = vec![
+            PaseoAgent {
+                id: "worker-no-gate-run".into(),
+                title: Some("Run worker done".into()),
+                status: "idle".into(),
+                requires_attention: true,
+                attention_reason: Some("finished".into()),
+                kitchen_run: Some("run-1".into()),
+                ..PaseoAgent::default()
+            },
+            PaseoAgent {
+                id: "worker-no-gate-role-blank".into(),
+                title: Some("Role worker done".into()),
+                status: "idle".into(),
+                requires_attention: true,
+                attention_reason: Some("   ".into()),
+                order_up_role: Some("review".into()),
+                ..PaseoAgent::default()
+            },
+            PaseoAgent {
+                id: "worker-with-history".into(),
+                title: Some("Historical gate worker done".into()),
+                status: "idle".into(),
+                requires_attention: true,
+                attention_reason: None,
+                kitchen_run: Some("run-2".into()),
+                ..PaseoAgent::default()
+            },
+            PaseoAgent {
+                id: "worker-permission".into(),
+                title: Some("Worker waiting on permission".into()),
+                status: "idle".into(),
+                requires_attention: true,
+                attention_reason: Some("permission".into()),
+                kitchen_run: Some("run-3".into()),
+                ..PaseoAgent::default()
+            },
+        ];
+        let report = build(&events, &Ledger::default(), &agents, NOW, 24, None, None);
+        assert!(report.agents.iter().all(
+            |a| a.agent_id != "worker-no-gate-run" && a.agent_id != "worker-no-gate-role-blank"
+        ));
+        let hist = report
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "worker-with-history")
+            .expect("historical gate worker remains in gate history");
+        assert!(!hist.requires_attention);
+        assert_eq!(hist.attention_reason, None);
+        assert_eq!(hist.stuck_reason, None);
+        let perm = report
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "worker-permission")
+            .expect("permission-blocked run worker stays surfaced");
+        assert!(perm.requires_attention);
         assert_eq!(perm.stuck_reason.as_deref(), Some("Waiting: permission"));
         assert_eq!(report.stuck_agent_count, 1);
     }

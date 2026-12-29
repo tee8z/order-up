@@ -112,8 +112,14 @@ fn render_signals_fragment(snap: &SignalsSnapshot, now: OffsetDateTime) -> Marku
             value: snap.builder_signals.len().to_string().into(),
             sub: Some(
                 format!(
-                    "{} errors · {} your call · {} stale",
-                    snap.builder_errors, snap.builder_attention, snap.builder_stale_count
+                    "{} errors · {} · {} stale",
+                    snap.builder_errors,
+                    if snap.builder_attention == 1 {
+                        "1 needs attention".to_owned()
+                    } else {
+                        format!("{} need attention", snap.builder_attention)
+                    },
+                    snap.builder_stale_count
                 )
                 .into(),
             ),
@@ -499,5 +505,42 @@ mod tests {
                 || html.contains("&lt;script&gt;alert('xss')&lt;/script&gt;"),
             "expected HTML-escaped summary payload:\n{html}"
         );
+        assert!(
+            html.contains("0 errors · 0 need attention · 0 stale"),
+            "expected unified plural attention summary:\n{html}"
+        );
+    }
+
+    #[test]
+    fn render_signals_fragment_formats_singular_and_plural_attention_counts() {
+        let mut snap = SignalsSnapshot {
+            observed: "2026-12-14T12:00:00+00:00".to_owned(),
+            hold: None,
+            needs_call_runs: Vec::new(),
+            open_offers: Vec::new(),
+            builder_signals: Vec::new(),
+            nightly_signals: Vec::new(),
+            builder_errors: 0,
+            builder_attention: 1,
+            builder_gate_full: false,
+            builder_gate_blocked: false,
+            builder_running: 0,
+            builder_waiting: 0,
+            builder_stale_count: 0,
+            builder_gate_signal: order_up_board::board::SignalState::Idle,
+            paseo_memory_gb: None,
+            paseo_memory_max_gb: None,
+            agents_memory_gb: None,
+            agents_memory_max_gb: None,
+            forecast_assessments: Vec::new(),
+            total_signals: 1,
+        };
+        let now = OffsetDateTime::from_unix_timestamp(1_797_249_600).unwrap();
+        let singular = render_signals_fragment(&snap, now).into_string();
+        assert!(singular.contains("0 errors · 1 needs attention · 0 stale"));
+
+        snap.builder_attention = 2;
+        let plural = render_signals_fragment(&snap, now).into_string();
+        assert!(plural.contains("0 errors · 2 need attention · 0 stale"));
     }
 }
