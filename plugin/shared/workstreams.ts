@@ -11,7 +11,7 @@ const track = z.object({stage:z.string(), index:z.number().int().min(0), stages:
 const workstream = z.object({
   issueRef:z.string().nullable(), issueId:z.number().nullable(), title:z.string(),
   status:z.string().nullable(), stage:z.string(), track,
-  needsYou:z.boolean(), runId:z.string().nullable(), attempt:z.number().nullable(),
+  revision:z.string().optional(), needsYou:z.boolean(), runId:z.string().nullable(), attempt:z.number().nullable(),
   deployedTo:z.string().nullable(), movedAt:z.string().nullable(),
   prs:z.array(z.string()), tracked:z.boolean(),
   // The current runs of the ticket's other lines: check runs and PR follow-ups. They do
@@ -21,6 +21,7 @@ const workstream = z.object({
 
 // Each item says why it is here, whose call it is, and what to do about it.
 const attention = z.object({
+  section:z.enum(["now","waiting","maintenance","earlier"]).catch("now").optional(),
   key:z.string(), issueRef:z.string().nullable(), issueId:z.number().nullable().optional(),
   title:z.string(), reason:z.string(),
   owner:z.string(), action:z.enum(["retry","queue","publish","decide","open"]),

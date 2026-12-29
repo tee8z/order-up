@@ -102,10 +102,10 @@ test("orderUpRowLabel keeps order up visible on both single-host and aliased mul
   const exclusivePulse = { coding: 0, gating: 1, queued: 0, blocked: false, exclusive: true };
   assert.equal(orderUpRowLabel(0, null), "order up");
   assert.equal(orderUpRowLabel(0, null, "work"), "order up · work");
-  assert.equal(orderUpRowLabel(2, null, "lab"), "order up · lab · 2 at the pass");
+  assert.equal(orderUpRowLabel(2, null, "lab"), "order up · lab · 2 need attention");
   assert.equal(orderUpRowLabel(0, pulse, "lab"), "order up · lab · 1 coding · 1 gating");
   assert.equal(orderUpRowLabel(0, exclusivePulse, "builder"), "order up · builder · 1 whole");
-  assert.equal(orderUpRowLabel(2, pulse, "work"), "order up · work · 2 at the pass · 1 coding");
+  assert.equal(orderUpRowLabel(2, pulse, "work"), "order up · work · 2 need attention · 1 coding");
 });
 
 test("sanitizeExternalUrl and normalizeWebRootUrl reject unsafe or credentialed URLs", () => {

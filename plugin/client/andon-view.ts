@@ -15,6 +15,7 @@ import {
   type CatchupActor,
 } from "../shared/catchup";
 import { attempts, filedUnder, FORMER_RUN_LABEL, RUN_LABEL } from "./board-view";
+import {visiblePassRows,needsApproval,normalizeProjectKey,type GitQueueEntry} from "./catchup-view";
 import { formatProviderModel } from "./provider-format";
 
 export type AndonSignal = "stopped" | "decision" | "moving" | "waiting" | "idle";
@@ -98,6 +99,7 @@ export type VerificationConfidence = {
 };
 
 export type AttentionCard = {
+  readonly section?: Attention["section"];
   readonly key: string;
   readonly kind: "agent" | "run" | "stale_gate" | "witness";
   readonly signal: "stopped" | "decision";
@@ -381,13 +383,12 @@ export function activeBuilderAgentIds(
   return ids;
 }
 
-// Drop stale cached board data while the controller board query is in an error state
-// so mid-session controller outages fall back to surfacing finished worker threads.
+// Keep the last successful snapshot on transport errors, just as Now does.
 export function liveBoardData<T>(query: {
   readonly data?: T | null;
   readonly isError?: boolean;
 }): T | null {
-  return query.isError ? null : (query.data ?? null);
+  return query.data ?? null;
 }
 
 // Whether a live Paseo agent genuinely needs a person right now.
@@ -640,6 +641,9 @@ function classifyKitchenAttention(item: Attention): {
   priority: number;
 } {
   const stage = item.stage ?? "";
+  if (item.action === "decide" && stage === "needs_you") {
+    return { signal: "decision", badgeLabel: "YOUR CALL", priority: 0 };
+  }
   if (stage === "watcher_escalation") {
     return { signal: "stopped", badgeLabel: "WATCHER · ESCALATION", priority: 1 };
   }
@@ -750,6 +754,7 @@ function witnessInFlightBadge(
 }
 
 export function buildAndonBoard(input: {
+  readonly gitQueue?: readonly GitQueueEntry[] | null;
   readonly projects: readonly AndonProjectInput[];
   readonly workspaces: readonly AndonWorkspaceInput[];
   readonly agents: readonly AndonAgentInput[];
@@ -852,9 +857,13 @@ export function buildAndonBoard(input: {
         ...(item.runId ? agentsByRunId.get(item.runId) ?? [] : []),
         ...(item.issueRef ? agentsByIssueRef.get(item.issueRef) ?? [] : []),
       ];
+      // A live permission request or error is a separate owner action, even
+      // when the same run also has an older or maintenance stop.
       for (const candidate of candidates) {
+        if (candidate.status === "error" || (candidate.requiresAttention &&
+          (candidate.attentionReason === "permission" || candidate.attentionReason === "error"))) continue;
         consumedAgentIds.add(candidate.id);
-        attentionAgentIds.add(candidate.id);
+        if (!item.section || item.section === "now") attentionAgentIds.add(candidate.id);
       }
       const linkedAgent =
         candidates.find((a) => isAgentWaitingOnOwner(a, builderAgentSet, board)) ??
@@ -886,6 +895,7 @@ export function buildAndonBoard(input: {
       attention.push({
         key: `run:${item.key}`,
         kind: "run",
+        section: item.section,
         signal: kindInfo.signal,
         badgeLabel: kindInfo.badgeLabel,
         priority: kindInfo.priority,
@@ -1217,6 +1227,14 @@ export function buildAndonBoard(input: {
   for (const card of attention) tileKeys.add(card.projectKey);
   for (const row of inFlight) tileKeys.add(row.projectKey);
 
+  const approvals = visiblePassRows(input.gitQueue, attention.flatMap(c => c.runId ? [c.runId] : []))
+    .filter(needsApproval);
+  const approvalProjects = approvals.map(row => {
+    const project = row.run_id && board?.projects.find(p => p.workstreams.some(w =>
+      w.runId === row.run_id || w.laneRuns?.includes(row.run_id!)));
+    return project ? project.key : normalizeProjectKey(row.target);
+  });
+  for (const key of approvalProjects) tileKeys.add(key);
   const counts = new Map<
     string,
     { stopped: number; decision: number; moving: number; waiting: number }
@@ -1224,7 +1242,10 @@ export function buildAndonBoard(input: {
   for (const key of tileKeys) {
     counts.set(key, { stopped: 0, decision: 0, moving: 0, waiting: 0 });
   }
-  for (const card of attention) {
+  for (const key of approvalProjects) counts.get(key)!.decision++;
+  const actionable = attention.filter(card => (!card.section || card.section === "now") &&
+    !(card.kind === "agent" && card.badgeLabel === "FINISHED"));
+  for (const card of actionable) {
     const c = counts.get(card.projectKey)!;
     if (card.signal === "stopped") c.stopped += 1;
     else c.decision += 1;
@@ -1267,8 +1288,8 @@ export function buildAndonBoard(input: {
       left.label.localeCompare(right.label),
   );
 
-  const stoppedCount = attention.filter((c) => c.signal === "stopped").length;
-  const decisionCount = attention.filter((c) => c.signal === "decision").length;
+  const stoppedCount = actionable.filter((c) => c.signal === "stopped").length;
+  const decisionCount = approvals.length + actionable.filter((c) => c.signal === "decision").length;
   const movingCount = inFlight.filter((r) => r.signal === "moving").length;
   const waitingCount = inFlight.filter((r) => r.signal === "waiting").length;
   const overallSignal: AndonSignal =
@@ -1286,7 +1307,7 @@ export function buildAndonBoard(input: {
     overallSignal,
     stoppedCount,
     decisionCount,
-    needsYouCount: attention.length,
+    needsYouCount: stoppedCount + decisionCount,
     movingCount,
     waitingCount,
     projects: projectTiles,
@@ -1297,61 +1318,8 @@ export function buildAndonBoard(input: {
   };
 }
 
-// Sidebar badge count: exact parity with buildAndonBoard's needsYouCount using lightweight inputs.
-export function sidebarAttentionCount(input: {
-  readonly board: Pick<OrderUpBoard, "pending" | "needsYou" | "needsYouCount"> | null | undefined;
-  readonly builder:
-    | (Pick<BuilderSummary, "reachable" | "activeUnits" | "staleGates"> & {
-        readonly witnessAlerts?: readonly BuilderWitnessAlert[];
-      })
-    | null
-    | undefined;
-  readonly agents: readonly Pick<AndonAgentInput,
-    "id" | "status" | "requiresAttention" | "attentionReason" | "isRunWorker" | "runId" | "issueRef"
-  >[];
-}): number {
-  const builderAgents = activeBuilderAgentIds(input.builder);
-  const runIds = new Set<string>();
-  const issueRefs = new Set<string>();
-  const attentionAgentIds = new Set<string>();
-  let total = 0;
-
-  if (input.board && !input.board.pending) {
-    total += input.board.needsYou.length;
-    for (const item of input.board.needsYou) {
-      if (item.runId) runIds.add(item.runId);
-      if (item.issueRef) issueRefs.add(item.issueRef);
-    }
-  }
-  if (input.builder?.reachable) {
-    for (const stale of input.builder.staleGates ?? []) {
-      if (stale.agentId) attentionAgentIds.add(stale.agentId);
-    }
-    total += (input.builder.staleGates ?? []).length;
-  }
-  for (const agent of input.agents) {
-    if (agent.status === "closed") continue;
-    if (agent.runId && runIds.has(agent.runId)) {
-      attentionAgentIds.add(agent.id);
-      continue;
-    }
-    if (agent.issueRef && issueRefs.has(agent.issueRef)) {
-      attentionAgentIds.add(agent.id);
-      continue;
-    }
-    if (isAgentWaitingOnOwner(agent, builderAgents, input.board)) {
-      attentionAgentIds.add(agent.id);
-      total += 1;
-    }
-  }
-  if (input.builder?.reachable) {
-    const seenWitness = new Set<string>();
-    for (const alert of input.builder.witnessAlerts ?? []) {
-      if (alert.kind !== "thrashing" && alert.kind !== "hung") continue;
-      if (attentionAgentIds.has(alert.agentId) || seenWitness.has(alert.agentId)) continue;
-      seenWitness.add(alert.agentId);
-      total += 1;
-    }
-  }
-  return total;
+// Reuse the tile projection, including queue deduplication and live ownership.
+export function sidebarAttentionCount(input: Pick<Parameters<typeof buildAndonBoard>[0],
+    "board" | "builder" | "agents" | "gitQueue">): number {
+  return buildAndonBoard({projects:[],workspaces:[],nowMs:Date.now(),...input}).needsYouCount;
 }

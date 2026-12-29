@@ -72,6 +72,7 @@ export type CatchupStore = {
   readonly refresh: () => Promise<boolean>;
   readonly open: (
     agentId: string, card: CatchupCard | null, navigate: OpenAgent, getCurrentCard?: CurrentCard,
+    acknowledge?: (card: CatchupCard) => Promise<void>,
   ) => Promise<void>;
   readonly check: (
     card: Pick<CatchupCard, "key" | "activityMs" | "blocks" | "watermarkId">,
@@ -351,8 +352,10 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
 
   async function open(
     agentId: string, card: CatchupCard | null, navigate: OpenAgent, getCurrentCard?: CurrentCard,
+    acknowledge?: (card: CatchupCard) => Promise<void>,
   ): Promise<void> {
     // Only manual Checked may fall back to server time, which can cover replies received during Open.
+    const opened = card && {...card};
     const observedAt = card ? resolveCheckTimestamp(card) : undefined;
     const evidence = card && observedAt !== undefined && observedAt > 0 &&
       card.agentId === agentId && card.canCheck && !hasBlockingBlock(card.blocks) &&
@@ -378,7 +381,10 @@ export function createCatchupStore(options: CatchupStoreOptions): CatchupStore {
       const navigation = navigate(agentId);
       if (navigation && typeof navigation.then === "function") await navigation;
       else if (intent) intent.synchronous = true;
-      if (evidence && intent && pendingOpen === intent && eligible()) await check(evidence, intent);
+      if (evidence && intent && pendingOpen === intent && eligible() && canWrite()) {
+        if (acknowledge && opened) await acknowledge(opened);
+        else await check(evidence, intent);
+      }
     } catch {
       // Never expose host errors or reject into a fire-and-forget press handler.
     } finally {

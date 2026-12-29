@@ -37,7 +37,7 @@ import type {
 import { formatProviderModel } from "./provider-format";
 
 export type GitQueueEntry = {
-  readonly id?: string | null;
+  readonly id?: string | number | null;
   readonly run_id?: string | null;
   readonly target: string;
   readonly state: string;
@@ -50,6 +50,23 @@ export type GitQueueEntry = {
   readonly can_approve?: boolean;
   readonly can_enqueue?: boolean;
 };
+
+// Use the same queue eligibility and run deduplication for cards and tiles.
+export function visiblePassRows(queue: readonly GitQueueEntry[] | null | undefined,
+  covered: Iterable<string>) {
+  const seen = new Set(covered);
+  return (queue ?? []).filter(row => {
+    if (row.state === "merged" || row.state === "cancelled") return false;
+    if (!row.run_id) return true;
+    if (seen.has(row.run_id)) return false;
+    seen.add(row.run_id);
+    return true;
+  });
+}
+
+export function needsApproval(row: GitQueueEntry) {
+  return Boolean(row.can_approve || row.can_enqueue);
+}
 
 export type CatchupLane = {
   readonly key: string;
@@ -69,6 +86,7 @@ export type CatchupOldestWaiting = {
 };
 
 export type CatchupProjectSummary = {
+  readonly historyCount?: number;
   readonly key: string;
   readonly label: string;
   readonly stoppedCount: number;
@@ -237,7 +255,7 @@ function prShortLabel(url: string | null): string | null {
   return match ? `PR #${match[1]}` : "PR open";
 }
 
-function normalizeProjectKey(label: string): string {
+export function normalizeProjectKey(label: string): string {
   return label
     .trim()
     .toLowerCase()
@@ -533,6 +551,7 @@ export function buildCatchupBoard(input: {
       key: item.key,
       bucket: "needs_you",
       priority: item.priority,
+      section: item.section,
       containerKey,
       containerLabel,
       actor,
@@ -570,9 +589,7 @@ export function buildCatchupBoard(input: {
   }
 
   // 2. Active Pass / Land Queue items -> `ready_to_check` (actionable approval/merge queue).
-  for (const row of gitQueue ?? []) {
-    if (row.state === "merged" || row.state === "cancelled") continue;
-    if (row.run_id && coveredRunIds.has(row.run_id)) continue;
+  for (const row of visiblePassRows(gitQueue, coveredRunIds)) {
     const projKey = normalizeProjectKey(row.target);
     if (projectFilter && projKey !== projectFilter) continue;
     if (row.run_id) coveredRunIds.add(row.run_id);
@@ -586,7 +603,7 @@ export function buildCatchupBoard(input: {
       row.message?.trim() ||
       `${row.source_ref} → ${row.target_ref} · ${row.source_head.slice(0, 12)}`;
     const passActivityMs = parseIsoMs(linkedWs?.row.movedAt);
-    const passNeedsAction = Boolean(row.can_approve || row.can_enqueue);
+    const passNeedsAction = needsApproval(row);
     const passSourceOfTruth = passNeedsAction
       ? sanitizeCatchupSourceContext({
           kind: "pr",
@@ -695,6 +712,7 @@ export function buildCatchupBoard(input: {
 
     cards.push({
       key: row.key,
+      section: row.signal === "waiting" ? "waiting" : "now",
       bucket: "in_progress",
       priority: row.sortOrder,
       containerKey,
@@ -762,6 +780,7 @@ export function buildCatchupBoard(input: {
         key,
         bucket,
         priority: checked ? 15 : 5,
+        revision: row.revision,
         containerKey: projectKey,
         containerLabel: projectLabel,
         actor: { name: stage === "review" ? "In Review" : "Open PR", badge: prTag, kind: "station" },
@@ -1058,9 +1077,10 @@ export function buildCatchupBoard(input: {
 export function filterCatchupBoardModel(
   model: CatchupBoardModel,
   containerKey: string | null,
+  visible?: ReadonlySet<string>,
 ): CatchupBoardModel {
-  if (!containerKey) return model;
-  const cards = model.cards.filter((c) => c.containerKey === containerKey);
+  if (!containerKey && !visible) return model;
+  const cards = model.cards.filter(c => (!containerKey || c.containerKey === containerKey) && (!visible || visible.has(c.key)));
   const byBucket: Record<CatchupBucket, CatchupCard[]> = {
     needs_you: [],
     ready_to_check: [],
@@ -1113,11 +1133,13 @@ export function filterCatchupBoardModel(
  */
 export function summarizeCatchupProjects(
   model: Pick<CatchupBoardModel, "cards">,
+  includeHistory=false,
 ): readonly CatchupProjectSummary[] {
   const map = new Map<
     string,
     {
       label: string;
+      historyCount: number;
       stoppedCount: number;
       needsYouCount: number;
       readyToCheckCount: number;
@@ -1125,11 +1147,12 @@ export function summarizeCatchupProjects(
     }
   >();
   for (const card of model.cards) {
-    if (card.bucket === "done_today") continue;
+    if (!includeHistory && card.bucket === "done_today") continue;
     let entry = map.get(card.containerKey);
     if (!entry) {
       entry = {
         label: card.containerLabel,
+        historyCount:0,
         stoppedCount: 0,
         needsYouCount: 0,
         readyToCheckCount: 0,
@@ -1137,6 +1160,7 @@ export function summarizeCatchupProjects(
       };
       map.set(card.containerKey, entry);
     }
+    if(card.bucket==="done_today") entry.historyCount++;
     if (card.bucket === "needs_you") {
       entry.needsYouCount += 1;
       if (card.statusTone === "danger") entry.stoppedCount += 1;
@@ -1151,6 +1175,7 @@ export function summarizeCatchupProjects(
     out.push({
       key,
       label: entry.label,
+      ...(includeHistory ? {historyCount:entry.historyCount}:{}),
       stoppedCount: entry.stoppedCount,
       needsYouCount: entry.needsYouCount,
       readyToCheckCount: entry.readyToCheckCount,

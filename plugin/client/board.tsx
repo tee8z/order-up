@@ -1,6 +1,6 @@
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
 import {Pressable, ScrollView, Text, View} from "react-native";
-import {openExternalUrl, useAgents, useProjects, useRpc, useWorkspaces,
+import {openExternalUrl, useSettings, useAgents, useProjects, useRpc, useWorkspaces,
   type PluginClientContext, type PluginScreenProps} from "@getpaseo/plugin/client";
 import {useMutation, useQuery, useQueryClient} from "@tanstack/react-query";
 import {orderUpBoard, orderUpWorkstream, type Attempt, type Workstream} from "../shared/workstreams";
@@ -12,21 +12,23 @@ import {
   orderUpCatchupCheck,
   orderUpCatchupState,
   orderUpCatchupUncheck,
+  type CatchupCard,
   type CatchupLayout,
 } from "../shared/catchup";
 import {cleanRpcError, formatCatchupError} from "./board-error";
 import {everyRow, marks, runStageLabel, signal, took} from "./board-view";
 import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
-  encodeProjectGroup, encodeWorkspaceGroup, liveBoardData} from "./andon-view";
+  encodeProjectGroup, encodeWorkspaceGroup} from "./andon-view";
 import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
-import {createCatchupBoardActions, createCatchupStore} from "./catchup-store";
+import {FocusStrip} from "./focus-strip";
+import {focusBoard,focusProjects,staleObservation,type Section} from "./focus";
+import {applyChoice,pruneChoices,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice} from "./focus-settings";
+import {createCatchupStore} from "./catchup-store";
 import {
   buildCatchupBoard,
   filterCatchupBoardModel,
   selectReceiptBackfillAgentIds,
-  summarizeCatchupProjects,
-  type CatchupProjectSummary,
   type GitQueueEntry,
 } from "./catchup-view";
 import {EvalsView} from "./evals-view";
@@ -144,7 +146,7 @@ function ProjectFilterStrip({
   onSelect,
   c,
 }: {
-  projects: readonly CatchupProjectSummary[];
+  projects: ReturnType<typeof focusProjects>;
   selectedKey: string | null;
   onSelect: (key: string | null) => void;
   c: Colors;
@@ -191,18 +193,13 @@ function ProjectFilterStrip({
             : proj.needsYouCount > 0 || proj.readyToCheckCount > 0
               ? c.statusWarning
               : c.accent;
-        const countText =
-          proj.waitingCount > 0
-            ? `${proj.waitingCount}`
-            : proj.inProgressCount > 0
-              ? `${proj.inProgressCount}`
-              : null;
+        const countText = proj.labelCounts;
         return (
           <Pressable
             key={proj.key}
             accessibilityRole="button"
             accessibilityState={{ selected }}
-            accessibilityLabel={`${proj.label}${proj.waitingCount > 0 ? `, ${proj.waitingCount} waiting` : ""}${proj.inProgressCount > 0 ? `, ${proj.inProgressCount} moving` : ""}`}
+            accessibilityLabel={`${proj.label}, ${countText}`}
             onPress={() => onSelect(selected ? null : proj.key)}
             style={({ pressed }) => ({
               minHeight: 44,
@@ -354,7 +351,10 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const agents = useMemo(() => decodeAgents(agentGroups), [agentGroups]);
   const liveAgentIds = useMemo(() => new Set(agents.map(a => a.id)), [agents]);
 
-  const boardData = liveBoardData(shown);
+  const boardData = shown.data;
+  const [section,setSection] = useState<Section>("now");
+  const settings = useSettings(focusSettings);
+  const saving = useRef(false);
   // Bucket wall clock to 10s so clicking project filter chips hits the memoized model.
   const nowMs = Math.floor(Date.now() / 10000) * 10000;
   const hostInfo = useHostInfo(host.id);
@@ -380,7 +380,11 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const catchupStore = useMemo(
     () =>
       createCatchupStore({
-        fetchState: () => catchupRpcsRef.current.fetchState({ agentIds: backfillAgentIdsRef.current }),
+        fetchState: () => cache.fetchQuery({
+          queryKey:["order-up.catchup.state",host.id],
+          queryFn:() => catchupRpcsRef.current.fetchState({agentIds:backfillAgentIdsRef.current}),
+          retry:false,
+        }),
         checkRpc: (input) => catchupRpcsRef.current.check(input),
         uncheckRpc: (input) => catchupRpcsRef.current.uncheck(input),
         formatError: formatCatchupError,
@@ -409,15 +413,20 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     workspaces,
     agents,
     board:boardData,
+    gitQueue:gitQueue.data?.git_queue,
     builder:builder.data,
     nowMs,
-  }), [projects, workspaces, agents, boardData, builder.data, nowMs]);
+  }), [projects, workspaces, agents, boardData, builder.data, gitQueue.data, nowMs]);
 
   const rows = everyRow<Workstream>(shown.data);
   const openHistoryByRun = (runId:string) => {
     const row = rows.find(item => (item.runId === runId || item.laneRuns.includes(runId)) && item.issueRef);
     if (row) setOpened(row);
   };
+
+  const {marks:viewerMarks,state:viewerCatchup} = useMemo(() => viewerState(
+    settings.status === "ready" ? settings.values : {entries:[]}, host.id, catchupSnap.state,
+  ), [settings.status === "ready" ? settings.values : null, host.id, catchupSnap.state]);
 
   // Single source of truth for Now header badges, project filter strip, and Board | List views.
   const unfilteredCatchupModel = useMemo(() => buildCatchupBoard({
@@ -427,33 +436,77 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     board: boardData,
     builder: builder.data,
     gitQueue: (gitQueue.data?.git_queue ?? null) as readonly GitQueueEntry[] | null,
-    catchupState: catchupSnap.state,
+    catchupState: viewerCatchup,
     nowMs,
     projectFilter: null,
-  }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, catchupSnap.state, nowMs]);
-  // Pending Opens must see committed replacements even when a filter hides the original card.
-  const committedCatchup = useRef<typeof unfilteredCatchupModel | null>(null);
-  useLayoutEffect(() => {
-    committedCatchup.current = unfilteredCatchupModel;
-    return () => { committedCatchup.current = null; };
-  }, [unfilteredCatchupModel]);
+  }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, viewerCatchup, nowMs]);
 
-  const projectSummaries = useMemo(
-    () => summarizeCatchupProjects(unfilteredCatchupModel),
-    [unfilteredCatchupModel],
-  );
-  const activeFilter =
-    selectedProject && projectSummaries.some(p => p.key === selectedProject)
-      ? selectedProject
-      : null;
-  const catchupModel = useMemo(
-    () => filterCatchupBoardModel(unfilteredCatchupModel, activeFilter),
-    [unfilteredCatchupModel, activeFilter],
-  );
-  const headerStoppedCount = unfilteredCatchupModel.stoppedCount;
-  const headerWaitingCount = unfilteredCatchupModel.waitingCount;
-  const headerNeedsYouOnlyCount = unfilteredCatchupModel.counts.needs_you - headerStoppedCount;
+  const stale = shown.isError || !!shown.data?.pending || !shown.data ||
+    nowMs - shown.dataUpdatedAt > 60_000 || staleObservation(boardData?.observed,nowMs);
+  const errors = {
+    board: stale,
+    builder: builder.isError || builder.data?.reachable === false,
+    queue: gitQueue.isError || !gitQueue.data || nowMs - gitQueue.dataUpdatedAt > 60_000,
+    viewer: !!catchupSnap.loadError || !catchupSnap.hasLoaded || settings.status !== "ready" || settings.saving,
+  };
+  const warnings = [
+    errors.builder && "Builder unavailable · escalation changes paused",
+    errors.queue && "Git queue unavailable · approvals paused",
+    settings.status !== "ready" && "Device settings unavailable · viewer changes paused",
+  ].filter(Boolean).join(" · ");
 
+  const [confirmReset,setConfirmReset] = useState(false);
+  const resetPreferences = async () => {
+    if (settings.status !== "invalid" || settings.saving) return;
+    if (!confirmReset) { setConfirmReset(true); return; }
+    setConfirmReset(false);
+    if (!await settings.reset()) setNotice("Could not reset viewer settings. Try again.");
+    await settings.reload();
+  };
+  const complete = !errors.board && !errors.builder && !errors.queue && !errors.viewer &&
+    !shown.isFetching && !gitQueue.isFetching && !catchupSnap.loading && !!gitQueue.data?.git_queue &&
+    builder.data?.reachable === true && boardData?.needsYouCount === boardData?.needsYou.length;
+  useEffect(() => {
+    if (!complete || settings.status !== "ready" || saving.current) return;
+    const keys = new Set(unfilteredCatchupModel.cards.map(card=>card.key));
+    // Keep entries for temporarily covered threads and workstreams.
+    for (const agent of agents) keys.add("agent:"+agent.id);
+    for (const row of rows) keys.add("workstream:"+(row.issueRef ?? row.runId));
+    const next = pruneChoices(settings.values,host.id,keys,Date.parse(boardData?.observed ?? ""),complete);
+    if (next === settings.values) return;
+    saving.current = true;
+    void settings.save(next,settings.revision).then(ok=>{ if (!ok) void settings.reload(); })
+      .finally(()=>{saving.current=false;});
+  },[complete,boardData?.observed,host.id,settings.status==="ready" ? settings.revision : null]);
+
+  const focus = focusBoard(unfilteredCatchupModel, viewerMarks, section);
+  const projectSummaries = focusProjects(focus.model,section);
+  const activeFilter = selectedProject && projectSummaries.some(p=>p.key===selectedProject) ? selectedProject : null;
+  const catchupModel = filterCatchupBoardModel(focus.model,activeFilter);
+  const saveChoice = async (card:CatchupCard, choice:Choice) => {
+    if (settings.status !== "ready" || !catchupSnap.state || !viewerWritable(errors,card)) return;
+    if (saving.current) {
+      setNotice("A viewer change is saving. Please try again.");
+      return;
+    }
+    const next = applyChoice(settings.values,host.id,catchupSnap.state,card,choice,Date.now());
+    if (next === settings.values) return;
+    saving.current = true;
+    try {
+      if (!await settings.save(next,settings.revision)) {
+        setNotice("Could not save this viewer change. Refresh and try again.");
+        await settings.reload();
+      }
+    } finally {
+      saving.current = false;
+    }
+  };
+  // A delayed navigation must still refer to the same committed card on the same host.
+  const snapshot = {host:host.id,cards:unfilteredCatchupModel.cards,errors,marks:viewerMarks,saveChoice};
+  const committed = useRef(snapshot);
+  useLayoutEffect(() => { committed.current = snapshot; });
+  const openCard = openAgent ? (agentId:string,card:CatchupCard) =>
+    openViewerCard(catchupStore,agentId,card,openAgent,()=>committed.current) : undefined;
   const hostDisplay = resolveHostDisplayAlias({
     configuredAlias:hostInfo.data?.alias,
     hostLabel:host.label,
@@ -484,16 +537,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             borderWidth:1, borderColor:c.statusDanger, marginRight:6, marginTop:2}}>
           <Text style={{color:c.statusDanger, fontSize:12, fontWeight:"700"}}>
             ! Server unreachable</Text>
-        </View>}
-        {!serverError && !serverLoading && headerStoppedCount > 0 && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
-            borderWidth:1, borderColor:c.statusDanger, marginRight:6, marginTop:2}}>
-          <Text style={{color:c.statusDanger, fontSize:12, fontWeight:"700", fontVariant:["tabular-nums"]}}>
-            ■ {headerStoppedCount} stopped</Text>
-        </View>}
-        {!serverError && !serverLoading && (headerNeedsYouOnlyCount > 0 || unfilteredCatchupModel.counts.ready_to_check > 0) && <View style={{paddingHorizontal:7, paddingVertical:2, borderRadius:6,
-            borderWidth:1, borderColor:c.statusWarning, marginRight:6, marginTop:2}}>
-          <Text style={{color:c.statusWarning, fontSize:12, fontWeight:"700", fontVariant:["tabular-nums"]}}>
-            ! {headerWaitingCount} at the pass</Text>
         </View>}
         {showBuilderPulse && pulse && pulseLabel && <Pressable accessibilityRole="button"
             accessibilityLabel={"Open " + builderPulseA11y(pulse)}
@@ -539,7 +582,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     <View accessibilityRole="tablist" style={{flexDirection:"row", flexWrap:"wrap", marginTop:6}}>
       {visibleTabs.map(name => {
         const active = !taskOverlay && activeTab === name;
-        const suffix = name === "Now" && !serverError && !serverLoading && headerWaitingCount > 0 ? ` (${headerWaitingCount})` : "";
+        const suffix = name === "Now" && !serverLoading && focus.now.attention > 0 ? ` (${focus.now.attention})` : "";
         return <Pressable key={name} accessibilityRole="tab" accessibilityState={{selected:active}}
           onPress={() => {
             setTab(name);
@@ -656,6 +699,17 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
         c={c}/>}
 
       {!taskOverlay && !opened && activeTab === "Now" && <>
+        <FocusStrip focus={focus} selected={section} select={id=>{setSection(id);setSelectedProject(null);}}
+          synced={shown.dataUpdatedAt} stale={stale} c={c}/>
+        {!!warnings && <Text accessibilityRole="alert" style={{color:c.statusWarning,marginBottom:8}}>
+          {warnings}
+        </Text>}
+        {settings.status==="invalid" && <Pressable accessibilityRole="button" disabled={settings.saving}
+          style={{minHeight:44,justifyContent:"center"}} onPress={()=>void resetPreferences()}>
+          <Text style={{color:c.statusWarning,fontWeight:"700"}}>{confirmReset
+            ? "Confirm reset of Now choices for all hosts on this device"
+            : "Reset invalid Now settings"}</Text>
+        </Pressable>}
         <ProjectFilterStrip
           projects={projectSummaries}
           selectedKey={activeFilter}
@@ -663,28 +717,27 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           c={c}
         />
 
-        <CatchupBoard
+        <CatchupBoard key={section}
           model={catchupModel}
           compact={layout.compact}
           layout={nowLayout}
           onLayoutChange={setNowLayout}
           loading={serverLoading}
-          errorText={serverErrorText}
+          errorText={serverErrorText ?? (stale ? "Cached workstreams. Run changes are paused." : null)}
           catchupErrorText={catchupSnap.loadError}
           catchupHasLoaded={catchupSnap.hasLoaded}
           catchupLoading={catchupSnap.loading}
           c={c}
-          callbacks={{
-            ...createCatchupBoardActions({
-              store: catchupStore,
-              catchupUnavailable: catchupSnap.loadError !== null,
-              openAgent,
-              getCurrentCard: (key, agentId) => committedCatchup.current?.cards.find(
-                card => card.key === key && card.agentId === agentId,
-              ),
-            }),
+          callbacks={sourceActions({
+            section,
+            onOpenAgent: openCard,
+            onCheck: card=>void saveChoice(card,"acknowledge"),
+            onSnooze: card=>void saveChoice(card,"snooze"),
+            onUncheck: card=>void saveChoice(card,"reopen"),
             onRetryCatchup: () => {
               void catchupStore.refresh();
+              void shown.refetch();
+              void settings.reload();
             },
             onOpenTask: openTask,
             onOpenHistory: openHistoryByRun,
@@ -698,7 +751,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             retryingRunId: retry.isPending ? (retry.variables ?? null) : null,
             approvingRunId: approve.isPending ? (approve.variables?.run_id ?? null) : null,
             dismissingFingerprint: dismissEscalation.isPending ? (dismissEscalation.variables ?? null) : null,
-          }}
+          },errors)}
         />
       </>}
 
