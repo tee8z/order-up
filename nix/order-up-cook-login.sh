@@ -216,6 +216,9 @@ EOF
 }
 
 login_api_key() {
+  # API keys are ASCII bytes. Locale collation can make [!-~] reject letters
+  # and digits (for example under en_US.UTF-8).
+  local LC_ALL=C
   local provider=$1 cred_name key_file key=""
   cred_name=$(provider_field "$provider" credentialFile)
   [ -n "$cred_name" ] || die "$provider has no credentialFile configured"

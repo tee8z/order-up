@@ -173,6 +173,13 @@
       };
 
       checks.${system} = {
+        order-up-cook-login = pkgs.runCommand "order-up-cook-login-check" {
+          nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.python3 ];
+          LOCALE_ARCHIVE = "${pkgs.glibcLocales}/lib/locale/locale-archive";
+        } ''
+          python3 ${./tests/order-up-cook-login.py} ${./nix/order-up-cook-login.sh}
+          touch $out
+        '';
         order-up-autodeploy = vmCheck ./tests/order-up-autodeploy-vm.nix { };
         order-up-board = vmCheck ./tests/order-up-board-vm.nix { };
         order-up-server = vmCheck ./tests/order-up-server-vm.nix { };
