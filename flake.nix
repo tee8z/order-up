@@ -174,7 +174,7 @@
 
       checks.${system} = {
         order-up-cook-login = pkgs.runCommand "order-up-cook-login-check" {
-          nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.python3 ];
+          nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.gnused pkgs.python3 ];
           LOCALE_ARCHIVE = "${pkgs.glibcLocales}/lib/locale/locale-archive";
         } ''
           python3 ${./tests/order-up-cook-login.py} ${./nix/order-up-cook-login.sh}

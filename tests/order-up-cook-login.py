@@ -1,4 +1,4 @@
-"""Exercise API-key input validation without credentials, sudo, or model calls."""
+"""Exercise API-key login and probe setup without credentials, sudo, or model calls."""
 
 import os
 from pathlib import Path
@@ -71,3 +71,46 @@ login_api_key fixture
                 assert saved.read_bytes() == expected, context
                 assert probed.exists(), context
         print(f"{locale}: {len(cases)} API-key validation cases passed")
+
+    # Use Python for the verifier fixture: starting a shell would repair a stale
+    # PWD automatically and hide the OpenCode client's directory-selection bug.
+    verifier = root / "order-up-verifier"
+    verifier.write_text(f"#!{sys.executable}\n" + r'''
+import os
+import sys
+
+assert os.getcwd() == "/tmp", os.getcwd()
+assert os.environ.get("PWD") == "/tmp", os.environ.get("PWD")
+assert sys.argv[1:] == [
+    "opencode-probe", "fixture", "/fixture/opencode", "fixture/model",
+    "Reply with exactly the word OK and nothing else.",
+], sys.argv[1:]
+print("OK")
+''')
+    verifier.chmod(0o755)
+    operator_home = root / "operator-home"
+    operator_home.mkdir()
+    result = subprocess.run(
+        ["bash", "-c", r'''
+set -euo pipefail
+manifest=unused
+source "$1"
+original_pwd=$PWD
+provider_field() {
+  case "$2" in
+    adapter) printf '%s\n' opencode ;;
+    clientBin) printf '%s\n' /fixture/opencode ;;
+    probeModel) printf '%s\n' fixture/model ;;
+    *) return 1 ;;
+  esac
+}
+model_turn fixture
+[[ $PWD == "$original_pwd" ]]
+''', "bash", str(functions)],
+        cwd=operator_home,
+        env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"]),
+        capture_output=True,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert b"a model turn through the proxy answered OK" in result.stdout
+    print("OpenCode probe: cwd and PWD use /tmp; caller directory preserved")
