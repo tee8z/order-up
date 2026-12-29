@@ -1032,4 +1032,156 @@ mod tests {
             AutoMergeDecision::Allowed
         );
     }
+
+    #[test]
+    fn cross_family_bound_catches_same_family_model_behind_arbitrary_gateway_alias() {
+        let profile = sample_profile();
+        let bounds = AutoMergeBounds {
+            enabled: true,
+            require_cross_family_review: true,
+            exclude_paths: Vec::new(),
+            ..AutoMergeBounds::default()
+        };
+        let info = sample_info();
+        let green = CommitChecksReport {
+            passed: vec!["test".into()],
+            ..Default::default()
+        };
+
+        let same_family_gateway_review = serde_json::json!({
+            "reviewer": {
+                "provider": "kitchen-gateway",
+                "model": "gateway/kimi-k3-1-pro"
+            }
+        });
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &bounds,
+                profile: &profile,
+                info: &info,
+                review_detail: &same_family_gateway_review,
+                coder_provider: "kitchen-openrouter",
+                coder_model: "openrouter/moonshotai/kimi-k3-1-pro",
+                coder_family: Some("moonshotai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_cross_family_review",
+                ..
+            }
+        ));
+
+        let cross_family_gateway_review = serde_json::json!({
+            "reviewer": {
+                "provider": "kitchen-gateway",
+                "model": "gateway/glm-5-3"
+            }
+        });
+        assert_eq!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &bounds,
+                profile: &profile,
+                info: &info,
+                review_detail: &cross_family_gateway_review,
+                coder_provider: "kitchen-openrouter",
+                coder_model: "openrouter/moonshotai/kimi-k3-1-pro",
+                coder_family: Some("moonshotai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::Allowed
+        );
+
+        // Equivalent family aliases (`z-ai` vs `zai`, `meta-llama` vs `meta`) must
+        // normalize identically across stored coder_family, 3-part catalog slugs,
+        // and 2-part gateway inference.
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &bounds,
+                profile: &profile,
+                info: &info,
+                review_detail: &cross_family_gateway_review,
+                coder_provider: "kitchen-openrouter",
+                coder_model: "openrouter/z-ai/glm-5-3",
+                coder_family: Some("z-ai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_cross_family_review",
+                ..
+            }
+        ));
+
+        let llama_gateway_review = serde_json::json!({
+            "reviewer": {
+                "provider": "kitchen-gateway",
+                "model": "gateway/llama-4-maverick"
+            }
+        });
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &bounds,
+                profile: &profile,
+                info: &info,
+                review_detail: &llama_gateway_review,
+                coder_provider: "kitchen-openrouter",
+                coder_model: "openrouter/meta-llama/llama-4-scout",
+                coder_family: Some("meta-llama"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_cross_family_review",
+                ..
+            }
+        ));
+
+        // Bare unknown-composition IDs (orchestrators and unversioned `gemini-pro`)
+        // must NOT satisfy `require_cross_family_review` against an Anthropic coder
+        // regardless of the configured provider alias (including `kitchen-google`).
+        for provider_alias in [
+            "kitchen-antigravity",
+            "kitchen-antigravity-real",
+            "kitchen-google",
+            "kitchen-custom",
+        ] {
+            for unknown_model in ["gemini-pro-orchestrator", "gemini-pro"] {
+                let agy_orchestrator_review = serde_json::json!({
+                    "reviewer": {
+                        "provider": provider_alias,
+                        "model": unknown_model
+                    }
+                });
+                assert!(matches!(
+                    evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                        bounds: &bounds,
+                        profile: &profile,
+                        info: &info,
+                        review_detail: &agy_orchestrator_review,
+                        coder_provider: "kitchen-claude",
+                        coder_model: "claude-opus-5-5",
+                        coder_family: Some("anthropic"),
+                        diff_stats: None,
+                        had_human_intervention: false,
+                        recent_merges_in_hour: 0,
+                        main_checks: Some(Ok(&green)),
+                    }),
+                    AutoMergeDecision::HumanMergeRequired {
+                        bound: "require_cross_family_review",
+                        ..
+                    }
+                ));
+            }
+        }
+    }
 }

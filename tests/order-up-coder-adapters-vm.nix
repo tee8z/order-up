@@ -74,6 +74,40 @@ let
     print("opencode real pty ok")
   '';
 
+  mapleProxyFixture = pkgs.writeText "maple-proxy-fixture.py" ''
+    import http.server, os
+
+    class Server(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"maple-proxy-ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with open("/tmp/maple-fixture.pid", "w") as f:
+        f.write(str(os.getpid()))
+    Server(("127.0.0.1", 842), Handler).serve_forever()
+  '';
+
+  mapleBindCheck = pkgs.writeText "maple-bind-check.py" ''
+    import errno, socket
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 842))
+        print("BOUND")
+    except PermissionError as e:
+        print(f"EACCES:{e.errno == errno.EACCES}")
+    finally:
+        s.close()
+  '';
+
   probeBin = exe: pkgs.writeScriptBin exe ''
     #!${pkgs.python3}/bin/python3 -I
     import http.server, json, os, socket, ssl, subprocess, sys, threading
@@ -113,6 +147,15 @@ let
             sys.exit(1)
         finally:
             s.close()
+
+    if sys.argv[1:2] == ["http-get"]:
+        url = sys.argv[2]
+        res = subprocess.run(
+            ["${pkgs.curl}/bin/curl", "-sS", "--fail", "--max-time", "5", "--noproxy", "*", url],
+            capture_output=True, text=True,
+        )
+        print(json.dumps({"rc": res.returncode, "out": res.stdout.strip(), "err": res.stderr.strip()}))
+        sys.exit(res.returncode)
 
     if sys.argv[1:2] == ["https-via-proxy"]:
         host = sys.argv[2]
@@ -202,10 +245,12 @@ let
     policy = tomllib.loads(Path("/etc/paseo-kitchen/agents.toml").read_text())
     assert policy["version"] == 2, policy
     assert policy["enrolled"] == ["kitchen-antigravity", "kitchen-openrouter"], policy["enrolled"]
-    assert policy["defaults"]["coder"] == ["kitchen-antigravity", "kitchen-openrouter", "kitchen-gemini", "kitchen-antigravity-real", "kitchen-opencode-real"], policy["defaults"]
+    assert policy["defaults"]["coder"] == ["kitchen-antigravity", "kitchen-openrouter", "kitchen-maple", "kitchen-gemini", "kitchen-antigravity-real", "kitchen-opencode-real"], policy["defaults"]
     providers = policy["providers"]
     assert providers["kitchen-antigravity"]["adapter"] == "antigravity"
     assert providers["kitchen-openrouter"]["adapter"] == "opencode"
+    assert providers["kitchen-maple"]["adapter"] == "opencode"
+    assert providers["kitchen-maple"]["model_families"]["maple/glm-5-3"] == "zai"
     assert providers["kitchen-gemini"]["adapter"] == "gemini"
     assert providers["kitchen-antigravity"]["family"] == "google"
     assert providers["kitchen-antigravity"]["model_families"]["claude-opus-5-5"] == "anthropic"
@@ -222,7 +267,7 @@ in pkgs.testers.runNixOSTest {
       enable = true;
       user = "operator";
       paseo.package = daemon;
-      defaults.coder = [ "antigravity" "openrouter" "gemini" "antigravity-real" "opencode-real" ];
+      defaults.coder = [ "antigravity" "openrouter" "maple" "gemini" "antigravity-real" "opencode-real" ];
       providers = {
         antigravity = {
           adapter = "antigravity";
@@ -255,6 +300,25 @@ in pkgs.testers.runNixOSTest {
           opencodeModels.kimi-k3-fireworks-us = {
             modelID = "moonshotai/kimi-k3";
             name = "Kimi K3 (Fireworks US, ZDR)";
+          };
+        };
+        maple = {
+          adapter = "opencode";
+          package = probeBin "opencode";
+          enable = false;
+          label = "Kitchen Maple";
+          family = "moonshotai";
+          models = [ "maple/kimi-k3-1-pro" "maple/glm-5-3" ];
+          reviewModel = "maple/kimi-k3-1-pro";
+          modelFamilies."maple/glm-5-3" = "zai";
+          localProxyPort = 842;
+          opencodeProvider = "maple";
+          opencodeProviderName = "Maple";
+          opencodePackage = "@opencode/ai/providers/openai-compatible";
+          opencodeBaseUrl = "http://127.0.0.1:842/v1";
+          opencodeModels = {
+            "kimi-k3-1-pro" = { name = "Kimi K3.1 Pro"; };
+            "glm-5-3" = { name = "GLM 5.3"; };
           };
         };
         opencode-real = {
@@ -377,6 +441,32 @@ in pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds("${pkgs.iproute2}/bin/ss -tln | grep -q 18999", timeout=10)
     machine.fail(operator + "order-up-cook-openrouter tcp-probe 127.0.0.1 18999")
     machine.fail(operator + "order-up-cook-antigravity tcp-probe 127.0.0.1 18999")
+
+    # 4b. Dedicated privileged localProxyPort (maple-proxy pattern): order-up-cook gets
+    #     HTTP 200 from 127.0.0.1:842, operator is actively rejected (curl rc=7, ECONNREFUSED),
+    #     and operator cannot bind privileged port 842 while the proxy is stopped.
+    machine.succeed("printf 'maple-fixture-key\\n' | install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin /var/lib/order-up-cook/home/maple-api-key")
+    mp = json.loads(machine.succeed(operator + "order-up-cook-maple"))
+    assert mp["opencode_key"] == "maple-fixture-key"
+    mp_cfg = json.loads(mp["opencode_config"])
+    assert mp_cfg["providers"]["maple"]["name"] == "Maple"
+    assert mp_cfg["providers"]["maple"]["package"] == "@opencode/ai/providers/openai-compatible"
+    assert mp_cfg["providers"]["maple"]["settings"]["baseURL"] == "http://127.0.0.1:842/v1"
+    assert mp_cfg["providers"]["maple"]["settings"]["apiKey"] == "{file:/etc/opencode-api-key}"
+    assert "kimi-k3-1-pro" in mp_cfg["providers"]["maple"]["models"]
+    machine.succeed("${pkgs.python3}/bin/python3 ${mapleProxyFixture} >/dev/null 2>&1 &")
+    machine.wait_until_succeeds("${pkgs.iproute2}/bin/ss -tln | grep -q ':842 '", timeout=10)
+    mp_http = json.loads(machine.succeed(operator + "order-up-cook-maple http-get http://127.0.0.1:842/health"))
+    assert mp_http["out"] == "maple-proxy-ok", mp_http
+    # Operator MUST be actively rejected by nftables (curl exit code 7 = ECONNREFUSED,
+    # NOT timeout 28, and would otherwise receive HTTP 200 "maple-proxy-ok").
+    op_rc = machine.succeed(operator + "sh -c 'curl -sS --max-time 3 http://127.0.0.1:842/health >/dev/null 2>&1; echo $?'").strip()
+    assert op_rc == "7", f"expected curl exit 7 (ECONNREFUSED) from nftables reject, got {op_rc}"
+    # Stop the fixture server and verify unprivileged operator cannot squat on privileged port 842.
+    machine.succeed("kill $(cat /tmp/maple-fixture.pid) && rm -f /tmp/maple-fixture.pid")
+    machine.wait_until_succeeds("! ${pkgs.iproute2}/bin/ss -tln | grep -q ':842 '", timeout=10)
+    bind_res = machine.succeed(operator + "${pkgs.python3}/bin/python3 ${mapleBindCheck}").strip()
+    assert bind_res == "EACCES:True", bind_res
 
     # 5. Gemini CLI adapter settings, key env, and proxy allowlist.
     machine.succeed("printf 'gm-fixture-key\\n' | install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin /var/lib/order-up-cook/home/gemini-api-key")

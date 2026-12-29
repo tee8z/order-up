@@ -3722,6 +3722,7 @@ mod tests {
             providers,
             advisor_policy: None,
             recon_policy: None,
+            review_fanout: None,
         }
     }
 

@@ -181,6 +181,9 @@ struct FreshReviewPlan {
     author: AgentActor,
     author_participant: RecordedParticipant,
     policy: Arc<AgentPolicy>,
+    prefs: crate::config::AgentPreferences,
+    available: BTreeSet<String>,
+    cooldowns: BTreeSet<String>,
     reviewer: AgentActor,
     independence: crate::config::ReviewIndependence,
     second: Option<(AgentActor, crate::config::ReviewIndependence)>,
@@ -8782,6 +8785,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             author,
             author_participant,
             policy,
+            prefs,
+            available,
+            cooldowns,
             reviewer,
             independence,
             second,
@@ -9284,7 +9290,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
 
         let specialist_started_stamp = format_utc_seconds(self.db.now());
-        if self.config.review_fanout.enabled {
+        let effective_fanout = self.config.effective_review_fanout(&plan.policy);
+        if effective_fanout.enabled {
             let changed_paths = match diff_changed_paths.take() {
                 Some(paths) => paths,
                 None => self
@@ -9293,24 +9300,42 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     .await
                     .unwrap_or_default(),
             };
-            let fanout = &self.config.review_fanout;
+            let fanout = &effective_fanout;
             let assignments = select_review_specialists(run, &changed_paths, fanout);
             if !assignments.is_empty() {
                 if let Ok(schema_bytes) =
                     serde_json::to_vec(&crate::review_fanout::specialist_output_schema())
                 {
-                    let specialist_model = fanout
+                    let explicit_specialist_model = fanout
                         .specialist_model
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&plan.reviewer.model)
-                        .to_owned();
+                        .filter(|s| !s.is_empty());
                     let wait_timeout = fanout.effective_timeout().to_owned();
                     let run_id_short = run.id[..run.id.len().min(8)].to_owned();
                     for assignment in assignments {
                         let sp_session = Uuid::new_v4();
                         let sp_role = assignment.lens.role_name();
+                        let preferred_lens_providers = fanout
+                            .lens_providers
+                            .get(&assignment.lens)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let sp_actor = plan.policy.select_specialist_reviewer(
+                            preferred_lens_providers,
+                            &plan.prefs,
+                            &plan.available,
+                            &plan.cooldowns,
+                            &plan.author,
+                            plan.coding.coder_family.as_deref(),
+                            &plan.reviewer,
+                            explicit_specialist_model,
+                        );
+                        let sp_model = sp_actor.model.clone();
+                        let sp_mode = plan
+                            .policy
+                            .mode_for_role(&sp_actor.provider, "review")
+                            .unwrap_or(mode);
                         let sp_schema_path = repo.join(".git").join(format!(
                             "order-up-specialist-{}-schema.json",
                             assignment.lens.as_str()
@@ -9343,9 +9368,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             session: sp_session,
                             role: sp_role.clone(),
                             head: head.to_owned(),
-                            provider: plan.reviewer.provider.clone(),
-                            model: specialist_model.clone(),
-                            mode: mode.to_owned(),
+                            provider: sp_actor.provider.clone(),
+                            model: sp_model.clone(),
+                            mode: sp_mode.to_owned(),
                             cwd: cwd.clone(),
                             prompt: sp_prompt,
                             title: format!(
@@ -9365,8 +9390,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         let sp_active = ActiveReviewSession {
                             session: sp_session,
                             role: sp_role.clone(),
-                            provider: plan.reviewer.provider.clone(),
-                            model: specialist_model.clone(),
+                            provider: sp_actor.provider.clone(),
+                            model: sp_model.clone(),
                         };
                         if let Some(sessions) = active_sessions.as_deref_mut() {
                             sessions.push(sp_active.clone());

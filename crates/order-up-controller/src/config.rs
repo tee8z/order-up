@@ -467,10 +467,11 @@ pub(crate) fn normalize_buzz_pubkey(raw: &str) -> Option<String> {
 }
 
 /// Normalize a model family identifier for case-insensitive persistence and
-/// independence comparisons.
+/// independence comparisons, collapsing equivalent vendor aliases (`z-ai` ->
+/// `zai`, `xai` -> `x-ai`, `meta-llama` -> `meta`, etc.) via
+/// `order_up_core::autonomy::canonical_model_family`.
 pub(crate) fn normalize_family(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+    order_up_core::autonomy::canonical_model_family(raw)
 }
 
 /// Persisted participant identity (coder or reviewer) carrying the validated
@@ -568,6 +569,7 @@ impl BuzzSettings {
             providers,
             advisor_policy: None,
             recon_policy: None,
+            review_fanout: None,
         })
     }
 }
@@ -724,6 +726,7 @@ pub fn parse_buzz_paseo_agents_policy(
         providers,
         advisor_policy: None,
         recon_policy: None,
+        review_fanout: None,
     })
 }
 
@@ -1287,6 +1290,29 @@ impl ControllerConfig {
         }
         default_agent_policy()
     }
+
+    /// Resolve effective review fan-out policy: an enabled `config.json`
+    /// `review_fanout` takes precedence (inheriting `agents.toml`
+    /// `lens_providers` when `config.json` leaves them empty); otherwise falls
+    /// back to `[review_fanout]` declared in `agents.toml`.
+    pub fn effective_review_fanout(
+        &self,
+        policy: &AgentPolicy,
+    ) -> crate::review_fanout::ReviewFanoutPolicy {
+        if self.review_fanout.enabled {
+            let mut effective = self.review_fanout.clone();
+            if effective.lens_providers.is_empty() {
+                if let Some(ref policy_fanout) = policy.review_fanout {
+                    effective.lens_providers = policy_fanout.lens_providers.clone();
+                }
+            }
+            return effective;
+        }
+        policy
+            .review_fanout
+            .clone()
+            .unwrap_or_else(|| self.review_fanout.clone())
+    }
 }
 
 /// Margin strictly exceeding 1-second POSIX filesystem timestamp granularity so
@@ -1843,6 +1869,11 @@ pub struct ReviewFloor {
     pub second_opinion: bool,
     #[serde(default)]
     pub below_other_provider: ReviewFallback,
+    /// Optional ordered list of preferred review providers for matching targets
+    /// (for example `["kitchen-maple"]`). Honors family independence and falls
+    /// back cleanly to `prefs.order` when none are enrolled or available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_reviewers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1886,6 +1917,8 @@ pub struct AgentPolicy {
     pub advisor_policy: Option<AdvisorRoutingPolicy>,
     #[serde(default)]
     pub recon_policy: Option<ReconRoutingPolicy>,
+    #[serde(default)]
+    pub review_fanout: Option<crate::review_fanout::ReviewFanoutPolicy>,
 }
 
 impl AgentPolicy {
@@ -1919,6 +1952,9 @@ impl AgentPolicy {
         }
         if local.recon_policy.is_some() {
             builder.recon_policy = local.recon_policy;
+        }
+        if local.review_fanout.is_some() {
+            builder.review_fanout = local.review_fanout;
         }
         builder
     }
@@ -2083,6 +2119,7 @@ impl Default for AgentPolicy {
             providers,
             advisor_policy: None,
             recon_policy: None,
+            review_fanout: None,
         }
     }
 }
@@ -2352,8 +2389,15 @@ impl AgentPolicy {
                     if model.starts_with("claude-") {
                         return Some("anthropic".to_owned());
                     }
+                    return None;
                 }
-                return slug_vendor(model).map(ToOwned::to_owned);
+                return slug_vendor(model).map(ToOwned::to_owned).or_else(|| {
+                    model
+                        .contains('/')
+                        .then(|| order_up_core::autonomy::infer_catalog_leaf_family(model))
+                        .flatten()
+                        .map(ToOwned::to_owned)
+                });
             }
             return None;
         }
@@ -2636,9 +2680,179 @@ impl AgentPolicy {
         ))
     }
 
-    /// Keep the primary assignment and its pin. A mixed floor pairs it with
-    /// the author's model when eligible, or another enrolled model if the
-    /// primary already uses the author's model.
+    /// Build a copy of `prefs` with `preferred` providers hoisted to the front
+    /// of `order` (preserving deduplicated fallback order).
+    fn prefs_with_preferred_order(
+        prefs: &AgentPreferences,
+        preferred: &[String],
+    ) -> AgentPreferences {
+        let mut order = Vec::with_capacity(preferred.len() + prefs.order.len());
+        for provider in preferred.iter().chain(prefs.order.iter()) {
+            if !order.contains(provider) {
+                order.push(provider.clone());
+            }
+        }
+        let mut next = prefs.clone();
+        next.order = order;
+        next
+    }
+
+    /// Select a domain specialist reviewer from `preferred` providers (for
+    /// example `[review_fanout.lens_providers] security = ["kitchen-maple"]`),
+    /// preferring an enrolled, review-eligible, available, non-cooldown
+    /// provider from a different model family than `author`.
+    ///
+    /// Cross-family independence outranks both specialist provider preference
+    /// and any `specialist_model_override`:
+    /// - When `specialist_model_override` is set, it applies on `fallback.provider`
+    ///   ahead of default models only if it preserves cross-family independence
+    ///   (or when no cross-family candidate or fallback exists).
+    /// - If no preferred candidate can supply a family distinct from `author`
+    ///   (checking each preferred provider's default review model first, then
+    ///   its other declared models), a cross-family `fallback` reviewer is
+    ///   preserved instead of downgrading to a same-family or self-reviewing
+    ///   specialist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_specialist_reviewer(
+        &self,
+        preferred: &[String],
+        prefs: &AgentPreferences,
+        available_providers: &BTreeSet<String>,
+        cooldowns: &BTreeSet<String>,
+        author: &AgentActor,
+        author_family: Option<&str>,
+        fallback: &AgentActor,
+        specialist_model_override: Option<&str>,
+    ) -> AgentActor {
+        let disabled: BTreeSet<&str> = prefs.disabled.iter().map(String::as_str).collect();
+        let written_by_norm = match author_family {
+            Some(fam) => normalize_family(fam),
+            None => self
+                .model_family_for(&author.provider, &author.model)
+                .and_then(|f| normalize_family(&f)),
+        };
+        let written_by_for_same_model = match author_family {
+            Some(fam) => Some(fam),
+            None => written_by_norm.as_deref(),
+        };
+        let model_override = specialist_model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let actor_family = |actor: &AgentActor| -> Option<String> {
+            self.model_family_for(&actor.provider, &actor.model)
+                .and_then(|f| normalize_family(&f))
+        };
+        let is_cross_family = |actor: &AgentActor| -> bool {
+            written_by_norm.as_ref().is_some_and(|written_fam| {
+                actor_family(actor).is_some_and(|fam| fam != *written_fam)
+            })
+        };
+        // Evaluate `specialist_model_override` on `fallback.provider` under the
+        // same independence rules so it applies both when `preferred` is empty
+        // and when all preferred providers are unavailable/exhausted.
+        let effective_fallback = if let Some(m) = model_override {
+            let overridden = AgentActor {
+                provider: fallback.provider.clone(),
+                model: m.to_owned(),
+            };
+            if is_cross_family(&overridden)
+                || (!is_cross_family(fallback)
+                    && (!self.same_model(&overridden, author, written_by_for_same_model)
+                        || self.same_model(fallback, author, written_by_for_same_model)))
+            {
+                overridden
+            } else {
+                fallback.clone()
+            }
+        } else {
+            fallback.clone()
+        };
+
+        if preferred.is_empty() {
+            return effective_fallback;
+        }
+
+        let mut candidates: Vec<AgentActor> = Vec::new();
+        let push_unique = |list: &mut Vec<AgentActor>, actor: AgentActor| {
+            if !list.contains(&actor) {
+                list.push(actor);
+            }
+        };
+        for provider in preferred {
+            if !self.is_enrolled(provider)
+                || disabled.contains(provider.as_str())
+                || cooldowns.contains(provider)
+                || !available_providers.contains(provider)
+            {
+                continue;
+            }
+            let spec = &self.providers[provider];
+            if !spec.allows(AgentRole::Reviewer) {
+                continue;
+            }
+            if provider == &fallback.provider {
+                if let Some(m) = model_override {
+                    push_unique(
+                        &mut candidates,
+                        AgentActor {
+                            provider: provider.clone(),
+                            model: m.to_owned(),
+                        },
+                    );
+                }
+            }
+            if let Some(model) = self.preferred_review_model(provider, prefs) {
+                push_unique(
+                    &mut candidates,
+                    AgentActor {
+                        provider: provider.clone(),
+                        model,
+                    },
+                );
+            }
+            for model in &spec.models {
+                push_unique(
+                    &mut candidates,
+                    AgentActor {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                    },
+                );
+            }
+        }
+
+        if written_by_norm.is_some() {
+            for actor in &candidates {
+                if is_cross_family(actor) {
+                    return actor.clone();
+                }
+            }
+            // No preferred candidate offers cross-family independence; keep
+            // `effective_fallback` whenever it provides a distinct model family.
+            if is_cross_family(&effective_fallback) {
+                return effective_fallback;
+            }
+        }
+        for actor in &candidates {
+            if !self.same_model(actor, author, written_by_for_same_model) {
+                return actor.clone();
+            }
+        }
+        if !self.same_model(&effective_fallback, author, written_by_for_same_model) {
+            return effective_fallback;
+        }
+        candidates.into_iter().next().unwrap_or(effective_fallback)
+    }
+
+    /// Keep the primary assignment and its pin. When matching target floors
+    /// declare `preferred_reviewers` and no explicit `prefs.reviewer` pin is
+    /// active, hoist those providers to the front of candidate order while
+    /// preserving cross-family independence and fallback. Resolve the first
+    /// applicable `second_opinion` floor separately so a preference-only floor
+    /// (`second_opinion = false`) never shadows a later matching floor that
+    /// requires a second review. A mixed floor pairs the primary with the
+    /// author's model when eligible, or another enrolled model if the primary
+    /// already uses the author's model.
     pub(crate) fn review_plan(
         &self,
         target: &str,
@@ -2648,12 +2862,25 @@ impl AgentPolicy {
         author: &AgentActor,
         family: Option<&str>,
     ) -> Result<(ReviewAssignment, Option<ReviewAssignment>)> {
-        let primary = self.select_reviewer(prefs, available, cooldowns, author, family)?;
-        let Some(floor) = self
+        let matching_floors: Vec<&ReviewFloor> = self
             .floors
             .iter()
-            .find(|f| f.second_opinion && f.targets.iter().any(|t| t == target))
-        else {
+            .filter(|f| f.targets.iter().any(|t| t == target))
+            .collect();
+        let mut preferred_reviewers: Vec<String> = Vec::new();
+        for f in &matching_floors {
+            for provider in &f.preferred_reviewers {
+                if !preferred_reviewers.iter().any(|p| p == provider) {
+                    preferred_reviewers.push(provider.clone());
+                }
+            }
+        }
+        let primary_prefs = (prefs.reviewer.is_none() && !preferred_reviewers.is_empty())
+            .then(|| Self::prefs_with_preferred_order(prefs, &preferred_reviewers));
+        let effective_prefs = primary_prefs.as_ref().unwrap_or(prefs);
+        let primary =
+            self.select_reviewer(effective_prefs, available, cooldowns, author, family)?;
+        let Some(floor) = matching_floors.into_iter().find(|f| f.second_opinion) else {
             return Ok((primary, None));
         };
         if floor.below_other_provider == ReviewFallback::TwoFreshReviews {
@@ -2672,7 +2899,13 @@ impl AgentPolicy {
         };
         let second = self
             .select_reviewer_inner(
-                prefs, alt_pin, alt_mode, available, cooldowns, author, family,
+                effective_prefs,
+                alt_pin,
+                alt_mode,
+                available,
+                cooldowns,
+                author,
+                family,
             )
             .ok()
             .filter(|candidate| {
@@ -3252,6 +3485,7 @@ mod tests {
             providers,
             advisor_policy: None,
             recon_policy: None,
+            review_fanout: None,
         };
         let available: BTreeSet<String> =
             ["codex", "claude"].into_iter().map(str::to_owned).collect();
@@ -5461,5 +5695,474 @@ models = ["gpt-5.4"]
             ReviewIndependence::FreshSession,
             "untrimmed mixed-case ` OpenAI ` must match `openai` in select_reviewer"
         );
+    }
+
+    #[test]
+    fn floor_preferred_reviewers_and_security_lens_route_to_maple_with_graceful_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("agents.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+version = 2
+cooldown_hours = 4
+enrolled = ["kitchen-codex", "kitchen-antigravity", "kitchen-maple"]
+
+[defaults]
+coder = ["kitchen-codex", "kitchen-antigravity", "kitchen-maple"]
+reviewer = "other-provider"
+
+[[floors]]
+targets = ["keymeld", "coordinator"]
+second_opinion = true
+below_other_provider = "two-fresh-reviews"
+preferred_reviewers = ["kitchen-maple"]
+
+[review_fanout]
+enabled = true
+min_changed_files = 1
+lenses = ["security"]
+wait_timeout = "8m"
+
+[review_fanout.lens_providers]
+security = ["kitchen-maple"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+review_model = "gpt-6.3-astra"
+
+[providers.kitchen-antigravity]
+adapter = "antigravity"
+family = "google"
+models = ["gemini-4-neon-high"]
+review_model = "gemini-4-neon-high"
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "moonshotai"
+models = ["maple/kimi-k3-1-pro", "maple/glm-5-3"]
+review_model = "maple/kimi-k3-1-pro"
+
+[providers.kitchen-maple.model_families]
+"maple/glm-5-3" = "zai"
+"#,
+        )
+        .unwrap();
+
+        let policy = AgentPolicy::load_from_path(&policy_path).expect("load v2 maple policy");
+        let prefs = policy.effective_preferences(None);
+        let available: BTreeSet<String> = ["kitchen-codex", "kitchen-antigravity", "kitchen-maple"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let no_cooldowns = BTreeSet::new();
+        let astra_author = AgentActor {
+            provider: "kitchen-codex".to_owned(),
+            model: "gpt-6.3-astra".to_owned(),
+        };
+        let nano_author = AgentActor {
+            provider: "kitchen-antigravity".to_owned(),
+            model: "gemini-4-neon-high".to_owned(),
+        };
+
+        // 1. Sensitive floor prefers kitchen-maple over other eligible reviewers for Astra & Nano code.
+        let ((rev, indep), second) = policy
+            .review_plan(
+                "keymeld",
+                &prefs,
+                &available,
+                &no_cooldowns,
+                &astra_author,
+                Some("openai"),
+            )
+            .expect("review plan for keymeld");
+        assert_eq!(rev.provider, "kitchen-maple");
+        assert_eq!(rev.model, "maple/kimi-k3-1-pro");
+        assert_eq!(indep, ReviewIndependence::OtherProvider);
+        assert!(second.is_none());
+
+        let ((rev_nano, indep_nano), _) = policy
+            .review_plan(
+                "coordinator",
+                &prefs,
+                &available,
+                &no_cooldowns,
+                &nano_author,
+                Some("google"),
+            )
+            .expect("review plan for coordinator");
+        assert_eq!(rev_nano.provider, "kitchen-maple");
+        assert_eq!(indep_nano, ReviewIndependence::OtherProvider);
+
+        // 2. Non-floor targets follow normal coder/reviewer order (not forced to Maple).
+        let ((rev_other, _), _) = policy
+            .review_plan(
+                "trupe",
+                &prefs,
+                &available,
+                &no_cooldowns,
+                &astra_author,
+                Some("openai"),
+            )
+            .expect("review plan for trupe");
+        assert_eq!(rev_other.provider, "kitchen-antigravity");
+
+        // 3. When Maple itself authored the change, independence still wins over preferred_reviewers.
+        let maple_author = AgentActor {
+            provider: "kitchen-maple".to_owned(),
+            model: "maple/kimi-k3-1-pro".to_owned(),
+        };
+        let ((rev_self, indep_self), _) = policy
+            .review_plan(
+                "keymeld",
+                &prefs,
+                &available,
+                &no_cooldowns,
+                &maple_author,
+                Some("moonshotai"),
+            )
+            .expect("review plan when maple authored");
+        assert_eq!(rev_self.provider, "kitchen-codex");
+        assert_eq!(indep_self, ReviewIndependence::OtherProvider);
+
+        // 4. Security specialist routing selects kitchen-maple even on non-floor targets,
+        //    and cleanly falls back to the primary reviewer when Maple is unenrolled/on cooldown.
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({"state": dir.path().join("state"), "owner": "alice"}).to_string(),
+        )
+        .unwrap();
+        let cfg = ControllerConfig::from_json_file(&cfg_path).expect("load minimal config");
+        let fanout = cfg.effective_review_fanout(&policy);
+        assert!(fanout.enabled);
+        let sec_preferred = fanout
+            .lens_providers
+            .get(&crate::review_fanout::ReviewLens::Security)
+            .expect("security lens providers");
+        let sp = policy.select_specialist_reviewer(
+            sec_preferred,
+            &prefs,
+            &available,
+            &no_cooldowns,
+            &astra_author,
+            Some("openai"),
+            &rev_other,
+            None,
+        );
+        assert_eq!(sp.provider, "kitchen-maple");
+        assert_eq!(sp.model, "maple/kimi-k3-1-pro");
+        assert_eq!(
+            policy.mode_for_role(&sp.provider, "review").unwrap(),
+            "plan"
+        );
+
+        let maple_cooldown: BTreeSet<String> = ["kitchen-maple".to_owned()].into_iter().collect();
+        let sp_fallback = policy.select_specialist_reviewer(
+            sec_preferred,
+            &prefs,
+            &available,
+            &maple_cooldown,
+            &astra_author,
+            Some("openai"),
+            &rev_other,
+            None,
+        );
+        assert_eq!(sp_fallback, rev_other);
+
+        // 5. Before Maple is enrolled, floor review_plan falls back seamlessly too.
+        let mut unenrolled = policy.clone();
+        unenrolled.enrolled = vec!["kitchen-codex".to_owned(), "kitchen-antigravity".to_owned()];
+        let ((rev_unenrolled, indep_unenrolled), _) = unenrolled
+            .review_plan(
+                "keymeld",
+                &prefs,
+                &available,
+                &no_cooldowns,
+                &astra_author,
+                Some("openai"),
+            )
+            .expect("review plan when maple unenrolled");
+        assert_eq!(rev_unenrolled.provider, "kitchen-antigravity");
+        assert_eq!(indep_unenrolled, ReviewIndependence::OtherProvider);
+
+        // 6. Overlapping floors: a preference-only floor (`second_opinion = false`)
+        //    must NOT shadow a later matching mixed/second-opinion floor for the same target.
+        let mut overlapping = policy.clone();
+        overlapping.floors = vec![
+            ReviewFloor {
+                targets: vec!["keymeld".to_owned()],
+                second_opinion: false,
+                below_other_provider: ReviewFallback::TwoFreshReviews,
+                preferred_reviewers: vec!["kitchen-maple".to_owned()],
+            },
+            ReviewFloor {
+                targets: vec!["keymeld".to_owned()],
+                second_opinion: true,
+                below_other_provider: ReviewFallback::Mixed,
+                preferred_reviewers: Vec::new(),
+            },
+        ];
+        let ((ov_primary, ov_indep), ov_second) = overlapping
+            .review_plan(
+                "keymeld",
+                &prefs,
+                &available,
+                &no_cooldowns,
+                &astra_author,
+                Some("openai"),
+            )
+            .expect("review plan for overlapping floors");
+        assert_eq!(ov_primary.provider, "kitchen-maple");
+        assert_eq!(ov_indep, ReviewIndependence::OtherProvider);
+        let (ov_second_actor, ov_second_indep) =
+            ov_second.expect("mandatory second review must not be shadowed");
+        assert_eq!(ov_second_actor, astra_author);
+        assert_eq!(ov_second_indep, ReviewIndependence::FreshSession);
+
+        // 7. Specialist independence: when author is Maple/Kimi (`moonshotai`) and Maple
+        //    also exposes a distinct-family model (`maple/glm-5-3`, `zai`), specialist
+        //    selection picks the cross-family model on Maple. When Maple only exposes
+        //    the author's exact model/family, cross-family independence wins and
+        //    `select_specialist_reviewer` keeps the cross-family primary fallback.
+        let sp_multi_family = policy.select_specialist_reviewer(
+            sec_preferred,
+            &prefs,
+            &available,
+            &no_cooldowns,
+            &maple_author,
+            Some("moonshotai"),
+            &rev_self,
+            None,
+        );
+        assert_eq!(sp_multi_family.provider, "kitchen-maple");
+        assert_eq!(sp_multi_family.model, "maple/glm-5-3");
+
+        // 8. `specialist_model` override cannot undo cross-family independence when
+        //    primary reviews on Maple/GLM and author is Maple/Kimi (both with and
+        //    without `lens_providers`), while a cross-family override IS honored.
+        let maple_glm_primary = AgentActor {
+            provider: "kitchen-maple".to_owned(),
+            model: "maple/glm-5-3".to_owned(),
+        };
+        let sp_override_blocked = policy.select_specialist_reviewer(
+            sec_preferred,
+            &prefs,
+            &available,
+            &no_cooldowns,
+            &maple_author,
+            Some("moonshotai"),
+            &maple_glm_primary,
+            Some("maple/kimi-k3-1-pro"),
+        );
+        assert_eq!(sp_override_blocked, maple_glm_primary);
+
+        let sp_override_blocked_no_pref = policy.select_specialist_reviewer(
+            &[],
+            &prefs,
+            &available,
+            &no_cooldowns,
+            &maple_author,
+            Some("moonshotai"),
+            &maple_glm_primary,
+            Some("maple/kimi-k3-1-pro"),
+        );
+        assert_eq!(sp_override_blocked_no_pref, maple_glm_primary);
+
+        let mut policy_with_deepseek = policy.clone();
+        policy_with_deepseek
+            .providers
+            .get_mut("kitchen-maple")
+            .unwrap()
+            .model_families
+            .insert(
+                "maple/deepseek-v4-1-flash-1214".to_owned(),
+                "deepseek".to_owned(),
+            );
+        let sp_override_cross_family = policy_with_deepseek.select_specialist_reviewer(
+            sec_preferred,
+            &prefs,
+            &available,
+            &no_cooldowns,
+            &maple_author,
+            Some("moonshotai"),
+            &maple_glm_primary,
+            Some("maple/deepseek-v4-1-flash-1214"),
+        );
+        assert_eq!(sp_override_cross_family.provider, "kitchen-maple");
+        assert_eq!(
+            sp_override_cross_family.model,
+            "maple/deepseek-v4-1-flash-1214"
+        );
+
+        let mut single_model_maple = policy.clone();
+        single_model_maple
+            .providers
+            .get_mut("kitchen-maple")
+            .unwrap()
+            .models = vec!["maple/kimi-k3-1-pro".to_owned()];
+        let sp_no_self_review = single_model_maple.select_specialist_reviewer(
+            sec_preferred,
+            &prefs,
+            &available,
+            &no_cooldowns,
+            &maple_author,
+            Some("moonshotai"),
+            &rev_self,
+            None,
+        );
+        assert_eq!(sp_no_self_review, rev_self);
+
+        // 9. Unpinned two-part catalog models: a ZAI author with a catalog reviewer
+        //    pinned via `review_models` to `gateway/kimi-k3-1-pro` and `specialist_model`
+        //    set to `gateway/glm-5-3` must keep `gateway/kimi-k3-1-pro` in BOTH the
+        //    empty-preference and non-empty-preference branches (leaf inference resolves
+        //    `moonshotai` vs `zai` even without `model_families` entries).
+        let mut catalog_policy = policy.clone();
+        catalog_policy.enrolled.push("kitchen-gateway".to_owned());
+        catalog_policy.providers.insert(
+            "kitchen-gateway".to_owned(),
+            ProviderSpec {
+                adapter: Some("opencode".to_owned()),
+                family: None,
+                model_families: BTreeMap::new(),
+                catalog: true,
+                models: Vec::new(),
+                review_model: None,
+                advisor_model: None,
+                recon_model: None,
+                coder: Some(true),
+                review: Some(true),
+                advisor: None,
+                recon: None,
+                bound_agent_id: None,
+            },
+        );
+        let mut catalog_available = available.clone();
+        catalog_available.insert("kitchen-gateway".to_owned());
+        let zai_author = AgentActor {
+            provider: "kitchen-openrouter".to_owned(),
+            model: "openrouter/z-ai/glm-5-3".to_owned(),
+        };
+        let gateway_kimi_primary = AgentActor {
+            provider: "kitchen-gateway".to_owned(),
+            model: "gateway/kimi-k3-1-pro".to_owned(),
+        };
+        assert_eq!(
+            catalog_policy
+                .model_family_for("kitchen-gateway", "gateway/kimi-k3-1-pro")
+                .as_deref(),
+            Some("moonshotai")
+        );
+        let sp_catalog_empty = catalog_policy.select_specialist_reviewer(
+            &[],
+            &prefs,
+            &catalog_available,
+            &no_cooldowns,
+            &zai_author,
+            Some("z-ai"),
+            &gateway_kimi_primary,
+            Some("gateway/glm-5-3"),
+        );
+        assert_eq!(sp_catalog_empty, gateway_kimi_primary);
+
+        let gateway_pref = vec!["kitchen-gateway".to_owned()];
+        let sp_catalog_pref = catalog_policy.select_specialist_reviewer(
+            &gateway_pref,
+            &prefs,
+            &catalog_available,
+            &no_cooldowns,
+            &zai_author,
+            Some("z-ai"),
+            &gateway_kimi_primary,
+            Some("gateway/glm-5-3"),
+        );
+        assert_eq!(sp_catalog_pref, gateway_kimi_primary);
+
+        // 10. When all preferred lens providers are on cooldown, a valid cross-family
+        //     `specialist_model` override on `fallback.provider` still applies.
+        let sp_cooldown_override = catalog_policy.select_specialist_reviewer(
+            sec_preferred,
+            &prefs,
+            &catalog_available,
+            &maple_cooldown,
+            &zai_author,
+            Some("z-ai"),
+            &gateway_kimi_primary,
+            Some("gateway/deepseek-v4-1-flash-1214"),
+        );
+        assert_eq!(sp_cooldown_override.provider, "kitchen-gateway");
+        assert_eq!(
+            sp_cooldown_override.model,
+            "gateway/deepseek-v4-1-flash-1214"
+        );
+
+        // 11. Bare Antigravity orchestrator IDs (unknown vendor composition) fail
+        //     closed in `model_family_for` and must NOT displace a known cross-family
+        //     fallback reviewer.
+        let mut agy_catalog_policy = catalog_policy.clone();
+        agy_catalog_policy
+            .providers
+            .get_mut("kitchen-antigravity")
+            .unwrap()
+            .catalog = true;
+        assert_eq!(
+            agy_catalog_policy.model_family_for("kitchen-antigravity", "gemini-pro-orchestrator"),
+            None
+        );
+        let claude_author = AgentActor {
+            provider: "kitchen-claude".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+        };
+        let codex_fallback = AgentActor {
+            provider: "kitchen-codex".to_owned(),
+            model: "gpt-6.3-astra".to_owned(),
+        };
+        let mut agy_orch_prefs = prefs.clone();
+        agy_orch_prefs.review_models.insert(
+            "kitchen-antigravity".to_owned(),
+            "gemini-pro-orchestrator".to_owned(),
+        );
+        agy_catalog_policy
+            .providers
+            .get_mut("kitchen-antigravity")
+            .unwrap()
+            .models
+            .clear();
+        let agy_pref = vec!["kitchen-antigravity".to_owned()];
+        let sp_orch_rejected = agy_catalog_policy.select_specialist_reviewer(
+            &agy_pref,
+            &agy_orch_prefs,
+            &catalog_available,
+            &no_cooldowns,
+            &claude_author,
+            Some("anthropic"),
+            &codex_fallback,
+            None,
+        );
+        assert_eq!(sp_orch_rejected, codex_fallback);
+
+        // 12. Catalog provider configured solely via `prefs.review_models` (with no
+        //     pinned `models` or `review_model`) still contributes a candidate when
+        //     preferred over a distinct fallback provider.
+        let mut gateway_prefs = prefs.clone();
+        gateway_prefs.review_models.insert(
+            "kitchen-gateway".to_owned(),
+            "gateway/kimi-k3-1-pro".to_owned(),
+        );
+        let sp_review_models_pref = catalog_policy.select_specialist_reviewer(
+            &gateway_pref,
+            &gateway_prefs,
+            &catalog_available,
+            &no_cooldowns,
+            &zai_author,
+            Some("z-ai"),
+            &rev_other,
+            None,
+        );
+        assert_eq!(sp_review_models_pref.provider, "kitchen-gateway");
+        assert_eq!(sp_review_models_pref.model, "gateway/kimi-k3-1-pro");
     }
 }
