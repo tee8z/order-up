@@ -33769,15 +33769,24 @@ mod unlaunched_over_limit_coder_cleanup_tests {
         .await
         .unwrap();
 
+        let stop = order_up_db::needs_you::waiting(h.db.readers())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|stop| stop.run.id == run_id)
+            .expect("seeded run must be waiting");
+        assert_eq!(stop.run.attempt, attempt);
         let closed =
-            h.db.close_resolved_needs_you(
-                run_id.clone(),
-                attempt,
-                NeedsYouResolution::Superseded(Superseded {
-                    replacement_run_id: Uuid::new_v4().to_string(),
-                    replacement_identifier: format!("SYN-{issue_id}-NEW"),
-                    replacement_stage: "pr_open".to_owned(),
-                }),
+            h.db.reconcile_needs_you(
+                stop,
+                std::sync::Arc::new(|_| false),
+                order_up_db::needs_you::Observation::Close(NeedsYouResolution::Superseded(
+                    Superseded {
+                        replacement_run_id: Uuid::new_v4().to_string(),
+                        replacement_identifier: format!("SYN-{issue_id}-NEW"),
+                        replacement_stage: "pr_open".to_owned(),
+                    },
+                )),
             )
             .await
             .unwrap();
