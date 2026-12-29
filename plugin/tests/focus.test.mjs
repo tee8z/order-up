@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import {existsSync, readFileSync} from "node:fs";
 import test from "node:test";
 import {register} from "node:module";
 import fixture from "./fixtures/focus.json" with {type:"json"};
@@ -6,6 +8,23 @@ register("./tsx-test-loader.mjs", import.meta.url);
 const {focusBoard,markCard,sections,staleObservation} = await import("../client/focus.ts");
 const {buildAndonBoard,sidebarAttentionCount} = await import("../client/andon-view.ts");
 const {buildCatchupBoard} = await import("../client/catchup-view.ts");
+
+// Regenerate from the repository root, then update the digest in this test and workstreams.rs.
+// cp plugin/tests/fixtures/focus.json crates/order-up-core/tests/fixtures/focus.generated.json
+// sha256sum plugin/tests/fixtures/focus.json
+test("canonical Focus fixture matches the generated Rust copy", () => {
+  const canonical = readFileSync(new URL("./fixtures/focus.json", import.meta.url));
+  // Only the filtered Nix plugin suite lacks crates. A missing mirror in a checkout is an error.
+  const packaged = process.env.NIX_BUILD_TOP && process.env.out?.endsWith("-order-up-plugin-suite")
+    && !existsSync(new URL("../../Cargo.toml", import.meta.url))
+    && !existsSync(new URL("../../crates", import.meta.url));
+  if (!packaged) {
+    const mirror = new URL("../../crates/order-up-core/tests/fixtures/focus.generated.json", import.meta.url);
+    assert.deepEqual(readFileSync(mirror), canonical);
+  }
+  assert.equal(createHash("sha256").update(canonical).digest("hex"),
+    "f4231c0822a0f5cf358e7cd983b335f36f0f5427af6972263cd3f75a1a14d30e");
+});
 
 test("one API fixture drives tiles, sidebar and disjoint section filters",()=>{
   const input = {board:{projects:[],unfiled:[],pending:false,needsYou:fixture.items.map(item=>({
