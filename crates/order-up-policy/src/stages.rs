@@ -612,6 +612,25 @@ fn validate_review_checks(manifest_name: &str, value: &Value) -> Result<Vec<Revi
     Ok(out)
 }
 
+/// Optional base-branch-locked `[trace]` configuration controlling `spanshot`
+/// runtime trace capture during regression verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TracePolicy {
+    /// Environment variable prefix (e.g. `ORDER_UP_TRACE` or `SPANSHOT`).
+    pub env_prefix: String,
+    /// Slow-span threshold in milliseconds (0..=60_000).
+    pub slow_ms: u64,
+}
+
+impl Default for TracePolicy {
+    fn default() -> Self {
+        Self {
+            env_prefix: "SPANSHOT".to_owned(),
+            slow_ms: 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagePlan {
     pub base: Option<String>,
@@ -634,6 +653,9 @@ pub struct StagePlan {
     /// Optional base-branch-locked diff-triggered reviewer checks (`[[review_checks]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_checks: Vec<ReviewCheck>,
+    /// Optional base-branch-locked runtime trace capture configuration (`[trace]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TracePolicy>,
     pub hash: String,
 }
 
@@ -1803,6 +1825,29 @@ pub fn policy_digest_with_review_checks(
     scope: Option<&ScopeConfig>,
     review_checks: &[ReviewCheck],
 ) -> String {
+    policy_digest_full(
+        stage_order,
+        phase_order,
+        criteria_order,
+        stages,
+        app,
+        scope,
+        review_checks,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn policy_digest_full(
+    stage_order: &[String],
+    phase_order: &BTreeMap<String, Vec<String>>,
+    criteria_order: &[String],
+    stages: &BTreeMap<String, Value>,
+    app: Option<&Value>,
+    scope: Option<&ScopeConfig>,
+    review_checks: &[ReviewCheck],
+    trace: Option<&TracePolicy>,
+) -> String {
     let quick_order: Vec<String> = stage_order
         .iter()
         .filter(|k| {
@@ -1912,6 +1957,14 @@ pub fn policy_digest_with_review_checks(
         let mut obj = Map::new();
         obj.insert("gate".into(), declared);
         obj.insert("review_checks".into(), checks_json);
+        declared = Value::Object(obj);
+    }
+    if let Some(trace_cfg) = trace {
+        let trace_json =
+            canonicalize_value(&serde_json::to_value(trace_cfg).expect("canonical trace JSON"));
+        let mut obj = Map::new();
+        obj.insert("gate".into(), declared);
+        obj.insert("trace".into(), trace_json);
         declared = Value::Object(obj);
     }
 
@@ -2114,6 +2167,7 @@ pub fn parse_manifest(
             app: None,
             scope: None,
             review_checks: Vec::new(),
+            trace: None,
             hash,
         });
     };
@@ -2133,6 +2187,7 @@ pub fn parse_manifest(
         "stages",
         "app",
         "review_checks",
+        "trace",
         "worktree",
         // Ignore landing preferences in candidate-controlled files. Only the
         // trusted target registry can change eligibility for The Pass.
@@ -2293,7 +2348,12 @@ pub fn parse_manifest(
         );
     }
 
-    let hash = policy_digest_with_review_checks(
+    let trace = match toml_val.get("trace") {
+        Some(t) => Some(validate_trace_section(name, t)?),
+        None => None,
+    };
+
+    let hash = policy_digest_full(
         &stage_order,
         &phase_order,
         &criteria_order,
@@ -2301,6 +2361,7 @@ pub fn parse_manifest(
         app.as_ref(),
         scope.as_ref(),
         &review_checks,
+        trace.as_ref(),
     );
     Ok(StagePlan {
         base,
@@ -2314,8 +2375,70 @@ pub fn parse_manifest(
         app,
         scope,
         review_checks,
+        trace,
         hash,
     })
+}
+
+fn validate_trace_section(manifest_name: &str, value: &OrderedToml) -> Result<TracePolicy> {
+    let tbl = value
+        .as_table()
+        .ok_or_else(|| anyhow!("Unsupported {manifest_name}: [trace] must be a table"))?;
+    let mut policy = TracePolicy::default();
+    let allowed: BTreeSet<&str> = ["env_prefix", "slow_ms"].into_iter().collect();
+    for (k, v) in tbl {
+        ensure!(
+            allowed.contains(k.as_str()),
+            "Unsupported {manifest_name}: unknown [trace] field `{k}`"
+        );
+        match k.as_str() {
+            "env_prefix" => {
+                let raw = v.as_str().ok_or_else(|| {
+                    anyhow!("Unsupported {manifest_name}: [trace].env_prefix must be a string")
+                })?;
+                let trimmed = raw.trim().trim_end_matches('_');
+                ensure!(
+                    !trimmed.is_empty()
+                        && trimmed.len() <= 64
+                        && trimmed.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                        && trimmed
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                    "Unsupported {manifest_name}: [trace].env_prefix must match ^[A-Z][A-Z0-9_]{{0,63}}$"
+                );
+                let blocked = [
+                    "PATH",
+                    "LD",
+                    "HOME",
+                    "USER",
+                    "SHELL",
+                    "RUSTFLAGS",
+                    "CARGO",
+                    "NODE",
+                    "PYTHON",
+                    "GIT",
+                    "SSH",
+                ];
+                ensure!(
+                    !blocked.contains(&trimmed),
+                    "Unsupported {manifest_name}: [trace].env_prefix `{trimmed}` is reserved"
+                );
+                policy.env_prefix = trimmed.to_owned();
+            }
+            "slow_ms" => {
+                let n = v.as_int().ok_or_else(|| {
+                    anyhow!("Unsupported {manifest_name}: [trace].slow_ms must be an integer")
+                })?;
+                ensure!(
+                    (0..=60_000).contains(&n),
+                    "Unsupported {manifest_name}: [trace].slow_ms must be between 0 and 60000"
+                );
+                policy.slow_ms = n as u64;
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(policy)
 }
 
 fn validate_worktree_section(manifest_name: &str, value: &OrderedToml) -> Result<()> {
@@ -3766,5 +3889,47 @@ extra = true
 "#
         );
         assert!(parse_manifest(Some(&bad_field), None, Some(MANIFEST), None, None).is_err());
+    }
+
+    #[test]
+    fn manifest_parses_and_validates_optional_trace_section() {
+        let base_doc = r#"
+version = 2
+[stages.unit]
+name = "Unit"
+trigger = ["verification"]
+argv = ["cargo", "test"]
+"#;
+        let plain = parse_manifest(Some(base_doc), None, Some(MANIFEST), None, None).unwrap();
+        assert_eq!(plain.trace, None);
+
+        let with_trace = format!(
+            r#"{base_doc}
+[trace]
+env_prefix = "ORDER_UP_TRACE"
+slow_ms = 12
+"#
+        );
+        let traced = parse_manifest(Some(&with_trace), None, Some(MANIFEST), None, None).unwrap();
+        assert_eq!(
+            traced.trace,
+            Some(TracePolicy {
+                env_prefix: "ORDER_UP_TRACE".to_owned(),
+                slow_ms: 12,
+            })
+        );
+        assert_ne!(plain.hash, traced.hash);
+
+        for invalid in [
+            format!("{base_doc}\n[trace]\nenv_prefix = \"PATH\"\n"),
+            format!("{base_doc}\n[trace]\nenv_prefix = \"bad-prefix\"\n"),
+            format!("{base_doc}\n[trace]\nplain_fields = \"token\"\n"),
+            format!("{base_doc}\n[trace]\nslow_ms = 999999\n"),
+        ] {
+            assert!(
+                parse_manifest(Some(&invalid), None, Some(MANIFEST), None, None).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 }

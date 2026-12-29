@@ -242,6 +242,7 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
     }
 
     // Red-to-green regression proof round (if present).
+    let mut runtime_trace_summary: Option<order_up_core::runtime_trace::RuntimeTraceSummary> = None;
     if let Some(rp_round) = input
         .records
         .rounds
@@ -254,7 +255,7 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
             Some("fail") => "FAIL",
             _ => "NOT_RUN",
         };
-        let detail_text = rp_round
+        let parsed_rp = rp_round
             .detail
             .as_deref()
             .and_then(|raw| {
@@ -263,7 +264,9 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
             .and_then(|parsed| match parsed {
                 order_up_core::rounds::RoundDetail::RegressionProof(rp) => Some(rp),
                 _ => None,
-            })
+            });
+        let detail_text = parsed_rp
+            .as_ref()
             .map(|rp| {
                 let test = rp.test.as_deref().unwrap_or("regression test");
                 let baseline = rp.baseline_outcome.as_deref().unwrap_or("failed");
@@ -281,12 +284,23 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
                             .join(", ")
                     )
                 };
+                let trace_note = match rp.trace_diff.as_ref() {
+                    Some(td) => {
+                        runtime_trace_summary = Some(td.summary.clone());
+                        format!(
+                            "; trace: `{}`",
+                            sanitize_trace_code_text(&td.summary.headline, 160)
+                        )
+                    }
+                    None => String::new(),
+                };
                 format!(
-                    "`{}` (baseline `{}` → candidate `{}`, {})",
+                    "`{}` (baseline `{}` → candidate `{}`, {}{})",
                     sanitize_cell(test),
                     sanitize_cell(baseline),
                     sanitize_cell(candidate),
-                    overlay_note
+                    overlay_note,
+                    trace_note
                 )
             })
             .unwrap_or_else(|| "baseline FAILED → candidate ok".to_owned());
@@ -683,6 +697,41 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         }
     }
 
+    if let Some(trace) = runtime_trace_summary {
+        out.push_str("\n## Runtime trace diff\n");
+        out.push_str(&format!(
+            "- `{}`: `{}` before -> `{}` after trace(s) (`{}` resolved, `{}` new, `{}` moved error(s); `{}` change(s)).\n",
+            sanitize_trace_code_text(&trace.test, 160),
+            trace.before_traces,
+            trace.after_traces,
+            trace.resolved_errors,
+            trace.new_errors,
+            trace.moved_errors,
+            trace.change_count,
+        ));
+        if let Some(div) = &trace.first_divergence {
+            let at = if div.path.is_empty() {
+                "(roots)"
+            } else {
+                div.path.as_str()
+            };
+            out.push_str(&format!(
+                "- First divergence under `{}`: before `{}` -> after `{}`.\n",
+                sanitize_trace_code_text(at, 200),
+                sanitize_trace_code_text(div.before.as_deref().unwrap_or("(nothing)"), 120),
+                sanitize_trace_code_text(div.after.as_deref().unwrap_or("(nothing)"), 120),
+            ));
+        }
+        if !trace.top_changes.is_empty() {
+            out.push_str("\n```text\n");
+            for line in &trace.top_changes {
+                out.push_str(&sanitize_trace_code_text(line, 240));
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+    }
+
     // Limitations section.
     out.push_str("\n## Limitations\n");
     if limitations.is_empty() {
@@ -882,6 +931,22 @@ fn escape_markdown_inline(raw: &str) -> String {
         }
     }
     out
+}
+
+fn sanitize_trace_code_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '`' | '|' | '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if out.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out.trim().to_owned()
 }
 
 #[cfg(test)]
@@ -1593,6 +1658,88 @@ mod tests {
                 && mixed_body
                     .contains("Assumptions metadata in the review record could not be verified"),
             "expected both verified hit and unavailable warning:\n{mixed_body}"
+        );
+    }
+
+    #[test]
+    fn renders_runtime_trace_diff_section_for_regression_proof() {
+        let trace_diff = order_up_core::runtime_trace::RuntimeTraceDiffEvidence::build_bounded(
+            "land_queue::fixes_bug",
+            Vec::new(),
+            Vec::new(),
+            order_up_core::runtime_trace::RuntimeTraceDiff {
+                before_traces: 1,
+                after_traces: 1,
+                first_divergence: Some(order_up_core::runtime_trace::RuntimeTraceDivergence {
+                    path: "land.verify".to_owned(),
+                    before: Some("verifier.phase (error)".to_owned()),
+                    after: Some("verifier.phase ×1".to_owned()),
+                }),
+                changes: vec![order_up_core::runtime_trace::RuntimeTraceChange::Errors(
+                    order_up_core::runtime_trace::RuntimeErrorChange {
+                        path: "land.verify > verifier.phase".to_owned(),
+                        before: 1,
+                        after: 0,
+                        new_sites: vec![],
+                        gone_sites: vec!["land_queue.rs:24".to_owned()],
+                    },
+                )],
+                hidden_by_folding: 0,
+            },
+        )
+        .unwrap();
+        let records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "regression_proof".to_owned(),
+                outcome: Some("pass".to_owned()),
+                started: "2026-12-28T20:00:00+00:00".to_owned(),
+                finished: Some("2026-12-28T20:00:10+00:00".to_owned()),
+                reviewer_provider: None,
+                detail: Some(
+                    json!({
+                        "test": "land_queue::fixes_bug",
+                        "baseline_outcome": "failed",
+                        "candidate_outcome": "passed",
+                        "overlay_paths": ["tests/bug_test.rs"],
+                        "trace_diff": trace_diff,
+                    })
+                    .to_string(),
+                ),
+            }],
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Fix land queue bug",
+                identifier: "OUOSS-81",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(2),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "",
+        );
+        assert!(body.contains("## Runtime trace diff"), "{body}");
+        assert!(body.contains("`1` resolved"), "{body}");
+        assert!(body.contains("trace: `1 error resolved"), "{body}");
+        assert!(
+            body.contains(
+                "- error  land.verify > verifier.phase: 1 -> 0 gone from land_queue.rs:24"
+            ),
+            "{body}"
+        );
+        // Untrusted backticks / newlines cannot break out of inline code or fenced blocks.
+        assert_eq!(
+            sanitize_trace_code_text("a`b```c\n|@owner", 64),
+            "a b   c  @owner"
         );
     }
 }

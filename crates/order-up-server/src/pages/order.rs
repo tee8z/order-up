@@ -593,6 +593,12 @@ pub async fn run_page(
         .unwrap_or_default();
     let step_plan = order_up_controller::advisor::extract_latest_step_plan(&recon_rounds);
     let replan = order_up_controller::checkpoints::extract_latest_replan(&replan_rounds);
+    let runtime_trace = state
+        .db
+        .run_runtime_trace(&detail.run.id)
+        .await
+        .ok()
+        .flatten();
     let server_id = state.paseo_server_id();
     let markup = render_run_detail(
         &detail,
@@ -601,6 +607,7 @@ pub async fn run_page(
         &attempt_events,
         step_plan.as_ref(),
         replan.as_ref(),
+        runtime_trace.as_ref(),
         log_tail_short.as_deref(),
         log_tail_full.as_deref(),
         state.paseo_url.as_deref(),
@@ -608,6 +615,50 @@ pub async fn run_page(
         now,
     );
     render_view(&state, &headers, &title, Some(NavItem::Orders), &[], markup).await
+}
+
+fn render_runtime_trace_panel(run_id: &str, record: &order_up_db::RunRuntimeTraceRecord) -> Markup {
+    let summary = &record.trace_diff.summary;
+    let json_href = format!("/api/v1/runs/{}/runtime-trace", encode_segment(run_id));
+    html! {
+        div class="panel" {
+            div class="meta-row" {
+                strong { "Runtime trace diff (spanshot)" }
+                span class="mono muted small" { (&summary.test) }
+                @if summary.resolved_errors > 0 {
+                    span class="badge ok" { "-" (summary.resolved_errors) " error" }
+                }
+                @if summary.new_errors > 0 {
+                    span class="badge bad" { "+" (summary.new_errors) " error" }
+                }
+                span class="mono muted small" {
+                    (summary.before_traces) " -> " (summary.after_traces) " root(s)"
+                }
+                a class="small" href=(json_href) { "JSON →" }
+            }
+            p class="wrap" { (&summary.headline) }
+            @if let Some(div) = &summary.first_divergence {
+                @let at = if div.path.is_empty() { "(roots)" } else { div.path.as_str() };
+                p class="mono small" {
+                    strong { "First divergence: " }
+                    "under " (at) " · before "
+                    (div.before.as_deref().unwrap_or("(nothing)"))
+                    " -> after "
+                    (div.after.as_deref().unwrap_or("(nothing)"))
+                }
+            }
+            @if !summary.top_changes.is_empty() {
+                details class="station-disclosure" {
+                    summary { "Show trace diff (" (summary.change_count) " change(s))" }
+                    pre class="log-tail" {
+                        @for line in &summary.top_changes {
+                            (line) "\n"
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct TimelineRow<'a> {
@@ -721,6 +772,7 @@ fn render_run_detail(
     attempt_events: &[order_up_db::AttemptEventRow],
     step_plan: Option<&order_up_controller::StepPlan>,
     replan: Option<&order_up_controller::ReplanSummary>,
+    runtime_trace: Option<&order_up_db::RunRuntimeTraceRecord>,
     log_tail: Option<&str>,
     log_tail_expanded: Option<&str>,
     paseo_url: Option<&str>,
@@ -830,6 +882,10 @@ fn render_run_detail(
 
         @if let Some(record) = &detail.assumptions {
             (render_assumptions(record))
+        }
+
+        @if let Some(trace_rec) = runtime_trace {
+            (render_runtime_trace_panel(&run.id, trace_rec))
         }
 
         @if let Some(tail) = log_tail {

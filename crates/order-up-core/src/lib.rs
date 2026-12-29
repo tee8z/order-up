@@ -32,6 +32,7 @@ pub mod order_desk;
 pub mod repair_events;
 pub mod review_disputes;
 pub mod rounds;
+pub mod runtime_trace;
 pub mod sandbox;
 pub mod scorers;
 pub mod settings;

@@ -22,7 +22,7 @@ use crate::error::{OrderUpError, Result};
 pub enum RoundDetail {
     Quick(QuickRoundDetail),
     Full(FullRoundDetail),
-    RegressionProof(RegressionProofRoundDetail),
+    RegressionProof(Box<RegressionProofRoundDetail>),
     BootstrapVerify(BootstrapVerifyRoundDetail),
     Review(Box<ReviewRoundDetail>),
 }
@@ -41,7 +41,7 @@ impl RoundDetail {
                 .map(Self::Full)
                 .map_err(parse_err),
             "regression_proof" => serde_json::from_str::<RegressionProofRoundDetail>(raw)
-                .map(Self::RegressionProof)
+                .map(|detail| Self::RegressionProof(Box::new(detail)))
                 .map_err(parse_err),
             "bootstrap_verify" => serde_json::from_str::<BootstrapVerifyRoundDetail>(raw)
                 .map(Self::BootstrapVerify)
@@ -156,6 +156,8 @@ pub struct RegressionProofRoundDetail {
     pub candidate_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_diff: Option<crate::runtime_trace::RuntimeTraceDiffEvidence>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

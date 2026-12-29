@@ -152,6 +152,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(api::run_detail))
         .route("/api/v1/runs/{id}/coder-shadow", get(api::coder_shadow))
         .route("/api/v1/runs/{id}/trace", get(api::execution_trace))
+        .route(
+            "/api/v1/runs/{id}/runtime-trace",
+            get(api::run_runtime_trace),
+        )
         .route("/api/v1/runs/{id}/checkpoints", get(api::run_checkpoints))
         .route("/api/v1/runs/{id}/shares", post(api::post_run_share))
         .route(
@@ -167,6 +171,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/paseo/threads/runs/{id}/attempts/{agent_id}/transcript",
             get(api::paseo_thread_attempt_transcript),
+        )
+        .route(
+            "/api/v1/paseo/threads/runs/{id}/runtime-trace",
+            get(api::paseo_thread_run_runtime_trace),
         )
         .route(
             "/api/v1/paseo/threads/runs/{id}/ack",

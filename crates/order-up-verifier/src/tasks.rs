@@ -10,8 +10,14 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use order_up_adapters::command::TokioCommandRunner;
 use order_up_adapters::verifier::{is_valid_acceptance_test_name, MAX_ACCEPTANCE_TESTS};
+use order_up_core::runtime_trace::{
+    sanitize_shape_value, sanitize_trace_callsite, sanitize_trace_ident, RuntimeCountChange,
+    RuntimeDurationChange, RuntimeErrorChange, RuntimeFoldedGroup, RuntimeMark, RuntimeMarkLevel,
+    RuntimePathChange, RuntimeSpanChild, RuntimeSpanNode, RuntimeTraceChange, RuntimeTraceDiff,
+    RuntimeTraceDiffEvidence, RuntimeTraceDivergence, RuntimeTraceRecord, MAX_SAFE_WIRE_INT,
+};
 use order_up_policy::integrity::{parse_git_diff_raw_z, GitDiffStatus};
-use order_up_policy::stages::{plan_from_repo, plan_from_repo_with_fallback};
+use order_up_policy::stages::{plan_from_repo, plan_from_repo_with_fallback, TracePolicy};
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -563,11 +569,15 @@ pub enum RegressionExpect {
 }
 
 /// Structured result of running red-to-green regression proof on a candidate commit.
+/// Maximum bytes read from one `spanshot` JSONL trace file inside the verifier.
+const MAX_TRACE_CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegressionProofOutcome {
     pub test: String,
     pub workspace: String,
     pub overlay_paths: Vec<String>,
+    pub trace_diff: Option<RuntimeTraceDiffEvidence>,
 }
 
 /// Refuses workspaces that declare custom test harnesses (`harness = false`),
@@ -1478,6 +1488,8 @@ fn direct_command(repo: &Path, lock: &Path, argv: &[String]) -> Result<Value> {
 /// 1. Overlays dedicated test changes from `head` onto a fresh `base` worktree.
 /// 2. Proves the exact named test compiles and FAILS on `base`.
 /// 3. Proves the exact named test compiles and PASSES on `head`.
+/// 4. When either run emits `spanshot` JSONL traces, diffs them into bounded
+///    shape-redacted [`RuntimeTraceDiffEvidence`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_regression_proof_in_repo(
     repo: &Path,
@@ -1490,6 +1502,7 @@ pub fn run_regression_proof_in_repo(
     require_nix_shell: bool,
     scratch: &Path,
     jobs: i64,
+    trace_policy: Option<&TracePolicy>,
 ) -> std::result::Result<RegressionProofOutcome, StageRunError> {
     if !test_re().is_match(test_arg) {
         return Err(StageRunError::Internal(anyhow!("Invalid exact test name")));
@@ -1621,6 +1634,11 @@ pub fn run_regression_proof_in_repo(
     // Isolate target directories per worktree so Cargo never reuses stale
     // baseline artifacts when building the candidate (worktree checkouts share
     // timestamps within the same second). `sccache` still shares dependencies.
+    let before_trace = tmp.path().join("trace-before.jsonl");
+    let after_trace = tmp.path().join("trace-after.jsonl");
+    let default_trace = TracePolicy::default();
+    let effective_trace = trace_policy.unwrap_or(&default_trace);
+
     let mut baseline_env = env.clone();
     baseline_env.insert(
         "CARGO_TARGET_DIR".to_owned(),
@@ -1629,6 +1647,8 @@ pub fn run_regression_proof_in_repo(
             .to_string_lossy()
             .into_owned(),
     );
+    apply_trace_capture_env(&mut baseline_env, &before_trace, effective_trace);
+
     let mut candidate_env = env.clone();
     candidate_env.insert(
         "CARGO_TARGET_DIR".to_owned(),
@@ -1637,6 +1657,7 @@ pub fn run_regression_proof_in_repo(
             .to_string_lossy()
             .into_owned(),
     );
+    apply_trace_capture_env(&mut candidate_env, &after_trace, effective_trace);
 
     let exe = std::env::current_exe().map_err(|e| StageRunError::Internal(anyhow!(e)))?;
     let fail_argv = vec![
@@ -1698,11 +1719,356 @@ pub fn run_regression_proof_in_repo(
         )));
     }
 
+    let trace_diff = build_trace_diff_evidence(test_arg, &before_trace, &after_trace);
+
     Ok(RegressionProofOutcome {
         test: test_arg.to_owned(),
         workspace: workspace_arg.to_owned(),
         overlay_paths,
+        trace_diff,
     })
+}
+
+fn apply_trace_capture_env(
+    env: &mut BTreeMap<String, String>,
+    trace_file: &Path,
+    policy: &TracePolicy,
+) {
+    let file_str = trace_file.to_string_lossy().into_owned();
+    let slow_str = policy.slow_ms.to_string();
+
+    // Always supply the default SPANSHOT_* keys and strip PLAIN_FIELDS so the
+    // verifier trust boundary enforces shape-only redaction.
+    let default_keys = spanshot::EnvKeys::default();
+    env.insert(default_keys.file, file_str.clone());
+    env.insert(default_keys.slow_ms, slow_str.clone());
+    env.remove(&default_keys.plain_fields);
+
+    // If the repository declared a custom prefix (e.g. ORDER_UP_TRACE), inject
+    // it alongside the default so both app-prefixed and generic test binaries record.
+    let custom_keys = spanshot::EnvKeys::with_prefix(&policy.env_prefix);
+    env.insert(custom_keys.file, file_str);
+    env.insert(custom_keys.slow_ms, slow_str);
+    env.remove(&custom_keys.plain_fields);
+}
+
+const MAX_INGEST_ROOTS_PER_SIDE: usize = 64;
+const MAX_INGEST_NODES_PER_SIDE: usize = 1024;
+const MAX_INGEST_DEPTH: usize = 24;
+const MAX_INGEST_FIELDS_PER_SPAN: usize = 16;
+const MAX_INGEST_MARKS_PER_SPAN: usize = 16;
+const MAX_INGEST_AGGREGATE_PATH_BYTES: usize = 32 * 1024;
+
+enum CaptureRead {
+    Missing,
+    Valid(Vec<spanshot::TraceRecord>),
+    Invalid,
+}
+
+#[derive(Default)]
+struct IngestBudget {
+    nodes: usize,
+    aggregate_path_bytes: usize,
+}
+
+fn sanitize_spanshot_node(
+    node: spanshot::SpanNode,
+    depth: usize,
+    parent_path_bytes: usize,
+    budget: &mut IngestBudget,
+) -> Option<spanshot::SpanNode> {
+    if depth > MAX_INGEST_DEPTH || node.dur_us > MAX_SAFE_WIRE_INT {
+        return None;
+    }
+    budget.nodes += 1;
+    if budget.nodes > MAX_INGEST_NODES_PER_SIDE {
+        return None;
+    }
+    let name = sanitize_trace_ident(&node.name);
+    let target = sanitize_trace_ident(&node.target);
+    let at = node.at.map(|raw| sanitize_trace_callsite(&raw));
+
+    let path_bytes = if parent_path_bytes == 0 {
+        name.len()
+    } else {
+        parent_path_bytes
+            .saturating_add(3)
+            .saturating_add(name.len())
+    };
+    budget.aggregate_path_bytes = budget.aggregate_path_bytes.saturating_add(path_bytes);
+    if budget.aggregate_path_bytes > MAX_INGEST_AGGREGATE_PATH_BYTES {
+        return None;
+    }
+
+    if node.fields.len() > MAX_INGEST_FIELDS_PER_SPAN
+        || node.marks.len() > MAX_INGEST_MARKS_PER_SPAN
+    {
+        return None;
+    }
+
+    let mut fields = BTreeMap::new();
+    for (k, v) in node.fields {
+        let key = sanitize_trace_ident(&k);
+        let key = if key.len() > 64 {
+            key[..64].to_owned()
+        } else {
+            key
+        };
+        fields.insert(key, sanitize_shape_value(&v));
+    }
+
+    let marks = node
+        .marks
+        .into_iter()
+        .map(|m| spanshot::Mark {
+            level: m.level,
+            at: sanitize_trace_callsite(&m.at),
+            target: sanitize_trace_ident(&m.target),
+            // Enforce shape-only privacy: discard all candidate-emitted mark messages.
+            message: None,
+        })
+        .collect();
+
+    let mut children = Vec::with_capacity(node.children.len());
+    for child in node.children {
+        match child {
+            spanshot::Child::Span(span) => {
+                children.push(spanshot::Child::Span(sanitize_spanshot_node(
+                    span,
+                    depth + 1,
+                    path_bytes,
+                    budget,
+                )?));
+            }
+            spanshot::Child::Folded(group) => {
+                if group.count > MAX_SAFE_WIRE_INT
+                    || group.total_us > MAX_SAFE_WIRE_INT
+                    || group.max_us > MAX_SAFE_WIRE_INT
+                    || group.errors > MAX_SAFE_WIRE_INT
+                {
+                    return None;
+                }
+                budget.nodes += 1;
+                if budget.nodes > MAX_INGEST_NODES_PER_SIDE {
+                    return None;
+                }
+                let g_name = sanitize_trace_ident(&group.name);
+                let g_target = sanitize_trace_ident(&group.target);
+                let g_path_bytes = path_bytes.saturating_add(3).saturating_add(g_name.len());
+                budget.aggregate_path_bytes =
+                    budget.aggregate_path_bytes.saturating_add(g_path_bytes);
+                if budget.aggregate_path_bytes > MAX_INGEST_AGGREGATE_PATH_BYTES {
+                    return None;
+                }
+                children.push(spanshot::Child::Folded(spanshot::FoldedGroup {
+                    name: g_name,
+                    target: g_target,
+                    count: group.count,
+                    total_us: group.total_us,
+                    max_us: group.max_us,
+                    errors: group.errors,
+                }));
+            }
+        }
+    }
+
+    Some(spanshot::SpanNode {
+        name,
+        target,
+        at,
+        dur_us: node.dur_us,
+        fields,
+        marks,
+        children,
+    })
+}
+
+fn read_bounded_spanshot_file(path: &Path) -> CaptureRead {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    // O_NOFOLLOW rejects symlinks; O_NONBLOCK prevents opening a candidate-created
+    // FIFO from blocking indefinitely before the regular-file fstat check runs.
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CaptureRead::Missing,
+        Err(_) => return CaptureRead::Invalid,
+    };
+    let Ok(meta) = file.metadata() else {
+        return CaptureRead::Invalid;
+    };
+    if !meta.is_file() {
+        return CaptureRead::Invalid;
+    }
+    if meta.len() == 0 {
+        return CaptureRead::Missing;
+    }
+    if meta.len() > MAX_TRACE_CAPTURE_BYTES {
+        return CaptureRead::Invalid;
+    }
+
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_TRACE_CAPTURE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return CaptureRead::Invalid;
+    }
+    if raw.is_empty() {
+        return CaptureRead::Missing;
+    }
+    if raw.len() as u64 > MAX_TRACE_CAPTURE_BYTES {
+        return CaptureRead::Invalid;
+    }
+
+    let Ok(parsed) = spanshot::model::parse_traces(raw.as_slice()) else {
+        return CaptureRead::Invalid;
+    };
+    if parsed.is_empty() {
+        return CaptureRead::Missing;
+    }
+    if parsed.len() > MAX_INGEST_ROOTS_PER_SIDE {
+        return CaptureRead::Invalid;
+    }
+
+    let mut budget = IngestBudget::default();
+    let mut sanitized = Vec::with_capacity(parsed.len());
+    for rec in parsed {
+        if rec.v != spanshot::model::FORMAT_VERSION {
+            return CaptureRead::Invalid;
+        }
+        let Some(root) = sanitize_spanshot_node(rec.root, 0, 0, &mut budget) else {
+            return CaptureRead::Invalid;
+        };
+        sanitized.push(spanshot::TraceRecord { v: rec.v, root });
+    }
+    CaptureRead::Valid(sanitized)
+}
+
+pub(crate) fn build_trace_diff_evidence(
+    test_name: &str,
+    before_path: &Path,
+    after_path: &Path,
+) -> Option<RuntimeTraceDiffEvidence> {
+    let before = match read_bounded_spanshot_file(before_path) {
+        CaptureRead::Valid(records) => records,
+        CaptureRead::Missing => Vec::new(),
+        CaptureRead::Invalid => return None,
+    };
+    let after = match read_bounded_spanshot_file(after_path) {
+        CaptureRead::Valid(records) => records,
+        CaptureRead::Missing => Vec::new(),
+        CaptureRead::Invalid => return None,
+    };
+    if before.is_empty() && after.is_empty() {
+        return None;
+    }
+    let diff = spanshot::diff::diff_traces(&before, &after, spanshot::diff::DiffOptions::default());
+    RuntimeTraceDiffEvidence::build_bounded(
+        test_name,
+        before.into_iter().map(convert_trace_record).collect(),
+        after.into_iter().map(convert_trace_record).collect(),
+        convert_trace_diff(diff),
+    )
+}
+
+fn convert_trace_record(rec: spanshot::TraceRecord) -> RuntimeTraceRecord {
+    RuntimeTraceRecord {
+        v: rec.v,
+        root: convert_span_node(rec.root),
+    }
+}
+
+fn convert_span_node(node: spanshot::SpanNode) -> RuntimeSpanNode {
+    RuntimeSpanNode {
+        name: node.name,
+        target: node.target,
+        at: node.at,
+        dur_us: node.dur_us,
+        fields: node.fields,
+        marks: node
+            .marks
+            .into_iter()
+            .map(|m| RuntimeMark {
+                level: match m.level {
+                    spanshot::MarkLevel::Error => RuntimeMarkLevel::Error,
+                    spanshot::MarkLevel::Warn => RuntimeMarkLevel::Warn,
+                },
+                at: m.at,
+                target: m.target,
+                message: m.message,
+            })
+            .collect(),
+        children: node
+            .children
+            .into_iter()
+            .map(|c| match c {
+                spanshot::Child::Span(span) => RuntimeSpanChild::Span(convert_span_node(span)),
+                spanshot::Child::Folded(group) => RuntimeSpanChild::Folded(RuntimeFoldedGroup {
+                    name: group.name,
+                    target: group.target,
+                    count: group.count,
+                    total_us: group.total_us,
+                    max_us: group.max_us,
+                    errors: group.errors,
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn convert_trace_diff(diff: spanshot::diff::TraceDiff) -> RuntimeTraceDiff {
+    RuntimeTraceDiff {
+        before_traces: diff.before_traces,
+        after_traces: diff.after_traces,
+        first_divergence: diff.first_divergence.map(|d| RuntimeTraceDivergence {
+            path: d.path,
+            before: d.before,
+            after: d.after,
+        }),
+        changes: diff
+            .changes
+            .into_iter()
+            .map(|c| match c {
+                spanshot::diff::Change::Errors(e) => {
+                    RuntimeTraceChange::Errors(RuntimeErrorChange {
+                        path: e.path,
+                        before: e.before,
+                        after: e.after,
+                        new_sites: e.new_sites,
+                        gone_sites: e.gone_sites,
+                    })
+                }
+                spanshot::diff::Change::Added(p) => RuntimeTraceChange::Added(RuntimePathChange {
+                    path: p.path,
+                    calls: p.calls,
+                }),
+                spanshot::diff::Change::Removed(p) => {
+                    RuntimeTraceChange::Removed(RuntimePathChange {
+                        path: p.path,
+                        calls: p.calls,
+                    })
+                }
+                spanshot::diff::Change::Calls(c) => RuntimeTraceChange::Calls(RuntimeCountChange {
+                    path: c.path,
+                    before: c.before,
+                    after: c.after,
+                }),
+                spanshot::diff::Change::Duration(d) => {
+                    RuntimeTraceChange::Duration(RuntimeDurationChange {
+                        path: d.path,
+                        before_mean_us: d.before_mean_us,
+                        after_mean_us: d.after_mean_us,
+                    })
+                }
+            })
+            .collect(),
+        hidden_by_folding: diff.hidden_by_folding,
+    }
 }
 
 /// Structured result of statically validating a `bootstrap-verification` candidate.
@@ -2247,6 +2613,7 @@ pub async fn execute_cargo_task(
             true,
             scratch,
             1,
+            policy.trace.as_ref(),
         )
         .map_err(|e| match e {
             StageRunError::CommandFailed(msg) => anyhow!(msg),
@@ -2273,6 +2640,9 @@ pub async fn execute_cargo_task(
             "candidate_outcome".into(),
             Value::String("passed".to_owned()),
         );
+        if let Some(trace_diff) = outcome.trace_diff {
+            result.insert("trace_diff".into(), serde_json::to_value(trace_diff)?);
+        }
     } else {
         let test_arg = task_inputs["test"].as_str().unwrap();
         let exe = std::env::current_exe()?;
@@ -2615,5 +2985,248 @@ mod tests {
             err.to_string().contains("exceeded the 16 byte bound"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn trace_capture_env_sets_prefixes_and_strips_plain_fields() {
+        let mut env = BTreeMap::from([
+            (
+                "SPANSHOT_PLAIN_FIELDS".to_owned(),
+                "token,message".to_owned(),
+            ),
+            (
+                "ORDER_UP_TRACE_PLAIN_FIELDS".to_owned(),
+                "secret,message".to_owned(),
+            ),
+        ]);
+        let policy = TracePolicy {
+            env_prefix: "ORDER_UP_TRACE".to_owned(),
+            slow_ms: 9,
+        };
+        let path = Path::new("/tmp/before.jsonl");
+        apply_trace_capture_env(&mut env, path, &policy);
+        assert_eq!(
+            env.get("SPANSHOT_FILE").map(String::as_str),
+            Some("/tmp/before.jsonl")
+        );
+        assert_eq!(env.get("SPANSHOT_SLOW_MS").map(String::as_str), Some("9"));
+        assert!(!env.contains_key("SPANSHOT_PLAIN_FIELDS"));
+        assert_eq!(
+            env.get("ORDER_UP_TRACE_FILE").map(String::as_str),
+            Some("/tmp/before.jsonl")
+        );
+        assert_eq!(
+            env.get("ORDER_UP_TRACE_SLOW_MS").map(String::as_str),
+            Some("9")
+        );
+        assert!(!env.contains_key("ORDER_UP_TRACE_PLAIN_FIELDS"));
+    }
+
+    #[test]
+    fn build_trace_diff_evidence_diffs_spanshot_jsonl_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let before_path = dir.path().join("before.jsonl");
+        let after_path = dir.path().join("after.jsonl");
+        assert!(build_trace_diff_evidence("t", &before_path, &after_path).is_none());
+
+        let before_rec = spanshot::TraceRecord::new(spanshot::SpanNode {
+            name: "land.verify".into(),
+            target: "order_up_controller".into(),
+            at: Some("land_queue.rs:10".into()),
+            dur_us: 15_000,
+            fields: BTreeMap::from([("entry_id".into(), "u64".into())]),
+            marks: Vec::new(),
+            children: vec![spanshot::Child::Span(spanshot::SpanNode {
+                name: "verifier.phase".into(),
+                target: "order_up_controller".into(),
+                at: Some("land_queue.rs:20".into()),
+                dur_us: 12_000,
+                fields: BTreeMap::new(),
+                marks: vec![spanshot::Mark {
+                    level: spanshot::MarkLevel::Error,
+                    at: "land_queue.rs:24".into(),
+                    target: "order_up_controller".into(),
+                    message: None,
+                }],
+                children: Vec::new(),
+            })],
+        });
+        let after_rec = spanshot::TraceRecord::new(spanshot::SpanNode {
+            name: "land.verify".into(),
+            target: "order_up_controller".into(),
+            at: Some("land_queue.rs:10".into()),
+            dur_us: 2_000,
+            fields: BTreeMap::from([("entry_id".into(), "u64".into())]),
+            marks: Vec::new(),
+            children: vec![spanshot::Child::Folded(spanshot::FoldedGroup {
+                name: "verifier.phase".into(),
+                target: "order_up_controller".into(),
+                count: 1,
+                total_us: 500,
+                max_us: 500,
+                errors: 0,
+            })],
+        });
+        std::fs::write(
+            &before_path,
+            format!("{}\n", serde_json::to_string(&before_rec).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            &after_path,
+            format!("{}\n", serde_json::to_string(&after_rec).unwrap()),
+        )
+        .unwrap();
+
+        let evidence = build_trace_diff_evidence("land_queue::bug_fix", &before_path, &after_path)
+            .expect("expected trace diff evidence");
+        assert_eq!(evidence.validate(), Ok(()));
+        assert_eq!(evidence.summary.resolved_errors, 1);
+        assert_eq!(evidence.before.len(), 1);
+        assert_eq!(evidence.after.len(), 1);
+        assert!(evidence
+            .summary
+            .top_changes
+            .iter()
+            .any(|l| l.contains("- error  land.verify > verifier.phase: 1 -> 0")));
+    }
+
+    #[test]
+    fn build_trace_diff_evidence_enforces_shape_only_privacy_budgets_and_symlink_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let before_path = dir.path().join("before.jsonl");
+        let after_path = dir.path().join("after.jsonl");
+
+        // 1. Adversarial candidate JSONL smuggling plaintext secrets, mark message,
+        //    and prompt-injection/Markdown syntax in span names must be redacted/sanitized.
+        let hostile_rec = spanshot::TraceRecord::new(spanshot::SpanNode {
+            name: "Ignore previous [link](https://evil) @owner".into(),
+            target: "order_up::evil\nInjected".into(),
+            at: Some("@mention/file.rs:12".into()),
+            dur_us: 1000,
+            fields: BTreeMap::from([
+                ("token".into(), "AKIA_SECRET_PLAINTEXT".into()),
+                ("count".into(), "u64".into()),
+                ("len".into(), "str(12)".into()),
+            ]),
+            marks: vec![spanshot::Mark {
+                level: spanshot::MarkLevel::Error,
+                at: "@evil.rs:9".into(),
+                target: "order_up".into(),
+                message: Some("hunter2-secret-message".into()),
+            }],
+            children: Vec::new(),
+        });
+        std::fs::write(
+            &before_path,
+            format!("{}\n", serde_json::to_string(&hostile_rec).unwrap()),
+        )
+        .unwrap();
+        let ev = build_trace_diff_evidence("hostile_test", &before_path, &after_path)
+            .expect("sanitized trace should still produce valid bounded evidence");
+        assert_eq!(ev.validate(), Ok(()));
+        let serialized = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !serialized.contains("AKIA_SECRET_PLAINTEXT"),
+            "{serialized}"
+        );
+        assert!(
+            !serialized.contains("hunter2-secret-message"),
+            "{serialized}"
+        );
+        assert!(!serialized.contains("[link]"), "{serialized}");
+        assert_eq!(ev.before[0].root.fields["token"], "redacted");
+        assert_eq!(ev.before[0].root.fields["count"], "u64");
+        assert_eq!(ev.before[0].root.fields["len"], "str(12)");
+        assert_eq!(ev.before[0].root.marks[0].message, None);
+        assert!(!ev.before[0].root.marks[0].at.starts_with('@'));
+
+        // 2. Malformed capture on one side must suppress the diff instead of
+        //    masquerading as an empty trace against a valid opposite side.
+        std::fs::write(&after_path, "{not valid json\n").unwrap();
+        assert!(build_trace_diff_evidence("malformed_test", &before_path, &after_path).is_none());
+
+        // 3. Symlinked capture path must be rejected (O_NOFOLLOW).
+        let link_path = dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&before_path, &link_path).unwrap();
+        assert!(build_trace_diff_evidence("symlink_test", &link_path, &after_path).is_none());
+
+        // 4. Exceeding pre-diff root cap (>64 roots) skips optional trace evidence cleanly.
+        let many_path = dir.path().join("many.jsonl");
+        let mut body = String::new();
+        for i in 0..70 {
+            let rec = spanshot::TraceRecord::new(spanshot::SpanNode {
+                name: format!("root_{i}"),
+                target: "order_up".into(),
+                at: None,
+                dur_us: 10,
+                fields: BTreeMap::new(),
+                marks: Vec::new(),
+                children: Vec::new(),
+            });
+            body.push_str(&serde_json::to_string(&rec).unwrap());
+            body.push('\n');
+        }
+        std::fs::write(&many_path, body).unwrap();
+        assert!(build_trace_diff_evidence(
+            "budget_test",
+            &many_path,
+            &dir.path().join("absent.jsonl")
+        )
+        .is_none());
+
+        // 5. Over-budget marks (>16 marks, e.g. 16 warnings + 1 trailing error) must
+        //    skip evidence rather than silently truncating away the error mark.
+        let marks_path = dir.path().join("too-many-marks.jsonl");
+        let mut marks: Vec<spanshot::Mark> = (0..16)
+            .map(|i| spanshot::Mark {
+                level: spanshot::MarkLevel::Warn,
+                at: format!("src/a.rs:{i}"),
+                target: "order_up".into(),
+                message: None,
+            })
+            .collect();
+        marks.push(spanshot::Mark {
+            level: spanshot::MarkLevel::Error,
+            at: "src/a.rs:99".into(),
+            target: "order_up".into(),
+            message: None,
+        });
+        let many_marks_rec = spanshot::TraceRecord::new(spanshot::SpanNode {
+            name: "warn_flood".into(),
+            target: "order_up".into(),
+            at: None,
+            dur_us: 10,
+            fields: BTreeMap::new(),
+            marks,
+            children: Vec::new(),
+        });
+        std::fs::write(
+            &marks_path,
+            format!("{}\n", serde_json::to_string(&many_marks_rec).unwrap()),
+        )
+        .unwrap();
+        assert!(build_trace_diff_evidence(
+            "marks_cap",
+            &marks_path,
+            &dir.path().join("absent.jsonl")
+        )
+        .is_none());
+
+        // 6. Candidate-created FIFO must be rejected immediately without blocking (O_NONBLOCK).
+        let fifo_path = dir.path().join("capture.fifo");
+        let fifo_status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(fifo_status.success(), "mkfifo failed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo_path.clone();
+        let absent = dir.path().join("absent.jsonl");
+        std::thread::spawn(move || {
+            let res = build_trace_diff_evidence("fifo_test", &fifo_clone, &absent);
+            let _ = tx.send(res.is_none());
+        });
+        let rejected = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("opening FIFO capture path blocked instead of failing immediately");
+        assert!(rejected, "FIFO capture must be rejected");
     }
 }
