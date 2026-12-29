@@ -25,6 +25,7 @@ rustPlatform.buildRustPackage {
       ../kitchen/tasks
       ../kitchen/types
       ../nix/order-up-audit-scan.sh
+      ../plugin/tests/fixtures/focus.json
     ];
   };
 

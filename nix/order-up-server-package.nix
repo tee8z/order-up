@@ -23,6 +23,7 @@ rustPlatform.buildRustPackage {
       ../kitchen/prompts
       ../kitchen/tasks
       ../kitchen/types
+      ../plugin/tests/fixtures/focus.json
     ];
   };
 
