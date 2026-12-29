@@ -36,6 +36,7 @@ fn api_error(state: &AppState, err: OrderUpError) -> Response {
         OrderUpError::NotFound(_) => StatusCode::NOT_FOUND,
         OrderUpError::InvalidInput(_) => StatusCode::BAD_REQUEST,
         OrderUpError::Conflict(_) => StatusCode::CONFLICT,
+        OrderUpError::Forbidden(_) => StatusCode::FORBIDDEN,
         _ => {
             state.metrics.inc_errors();
             StatusCode::INTERNAL_SERVER_ERROR
@@ -3344,21 +3345,215 @@ pub async fn providers(
         }
         return json_ok(payload);
     }
-    // Read-only fallback without controller: serve stored `agents` preferences from SQLite.
+    // Read-only fallback without controller: serve stored `agents` preferences and
+    // persisted connection rows from SQLite without invoking inference.
     let stored = match state.db.setting_json("agents").await {
         Ok(v) => v,
         Err(err) => return api_error(&state, err),
     };
+    let observed_at = format_utc_seconds(state.now());
+    let connections = readonly_stored_connections(&state, &observed_at).await;
     json_ok(serde_json::json!({
-        "observed_at": format_utc_seconds(state.now()),
+        "observed_at": observed_at,
         "read_only": true,
+        "host_mode": order_up_core::provider_onboarding::ProviderHostMode::LocalBuilder,
+        "usage_stale": false,
         "health": {
             "worker_ready": false,
             "controller_live": false,
             "message": "Read-only server mode (controller not attached).",
         },
         "agents": stored.unwrap_or_else(|| serde_json::json!({})),
+        "connections": connections,
+        "usage_reports": [],
     }))
+}
+
+async fn readonly_stored_connections(
+    state: &AppState,
+    observed_at: &str,
+) -> Vec<order_up_core::provider_onboarding::ProviderConnectionSnapshot> {
+    let stored = state
+        .db
+        .list_provider_connections()
+        .await
+        .unwrap_or_default();
+    let host_mode = order_up_core::provider_onboarding::ProviderHostMode::LocalBuilder;
+    stored
+        .into_iter()
+        .map(|row| {
+            let next_action = order_up_core::provider_onboarding::derive_next_action(
+                host_mode,
+                row.owner,
+                &row.install,
+                &row.auth,
+                &row.verification,
+                &row.usage,
+                &row.enrollment,
+            );
+            let supported_uses = match row.owner {
+                order_up_core::provider_onboarding::CredentialOwner::IsolatedCook => {
+                    vec![order_up_core::provider_onboarding::ConnectionUse::AutonomousCoding]
+                }
+                order_up_core::provider_onboarding::CredentialOwner::Operator => vec![
+                    order_up_core::provider_onboarding::ConnectionUse::InteractiveSessions,
+                    order_up_core::provider_onboarding::ConnectionUse::UsageReporting,
+                ],
+                order_up_core::provider_onboarding::CredentialOwner::HostedRunner => vec![
+                    order_up_core::provider_onboarding::ConnectionUse::AutonomousCoding,
+                    order_up_core::provider_onboarding::ConnectionUse::InteractiveSessions,
+                    order_up_core::provider_onboarding::ConnectionUse::UsageReporting,
+                ],
+            };
+            let display_name = row.provider_id.base_slug().as_str().to_owned();
+            order_up_core::provider_onboarding::ProviderConnectionSnapshot {
+                provider_id: row.provider_id,
+                display_name,
+                adapter: None,
+                family: None,
+                owner: row.owner,
+                host_mode,
+                supported_uses,
+                install: row.install,
+                auth: row.auth,
+                verification: row.verification,
+                usage: row.usage,
+                enrollment: row.enrollment,
+                last_observed_at: observed_at.to_owned(),
+                next_action,
+            }
+        })
+        .collect()
+}
+
+fn controller_unavailable_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(serde_json::json!({
+            "error": "Controller is not attached on this server."
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/providers/connections` — typed five-dimension provider connection
+/// status and normalized Paseo usage reports. Never invokes model inference.
+pub async fn provider_connections(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Query(query): Query<ProvidersQuery>,
+) -> Response {
+    let refresh = query.refresh.unwrap_or(false);
+    if let Some(ref controller) = state.controller {
+        return json_ok(controller.provider_connections_snapshot(refresh).await);
+    }
+    let observed_at = format_utc_seconds(state.now());
+    let connections = readonly_stored_connections(&state, &observed_at).await;
+    json_ok(order_up_controller::ProviderConnectionsSnapshot {
+        observed_at,
+        host_mode: order_up_core::provider_onboarding::ProviderHostMode::LocalBuilder,
+        usage_stale: false,
+        connections,
+        usage_reports: Vec::new(),
+    })
+}
+
+/// `POST /api/v1/providers/{id}/verify` — explicit, targeted coding verification probe.
+pub async fn verify_provider(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+    body: Option<Json<order_up_controller::VerifyProviderRequest>>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    let model = body.and_then(|Json(req)| req.model);
+    match controller.verify_provider(&provider_id, model).await {
+        Ok(snapshot) => json_ok(snapshot),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `POST /api/v1/providers/onboarding/start` — starts a bounded, operator-scoped
+/// provider onboarding session.
+pub async fn start_provider_onboarding(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(body): Json<order_up_controller::StartOnboardingRequest>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .start_provider_onboarding(controller.owner(), body)
+        .await
+    {
+        Ok(session) => json_ok(session),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/providers/onboarding/{session_id}` — inspects an onboarding session
+/// strictly bound to the authenticated operator.
+pub async fn get_provider_onboarding(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .get_provider_onboarding(controller.owner(), &session_id)
+        .await
+    {
+        Ok(session) => json_ok(session),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `POST /api/v1/providers/onboarding/{session_id}/submit` — validates input,
+/// persists connected auth state, and optionally runs targeted coding verification.
+pub async fn submit_provider_onboarding(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<order_up_controller::SubmitOnboardingRequest>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .submit_provider_onboarding(controller.owner(), &session_id, body)
+        .await
+    {
+        Ok(session) => json_ok(session),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `POST /api/v1/providers/onboarding/{session_id}/cancel` — cancels an active
+/// onboarding session owned by the authenticated operator.
+pub async fn cancel_provider_onboarding(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .cancel_provider_onboarding(controller.owner(), &session_id)
+        .await
+    {
+        Ok(session) => json_ok(session),
+        Err(err) => api_error(&state, err),
+    }
 }
 
 #[derive(Debug, Deserialize)]

@@ -32,6 +32,7 @@ use order_up_adapters::paseo::{
     FindSessionQuery, LaunchWatcherRequest, ObservedSession, Paseo, PaseoCliClient, PaseoConfig,
     ProviderInfo, ProviderModel,
 };
+use order_up_adapters::paseo_usage::PaseoUsageObservation;
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, LificClient, LificConfig, Tracker};
 use order_up_adapters::verifier::{KitchenCheckRunner, Verifier};
 use order_up_core::capacity::{
@@ -48,6 +49,9 @@ use order_up_core::lessons::{
     friction_upkeep_fingerprint, rule_promotions, run_task_kind, skill_consolidate_lesson_ids,
     ConsolidationBrief, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK,
     PR_REVISE_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+};
+use order_up_core::provider_onboarding::{
+    PersistedOnboardingSession, ProviderConnectionSnapshot, ProviderHostMode, ProviderInstanceId,
 };
 use order_up_core::workstreams::PaseoDecisionChat;
 use order_up_core::{format_utc_seconds, OrderUpError};
@@ -581,6 +585,8 @@ impl Drop for ControllerLock {
 
 const LIVE_PROVIDERS_TTL: Duration = Duration::from_secs(30);
 const LIVE_PROVIDERS_MAX_STALE: Duration = Duration::from_secs(120);
+const LIVE_USAGE_TTL: Duration = Duration::from_secs(30);
+const LIVE_USAGE_MAX_STALE: Duration = Duration::from_secs(600);
 const MODEL_CATALOG_TTL: Duration = Duration::from_secs(60);
 const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 const VERIFIER_READY_TTL: Duration = Duration::from_secs(120);
@@ -622,6 +628,11 @@ struct CachedProviders {
     providers: Arc<[ProviderInfo]>,
 }
 
+struct CachedUsage {
+    observed_at: Instant,
+    reports: Arc<[PaseoUsageObservation]>,
+}
+
 #[derive(Clone, Copy)]
 struct CachedVerifierReady {
     observed_at: Instant,
@@ -643,6 +654,7 @@ pub struct Controller {
     tick_state: Arc<std::sync::Mutex<TickState>>,
     shutting_down: Arc<AtomicBool>,
     live_providers_cache: Arc<watch::Sender<Option<Arc<CachedProviders>>>>,
+    live_usage_cache: Arc<watch::Sender<Option<Arc<CachedUsage>>>>,
     model_catalog_cache: Arc<std::sync::Mutex<BTreeMap<String, CachedModelCatalog>>>,
     verifier_ready_cache: Arc<watch::Sender<Option<CachedVerifierReady>>>,
     watcher_run_lock: Arc<Mutex<()>>,
@@ -923,6 +935,7 @@ impl Controller {
             })),
             shutting_down: Arc::new(AtomicBool::new(false)),
             live_providers_cache: Arc::new(watch::channel(None).0),
+            live_usage_cache: Arc::new(watch::channel(None).0),
             model_catalog_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             verifier_ready_cache: Arc::new(watch::channel(None).0),
             watcher_run_lock: Arc::new(Mutex::new(())),
@@ -1037,6 +1050,179 @@ impl Controller {
                 (false, Arc::from([]))
             }
         }
+    }
+
+    async fn live_paseo_usage(&self, force_refresh: bool) -> (bool, Arc<[PaseoUsageObservation]>) {
+        if !force_refresh {
+            let cached = (*self.live_usage_cache.borrow()).as_ref().map(Arc::clone);
+            if let Some(cached) = cached {
+                if cached.observed_at.elapsed() < LIVE_USAGE_TTL {
+                    return (false, Arc::clone(&cached.reports));
+                }
+            }
+        }
+        match self.deps.paseo.usage_reports().await {
+            Ok(list) => {
+                let reports: Arc<[PaseoUsageObservation]> = Arc::from(list);
+                self.live_usage_cache
+                    .send_replace(Some(Arc::new(CachedUsage {
+                        observed_at: Instant::now(),
+                        reports: Arc::clone(&reports),
+                    })));
+                (false, reports)
+            }
+            Err(_) => {
+                let cached = (*self.live_usage_cache.borrow()).as_ref().map(Arc::clone);
+                if let Some(cached) = cached {
+                    if cached.observed_at.elapsed() < LIVE_USAGE_MAX_STALE {
+                        return (true, Arc::clone(&cached.reports));
+                    }
+                }
+                (true, Arc::from([]))
+            }
+        }
+    }
+
+    /// Deployment topology governing provider onboarding (`local_builder` vs `ghost_kitchen_remote`).
+    pub fn host_mode(&self) -> ProviderHostMode {
+        ProviderHostMode::from_runtime(self.deps.config.runtime)
+    }
+
+    async fn build_connections_snapshot(
+        &self,
+        refresh_providers: bool,
+        refresh_usage: bool,
+    ) -> crate::provider_onboarding::ProviderConnectionsSnapshot {
+        let policy = self.deps.config.load_agent_policy();
+        let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
+        let prefs = policy.effective_preferences(stored_agents.as_ref());
+        let (paseo_reachable, live_list) = self.live_paseo_providers(refresh_providers).await;
+        let (usage_stale, usage_observations) = self.live_paseo_usage(refresh_usage).await;
+        let stored_connections = self
+            .deps
+            .db
+            .read_handle()
+            .list_provider_connections()
+            .await
+            .unwrap_or_default();
+        let observed_at = format_utc_seconds(self.deps.db.now());
+        let host_mode = self.host_mode();
+        let connections = crate::provider_onboarding::build_provider_connections(
+            host_mode,
+            &policy,
+            &prefs,
+            &live_list,
+            paseo_reachable,
+            &usage_observations,
+            usage_stale,
+            &stored_connections,
+            &observed_at,
+        );
+        let usage_reports =
+            crate::provider_onboarding::deduplicate_usage_reports(&usage_observations, usage_stale);
+        crate::provider_onboarding::ProviderConnectionsSnapshot {
+            observed_at,
+            host_mode,
+            usage_stale,
+            connections,
+            usage_reports,
+        }
+    }
+
+    /// Five-dimension provider connection & Paseo usage snapshot (`GET /api/v1/providers/connections`).
+    /// Never triggers model inference.
+    pub async fn provider_connections_snapshot(
+        &self,
+        refresh: bool,
+    ) -> crate::provider_onboarding::ProviderConnectionsSnapshot {
+        self.build_connections_snapshot(refresh, refresh).await
+    }
+
+    /// Explicit, targeted coding verification probe (`POST /api/v1/providers/{id}/verify`).
+    /// Preserves saved credentials on probe failure.
+    pub async fn verify_provider(
+        &self,
+        provider_id_raw: &str,
+        model: Option<String>,
+    ) -> std::result::Result<ProviderConnectionSnapshot, OrderUpError> {
+        let provider_id = ProviderInstanceId::parse(provider_id_raw).ok_or_else(|| {
+            OrderUpError::InvalidInput(format!("Invalid provider_id '{provider_id_raw}'."))
+        })?;
+        let policy = self.deps.config.load_agent_policy();
+        crate::provider_onboarding::run_targeted_verification(
+            &self.deps.db,
+            self.deps.runner.as_ref(),
+            self.host_mode(),
+            &policy,
+            &provider_id,
+            model.as_deref(),
+        )
+        .await?;
+        let snap = self.build_connections_snapshot(false, false).await;
+        snap.connections
+            .into_iter()
+            .find(|c| c.provider_id == provider_id)
+            .ok_or_else(|| {
+                OrderUpError::NotFound(format!(
+                    "Provider '{}' not found after verification.",
+                    provider_id.canonical_id()
+                ))
+            })
+    }
+
+    /// Start a bounded, operator-scoped provider onboarding session.
+    pub async fn start_provider_onboarding(
+        &self,
+        operator: &str,
+        req: crate::provider_onboarding::StartOnboardingRequest,
+    ) -> std::result::Result<PersistedOnboardingSession, OrderUpError> {
+        crate::provider_onboarding::start_onboarding_session(
+            &self.deps.db,
+            self.host_mode(),
+            operator,
+            req,
+        )
+        .await
+    }
+
+    /// Inspect an onboarding session strictly scoped to its initiating operator.
+    pub async fn get_provider_onboarding(
+        &self,
+        operator: &str,
+        session_id: &str,
+    ) -> std::result::Result<PersistedOnboardingSession, OrderUpError> {
+        crate::provider_onboarding::get_onboarding_session(&self.deps.db, operator, session_id)
+            .await
+    }
+
+    /// Submit onboarding credentials or retry verification on a saved-credential session.
+    pub async fn submit_provider_onboarding(
+        &self,
+        operator: &str,
+        session_id: &str,
+        req: crate::provider_onboarding::SubmitOnboardingRequest,
+    ) -> std::result::Result<PersistedOnboardingSession, OrderUpError> {
+        let policy = self.deps.config.load_agent_policy();
+        crate::provider_onboarding::submit_onboarding_session(
+            &self.deps.db,
+            self.deps.runner.as_ref(),
+            self.host_mode(),
+            &policy,
+            operator,
+            session_id,
+            req,
+        )
+        .await
+    }
+
+    /// Cancel an active onboarding session owned by `operator`.
+    pub async fn cancel_provider_onboarding(
+        &self,
+        operator: &str,
+        session_id: &str,
+    ) -> std::result::Result<PersistedOnboardingSession, OrderUpError> {
+        crate::provider_onboarding::cancel_onboarding_session(&self.deps.db, operator, session_id)
+            .await
     }
 
     async fn live_model_catalog(
@@ -5129,16 +5315,22 @@ impl Controller {
         let agents = self
             .enriched_agents_json_with_mode(&policy, &prefs, refresh, refresh)
             .await;
+        // Reuse the provider list just cached above while refreshing Paseo usage when asked.
+        let conn_snap = self.build_connections_snapshot(false, refresh).await;
         let health = self.health().await;
         json!({
-            "observed_at": format_utc_seconds(self.deps.db.now()),
+            "observed_at": conn_snap.observed_at,
             "read_only": false,
+            "host_mode": conn_snap.host_mode,
+            "usage_stale": conn_snap.usage_stale,
             "health": {
                 "worker_ready": health.worker_ready,
                 "controller_live": health.controller_live,
                 "message": health.message,
             },
             "agents": agents,
+            "connections": conn_snap.connections,
+            "usage_reports": conn_snap.usage_reports,
         })
     }
 

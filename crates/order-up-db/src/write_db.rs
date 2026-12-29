@@ -3180,6 +3180,38 @@ impl OrderUpWriteDb {
     ) -> std::result::Result<crate::paseo_threads::AnswerRunQuestionOutcome, OrderWriteError> {
         Ok(crate::paseo_threads::answer_run_question(conn, &req, now).await?)
     }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_provider_connection(
+        &self,
+        record: crate::provider_onboarding::StoredProviderConnection,
+    ) -> std::result::Result<(), OrderWriteError> {
+        Ok(crate::provider_onboarding::upsert_provider_connection(conn, &record).await?)
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn create_onboarding_session(
+        &self,
+        session: order_up_core::provider_onboarding::PersistedOnboardingSession,
+        now_unix: i64,
+    ) -> std::result::Result<
+        crate::provider_onboarding::CreateOnboardingSessionOutcome,
+        OrderWriteError,
+    > {
+        Ok(crate::provider_onboarding::create_onboarding_session(conn, &session, now_unix).await?)
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn update_onboarding_session(
+        &self,
+        expected_state: String,
+        next: order_up_core::provider_onboarding::PersistedOnboardingSession,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(
+            crate::provider_onboarding::update_onboarding_session(conn, &expected_state, &next)
+                .await?,
+        )
+    }
 }
 
 async fn run_write_migrations(conn: &mut sqlx::SqliteConnection) -> Result<()> {

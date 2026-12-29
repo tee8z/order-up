@@ -2531,6 +2531,12 @@ pub trait Paseo: Send + Sync {
 
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>>;
 
+    /// Cheap, read-only account usage snapshot (`paseo usage ls --json`).
+    /// Must never trigger model inference.
+    async fn usage_reports(&self) -> AdapterResult<Vec<crate::paseo_usage::PaseoUsageObservation>> {
+        Ok(Vec::new())
+    }
+
     async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>>;
 
     async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection>;
@@ -3339,6 +3345,13 @@ impl Paseo for PaseoCliClient {
         serde_json::from_value(raw).map_err(|err| {
             AdapterError::malformed(format!("invalid paseo providers output: {err}"))
         })
+    }
+
+    async fn usage_reports(&self) -> AdapterResult<Vec<crate::paseo_usage::PaseoUsageObservation>> {
+        let raw = self
+            .invoke(vec!["usage".into(), "ls".into()], self.config.timeout)
+            .await?;
+        Ok(crate::paseo_usage::parse_paseo_usage_json(raw))
     }
 
     async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>> {

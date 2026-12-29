@@ -15,6 +15,8 @@ const {
   scheduleAccess,
 } = await import("../shared/ops-api.ts");
 const {
+  cancelProviderOnboarding,
+  getProviderOnboarding,
   launchEvalRun,
   readConsolidationBrief,
   readEvalCatalog,
@@ -24,8 +26,12 @@ const {
   readFastRuns,
   readLessons,
   readModelsPerformance,
+  readProviderConnections,
   readProvidersSnapshot,
   readScheduleSnapshot,
+  startProviderOnboarding,
+  submitProviderOnboarding,
+  verifyProviderConnection,
 } = await import("../server/ops-api.ts");
 const { parseLandQueuePayload } = await import("../server/land-queue.ts");
 
@@ -703,4 +709,164 @@ test("benchmark reliability handles legacy reports and shows matched outcomes", 
   assert.ok(rows[0].text.includes("2/3 tasks complete"));
   assert.ok(rows[0].text.includes("vs solo — 1 wins, 1 ties, 0 losses by task (25.0 pp"));
   assert.ok(rows[0].text.includes("20.7–100.0%"));
+});
+
+test("provider onboarding and connection readers round-trip typed states, stale usage, and remote host mode", async () => {
+  const sampleReport = {
+    report_id: "maple:acct_123",
+    source_id: "maple",
+    source_label: "Maple",
+    provider: "maple",
+    account_label: "Personal",
+    plan_label: "Max",
+    billing_scope: "subscription",
+    billing_evidence: { kind: "verified_provider_identity", provider_account_id: "acct_123" },
+    observed_at: "2026-12-29T23:00:00Z",
+    windows: [],
+    balances: [
+      { id: "credits", label: "Plan credits remaining", unit: "credits", remaining: 199500, limit: 200000, tone: "ok" },
+    ],
+    details: [],
+    is_stale: false,
+  };
+  const sampleConn = {
+    provider_id: "kitchen-maple",
+    display_name: "Maple",
+    adapter: "opencode",
+    family: "maple",
+    owner: "isolated_cook",
+    host_mode: "local_builder",
+    supported_uses: ["autonomous_coding"],
+    install: { state: "ready", native_version: "0.0.34" },
+    auth: { state: "connected", account_label: "Personal", auth_method: "api_key" },
+    verification: {
+      state: "failed",
+      failed_at: "2026-12-29T23:01:00Z",
+      credential_saved: true,
+      category: "proxy_outage",
+      message: "Credential saved; verification failed because the model proxy is unreachable.",
+    },
+    usage: { state: "fresh", ...sampleReport },
+    enrollment: { state: "disabled" },
+    last_observed_at: "2026-12-29T23:01:00Z",
+    next_action: "retry_verification",
+  };
+  const sampleSession = {
+    state: "credential_saved_failed_verify",
+    session_id: "onb_1234",
+    operator: "owner",
+    provider_id: "kitchen-maple",
+    owner: "isolated_cook",
+    uses: ["autonomous_coding"],
+    mechanism: "api_key",
+    created_at: 1000,
+    expires_at: 1900,
+    updated_at: 1020,
+    failure: {
+      failed_at: "2026-12-29T23:01:00Z",
+      credential_saved: true,
+      category: "proxy_outage",
+      message: "Credential saved; proxy unreachable.",
+    },
+  };
+
+  const srv = await listen((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    res.writeHead(200, { "content-type": "application/json" });
+    if (url.pathname === "/api/v1/providers") {
+      res.end(
+        JSON.stringify({
+          observed_at: "2026-12-29T23:01:00Z",
+          read_only: false,
+          host_mode: "ghost_kitchen_remote",
+          usage_stale: true,
+          health: { worker_ready: true, controller_live: true, message: "ready" },
+          agents: null,
+          connections: [{ ...sampleConn, host_mode: "ghost_kitchen_remote", next_action: "manage_in_ghost_kitchen" }],
+          usage_reports: [{ ...sampleReport, is_stale: true }],
+        }),
+      );
+      return;
+    }
+    if (url.pathname === "/api/v1/providers/connections") {
+      res.end(
+        JSON.stringify({
+          observed_at: "2026-12-29T23:01:00Z",
+          host_mode: "local_builder",
+          usage_stale: false,
+          connections: [sampleConn],
+          usage_reports: [sampleReport],
+        }),
+      );
+      return;
+    }
+    if (url.pathname === "/api/v1/providers/kitchen-maple/verify" && req.method === "POST") {
+      res.end(JSON.stringify({ ...sampleConn, verification: { state: "passed", verified_at: "2026-12-29T23:02:00Z", model: "maple/kimi-k2-5" }, next_action: "enable_for_jobs" }));
+      return;
+    }
+    if (url.pathname === "/api/v1/providers/onboarding/start" && req.method === "POST") {
+      res.end(JSON.stringify({ ...sampleSession, state: "awaiting_user" }));
+      return;
+    }
+    if (url.pathname === "/api/v1/providers/onboarding/onb_1234" && req.method === "GET") {
+      res.end(JSON.stringify(sampleSession));
+      return;
+    }
+    if (url.pathname === "/api/v1/providers/onboarding/onb_1234/submit" && req.method === "POST") {
+      res.end(JSON.stringify(sampleSession));
+      return;
+    }
+    if (url.pathname === "/api/v1/providers/onboarding/onb_1234/cancel" && req.method === "POST") {
+      res.end(JSON.stringify({ ...sampleSession, state: "cancelled" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("{}");
+  });
+
+  try {
+    const env = { ORDER_UP_SERVER_API: srv.baseUrl };
+    const providers = await readProvidersSnapshot({}, env);
+    assert.equal(providers.reachable, true);
+    assert.equal(providers.host_mode, "ghost_kitchen_remote");
+    assert.equal(providers.usage_stale, true);
+    assert.equal(providers.connections.length, 1);
+    assert.equal(providers.connections[0].next_action, "manage_in_ghost_kitchen");
+    assert.equal(providers.usage_reports[0].is_stale, true);
+
+    const conns = await readProviderConnections({}, env);
+    assert.equal(conns.reachable, true);
+    assert.equal(conns.connections[0].verification.state, "failed");
+    assert.equal(conns.connections[0].usage.state, "fresh");
+    assert.equal(conns.connections[0].usage.balances[0].remaining, 199500);
+
+    const verified = await verifyProviderConnection({ provider_id: "kitchen-maple" }, env);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.connection?.verification.state, "passed");
+    assert.equal(verified.connection?.next_action, "enable_for_jobs");
+
+    const started = await startProviderOnboarding(
+      { provider_id: "kitchen-maple", uses: ["autonomous_coding"], mechanism: "api_key" },
+      env,
+    );
+    assert.equal(started.ok, true);
+    assert.equal(started.session?.state, "awaiting_user");
+
+    const fetched = await getProviderOnboarding({ session_id: "onb_1234" }, env);
+    assert.equal(fetched.ok, true);
+    assert.equal(fetched.session?.state, "credential_saved_failed_verify");
+
+    const submitted = await submitProviderOnboarding(
+      { session_id: "onb_1234", retry_verification: true },
+      env,
+    );
+    assert.equal(submitted.ok, true);
+    assert.equal(submitted.session?.state, "credential_saved_failed_verify");
+
+    const cancelled = await cancelProviderOnboarding({ session_id: "onb_1234" }, env);
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.session?.state, "cancelled");
+  } finally {
+    await srv.close();
+  }
 });

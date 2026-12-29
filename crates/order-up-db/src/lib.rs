@@ -35,6 +35,7 @@ pub mod migrations;
 pub mod needs_you;
 pub mod paseo_threads;
 mod pr_advance;
+pub mod provider_onboarding;
 mod replacements;
 pub mod review_checks;
 pub mod review_escapes;
@@ -104,6 +105,9 @@ pub use paseo_threads::{
 pub use pr_advance::{
     AdmitAutoReviseRunInput, AdmitAutoReviseRunRequest, AutoReviseAdmitOutcome,
     AutoReviseCapReached, AutoReviseConflict, AutoReviseCooldown, AutoReviseQueued,
+};
+pub use provider_onboarding::{
+    CreateOnboardingSessionOutcome, OnboardingSessionLookup, StoredProviderConnection,
 };
 pub use review_checks::{
     evaluate_quiet_checks, QuietReviewCheck, RecordReviewCheckHit, ReviewCheckHitRow,

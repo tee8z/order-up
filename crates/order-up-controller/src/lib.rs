@@ -43,6 +43,7 @@ mod pr_advance;
 pub mod pr_evidence;
 pub mod pr_revise;
 pub mod pr_watch;
+mod provider_onboarding;
 mod quota_shadow;
 pub mod research_fanout;
 pub mod review_disputes;
@@ -76,6 +77,10 @@ pub use friction_triage::{FrictionRoute, FrictionTriageSummary};
 pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJobBindStore};
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
 pub use order_up_adapters::cluster;
+pub use provider_onboarding::{
+    ProviderConnectionsSnapshot, StartOnboardingRequest, SubmitOnboardingRequest,
+    VerifyProviderRequest,
+};
 pub use research_fanout::{
     is_valid_shard_key, research_output_schema_json, run_research_shards, ResearchExecutionContext,
     ResearchFindingItem, ResearchRating, ResearchShardExecution, ResearchShardFailure,
