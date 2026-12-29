@@ -34124,6 +34124,7 @@ mod unlaunched_over_limit_coder_cleanup_tests {
                 status: "running".to_owned(),
                 recovered_verdict: None,
                 remote_candidate: None,
+                failure: None,
             })),
         );
 
@@ -34231,6 +34232,7 @@ mod unlaunched_over_limit_coder_cleanup_tests {
                 status: "idle".to_owned(),
                 recovered_verdict: None,
                 remote_candidate: None,
+                failure: None,
             })),
         );
 
@@ -34281,6 +34283,7 @@ mod unlaunched_over_limit_coder_cleanup_tests {
                 status: "running".to_owned(),
                 recovered_verdict: None,
                 remote_candidate: None,
+                failure: None,
             })),
         );
 
