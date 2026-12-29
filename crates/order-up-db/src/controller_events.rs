@@ -1166,23 +1166,6 @@ const SENSITIVE_KEYS: &[&str] = &[
     "COOKIE",
     "SESSION",
 ];
-const TOKEN_PREFIXES: &[&str] = &[
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "ghu_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "sk-",
-    "xoxb-",
-    "xoxp-",
-    "xapp-",
-    "AKIA",
-    "ASIA",
-    "eyJ",
-    "oue_",
-];
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     let h = haystack.as_bytes();
@@ -1277,9 +1260,13 @@ fn redact_word<'a>(bare: &str, word: &'a str) -> Cow<'a, str> {
 }
 
 fn is_secret_like(word: &str) -> bool {
-    if TOKEN_PREFIXES
+    let lower = word.to_ascii_lowercase();
+    if order_up_core::land_queue::CREDENTIAL_PREFIXES_CI
         .iter()
-        .any(|p| word.starts_with(p) && word.len() >= p.len() + 8)
+        .any(|p| lower.starts_with(p) && word.len() >= p.len() + 8)
+        || order_up_core::land_queue::CREDENTIAL_PREFIXES_EXACT
+            .iter()
+            .any(|p| word.starts_with(p) && word.len() >= p.len() + 8)
     {
         return true;
     }
@@ -3253,5 +3240,35 @@ mod tests {
                 "payload_hash mismatch at {idx}"
             );
         }
+    }
+
+    #[test]
+    fn redact_text_covers_nsec1_and_slack_xox_token_parity() {
+        let nsec = format!("nsec1{}", "q".repeat(58));
+        let xoxr = "xoxr-1234567890-abcdef123456";
+        let xoxa = "xoxa-1234567890-abcdef123456";
+        let xoxs = "xoxs-1234567890-abcdef123456";
+        let mixed_oue = "Oue_AbCd12345678";
+        let mixed_ghp = "Ghp_MixedCase1234";
+        let aws_asia = "ASIAIOSFODNN7EXAMPLE";
+        for secret in [
+            nsec.as_str(),
+            xoxr,
+            xoxa,
+            xoxs,
+            mixed_oue,
+            mixed_ghp,
+            aws_asia,
+        ] {
+            assert!(is_secret_like(secret), "expected secret match for {secret}");
+            let scrubbed = redact_text(&format!("controller saw {secret} in output"));
+            assert!(
+                !scrubbed.contains(secret),
+                "redact_text failed to scrub {secret}: {scrubbed}"
+            );
+            assert!(scrubbed.contains(REDACTED));
+        }
+        // Exact-case prefixes (`ASIA`/`AKIA`/`eyJ`) must NOT match lowercase words.
+        assert!(!is_secret_like("asia_region_identifier"));
     }
 }

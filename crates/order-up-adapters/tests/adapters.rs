@@ -2930,3 +2930,548 @@ async fn hosted_coder_failures_come_from_the_current_identified_turn() {
         assert_eq!(observed(found), ("reply_unread".to_owned(), None));
     }
 }
+
+#[tokio::test]
+async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_enrich_labels() {
+    let agent_id = Uuid::new_v4();
+
+    // 1. General inspect_agent fails closed on null or malformed PendingPermissions.
+    for malformed_perm in [json!(null), json!("false"), json!({}), json!(-1)] {
+        let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            json!({
+                "Id": agent_id.to_string(),
+                "Status": "idle",
+                "Provider": "codex",
+                "Model": "gpt-5.4",
+                "Cwd": "/tmp/work",
+                "Archived": false,
+                "PendingPermissions": malformed_perm
+            })
+            .to_string(),
+        )]);
+        let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"));
+        let insp = client.inspect_agent(agent_id).await.unwrap();
+        assert!(
+            insp.pending_permissions,
+            "malformed PendingPermissions={malformed_perm} must fail closed"
+        );
+        assert_eq!(insp.effective_status(), "permission");
+    }
+
+    // 2. Strict inspect_expediter_agent rejects absent/null/malformed PendingPermissions
+    // and absent/malformed Archived.
+    for invalid_payload in [
+        json!({
+            "Id": agent_id.to_string(),
+            "Status": "idle",
+            "Provider": "codex",
+            "Model": "gpt-5.4",
+            "Cwd": "/tmp/work",
+            "Archived": false
+        }),
+        json!({
+            "Id": agent_id.to_string(),
+            "Status": "idle",
+            "Provider": "codex",
+            "Model": "gpt-5.4",
+            "Cwd": "/tmp/work",
+            "Archived": false,
+            "PendingPermissions": null
+        }),
+        json!({
+            "Id": agent_id.to_string(),
+            "Status": "idle",
+            "Provider": "codex",
+            "Model": "gpt-5.4",
+            "Cwd": "/tmp/work",
+            "Archived": false,
+            "PendingPermissions": "none"
+        }),
+        json!({
+            "Id": agent_id.to_string(),
+            "Status": "idle",
+            "Provider": "codex",
+            "Model": "gpt-5.4",
+            "Cwd": "/tmp/work",
+            "PendingPermissions": []
+        }),
+    ] {
+        let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            invalid_payload.to_string(),
+        )]);
+        let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"));
+        assert!(
+            client.inspect_expediter_agent(agent_id).await.is_err(),
+            "inspect_expediter_agent must reject ambiguous payload {invalid_payload}"
+        );
+    }
+
+    // 3. Valid Paseo 0.21.6 inspect (omitting Labels) enriches labels from `agent ls`
+    // and succeeds when status, archivedAt, and waitingOn=0 all agree.
+    let inspect_ok = json!({
+        "Id": agent_id.to_string(),
+        "Status": "idle",
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Cwd": "/tmp/work",
+        "Archived": false,
+        "PendingPermissions": []
+    });
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(inspect_ok.to_string()),
+        MockCommandRunner::ok_stdout(
+            json!([{
+                "id": agent_id.to_string(),
+                "status": "idle",
+                "archivedAt": null,
+                "waitingOn": 0,
+                "labels": {
+                    "order-up.role": "workstream-expediter"
+                }
+            }])
+            .to_string(),
+        ),
+    ]);
+    let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"));
+    let insp = client.inspect_expediter_agent(agent_id).await.unwrap();
+    assert!(!insp.pending_permissions);
+    assert!(!insp.archived);
+    assert_eq!(insp.effective_status(), "idle");
+    assert_eq!(
+        insp.labels
+            .get(order_up_adapters::paseo::LABEL_ROLE)
+            .map(String::as_str),
+        Some("workstream-expediter")
+    );
+
+    // 4. waitingOn > 0 marks the agent non-idle (`waiting_on`) so rotation/post defers.
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(inspect_ok.to_string()),
+        MockCommandRunner::ok_stdout(
+            json!([{
+                "id": agent_id.to_string(),
+                "status": "idle",
+                "archivedAt": null,
+                "waitingOn": 2,
+                "labels": {
+                    "order-up.role": "workstream-expediter"
+                }
+            }])
+            .to_string(),
+        ),
+    ]);
+    let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"));
+    let insp = client.inspect_expediter_agent(agent_id).await.unwrap();
+    assert_eq!(insp.effective_status(), "waiting_on");
+
+    // 5. Negative cross-check cases fail closed: mismatched ID, missing ls entry,
+    // conflicting status, conflicting archivedAt, or malformed waitingOn.
+    let mismatched_id_runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+        json!({
+            "Id": Uuid::new_v4().to_string(),
+            "Status": "idle",
+            "Provider": "codex",
+            "Model": "gpt-5.4",
+            "Cwd": "/tmp/work",
+            "Archived": false,
+            "PendingPermissions": []
+        })
+        .to_string(),
+    )]);
+    assert!(
+        PaseoCliClient::new(mismatched_id_runner, PaseoConfig::new("/tmp/home"))
+            .inspect_expediter_agent(agent_id)
+            .await
+            .is_err()
+    );
+
+    for bad_ls in [
+        json!([]),
+        // Missing status / waitingOn / archivedAt / labels (minimal ID-only or ID+labels row)
+        json!([{
+            "id": agent_id.to_string(),
+            "labels": { "order-up.role": "workstream-expediter" }
+        }]),
+        json!([{
+            "id": agent_id.to_string(),
+            "status": "idle",
+            "archivedAt": null,
+            "labels": { "order-up.role": "workstream-expediter" }
+        }]),
+        json!([{
+            "id": agent_id.to_string(),
+            "status": "idle",
+            "waitingOn": 0,
+            "labels": { "order-up.role": "workstream-expediter" }
+        }]),
+        json!([{
+            "id": agent_id.to_string(),
+            "status": "idle",
+            "archivedAt": null,
+            "waitingOn": 0
+        }]),
+        // Contradictory archived=false + non-null archivedAt
+        json!([{
+            "id": agent_id.to_string(),
+            "status": "idle",
+            "archived": false,
+            "archivedAt": "2026-12-29T20:00:00Z",
+            "waitingOn": 0,
+            "labels": { "order-up.role": "workstream-expediter" }
+        }]),
+        json!([{
+            "id": agent_id.to_string(),
+            "status": "running",
+            "archivedAt": null,
+            "waitingOn": 0,
+            "labels": { "order-up.role": "workstream-expediter" }
+        }]),
+        json!([{
+            "id": agent_id.to_string(),
+            "status": "idle",
+            "archivedAt": "2026-12-29T20:00:00Z",
+            "waitingOn": 0,
+            "labels": { "order-up.role": "workstream-expediter" }
+        }]),
+        json!([{
+            "id": agent_id.to_string(),
+            "status": "idle",
+            "archivedAt": null,
+            "waitingOn": "bad",
+            "labels": { "order-up.role": "workstream-expediter" }
+        }]),
+    ] {
+        let runner = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(inspect_ok.to_string()),
+            MockCommandRunner::ok_stdout(bad_ls.to_string()),
+        ]);
+        let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"));
+        assert!(
+            client.inspect_expediter_agent(agent_id).await.is_err(),
+            "inspect_expediter_agent must reject conflicting/missing ls payload {bad_ls}"
+        );
+    }
+
+    // 6. Duplicate JSON keys and contradictory field aliases must be rejected on both calls.
+    let dup_inspect = format!(
+        r#"{{"Id":"{agent_id}","Status":"idle","Provider":"codex","Model":"gpt-5.4","Cwd":"/tmp/work","Archived":false,"PendingPermissions":[{{"id":"p1"}}],"PendingPermissions":[]}}"#
+    );
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(dup_inspect)]);
+    assert!(
+        PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"))
+            .inspect_expediter_agent(agent_id)
+            .await
+            .is_err(),
+        "duplicate PendingPermissions key in inspect must fail closed"
+    );
+
+    let alias_inspect = json!({
+        "Id": agent_id.to_string(),
+        "Status": "idle",
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Cwd": "/tmp/work",
+        "Archived": false,
+        "PendingPermissions": [{"id": "p1"}],
+        "pendingPermissions": []
+    });
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+        alias_inspect.to_string(),
+    )]);
+    assert!(
+        PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"))
+            .inspect_expediter_agent(agent_id)
+            .await
+            .is_err(),
+        "conflicting PendingPermissions aliases in inspect must fail closed"
+    );
+
+    let dup_ls = format!(
+        r#"[{{"id":"{agent_id}","status":"idle","archivedAt":null,"waitingOn":0,"labels":{{"order-up.run":"w1"}},"labels":{{"order-up.role":"workstream-expediter"}}}}]"#
+    );
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(inspect_ok.to_string()),
+        MockCommandRunner::ok_stdout(dup_ls),
+    ]);
+    assert!(
+        PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"))
+            .inspect_expediter_agent(agent_id)
+            .await
+            .is_err(),
+        "duplicate labels key in agent ls must fail closed"
+    );
+
+    // 7. Closed rows in Paseo may omit `waitingOn` while still providing status/archivedAt/labels.
+    let closed_inspect = json!({
+        "Id": agent_id.to_string(),
+        "Status": "closed",
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Cwd": "/tmp/work",
+        "Archived": false,
+        "PendingPermissions": []
+    });
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(closed_inspect.to_string()),
+        MockCommandRunner::ok_stdout(
+            json!([{
+                "id": agent_id.to_string(),
+                "status": "closed",
+                "archivedAt": null,
+                "labels": {
+                    "order-up.role": "workstream-expediter"
+                }
+            }])
+            .to_string(),
+        ),
+    ]);
+    let closed_insp = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"))
+        .inspect_expediter_agent(agent_id)
+        .await
+        .unwrap();
+    assert_eq!(closed_insp.effective_status(), "closed");
+
+    // 8. Explicitly empty inspect `Labels: {}` conflicts with populated `agent ls` labels
+    // and must fail closed instead of silently overwriting.
+    let empty_labels_inspect = json!({
+        "Id": agent_id.to_string(),
+        "Status": "idle",
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Cwd": "/tmp/work",
+        "Archived": false,
+        "PendingPermissions": [],
+        "Labels": {}
+    });
+    let matching_ls = json!([{
+        "id": agent_id.to_string(),
+        "status": "idle",
+        "archivedAt": null,
+        "waitingOn": 0,
+        "labels": {
+            "order-up.role": "workstream-expediter"
+        }
+    }]);
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(empty_labels_inspect.to_string()),
+        MockCommandRunner::ok_stdout(matching_ls.to_string()),
+    ]);
+    assert!(
+        PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"))
+            .inspect_expediter_agent(agent_id)
+            .await
+            .is_err(),
+        "explicit empty Labels:{{}} in inspect must conflict with populated agent ls labels"
+    );
+
+    // 9. Multi-element or empty inspect arrays must fail closed (never discard extra rows).
+    for bad_array in [
+        json!([]),
+        json!([
+            inspect_ok,
+            {
+                "Id": agent_id.to_string(),
+                "Status": "running",
+                "Provider": "codex",
+                "Model": "gpt-5.4",
+                "Cwd": "/tmp/work",
+                "Archived": false,
+                "PendingPermissions": [{"id": "p1"}]
+            }
+        ]),
+    ] {
+        let runner = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(bad_array.to_string()),
+            MockCommandRunner::ok_stdout(matching_ls.to_string()),
+        ]);
+        assert!(
+            PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"))
+                .inspect_expediter_agent(agent_id)
+                .await
+                .is_err(),
+            "inspect array with len != 1 must fail closed"
+        );
+    }
+
+    // 10. Malformed inspection diagnostics must NOT interpolate untrusted label keys,
+    // mismatched agent IDs, or conflicting status values into error messages.
+    let secret_label_inspect = json!({
+        "Id": agent_id.to_string(),
+        "Status": "idle",
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Cwd": "/tmp/work",
+        "Archived": false,
+        "PendingPermissions": [],
+        "Labels": {
+            "ghp_secret_label_key_999": 123
+        }
+    });
+    let err = PaseoCliClient::new(
+        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            secret_label_inspect.to_string(),
+        )]),
+        PaseoConfig::new("/tmp/home"),
+    )
+    .inspect_expediter_agent(agent_id)
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().contains("ghp_secret_label_key_999"));
+
+    let secret_ls_label = json!([{
+        "id": agent_id.to_string(),
+        "status": "idle",
+        "archivedAt": null,
+        "waitingOn": 0,
+        "labels": {
+            "AKIAIOSFODNN7SECRET1": 42
+        }
+    }]);
+    let err = PaseoCliClient::new(
+        MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(inspect_ok.to_string()),
+            MockCommandRunner::ok_stdout(secret_ls_label.to_string()),
+        ]),
+        PaseoConfig::new("/tmp/home"),
+    )
+    .inspect_expediter_agent(agent_id)
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().contains("AKIAIOSFODNN7SECRET1"));
+
+    let secret_id_inspect = json!({
+        "Id": "ghp_secret_agent_id_888",
+        "Status": "idle",
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Cwd": "/tmp/work",
+        "Archived": false,
+        "PendingPermissions": []
+    });
+    let err = PaseoCliClient::new(
+        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            secret_id_inspect.to_string(),
+        )]),
+        PaseoConfig::new("/tmp/home"),
+    )
+    .inspect_expediter_agent(agent_id)
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().contains("ghp_secret_agent_id_888"));
+
+    let secret_status_ls = json!([{
+        "id": agent_id.to_string(),
+        "status": "running-ghp_secret_status_777",
+        "archivedAt": null,
+        "waitingOn": 0,
+        "labels": {
+            "order-up.role": "workstream-expediter"
+        }
+    }]);
+    let err = PaseoCliClient::new(
+        MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(inspect_ok.to_string()),
+            MockCommandRunner::ok_stdout(secret_status_ls.to_string()),
+        ]),
+        PaseoConfig::new("/tmp/home"),
+    )
+    .inspect_expediter_agent(agent_id)
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().contains("ghp_secret_status_777"));
+
+    // 11. Duplicate JSON keys in either `inspect` or `agent ls` must map to fixed
+    // diagnostics without echoing the untrusted duplicate key name.
+    let dup_secret_inspect = format!(
+        r#"{{"Id":"{agent_id}","Status":"idle","Provider":"codex","Model":"gpt-5.4","Cwd":"/tmp/work","Archived":false,"PendingPermissions":[],"Labels":{{"ghp_dup_inspect_key_111":"a","ghp_dup_inspect_key_111":"b"}}}}"#
+    );
+    let err = PaseoCliClient::new(
+        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(dup_secret_inspect)]),
+        PaseoConfig::new("/tmp/home"),
+    )
+    .inspect_expediter_agent(agent_id)
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().contains("ghp_dup_inspect_key_111"));
+
+    let dup_secret_ls = format!(
+        r#"[{{"id":"{agent_id}","status":"idle","archivedAt":null,"waitingOn":0,"labels":{{"secret_dup_ls_key_222":"a","secret_dup_ls_key_222":"b"}}}}]"#
+    );
+    let err = PaseoCliClient::new(
+        MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(inspect_ok.to_string()),
+            MockCommandRunner::ok_stdout(dup_secret_ls),
+        ]),
+        PaseoConfig::new("/tmp/home"),
+    )
+    .inspect_expediter_agent(agent_id)
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().contains("secret_dup_ls_key_222"));
+
+    // 12. Strict launch_expediter_thread must reject duplicate agentId keys,
+    // multi-object/empty arrays, and malformed UUIDs with fixed diagnostics.
+    let launch_req = order_up_adapters::paseo::LaunchExpediterThreadRequest {
+        provider: "codex".to_owned(),
+        model: "gpt-5.4".to_owned(),
+        mode: "auto".to_owned(),
+        cwd: std::path::PathBuf::from("/tmp/work"),
+        title: "Order Up Expediter".to_owned(),
+        prompt: "Initial handoff".to_owned(),
+    };
+    let id1 = Uuid::new_v4();
+    let id2 = Uuid::new_v4();
+    for (raw_out, forbidden_secret) in [
+        (
+            format!(r#"{{"agentId":"{id1}","agentId":"{id2}"}}"#),
+            id2.to_string(),
+        ),
+        (
+            json!([{"agentId": id1.to_string()}, {"agentId": id2.to_string()}]).to_string(),
+            id1.to_string(),
+        ),
+        (json!([]).to_string(), "never-present".to_owned()),
+        (
+            json!({"agentId": "ghp_bad_launch_id_999"}).to_string(),
+            "ghp_bad_launch_id_999".to_owned(),
+        ),
+        (
+            json!({"agentId": id1.to_string(), "AgentId": id2.to_string()}).to_string(),
+            id2.to_string(),
+        ),
+        (
+            json!({"agentId": format!(" {id1} ")}).to_string(),
+            id1.to_string(),
+        ),
+        (
+            json!({"agentId": format!("{id1}\n")}).to_string(),
+            id1.to_string(),
+        ),
+    ] {
+        let client = PaseoCliClient::new(
+            MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(raw_out)]),
+            PaseoConfig::new("/tmp/home"),
+        );
+        let err = client
+            .launch_expediter_thread(&launch_req)
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains(&forbidden_secret),
+            "launch error leaked `{forbidden_secret}`: {err}"
+        );
+    }
+    let ok_client = PaseoCliClient::new(
+        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            json!({"agentId": id1.to_string()}).to_string(),
+        )]),
+        PaseoConfig::new("/tmp/home"),
+    );
+    assert_eq!(
+        ok_client
+            .launch_expediter_thread(&launch_req)
+            .await
+            .unwrap(),
+        id1
+    );
+}

@@ -138,26 +138,7 @@ pub(crate) fn classify_execution_hold(raw: Option<&Value>) -> ExecutionHoldState
     }
 }
 
-/// Deterministic SHA-256 batch key identifying one exact owner `CHANGES_REQUESTED`
-/// review set on one exact PR head commit (keyed by normalized PR URL rather than
-/// target ID so re-enrolling a repository preserves deduplication).
-pub(crate) fn review_batch_key(
-    normalized_pr_url: &str,
-    tracked_head: &str,
-    review_ids: &[u64],
-) -> String {
-    let mut h = Sha256::new();
-    h.update(b"order-up:auto-revise:v1\0");
-    h.update(normalized_pr_url.as_bytes());
-    h.update(b"\0");
-    h.update(tracked_head.to_ascii_lowercase().as_bytes());
-    h.update(b"\0");
-    for id in review_ids {
-        h.update(id.to_string().as_bytes());
-        h.update(b",");
-    }
-    hex::encode(h.finalize())
-}
+pub(crate) use order_up_core::pr_advance::review_batch_key;
 
 fn deterministic_revise_uuid(batch_key: &str) -> Uuid {
     let digest = Sha256::digest(format!("order-up:auto-revise-uuid:{batch_key}").as_bytes());

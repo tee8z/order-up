@@ -1446,6 +1446,163 @@ impl AgentInspection {
     }
 }
 
+fn strict_alias_field<'a>(
+    obj: &'a Map<String, Value>,
+    keys: &[&str],
+    field_name: &str,
+) -> AdapterResult<Option<&'a Value>> {
+    let mut found: Option<&'a Value> = None;
+    for key in keys {
+        if let Some(val) = obj.get(*key) {
+            if found.is_some() {
+                return Err(AdapterError::malformed(format!(
+                    "ambiguous alias keys for `{field_name}` in paseo output"
+                )));
+            }
+            found = Some(val);
+        }
+    }
+    Ok(found)
+}
+
+fn parse_agent_inspection_object(
+    obj: &Map<String, Value>,
+    strict_expediter: bool,
+) -> AdapterResult<AgentInspection> {
+    let str_field = |k: &str| -> AdapterResult<String> {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| AdapterError::malformed(format!("missing inspect field `{k}`")))
+    };
+    if strict_expediter {
+        let _ = strict_alias_field(obj, &["Id", "id"], "id")?;
+        let _ = strict_alias_field(obj, &["Status", "status"], "status")?;
+    }
+    let raw_pending = if strict_expediter {
+        strict_alias_field(
+            obj,
+            &["PendingPermissions", "pendingPermissions"],
+            "PendingPermissions",
+        )?
+    } else {
+        obj.get("PendingPermissions")
+            .or_else(|| obj.get("pendingPermissions"))
+    };
+    let pending_permissions = if strict_expediter {
+        match raw_pending {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .map(|v| v > 0)
+                .ok_or_else(|| AdapterError::malformed("invalid PendingPermissions number"))?,
+            _ => {
+                return Err(AdapterError::malformed(
+                    "missing or invalid PendingPermissions in expediter agent inspect",
+                ));
+            }
+        }
+    } else {
+        match raw_pending {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            Some(Value::Number(n)) => n.as_u64().is_none_or(|v| v > 0),
+            // Null or any unrecognized payload fails closed as pending permissions.
+            Some(_) => true,
+        }
+    };
+    let archived = if strict_expediter {
+        let raw_archived = strict_alias_field(obj, &["Archived", "archived"], "Archived")?;
+        let raw_archived_at = strict_alias_field(obj, &["ArchivedAt", "archivedAt"], "ArchivedAt")?;
+        let arch_bool = raw_archived.and_then(Value::as_bool).ok_or_else(|| {
+            AdapterError::malformed("missing or invalid Archived in expediter agent inspect")
+        })?;
+        if let Some(at) = raw_archived_at {
+            let at_archived = match at {
+                Value::Null => false,
+                Value::String(s) if !s.trim().is_empty() => true,
+                _ => {
+                    return Err(AdapterError::malformed(
+                        "invalid ArchivedAt in expediter agent inspect",
+                    ));
+                }
+            };
+            if at_archived != arch_bool {
+                return Err(AdapterError::malformed(
+                    "contradictory Archived and ArchivedAt in expediter agent inspect",
+                ));
+            }
+        }
+        arch_bool
+    } else {
+        obj.get("Archived")
+            .or_else(|| obj.get("archived"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let last_usage = obj
+        .get("LastUsage")
+        .or_else(|| obj.get("lastUsage"))
+        .or_else(|| obj.get("usage"))
+        .and_then(Value::as_object)
+        .and_then(parse_usage_object);
+    let opt_str = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let raw_labels = if strict_expediter {
+        strict_alias_field(obj, &["Labels", "labels"], "Labels")?
+    } else {
+        obj.get("Labels").or_else(|| obj.get("labels"))
+    };
+    let labels: BTreeMap<String, String> = match raw_labels {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    out.insert(k.clone(), s.to_owned());
+                } else if strict_expediter {
+                    return Err(AdapterError::malformed(
+                        "non-string label value in expediter agent inspect",
+                    ));
+                }
+            }
+            out
+        }
+        Some(_) if strict_expediter => {
+            return Err(AdapterError::malformed(
+                "invalid Labels field in expediter agent inspect",
+            ));
+        }
+        Some(_) => BTreeMap::new(),
+    };
+    Ok(AgentInspection {
+        id: str_field("Id")?,
+        status: str_field("Status")?,
+        provider: str_field("Provider")?,
+        model: str_field("Model")?,
+        cwd: str_field("Cwd")?,
+        archived,
+        pending_permissions,
+        last_usage,
+        created_at: opt_str(&["CreatedAt", "createdAt", "created_at"]),
+        updated_at: opt_str(&["UpdatedAt", "updatedAt", "updated_at"]),
+        workspace_id: opt_str(&["WorkspaceId", "workspaceId", "workspace_id"]),
+        background: obj
+            .get("Background")
+            .or_else(|| obj.get("background"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        labels,
+    })
+}
+
 /// Parse a provider usage map (PascalCase `LastUsage` from `paseo agent inspect`
 /// or snake/camelCase usage objects from `paseo agent logs`).
 pub fn parse_usage_object(map: &Map<String, Value>) -> Option<SessionUsage> {
@@ -2458,6 +2615,18 @@ impl LaunchReviewRequest {
     }
 }
 
+/// Request to launch (or re-create after auto-rotation) the dedicated Paseo
+/// `"Order Up Expediter"` thread (`order-up.role=workstream-expediter`).
+#[derive(Debug, Clone)]
+pub struct LaunchExpediterThreadRequest {
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub cwd: PathBuf,
+    pub title: String,
+    pub prompt: String,
+}
+
 /// Request to run a structured builder-watcher analysis session via `paseo run --output-schema`.
 #[derive(Debug, Clone)]
 pub struct LaunchWatcherRequest {
@@ -2545,6 +2714,13 @@ pub trait Paseo: Send + Sync {
     /// `workspace_id`, `background`, and `labels` from `agent ls` when
     /// `agent inspect` omits them (e.g., Paseo 0.17.4).
     async fn inspect_origin_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        self.inspect_agent(agent_id).await
+    }
+
+    /// Inspect an Expediter thread strictly: fails closed on missing/malformed
+    /// `PendingPermissions` or `Archived` fields and enriches `labels` from
+    /// `agent ls` when `agent inspect` omits them.
+    async fn inspect_expediter_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
         self.inspect_agent(agent_id).await
     }
 
@@ -2649,6 +2825,18 @@ pub trait Paseo: Send + Sync {
         Err(AdapterError::refused(
             None,
             "Sending replies to worker sessions is not supported by this Paseo adapter",
+        ))
+    }
+
+    /// Launch (or re-create after auto-rotation) the dedicated Paseo Workstream
+    /// Expediter thread labeled `order-up.role=workstream-expediter`.
+    async fn launch_expediter_thread(
+        &self,
+        _req: &LaunchExpediterThreadRequest,
+    ) -> AdapterResult<Uuid> {
+        Err(AdapterError::refused(
+            None,
+            "Launching the Workstream Expediter thread is not supported by this Paseo adapter",
         ))
     }
 
@@ -3413,64 +3601,236 @@ impl Paseo for PaseoCliClient {
         let obj = detail
             .as_object()
             .ok_or_else(|| AdapterError::malformed("invalid paseo agent inspect object"))?;
-        let str_field = |k: &str| -> AdapterResult<String> {
-            obj.get(k)
+        parse_agent_inspection_object(obj, false)
+    }
+
+    async fn inspect_expediter_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        let raw = self
+            .invoke_strict(
+                vec!["agent".into(), "inspect".into(), agent_id.to_string()],
+                self.config.timeout,
+            )
+            .await
+            .map_err(|err| match err {
+                AdapterError::Malformed { .. } => AdapterError::malformed(
+                    "invalid or duplicate-key JSON in expediter agent inspect",
+                ),
+                other => other,
+            })?;
+        let detail = match raw {
+            Value::Object(_) => raw,
+            Value::Array(mut arr) if arr.len() == 1 => arr.pop().unwrap(),
+            Value::Array(arr) => {
+                return Err(AdapterError::malformed(format!(
+                    "expected exactly 1 inspect object from paseo, got {}",
+                    arr.len()
+                )));
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "invalid paseo agent inspect payload",
+                ));
+            }
+        };
+        let obj = detail
+            .as_object()
+            .ok_or_else(|| AdapterError::malformed("invalid paseo agent inspect object"))?;
+        let inspect_had_explicit_labels =
+            strict_alias_field(obj, &["Labels", "labels"], "Labels")?.is_some_and(|v| !v.is_null());
+        let mut info = parse_agent_inspection_object(obj, true)?;
+        let target_id = agent_id.to_string();
+        if info.id.trim() != target_id {
+            return Err(AdapterError::malformed("expediter inspect id mismatch"));
+        }
+
+        // Cross-check against `paseo agent ls --global --all --background` with
+        // recursive duplicate-key rejection: Paseo 0.17–0.21 `agent inspect`
+        // omits `Labels`, while `agent ls` exposes authoritative `labels`,
+        // `status`, `waitingOn`, and `archivedAt`.
+        let ls_raw = self
+            .invoke_strict(
+                vec![
+                    "agent".into(),
+                    "ls".into(),
+                    "--global".into(),
+                    "--all".into(),
+                    "--background".into(),
+                ],
+                self.config.timeout,
+            )
+            .await
+            .map_err(|err| match err {
+                AdapterError::Malformed { .. } => {
+                    AdapterError::malformed("invalid or duplicate-key JSON in paseo agent ls")
+                }
+                other => other,
+            })?;
+        let entries = ls_raw.as_array().ok_or_else(|| {
+            AdapterError::malformed("invalid paseo agent ls output during expediter inspect")
+        })?;
+        let mut matched_entry: Option<&Map<String, Value>> = None;
+        for item in entries {
+            let Some(map) = item.as_object() else {
+                continue;
+            };
+            let id_match = match (map.get("id"), map.get("Id")) {
+                (Some(a), Some(b)) => {
+                    a.as_str() == Some(target_id.as_str()) || b.as_str() == Some(target_id.as_str())
+                }
+                (Some(a), None) => a.as_str() == Some(target_id.as_str()),
+                (None, Some(b)) => b.as_str() == Some(target_id.as_str()),
+                (None, None) => false,
+            };
+            if id_match {
+                let _ = strict_alias_field(map, &["id", "Id"], "id")?;
+                if matched_entry.is_some() {
+                    return Err(AdapterError::malformed(format!(
+                        "duplicate `{target_id}` entries in paseo agent ls"
+                    )));
+                }
+                matched_entry = Some(map);
+            }
+        }
+        let entry = matched_entry.ok_or_else(|| {
+            AdapterError::malformed(format!(
+                "expediter agent `{target_id}` missing from paseo agent ls"
+            ))
+        })?;
+
+        // Require explicit matching `status` on `agent ls`.
+        let ls_status = strict_alias_field(entry, &["status", "Status"], "status")?
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AdapterError::malformed("missing or invalid status in paseo agent ls output")
+            })?;
+        if !ls_status.eq_ignore_ascii_case(info.status.trim()) {
+            return Err(AdapterError::malformed(
+                "conflicting status between inspect and agent ls",
+            ));
+        }
+
+        // Require explicit archive evidence (`archived` and/or `archivedAt`) and
+        // reject any contradiction between them or with `inspect`.
+        let ls_arch_flag = match strict_alias_field(entry, &["archived", "Archived"], "archived")? {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(AdapterError::malformed(
+                    "invalid archived flag in paseo agent ls output",
+                ));
+            }
+        };
+        let ls_arch_at =
+            match strict_alias_field(entry, &["archivedAt", "ArchivedAt"], "archivedAt")? {
+                None => None,
+                Some(Value::Null) => Some(false),
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(true),
+                Some(_) => {
+                    return Err(AdapterError::malformed(
+                        "invalid archivedAt value in paseo agent ls output",
+                    ));
+                }
+            };
+        let ls_archived = match (ls_arch_flag, ls_arch_at) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(AdapterError::malformed(
+                    "contradictory archived and archivedAt flags in paseo agent ls output",
+                ));
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                return Err(AdapterError::malformed(
+                    "missing archived/archivedAt evidence in paseo agent ls output",
+                ));
+            }
+        };
+        if ls_archived != info.archived {
+            return Err(AdapterError::malformed(format!(
+                "conflicting archived state between inspect ({}) and agent ls ({ls_archived})",
+                info.archived
+            )));
+        }
+
+        // Require explicit `waitingOn` on active/idle rows; preserve compatibility
+        // for archived or `closed` rows where Paseo omits `waitingOn`.
+        let is_gone_row = info.archived || info.status.trim().eq_ignore_ascii_case("closed");
+        match strict_alias_field(entry, &["waitingOn", "WaitingOn"], "waitingOn")? {
+            None if is_gone_row => {}
+            None => {
+                return Err(AdapterError::malformed(
+                    "missing waitingOn in paseo agent ls output for live agent",
+                ));
+            }
+            Some(raw_waiting) => {
+                let waiting = match raw_waiting {
+                    Value::Number(n) => {
+                        n.as_u64().ok_or_else(|| {
+                            AdapterError::malformed(
+                                "invalid waitingOn number in paseo agent ls output",
+                            )
+                        })? > 0
+                    }
+                    Value::Array(arr) => !arr.is_empty(),
+                    Value::Bool(b) => *b,
+                    _ => {
+                        return Err(AdapterError::malformed(
+                            "invalid waitingOn value in paseo agent ls output",
+                        ));
+                    }
+                };
+                if waiting && info.status.trim().eq_ignore_ascii_case("idle") {
+                    info.status = "waiting_on".to_owned();
+                }
+            }
+        }
+
+        if info.workspace_id.is_none() {
+            if let Some(ws) = entry
+                .get("workspaceId")
+                .or_else(|| entry.get("WorkspaceId"))
+                .or_else(|| entry.get("workspace_id"))
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| AdapterError::malformed(format!("missing inspect field `{k}`")))
-        };
-        let pending_permissions = match obj.get("PendingPermissions") {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Array(arr)) => !arr.is_empty(),
-            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
-            _ => false,
-        };
-        let last_usage = obj
-            .get("LastUsage")
-            .or_else(|| obj.get("lastUsage"))
-            .or_else(|| obj.get("usage"))
-            .and_then(Value::as_object)
-            .and_then(parse_usage_object);
-        let opt_str = |keys: &[&str]| -> Option<String> {
-            keys.iter()
-                .find_map(|k| obj.get(*k).and_then(Value::as_str))
-                .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        };
-        let labels: BTreeMap<String, String> = obj
-            .get("Labels")
-            .or_else(|| obj.get("labels"))
-            .and_then(Value::as_object)
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(AgentInspection {
-            id: str_field("Id")?,
-            status: str_field("Status")?,
-            provider: str_field("Provider")?,
-            model: str_field("Model")?,
-            cwd: str_field("Cwd")?,
-            archived: obj
-                .get("Archived")
-                .or_else(|| obj.get("archived"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            pending_permissions,
-            last_usage,
-            created_at: opt_str(&["CreatedAt", "createdAt", "created_at"]),
-            updated_at: opt_str(&["UpdatedAt", "updatedAt", "updated_at"]),
-            workspace_id: opt_str(&["WorkspaceId", "workspaceId", "workspace_id"]),
-            background: obj
-                .get("Background")
-                .or_else(|| obj.get("background"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            labels,
-        })
+            {
+                info.workspace_id = Some(ws.to_owned());
+            }
+        }
+        if let Some(bg) = entry
+            .get("background")
+            .or_else(|| entry.get("Background"))
+            .and_then(Value::as_bool)
+        {
+            info.background = bg;
+        }
+
+        // Require explicit `labels` object on `agent ls` (reject absent/null/non-object)
+        // and reject any conflict with labels returned by `inspect`.
+        let raw_ls_labels = strict_alias_field(entry, &["labels", "Labels"], "labels")?
+            .ok_or_else(|| AdapterError::malformed("missing labels in paseo agent ls output"))?;
+        let ls_map = raw_ls_labels.as_object().ok_or_else(|| {
+            AdapterError::malformed("invalid labels object in paseo agent ls output")
+        })?;
+        let mut parsed = BTreeMap::new();
+        for (k, v) in ls_map {
+            let s = v.as_str().ok_or_else(|| {
+                AdapterError::malformed("non-string label value in paseo agent ls output")
+            })?;
+            parsed.insert(k.clone(), s.to_owned());
+        }
+        if inspect_had_explicit_labels {
+            if info.labels != parsed {
+                return Err(AdapterError::malformed(
+                    "conflicting labels between inspect and agent ls",
+                ));
+            }
+        } else {
+            info.labels = parsed;
+        }
+
+        Ok(info)
     }
 
     async fn inspect_origin_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
@@ -4466,6 +4826,74 @@ impl Paseo for PaseoCliClient {
             )
             .await?;
         Ok(())
+    }
+
+    async fn launch_expediter_thread(
+        &self,
+        req: &LaunchExpediterThreadRequest,
+    ) -> AdapterResult<Uuid> {
+        let effective_cwd = if self.config.remote_mode {
+            self.config
+                .remote_cwd
+                .as_deref()
+                .unwrap_or(req.cwd.as_path())
+        } else {
+            req.cwd.as_path()
+        };
+        let mode = self.cook_mode(
+            &req.provider,
+            &req.mode,
+            effective_cwd,
+            order_up_core::expediter::EXPEDITER_PASEO_ROLE,
+        );
+        let mut args = self.run_args(req.prompt.clone(), &req.provider, &req.model, mode);
+        args.extend([
+            "--cwd".into(),
+            effective_cwd.to_string_lossy().into_owned(),
+            "--title".into(),
+            req.title.clone(),
+            "--label".into(),
+            format!(
+                "{LABEL_ROLE}={}",
+                order_up_core::expediter::EXPEDITER_PASEO_ROLE
+            ),
+            "--no-wait".into(),
+        ]);
+        let raw = self
+            .invoke_strict(args, self.config.timeout)
+            .await
+            .map_err(|err| match err {
+                AdapterError::Malformed { .. } => AdapterError::malformed(
+                    "invalid or duplicate-key JSON in expediter launch response",
+                ),
+                other => other,
+            })?;
+        let response = match raw {
+            Value::Object(_) => raw,
+            Value::Array(mut arr) if arr.len() == 1 => arr.pop().unwrap(),
+            Value::Array(_) => {
+                return Err(AdapterError::malformed(
+                    "expected exactly 1 launch response object from paseo",
+                ));
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "invalid paseo expediter launch response payload",
+                ));
+            }
+        };
+        let obj = response
+            .as_object()
+            .ok_or_else(|| AdapterError::malformed("invalid paseo expediter launch object"))?;
+        let id_str = strict_alias_field(obj, &["agentId", "AgentId"], "agentId")?
+            .and_then(Value::as_str)
+            .filter(|s| *s == s.trim() && !s.is_empty())
+            .ok_or_else(|| {
+                AdapterError::malformed("paseo expediter launch response missing valid agentId")
+            })?;
+        Uuid::parse_str(id_str).map_err(|_| {
+            AdapterError::malformed("invalid agentId UUID in expediter launch response")
+        })
     }
 
     async fn ensure_run_background_workspace(

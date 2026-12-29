@@ -1132,6 +1132,26 @@ impl OrderUpReadDb {
         Ok(StoredBoard::from_setting(saved?))
     }
 
+    /// Collects read-only SQLite inputs for one Workstream Expediter sweep.
+    pub async fn collect_expediter_inputs(
+        &self,
+        registry: &order_up_core::config::ProjectRegistry,
+    ) -> Result<crate::expediter::ExpediterSweepInputs> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::expediter::collect_expediter_inputs(snap.conn(), registry).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads `settings["workstream_expediter"]` strictly (rejecting duplicate keys)
+    /// for `/api/v1/status` and Health diagnostics.
+    pub async fn expediter_status_json(&self) -> Result<Option<serde_json::Value>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::expediter::read_expediter_status_json(snap.conn()).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads self-contained Fleet instance metadata from `settings['fleet_meta']`,
     /// falling back to `settings['target_repositories']` when only the target map exists.
     pub async fn fleet_meta(&self) -> Result<Option<FleetInstanceMeta>> {

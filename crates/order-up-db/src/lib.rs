@@ -26,6 +26,7 @@ pub mod db;
 pub mod durable_splits;
 pub mod evals;
 pub mod exit_interviews;
+mod expediter;
 pub mod forecasts;
 mod git_queue;
 pub mod harness;
@@ -81,6 +82,10 @@ pub use durable_splits::{
     ORDER_SPLITS_QUEUE,
 };
 pub use evals::{persist_eval_run_to_sqlite_path, DbModelPerformance};
+pub use expediter::{
+    ExpediterSweepInputs, ExpediterSweepOutcome, ExpediterSweepRecorded, RecordExpediterSweepInput,
+    RecordExpediterSweepRequest, RecordExpediterThreadInput, RecordExpediterThreadRequest,
+};
 pub use forecasts::ForecastReadDb;
 pub use harness::{
     AttemptEventRow, LoopGuardMetricsSummary, QueueAutoRecoveryRequest, RecordAttemptEventRequest,

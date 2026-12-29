@@ -20,6 +20,7 @@ pub mod controller;
 mod cook;
 pub mod delivery_forecasts;
 mod exit_interviews;
+mod expediter;
 pub mod fanout;
 mod fleet_learning;
 pub mod friction_triage;

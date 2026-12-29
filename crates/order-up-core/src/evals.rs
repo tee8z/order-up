@@ -547,6 +547,9 @@ pub struct ScheduleSnapshotResponse {
     pub schedule: Value,
     pub builder_watcher: Value,
     pub skill_consolidate: SkillConsolidateSummary,
+    /// Optional durable Workstream Expediter shadow state (`settings["workstream_expediter"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expediter: Option<Value>,
 }
 
 fn default_true() -> bool {

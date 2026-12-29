@@ -618,6 +618,12 @@ struct MockPaseo {
     find_coder_overrides:
         Mutex<BTreeMap<Uuid, std::result::Result<Option<ObservedSession>, String>>>,
     find_coder_hook: Mutex<Option<FindCoderHook>>,
+    expediter_launches: Mutex<Vec<(Uuid, String, String)>>,
+    inspect_status_overrides: Mutex<BTreeMap<Uuid, String>>,
+    inspect_labels_overrides: Mutex<BTreeMap<Uuid, BTreeMap<String, String>>>,
+    inspect_error_overrides: Mutex<BTreeMap<Uuid, Option<u16>>>,
+    on_expediter_launch_mutate_labels: Mutex<Option<(Uuid, BTreeMap<String, String>)>>,
+    on_expediter_launch_inject_error: Mutex<Option<(Uuid, Option<u16>)>>,
 }
 
 /// Runs inside `find_coder` before evaluating overrides; used to test write-time
@@ -728,6 +734,12 @@ git diff --cached --binary HEAD
             observe_review_calls: AtomicUsize::new(0),
             find_coder_overrides: Mutex::new(BTreeMap::new()),
             find_coder_hook: Mutex::new(None),
+            expediter_launches: Mutex::new(Vec::new()),
+            inspect_status_overrides: Mutex::new(BTreeMap::new()),
+            inspect_labels_overrides: Mutex::new(BTreeMap::new()),
+            inspect_error_overrides: Mutex::new(BTreeMap::new()),
+            on_expediter_launch_mutate_labels: Mutex::new(None),
+            on_expediter_launch_inject_error: Mutex::new(None),
         }
     }
 
@@ -799,10 +811,40 @@ impl Paseo for MockPaseo {
     }
 
     async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        if let Some(code) = self
+            .inspect_error_overrides
+            .lock()
+            .unwrap()
+            .get(&agent_id)
+            .copied()
+        {
+            return match code {
+                Some(404) => Err(AdapterError::refused(Some(404), "agent not found")),
+                other => Err(AdapterError::Unavailable {
+                    status: other,
+                    retry_after: None,
+                    message: "transient paseo inspect error".to_owned(),
+                }),
+            };
+        }
         let last_usage = self.inspect_usage.lock().unwrap().clone();
+        let status = self
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_else(|| "idle".to_owned());
+        let labels = self
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_default();
         Ok(AgentInspection {
             id: agent_id.to_string(),
-            status: "idle".to_owned(),
+            status,
             provider: "codex".to_owned(),
             model: "gpt-5.4".to_owned(),
             cwd: String::new(),
@@ -813,7 +855,7 @@ impl Paseo for MockPaseo {
             updated_at: Some("2026-12-12T20:01:30Z".to_owned()),
             workspace_id: None,
             background: false,
-            labels: std::collections::BTreeMap::new(),
+            labels,
         })
     }
 
@@ -940,6 +982,46 @@ impl Paseo for MockPaseo {
         }
         self.replies.lock().unwrap().push((id, prompt.to_owned()));
         Ok(())
+    }
+
+    async fn launch_expediter_thread(
+        &self,
+        req: &order_up_adapters::paseo::LaunchExpediterThreadRequest,
+    ) -> AdapterResult<Uuid> {
+        let id = Uuid::new_v4();
+        let mut labels = BTreeMap::new();
+        labels.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+        );
+        self.inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(id, labels);
+        if let Some((target_id, mutated)) = self
+            .on_expediter_launch_mutate_labels
+            .lock()
+            .unwrap()
+            .take()
+        {
+            self.inspect_labels_overrides
+                .lock()
+                .unwrap()
+                .insert(target_id, mutated);
+        }
+        if let Some((target_id, err_code)) =
+            self.on_expediter_launch_inject_error.lock().unwrap().take()
+        {
+            self.inspect_error_overrides
+                .lock()
+                .unwrap()
+                .insert(target_id, err_code);
+        }
+        self.expediter_launches
+            .lock()
+            .unwrap()
+            .push((id, req.title.clone(), req.prompt.clone()));
+        Ok(id)
     }
 
     async fn request_coder_result(&self, id: Uuid) -> AdapterResult<bool> {
@@ -2676,6 +2758,7 @@ apps = ["demo"]
         remote_paseo_workspace: None,
         cluster: None,
         builder_watcher: None,
+        expediter: None,
         plugin_dir: None,
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -7057,6 +7140,7 @@ deployment = "Manual."
         remote_paseo_workspace: None,
         cluster: None,
         builder_watcher: None,
+        expediter: None,
         plugin_dir: None,
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -7359,6 +7443,7 @@ deployment = "Manual."
         remote_paseo_workspace: None,
         cluster: None,
         builder_watcher: None,
+        expediter: None,
         plugin_dir: None,
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -7868,6 +7953,7 @@ deployment = "Manual."
         remote_paseo_workspace: None,
         cluster: None,
         builder_watcher: None,
+        expediter: None,
         plugin_dir: Some(state_dir.join("no-paseo-plugin")),
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -8162,6 +8248,7 @@ deployment = "Manual."
         remote_paseo_workspace: None,
         cluster: None,
         builder_watcher: None,
+        expediter: None,
         plugin_dir: Some(state_dir.join("no-paseo-plugin")),
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -26342,6 +26429,1557 @@ async fn pr_advance_stale_parent_preserves_settled_stage_and_ledger() {
             .unwrap()
             .is_none(),
         "stale admission must not write the ledger"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_shadow_sweep_classifies_drive_states_and_launches_paseo_thread() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+    let old_stamp = order_up_core::format_utc_seconds(past);
+    h.db.mutations().clock().pin(Some(past));
+
+    // Seed a run in `needs_you` backdated by 20m so the shadow expediter proposes an Action Brief.
+    let needs_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(needs_id.clone()),
+            issue_id: -91001,
+            identifier: "DEMO-91".to_owned(),
+            title: "Stuck needing owner".to_owned(),
+            instructions: "Waiting on owner decision.".to_owned(),
+            fingerprint: "fp-exp-91".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "needs_you".to_owned(),
+            initial_summary: "Blocked on decision.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    // Seed an open PR with failing CI backdated by 20m.
+    let (_main, pr_head) = seed_order_up_pr(&h, 92, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/92";
+    let pr_run_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(pr_run_id.clone()),
+            issue_id: -91002,
+            identifier: "DEMO-92".to_owned(),
+            title: "Open PR with failing CI".to_owned(),
+            instructions: "PR work.".to_owned(),
+            fingerprint: "fp-exp-92".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #92 open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: pr_run_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: pr_run_id.clone(),
+        attempt: 1,
+        head: pr_head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: old_stamp.clone(),
+        checks_json: json!({
+            "101": { "name": "cargo-test", "completed": old_stamp, "url": "https://example.invalid/101" }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+
+    // Return the DB clock to live now so both runs are 20m old when the controller ticks.
+    h.db.mutations().clock().pin(None);
+
+    let tick1 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick1.expediter_proposals_recorded, 2);
+
+    let raw =
+        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .expect("expediter state persisted");
+    let state = order_up_core::expediter::ExpediterState::try_parse(Some(&raw), None).unwrap();
+    assert_eq!(state.drive_counts.needs_owner, 1);
+    assert_eq!(state.drive_counts.waiting_external, 1);
+    assert_eq!(state.recent_proposals.len(), 2);
+    assert!(
+        state.thread.is_some(),
+        "dedicated Paseo Expediter thread should be created on first proposals"
+    );
+    let launches = h.paseo.expediter_launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].1, "Order Up Expediter");
+    assert!(launches[0].2.contains("keeps active work moving"));
+    assert!(launches[0].2.contains("DEMO-91"));
+    assert!(launches[0].2.contains("DEMO-92"));
+
+    // Immediate second tick must suppress duplicate proposals via cooldown and make zero Paseo calls.
+    let tick2 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick2.expediter_proposals_recorded, 0);
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+
+    // Advancing the PR head invalidates the old head's CI observation so no new CI failure
+    // proposal fires for the new head.
+    let new_head = "f".repeat(40);
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: pr_run_id.clone(),
+        published_head: Some(new_head),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let tick3 = h.controller.run_tick(cancel, true).await.unwrap();
+    assert_eq!(tick3.expediter_proposals_recorded, 0);
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_thread_auto_rotates_on_turn_limit_and_defers_while_busy() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let old_agent = uuid::Uuid::new_v4();
+    let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    let seeded = order_up_core::expediter::ExpediterState {
+        config: order_up_core::expediter::ExpediterConfig::default(),
+        last_sweep_at: Some(now_unix - 600),
+        last_summary: Some("0 driving".to_owned()),
+        drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+        tracked_runs: Vec::new(),
+        recent_proposals: Vec::new(),
+        cooldowns: BTreeMap::new(),
+        thread: Some(order_up_core::expediter::ExpediterThreadState {
+            agent_id: old_agent.to_string(),
+            created_at: now_unix - 3_600,
+            turn_count: 40, // at default thread_max_turns
+            last_posted_at: now_unix - 600,
+            rotations: 0,
+            last_rotated_at: None,
+        }),
+    };
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&seeded).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // 1. A foreign/unlabeled agent pointer must NEVER be messaged or archived.
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert!(
+        h.paseo.expediter_launches.lock().unwrap().is_empty(),
+        "must not rotate or replace an unowned/unlabeled agent"
+    );
+    assert!(
+        h.paseo.archived_agents.lock().unwrap().is_empty(),
+        "must NEVER archive an unowned/unlabeled agent"
+    );
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+
+    // 2. Canonical and legacy worker/session labels coexisting with `order-up.role=workstream-expediter`
+    // must NEVER be messaged or archived.
+    for worker_label in [
+        order_up_adapters::paseo::LABEL_RUN,
+        "kitchen.run",
+        order_up_adapters::paseo::LABEL_WATCHER_RUN,
+        order_up_adapters::paseo::LABEL_SESSION,
+        "kitchen.session",
+    ] {
+        let mut worker_labels = BTreeMap::new();
+        worker_labels.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+        );
+        worker_labels.insert(worker_label.to_owned(), "some-worker-id".to_owned());
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(old_agent, worker_labels);
+        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert!(
+            h.paseo.expediter_launches.lock().unwrap().is_empty(),
+            "must reject mixed label `{worker_label}`"
+        );
+        assert!(
+            h.paseo.archived_agents.lock().unwrap().is_empty(),
+            "must NEVER archive mixed label `{worker_label}`"
+        );
+        assert!(h.paseo.replies.lock().unwrap().is_empty());
+    }
+
+    // 3. Assign the genuine dedicated Expediter label (no worker labels).
+    let mut exp_labels = BTreeMap::new();
+    exp_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+    );
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(old_agent, exp_labels);
+
+    // 4. Unknown status (`waiting_permission`), active (`running`), and transient inspect
+    // errors must all defer rotation fail-closed.
+    for status in ["running", "waiting_permission"] {
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(old_agent, status.to_owned());
+        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+        assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+    }
+    h.paseo
+        .inspect_error_overrides
+        .lock()
+        .unwrap()
+        .insert(old_agent, Some(503));
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+    h.paseo
+        .inspect_error_overrides
+        .lock()
+        .unwrap()
+        .remove(&old_agent);
+
+    // 5. If the old agent gains a worker label (`order-up.run`) while the replacement
+    // is launching, the pre-archive recheck must refuse to archive it.
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(old_agent, "idle".to_owned());
+    let mut late_worker_labels = BTreeMap::new();
+    late_worker_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+    );
+    late_worker_labels.insert(
+        order_up_adapters::paseo::LABEL_RUN.to_owned(),
+        "late-worker-run".to_owned(),
+    );
+    *h.paseo.on_expediter_launch_mutate_labels.lock().unwrap() =
+        Some((old_agent, late_worker_labels));
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert!(
+        h.paseo.archived_agents.lock().unwrap().is_empty(),
+        "pre-archive recheck must reject mixed `order-up.run` label gained during launch"
+    );
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+
+    // 5b. If the pre-archive recheck itself fails (e.g., malformed/missing `agent ls`
+    // evidence on the second snapshot), it must also refuse to archive `old_agent`.
+    let mut clean_labels = BTreeMap::new();
+    clean_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+    );
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(old_agent, clean_labels.clone());
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&seeded).unwrap(),
+    )
+    .await
+    .unwrap();
+    h.paseo.expediter_launches.lock().unwrap().clear();
+    *h.paseo.on_expediter_launch_inject_error.lock().unwrap() = Some((old_agent, Some(502)));
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert!(
+        h.paseo.archived_agents.lock().unwrap().is_empty(),
+        "pre-archive recheck error must refuse to archive `old_agent`"
+    );
+    h.paseo
+        .inspect_error_overrides
+        .lock()
+        .unwrap()
+        .remove(&old_agent);
+
+    // 6. Re-seed `old_agent` with the clean Expediter role and no concurrent mutation:
+    // rotation archives the old thread and launches a fresh SQLite-seeded thread.
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(old_agent, clean_labels);
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&seeded).unwrap(),
+    )
+    .await
+    .unwrap();
+    h.paseo.expediter_launches.lock().unwrap().clear();
+
+    let _ = h.controller.run_tick(cancel, true).await.unwrap();
+
+    let archived = h.paseo.archived_agents.lock().unwrap().clone();
+    assert_eq!(archived, vec![old_agent]);
+    let launches = h.paseo.expediter_launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].1, "Order Up Expediter");
+    assert!(launches[0]
+        .2
+        .contains("automatically rotated (turn limit reached)"));
+
+    let raw =
+        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let updated = order_up_core::expediter::ExpediterState::try_parse(Some(&raw), None).unwrap();
+    let th = updated.thread.expect("rotated thread recorded");
+    assert_eq!(th.agent_id, launches[0].0.to_string());
+    assert_eq!(th.turn_count, 1);
+    assert_eq!(th.rotations, 1);
+    assert!(th.last_rotated_at.is_some());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+
+    // 1. Corrupt ledger must fail closed without being overwritten, and both
+    // `expediter_status_json` and `schedule_snapshot_fast` must return a fixed
+    // sanitized diagnostic without leaking malformed keys or values.
+    let corrupt = json!({ "ghp_sensitive_key_123": "ghp_secret_val_456" });
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        corrupt.clone(),
+    )
+    .await
+    .unwrap();
+    let tick = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick.expediter_proposals_recorded, 0);
+    assert_eq!(
+        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap(),
+        Some(corrupt)
+    );
+    let status_val =
+        h.db.read_handle()
+            .expediter_status_json()
+            .await
+            .unwrap()
+            .expect("corrupt marker returned by status");
+    assert_eq!(status_val["corrupt"], json!(true));
+    assert_eq!(
+        status_val["error"],
+        json!(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE)
+    );
+    let status_serialized = status_val.to_string();
+    assert!(!status_serialized.contains("ghp_sensitive_key_123"));
+    assert!(!status_serialized.contains("ghp_secret_val_456"));
+
+    let sched =
+        h.db.read_handle()
+            .schedule_snapshot_fast(time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+    let sched_exp = sched
+        .expediter
+        .expect("corrupt marker returned by schedule snapshot");
+    assert_eq!(sched_exp["corrupt"], json!(true));
+    assert_eq!(
+        sched_exp["error"],
+        json!(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE)
+    );
+    let sched_serialized = sched_exp.to_string();
+    assert!(!sched_serialized.contains("ghp_sensitive_key_123"));
+    assert!(!sched_serialized.contains("ghp_secret_val_456"));
+
+    // 2. Active execution_hold suppresses BOTH eligible proposals AND due thread rotation.
+    let old_agent = uuid::Uuid::new_v4();
+    let mut exp_labels = BTreeMap::new();
+    exp_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+    );
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(old_agent, exp_labels);
+    let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+    let due_state = order_up_core::expediter::ExpediterState {
+        config: order_up_core::expediter::ExpediterConfig::default(),
+        last_sweep_at: Some(now_unix - 600),
+        last_summary: Some("0 driving".to_owned()),
+        drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+        tracked_runs: Vec::new(),
+        recent_proposals: Vec::new(),
+        cooldowns: BTreeMap::new(),
+        thread: Some(order_up_core::expediter::ExpediterThreadState {
+            agent_id: old_agent.to_string(),
+            created_at: now_unix - 3_600,
+            turn_count: 40,
+            last_posted_at: now_unix - 600,
+            rotations: 0,
+            last_rotated_at: None,
+        }),
+    };
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&due_state).unwrap(),
+    )
+    .await
+    .unwrap();
+    h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": true }))
+        .await
+        .unwrap();
+    let tick_held = h.controller.run_tick(cancel, true).await.unwrap();
+    assert_eq!(tick_held.expediter_proposals_recorded, 0);
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+
+    // 3. Sweep token validation rejects mismatched `proposed_at` and proposals under Off mode.
+    let bad_prop = order_up_core::expediter::ExpediterProposal {
+        fingerprint: "fp-bad".to_owned(),
+        run_id: "r1".to_owned(),
+        identifier: "DEMO-1".to_owned(),
+        target_id: "demo".to_owned(),
+        pr_url: None,
+        drive_state: order_up_core::expediter::ThreadDriveState::NeedsOwner,
+        action: order_up_core::expediter::ExpediterActionKind::EmitActionBrief,
+        reason: "test".to_owned(),
+        proposed_at: 0,
+    };
+    assert!(order_up_db::RecordExpediterSweepRequest::try_new(
+        order_up_db::RecordExpediterSweepInput {
+            config: order_up_core::expediter::ExpediterConfig::default(),
+            plan: order_up_core::expediter::ExpediterSweepPlan {
+                drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+                tracked_runs: Vec::new(),
+                proposals: vec![bad_prop.clone()],
+            },
+            terminal_runs_count: 0,
+            now_unix: 1000,
+        }
+    )
+    .is_err());
+    let off_cfg = order_up_core::expediter::ExpediterConfig {
+        mode: order_up_core::expediter::ExpediterMode::Off,
+        ..Default::default()
+    };
+    let mut ok_prop = bad_prop;
+    ok_prop.proposed_at = 1000;
+    assert!(order_up_db::RecordExpediterSweepRequest::try_new(
+        order_up_db::RecordExpediterSweepInput {
+            config: off_cfg,
+            plan: order_up_core::expediter::ExpediterSweepPlan {
+                drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+                tracked_runs: Vec::new(),
+                proposals: vec![ok_prop],
+            },
+            terminal_runs_count: 0,
+            now_unix: 1000,
+        }
+    )
+    .is_err());
+
+    // 4. Direct writer submission and restored ledger parsing both scrub credential-bearing
+    // proposal/run reasons before persistence and API/Health exposure.
+    h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": false }))
+        .await
+        .unwrap();
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(order_up_core::expediter::ExpediterState::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let direct_secret_prop = order_up_core::expediter::ExpediterProposal {
+        fingerprint: "fp-direct-secret".to_owned(),
+        run_id: "r-sec".to_owned(),
+        identifier: "DEMO-SEC".to_owned(),
+        target_id: "demo".to_owned(),
+        pr_url: Some(
+            "https://alice:direct_url,pw;101&part@github.com/example/demo/pull/91".to_owned(),
+        ),
+        drive_state: order_up_core::expediter::ThreadDriveState::WaitingExternal,
+        action: order_up_core::expediter::ExpediterActionKind::EnqueueReviseForCi,
+        reason: "Failing check API_KEY=direct_writer_secret_99 token=ghp_direct987654".to_owned(),
+        proposed_at: now_unix,
+    };
+    let direct_req =
+        order_up_db::RecordExpediterSweepRequest::try_new(order_up_db::RecordExpediterSweepInput {
+            config: order_up_core::expediter::ExpediterConfig::default(),
+            plan: order_up_core::expediter::ExpediterSweepPlan {
+                drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+                tracked_runs: vec![order_up_core::expediter::TrackedRunDrive {
+                    run_id: "r-sec".to_owned(),
+                    identifier: "DEMO-SEC".to_owned(),
+                    target_id: "demo".to_owned(),
+                    stage: "pr_open".to_owned(),
+                    drive_state: order_up_core::expediter::ThreadDriveState::WaitingExternal,
+                    reason: "Check secret=direct_writer_secret_99 failed".to_owned(),
+                    pr_url: Some(
+                        "https://alice:direct_run_pw_102@github.com/example/demo/pull/91"
+                            .to_owned(),
+                    ),
+                    updated_at: now_unix,
+                }],
+                proposals: vec![direct_secret_prop],
+            },
+            terminal_runs_count: 0,
+            now_unix,
+        })
+        .unwrap();
+    let outcome = h.db.record_expediter_sweep(direct_req).await.unwrap();
+    let rec = match outcome {
+        order_up_db::ExpediterSweepOutcome::Recorded(r) => r,
+        other => panic!("expected Recorded outcome, got {other:?}"),
+    };
+    let rec_json = serde_json::to_string(&rec.state).unwrap();
+    assert!(!rec_json.contains("direct_writer_secret_99"));
+    assert!(!rec_json.contains("ghp_direct987654"));
+    assert!(!rec_json.contains("direct_url,pw;101&part"));
+    assert!(!rec_json.contains("direct_run_pw_102"));
+    assert!(!rec_json.contains("alice:"));
+    assert_eq!(
+        rec.new_proposals[0].pr_url.as_deref(),
+        Some("https://github.com/example/demo/pull/91")
+    );
+    assert_eq!(
+        rec.state.tracked_runs[0].pr_url.as_deref(),
+        Some("https://github.com/example/demo/pull/91")
+    );
+    assert!(!rec.new_proposals[0]
+        .reason
+        .contains("direct_writer_secret_99"));
+    assert!(!rec.new_proposals[0].reason.contains("ghp_direct987654"));
+
+    // Legacy unsanitized stored ledger must also be scrubbed on read across status
+    // and schedule snapshot for ALL external display fields (reason, identifier,
+    // target_id, pr_url including URL userinfo) on both recent_proposals and tracked_runs.
+    let mut legacy_state = rec.state;
+    legacy_state.recent_proposals[0].identifier = "DEMO-ghp_legacy_prop_id_11".to_owned();
+    legacy_state.recent_proposals[0].target_id = "target-token=legacy_prop_tgt_22".to_owned();
+    legacy_state.recent_proposals[0].pr_url = Some(
+        "https://bob:legacy_prop_pw_202@github.com/example/demo/pull/1?token=legacy_prop_url_33&next=//dave:embed_prop_pw_404@other.invalid/"
+            .to_owned(),
+    );
+    legacy_state.recent_proposals[0].reason =
+        "Legacy check API_KEY=legacy_secret_val_77 token=ghp_legacy654321".to_owned();
+    legacy_state.tracked_runs[0].identifier = "DEMO-ghp_legacy_run_id_44".to_owned();
+    legacy_state.tracked_runs[0].target_id = "target-secret=legacy_run_tgt_55".to_owned();
+    legacy_state.tracked_runs[0].stage = "stage-ghp_legacy_stage_99".to_owned();
+    legacy_state.tracked_runs[0].pr_url = Some(
+        "https://carol:legacy_run_pw_303@github.com/example/demo/pull/2?api_key=legacy_run_url_66&next=//eve:embed_run_pw_505@other.invalid/"
+            .to_owned(),
+    );
+    legacy_state.tracked_runs[0].reason =
+        "Legacy tracked secret=legacy_tracked_secret_88 token=ghp_tracked111222".to_owned();
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&legacy_state).unwrap(),
+    )
+    .await
+    .unwrap();
+    let legacy_secrets = [
+        "ghp_legacy_prop_id_11",
+        "legacy_prop_tgt_22",
+        "legacy_prop_pw_202",
+        "bob:",
+        "embed_prop_pw_404",
+        "dave:",
+        "legacy_prop_url_33",
+        "legacy_secret_val_77",
+        "ghp_legacy654321",
+        "ghp_legacy_run_id_44",
+        "legacy_run_tgt_55",
+        "ghp_legacy_stage_99",
+        "legacy_run_pw_303",
+        "carol:",
+        "embed_run_pw_505",
+        "eve:",
+        "legacy_run_url_66",
+        "legacy_tracked_secret_88",
+        "ghp_tracked111222",
+    ];
+    let status_scrubbed =
+        h.db.read_handle()
+            .expediter_status_json()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_string();
+    for secret in legacy_secrets {
+        assert!(!status_scrubbed.contains(secret), "status leaked {secret}");
+    }
+    let sched_scrubbed =
+        h.db.read_handle()
+            .schedule_snapshot_fast(time::OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+            .expediter
+            .unwrap()
+            .to_string();
+    for secret in legacy_secrets {
+        assert!(
+            !sched_scrubbed.contains(secret),
+            "schedule_snapshot_fast leaked {secret}"
+        );
+    }
+
+    // 5. Credential-bearing identity/dedup keys (cooldowns key, fingerprint, run_id),
+    // including Order Up's own `oue_<64 hex>` ingest token format plus `nsec1` and
+    // `xoxr-`, must be rejected fail-closed at BOTH writer admission and ledger read
+    // boundaries.
+    let oue_token = format!("oue_{}", "a".repeat(64));
+    let nsec_token = format!("nsec1{}", "q".repeat(58));
+    let xoxr_token = "xoxr-1234567890-abcdef123456";
+    for bad_token in [
+        "ghp_bad_fp_secret_111",
+        oue_token.as_str(),
+        nsec_token.as_str(),
+        xoxr_token,
+    ] {
+        let mut bad_id_prop = order_up_core::expediter::ExpediterProposal {
+            fingerprint: bad_token.to_owned(),
+            run_id: "r-ok".to_owned(),
+            identifier: "DEMO-1".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: None,
+            drive_state: order_up_core::expediter::ThreadDriveState::NeedsOwner,
+            action: order_up_core::expediter::ExpediterActionKind::EmitActionBrief,
+            reason: "needs owner".to_owned(),
+            proposed_at: now_unix,
+        };
+        assert!(order_up_db::RecordExpediterSweepRequest::try_new(
+            order_up_db::RecordExpediterSweepInput {
+                config: order_up_core::expediter::ExpediterConfig::default(),
+                plan: order_up_core::expediter::ExpediterSweepPlan {
+                    drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+                    tracked_runs: Vec::new(),
+                    proposals: vec![bad_id_prop.clone()],
+                },
+                terminal_runs_count: 0,
+                now_unix,
+            }
+        )
+        .is_err());
+        bad_id_prop.fingerprint = "fp-ok".to_owned();
+        bad_id_prop.run_id = bad_token.to_owned();
+        assert!(order_up_db::RecordExpediterSweepRequest::try_new(
+            order_up_db::RecordExpediterSweepInput {
+                config: order_up_core::expediter::ExpediterConfig::default(),
+                plan: order_up_core::expediter::ExpediterSweepPlan {
+                    drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+                    tracked_runs: Vec::new(),
+                    proposals: vec![bad_id_prop],
+                },
+                terminal_runs_count: 0,
+                now_unix,
+            }
+        )
+        .is_err());
+        assert!(order_up_db::RecordExpediterSweepRequest::try_new(
+            order_up_db::RecordExpediterSweepInput {
+                config: order_up_core::expediter::ExpediterConfig::default(),
+                plan: order_up_core::expediter::ExpediterSweepPlan {
+                    drive_counts: order_up_core::expediter::DriveStateCounts::default(),
+                    tracked_runs: vec![order_up_core::expediter::TrackedRunDrive {
+                        run_id: bad_token.to_owned(),
+                        identifier: "DEMO-1".to_owned(),
+                        target_id: "demo".to_owned(),
+                        stage: "pr_open".to_owned(),
+                        drive_state: order_up_core::expediter::ThreadDriveState::WaitingExternal,
+                        reason: "open".to_owned(),
+                        pr_url: None,
+                        updated_at: now_unix,
+                    }],
+                    proposals: Vec::new(),
+                },
+                terminal_runs_count: 0,
+                now_unix,
+            }
+        )
+        .is_err());
+    }
+
+    for bad_cooldown_key in [
+        "ghp_cooldown_secret_333",
+        oue_token.as_str(),
+        nsec_token.as_str(),
+        xoxr_token,
+    ] {
+        let mut unsafe_cooldown_state = order_up_core::expediter::ExpediterState::default();
+        unsafe_cooldown_state
+            .cooldowns
+            .insert(bad_cooldown_key.to_owned(), now_unix);
+        h.db.set_setting(
+            order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+            serde_json::to_value(&unsafe_cooldown_state).unwrap(),
+        )
+        .await
+        .unwrap();
+        let bad_status =
+            h.db.read_handle()
+                .expediter_status_json()
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(bad_status["corrupt"], json!(true));
+        assert_eq!(
+            bad_status["error"],
+            json!(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE)
+        );
+        assert!(!bad_status.to_string().contains(bad_cooldown_key));
+        let bad_sched =
+            h.db.read_handle()
+                .schedule_snapshot_fast(time::OffsetDateTime::now_utc())
+                .await
+                .unwrap()
+                .expediter
+                .unwrap();
+        assert_eq!(bad_sched["corrupt"], json!(true));
+        assert!(!bad_sched.to_string().contains(bad_cooldown_key));
+    }
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_thread_update_sanitizes_unknown_secret_field_error() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    // Build an otherwise structurally valid ExpediterState object containing an
+    // unknown secret-bearing field so all pre-serde shape checks pass and
+    // `serde_json::from_value` triggers the `deny_unknown_fields` parser error.
+    let mut valid_with_secret_key =
+        serde_json::to_value(order_up_core::expediter::ExpediterState::default()).unwrap();
+    valid_with_secret_key
+        .as_object_mut()
+        .expect("object")
+        .insert(
+            "ghp_thread_unknown_field_555".to_owned(),
+            json!("unexpected_secret_value"),
+        );
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        valid_with_secret_key,
+    )
+    .await
+    .unwrap();
+
+    let thread_req = order_up_db::RecordExpediterThreadRequest::try_new(
+        order_up_db::RecordExpediterThreadInput {
+            config: order_up_core::expediter::ExpediterConfig::default(),
+            thread: order_up_core::expediter::ExpediterThreadState {
+                agent_id: uuid::Uuid::new_v4().to_string(),
+                created_at: now_unix - 10,
+                turn_count: 1,
+                last_posted_at: now_unix,
+                rotations: 0,
+                last_rotated_at: None,
+            },
+        },
+    )
+    .unwrap();
+    let thread_err = h.db.record_expediter_thread(thread_req).await.unwrap_err();
+    let err_text = thread_err.to_string();
+    assert!(
+        err_text.contains(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE),
+        "unexpected thread-update error: {err_text}"
+    );
+    assert!(!err_text.contains("ghp_thread_unknown_field_555"));
+    assert!(!err_text.contains("unexpected_secret_value"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let registry = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &registry.targets["demo"];
+    let now = time::OffsetDateTime::now_utc();
+    let now_unix = now.unix_timestamp();
+    let pr_url = "https://github.com/example/demo/pull/42";
+    let norm_url = order_up_controller::pr_revise::normalize_pr_url(pr_url);
+    let head_sha = "1111111111111111111111111111111111111111";
+
+    // Seed an open PR run with an observed CHANGES_REQUESTED review #42.
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("pr-handled".to_owned()),
+            issue_id: -91042,
+            identifier: "DEMO-42".to_owned(),
+            title: "Open PR with handled review".to_owned(),
+            instructions: "PR work.".to_owned(),
+            fingerprint: "fp-exp-42".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #42 open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "pr-handled".to_owned(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(head_sha.to_owned()),
+        head: Some(head_sha.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "pr-handled".to_owned(),
+        attempt: 1,
+        head: head_sha.to_owned(),
+        pr_url: pr_url.to_owned(),
+        owner: "tee8z".to_owned(),
+        observed: order_up_core::format_utc_seconds(now),
+        reviews_json: json!([{
+            "id": 42,
+            "state": "CHANGES_REQUESTED",
+            "body": "Please fix edge case",
+            "comments": []
+        }])
+        .to_string(),
+    })
+    .await
+    .unwrap();
+
+    // Case A: Ledger shows revisions_queued == cap (2) AND review #42 batch is already handled.
+    // Expediter must NOT falsely mark this PR as NeedsOwner.
+    let batch_key = order_up_core::pr_advance::review_batch_key(&norm_url, head_sha, &[42]);
+    let mut ledger = order_up_core::pr_advance::AutoReviseLedger::default();
+    let open_set = std::collections::BTreeSet::from([norm_url.clone()]);
+    ledger.record_queued(
+        norm_url.clone(),
+        "earlier-batch".to_owned(),
+        "rev-run-1".to_owned(),
+        now_unix - 1_000,
+        &open_set,
+    );
+    ledger.record_queued(
+        norm_url,
+        batch_key,
+        "rev-run-2".to_owned(),
+        now_unix - 60,
+        &open_set,
+    );
+    h.db.set_setting(
+        order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY.to_owned(),
+        serde_json::to_value(&ledger).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let inputs =
+        h.db.read_handle()
+            .collect_expediter_inputs(&registry)
+            .await
+            .unwrap();
+    let run_input = inputs
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "pr-handled")
+        .expect("pr-handled collected");
+    assert!(!run_input.has_unhandled_owner_changes);
+    assert!(run_input.auto_revise_enabled);
+    let plan = order_up_core::expediter::evaluate_expediter_sweep(
+        &inputs.run_inputs,
+        &BTreeMap::new(),
+        &order_up_core::expediter::ExpediterConfig::default(),
+        false,
+        now_unix,
+    );
+    assert_eq!(plan.drive_counts.needs_owner, 0);
+
+    // Case B: Unhandled review #99 on a target opted out of auto-revise must classify
+    // immediately as NeedsOwner instead of WaitingExternal.
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "pr-handled".to_owned(),
+        attempt: 1,
+        head: head_sha.to_owned(),
+        pr_url: pr_url.to_owned(),
+        owner: "tee8z".to_owned(),
+        observed: order_up_core::format_utc_seconds(now + time::Duration::seconds(5)),
+        reviews_json: json!([{
+            "id": 99,
+            "state": "CHANGES_REQUESTED",
+            "body": "Another change",
+            "comments": []
+        }])
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.set_setting(
+        order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY.to_owned(),
+        serde_json::to_value(order_up_core::pr_advance::AutoReviseLedger::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut opted_out_registry = registry;
+    opted_out_registry
+        .targets
+        .get_mut("demo")
+        .expect("demo target")
+        .pr_advance
+        .auto_revise_on_owner_changes = false;
+    let inputs_opt_out =
+        h.db.read_handle()
+            .collect_expediter_inputs(&opted_out_registry)
+            .await
+            .unwrap();
+    let run_opt_out = inputs_opt_out
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "pr-handled")
+        .expect("pr-handled collected");
+    assert!(run_opt_out.has_unhandled_owner_changes);
+    assert!(!run_opt_out.auto_revise_enabled);
+    let plan_opt_out = order_up_core::expediter::evaluate_expediter_sweep(
+        &inputs_opt_out.run_inputs,
+        &BTreeMap::new(),
+        &order_up_core::expediter::ExpediterConfig::default(),
+        false,
+        now_unix,
+    );
+    assert_eq!(plan_opt_out.drive_counts.needs_owner, 1);
+
+    // Case C: An in-flight `pr-revise` run in stage `coding` marks the PR `Driving`,
+    // but once that `pr-revise` run publishes to `pr_open` it must NOT keep counting
+    // itself as an active revision indefinitely (opted-out CHANGES_REQUESTED returns
+    // to `NeedsOwner`, and failing CI proposals are no longer suppressed).
+    let revise_task_spec = serde_json::json!({
+        "inputs": {
+            "kind": "pr-revise",
+            "pr_number": 42,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "base_branch": "main",
+            "queued_head": head_sha,
+            "auto_revise_batch_key": "batch-c"
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("pr-revise-child".to_owned()),
+            issue_id: -91043,
+            identifier: "DEMO-42-rev".to_owned(),
+            title: "Revise PR #42".to_owned(),
+            instructions: "Address review.".to_owned(),
+            fingerprint: "fp-exp-42-rev".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: opted_out_registry.targets["demo"].digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(revise_task_spec),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "coding".to_owned(),
+            initial_summary: "Revising PR #42.".to_owned(),
+        },
+        opted_out_registry.targets["demo"].repository.clone(),
+        opted_out_registry.targets["demo"].trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    let inputs_coding =
+        h.db.read_handle()
+            .collect_expediter_inputs(&opted_out_registry)
+            .await
+            .unwrap();
+    let parent_during_coding = inputs_coding
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "pr-handled")
+        .expect("pr-handled collected");
+    assert!(parent_during_coding.has_active_revise_run);
+    let plan_coding = order_up_core::expediter::evaluate_expediter_sweep(
+        &inputs_coding.run_inputs,
+        &BTreeMap::new(),
+        &order_up_core::expediter::ExpediterConfig::default(),
+        false,
+        now_unix,
+    );
+    assert_eq!(plan_coding.drive_counts.needs_owner, 0);
+
+    // Transition the revision run to `pr_open`: must no longer count as an active revision.
+    h.db.record_run_event(order_up_db::RecordRunEventRequest {
+        run_id: "pr-revise-child".to_owned(),
+        stage: "pr_open".to_owned(),
+        summary: "Updated PR #42.".to_owned(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let inputs_after_publish =
+        h.db.read_handle()
+            .collect_expediter_inputs(&opted_out_registry)
+            .await
+            .unwrap();
+    let parent_after_publish = inputs_after_publish
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "pr-handled")
+        .expect("pr-handled collected");
+    assert!(
+        !parent_after_publish.has_active_revise_run,
+        "published pr_open revision run must not keep marking the PR as having an active revision"
+    );
+    let plan_after_publish = order_up_core::expediter::evaluate_expediter_sweep(
+        &inputs_after_publish.run_inputs,
+        &BTreeMap::new(),
+        &order_up_core::expediter::ExpediterConfig::default(),
+        false,
+        now_unix,
+    );
+    assert_eq!(plan_after_publish.drive_counts.needs_owner, 1);
+
+    // Case D: A stacked child PR waiting in Land Queue with state `blocked` must count
+    // as `in_active_land_queue` (Driving) and must NOT receive misleading CI/stale proposals.
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let parent_head = push_file_commit(
+        &h.bare_repo,
+        "feat/exp-stack-501",
+        Some(&initial_main),
+        "src/exp_p501.rs",
+        "pub fn exp_p501() {}\n",
+        "feat: parent stack",
+    );
+    let child_head = push_file_commit(
+        &h.bare_repo,
+        "feat/exp-stack-502",
+        Some(&parent_head),
+        "src/exp_p502.rs",
+        "pub fn exp_p502() {}\n",
+        "feat: child stack",
+    );
+    register_open_pr(&h.github, 501, "feat/exp-stack-501", &parent_head);
+    register_stack_child(
+        &h.github,
+        502,
+        "feat/exp-stack-502",
+        &child_head,
+        "feat/exp-stack-501",
+    );
+    assert_eq!(queue_pr(&h, 501).await["status"], "queued");
+    let child_q = queue_pr(&h, 502).await;
+    assert_eq!(child_q["entry"]["state"], "blocked");
+
+    let child_pr_url = "https://github.com/example/demo/pull/502";
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("pr-stack-child".to_owned()),
+            issue_id: -91502,
+            identifier: "DEMO-502".to_owned(),
+            title: "Stacked child waiting in Land Queue".to_owned(),
+            instructions: "Child work.".to_owned(),
+            fingerprint: "fp-exp-502".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: opted_out_registry.targets["demo"].digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #502 open.".to_owned(),
+        },
+        opted_out_registry.targets["demo"].repository.clone(),
+        opted_out_registry.targets["demo"].trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "pr-stack-child".to_owned(),
+        pr_url: Some(child_pr_url.to_owned()),
+        published_branch: Some("feat/exp-stack-502".to_owned()),
+        published_head: Some(child_head.clone()),
+        head: Some(child_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let old_stamp = order_up_core::format_utc_seconds(now - time::Duration::hours(6));
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "pr-stack-child".to_owned(),
+        attempt: 1,
+        head: child_head,
+        pr_url: child_pr_url.to_owned(),
+        observed: old_stamp.clone(),
+        checks_json: json!({
+            "502": { "name": "cargo-test", "completed": old_stamp, "url": "https://example.invalid/502" }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+
+    let inputs_blocked =
+        h.db.read_handle()
+            .collect_expediter_inputs(&opted_out_registry)
+            .await
+            .unwrap();
+    let child_input = inputs_blocked
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "pr-stack-child")
+        .expect("pr-stack-child collected");
+    assert!(
+        child_input.in_active_land_queue,
+        "blocked stack child in Land Queue must count as in_active_land_queue"
+    );
+    let plan_blocked = order_up_core::expediter::evaluate_expediter_sweep(
+        std::slice::from_ref(child_input),
+        &BTreeMap::new(),
+        &order_up_core::expediter::ExpediterConfig::default(),
+        false,
+        now_unix,
+    );
+    assert_eq!(plan_blocked.drive_counts.driving, 1);
+    assert!(
+        plan_blocked.proposals.is_empty(),
+        "waiting stack child in Land Queue must not get misleading CI/enrollment proposals"
+    );
+
+    // Case E: A historical failed CI check recovered by a later passing rerun
+    // (`active_failure: false` in `pr_ci_observations`) must NOT generate an
+    // `EnqueueReviseForCi` proposal even past the CI grace window.
+    let recovered_pr_url = "https://github.com/example/demo/pull/503";
+    let recovered_head = "3333333333333333333333333333333333333333";
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("pr-ci-recovered".to_owned()),
+            issue_id: -91503,
+            identifier: "DEMO-503".to_owned(),
+            title: "PR whose failed CI recovered on rerun".to_owned(),
+            instructions: "Recovered PR.".to_owned(),
+            fingerprint: "fp-exp-503".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: opted_out_registry.targets["demo"].digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #503 open.".to_owned(),
+        },
+        opted_out_registry.targets["demo"].repository.clone(),
+        opted_out_registry.targets["demo"].trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "pr-ci-recovered".to_owned(),
+        pr_url: Some(recovered_pr_url.to_owned()),
+        published_branch: Some("feat/exp-recovered-503".to_owned()),
+        published_head: Some(recovered_head.to_owned()),
+        head: Some(recovered_head.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "pr-ci-recovered".to_owned(),
+        attempt: 1,
+        head: recovered_head.to_owned(),
+        pr_url: recovered_pr_url.to_owned(),
+        observed: old_stamp.clone(),
+        checks_json: json!({
+            "503": {
+                "name": "cargo-test",
+                "completed": old_stamp,
+                "url": "https://example.invalid/503",
+                "active_failure": false
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let inputs_rec =
+        h.db.read_handle()
+            .collect_expediter_inputs(&opted_out_registry)
+            .await
+            .unwrap();
+    let rec_input = inputs_rec
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "pr-ci-recovered")
+        .expect("pr-ci-recovered collected");
+    assert!(
+        rec_input.failing_ci_checks.is_empty(),
+        "recovered CI rerun must not remain an actionable failing check"
+    );
+    let plan_rec = order_up_core::expediter::evaluate_expediter_sweep(
+        std::slice::from_ref(rec_input),
+        &BTreeMap::new(),
+        &order_up_core::expediter::ExpediterConfig::default(),
+        false,
+        now_unix,
+    );
+    assert!(
+        !plan_rec
+            .proposals
+            .iter()
+            .any(|p| p.action == order_up_core::expediter::ExpediterActionKind::EnqueueReviseForCi),
+        "recovered CI check must never trigger EnqueueReviseForCi"
+    );
+
+    // Case F: Strict CI observation decoding:
+    // - Absent legacy `active_failure` marker still counts as an active failure.
+    // - Malformed `active_failure` (e.g. string "false", null, int) and duplicate
+    //   JSON keys preserve `ci_observation_invalid = true` and suppress BOTH
+    //   `EnqueueReviseForCi` AND clean-CI `NudgeOwnerOrAutoLand` even when the PR
+    //   is older than `pr_review_stale_secs`.
+    let stale_now_unix = now_unix + 6 * 3_600;
+    for (idx, (label, checks_json, expect_active, expect_invalid)) in [
+        (
+            "legacy absent active_failure",
+            format!(
+                r#"{{"503":{{"name":"cargo-test","completed":"{old_stamp}","url":"https://example.invalid/503"}}}}"#
+            ),
+            true,
+            false,
+        ),
+        (
+            "malformed string false",
+            format!(
+                r#"{{"503":{{"name":"cargo-test","completed":"{old_stamp}","url":"https://example.invalid/503","active_failure":"false"}}}}"#
+            ),
+            false,
+            true,
+        ),
+        (
+            "malformed null active_failure",
+            format!(
+                r#"{{"503":{{"name":"cargo-test","completed":"{old_stamp}","url":"https://example.invalid/503","active_failure":null}}}}"#
+            ),
+            false,
+            true,
+        ),
+        (
+            "duplicate active_failure keys",
+            format!(
+                r#"{{"503":{{"name":"cargo-test","completed":"{old_stamp}","active_failure":false,"active_failure":true}}}}"#
+            ),
+            false,
+            true,
+        ),
+        (
+            "duplicate outer check keys",
+            format!(
+                r#"{{"503":{{"name":"cargo-test","completed":"{old_stamp}","active_failure":false}},"503":{{"name":"cargo-test","completed":"{old_stamp}","active_failure":true}}}}"#
+            ),
+            false,
+            true,
+        ),
+        (
+            "active failure missing name",
+            r#"{"503":{"active_failure":true}}"#.to_owned(),
+            false,
+            true,
+        ),
+        (
+            "active failure null name",
+            r#"{"503":{"name":null,"active_failure":true}}"#.to_owned(),
+            false,
+            true,
+        ),
+        (
+            "active failure blank name",
+            r#"{"503":{"name":"   ","active_failure":true}}"#.to_owned(),
+            false,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let obs_stamp = order_up_core::format_utc_seconds(
+            now - time::Duration::hours(6) + time::Duration::seconds((idx + 1) as i64),
+        );
+        h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+            run_id: "pr-ci-recovered".to_owned(),
+            attempt: 1,
+            head: recovered_head.to_owned(),
+            pr_url: recovered_pr_url.to_owned(),
+            observed: obs_stamp,
+            checks_json,
+        })
+        .await
+        .unwrap();
+        let inputs_case =
+            h.db.read_handle()
+                .collect_expediter_inputs(&opted_out_registry)
+                .await
+                .unwrap();
+        let case_input = inputs_case
+            .run_inputs
+            .iter()
+            .find(|r| r.run_id == "pr-ci-recovered")
+            .expect("pr-ci-recovered collected");
+        assert_eq!(
+            case_input.ci_observation_invalid, expect_invalid,
+            "CI observation case `{label}` invalid flag mismatch"
+        );
+        let plan_case = order_up_core::expediter::evaluate_expediter_sweep(
+            std::slice::from_ref(case_input),
+            &BTreeMap::new(),
+            &order_up_core::expediter::ExpediterConfig::default(),
+            false,
+            stale_now_unix,
+        );
+        let has_ci_prop = plan_case
+            .proposals
+            .iter()
+            .any(|p| p.action == order_up_core::expediter::ExpediterActionKind::EnqueueReviseForCi);
+        assert_eq!(
+            has_ci_prop, expect_active,
+            "CI observation case `{label}` expected active={expect_active}, got proposals={:?}",
+            plan_case.proposals
+        );
+        if expect_invalid {
+            assert!(
+                plan_case.proposals.is_empty(),
+                "invalid CI observation `{label}` must suppress clean-CI NudgeOwnerOrAutoLand too, got {:?}",
+                plan_case.proposals
+            );
+        }
+    }
+
+    // Case G: Strict owner-feedback decoding:
+    // Restore clean recovered CI on `pr-ci-recovered`, then test malformed owner
+    // feedback (handled review 42 + second CHANGES_REQUESTED missing `id`, missing
+    // `state`, duplicate keys) against `stale_now_unix`. Invalid evidence must set
+    // `owner_feedback_invalid = true` and suppress `NudgeOwnerOrAutoLand`, while a
+    // clean valid owner review allows `NudgeOwnerOrAutoLand`.
+    let clean_ci_stamp = order_up_core::format_utc_seconds(
+        now - time::Duration::hours(6) + time::Duration::seconds(30),
+    );
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "pr-ci-recovered".to_owned(),
+        attempt: 1,
+        head: recovered_head.to_owned(),
+        pr_url: recovered_pr_url.to_owned(),
+        observed: clean_ci_stamp,
+        checks_json: json!({
+            "503": {
+                "name": "cargo-test",
+                "completed": old_stamp,
+                "url": "https://example.invalid/503",
+                "active_failure": false
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    for (idx, (label, reviews_json, expect_invalid, expect_nudge)) in [
+        (
+            "handled review + missing-id CHANGES_REQUESTED",
+            r#"[{"id":42,"state":"CHANGES_REQUESTED"},{"state":"CHANGES_REQUESTED"}]"#,
+            true,
+            false,
+        ),
+        ("review missing state", r#"[{"id":99}]"#, true, false),
+        (
+            "duplicate review keys",
+            r#"[{"id":42,"state":"CHANGES_REQUESTED","state":"COMMENTED"}]"#,
+            true,
+            false,
+        ),
+        (
+            "valid clean review",
+            r#"[{"id":100,"state":"COMMENTED"}]"#,
+            false,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fb_stamp = order_up_core::format_utc_seconds(
+            now - time::Duration::hours(6) + time::Duration::seconds((idx + 40) as i64),
+        );
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: "pr-ci-recovered".to_owned(),
+            attempt: 1,
+            head: recovered_head.to_owned(),
+            pr_url: recovered_pr_url.to_owned(),
+            owner: "tee8z".to_owned(),
+            observed: fb_stamp,
+            reviews_json: reviews_json.to_owned(),
+        })
+        .await
+        .unwrap();
+        let inputs_fb =
+            h.db.read_handle()
+                .collect_expediter_inputs(&opted_out_registry)
+                .await
+                .unwrap();
+        let fb_input = inputs_fb
+            .run_inputs
+            .iter()
+            .find(|r| r.run_id == "pr-ci-recovered")
+            .expect("pr-ci-recovered collected");
+        assert_eq!(
+            fb_input.owner_feedback_invalid, expect_invalid,
+            "owner feedback case `{label}` invalid flag mismatch"
+        );
+        let plan_fb = order_up_core::expediter::evaluate_expediter_sweep(
+            std::slice::from_ref(fb_input),
+            &BTreeMap::new(),
+            &order_up_core::expediter::ExpediterConfig::default(),
+            false,
+            stale_now_unix,
+        );
+        let has_nudge = plan_fb.proposals.iter().any(|p| {
+            p.action == order_up_core::expediter::ExpediterActionKind::NudgeOwnerOrAutoLand
+        });
+        assert_eq!(
+            has_nudge, expect_nudge,
+            "owner feedback case `{label}` expected nudge={expect_nudge}, got {:?}",
+            plan_fb.proposals
+        );
+    }
+
+    // Case H: Valid active CI failure past grace combined with malformed owner
+    // feedback must STILL suppress `EnqueueReviseForCi` AND `NudgeOwnerOrAutoLand`.
+    let active_ci_stamp = order_up_core::format_utc_seconds(
+        now - time::Duration::hours(6) + time::Duration::seconds(90),
+    );
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "pr-ci-recovered".to_owned(),
+        attempt: 1,
+        head: recovered_head.to_owned(),
+        pr_url: recovered_pr_url.to_owned(),
+        observed: active_ci_stamp,
+        checks_json: json!({
+            "503": {
+                "name": "cargo-test",
+                "completed": old_stamp,
+                "url": "https://example.invalid/503",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let bad_fb_stamp = order_up_core::format_utc_seconds(
+        now - time::Duration::hours(6) + time::Duration::seconds(100),
+    );
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "pr-ci-recovered".to_owned(),
+        attempt: 1,
+        head: recovered_head.to_owned(),
+        pr_url: recovered_pr_url.to_owned(),
+        owner: "tee8z".to_owned(),
+        observed: bad_fb_stamp,
+        reviews_json: r#"[{"id":42,"state":"CHANGES_REQUESTED"},{"state":"CHANGES_REQUESTED"}]"#
+            .to_owned(),
+    })
+    .await
+    .unwrap();
+    let inputs_combo =
+        h.db.read_handle()
+            .collect_expediter_inputs(&opted_out_registry)
+            .await
+            .unwrap();
+    let combo_input = inputs_combo
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "pr-ci-recovered")
+        .expect("pr-ci-recovered collected");
+    assert!(!combo_input.ci_observation_invalid);
+    assert!(!combo_input.failing_ci_checks.is_empty());
+    assert!(combo_input.owner_feedback_invalid);
+    let plan_combo = order_up_core::expediter::evaluate_expediter_sweep(
+        std::slice::from_ref(combo_input),
+        &BTreeMap::new(),
+        &order_up_core::expediter::ExpediterConfig::default(),
+        false,
+        stale_now_unix,
+    );
+    assert!(
+        plan_combo.proposals.is_empty(),
+        "valid failing CI + invalid owner feedback must suppress EnqueueReviseForCi and NudgeOwnerOrAutoLand, got {:?}",
+        plan_combo.proposals
     );
 
     close_writer(h.writer).await;

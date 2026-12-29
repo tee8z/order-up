@@ -1092,23 +1092,39 @@ fn keep_last_chars(s: &mut String, keep: usize) {
     }
 }
 
+/// Canonical lowercase credential prefixes recognized case-insensitively across
+/// display scrubbing, controller event redaction, and expediter identity validation.
+pub const CREDENTIAL_PREFIXES_CI: &[&str] = &[
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "glpat-",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "xapp-",
+    "nsec1",
+    "oue_",
+];
+
+/// Canonical case-sensitive credential prefixes requiring a token tail
+/// (`>= prefix.len() + 8` characters) so ordinary uppercase words such as `ASIA`
+/// in prose are not redacted.
+pub const CREDENTIAL_PREFIXES_EXACT: &[&str] = &["AKIA", "ASIA", "eyJ"];
+
 /// Redact common credential shapes from log text before it is persisted or posted.
 ///
 /// Handles `key=value`, `key: value`, quoted JSON-style `"key": "value"`, `Bearer`/`Basic`
 /// headers with arbitrary whitespace, and well-known token prefixes anywhere in a word.
 pub fn scrub_secrets(text: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "github_pat_",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "sk-",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxs-",
-    ];
+    const PREFIXES: &[&str] = CREDENTIAL_PREFIXES_CI;
+    const EXACT_PREFIXES: &[&str] = CREDENTIAL_PREFIXES_EXACT;
     const KEYS: &[&str] = &["token", "secret", "password", "passwd", "api_key", "apikey"];
     const SCHEMES: &[&str] = &["bearer", "basic"];
     fn skip(s: &str, from: usize, pred: impl Fn(char) -> bool) -> usize {
@@ -1953,6 +1969,62 @@ pub fn scrub_secrets(text: &str) -> String {
         }
         end
     }
+    /// Match a standalone credential prefix at `pos` using the exact token span
+    /// rules shared by the main scrubber, `first_prefix_offset`, and
+    /// `scrub_prefix_chain`.
+    fn standalone_prefix_token_end(text: &str, lower: &str, pos: usize) -> Option<usize> {
+        if let Some(&first) = lower.as_bytes().get(pos) {
+            if matches!(first, b'g' | b's' | b'x' | b'n' | b'o') {
+                let rest = &lower[pos..];
+                if let Some(end) = PREFIXES.iter().find_map(|p| {
+                    if !rest.starts_with(p) {
+                        return None;
+                    }
+                    if *p == "oue_"
+                        && rest[p.len()..]
+                            .bytes()
+                            .take_while(u8::is_ascii_hexdigit)
+                            .count()
+                            < 8
+                    {
+                        return None;
+                    }
+                    Some(skip(text, pos, |c| {
+                        c.is_ascii_alphanumeric() || "_-.".contains(c)
+                    }))
+                }) {
+                    return Some(end);
+                }
+            }
+        }
+        if let Some(&first) = text.as_bytes().get(pos) {
+            if matches!(first, b'A' | b'e') {
+                let orig_rest = &text[pos..];
+                return EXACT_PREFIXES.iter().find_map(|p| {
+                    if !orig_rest.starts_with(p) {
+                        return None;
+                    }
+                    if matches!(*p, "AKIA" | "ASIA")
+                        && !orig_rest
+                            .as_bytes()
+                            .get(p.len())
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                    {
+                        return None;
+                    }
+                    let end = if *p == "eyJ" {
+                        skip(text, pos, |c| {
+                            c.is_ascii_alphanumeric() || "_-.".contains(c)
+                        })
+                    } else {
+                        skip(text, pos, |c| c.is_ascii_alphanumeric() || "_-".contains(c))
+                    };
+                    (end.saturating_sub(pos) >= p.len() + 8).then_some(end)
+                });
+            }
+        }
+        None
+    }
     /// Parse a credential key assignment prefix (`<key>[:=]<ws>`) starting at `pos`.
     /// Returns `Ok(after_sep)` when a valid assignment prefix is found, or `Err(failed_until)`
     /// indicating the byte offset up to which an unquoted non-matching token/chain was already
@@ -2057,26 +2129,22 @@ pub fn scrub_secrets(text: &str) -> String {
             has_key_suffix.then_some((is_exact_key, is_known_compound_key))
         };
         // Scan forward in a single pass stopping immediately at the FIRST
-        // recognized credential prefix (`ghp_`, `sk-`, etc.) rather than
-        // scanning the entire segment per prefix, so inputs such as
-        // `"!!ghp_example".repeat(n)` stay strictly O(n).
-        let first_prefix_offset = |seg: &str| -> Option<usize> {
+        // recognized credential prefix (`ghp_`, `sk-`, `oue_<>=8 hex>`, `AKIA<alnum>`,
+        // `eyJ...`, etc.), using the exact same recognition rules as the main
+        // scrubber so inputs such as `"!!ghp_example".repeat(n)` and `"oue_".repeat(n)`
+        // stay strictly O(n).
+        let first_prefix_offset = |orig_seg: &str, seg: &str| -> Option<usize> {
             let bytes = seg.as_bytes();
             let mut idx = 0;
             while idx < bytes.len() {
-                if matches!(bytes[idx], b'g' | b's' | b'x') {
-                    let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-                    if boundary_ok && PREFIXES.iter().any(|p| seg[idx..].starts_with(p)) {
-                        return Some(idx);
-                    }
+                let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+                if boundary_ok && standalone_prefix_token_end(orig_seg, seg, idx).is_some() {
+                    return Some(idx);
                 }
                 idx += 1;
             }
             None
         };
-        if let Some(rel) = first_prefix_offset(&lower[cur..ident_end]) {
-            return Err(cur + rel);
-        }
         let mut classified = classify_ident(&lower[cur..ident_end]);
         let first_ident_end = ident_end;
         let mut max_scanned = ident_end;
@@ -2095,9 +2163,7 @@ pub fn scrub_secrets(text: &str) -> String {
             while !text[ident_end..].starts_with(q) && text[ident_end..].starts_with(':') {
                 let after_colon = ident_end + 1;
                 let next_end = scan_ident_segment(text, after_colon);
-                if next_end == after_colon
-                    || first_prefix_offset(&lower[after_colon..next_end]).is_some()
-                {
+                if next_end == after_colon {
                     break;
                 }
                 ident_end = next_end;
@@ -2113,7 +2179,11 @@ pub fn scrub_secrets(text: &str) -> String {
                 let after_colon = probe + 1;
                 let next_end = scan_ident_segment(text, after_colon);
                 if next_end == after_colon
-                    || first_prefix_offset(&lower[after_colon..next_end]).is_some()
+                    || first_prefix_offset(
+                        &text[after_colon..next_end],
+                        &lower[after_colon..next_end],
+                    )
+                    .is_some()
                 {
                     break;
                 }
@@ -2255,12 +2325,17 @@ pub fn scrub_secrets(text: &str) -> String {
         None
     }
 
-    fn quoted_value_span(text: &str, lower: &str, after_sep: usize) -> Option<(usize, usize)> {
+    fn quoted_value_span(
+        text: &str,
+        lower: &str,
+        after_sep: usize,
+    ) -> Option<(usize, usize, &'static str)> {
         if let Some(quote) = text[after_sep..]
             .strip_prefix('\\')
             .and_then(|rest| rest.chars().next())
             .filter(|&c| matches!(c, '"' | '\''))
         {
+            let open_delim = if quote == '"' { "\\\"" } else { "\\'" };
             let outer_end = find_closing_escaped_quote(text, after_sep + 2, quote);
             let val_start = skip(text, after_sep + 2, |c| c == ' ' || c == '\t').min(outer_end);
             if outer_end > val_start {
@@ -2275,7 +2350,7 @@ pub fn scrub_secrets(text: &str) -> String {
                         }
                     }
                 }
-                return Some((redact_start, outer_end));
+                return Some((redact_start, outer_end, open_delim));
             }
             return None;
         }
@@ -2284,6 +2359,11 @@ pub fn scrub_secrets(text: &str) -> String {
             .next()
             .filter(|&c| matches!(c, '"' | '\'' | '`'))
         {
+            let open_delim = match quote {
+                '"' => "\"",
+                '\'' => "'",
+                _ => "`",
+            };
             let outer_end = find_closing_quote(text, after_sep + 1, quote);
             let val_start = skip(text, after_sep + 1, |c| c == ' ' || c == '\t').min(outer_end);
             if outer_end > val_start {
@@ -2302,7 +2382,7 @@ pub fn scrub_secrets(text: &str) -> String {
                         }
                     }
                 }
-                return Some((redact_start, outer_end));
+                return Some((redact_start, outer_end, open_delim));
             }
             return None;
         }
@@ -2414,17 +2494,18 @@ pub fn scrub_secrets(text: &str) -> String {
         ws_end: usize,
         enclosing_quote: Option<&str>,
         ident_cache: &mut (usize, usize),
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, Option<&'static str>)> {
         if !is_enclosing_closing_quote(text, ws_end, enclosing_quote) {
             if let Some(quote) = text[ws_end..]
                 .strip_prefix('\\')
                 .and_then(|rest| rest.chars().next())
                 .filter(|&c| matches!(c, '"' | '\''))
             {
+                let open_delim = if quote == '"' { "\\\"" } else { "\\'" };
                 let val_start = skip(text, ws_end + 2, |c| c == ' ' || c == '\t');
                 let end = find_closing_escaped_quote(text, val_start, quote);
                 if end > val_start {
-                    return Some((val_start, end));
+                    return Some((val_start, end, Some(open_delim)));
                 }
                 return None;
             }
@@ -2433,10 +2514,15 @@ pub fn scrub_secrets(text: &str) -> String {
                 .next()
                 .filter(|&c| matches!(c, '"' | '\'' | '`'))
             {
+                let open_delim = match quote {
+                    '"' => "\"",
+                    '\'' => "'",
+                    _ => "`",
+                };
                 let val_start = skip(text, ws_end + 1, |c| c == ' ' || c == '\t');
                 let end = find_closing_quote(text, val_start, quote);
                 if end > val_start {
-                    return Some((val_start, end));
+                    return Some((val_start, end, Some(open_delim)));
                 }
                 return None;
             }
@@ -2464,7 +2550,7 @@ pub fn scrub_secrets(text: &str) -> String {
             if scheme_is_lowercase && !after_header_delim && SCHEME_PROSE_NOUNS.contains(&word) {
                 return None;
             }
-            return Some((ws_end, end));
+            return Some((ws_end, end, None));
         }
         None
     }
@@ -2472,8 +2558,9 @@ pub fn scrub_secrets(text: &str) -> String {
     /// Iteratively peel arbitrary chains of nested `Bearer`/`Basic` schemes and
     /// credential key assignments (e.g. `Bearer token: Bearer token: ... sample123`,
     /// `token=accessToken="sample_value"`, `token="secret"="sample_value"`)
-    /// in O(1) stack space and O(n) time. Returns `Ok((val_start, end))` for the
-    /// innermost credential span, or `Err(furthest_after_sep)` when the chain
+    /// in O(1) stack space and O(n) time. Returns `Ok((val_start, end, open_delim))`
+    /// for the innermost credential span and any opening quote delimiter skipped
+    /// by the value parser, or `Err(furthest_after_sep)` when the chain
     /// terminates in an empty value (e.g. `""`) so the caller can skip past the
     /// already-examined prefix in O(1) while preserving trailing-secret detection.
     fn value_span_after_sep(
@@ -2482,7 +2569,7 @@ pub fn scrub_secrets(text: &str) -> String {
         mut after_sep: usize,
         mut enclosing_quote: Option<&str>,
         ident_cache: &mut (usize, usize),
-    ) -> Result<(usize, usize), usize> {
+    ) -> Result<(usize, usize, Option<&'static str>), usize> {
         loop {
             if let Ok(next_sep) = parse_key_assignment_prefix(
                 text,
@@ -2496,8 +2583,10 @@ pub fn scrub_secrets(text: &str) -> String {
                 continue;
             }
             if !is_enclosing_closing_quote(text, after_sep, enclosing_quote) {
-                if let Some(span) = quoted_value_span(text, lower, after_sep) {
-                    return Ok(span);
+                if let Some((val_start, end, open_delim)) =
+                    quoted_value_span(text, lower, after_sep)
+                {
+                    return Ok((val_start, end, Some(open_delim)));
                 }
             }
             if let Some((sch_len, ws_end)) = match_scheme_ws(text, lower, after_sep) {
@@ -2530,7 +2619,7 @@ pub fn scrub_secrets(text: &str) -> String {
             }
             let end = unquoted_value_end(text, lower, after_sep, enclosing_quote, ident_cache);
             if end > after_sep {
-                return Ok((after_sep, end));
+                return Ok((after_sep, end, None));
             }
             return Err(after_sep);
         }
@@ -2541,7 +2630,7 @@ pub fn scrub_secrets(text: &str) -> String {
         lower: &str,
         from: usize,
         ident_cache: &mut (usize, usize),
-    ) -> Result<(usize, usize), usize> {
+    ) -> Result<(usize, usize, Option<&'static str>), usize> {
         let Some((sch_len, ws_end)) = match_scheme_ws(text, lower, from) else {
             return Err(from);
         };
@@ -2563,6 +2652,47 @@ pub fn scrub_secrets(text: &str) -> String {
         .ok_or(ws_end)
     }
 
+    /// Scrub standalone credential prefixes anywhere inside an assignment or scheme
+    /// prefix slice (such as nested `Bearer ghp_..._token=`, `token=ghp_..._token=`,
+    /// escaped JSON keys `\"ghp_..._token\": `, or dot-qualified keys
+    /// `OUE_CONFIG.ghp_..._token=`) without touching ordinary env-var key names
+    /// like `OUE_API_KEY`, `OUE_CONFIG.access_token`, or `ASIA_ACCESS_TOKEN`.
+    fn scrub_prefix_chain(slice: &str, slice_lower: &str) -> String {
+        let mut res = String::with_capacity(slice.len());
+        let mut k = 0;
+        while k < slice.len() {
+            let prev_alnum = slice[..k]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if !prev_alnum {
+                if let Some(end) = standalone_prefix_token_end(slice, slice_lower, k) {
+                    res.push_str("[REDACTED]");
+                    k = end;
+                    continue;
+                }
+            }
+            let ch = slice[k..].chars().next().unwrap();
+            res.push(ch);
+            k += ch.len_utf8();
+        }
+        res
+    }
+
+    /// When collapsing a nested credential chain drops an opening quote delimiter
+    /// returned by the value parser (`open_delim`), also consume its matching
+    /// closing delimiter at `end` so the collapsed output never leaves an
+    /// unmatched trailing quote/backtick even when `quoted_value_span` or
+    /// `scheme_argument_span` skipped leading whitespace or a `Bearer`/`Basic` prefix.
+    fn consume_matched_nested_close(text: &str, end: usize, open_delim: Option<&str>) -> usize {
+        if let Some(delim) = open_delim {
+            if end < text.len() && text[end..].starts_with(delim) {
+                return end + delim.len();
+            }
+        }
+        end
+    }
+
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -2575,23 +2705,51 @@ pub fn scrub_secrets(text: &str) -> String {
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric());
         if !prev_alnum {
-            for p in PREFIXES {
-                if rest.starts_with(p) {
-                    let end = skip(text, i, |c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+            if let Some(end) = standalone_prefix_token_end(text, &lower, i) {
+                let key_enclosing = enclosing_quote_in_window(text, i, i.saturating_sub(64));
+                let is_sensitive_key_assignment = if i >= key_miss_until {
+                    match parse_key_assignment_prefix(
+                        text,
+                        &lower,
+                        i,
+                        false,
+                        key_enclosing,
+                        &mut ident_cache,
+                    ) {
+                        Ok(_) => true,
+                        Err(failed_until) => {
+                            key_miss_until = key_miss_until.max(failed_until);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !is_sensitive_key_assignment {
                     out.push_str("[REDACTED]");
                     i = end;
                     continue 'outer;
                 }
             }
             match scheme_value_span(text, &lower, i, &mut ident_cache) {
-                Ok((val_start, end)) => {
-                    out.push_str(&text[i..val_start]);
+                Ok((val_start, end, open_delim)) => {
+                    let scrubbed_prefix =
+                        scrub_prefix_chain(&text[i..val_start], &lower[i..val_start]);
+                    let final_end = if scrubbed_prefix.contains("[REDACTED]") {
+                        let ws_start = skip(text, i, |c| c.is_ascii_alphanumeric());
+                        let arg_start = skip(text, ws_start, |c| c == ' ' || c == '\t');
+                        out.push_str(&text[i..arg_start]);
+                        consume_matched_nested_close(text, end, open_delim)
+                    } else {
+                        out.push_str(&scrubbed_prefix);
+                        end
+                    };
                     out.push_str("[REDACTED]");
-                    i = end;
+                    i = final_end;
                     continue 'outer;
                 }
                 Err(furthest) if furthest > i => {
-                    out.push_str(&text[i..furthest]);
+                    out.push_str(&scrub_prefix_chain(&text[i..furthest], &lower[i..furthest]));
                     i = furthest;
                     continue 'outer;
                 }
@@ -2615,15 +2773,37 @@ pub fn scrub_secrets(text: &str) -> String {
                             key_enclosing,
                             &mut ident_cache,
                         ) {
-                            Ok((val_start, end)) => {
-                                out.push_str(&text[i..val_start]);
+                            Ok((val_start, end, open_delim)) => {
+                                let outer_prefix =
+                                    scrub_prefix_chain(&text[i..after_sep], &lower[i..after_sep]);
+                                out.push_str(&outer_prefix);
+                                let final_end = if val_start > after_sep {
+                                    let inner_prefix = scrub_prefix_chain(
+                                        &text[after_sep..val_start],
+                                        &lower[after_sep..val_start],
+                                    );
+                                    if inner_prefix.contains("[REDACTED]") {
+                                        let inner_ws =
+                                            skip(text, after_sep, |c| c == ' ' || c == '\t');
+                                        out.push_str(&text[after_sep..inner_ws]);
+                                        consume_matched_nested_close(text, end, open_delim)
+                                    } else {
+                                        out.push_str(&inner_prefix);
+                                        end
+                                    }
+                                } else {
+                                    end
+                                };
                                 out.push_str("[REDACTED]");
-                                i = end;
+                                i = final_end;
                                 continue 'outer;
                             }
                             Err(furthest) => {
                                 if furthest > i {
-                                    out.push_str(&text[i..furthest]);
+                                    out.push_str(&scrub_prefix_chain(
+                                        &text[i..furthest],
+                                        &lower[i..furthest],
+                                    ));
                                     i = furthest;
                                     continue 'outer;
                                 }
@@ -2656,14 +2836,35 @@ pub fn scrub_secrets(text: &str) -> String {
                         key_enclosing,
                         &mut ident_cache,
                     ) {
-                        Ok((val_start, end)) => {
-                            out.push_str(&text[i..val_start]);
+                        Ok((val_start, end, open_delim)) => {
+                            let outer_prefix =
+                                scrub_prefix_chain(&text[i..after_sep], &lower[i..after_sep]);
+                            out.push_str(&outer_prefix);
+                            let final_end = if val_start > after_sep {
+                                let inner_prefix = scrub_prefix_chain(
+                                    &text[after_sep..val_start],
+                                    &lower[after_sep..val_start],
+                                );
+                                if inner_prefix.contains("[REDACTED]") {
+                                    let inner_ws = skip(text, after_sep, |c| c == ' ' || c == '\t');
+                                    out.push_str(&text[after_sep..inner_ws]);
+                                    consume_matched_nested_close(text, end, open_delim)
+                                } else {
+                                    out.push_str(&inner_prefix);
+                                    end
+                                }
+                            } else {
+                                end
+                            };
                             out.push_str("[REDACTED]");
-                            i = end;
+                            i = final_end;
                             continue 'outer;
                         }
                         Err(furthest) if furthest > i => {
-                            out.push_str(&text[i..furthest]);
+                            out.push_str(&scrub_prefix_chain(
+                                &text[i..furthest],
+                                &lower[i..furthest],
+                            ));
                             i = furthest;
                             continue 'outer;
                         }

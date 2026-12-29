@@ -1319,16 +1319,21 @@ pub async fn schedule_snapshot_fast(
     let setting_rows = sqlx::query(
         "SELECT key, value
          FROM settings
-         WHERE key IN ('schedule', 'builder_watcher', 'heartbeat', 'execution_hold', 'dreams_sweep_state')",
+         WHERE key IN ('schedule', 'builder_watcher', 'heartbeat', 'execution_hold', 'dreams_sweep_state', 'workstream_expediter')",
     )
     .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
 
     let mut settings: BTreeMap<String, Value> = BTreeMap::new();
+    let mut expediter_raw: Option<String> = None;
     for r in setting_rows {
         let key: String = r.try_get("key").map_err(db_err)?;
         let raw: String = r.try_get("value").map_err(db_err)?;
+        if key == order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY {
+            expediter_raw = Some(raw);
+            continue;
+        }
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             settings.insert(key, parsed);
         }
@@ -1364,6 +1369,18 @@ pub async fn schedule_snapshot_fast(
         })
     });
     let builder_watcher = builder_watcher_with_defaults(settings.remove("builder_watcher"));
+    let expediter = expediter_raw.map(|raw| {
+        let fixed_corrupt = || {
+            json!({
+                "corrupt": true,
+                "error": order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE,
+            })
+        };
+        match order_up_core::expediter::ExpediterState::try_parse_str(Some(&raw), None) {
+            Ok(state) => serde_json::to_value(&state).unwrap_or_else(|_| fixed_corrupt()),
+            Err(_) => fixed_corrupt(),
+        }
+    });
 
     let mut skill_consolidate = SkillConsolidateSummary {
         batches: crate::dream_batches::summaries(conn, now).await?,
@@ -1419,6 +1436,7 @@ pub async fn schedule_snapshot_fast(
         schedule,
         builder_watcher,
         skill_consolidate,
+        expediter,
     })
 }
 

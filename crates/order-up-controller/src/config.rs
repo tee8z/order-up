@@ -203,6 +203,10 @@ pub struct ControllerConfig {
     /// runtime settings are persisted in `runs.sqlite3` and editable via RPC / Paseo UI).
     #[serde(default)]
     pub builder_watcher: Option<crate::builder_watcher::BuilderWatcherConfig>,
+    /// Optional Workstream Expediter configuration (defaults to `mode = "shadow"` with
+    /// an auto-rotating Paseo `"Order Up Expediter"` thread).
+    #[serde(default)]
+    pub expediter: Option<order_up_core::expediter::ExpediterConfig>,
     /// Optional installed Paseo plugin directory (defaults to `~/repos/paseo-lific-kitchen`)
     /// checked by the periodic Paseo SDK compatibility release watcher.
     #[serde(default)]
@@ -1071,6 +1075,9 @@ impl ControllerConfig {
                 bail!("remote_ci_required_actions_check requires the remote forge-ci verifier");
             }
             gate.validate()?;
+        }
+        if let Some(exp) = &cfg.expediter {
+            exp.validate()?;
         }
         cfg.state = expand_tilde(&cfg.state);
         if supplied.get("min_free_disk_bytes").is_none() {
