@@ -1017,6 +1017,7 @@ mod tests {
                 dreams: Default::default(),
                 areas: Default::default(),
                 nightly: Default::default(),
+                pr_advance: Default::default(),
                 scorers: Default::default(),
             },
         );
@@ -1041,6 +1042,7 @@ mod tests {
                 dreams: Default::default(),
                 areas: Default::default(),
                 nightly: Default::default(),
+                pr_advance: Default::default(),
                 scorers: Default::default(),
             },
         );

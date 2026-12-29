@@ -54,6 +54,24 @@ pub struct PrReviseInputs {
     pub pr_url: String,
     /// Controller-owned head branch observed when the run was queued.
     pub head_branch: String,
+    /// Exact reviewed PR head SHA that must still match at checkout for
+    /// controller-initiated automatic revisions (`auto_revise_batch_key`).
+    /// Manual `kind="revise"` runs leave this `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<String>,
+    /// Non-empty batch key when this revision was auto-queued for owner
+    /// `CHANGES_REQUESTED` feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_revise_batch_key: Option<String>,
+}
+
+/// Result of parsing a `runs.task_spec` for a `pr-revise` task, distinguishing
+/// unrelated tasks from malformed `pr-revise` payloads so execution fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedPrReviseTask {
+    NotRevise,
+    Valid(PrReviseInputs),
+    Invalid(String),
 }
 
 /// Inputs extracted from a `regression-fix` `runs.task_spec` payload.
@@ -336,23 +354,29 @@ pub fn pr_review_inputs(task_spec: Option<&str>) -> Option<PrReviewInputs> {
     Some(PrReviewInputs { pr_number, pr_url })
 }
 
-/// Extracts [`PrReviseInputs`] from a `pr-revise` `runs.task_spec` payload.
-///
-/// Returns `None` unless the PR number, URL and an `order-up/*` head branch are all present.
-pub fn pr_revise_inputs(task_spec: Option<&str>) -> Option<PrReviseInputs> {
-    let raw = task_spec?.trim();
-    if raw.is_empty() {
-        return None;
+/// Parses a `pr-revise` `runs.task_spec`, distinguishing unrelated tasks from
+/// malformed revision payloads (including malformed automatic-revision markers or
+/// missing/invalid `queued_head`).
+pub fn parse_pr_revise_task(task_spec: Option<&str>) -> ParsedPrReviseTask {
+    let Some(raw) = task_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ParsedPrReviseTask::NotRevise;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return ParsedPrReviseTask::NotRevise;
+    };
+    let Some(inputs) = val.get("inputs") else {
+        return ParsedPrReviseTask::NotRevise;
+    };
+    if inputs.get("kind").and_then(Value::as_str).map(str::trim) != Some(PR_REVISE_TASK) {
+        return ParsedPrReviseTask::NotRevise;
     }
-    let val: Value = serde_json::from_str(raw).ok()?;
-    let inputs = val.get("inputs")?;
-    if inputs.get("kind").and_then(Value::as_str) != Some(PR_REVISE_TASK) {
-        return None;
-    }
-    let pr_number = inputs
+    let Some(pr_number) = inputs
         .get("pr_number")
         .and_then(Value::as_u64)
-        .filter(|&n| n > 0)?;
+        .filter(|&n| n > 0)
+    else {
+        return ParsedPrReviseTask::Invalid("missing or invalid `pr_number`".to_owned());
+    };
     let text = |key: &str| {
         inputs
             .get(key)
@@ -361,13 +385,95 @@ pub fn pr_revise_inputs(task_spec: Option<&str>) -> Option<PrReviseInputs> {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     };
-    let pr_url = text("pr_url")?;
-    let head_branch = text("head_branch").filter(|b| b.starts_with(ORDER_UP_BRANCH_PREFIX))?;
-    Some(PrReviseInputs {
+    let Some(pr_url) = text("pr_url") else {
+        return ParsedPrReviseTask::Invalid("missing or empty `pr_url`".to_owned());
+    };
+    let Some(head_branch) = text("head_branch").filter(|b| b.starts_with(ORDER_UP_BRANCH_PREFIX))
+    else {
+        return ParsedPrReviseTask::Invalid(
+            "missing or non-controller-owned `head_branch`".to_owned(),
+        );
+    };
+
+    // Any presence of `auto_revise_batch_key` or `auto_revise_review_ids` marks an
+    // automatic revision and requires exact untrimmed raw fields, a valid GitHub PR URL
+    // matching `pr_number`, a non-empty batch key, and a 40-char hex `queued_head`.
+    // Manual `pr-revise` runs from `controller.rs` also record `queued_head` without
+    // automatic markers, so `queued_head` alone does not imply an automatic revision.
+    let has_auto_marker = inputs.get("auto_revise_batch_key").is_some()
+        || inputs.get("auto_revise_review_ids").is_some();
+    let (pr_url, expected_head, auto_revise_batch_key) = if has_auto_marker {
+        if inputs.get("kind").and_then(Value::as_str) != Some(PR_REVISE_TASK) {
+            return ParsedPrReviseTask::Invalid(
+                "automatic pr-revise `kind` must match `pr-revise` verbatim".to_owned(),
+            );
+        }
+        if inputs.get("head_branch").and_then(Value::as_str) != Some(head_branch.as_str()) {
+            return ParsedPrReviseTask::Invalid(
+                "automatic pr-revise `head_branch` must not have surrounding whitespace".to_owned(),
+            );
+        }
+        let Some(raw_pr_url) = inputs
+            .get("pr_url")
+            .and_then(Value::as_str)
+            .filter(|s| *s == s.trim())
+        else {
+            return ParsedPrReviseTask::Invalid(
+                "automatic pr-revise `pr_url` must not have surrounding whitespace".to_owned(),
+            );
+        };
+        let Some(pr_ref) = crate::forge::PrRef::parse_github_pr(raw_pr_url) else {
+            return ParsedPrReviseTask::Invalid(
+                "automatic pr-revise `pr_url` must be a valid GitHub PR URL".to_owned(),
+            );
+        };
+        if pr_ref.number() != pr_number {
+            return ParsedPrReviseTask::Invalid(
+                "automatic pr-revise `pr_number` must match `pr_url`".to_owned(),
+            );
+        }
+        let Some(batch_key) = inputs
+            .get("auto_revise_batch_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s == s.trim())
+            .map(ToOwned::to_owned)
+        else {
+            return ParsedPrReviseTask::Invalid(
+                "malformed, empty, or padded `auto_revise_batch_key`".to_owned(),
+            );
+        };
+        let Some(sha) = inputs
+            .get("queued_head")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(ToOwned::to_owned)
+        else {
+            return ParsedPrReviseTask::Invalid(
+                "automatic pr-revise requires a 40-char hex `queued_head`".to_owned(),
+            );
+        };
+        (pr_ref.canonical_url(), Some(sha), Some(batch_key))
+    } else {
+        (pr_url, None, None)
+    };
+
+    ParsedPrReviseTask::Valid(PrReviseInputs {
         pr_number,
         pr_url,
         head_branch,
+        expected_head,
+        auto_revise_batch_key,
     })
+}
+
+/// Extracts [`PrReviseInputs`] from a `pr-revise` `runs.task_spec` payload.
+///
+/// Returns `None` unless the task is a valid `pr-revise` payload.
+pub fn pr_revise_inputs(task_spec: Option<&str>) -> Option<PrReviseInputs> {
+    match parse_pr_revise_task(task_spec) {
+        ParsedPrReviseTask::Valid(inputs) => Some(inputs),
+        ParsedPrReviseTask::NotRevise | ParsedPrReviseTask::Invalid(_) => None,
+    }
 }
 
 /// Extracts `inputs.lesson_ids` from a `skill-consolidate` `runs.task_spec` payload.
@@ -1635,8 +1741,123 @@ mod tests {
                 pr_number: 111,
                 pr_url: "https://github.com/acme/app/pull/111".to_owned(),
                 head_branch: "order-up/pa-3e03eb4f-3e03eb4f".to_owned(),
+                expected_head: None,
+                auto_revise_batch_key: None,
             })
         );
+        let sha = "a".repeat(40);
+        // Manual pr-revise produced by controller.rs includes `queued_head` without
+        // automatic markers and must parse as a valid manual revision.
+        let manual_with_head = spec(serde_json::json!({
+            "kind": PR_REVISE_TASK,
+            "pr_number": 111,
+            "pr_url": "https://github.com/acme/app/pull/111",
+            "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+            "queued_head": sha,
+        }));
+        assert_eq!(
+            pr_revise_inputs(Some(&manual_with_head)),
+            Some(PrReviseInputs {
+                pr_number: 111,
+                pr_url: "https://github.com/acme/app/pull/111".to_owned(),
+                head_branch: "order-up/pa-3e03eb4f-3e03eb4f".to_owned(),
+                expected_head: None,
+                auto_revise_batch_key: None,
+            })
+        );
+        let auto_ok = spec(serde_json::json!({
+            "kind": PR_REVISE_TASK,
+            "pr_number": 111,
+            "pr_url": "https://github.com/acme/app/pull/111",
+            "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+            "auto_revise_batch_key": "batch-1",
+            "queued_head": sha,
+        }));
+        let parsed_auto = pr_revise_inputs(Some(&auto_ok)).unwrap();
+        assert_eq!(parsed_auto.expected_head.as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            parsed_auto.auto_revise_batch_key.as_deref(),
+            Some("batch-1")
+        );
+        // Auto-revise without a valid 40-char queued_head or with malformed batch marker
+        // returns ParsedPrReviseTask::Invalid (never NotRevise or manual Valid).
+        for bad_auto in [
+            serde_json::json!({
+                "kind": PR_REVISE_TASK,
+                "pr_number": 111,
+                "pr_url": "https://github.com/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": "batch-1",
+                "queued_head": "not-a-sha",
+            }),
+            serde_json::json!({
+                "kind": PR_REVISE_TASK,
+                "pr_number": 111,
+                "pr_url": "https://github.com/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": "",
+                "queued_head": sha,
+            }),
+            serde_json::json!({
+                "kind": PR_REVISE_TASK,
+                "pr_number": 111,
+                "pr_url": "https://github.com/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": 123,
+                "queued_head": sha,
+            }),
+            // Trimmed `kind` must match `run_task_kind` so whitespace-padded pr-revise
+            // with malformed automatic markers fails closed as Invalid, not NotRevise.
+            serde_json::json!({
+                "kind": " pr-revise ",
+                "pr_number": 111,
+                "pr_url": "https://github.com/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": "batch-1",
+                "queued_head": "bad-sha",
+            }),
+            // Leading or trailing whitespace on queued_head must fail closed.
+            serde_json::json!({
+                "kind": PR_REVISE_TASK,
+                "pr_number": 111,
+                "pr_url": "https://github.com/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": "batch-1",
+                "queued_head": format!(" {sha}"),
+            }),
+            serde_json::json!({
+                "kind": PR_REVISE_TASK,
+                "pr_number": 111,
+                "pr_url": "https://github.com/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": "batch-1",
+                "queued_head": format!("{sha} "),
+            }),
+            // Automatic revision whose pr_number contradicts pr_url or uses a non-GitHub URL
+            // must fail closed as Invalid.
+            serde_json::json!({
+                "kind": PR_REVISE_TASK,
+                "pr_number": 112,
+                "pr_url": "https://github.com/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": "batch-1",
+                "queued_head": sha,
+            }),
+            serde_json::json!({
+                "kind": PR_REVISE_TASK,
+                "pr_number": 111,
+                "pr_url": "https://example.invalid/acme/app/pull/111",
+                "head_branch": "order-up/pa-3e03eb4f-3e03eb4f",
+                "auto_revise_batch_key": "batch-1",
+                "queued_head": sha,
+            }),
+        ] {
+            assert!(matches!(
+                parse_pr_revise_task(Some(&spec(bad_auto.clone()))),
+                ParsedPrReviseTask::Invalid(_)
+            ));
+            assert!(pr_revise_inputs(Some(&spec(bad_auto))).is_none());
+        }
         assert_eq!(run_task_kind(Some(&ok)).as_deref(), Some(PR_REVISE_TASK));
         assert!(pr_review_inputs(Some(&ok)).is_none());
 

@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use order_up_adapters::github::{detect_successful_rerun, GitHub, PullRequestState};
+use order_up_adapters::github::{detect_successful_rerun, GitHub, OwnerReview, PullRequestState};
 use order_up_adapters::tracker::{CreateIssueRequest, Tracker};
 use order_up_core::config::ProjectRegistry;
 use order_up_core::forge::PrRef;
@@ -21,8 +21,29 @@ use order_up_db::{
 
 use crate::pipeline::clip_lesson_summary;
 
+/// Owner `CHANGES_REQUESTED` feedback observed on an open PR during [`watch_open_prs`].
+#[derive(Debug, Clone)]
+pub struct OwnerChangesObserved {
+    pub run_id: String,
+    pub identifier: String,
+    pub target_id: String,
+    pub pr_number: u64,
+    pub pr_url: String,
+    pub tracked_head: String,
+    pub title: String,
+    pub reviews: Vec<OwnerReview>,
+}
+
+/// Outcome of one [`watch_open_prs`] pass.
+#[derive(Debug, Default)]
+pub struct PrWatchOutcome {
+    pub settled: usize,
+    pub owner_changes: Vec<OwnerChangesObserved>,
+}
+
 /// Inspect all runs currently in `pr_open`: settle merged/closed PRs atomically,
-/// refresh owner reviews + required CI diagnostics, and record flaky test reruns.
+/// refresh owner reviews + required CI diagnostics, record flaky test reruns, and
+/// return owner `CHANGES_REQUESTED` observations for bounded `pr-revise` advancement.
 pub async fn watch_open_prs(
     db: &OrderUpWriteDb,
     github: &dyn GitHub,
@@ -30,9 +51,10 @@ pub async fn watch_open_prs(
     registry: &ProjectRegistry,
     owner: &str,
     now: OffsetDateTime,
-) -> Result<usize> {
+) -> Result<PrWatchOutcome> {
     let open_runs = db.runs_in_stages(&["pr_open"]).await?;
     let mut settled = 0usize;
+    let mut owner_changes: Vec<OwnerChangesObserved> = Vec::new();
     let observed_str = format_utc_seconds(now);
     let now_unix = now.unix_timestamp() as f64;
     let mut cached_projects: Option<BTreeMap<String, i64>> = None;
@@ -181,6 +203,24 @@ pub async fn watch_open_prs(
                                 "failed to record pr_comment work lessons"
                             );
                         }
+                    }
+                    let change_requests: Vec<OwnerReview> = feedback
+                        .reviews
+                        .iter()
+                        .filter(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+                        .cloned()
+                        .collect();
+                    if !change_requests.is_empty() {
+                        owner_changes.push(OwnerChangesObserved {
+                            run_id: run.id.clone(),
+                            identifier: run.identifier.clone(),
+                            target_id: run.target_id.clone(),
+                            pr_number: number,
+                            pr_url: url.clone(),
+                            tracked_head: tracked_head.to_owned(),
+                            title: run.title.clone(),
+                            reviews: change_requests,
+                        });
                     }
                 }
 
@@ -533,7 +573,10 @@ pub async fn watch_open_prs(
         }
     }
 
-    Ok(settled)
+    Ok(PrWatchOutcome {
+        settled,
+        owner_changes,
+    })
 }
 
 /// Inspect the oldest due abandoned publication for a late-appearing PR on GitHub.

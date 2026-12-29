@@ -3016,6 +3016,19 @@ impl OrderUpWriteDb {
         Ok(outcome)
     }
 
+    /// Atomically verifies mutable admission guards (`execution_hold`, `pr_auto_revise_state`
+    /// ledger + durable `runs` history, active-run conflicts, cap, cooldown), looks up any
+    /// parent Paseo binding (propagating DB errors), inserts the `pr-revise` run + provenance,
+    /// updates `settings["pr_auto_revise_state"]` preserving all currently-open PRs, and
+    /// records the parent timeline event — all inside one sole-writer SQLite transaction.
+    #[sole_writer::write(conn, now)]
+    pub async fn admit_auto_revise_run(
+        &self,
+        req: crate::pr_advance::AdmitAutoReviseRunRequest,
+    ) -> std::result::Result<crate::pr_advance::AutoReviseAdmitOutcome, OrderWriteError> {
+        crate::pr_advance::admit_auto_revise_run(&self.controller, conn, &req, now).await
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn save_run_background_workspace(
         &self,
@@ -3234,6 +3247,7 @@ mod tests {
                 dreams: Default::default(),
                 areas: Default::default(),
                 nightly: Default::default(),
+                pr_advance: Default::default(),
                 scorers: Default::default(),
             },
         );
