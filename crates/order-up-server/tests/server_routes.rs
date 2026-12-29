@@ -2166,8 +2166,8 @@ async fn run_assumptions_separate_disclosures_and_escape_agent_text() {
 #[tokio::test]
 async fn summary_and_workstreams_share_owner_attention_with_legacy_questions() {
     let (tmp, mut state) = seed_fixture().await;
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../../plugin/tests/fixtures/focus.json")).unwrap();
+    let data = include_str!("../../order-up-core/tests/fixtures/focus.generated.json");
+    let fixture: Value = serde_json::from_str(data).unwrap();
     state.make_mut().fixed_now = Some(
         time::OffsetDateTime::from_unix_timestamp(fixture["nowMs"].as_i64().unwrap() / 1000)
             .unwrap(),

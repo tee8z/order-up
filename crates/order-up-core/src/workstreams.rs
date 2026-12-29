@@ -964,11 +964,33 @@ mod tests {
         assert!(fcast["workstreams"].as_array().unwrap().is_empty());
     }
 
+    const FOCUS_FIXTURE: &str = include_str!("../tests/fixtures/focus.generated.json");
+
+    #[test]
+    fn generated_focus_fixture_matches_plugin() {
+        use sha2::{Digest, Sha256};
+
+        // The Nix workspace check receives crates but no plugin. Pin the same
+        // bytes in both suites so each isolated build can detect one-sided edits.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let packaged = std::env::var_os("NIX_BUILD_TOP").is_some()
+            && std::env::var("pname").is_ok_and(|name| name == "order-up-rust-check")
+            && !root.join("flake.nix").try_exists().unwrap()
+            && !root.join("plugin").try_exists().unwrap();
+        if !packaged {
+            let canonical = std::fs::read(root.join("plugin/tests/fixtures/focus.json"))
+                .expect("full checkout requires the canonical Focus fixture");
+            assert_eq!(FOCUS_FIXTURE.as_bytes(), canonical.as_slice());
+        }
+        assert_eq!(
+            hex::encode(Sha256::digest(FOCUS_FIXTURE.as_bytes())),
+            "f4231c0822a0f5cf358e7cd983b335f36f0f5427af6972263cd3f75a1a14d30e"
+        );
+    }
+
     #[test]
     fn section_counts_match_plugin_filters() {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../../../plugin/tests/fixtures/focus.json"))
-                .unwrap();
+        let fixture: Value = serde_json::from_str(FOCUS_FIXTURE).unwrap();
         let now =
             OffsetDateTime::from_unix_timestamp(fixture["nowMs"].as_i64().unwrap() / 1000).unwrap();
         let mut board = StoredBoard::from_setting(None);
