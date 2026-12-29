@@ -879,5 +879,153 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "unrelated={tr_404}");
 
+    // 9. Runtime trace diff API + RunThreadSnapshot summary return 404 before capture and
+    //    return the bounded spanshot evidence once persisted on regression_proof.
+    let (st, missing_trace) = send_req(
+        &app,
+        loopback_get(&format!(
+            "/api/v1/paseo/threads/runs/{run_id}/runtime-trace"
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "missing_trace={missing_trace}");
+
+    let sample_trace_diff = order_up_core::runtime_trace::RuntimeTraceDiffEvidence::build_bounded(
+        "land_queue::fixes_bug",
+        Vec::new(),
+        Vec::new(),
+        order_up_core::runtime_trace::RuntimeTraceDiff {
+            before_traces: 1,
+            after_traces: 1,
+            first_divergence: Some(order_up_core::runtime_trace::RuntimeTraceDivergence {
+                path: "land.verify".to_owned(),
+                before: Some("verifier.phase (error)".to_owned()),
+                after: Some("verifier.phase ×1".to_owned()),
+            }),
+            changes: vec![order_up_core::runtime_trace::RuntimeTraceChange::Errors(
+                order_up_core::runtime_trace::RuntimeErrorChange {
+                    path: "land.verify > verifier.phase".to_owned(),
+                    before: 1,
+                    after: 0,
+                    new_sites: vec![],
+                    gone_sites: vec!["land_queue.rs:24".to_owned()],
+                },
+            )],
+            hidden_by_folding: 0,
+        },
+    )
+    .unwrap();
+    write_db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "regression_proof".to_owned(),
+            head: Some("a".repeat(40)),
+            started: "2026-12-28T20:00:00+00:00".to_owned(),
+            finished: Some("2026-12-28T20:00:05+00:00".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(
+                json!({
+                    "test": "land_queue::fixes_bug",
+                    "workspace": ".",
+                    "baseline_outcome": "failed",
+                    "candidate_outcome": "passed",
+                    "trace_diff": sample_trace_diff,
+                })
+                .to_string(),
+            ),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+
+    let (st, snap_with_trace) = send_req(
+        &app,
+        loopback_get(&format!("/api/v1/paseo/threads/runs/{run_id}")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "snap={snap_with_trace}");
+    assert_eq!(
+        snap_with_trace["runtime_trace"]["test"],
+        "land_queue::fixes_bug"
+    );
+    assert_eq!(snap_with_trace["runtime_trace"]["resolved_errors"], 1);
+    assert!(snap_with_trace["runtime_trace_round_id"].as_i64().is_some());
+
+    let (st, trace_ok) = send_req(
+        &app,
+        loopback_get(&format!(
+            "/api/v1/paseo/threads/runs/{run_id}/runtime-trace"
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "trace_ok={trace_ok}");
+    assert_eq!(trace_ok["run_id"], run_id);
+    assert_eq!(
+        trace_ok["round_id"],
+        snap_with_trace["runtime_trace_round_id"]
+    );
+    assert_eq!(
+        trace_ok["trace_diff"]["summary"]["test"],
+        "land_queue::fixes_bug"
+    );
+
+    let (st, public_trace_ok) = send_req(
+        &app,
+        loopback_get(&format!("/api/v1/runs/{run_id}/runtime-trace")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "public_trace_ok={public_trace_ok}");
+    assert_eq!(
+        public_trace_ok["trace_diff"]["summary"]["resolved_errors"],
+        1
+    );
+
+    // A newer passing regression_proof round without trace_diff must suppress
+    // the older round's trace rather than falling back to stale evidence.
+    write_db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            round: 2,
+            kind: "regression_proof".to_owned(),
+            head: Some("b".repeat(40)),
+            started: "2026-12-28T20:01:00+00:00".to_owned(),
+            finished: Some("2026-12-28T20:01:05+00:00".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(
+                json!({
+                    "test": "land_queue::fixes_bug",
+                    "workspace": ".",
+                    "baseline_outcome": "failed",
+                    "candidate_outcome": "passed",
+                })
+                .to_string(),
+            ),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+    let (st, stale_suppressed) = send_req(
+        &app,
+        loopback_get(&format!(
+            "/api/v1/paseo/threads/runs/{run_id}/runtime-trace"
+        )),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "stale trace must be suppressed: {stale_suppressed}"
+    );
+    let (st, snap_after_suppressed) = send_req(
+        &app,
+        loopback_get(&format!("/api/v1/paseo/threads/runs/{run_id}")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(snap_after_suppressed.get("runtime_trace").is_none());
+
     close_writer(writer).await;
 }

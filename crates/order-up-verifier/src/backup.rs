@@ -687,7 +687,9 @@ mod tests {
     #[test]
     fn shared_ancestor_above_private_parent_requires_anchor() {
         let shared = private_tempdir();
-        std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o2777)).unwrap();
+        // Use 0o0777 (world/group-writable, non-sticky) without setgid (0o2000),
+        // which fails with EPERM inside user-namespace Nix build sandboxes.
+        std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o0777)).unwrap();
         let mut builder = tempfile::Builder::new();
         builder.permissions(std::fs::Permissions::from_mode(0o700));
         let parent = builder.tempdir_in(shared.path()).unwrap();

@@ -34,6 +34,10 @@ pub const STAGE_FAILED_EXIT_CODE: i32 = 20;
 /// Maximum byte size accepted for the privileged verifier control record.
 pub const MAX_CONTROL_RECORD_BYTES: usize = 4096;
 
+/// Maximum byte size accepted for a local `regression-proof` control record
+/// carrying bounded `spanshot` runtime trace evidence (`<= 96 KiB` plus control envelope).
+pub const MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES: usize = 128 * 1024;
+
 /// Maximum retained UTF-8 byte length of the sanitized diagnostic tail.
 pub const MAX_DIAGNOSTIC_TAIL_BYTES: usize = 12 * 1024;
 
@@ -795,6 +799,8 @@ pub struct RegressionProofEvidence {
     pub candidate_outcome: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_diff: Option<order_up_core::runtime_trace::RuntimeTraceDiffEvidence>,
 }
 
 /// Validated static verification-bootstrap evidence returned by `phase = "bootstrap-verify"`.
@@ -1129,6 +1135,8 @@ pub struct RawRegressionProof {
     pub candidate_outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_diff: Option<order_up_core::runtime_trace::RuntimeTraceDiffEvidence>,
 }
 
 impl RawRegressionProof {
@@ -1178,12 +1186,20 @@ impl RawRegressionProof {
             512,
             "Invalid regression_proof in verifier result",
         )?;
+        if let Some(ref td) = self.trace_diff {
+            if td.summary.test != self.test || td.validate().is_err() {
+                return Err(AdapterError::malformed(
+                    "Invalid trace_diff in verifier regression_proof result",
+                ));
+            }
+        }
         Ok(RegressionProofEvidence {
             test: self.test,
             workspace: self.workspace,
             baseline_outcome: self.baseline_outcome,
             candidate_outcome: self.candidate_outcome,
             overlay_paths,
+            trace_diff: self.trace_diff,
         })
     }
 }
@@ -1428,7 +1444,11 @@ impl RawControlRecord {
     /// Parse bounded raw control-FD bytes into a typed [`RawControlRecord`],
     /// rejecting duplicate JSON object keys at any depth before deserialization.
     pub fn parse_unique_json(raw: &[u8]) -> AdapterResult<Self> {
-        if raw.is_empty() || raw.len() > MAX_CONTROL_RECORD_BYTES {
+        Self::parse_unique_json_with_limit(raw, MAX_CONTROL_RECORD_BYTES)
+    }
+
+    fn parse_unique_json_with_limit(raw: &[u8], max_bytes: usize) -> AdapterResult<Self> {
+        if raw.is_empty() || raw.len() > max_bytes {
             return Err(AdapterError::malformed(
                 "Missing or oversized verifier result",
             ));
@@ -1840,6 +1860,14 @@ fn parse_requested_acceptance_tests(request: &VerifierRequest) -> AdapterResult<
 }
 
 /// Validate a bounded verifier control record against the request and exit code
+fn control_record_limit(request: &VerifierRequest) -> usize {
+    if request.phase == VerifierPhase::RegressionProof {
+        MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES
+    } else {
+        MAX_CONTROL_RECORD_BYTES
+    }
+}
+
 /// (`verification_result.py::read`).
 pub fn parse_control_record(
     raw: &[u8],
@@ -1849,7 +1877,7 @@ pub fn parse_control_record(
     request: &VerifierRequest,
     exit_code: i32,
 ) -> AdapterResult<VerificationEvidence> {
-    RawControlRecord::parse_unique_json(raw)?
+    RawControlRecord::parse_unique_json_with_limit(raw, control_record_limit(request))?
         .into_evidence(log_file, log_start, log_end, request, exit_code)
 }
 
@@ -1858,7 +1886,8 @@ pub(crate) fn parse_control_record_without_log(
     request: &VerifierRequest,
     exit_code: i32,
 ) -> AdapterResult<VerificationEvidence> {
-    RawControlRecord::parse_unique_json(raw)?.into_evidence_without_log(request, exit_code)
+    RawControlRecord::parse_unique_json_with_limit(raw, control_record_limit(request))?
+        .into_evidence_without_log(request, exit_code)
 }
 
 /// Async trait abstracting privileged `order-up-expo` execution.
@@ -3193,7 +3222,7 @@ impl Verifier for KitchenCheckRunner {
             if exit_code == 0 || exit_code == STAGE_FAILED_EXIT_CODE {
                 ctrl.seek(SeekFrom::Start(0))?;
                 let mut raw = Vec::new();
-                ctrl.take((MAX_CONTROL_RECORD_BYTES + 1) as u64)
+                ctrl.take((control_record_limit(request) + 1) as u64)
                     .read_to_end(&mut raw)?;
                 let evidence = parse_control_record(
                     &raw,
@@ -4704,8 +4733,129 @@ mod remote_ci_tests {
                 baseline_outcome: "failed".to_owned(),
                 candidate_outcome: "passed".to_owned(),
                 overlay_paths: vec!["tests/orders_test.rs".to_owned()],
+                trace_diff: None,
             })
         );
+
+        // Optional validated trace_diff passes through cleanly — including payloads
+        // larger than the 4 KiB standard control-record cap — while mismatched test
+        // names are rejected and non-regression-proof phases still enforce 4 KiB.
+        let large_before: Vec<_> = (0..12)
+            .map(|i| order_up_core::runtime_trace::RuntimeTraceRecord {
+                v: 1,
+                root: order_up_core::runtime_trace::RuntimeSpanNode {
+                    name: format!("midnight.boundary.case_{i}"),
+                    target: "order_up_controller::orders".to_owned(),
+                    at: Some(format!(
+                        "crates/order-up-controller/src/orders.rs:{}",
+                        100 + i
+                    )),
+                    dur_us: 15_000 + i as u64,
+                    fields: std::collections::BTreeMap::from([
+                        ("order_id".to_owned(), "u64".to_owned()),
+                        ("window".to_owned(), "str(16)".to_owned()),
+                    ]),
+                    marks: vec![order_up_core::runtime_trace::RuntimeMark {
+                        level: order_up_core::runtime_trace::RuntimeMarkLevel::Error,
+                        at: format!("crates/order-up-controller/src/orders.rs:{}", 120 + i),
+                        target: "order_up_controller::orders".to_owned(),
+                        message: None,
+                    }],
+                    children: vec![order_up_core::runtime_trace::RuntimeSpanChild::Folded(
+                        order_up_core::runtime_trace::RuntimeFoldedGroup {
+                            name: "db.fetch_cutoff".to_owned(),
+                            target: "order_up_db::orders".to_owned(),
+                            count: 4,
+                            total_us: 2_400,
+                            max_us: 900,
+                            errors: 0,
+                        },
+                    )],
+                },
+            })
+            .collect();
+        let valid_trace_diff =
+            order_up_core::runtime_trace::RuntimeTraceDiffEvidence::build_bounded(
+                "midnight_utc_boundary",
+                large_before,
+                Vec::new(),
+                order_up_core::runtime_trace::RuntimeTraceDiff {
+                    before_traces: 12,
+                    after_traces: 12,
+                    first_divergence: None,
+                    changes: Vec::new(),
+                    hidden_by_folding: 0,
+                },
+            )
+            .unwrap();
+        let with_trace = json!({
+            "head": "a".repeat(40),
+            "phase": "regression-proof",
+            "passed": true,
+            "regression_proof": {
+                "test": "midnight_utc_boundary",
+                "workspace": ".",
+                "baseline_outcome": "failed",
+                "candidate_outcome": "passed",
+                "overlay_paths": ["tests/orders_test.rs"],
+                "trace_diff": valid_trace_diff,
+            }
+        });
+        let with_trace_bytes = with_trace.to_string().into_bytes();
+        assert!(
+            with_trace_bytes.len() > MAX_CONTROL_RECORD_BYTES,
+            "test fixture must exceed 4 KiB to exercise regression-proof control bound (len={})",
+            with_trace_bytes.len()
+        );
+        let ev_trace =
+            parse_control_record(&with_trace_bytes, &mut log_file, 0, 34, &req, 0).unwrap();
+        assert_eq!(
+            ev_trace
+                .regression_proof
+                .as_ref()
+                .and_then(|rp| rp.trace_diff.as_ref())
+                .map(|td| td.summary.test.as_str()),
+            Some("midnight_utc_boundary")
+        );
+
+        let non_rp_req = VerifierRequest {
+            phase: VerifierPhase::Quick,
+            ..req.clone()
+        };
+        assert!(
+            parse_control_record_without_log(&with_trace_bytes, &non_rp_req, 0).is_err(),
+            "non-regression-proof phases must still reject control records over 4 KiB"
+        );
+
+        let mismatched_trace =
+            order_up_core::runtime_trace::RuntimeTraceDiffEvidence::build_bounded(
+                "other_test",
+                Vec::new(),
+                Vec::new(),
+                order_up_core::runtime_trace::RuntimeTraceDiff::default(),
+            )
+            .unwrap();
+        let bad_trace = json!({
+            "head": "a".repeat(40),
+            "phase": "regression-proof",
+            "passed": true,
+            "regression_proof": {
+                "test": "midnight_utc_boundary",
+                "workspace": ".",
+                "baseline_outcome": "failed",
+                "candidate_outcome": "passed",
+                "trace_diff": mismatched_trace,
+            }
+        });
+        assert!(parse_control_record(
+            bad_trace.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            34,
+            &req,
+            0
+        )
+        .is_err());
 
         // Missing regression_proof on exit 0 must be rejected.
         let missing = json!({

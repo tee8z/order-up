@@ -1283,6 +1283,45 @@ pub async fn paseo_thread_run_detail(
     }
 }
 
+/// `GET /api/v1/runs/{id}/runtime-trace` — bounded `spanshot` before/after runtime
+/// trace diff captured during regression proof for run `id`.
+pub async fn run_runtime_trace(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_runtime_trace(&id).await {
+        Ok(Some(record)) => json_ok(record),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("runtime trace diff for run {id}")),
+        ),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/paseo/threads/runs/{id}/runtime-trace` — read-only runtime trace
+/// diff drill-down for a Paseo-bound run card.
+pub async fn paseo_thread_run_runtime_trace(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_thread_snapshot(&id, i64::MAX).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_error(&state, OrderUpError::NotFound(format!("bound run {id}"))),
+        Err(err) => return api_error(&state, err),
+    }
+    match state.db.run_runtime_trace(&id).await {
+        Ok(Some(record)) => json_ok(record),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("runtime trace diff for run {id}")),
+        ),
+        Err(err) => api_error(&state, err),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct AttemptTranscriptQuery {
     #[serde(default)]

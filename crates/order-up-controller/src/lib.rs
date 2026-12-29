@@ -125,3 +125,239 @@ where
     }
     unreachable!()
 }
+
+/// Automatically installs `spanshot::CompactTreeLayer` in `cargo test` binaries
+/// whenever `ORDER_UP_TRACE_FILE` (or verifier-injected `SPANSHOT_FILE`) is set.
+/// Pure no-op when unset.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn init_spanshot_for_cargo_test() {
+    use std::cell::Cell;
+    use tracing::span::Id;
+    use tracing::Subscriber;
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+    use tracing_subscriber::registry::LookupSpan;
+
+    thread_local! {
+        static THREAD_PANIC_EPOCH: Cell<u64> = const { Cell::new(0) };
+        static MARKED_PANIC_EPOCH: Cell<u64> = const { Cell::new(0) };
+    }
+
+    struct PanicMarkLayer;
+    impl<S> Layer<S> for PanicMarkLayer
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+    {
+        fn on_exit(&self, id: &Id, _ctx: Context<'_, S>) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let epoch = THREAD_PANIC_EPOCH.with(Cell::get);
+            if epoch == 0 {
+                return;
+            }
+            let already_marked = MARKED_PANIC_EPOCH.with(|marked| {
+                if marked.get() == epoch {
+                    true
+                } else {
+                    marked.set(epoch);
+                    false
+                }
+            });
+            if !already_marked {
+                // Emitted during unwind after inner span-recording locks have been released;
+                // catch_unwind prevents any secondary panic from aborting during unwind.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tracing::error!(parent: id.clone(), panic = true);
+                }));
+            }
+        }
+    }
+
+    let cfg = match spanshot::TraceConfig::from_env_prefix("ORDER_UP_TRACE") {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => spanshot::TraceConfig::from_env_prefix(spanshot::DEFAULT_ENV_PREFIX)
+            .ok()
+            .flatten(),
+        Err(err) => {
+            eprintln!("order-up-controller test trace disabled: {err}");
+            None
+        }
+    };
+    let Some((path, mut config)) = cfg else {
+        return;
+    };
+    // Enforce shape-only recording in test binaries: prevents secret leakage and
+    // avoids invoking user Debug/Error formatters inside spanshot 0.1.1 extension locks.
+    config.plain_fields.clear();
+    let layer = match spanshot::CompactTreeLayer::append_to(&path, config) {
+        Ok(layer) => layer,
+        Err(err) => {
+            eprintln!("order-up-controller test trace disabled: {err}");
+            return;
+        }
+    };
+    let subscriber = tracing_subscriber::registry()
+        .with(layer)
+        .with(PanicMarkLayer);
+    if tracing::subscriber::set_global_default(subscriber).is_ok() {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Never dispatch tracing events or acquire locks from the panic hook.
+            THREAD_PANIC_EPOCH.with(|epoch| {
+                let next = epoch.get().wrapping_add(1);
+                epoch.set(if next == 0 { 1 } else { next });
+            });
+            previous(info);
+        }));
+    }
+}
+
+#[cfg(test)]
+mod test_trace_emission_tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cargo_test_binary_emits_spans_and_marks_panics_when_trace_env_is_set() {
+        if std::env::var_os("ORDER_UP_TEST_TRACE_CHILD").is_some() {
+            let _ = std::panic::catch_unwind(|| {
+                let _root =
+                    tracing::info_span!("test.regression_root", token = "secret-val-123").entered();
+                let _inner = tracing::info_span!("test.failing_step").entered();
+                panic!("sensitive-assertion-payload-xyz");
+            });
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let trace_file = dir.path().join("cargo-test-trace.jsonl");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_trace_emission_tests::cargo_test_binary_emits_spans_and_marks_panics_when_trace_env_is_set",
+            ])
+            .env("ORDER_UP_TEST_TRACE_CHILD", "1")
+            .env_remove("ORDER_UP_TRACE_FILE")
+            .env_remove("ORDER_UP_TRACE_PLAIN_FIELDS")
+            .env("SPANSHOT_FILE", &trace_file)
+            .env("SPANSHOT_SLOW_MS", "0")
+            .env_remove("SPANSHOT_PLAIN_FIELDS")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test process failed: {status}");
+
+        let raw = std::fs::read_to_string(&trace_file).unwrap();
+        assert!(!raw.contains("secret-val-123"), "span value leaked: {raw}");
+        assert!(
+            !raw.contains("sensitive-assertion-payload-xyz"),
+            "panic payload leaked: {raw}"
+        );
+        let records = spanshot::read_traces(&trace_file).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].root.name, "test.regression_root");
+        assert_eq!(records[0].root.fields["token"], "str(14)");
+        assert!(records[0].root.has_error(), "{records:?}");
+        assert!(
+            records[0].root.marks.is_empty(),
+            "outer root must not duplicate inner panic mark: {:?}",
+            records[0].root.marks
+        );
+    }
+
+    #[test]
+    fn subscriber_originated_panic_during_span_record_does_not_deadlock() {
+        use std::sync::Mutex;
+
+        struct PanickingDebug;
+        impl std::fmt::Debug for PanickingDebug {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("subscriber-record-debug-payload");
+            }
+        }
+
+        // Scoped subscriber holding a non-reentrant mutex when a panic occurs:
+        // a panic hook that synchronously dispatches tracing events would deadlock here.
+        struct LockedPanicSubscriber {
+            guard: Mutex<()>,
+        }
+        impl tracing::Subscriber for LockedPanicSubscriber {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {
+                let _lock = self.guard.lock().unwrap();
+                panic!("locked-subscriber-record-panic");
+            }
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {
+                // Would deadlock if re-entered from the panic hook while `record` holds `guard`.
+                let _lock = self.guard.lock().unwrap();
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        if std::env::var_os("ORDER_UP_TEST_TRACE_PANIC_RECORD_CHILD").is_some() {
+            // 1. Test ctor clears plain_fields so spanshot 0.1.1 never invokes user Debug
+            //    under span extension locks even when *_PLAIN_FIELDS is set in the env.
+            {
+                let span =
+                    tracing::info_span!("test.record_shape_only", boom = tracing::field::Empty);
+                let _guard = span.enter();
+                span.record("boom", tracing::field::debug(&PanickingDebug));
+            }
+            // 2. A subscriber-originated panic while holding a non-reentrant mutex must
+            //    not deadlock in the global panic hook.
+            let scoped = LockedPanicSubscriber {
+                guard: Mutex::new(()),
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tracing::subscriber::with_default(scoped, || {
+                    let span = tracing::info_span!("locked", v = tracing::field::Empty);
+                    span.record("v", 1_u64);
+                });
+            }));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let trace_file = dir.path().join("record-panic.jsonl");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_trace_emission_tests::subscriber_originated_panic_during_span_record_does_not_deadlock",
+            ])
+            .env("ORDER_UP_TEST_TRACE_PANIC_RECORD_CHILD", "1")
+            .env("ORDER_UP_TRACE_FILE", &trace_file)
+            .env("ORDER_UP_TRACE_SLOW_MS", "0")
+            .env("ORDER_UP_TRACE_PLAIN_FIELDS", "boom")
+            .env_remove("SPANSHOT_FILE")
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child deadlocked during subscriber-originated panic in span.record()");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "child exited abnormally: {status}");
+        let raw = std::fs::read_to_string(&trace_file).unwrap();
+        assert!(!raw.contains("subscriber-record-debug-payload"), "{raw}");
+        assert!(!raw.contains("locked-subscriber-record-panic"), "{raw}");
+        let records = spanshot::read_traces(&trace_file).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].root.name, "test.record_shape_only");
+        assert_eq!(records[0].root.fields["boom"], "dbg");
+    }
+}

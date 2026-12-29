@@ -39,6 +39,8 @@ For a supported Rust `regression-fix` task, the `regression-proof` stage checks 
 
 If both runs pass, the test did not demonstrate the original defect.
 A compilation failure on the base also fails to establish the defect.
+When the test emits `spanshot` traces, the verifier also records before and after span trees and attaches a bounded runtime trace diff.
+Repositories can declare an optional `[trace]` section (`env_prefix` and `slow_ms`) in `.order-up.toml`; otherwise the verifier uses `SPANSHOT` with a 5 ms threshold.
 See the [regression verifier](../crates/order-up-verifier/src/tasks.rs) for test and workspace restrictions.
 
 ## Read the pull request evidence

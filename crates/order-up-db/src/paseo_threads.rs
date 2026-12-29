@@ -221,6 +221,94 @@ async fn card_history(conn: &mut SqliteConnection, run: &RunRow) -> Result<CardH
     })
 }
 
+/// Latest persisted runtime trace diff for one run (from its current passing
+/// `regression_proof` round).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRuntimeTraceRecord {
+    pub round_id: i64,
+    pub run_id: String,
+    pub attempt: i64,
+    pub head: Option<String>,
+    pub outcome: Option<String>,
+    pub started: Option<String>,
+    pub finished: Option<String>,
+    pub trace_diff: order_up_core::runtime_trace::RuntimeTraceDiffEvidence,
+}
+
+/// Loads the latest applicable passing `regression_proof` runtime trace diff for `run_id`.
+///
+/// Scopes strictly to the run's current `attempt`, latest `regression_proof` round
+/// on that attempt, a `"pass"` outcome, and the run's active head (`published_head`
+/// when present, otherwise `head`) so stale traces from earlier attempts, commits,
+/// failed proofs, or superseded traceless proofs are never returned.
+pub(crate) async fn latest_run_runtime_trace(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Option<RunRuntimeTraceRecord>> {
+    let Some(run_row) = sqlx::query("SELECT attempt, head, published_head FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    let current_attempt: i64 = run_row.try_get("attempt").map_err(db_err)?;
+    let run_head: Option<String> = run_row.try_get("head").map_err(db_err)?;
+    let published_head: Option<String> = run_row.try_get("published_head").map_err(db_err)?;
+    let expected_head = published_head.or(run_head);
+
+    let Some(row) = sqlx::query(
+        "SELECT id, attempt, head, outcome, started, finished, detail FROM rounds
+         WHERE run_id = ? AND attempt = ? AND kind = 'regression_proof'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .bind(current_attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+
+    let outcome: Option<String> = row.try_get("outcome").map_err(db_err)?;
+    if outcome.as_deref() != Some("pass") {
+        return Ok(None);
+    }
+    let round_head: Option<String> = row.try_get("head").map_err(db_err)?;
+    if let Some(expected) = expected_head.as_deref() {
+        if round_head.as_deref() != Some(expected) {
+            return Ok(None);
+        }
+    }
+    let Some(raw): Option<String> = row.try_get("detail").map_err(db_err)? else {
+        return Ok(None);
+    };
+    let Ok(order_up_core::rounds::RoundDetail::RegressionProof(rp)) =
+        order_up_core::rounds::RoundDetail::parse_for_kind("regression_proof", &raw)
+    else {
+        return Ok(None);
+    };
+    let Some(trace_diff) = rp.trace_diff else {
+        return Ok(None);
+    };
+    if trace_diff.validate().is_err() {
+        return Ok(None);
+    }
+
+    Ok(Some(RunRuntimeTraceRecord {
+        round_id: row.try_get("id").map_err(db_err)?,
+        run_id: run_id.to_owned(),
+        attempt: row.try_get("attempt").map_err(db_err)?,
+        head: round_head,
+        outcome,
+        started: row.try_get("started").map_err(db_err)?,
+        finished: row.try_get("finished").map_err(db_err)?,
+        trace_diff,
+    }))
+}
+
 /// Complete live card snapshot for one Paseo-bound run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunThreadSnapshot {
@@ -247,6 +335,10 @@ pub struct RunThreadSnapshot {
     pub shares: Vec<crate::run_shares::RunShare>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<CardHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_trace: Option<order_up_core::runtime_trace::RuntimeTraceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_trace_round_id: Option<i64>,
     pub attempts: Vec<RunWorkerSession>,
     pub events: Vec<RunThreadEvent>,
     pub latest_seq: i64,
@@ -1843,6 +1935,15 @@ pub(crate) async fn snapshot_for_view(
         }
     }
 
+    let (runtime_trace, runtime_trace_round_id) = if delivery {
+        (None, None)
+    } else {
+        match latest_run_runtime_trace(conn, run_id).await? {
+            Some(rec) => (Some(rec.trace_diff.summary), Some(rec.round_id)),
+            None => (None, None),
+        }
+    };
+
     Ok(Some(RunThreadSnapshot {
         reconciliation_issue: crate::needs_you::lookup_issue(conn, &run).await?,
         history: if matches!(view, ThreadView::Detail(0)) {
@@ -1850,6 +1951,8 @@ pub(crate) async fn snapshot_for_view(
         } else {
             None
         },
+        runtime_trace,
+        runtime_trace_round_id,
         shares: if delivery {
             Vec::new()
         } else {

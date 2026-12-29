@@ -419,6 +419,32 @@ fn trim_sandbox_receipt_to_limit(receipt: &mut Value) -> Result<Vec<u8>> {
         }
     }
     let bytes = serde_json::to_vec(receipt)?;
+    if bytes.len() <= MAX_CONTROL_RECORD_BYTES {
+        return Ok(bytes);
+    }
+    if let Some(td) = receipt["control"]
+        .as_object_mut()
+        .and_then(|c| c.get_mut("regression_proof"))
+        .and_then(Value::as_object_mut)
+        .and_then(|rp| rp.get_mut("trace_diff"))
+        .and_then(Value::as_object_mut)
+    {
+        td.remove("before");
+        td.remove("after");
+        td.insert("truncated".into(), Value::Bool(true));
+    }
+    let bytes = serde_json::to_vec(receipt)?;
+    if bytes.len() <= MAX_CONTROL_RECORD_BYTES {
+        return Ok(bytes);
+    }
+    if let Some(rp) = receipt["control"]
+        .as_object_mut()
+        .and_then(|c| c.get_mut("regression_proof"))
+        .and_then(Value::as_object_mut)
+    {
+        rp.remove("trace_diff");
+    }
+    let bytes = serde_json::to_vec(receipt)?;
     ensure!(
         bytes.len() <= MAX_CONTROL_RECORD_BYTES,
         "oversized sandbox receipt"
@@ -808,6 +834,34 @@ mod tests {
         );
         assert!(receipt["control"].get("phase_durations_ms").is_none());
         assert!(receipt["control"].get("timings_ms").is_some());
+
+        // Regression-proof trace_diff is trimmed/dropped so sandbox termination
+        // receipts never fail on Kubernetes's 4 KiB termination-log ceiling.
+        let mut rp_receipt = json!({
+            "task_id": "task-rp",
+            "base": "a".repeat(40),
+            "stage_hash": "b".repeat(64),
+            "profile_hash": "c".repeat(64),
+            "control": {
+                "head": "d".repeat(40),
+                "phase": "regression-proof",
+                "passed": true,
+                "regression_proof": {
+                    "test": "t::bug",
+                    "workspace": ".",
+                    "baseline_outcome": "failed",
+                    "candidate_outcome": "passed",
+                    "trace_diff": {
+                        "summary": { "test": "t::bug", "headline": "1 error resolved" },
+                        "before": ["y".repeat(6000)],
+                        "after": []
+                    }
+                }
+            }
+        });
+        let rp_bytes = trim_sandbox_receipt_to_limit(&mut rp_receipt).unwrap();
+        assert!(rp_bytes.len() <= MAX_CONTROL_RECORD_BYTES);
+        assert_eq!(rp_receipt["control"]["regression_proof"]["test"], "t::bug");
     }
 
     #[test]

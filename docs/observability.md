@@ -245,7 +245,9 @@ The CLI reads version 1 JSONL recordings from earlier Order Up builds and other 
 `order-up-server` and `order-up` both call `spanshot::try_init_from_env("ORDER_UP_TRACE")` at startup.
 Use `ORDER_UP_TRACE` for `<PREFIX>` in the CLI help.
 With `ORDER_UP_TRACE_FILE` unset they behave exactly as before. A bad trace setting prints a warning and never blocks startup.
-Other binaries, including the verifier, do not record.
+`cargo test` binaries in instrumented Order Up crates also initialize `spanshot` automatically when `ORDER_UP_TRACE_FILE` or `SPANSHOT_FILE` is set.
+When recording is enabled during tests, panics emit a shape-only `ERROR` mark on the active span without copying assertion payloads.
+During `regression-proof`, `order-up-verifier` captures before and after traces automatically, diffs them, and attaches the bounded summary to review, PR evidence and the Paseo run card.
 
 These paths carry spans today. Everything else stays silent.
 

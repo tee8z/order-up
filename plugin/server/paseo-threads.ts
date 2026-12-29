@@ -22,8 +22,10 @@ import {
   orderUpThreadRunCancel,
   orderUpThreadRunReply,
   orderUpThreadRunRetry,
+  orderUpThreadRunRuntimeTrace,
   orderUpThreadRunSnapshot,
   orderUpThreadRunSubscribe,
+  runRuntimeTraceSchema,
   runThreadSnapshotSchema,
   currentFeedback,
   matchesShare,
@@ -1075,6 +1077,18 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
       throw new Error(extractErrorMessage(reply.body, `Could not read attempt transcript (HTTP ${reply.status}).`));
     }
     return attemptTranscriptSchema.parse(JSON.parse(reply.body));
+  });
+
+  server.handle(orderUpThreadRunRuntimeTrace, async ({ runId }, { paseo }) => {
+    reconciler.attach(paseo);
+    const reply = await orderUpGet(
+      `/api/v1/paseo/threads/runs/${encodeURIComponent(runId)}/runtime-trace`,
+      { timeoutMs: 15_000, maxBytes: 196_608, env },
+    );
+    if (reply.status !== 200) {
+      throw new Error(extractErrorMessage(reply.body, `Could not read runtime trace diff (HTTP ${reply.status}).`));
+    }
+    return runRuntimeTraceSchema.parse(JSON.parse(reply.body));
   });
 
   // Trusted daemon hook: captures verified (owner, server_id, agent_id, workspace_id)

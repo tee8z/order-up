@@ -26,6 +26,7 @@ authors = ["order up contributors"]
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8.9"
+ctor = "1.0.15"
 hex = "0.4"
 http-body-util = "0.1.5"
 hyper = { version = "1.13", features = ["http1", "server"] }

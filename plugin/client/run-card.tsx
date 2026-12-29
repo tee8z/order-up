@@ -28,6 +28,8 @@ import {
   type RunWorkerSession,
 } from "../shared/paseo-threads";
 import { RunProgress, toneColor } from "./run-progress-view";
+import { buildTraceProofKey } from "./runtime-trace";
+import { RuntimeTraceSection } from "./runtime-trace-view";
 
 function AttemptRow({
   runId,
@@ -230,6 +232,21 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
 
       {!readOnly && snapshot && view ? (
         <RunProgress key={snapshot.run_id} snapshot={snapshot} colors={colors} headline={view.headline} tone={view.tone}>
+          {snapshot.runtime_trace ? (
+            <RuntimeTraceSection
+              runId={snapshot.run_id}
+              attempt={snapshot.attempt}
+              roundId={snapshot.runtime_trace_round_id ?? null}
+              proofKey={buildTraceProofKey({
+                runId: snapshot.run_id,
+                attempt: snapshot.attempt,
+                roundId: snapshot.runtime_trace_round_id,
+                summary: snapshot.runtime_trace,
+              })}
+              summary={snapshot.runtime_trace}
+              colors={colors}
+            />
+          ) : null}
           <View style={styles.attemptsList}>
             {snapshot.attempts.length > 0 ? (
               snapshot.attempts.map((session) => (

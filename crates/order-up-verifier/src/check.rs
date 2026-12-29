@@ -2751,21 +2751,25 @@ async fn plan_command_execution(
                 false,
                 work.parent().unwrap_or(workspace),
                 jobs,
+                policy.trace.as_ref(),
             ) {
                 Ok(rp) => {
                     println!("KITCHEN_PHASE_PASS regression-proof {actual}");
                     let _ = std::io::stdout().flush();
+                    let mut rp_json = serde_json::json!({
+                        "test": rp.test,
+                        "workspace": rp.workspace,
+                        "baseline_outcome": "failed",
+                        "candidate_outcome": "passed",
+                        "overlay_paths": rp.overlay_paths,
+                    });
+                    if let Some(trace_diff) = rp.trace_diff {
+                        if let Some(obj) = rp_json.as_object_mut() {
+                            obj.insert("trace_diff".into(), serde_json::to_value(trace_diff)?);
+                        }
+                    }
                     let mut extra = Map::new();
-                    extra.insert(
-                        "regression_proof".into(),
-                        serde_json::json!({
-                            "test": rp.test,
-                            "workspace": rp.workspace,
-                            "baseline_outcome": "failed",
-                            "candidate_outcome": "passed",
-                            "overlay_paths": rp.overlay_paths,
-                        }),
-                    );
+                    extra.insert("regression_proof".into(), rp_json);
                     Ok(CommandPlan::EarlyReturn(VerifyOutcome::Passed(extra)))
                 }
                 Err(StageRunError::CommandFailed(msg)) => {
@@ -3895,12 +3899,16 @@ pub async fn run_check_cli(inputs: &Path, workspace: &Path, data_dir: &Path) -> 
     }
 }
 
-/// Ensures optional phase telemetry fields never push the verifier control record
-/// past `MAX_CONTROL_RECORD_BYTES` (4096 bytes).
+/// Ensures optional phase telemetry (and optional regression-proof `trace_diff`)
+/// never push the verifier control record past the accepted control-FD limit.
 fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
-    const LIMIT: usize = order_up_adapters::verifier::MAX_CONTROL_RECORD_BYTES - 1;
+    let limit = if outcome.contains_key("regression_proof") {
+        order_up_adapters::verifier::MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES - 1
+    } else {
+        order_up_adapters::verifier::MAX_CONTROL_RECORD_BYTES - 1
+    };
     let fits =
-        |m: &Map<String, Value>| serde_json::to_vec(m).is_ok_and(|bytes| bytes.len() <= LIMIT);
+        |m: &Map<String, Value>| serde_json::to_vec(m).is_ok_and(|bytes| bytes.len() <= limit);
     if fits(outcome) {
         return;
     }
@@ -3913,6 +3921,28 @@ fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
         return;
     }
     outcome.remove("phase_durations_ms");
+    if fits(outcome) {
+        return;
+    }
+    if let Some(td) = outcome
+        .get_mut("regression_proof")
+        .and_then(Value::as_object_mut)
+        .and_then(|rp| rp.get_mut("trace_diff"))
+        .and_then(Value::as_object_mut)
+    {
+        td.remove("before");
+        td.remove("after");
+        td.insert("truncated".into(), Value::Bool(true));
+    }
+    if fits(outcome) {
+        return;
+    }
+    if let Some(rp) = outcome
+        .get_mut("regression_proof")
+        .and_then(Value::as_object_mut)
+    {
+        rp.remove("trace_diff");
+    }
 }
 
 #[cfg(test)]
@@ -4859,6 +4889,42 @@ mod tests {
         assert!(drop_dead.contains_key("skipped_phases"));
         assert!(drop_dead.contains_key("phase_durations_ms"));
         assert!(serde_json::to_vec(&Value::Object(drop_dead)).unwrap().len() < max_bytes);
+
+        // 5. Regression-proof control records allow up to 128 KiB and trim optional
+        //    `trace_diff` (first trees, then dropping `trace_diff`) if still over budget.
+        let rp_limit = order_up_adapters::verifier::MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES;
+        let mut rp_big = Map::new();
+        rp_big.insert("head".into(), json!("a".repeat(40)));
+        rp_big.insert("phase".into(), json!("regression-proof"));
+        rp_big.insert("passed".into(), json!(true));
+        rp_big.insert(
+            "regression_proof".into(),
+            json!({
+                "test": "t::bug",
+                "workspace": ".",
+                "baseline_outcome": "failed",
+                "candidate_outcome": "passed",
+                "trace_diff": {
+                    "summary": { "test": "t::bug", "headline": "1 error resolved" },
+                    "before": ["x".repeat(130 * 1024)],
+                    "after": []
+                }
+            }),
+        );
+        trim_optional_telemetry_to_control_limit(&mut rp_big);
+        assert!(
+            serde_json::to_vec(&Value::Object(rp_big.clone()))
+                .unwrap()
+                .len()
+                < rp_limit
+        );
+        assert!(rp_big["regression_proof"]["trace_diff"]
+            .get("before")
+            .is_none());
+        assert_eq!(
+            rp_big["regression_proof"]["trace_diff"]["truncated"],
+            json!(true)
+        );
     }
 
     #[test]

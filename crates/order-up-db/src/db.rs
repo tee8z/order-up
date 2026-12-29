@@ -1796,6 +1796,16 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn run_runtime_trace(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::paseo_threads::RunRuntimeTraceRecord>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::latest_run_runtime_trace(snap.conn(), run_id).await;
+        snap.rollback().await;
+        res
+    }
+
     pub async fn run_thread_snapshots_for_server(
         &self,
         paseo_server_id: Option<&str>,

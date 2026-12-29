@@ -44,6 +44,8 @@ uuid.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+ctor.workspace = true
 http-body-util.workspace = true
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }
+tracing-subscriber.workspace = true

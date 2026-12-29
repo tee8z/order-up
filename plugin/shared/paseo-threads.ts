@@ -120,6 +120,179 @@ export const runShareSchema = z.object({
 });
 export type RunShare = z.infer<typeof runShareSchema>;
 
+const safeNonNegInt = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+
+export const runtimeMarkSchema = z.object({
+  level: z.enum(["error", "warn"]),
+  at: z.string().max(128),
+  target: z.string().max(128),
+  message: z.null().optional(),
+});
+
+export const runtimeFoldedGroupSchema = z.object({
+  kind: z.literal("folded"),
+  name: z.string().max(128),
+  target: z.string().max(128),
+  count: safeNonNegInt,
+  total_us: safeNonNegInt,
+  max_us: safeNonNegInt,
+  errors: safeNonNegInt.default(0),
+});
+
+export type RuntimeMark = z.infer<typeof runtimeMarkSchema>;
+export type RuntimeFoldedGroup = z.infer<typeof runtimeFoldedGroupSchema>;
+
+export interface RuntimeSpanNode {
+  name: string;
+  target: string;
+  at?: string | null;
+  dur_us: number;
+  fields?: Record<string, string>;
+  marks?: RuntimeMark[];
+  children?: RuntimeSpanChild[];
+}
+
+export type RuntimeSpanChild =
+  | ({ kind: "span" } & RuntimeSpanNode)
+  | RuntimeFoldedGroup;
+
+export const runtimeSpanNodeSchema: z.ZodType<RuntimeSpanNode> = z.lazy(() =>
+  z.object({
+    name: z.string().max(128),
+    target: z.string().max(128),
+    at: z.string().max(128).nullable().optional(),
+    dur_us: safeNonNegInt,
+    fields: z.record(z.string().max(64), z.string().max(64)).default({}),
+    marks: z.array(runtimeMarkSchema).max(16).default([]),
+    children: z
+      .array(
+        z.union([
+          z.object({
+            kind: z.literal("span"),
+            name: z.string().max(128),
+            target: z.string().max(128),
+            at: z.string().max(128).nullable().optional(),
+            dur_us: safeNonNegInt,
+            fields: z.record(z.string().max(64), z.string().max(64)).default({}),
+            marks: z.array(runtimeMarkSchema).max(16).default([]),
+            children: z.array(z.lazy(() => runtimeSpanChildSchema)).default([]),
+          }),
+          runtimeFoldedGroupSchema,
+        ]),
+      )
+      .default([]),
+  }),
+);
+
+export const runtimeSpanChildSchema: z.ZodType<RuntimeSpanChild> = z.lazy(() =>
+  z.union([
+    z.object({
+      kind: z.literal("span"),
+      name: z.string().max(128),
+      target: z.string().max(128),
+      at: z.string().max(128).nullable().optional(),
+      dur_us: safeNonNegInt,
+      fields: z.record(z.string().max(64), z.string().max(64)).default({}),
+      marks: z.array(runtimeMarkSchema).max(16).default([]),
+      children: z.array(runtimeSpanChildSchema).default([]),
+    }),
+    runtimeFoldedGroupSchema,
+  ]),
+);
+
+export const runtimeTraceRecordSchema = z.object({
+  v: z.literal(1),
+  root: runtimeSpanNodeSchema,
+});
+
+export const runtimeTraceDivergenceSchema = z.object({
+  path: z.string().max(512),
+  before: z.string().max(160).nullable().optional(),
+  after: z.string().max(160).nullable().optional(),
+});
+
+export const runtimeTraceChangeSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("errors"),
+    path: z.string().max(512),
+    before: safeNonNegInt,
+    after: safeNonNegInt,
+    new_sites: z.array(z.string().max(128)).max(16).default([]),
+    gone_sites: z.array(z.string().max(128)).max(16).default([]),
+  }),
+  z.object({
+    kind: z.literal("added"),
+    path: z.string().max(512),
+    calls: safeNonNegInt,
+  }),
+  z.object({
+    kind: z.literal("removed"),
+    path: z.string().max(512),
+    calls: safeNonNegInt,
+  }),
+  z.object({
+    kind: z.literal("calls"),
+    path: z.string().max(512),
+    before: safeNonNegInt,
+    after: safeNonNegInt,
+  }),
+  z.object({
+    kind: z.literal("duration"),
+    path: z.string().max(512),
+    before_mean_us: safeNonNegInt,
+    after_mean_us: safeNonNegInt,
+  }),
+]);
+
+export const runtimeTraceDiffSchema = z.object({
+  before_traces: safeNonNegInt,
+  after_traces: safeNonNegInt,
+  first_divergence: runtimeTraceDivergenceSchema.nullable().optional(),
+  changes: z.array(runtimeTraceChangeSchema).max(48).default([]),
+  hidden_by_folding: safeNonNegInt.default(0),
+});
+
+export const runtimeTraceSummarySchema = z.object({
+  test: z.string().min(1).max(256),
+  before_traces: safeNonNegInt,
+  after_traces: safeNonNegInt,
+  first_divergence: runtimeTraceDivergenceSchema.nullable().optional(),
+  resolved_errors: safeNonNegInt.default(0),
+  new_errors: safeNonNegInt.default(0),
+  moved_errors: safeNonNegInt.default(0),
+  change_count: safeNonNegInt.default(0),
+  hidden_by_folding: safeNonNegInt.default(0),
+  headline: z.string().max(512),
+  top_changes: z.array(z.string().max(256)).max(6).default([]),
+});
+
+export const runtimeTraceDiffEvidenceSchema = z.object({
+  summary: runtimeTraceSummarySchema,
+  diff: runtimeTraceDiffSchema,
+  before: z.array(runtimeTraceRecordSchema).max(16).default([]),
+  after: z.array(runtimeTraceRecordSchema).max(16).default([]),
+  truncated: z.boolean().default(false),
+});
+
+export const runRuntimeTraceSchema = z.object({
+  round_id: safeNonNegInt,
+  run_id: z.string(),
+  attempt: safeNonNegInt,
+  head: z.string().nullable().optional(),
+  outcome: z.string().nullable().optional(),
+  started: z.string().nullable().optional(),
+  finished: z.string().nullable().optional(),
+  trace_diff: runtimeTraceDiffEvidenceSchema,
+});
+
+export type RuntimeTraceRecord = z.infer<typeof runtimeTraceRecordSchema>;
+export type RuntimeTraceDivergence = z.infer<typeof runtimeTraceDivergenceSchema>;
+export type RuntimeTraceChange = z.infer<typeof runtimeTraceChangeSchema>;
+export type RuntimeTraceDiff = z.infer<typeof runtimeTraceDiffSchema>;
+export type RuntimeTraceSummary = z.infer<typeof runtimeTraceSummarySchema>;
+export type RuntimeTraceDiffEvidence = z.infer<typeof runtimeTraceDiffEvidenceSchema>;
+export type RunRuntimeTrace = z.infer<typeof runRuntimeTraceSchema>;
+
 export const runThreadSnapshotSchema = z.object({
   binding: runPaseoBindingSchema,
   run_id: z.string(),
@@ -148,6 +321,8 @@ export const runThreadSnapshotSchema = z.object({
       started: z.string().nullable(), finished: z.string().nullable(),
     })),
   }).optional(),
+  runtime_trace: runtimeTraceSummarySchema.nullable().optional(),
+  runtime_trace_round_id: safeNonNegInt.nullable().optional(),
   attempts: z.array(runWorkerSessionSchema),
   events: z.array(runThreadEventSchema),
   latest_seq: z.number().int(),
@@ -315,6 +490,14 @@ export const orderUpThreadAttemptTranscript = defineRpc({
     tail: z.number().int().min(1).max(200).optional(),
   }),
   output: attemptTranscriptSchema,
+});
+
+export const orderUpThreadRunRuntimeTrace = defineRpc({
+  name: "order-up.thread.run.runtime-trace",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+  }),
+  output: runRuntimeTraceSchema,
 });
 
 export type CardTone = "active" | "warning" | "success" | "danger" | "muted";
