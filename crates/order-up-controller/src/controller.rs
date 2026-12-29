@@ -345,6 +345,7 @@ pub struct TickReport {
     pub outbox_flushed: usize,
     pub rollouts_collected: usize,
     pub prs_settled: usize,
+    pub auto_revisions_queued: usize,
     pub stations_visited: usize,
     pub offers_created: usize,
     pub land_merged: usize,
@@ -2800,7 +2801,28 @@ impl Controller {
             )
             .await
             {
-                Ok(settled) => report.prs_settled = settled,
+                Ok(watch_out) => {
+                    report.prs_settled = watch_out.settled;
+                    if !watch_out.owner_changes.is_empty() && Self::direct_queue_allowed() {
+                        match crate::pr_advance::advance_owner_changes(
+                            &self.deps.db,
+                            self.deps.github.as_ref(),
+                            &reg,
+                            &watch_out.owner_changes,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(queued) => report.auto_revisions_queued = queued,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "order-up-controller: open PR auto-revise pass failed"
+                                );
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "order-up-controller: open PR watch failed");
                 }
@@ -9831,7 +9853,7 @@ impl TrackerlessIds {
     }
 }
 
-fn synthetic_trackerless_issue_id(run_uuid: Uuid) -> i64 {
+pub(crate) fn synthetic_trackerless_issue_id(run_uuid: Uuid) -> i64 {
     let bytes = run_uuid.as_bytes();
     let raw = u64::from_be_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -9943,7 +9965,7 @@ fn validate_safe_branch(branch: &str) -> Result<()> {
     Ok(())
 }
 
-fn trackerless_fingerprint(target_id: &str, title: &str, instructions: &str) -> String {
+pub(crate) fn trackerless_fingerprint(target_id: &str, title: &str, instructions: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(target_id.as_bytes());

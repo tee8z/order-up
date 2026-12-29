@@ -34,6 +34,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "areas",
     "dreams",
     "nightly",
+    "pr_advance",
     "scorers",
 ];
 
@@ -232,6 +233,15 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
             nightly
                 .validate()
                 .map_err(|e| anyhow!("Target {key} field nightly: {e}"))?;
+        }
+        if let Some(raw_pr_advance) = profile.get("pr_advance") {
+            let pr_advance: order_up_core::pr_advance::TargetPrAdvanceConfig = raw_pr_advance
+                .clone()
+                .try_into()
+                .map_err(|e| anyhow!("Target {key} field pr_advance: {e}"))?;
+            pr_advance
+                .validate()
+                .map_err(|e| anyhow!("Target {key} field pr_advance: {e}"))?;
         }
         if let Some(raw_scorers) = profile.get("scorers") {
             let scorers: order_up_core::scorers::TargetScorersConfig = raw_scorers
@@ -945,6 +955,52 @@ deployment = "Manual."
 [targets.bad.scorers]
 enabled = true
 sampling_rate = 101
+"#,
+        )
+        .unwrap();
+        assert!(load_registry(&path).is_err());
+        assert!(order_up_core::config::ProjectRegistry::from_file(&path).is_err());
+    }
+
+    #[test]
+    fn pr_advance_config_validates_and_preserves_digest_parity_in_core_and_verifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let raw = r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "acme/demo"
+branch = "main"
+deployment = "Manual."
+
+[targets.demo.pr_advance]
+auto_revise_on_owner_changes = true
+max_auto_revisions_per_pr = 3
+auto_revise_cooldown_secs = 600
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+        let ver_reg = load_registry(&path).unwrap();
+        assert_eq!(core_reg.targets["demo"].digest(), digest(&ver_reg["demo"]));
+
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+
+[targets.bad.pr_advance]
+auto_revise_on_owner_changes = true
+max_auto_revisions_per_pr = 0
 "#,
         )
         .unwrap();

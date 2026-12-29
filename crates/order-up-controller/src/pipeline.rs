@@ -47,10 +47,10 @@ use order_up_core::land_queue::{
     can_carry_forward_review, VerificationReceiptSource, VerificationTier,
 };
 use order_up_core::lessons::{
-    pr_review_inputs, pr_revise_inputs, regression_fix_inputs, run_task_kind,
-    skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, PrReviseInputs,
-    BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK,
-    SKILL_CONSOLIDATE_TASK,
+    parse_pr_revise_task, pr_review_inputs, pr_revise_inputs, regression_fix_inputs, run_task_kind,
+    skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, ParsedPrReviseTask,
+    PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK,
+    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::review_disputes::{FindingId, REVIEW_RESPONSE_FIELDS};
@@ -1761,6 +1761,30 @@ impl PipelineContext {
         target_tip: &str,
     ) -> Result<PrRevisionCheckout> {
         let hint = crate::pr_revise::FRESH_RUN_HINT;
+        if rv.auto_revise_batch_key.is_some() {
+            let expected_repo = order_up_core::forge::RepoPath::parse(profile.repository.trim())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "target `{}` has invalid repository `{}` for automatic pr-revise",
+                        profile.repository,
+                        profile.repository
+                    )
+                })?;
+            let pr_ref =
+                order_up_core::forge::PrRef::parse_github_pr(&rv.pr_url).ok_or_else(|| {
+                    anyhow!(
+                        "automatic pr-revise has invalid GitHub pr_url `{}`",
+                        rv.pr_url
+                    )
+                })?;
+            anyhow::ensure!(
+                pr_ref.number() == rv.pr_number && *pr_ref.repo().path() == expected_repo,
+                "automatic pr-revise identity mismatch: task targets {}#{} but profile owns {}",
+                pr_ref.repo().path(),
+                pr_ref.number(),
+                expected_repo
+            );
+        }
         let info = self
             .github
             .inspect_pr_for_landing(&profile.repository, rv.pr_number)
@@ -1780,6 +1804,16 @@ impl PipelineContext {
                 rv.head_branch,
                 info.head_ref_name
             );
+        }
+        if let Some(expected_head) = rv.expected_head.as_deref() {
+            if !info.head_ref_oid.eq_ignore_ascii_case(expected_head) {
+                bail!(
+                    "PR #{} head advanced from reviewed commit `{}` to `{}` after this automatic revision was queued; refusing to apply stale review feedback. {hint}",
+                    rv.pr_number,
+                    &expected_head[..expected_head.len().min(12)],
+                    &info.head_ref_oid[..info.head_ref_oid.len().min(12)],
+                );
+            }
         }
         // Tie-break concurrent submissions: a newer revise run that has not started
         // coding yields to this one instead of both refusing.
@@ -3711,12 +3745,15 @@ impl PipelineContext {
         // the live PR head (`base` below, recorded as the coding-session base), while
         // the run base is the PR's merge-base with the target branch so verification,
         // review, policy and the PR body cover the whole PR rather than only the new commits.
-        let revision = match pr_revise_inputs(run.task_spec.as_deref()) {
-            Some(rv) => Some(
+        let revision = match parse_pr_revise_task(run.task_spec.as_deref()) {
+            ParsedPrReviseTask::Valid(rv) => Some(
                 self.checkout_pr_revision(run, profile, &repo, &remote_url, &rv, &base)
                     .await?,
             ),
-            None => None,
+            ParsedPrReviseTask::Invalid(reason) => {
+                bail!("Malformed pr-revise task_spec: {reason}");
+            }
+            ParsedPrReviseTask::NotRevise => None,
         };
         let (run_base, base) = match &revision {
             Some(rev) => (rev.merge_base.clone(), rev.pr_head.clone()),

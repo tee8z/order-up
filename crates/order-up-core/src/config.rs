@@ -12,6 +12,7 @@ pub use crate::git_queue::{
     AutoMergeBounds, LandStrategy, MergeMode, MergePolicy, DEFAULT_AUTO_MERGE_EXCLUDE_PATHS,
 };
 pub use crate::nightly::TargetNightlyConfig;
+pub use crate::pr_advance::TargetPrAdvanceConfig;
 pub use crate::scorers::TargetScorersConfig;
 use crate::{OrderUpError, Result};
 
@@ -473,6 +474,9 @@ pub struct TargetProfile {
     /// Nightly sweep policy for this target (opt-in `auto_regression_fix`, default off).
     #[serde(default)]
     pub nightly: TargetNightlyConfig,
+    /// Open-PR advancement policy for this target (bounded owner-review `auto_revise_on_owner_changes`, default on).
+    #[serde(default)]
+    pub pr_advance: TargetPrAdvanceConfig,
     /// Optional non-blocking sampled post-run quality scorer policy (`LAB-114`).
     /// Disabled by default so targets opt in explicitly for shadow scoring.
     #[serde(default)]
@@ -594,6 +598,7 @@ impl TargetProfile {
         validate_lesson_areas(&self.areas)?;
         self.dreams.validate()?;
         self.nightly.validate()?;
+        self.pr_advance.validate()?;
         self.scorers.validate()?;
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(

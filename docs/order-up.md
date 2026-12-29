@@ -200,6 +200,23 @@ A conflict, signing failure, or push refusal stops the queue and requires owner 
 A failed verification leaves the target unchanged.
 Dequeue remains available until the controller records its intent to land.
 
+### Automatic revision on owner change requests
+
+When the configured owner submits `CHANGES_REQUESTED` with actionable feedback on an open `order-up/*` PR, the controller queues a bounded `pr-revise` run automatically.
+The automatic revision inherits the parent run's Paseo binding and pins checkout to the exact reviewed head commit.
+If the PR head advances before coding starts, the controller refuses checkout instead of overwriting unreviewed commits.
+
+Automatic revision fails closed during an active or unreadable `execution_hold`, when a conflicting run is active, or when its ledger is unreadable.
+Per-PR revision caps and cooldowns persist across restarts by normalized PR URL.
+Configure or opt out per target in `projects.toml`:
+
+```toml
+[targets.example.pr_advance]
+auto_revise_on_owner_changes = true # set false to opt out for this target
+max_auto_revisions_per_pr = 2       # 1..=5 automatic revisions per PR
+auto_revise_cooldown_secs = 300     # 60..=86400 seconds between automatic revisions
+```
+
 ## Agent approvals
 
 To delegate approval, list `agent:release-risk` in `approvers` and add the definition below to the reviewed `agents_policy_file`.

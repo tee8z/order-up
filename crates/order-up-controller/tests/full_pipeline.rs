@@ -3007,7 +3007,8 @@ async fn full_controller_pipeline_from_queue_to_merged_pr_rollout_metrics_and_fo
         OffsetDateTime::now_utc(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .settled;
     assert_eq!(settled, 1);
     let final_run =
         h.db.read_handle()
@@ -4775,13 +4776,13 @@ async fn pr_watch_scopes_tracking_but_settles_even_without_a_delivery_identity()
         .unwrap();
 
         *h.github.pr_state.lock().unwrap() = PullRequestState::Open;
-        assert_eq!(watch().await.unwrap(), 0);
+        assert_eq!(watch().await.unwrap().settled, 0);
         let open = reader.run_by_id(&run.run_id).await.unwrap().unwrap();
         assert_eq!(open.published_head.as_ref(), Some(expected_head), "{url}");
         assert_eq!(open.pr_url.as_deref(), Some(url));
 
         *h.github.pr_state.lock().unwrap() = PullRequestState::Merged;
-        assert_eq!(watch().await.unwrap(), 1, "{url}");
+        assert_eq!(watch().await.unwrap().settled, 1, "{url}");
         let settled = reader.run_by_id(&run.run_id).await.unwrap().unwrap();
         assert_eq!(settled.stage, "merged");
         assert_eq!(settled.pr_url.as_deref(), Some(url));
@@ -13398,7 +13399,8 @@ async fn skill_consolidate_rpc_dry_run_pipeline_and_merge_marks_lessons_consolid
         OffsetDateTime::now_utc(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .settled;
     assert_eq!(settled, 1);
 
     let remaining =
@@ -25009,6 +25011,1311 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
             .unwrap();
     assert_eq!(after_closed.stage, "publication_attention");
     assert_eq!(after_closed.summary, expected_summary);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_advance_auto_queues_revise_on_owner_changes_and_inherits_paseo_binding() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let (_initial_main, pr_head) = seed_order_up_pr(&h, 77, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/77";
+    *h.github.head_sha.lock().unwrap() = pr_head.clone();
+
+    let parent_run_id = uuid::Uuid::new_v4().to_string();
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+    h.db.insert_run_with_paseo_binding_and_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(parent_run_id.clone()),
+            issue_id: -77001,
+            identifier: "DEMO-77".to_owned(),
+            title: "Original PR work".to_owned(),
+            instructions: "Original instructions for PR #77.".to_owned(),
+            fingerprint: "fp-parent-77".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #77 open.".to_owned(),
+        },
+        order_up_db::CreatePaseoBindingRequest {
+            owner: "operator".to_owned(),
+            paseo_server_id: "srv_test".to_owned(),
+            conversation_agent_id: "agent-conv-77".to_owned(),
+            workspace_id: Some("wks_77".to_owned()),
+            submission_id: "sub-parent-77".to_owned(),
+            mode: "managed".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: parent_run_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    *h.github.owner_review_summary.lock().unwrap() = OwnerReviewSummary {
+        reviews: vec![order_up_adapters::github::OwnerReview {
+            id: 9101,
+            body: "Please return a typed error when input is empty.".to_owned(),
+            submitted_at: "2026-12-29T12:30:00Z".to_owned(),
+            state: "CHANGES_REQUESTED".to_owned(),
+            comments: vec![order_up_adapters::github::OwnerInlineComment {
+                id: 9102,
+                body: "Guard empty slice here.".to_owned(),
+                path: Some("src/lib.rs".to_owned()),
+                line: Some(42),
+                side: Some("RIGHT".to_owned()),
+                original_line: Some(42),
+            }],
+        }],
+        approved_at: None,
+        ignored_non_owner: 0,
+    };
+
+    let tick = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick.auto_revisions_queued, 1);
+
+    let all_runs =
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap();
+    let revise_runs: Vec<_> = all_runs
+        .iter()
+        .filter(|r| {
+            r.id != parent_run_id
+                && run_task_kind(r.task_spec.as_deref()).as_deref() == Some("pr-revise")
+        })
+        .collect();
+    assert_eq!(
+        revise_runs.len(),
+        1,
+        "expected exactly one auto-queued pr-revise run"
+    );
+    let revise = revise_runs[0];
+    assert_eq!(
+        revise.feedback_parent.as_deref(),
+        Some(parent_run_id.as_str())
+    );
+    assert!(revise
+        .instructions
+        .contains("typed error when input is empty"));
+    assert!(revise.instructions.contains("`src/lib.rs:42`"));
+
+    let inherited_binding =
+        h.db.read_handle()
+            .paseo_binding_for_run(&revise.id)
+            .await
+            .unwrap()
+            .expect("auto-revise should inherit parent Paseo conversation binding");
+    assert_eq!(inherited_binding.conversation_agent_id, "agent-conv-77");
+    assert_eq!(inherited_binding.paseo_server_id, "srv_test");
+
+    let raw_ledger =
+        h.db.setting_value(order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY)
+            .await
+            .unwrap();
+    let ledger =
+        order_up_core::pr_advance::AutoReviseLedger::try_parse(raw_ledger.as_ref()).unwrap();
+    let rec = ledger
+        .get(&pr_url.to_ascii_lowercase())
+        .expect("ledger entry recorded");
+    assert_eq!(rec.revisions_queued, 1);
+    assert_eq!(rec.handled_batches.len(), 1);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_advance_checkout_refuses_stale_reviewed_head() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let (_initial_main, pr_head) = seed_order_up_pr(&h, 79, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/79";
+
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+    let revise_run_id = uuid::Uuid::new_v4().to_string();
+    let task_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 79,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": "batch-stale-head-79",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(revise_run_id.clone()),
+            issue_id: -79001,
+            identifier: "DEMO-79".to_owned(),
+            title: "Revise PR #79".to_owned(),
+            instructions: "Address owner review feedback on PR #79.".to_owned(),
+            fingerprint: "fp-auto-revise-79".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(task_spec),
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "queued".to_owned(),
+            initial_summary: "Auto-queued".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    // Advance the live PR branch before the queued automatic revision starts coding.
+    let advanced_head = push_file_commit(
+        &h.bare_repo,
+        REVISE_BRANCH,
+        None,
+        "STALE_GUARD.md",
+        "pushed after review\n",
+        "chore: advance PR head after review",
+    );
+    assert_ne!(advanced_head, pr_head);
+
+    let _ = h.controller.run_tick(cancel, true).await.unwrap();
+    let after_checkout =
+        h.db.read_handle()
+            .run_by_id(&revise_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_ne!(
+        after_checkout.stage, "coding",
+        "automatic pr-revise must not start coding on an unreviewed advanced head: {}",
+        after_checkout.summary
+    );
+    assert!(
+        after_checkout
+            .summary
+            .contains("advanced from reviewed commit"),
+        "unexpected summary: {}",
+        after_checkout.summary
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_advance_respects_execution_hold_fail_closed() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let (_initial_main, pr_head) = seed_order_up_pr(&h, 78, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/78";
+    *h.github.head_sha.lock().unwrap() = pr_head.clone();
+
+    let parent_run_id = uuid::Uuid::new_v4().to_string();
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(parent_run_id.clone()),
+            issue_id: -78001,
+            identifier: "DEMO-78".to_owned(),
+            title: "Original PR work".to_owned(),
+            instructions: "Original instructions for PR #78.".to_owned(),
+            fingerprint: "fp-parent-78".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #78 open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: parent_run_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. Active execution_hold fails closed.
+    h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": true }))
+        .await
+        .unwrap();
+    *h.github.owner_review_summary.lock().unwrap() = OwnerReviewSummary {
+        reviews: vec![order_up_adapters::github::OwnerReview {
+            id: 9201,
+            body: "Please tighten validation.".to_owned(),
+            submitted_at: "2026-12-29T12:31:00Z".to_owned(),
+            state: "CHANGES_REQUESTED".to_owned(),
+            comments: Vec::new(),
+        }],
+        approved_at: None,
+        ignored_non_owner: 0,
+    };
+
+    let tick = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick.auto_revisions_queued, 0);
+
+    // 2. Malformed execution_hold (e.g. {"enabled":"true"}) also fails closed inside tx.
+    h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": "true" }))
+        .await
+        .unwrap();
+    let auto_spec_78 = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 78,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": "batch-78",
+        }
+    })
+    .to_string();
+    let hold_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(uuid::Uuid::new_v4().to_string()),
+                issue_id: -78002,
+                identifier: "DEMO-78".to_owned(),
+                title: "Revise PR #78".to_owned(),
+                instructions: "Tighten validation as requested.".to_owned(),
+                fingerprint: "fp-rev-78".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(auto_spec_78.clone()),
+                feedback_parent: Some(parent_run_id.clone()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Auto-queued".to_owned(),
+            },
+            parent_run_id: parent_run_id.clone(),
+            target_id: "demo".to_owned(),
+            pr_number: 78,
+            normalized_pr_url: pr_url.to_ascii_lowercase(),
+            head_branch: REVISE_BRANCH.to_owned(),
+            tracked_head: pr_head.clone(),
+            batch_key: "batch-78".to_owned(),
+            review_count: 1,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 300,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: 20_000,
+        })
+        .unwrap();
+    let hold_outcome = h.db.admit_auto_revise_run(hold_req).await.unwrap();
+    assert!(matches!(
+        hold_outcome,
+        order_up_db::AutoReviseAdmitOutcome::HoldUnreadable(_)
+    ));
+
+    // 3. Corrupt pr_auto_revise_state ledger fails closed inside tx.
+    h.db.delete_setting("execution_hold".to_owned())
+        .await
+        .unwrap();
+    h.db.set_setting(
+        order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY.to_owned(),
+        json!({ "entries": "corrupt" }),
+    )
+    .await
+    .unwrap();
+    let ledger_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(uuid::Uuid::new_v4().to_string()),
+                issue_id: -78003,
+                identifier: "DEMO-78".to_owned(),
+                title: "Revise PR #78".to_owned(),
+                instructions: "Tighten validation as requested.".to_owned(),
+                fingerprint: "fp-rev-78b".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(auto_spec_78),
+                feedback_parent: Some(parent_run_id.clone()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Auto-queued".to_owned(),
+            },
+            parent_run_id: parent_run_id.clone(),
+            target_id: "demo".to_owned(),
+            pr_number: 78,
+            normalized_pr_url: pr_url.to_ascii_lowercase(),
+            head_branch: REVISE_BRANCH.to_owned(),
+            tracked_head: pr_head.clone(),
+            batch_key: "batch-78".to_owned(),
+            review_count: 1,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 300,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: 20_000,
+        })
+        .unwrap();
+    let ledger_outcome = h.db.admit_auto_revise_run(ledger_req).await.unwrap();
+    assert!(matches!(
+        ledger_outcome,
+        order_up_db::AutoReviseAdmitOutcome::LedgerUnreadable(_)
+    ));
+
+    let all_runs =
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap();
+    assert!(all_runs
+        .iter()
+        .all(|r| run_task_kind(r.task_spec.as_deref()).as_deref() != Some("pr-revise")));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_advance_malformed_auto_revise_fails_closed_before_coding() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let (_initial_main, pr_head) = seed_order_up_pr(&h, 80, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/80";
+
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+    let bad_run_id = uuid::Uuid::new_v4().to_string();
+    let bad_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 80,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": "not-a-40-char-sha",
+            "auto_revise_batch_key": "batch-malformed-80",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(bad_run_id.clone()),
+            issue_id: -80001,
+            identifier: "DEMO-80".to_owned(),
+            title: "Malformed auto-revise PR #80".to_owned(),
+            instructions: "Must fail closed.".to_owned(),
+            fingerprint: "fp-malformed-80".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(bad_spec),
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "queued".to_owned(),
+            initial_summary: "Auto-queued".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let after =
+        h.db.read_handle()
+            .run_by_id(&bad_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_ne!(after.stage, "coding");
+    assert_ne!(after.stage, "pr_open");
+    assert!(
+        after.summary.contains("Malformed pr-revise task_spec"),
+        "expected fail-closed summary, got: {}",
+        after.summary
+    );
+
+    // An automatic pr-revise whose `pr_url` names another repository must also fail closed
+    // during checkout before coding begins.
+    let wrong_repo_run_id = uuid::Uuid::new_v4().to_string();
+    let wrong_repo_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 80,
+            "pr_url": "https://github.com/other/repo/pull/80",
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": "batch-wrong-repo-checkout-80",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(wrong_repo_run_id.clone()),
+            issue_id: -80002,
+            identifier: "DEMO-80-REPO".to_owned(),
+            title: "Wrong repo auto-revise PR #80".to_owned(),
+            instructions: "Must fail closed on repo mismatch.".to_owned(),
+            fingerprint: "fp-wrong-repo-checkout-80".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(wrong_repo_spec),
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "queued".to_owned(),
+            initial_summary: "Auto-queued".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    let _ = h.controller.run_tick(cancel, true).await.unwrap();
+    let after_wrong_repo =
+        h.db.read_handle()
+            .run_by_id(&wrong_repo_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_ne!(after_wrong_repo.stage, "coding");
+    assert_ne!(after_wrong_repo.stage, "pr_open");
+    assert!(
+        after_wrong_repo
+            .summary
+            .contains("automatic pr-revise identity mismatch"),
+        "expected repo mismatch failure, got: {}",
+        after_wrong_repo.summary
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let (_initial_main, pr_head) = seed_order_up_pr(&h, 81, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/81";
+
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+    let parent_run_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(parent_run_id.clone()),
+            issue_id: -81001,
+            identifier: "DEMO-81".to_owned(),
+            title: "Original PR #81".to_owned(),
+            instructions: "Original.".to_owned(),
+            fingerprint: "fp-parent-81".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #81 open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: parent_run_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. An unrelated task carrying `pr_url` and `auto_revise_batch_key` must NOT count
+    // toward the automatic pr-revise cap.
+    let decoy_spec = json!({
+        "inputs": {
+            "kind": "unrelated-task",
+            "pr_number": 81,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": "batch-decoy-81",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            issue_id: -81002,
+            identifier: "DEMO-81-DECOY".to_owned(),
+            title: "Unrelated task".to_owned(),
+            instructions: "Decoy.".to_owned(),
+            fingerprint: "fp-decoy-81".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(decoy_spec),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    // 2. A real prior automatic pr-revise recorded under a legacy target_id MUST still be
+    // recovered by normalized PR URL when the ledger is absent.
+    let prior_revise_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 81,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": "batch-legacy-81",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            issue_id: -81003,
+            identifier: "DEMO-81-LEGACY".to_owned(),
+            title: "Legacy auto-revise".to_owned(),
+            instructions: "Prior auto-revise.".to_owned(),
+            fingerprint: "fp-legacy-81".to_owned(),
+            target_id: "demo-legacy".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(prior_revise_spec),
+            feedback_parent: Some(parent_run_id.clone()),
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    // With cap=1, the legacy pr-revise for the same PR URL fills the cap even with no ledger.
+    let cap_input = |batch: &str, fp: &str, cap: u32, cooldown: u64, task_spec: Option<String>| {
+        order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(uuid::Uuid::new_v4().to_string()),
+                issue_id: -81004,
+                identifier: "DEMO-81".to_owned(),
+                title: "Revise PR #81".to_owned(),
+                instructions: "Revise.".to_owned(),
+                fingerprint: fp.to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec,
+                feedback_parent: Some(parent_run_id.clone()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Auto-queued".to_owned(),
+            },
+            parent_run_id: parent_run_id.clone(),
+            target_id: "demo".to_owned(),
+            pr_number: 81,
+            normalized_pr_url: pr_url.to_ascii_lowercase(),
+            head_branch: REVISE_BRANCH.to_owned(),
+            tracked_head: pr_head.clone(),
+            batch_key: batch.to_owned(),
+            review_count: 1,
+            max_auto_revisions_per_pr: cap,
+            auto_revise_cooldown_secs: cooldown,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: 2_000_000_000,
+        }
+    };
+    let valid_auto_spec = |batch: &str| {
+        json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 81,
+                "pr_url": pr_url,
+                "head_branch": REVISE_BRANCH,
+                "queued_head": pr_head,
+                "auto_revise_batch_key": batch,
+            }
+        })
+        .to_string()
+    };
+
+    // Unvalidated / inconsistent admission inputs must be rejected before any DB write.
+    assert!(order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
+        "batch-new-81",
+        "fp-bad-none",
+        2,
+        60,
+        None,
+    ))
+    .is_err());
+    assert!(order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
+        "batch-new-81",
+        "fp-bad-cooldown",
+        2,
+        0,
+        Some(valid_auto_spec("batch-new-81")),
+    ))
+    .is_err());
+    assert!(order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
+        "batch-new-81",
+        "fp-bad-mismatch",
+        2,
+        60,
+        Some(valid_auto_spec("batch-other-81")),
+    ))
+    .is_err());
+    // Whitespace-padded raw automatic fields must also be rejected (exact raw parity).
+    for padded_spec in [
+        json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 81,
+                "pr_url": pr_url,
+                "head_branch": REVISE_BRANCH,
+                "queued_head": pr_head,
+                "auto_revise_batch_key": " batch-new-81 ",
+            }
+        })
+        .to_string(),
+        json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 81,
+                "pr_url": pr_url,
+                "head_branch": format!(" {REVISE_BRANCH} "),
+                "queued_head": pr_head,
+                "auto_revise_batch_key": "batch-new-81",
+            }
+        })
+        .to_string(),
+        json!({
+            "inputs": {
+                "kind": " pr-revise ",
+                "pr_number": 81,
+                "pr_url": pr_url,
+                "head_branch": REVISE_BRANCH,
+                "queued_head": pr_head,
+                "auto_revise_batch_key": "batch-new-81",
+            }
+        })
+        .to_string(),
+        json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 81,
+                "pr_url": format!(" {pr_url} "),
+                "head_branch": REVISE_BRANCH,
+                "queued_head": pr_head,
+                "auto_revise_batch_key": "batch-new-81",
+            }
+        })
+        .to_string(),
+        json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 81,
+                "pr_url": pr_url,
+                "head_branch": REVISE_BRANCH,
+                "queued_head": format!(" {pr_head}"),
+                "auto_revise_batch_key": "batch-new-81",
+            }
+        })
+        .to_string(),
+        json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 81,
+                "pr_url": pr_url,
+                "head_branch": REVISE_BRANCH,
+                "queued_head": format!("{pr_head} "),
+                "auto_revise_batch_key": "batch-new-81",
+            }
+        })
+        .to_string(),
+    ] {
+        assert!(
+            order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
+                "batch-new-81",
+                "fp-bad-padded",
+                2,
+                60,
+                Some(padded_spec),
+            ))
+            .is_err(),
+            "whitespace-padded task_spec fields must be rejected"
+        );
+    }
+
+    // A request + task_spec whose pr_number or repository contradicts pr_url must fail validation.
+    let mut wrong_pr_num = cap_input(
+        "batch-wrong-num-81",
+        "fp-wrong-num-81",
+        2,
+        60,
+        Some(
+            json!({
+                "inputs": {
+                    "kind": order_up_core::lessons::PR_REVISE_TASK,
+                    "pr_number": 83,
+                    "pr_url": pr_url,
+                    "head_branch": REVISE_BRANCH,
+                    "queued_head": pr_head,
+                    "auto_revise_batch_key": "batch-wrong-num-81",
+                }
+            })
+            .to_string(),
+        ),
+    );
+    wrong_pr_num.pr_number = 83;
+    assert!(
+        order_up_db::AdmitAutoReviseRunRequest::try_new(wrong_pr_num).is_err(),
+        "pr_number contradicting pr_url must be rejected"
+    );
+    let mut wrong_repo = cap_input(
+        "batch-wrong-repo-81",
+        "fp-wrong-repo-81",
+        2,
+        60,
+        Some(valid_auto_spec("batch-wrong-repo-81")),
+    );
+    wrong_repo.repository = "other/repo".to_owned();
+    assert!(
+        order_up_db::AdmitAutoReviseRunRequest::try_new(wrong_repo).is_err(),
+        "repository contradicting pr_url must be rejected"
+    );
+
+    // A persisted row with padded or URL-contradicting automatic fields must be ignored by
+    // durable recovery (neither count toward the cap nor suppress `batch-new-81`).
+    let mismatched_num_persisted_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 83,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": "batch-mismatched-num-81",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            issue_id: -81008,
+            identifier: "DEMO-81-BADNUM".to_owned(),
+            title: "Mismatched pr_number persisted row".to_owned(),
+            instructions: "Mismatched.".to_owned(),
+            fingerprint: "fp-badnum-persisted-81".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(mismatched_num_persisted_spec),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    // A persisted row belonging to another repository in `run_provenance` whose task_spec
+    // names `example/demo/pull/81` and `batch-new-81` must be ignored by durable recovery
+    // (neither count toward the cap nor suppress `batch-new-81` as AlreadyHandled).
+    let wrong_prov_run_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(wrong_prov_run_id.clone()),
+            issue_id: -81009,
+            identifier: "DEMO-81-WRONGPROV".to_owned(),
+            title: "Other repo provenance row".to_owned(),
+            instructions: "Wrong provenance.".to_owned(),
+            fingerprint: "fp-wrongprov-persisted-81".to_owned(),
+            target_id: "other-target".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(valid_auto_spec("batch-new-81")),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        "other/repo".to_owned(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    // Reusing that other-repo run_id on collision must also propagate Conflict rather than
+    // deduplicating against a contradictory provenance row.
+    let mut prov_collision_input = cap_input(
+        "batch-new-81",
+        "fp-prov-collision-81",
+        2,
+        60,
+        Some(valid_auto_spec("batch-new-81")),
+    );
+    prov_collision_input.run_req.run_id = Some(wrong_prov_run_id);
+    let prov_collision_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(prov_collision_input).unwrap();
+    let prov_collision_err = h.db.admit_auto_revise_run(prov_collision_req).await;
+    assert!(
+        matches!(
+            prov_collision_err,
+            Err(order_up_db::OrderWriteError::Domain(
+                order_up_core::OrderUpError::Conflict(_)
+            ))
+        ),
+        "contradictory provenance run_id collision must propagate Conflict: {prov_collision_err:?}"
+    );
+    assert!(
+        h.db.setting_value(order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "failed contradictory-provenance collision must not persist a ledger entry"
+    );
+
+    let padded_persisted_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 81,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": " batch-new-81 ",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            issue_id: -81005,
+            identifier: "DEMO-81-PADDED".to_owned(),
+            title: "Padded persisted row".to_owned(),
+            instructions: "Padded.".to_owned(),
+            fingerprint: "fp-padded-persisted-81".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(padded_persisted_spec),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    // Reusing an unrelated existing run_id must propagate Conflict explicitly instead of
+    // silently treating it as deduplication and consuming revision budget.
+    let mut collision_input = cap_input(
+        "batch-collision-81",
+        "fp-collision-81",
+        2,
+        60,
+        Some(valid_auto_spec("batch-collision-81")),
+    );
+    collision_input.run_req.run_id = Some(parent_run_id.clone());
+    let collision_req = order_up_db::AdmitAutoReviseRunRequest::try_new(collision_input).unwrap();
+    let collision_err = h.db.admit_auto_revise_run(collision_req).await;
+    assert!(
+        matches!(
+            collision_err,
+            Err(order_up_db::OrderWriteError::Domain(
+                order_up_core::OrderUpError::Conflict(_)
+            ))
+        ),
+        "unrelated run_id collision must propagate Conflict: {collision_err:?}"
+    );
+    assert!(
+        h.db.setting_value(order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "failed collision must not persist a ledger entry"
+    );
+
+    // On the Paseo-bound path, a pre-existing unrelated submission using
+    // `auto-revise:<batch_key>` must also fail with Conflict instead of consuming budget.
+    let bound_parent_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_paseo_binding(
+        order_up_db::InsertRunRequest {
+            run_id: Some(bound_parent_id.clone()),
+            issue_id: -81006,
+            identifier: "DEMO-81-BOUND".to_owned(),
+            title: "Bound parent".to_owned(),
+            instructions: "Bound parent.".to_owned(),
+            fingerprint: "fp-bound-parent-81".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "Open.".to_owned(),
+        },
+        order_up_db::CreatePaseoBindingRequest {
+            owner: "tee8z".to_owned(),
+            paseo_server_id: "srv_test".to_owned(),
+            conversation_agent_id: "agent_collision_81".to_owned(),
+            workspace_id: Some("wks_test".to_owned()),
+            submission_id: "parent-sub-81".to_owned(),
+            mode: "managed".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: bound_parent_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.insert_run_with_paseo_binding(
+        order_up_db::InsertRunRequest {
+            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            issue_id: -81007,
+            identifier: "DEMO-81-HIJACK".to_owned(),
+            title: "Unrelated submission".to_owned(),
+            instructions: "Unrelated.".to_owned(),
+            fingerprint: "fp-hijack-81".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        order_up_db::CreatePaseoBindingRequest {
+            owner: "tee8z".to_owned(),
+            paseo_server_id: "srv_test".to_owned(),
+            conversation_agent_id: "agent_collision_81".to_owned(),
+            workspace_id: Some("wks_test".to_owned()),
+            submission_id: "auto-revise:batch-paseo-collision-81".to_owned(),
+            mode: "managed".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut paseo_collision_input = cap_input(
+        "batch-paseo-collision-81",
+        "fp-paseo-collision-81",
+        2,
+        60,
+        Some(valid_auto_spec("batch-paseo-collision-81")),
+    );
+    paseo_collision_input.parent_run_id = bound_parent_id.clone();
+    paseo_collision_input.run_req.feedback_parent = Some(bound_parent_id);
+    let paseo_collision_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(paseo_collision_input).unwrap();
+    let paseo_collision_err = h.db.admit_auto_revise_run(paseo_collision_req).await;
+    assert!(
+        matches!(
+            paseo_collision_err,
+            Err(order_up_db::OrderWriteError::Domain(
+                order_up_core::OrderUpError::Conflict(_)
+            ))
+        ),
+        "unrelated Paseo submission_id collision must propagate Conflict: {paseo_collision_err:?}"
+    );
+    assert!(
+        h.db.setting_value(order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "failed Paseo submission_id collision must not persist a ledger entry"
+    );
+
+    let req_cap_1 = order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
+        "batch-new-81",
+        "fp-new-81a",
+        1,
+        60,
+        Some(valid_auto_spec("batch-new-81")),
+    ))
+    .unwrap();
+    let outcome_cap_1 = h.db.admit_auto_revise_run(req_cap_1).await.unwrap();
+    assert!(
+        matches!(
+            outcome_cap_1,
+            order_up_db::AutoReviseAdmitOutcome::CapReached(ref c) if c.queued == 1
+        ),
+        "expected CapReached with queued==1 (legacy counted, decoy ignored), got {outcome_cap_1:?}"
+    );
+
+    // With cap=2, admission succeeds (proving the decoy was NOT counted as a 2nd revision).
+    let req_cap_2 = order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
+        "batch-new-81",
+        "fp-new-81b",
+        2,
+        60,
+        Some(valid_auto_spec("batch-new-81")),
+    ))
+    .unwrap();
+    let outcome_cap_2 = h.db.admit_auto_revise_run(req_cap_2).await.unwrap();
+    assert!(
+        matches!(
+            outcome_cap_2,
+            order_up_db::AutoReviseAdmitOutcome::Queued(ref q) if q.newly_inserted
+        ),
+        "expected Queued with cap=2 (decoy ignored), got {outcome_cap_2:?}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_advance_stale_parent_preserves_settled_stage_and_ledger() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let (_initial_main, pr_head) = seed_order_up_pr(&h, 82, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/82";
+
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+    let parent_run_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(parent_run_id.clone()),
+            issue_id: -82001,
+            identifier: "DEMO-82".to_owned(),
+            title: "Settled PR #82".to_owned(),
+            instructions: "Original.".to_owned(),
+            fingerprint: "fp-parent-82".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "done".to_owned(),
+            initial_summary: "PR #82 merged.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: parent_run_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Seed one prior auto-revise so cap=1 would hit CapReached if parent check were skipped.
+    let prior_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 82,
+            "pr_url": pr_url,
+            "head_branch": REVISE_BRANCH,
+            "queued_head": pr_head,
+            "auto_revise_batch_key": "batch-prior-82",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            issue_id: -82002,
+            identifier: "DEMO-82-PRIOR".to_owned(),
+            title: "Prior auto-revise".to_owned(),
+            instructions: "Prior.".to_owned(),
+            fingerprint: "fp-prior-82".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(prior_spec),
+            feedback_parent: Some(parent_run_id.clone()),
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    let make_req = |batch: &str, fp: &str, cap: u32| {
+        let spec = json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 82,
+                "pr_url": pr_url,
+                "head_branch": REVISE_BRANCH,
+                "queued_head": pr_head,
+                "auto_revise_batch_key": batch,
+            }
+        })
+        .to_string();
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(uuid::Uuid::new_v4().to_string()),
+                issue_id: -82003,
+                identifier: "DEMO-82".to_owned(),
+                title: "Stale revise".to_owned(),
+                instructions: "Stale.".to_owned(),
+                fingerprint: fp.to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(spec),
+                feedback_parent: Some(parent_run_id.clone()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Auto-queued".to_owned(),
+            },
+            parent_run_id: parent_run_id.clone(),
+            target_id: "demo".to_owned(),
+            pr_number: 82,
+            normalized_pr_url: pr_url.to_ascii_lowercase(),
+            head_branch: REVISE_BRANCH.to_owned(),
+            tracked_head: pr_head.clone(),
+            batch_key: batch.to_owned(),
+            review_count: 1,
+            max_auto_revisions_per_pr: cap,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: 2_000_000_000,
+        })
+        .unwrap()
+    };
+
+    // Both cap-notification path (cap=1) and enqueue path (cap=2) must reject a settled parent.
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req("batch-stale-cap", "fp-stale-cap", 1))
+            .await
+            .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req("batch-stale-q", "fp-stale-q", 2))
+            .await
+            .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+
+    let parent_after =
+        h.db.read_handle()
+            .run_by_id(&parent_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        parent_after.stage, "done",
+        "stale admission must never reopen a settled parent to pr_open"
+    );
+    assert!(
+        h.db.setting_value(order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "stale admission must not write the ledger"
+    );
 
     close_writer(h.writer).await;
 }
