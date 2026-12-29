@@ -51,10 +51,43 @@ let
   '';
   providerProbe = provider: pkgs.writeScriptBin provider ''
     #!${pkgs.python3}/bin/python3 -I
-    import json, os, subprocess, sys
+    import json, os, socket, ssl, subprocess, sys
     from pathlib import Path
+    from urllib.parse import urlparse
     if sys.argv[1:] == ["--version"]:
         print("${provider} probe")
+    elif sys.argv[1:2] == ["https-via-proxy"]:
+        host = sys.argv[2]
+        parsed = urlparse(os.environ["HTTPS_PROXY"])
+        raw = socket.create_connection((parsed.hostname, parsed.port), timeout=6)
+        try:
+            raw.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii"))
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                chunk = raw.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            status_line = resp.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            if " 200 " not in status_line:
+                print(status_line, file=sys.stderr)
+                sys.exit(1)
+            ctx = ssl._create_unverified_context()
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                tls.sendall(f"GET /health.txt HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                body = b""
+                while True:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    body += chunk
+            http_status = body.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            if " 200 " not in http_status:
+                print(http_status, file=sys.stderr)
+                sys.exit(1)
+            print(body.split(b"\r\n\r\n", 1)[-1].decode("utf-8", "replace").strip())
+        finally:
+            raw.close()
     else:
         cwd = Path.cwd()
         if sys.argv[1] == "edit":
@@ -111,8 +144,19 @@ let
                 and bool(guard_cmd)
                 and Path(guard_cmd).is_file()
             )
+        net_ifaces = [
+            line.split(":", 1)[0].strip()
+            for line in Path("/proc/net/dev").read_text().splitlines()[2:]
+            if ":" in line
+        ]
+        try:
+            with socket.create_connection(("127.0.0.1", 8080), timeout=1):
+                host_http_reachable = True
+        except OSError:
+            host_http_reachable = False
         print(json.dumps({
             "uid": os.getuid(), "cwd": str(cwd), "proxy": os.environ["HTTPS_PROXY"],
+            "net_ifaces": net_ifaces, "host_http_reachable": host_http_reachable,
             "token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "fixture-model-token",
             "foreign_state": (Path.home() / (".claude" if "${provider}" == "codex" else ".codex")).exists(),
             "host_marker": Path("/run/host-marker").exists(), "host_db": Path("/nix/var/nix").exists(),
@@ -219,7 +263,8 @@ in pkgs.testers.runNixOSTest {
         assert machine.succeed(operator + f"order-up-cook-{provider} --version").strip() == provider + " probe"
         request = launch(provider, writable)
         details = json.loads(machine.succeed("echo stdio-fixture | " + request + "edit"))
-        assert details == {"uid": coder_uid, "cwd": writable, "proxy":"http://127.0.0.1:841",
+        assert details == {"uid": coder_uid, "cwd": writable, "proxy":"http://127.0.0.1:10841",
+                           "net_ifaces": ["lo"], "host_http_reachable": False,
                            "token":provider == "claude", "foreign_state":False, "host_marker":False,
                            "host_db":False, "operator_env":False, "other_workspace":False, "provider_config":True}, details
         assert machine.succeed(f"{operator}cat {writable}/result/answer.txt").strip() == "stdio-fixture"
@@ -307,6 +352,11 @@ in pkgs.testers.runNixOSTest {
     for host in ("chatgpt.com", "auth.openai.com", "api.anthropic.com", "platform.claude.com"):
         url = f"https://{host}/health.txt"
         assert machine.succeed(f"{coder}{proxy} --fail {trust} {url}").strip() == "order-up-model-fixture"
+    # Verify private-netns providers tunnel approved model hosts through the bridged Unix socket
+    # and still reject unapproved hosts via Squid.
+    for provider, host in (("codex", "chatgpt.com"), ("claude", "api.anthropic.com")):
+        assert machine.succeed(operator + f"order-up-cook-{provider} https-via-proxy {host}").strip() == "order-up-model-fixture"
+        machine.fail(operator + f"order-up-cook-{provider} https-via-proxy other.invalid")
     machine.fail(f"{operator}{proxy} --fail {trust} {url}")
     direct = f"{operator}curl --noproxy '*' --max-time 6 --fail --silent {trust}"
     def require_proxy_denial(url):

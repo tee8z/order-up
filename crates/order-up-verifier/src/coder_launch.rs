@@ -5,23 +5,741 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::io::Read;
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::FromRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use tempfile::TempDir;
+use url::Url;
 use uuid::Uuid;
 
 pub const DEFAULT_HOME: &str = "/var/lib/order-up-cook/home";
 pub const DEFAULT_WORK: &str = "/var/lib/order-up-cook/work";
 
 const DIR_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+const SANDBOX_PROXY_DIR: &str = "/run/order-up-proxy";
+const SANDBOX_PROXY_SOCKET: &str = "/run/order-up-proxy/proxy.sock";
+const MAX_PROXY_CONNS: usize = 128;
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const BRIDGE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+static SUPERVISED_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_signal_to_child(sig: libc::c_int) {
+    let pid = SUPERVISED_CHILD_PID.load(Ordering::Acquire);
+    if pid > 0 {
+        // SAFETY: `kill(2)` is async-signal-safe per POSIX.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+/// Shared host network namespace configuration for `opencode` (protected by host `nftables`
+/// and Landlock; required so host Paseo can reach `opencode serve`'s ephemeral loopback port).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SharedHostNetConfig {
+    proxy_url: String,
+}
+
+impl SharedHostNetConfig {
+    fn proxy_url(&self) -> &str {
+        &self.proxy_url
+    }
+}
+
+/// Isolated private network namespace configuration (`--unshare-all`, no `--share-net`).
+/// Host launcher bridges a per-session Unix socket to the upstream loopback Squid proxy,
+/// and in-sandbox `socat` exposes an unprivileged loopback port before `exec`ing
+/// `order-up-cook-ipc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrivateNetProxyConfig {
+    upstream_addr: SocketAddr,
+    sandbox_port: u16,
+    sandbox_proxy_url: String,
+}
+
+impl PrivateNetProxyConfig {
+    fn parse(raw: &str) -> Result<Self> {
+        let parsed = Url::parse(raw).with_context(|| format!("invalid proxy URL: {raw}"))?;
+        ensure!(
+            parsed.scheme() == "http",
+            "unsupported proxy URL scheme: {}",
+            parsed.scheme()
+        );
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| anyhow!("proxy URL missing host: {raw}"))?;
+        ensure!(
+            matches!(host, "127.0.0.1" | "localhost"),
+            "proxy URL must target IPv4 loopback: {raw}"
+        );
+        let upstream_port = parsed
+            .port()
+            .ok_or_else(|| anyhow!("proxy URL missing explicit port: {raw}"))?;
+        ensure!(upstream_port > 0, "proxy URL port must be non-zero");
+        let sandbox_port = sandbox_proxy_port(upstream_port);
+        Ok(Self {
+            upstream_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port)),
+            sandbox_port,
+            sandbox_proxy_url: format!("http://127.0.0.1:{sandbox_port}"),
+        })
+    }
+
+    fn bind_bridge(&self) -> Result<PreparedProxyBridge> {
+        PreparedProxyBridge::bind(self.upstream_addr)
+    }
+
+    fn sandbox_proxy_url(&self) -> &str {
+        &self.sandbox_proxy_url
+    }
+
+    fn bootstrap_script(&self, socket_path: &str) -> String {
+        private_net_bootstrap_script(self.sandbox_port, socket_path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NetworkMode {
+    /// No network access (`--unshare-all`, no proxy); used for patch collection.
+    Offline,
+    /// Shared host network namespace (`--share-net`) for `opencode`.
+    SharedHostNet(SharedHostNetConfig),
+    /// Private network namespace (`--unshare-all`) with Unix-socket Squid proxy bridge.
+    PrivateNetProxy(PrivateNetProxyConfig),
+}
+
+impl NetworkMode {
+    fn for_adapter(adapter: &str, proxy: &str) -> Result<Self> {
+        if adapter == "opencode" {
+            Ok(Self::SharedHostNet(SharedHostNetConfig {
+                proxy_url: proxy.to_owned(),
+            }))
+        } else {
+            Ok(Self::PrivateNetProxy(PrivateNetProxyConfig::parse(proxy)?))
+        }
+    }
+}
+
+fn sandbox_proxy_port(upstream_port: u16) -> u16 {
+    if upstream_port < 1024 {
+        upstream_port + 10_000
+    } else {
+        upstream_port
+    }
+}
+
+fn private_net_bootstrap_script(sandbox_port: u16, socket_path: &str) -> String {
+    // Check `/proc/net/tcp` for our unprivileged loopback listener (state 0A = LISTEN)
+    // without touching Squid or spawning extra processes.
+    format!(
+        "socat TCP-LISTEN:{sandbox_port},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:{socket_path} </dev/null >/dev/null 2>&1 &\n\
+         socat_pid=$!\n\
+         ready=0\n\
+         for ((i = 0; i < 200; i++)); do\n\
+           case \"$(< /proc/net/tcp)\" in\n\
+             *\":{sandbox_port:04X} 00000000:0000 0A \"*) ready=1; break ;;\n\
+           esac\n\
+           kill -0 \"$socat_pid\" 2>/dev/null || break\n\
+           sleep 0.01\n\
+         done\n\
+         if [ \"$ready\" -ne 1 ]; then\n\
+           echo \"order-up-cook: sandbox proxy bridge failed to start\" >&2\n\
+           exit 1\n\
+         fi\n\
+         exec \"$@\""
+    )
+}
+
+struct ConnPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = active.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_PROXY_CONNS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn proxy_unix_to_tcp(mut unix_stream: UnixStream, upstream_addr: SocketAddr, _permit: ConnPermit) {
+    let Ok(mut tcp_stream) = TcpStream::connect_timeout(&upstream_addr, UPSTREAM_CONNECT_TIMEOUT)
+    else {
+        return;
+    };
+    let _ = tcp_stream.set_nodelay(true);
+    let (Ok(mut unix_reader), Ok(mut tcp_writer)) =
+        (unix_stream.try_clone(), tcp_stream.try_clone())
+    else {
+        return;
+    };
+    let upload = thread::spawn(move || {
+        let _ = io::copy(&mut unix_reader, &mut tcp_writer);
+        let _ = tcp_writer.shutdown(Shutdown::Write);
+    });
+    let _ = io::copy(&mut tcp_stream, &mut unix_stream);
+    let _ = unix_stream.shutdown(Shutdown::Write);
+    let _ = upload.join();
+}
+
+trait AcceptSource: Send + 'static {
+    fn poll_fd(&self) -> libc::c_int;
+    fn accept_next(&mut self) -> io::Result<UnixStream>;
+}
+
+impl AcceptSource for UnixListener {
+    fn poll_fd(&self) -> libc::c_int {
+        self.as_raw_fd()
+    }
+
+    fn accept_next(&mut self) -> io::Result<UnixStream> {
+        self.accept().map(|(stream, _)| stream)
+    }
+}
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    )
+}
+
+fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `pipe2` initializes both entries of `fds` with O_CLOEXEC | O_NONBLOCK.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error()).context("create cloexec pipe");
+    }
+    // SAFETY: `pipe2` succeeded and returned two freshly owned file descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
+fn open_pidfd(pid: u32) -> Result<OwnedFd> {
+    // SAFETY: `SYS_pidfd_open` returns a new O_CLOEXEC file descriptor for `pid` or -1 on error.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) }
+        as libc::c_int;
+    if raw < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("pidfd_open({pid})"));
+    }
+    // SAFETY: `raw` is a newly created owned pidfd descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn signal_pipe_byte(fd: &OwnedFd) {
+    let byte: u8 = 1;
+    // SAFETY: writing one byte to a valid nonblocking pipe write end.
+    unsafe {
+        let _ = libc::write(fd.as_raw_fd(), (&byte as *const u8).cast(), 1);
+    }
+}
+
+fn record_terminal_bridge_error(err_slot: &Mutex<Option<String>>, err_w: &OwnedFd, msg: String) {
+    if let Ok(mut guard) = err_slot.lock() {
+        if guard.is_none() {
+            *guard = Some(msg);
+        }
+    }
+    signal_pipe_byte(err_w);
+}
+
+fn start_bridge_with_source<S: AcceptSource>(
+    dir: TempDir,
+    mut source: S,
+    upstream_addr: SocketAddr,
+) -> Result<RunningProxyBridge> {
+    let (stop_r, stop_w) = create_cloexec_pipe().context("create proxy bridge stop pipe")?;
+    let (err_r, err_w) = create_cloexec_pipe().context("create proxy bridge error pipe")?;
+    let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let thread_err_slot = Arc::clone(&err_slot);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let accept_thread = thread::Builder::new()
+        .name("order-up-proxy-bridge".into())
+        .spawn(move || {
+            // Own both `stop_r` and `err_w` inside this thread so every exit path closes them.
+            let stop_r = stop_r;
+            let err_w = err_w;
+            let mut poll_fds = [
+                libc::pollfd {
+                    fd: source.poll_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop_r.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            loop {
+                // SAFETY: `poll_fds` points to two valid open file descriptors.
+                let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    record_terminal_bridge_error(
+                        &thread_err_slot,
+                        &err_w,
+                        format!("proxy listener poll failed: {err}"),
+                    );
+                    break;
+                }
+                if (poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    break;
+                }
+                if (poll_fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    && (poll_fds[0].revents & libc::POLLIN) == 0
+                {
+                    record_terminal_bridge_error(
+                        &thread_err_slot,
+                        &err_w,
+                        format!(
+                            "proxy listener poll error (revents={:#x})",
+                            poll_fds[0].revents
+                        ),
+                    );
+                    break;
+                }
+                if (poll_fds[0].revents & libc::POLLIN) != 0 {
+                    loop {
+                        match source.accept_next() {
+                            Ok(stream) => {
+                                let _ = stream.set_nonblocking(false);
+                                if let Some(permit) = ConnPermit::try_acquire(&active_conns) {
+                                    let _ = thread::Builder::new()
+                                        .name("order-up-proxy-conn".into())
+                                        .spawn(move || {
+                                            proxy_unix_to_tcp(stream, upstream_addr, permit);
+                                        });
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(err) if is_transient_accept_error(&err) => continue,
+                            Err(err) => {
+                                record_terminal_bridge_error(
+                                    &thread_err_slot,
+                                    &err_w,
+                                    format!("proxy listener accept failed: {err}"),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .context("spawn proxy bridge accept thread")?;
+
+    Ok(RunningProxyBridge {
+        _dir: dir,
+        stop_w: Some(stop_w),
+        err_r,
+        err_slot,
+        accept_thread: Some(accept_thread),
+    })
+}
+
+/// Host-side Unix listener bound before `fork()` so the launcher remains single-threaded
+/// across `spawn()` while the kernel already accepts connections on the bound socket.
+struct PreparedProxyBridge {
+    dir: TempDir,
+    listener: UnixListener,
+    upstream_addr: SocketAddr,
+}
+
+impl PreparedProxyBridge {
+    fn bind(upstream_addr: SocketAddr) -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("ou-proxy-")
+            .tempdir()
+            .context("create proxy bridge temp dir")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .context("chmod proxy bridge temp dir")?;
+        let sock_path = dir.path().join("proxy.sock");
+        let listener =
+            UnixListener::bind(&sock_path).context("bind sandbox proxy bridge Unix socket")?;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .context("chmod sandbox proxy bridge Unix socket")?;
+        listener
+            .set_nonblocking(true)
+            .context("set proxy bridge listener nonblocking")?;
+        Ok(Self {
+            dir,
+            listener,
+            upstream_addr,
+        })
+    }
+
+    fn dir_path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn start(self) -> Result<RunningProxyBridge> {
+        start_bridge_with_source(self.dir, self.listener, self.upstream_addr)
+    }
+}
+
+struct RunningProxyBridge {
+    _dir: TempDir,
+    stop_w: Option<OwnedFd>,
+    err_r: OwnedFd,
+    err_slot: Arc<Mutex<Option<String>>>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl RunningProxyBridge {
+    fn err_fd(&self) -> libc::c_int {
+        self.err_r.as_raw_fd()
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.err_slot.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    fn stop(&mut self) {
+        if let Some(fd) = self.stop_w.take() {
+            signal_pipe_byte(&fd);
+            drop(fd);
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RunningProxyBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChildExitStatus {
+    code: i32,
+}
+
+impl ChildExitStatus {
+    fn terminate_process(self) -> ! {
+        std::process::exit(self.code);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChildSignalStatus {
+    signal: i32,
+}
+
+impl ChildSignalStatus {
+    fn terminate_process(self) -> ! {
+        // SAFETY: propagate the child's terminating signal with default disposition.
+        unsafe {
+            libc::signal(self.signal, libc::SIG_DFL);
+            libc::raise(self.signal);
+        }
+        std::process::exit(128 + self.signal);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BridgeFailure {
+    detail: String,
+}
+
+impl BridgeFailure {
+    fn terminate_process(self) -> ! {
+        eprintln!(
+            "order-up-cook: sandbox proxy bridge failed: {}",
+            self.detail
+        );
+        std::process::exit(1);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SupervisedExit {
+    Exited(ChildExitStatus),
+    Signaled(ChildSignalStatus),
+    BridgeFailed(BridgeFailure),
+}
+
+impl SupervisedExit {
+    fn terminate_process(self) -> ! {
+        match self {
+            Self::Exited(exit) => exit.terminate_process(),
+            Self::Signaled(sig) => sig.terminate_process(),
+            Self::BridgeFailed(failure) => failure.terminate_process(),
+        }
+    }
+}
+
+fn abort_supervised_child(child: &mut Child, running_bridge: &mut RunningProxyBridge) {
+    SUPERVISED_CHILD_PID.store(0, Ordering::Release);
+    install_signal_forwarders(libc::SIG_DFL);
+    let _ = child.kill();
+    let _ = child.wait();
+    running_bridge.stop();
+}
+
+fn wait_pidfd_bounded(pidfd: &OwnedFd, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let remaining_ms = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .max(1)
+            .min(i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references an owned valid pidfd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+fn supervise_child_with_bridge(
+    child: &mut Child,
+    running_bridge: RunningProxyBridge,
+    shutdown_grace: Duration,
+) -> Result<SupervisedExit> {
+    let pidfd = open_pidfd(child.id());
+    supervise_child_with_pidfd(child, running_bridge, pidfd, shutdown_grace)
+}
+
+fn supervise_child_with_pidfd(
+    child: &mut Child,
+    mut running_bridge: RunningProxyBridge,
+    pidfd: Result<OwnedFd>,
+    shutdown_grace: Duration,
+) -> Result<SupervisedExit> {
+    let pidfd = match pidfd {
+        Ok(fd) => fd,
+        Err(err) => {
+            abort_supervised_child(child, &mut running_bridge);
+            drop(running_bridge);
+            return Err(err);
+        }
+    };
+    let mut poll_fds = [
+        libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: running_bridge.err_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let bridge_failed = loop {
+        poll_fds[0].revents = 0;
+        poll_fds[1].revents = 0;
+        // SAFETY: both descriptors are valid owned descriptors (`pidfd` and `err_r`).
+        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            abort_supervised_child(child, &mut running_bridge);
+            drop(running_bridge);
+            return Err(err).context("poll supervised child and proxy bridge");
+        }
+        if (poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            break None;
+        }
+        if (poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let msg = running_bridge
+                .take_error()
+                .unwrap_or_else(|| "proxy bridge exited unexpectedly".to_owned());
+            break Some(msg);
+        }
+    };
+
+    if let Some(detail) = bridge_failed {
+        SUPERVISED_CHILD_PID.store(0, Ordering::Release);
+        install_signal_forwarders(libc::SIG_DFL);
+        // Bounded graceful shutdown of the live child, escalating to SIGKILL if needed.
+        // SAFETY: sending SIGTERM to the still-unreaped direct child PID.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        if !wait_pidfd_bounded(&pidfd, shutdown_grace) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        running_bridge.stop();
+        drop(running_bridge);
+        return Ok(SupervisedExit::BridgeFailed(BridgeFailure { detail }));
+    }
+
+    let status = child.wait().context("wait for bwrap child")?;
+    SUPERVISED_CHILD_PID.store(0, Ordering::Release);
+    install_signal_forwarders(libc::SIG_DFL);
+    running_bridge.stop();
+    drop(running_bridge);
+
+    if let Some(code) = status.code() {
+        Ok(SupervisedExit::Exited(ChildExitStatus { code }))
+    } else if let Some(signal) = status.signal() {
+        Ok(SupervisedExit::Signaled(ChildSignalStatus { signal }))
+    } else {
+        Ok(SupervisedExit::Exited(ChildExitStatus { code: 1 }))
+    }
+}
+
+fn close_kept_fds(kept_fds: &[libc::c_int]) {
+    for &fd in kept_fds {
+        // SAFETY: each fd in `kept_fds` is uniquely owned by this launcher.
+        unsafe { libc::close(fd) };
+    }
+}
+
+fn install_signal_forwarders(handler: libc::sighandler_t) {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: zero-initialized `sigaction` with valid signal number and handler.
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = handler;
+        sa.sa_flags = libc::SA_RESTART;
+        // SAFETY: `sigemptyset` and `sigaction` on standard termination signals.
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+fn run_supervised_bwrap(
+    bwrap: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    kept_fds: &[libc::c_int],
+    prepared_bridge: PreparedProxyBridge,
+) -> Result<()> {
+    // Block termination signals across `spawn()` so a signal cannot arrive before
+    // `SUPERVISED_CHILD_PID` is published. The child restores `orig_mask` in `pre_exec`.
+    // SAFETY: `sigset_t` initialization and `sigprocmask`.
+    let orig_mask = unsafe {
+        let mut block_set: libc::sigset_t = std::mem::zeroed();
+        let mut orig: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block_set);
+        libc::sigaddset(&mut block_set, libc::SIGTERM);
+        libc::sigaddset(&mut block_set, libc::SIGINT);
+        libc::sigaddset(&mut block_set, libc::SIGHUP);
+        if libc::sigprocmask(libc::SIG_BLOCK, &block_set, &mut orig) != 0 {
+            close_kept_fds(kept_fds);
+            return Err(io::Error::last_os_error()).context("block signals before bwrap spawn");
+        }
+        orig
+    };
+
+    let mut cmd = Command::new(bwrap);
+    cmd.args(args).env_clear().envs(env);
+    // SAFETY: `sigprocmask` is async-signal-safe and restores the caller's signal mask in the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::sigprocmask(libc::SIG_SETMASK, &orig_mask, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            close_kept_fds(kept_fds);
+            // SAFETY: restore original signal mask on spawn failure.
+            unsafe {
+                libc::sigprocmask(libc::SIG_SETMASK, &orig_mask, std::ptr::null_mut());
+            }
+            return Err(anyhow!("spawn {bwrap} failed: {err}"));
+        }
+    };
+
+    // Child inherited all `kept_fds`; close parent copies immediately.
+    close_kept_fds(kept_fds);
+
+    SUPERVISED_CHILD_PID.store(child.id() as libc::pid_t, Ordering::Release);
+    install_signal_forwarders(forward_signal_to_child as *const () as libc::sighandler_t);
+    // SAFETY: unblock termination signals now that `SUPERVISED_CHILD_PID` and handlers are installed.
+    unsafe {
+        libc::sigprocmask(libc::SIG_SETMASK, &orig_mask, std::ptr::null_mut());
+    }
+
+    let running_bridge = match prepared_bridge.start() {
+        Ok(bridge) => bridge,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            SUPERVISED_CHILD_PID.store(0, Ordering::Release);
+            install_signal_forwarders(libc::SIG_DFL);
+            return Err(err);
+        }
+    };
+
+    let outcome = supervise_child_with_bridge(&mut child, running_bridge, BRIDGE_SHUTDOWN_GRACE)?;
+    outcome.terminate_process()
+}
 
 fn opencode_pw_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -509,15 +1227,42 @@ pub fn run_coder_launch(
     env.insert("NODE_EXTRA_CA_CERTS".into(), cfg.ca_bundle.clone());
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
 
+    let mut prepared_bridge: Option<PreparedProxyBridge> = None;
+    let network_mode = match spec {
+        None => NetworkMode::Offline,
+        Some(spec) => NetworkMode::for_adapter(&spec.adapter, &cfg.proxy)?,
+    };
+
     if let Some(spec) = spec {
         let state_host = home.join(&spec.state_dir);
         let state_fd = owned_directory(None, &state_host, account.uid, false)?;
         set_inheritable(state_fd)?;
         kept_fds.push(state_fd);
 
-        args.push("--share-net".into());
-        env.insert("HTTPS_PROXY".into(), cfg.proxy.clone());
-        env.insert("HTTP_PROXY".into(), cfg.proxy.clone());
+        match &network_mode {
+            NetworkMode::Offline => unreachable!("provider spec never uses Offline mode"),
+            NetworkMode::SharedHostNet(net) => {
+                args.push("--share-net".into());
+                env.insert("HTTPS_PROXY".into(), net.proxy_url().to_owned());
+                env.insert("HTTP_PROXY".into(), net.proxy_url().to_owned());
+            }
+            NetworkMode::PrivateNetProxy(net) => {
+                let bridge = net.bind_bridge()?;
+                let proxy_dir_fd = owned_directory(None, bridge.dir_path(), account.uid, true)?;
+                set_inheritable(proxy_dir_fd)?;
+                kept_fds.push(proxy_dir_fd);
+                args.extend([
+                    "--dir".into(),
+                    "/run".into(),
+                    "--bind-fd".into(),
+                    proxy_dir_fd.to_string(),
+                    SANDBOX_PROXY_DIR.into(),
+                ]);
+                env.insert("HTTPS_PROXY".into(), net.sandbox_proxy_url().to_owned());
+                env.insert("HTTP_PROXY".into(), net.sandbox_proxy_url().to_owned());
+                prepared_bridge = Some(bridge);
+            }
+        }
 
         match spec.adapter.as_str() {
             "codex" => {
@@ -706,10 +1451,21 @@ pub fn run_coder_launch(
         "--remount-ro".into(),
         "/".into(),
         "--".into(),
-        cfg.ipc_scope.clone(),
-        binary.to_owned(),
     ]);
+    if let NetworkMode::PrivateNetProxy(net) = &network_mode {
+        args.extend([
+            "/bin/bash".into(),
+            "-c".into(),
+            net.bootstrap_script(SANDBOX_PROXY_SOCKET),
+            "_".into(),
+        ]);
+    }
+    args.extend([cfg.ipc_scope.clone(), binary.to_owned()]);
     args.extend(arguments.iter().cloned());
+
+    if let Some(bridge) = prepared_bridge {
+        return run_supervised_bwrap(&cfg.bwrap, &args, &env, &kept_fds, bridge);
+    }
 
     // Keep all inherited descriptors open across exec.
     let err = Command::new(&cfg.bwrap)
@@ -719,10 +1475,7 @@ pub fn run_coder_launch(
         .exec();
 
     // Only reached if execve fails; close descriptors cleanly before returning error.
-    for fd in kept_fds {
-        // SAFETY: each fd in kept_fds is uniquely owned by this launcher until exec.
-        unsafe { libc::close(fd) };
-    }
+    close_kept_fds(&kept_fds);
     Err(anyhow!("exec {} failed: {err}", cfg.bwrap))
 }
 
@@ -887,5 +1640,549 @@ mod tests {
         for fd in fds {
             unsafe { libc::close(fd) };
         }
+    }
+
+    #[test]
+    fn network_mode_uses_private_netns_for_non_opencode_adapters() {
+        for adapter in ["codex", "claude", "antigravity", "gemini"] {
+            assert_eq!(
+                NetworkMode::for_adapter(adapter, "http://127.0.0.1:841").unwrap(),
+                NetworkMode::PrivateNetProxy(PrivateNetProxyConfig {
+                    upstream_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 841)),
+                    sandbox_port: 10_841,
+                    sandbox_proxy_url: "http://127.0.0.1:10841".into(),
+                }),
+                "adapter {adapter} should use private netns proxy bridge"
+            );
+        }
+        assert_eq!(
+            NetworkMode::for_adapter("opencode", "http://127.0.0.1:841").unwrap(),
+            NetworkMode::SharedHostNet(SharedHostNetConfig {
+                proxy_url: "http://127.0.0.1:841".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_loopback_proxy_url_validates_and_maps_ports() {
+        assert_eq!(
+            PrivateNetProxyConfig::parse("http://127.0.0.1:841").unwrap(),
+            PrivateNetProxyConfig {
+                upstream_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 841)),
+                sandbox_port: 10_841,
+                sandbox_proxy_url: "http://127.0.0.1:10841".into(),
+            }
+        );
+        assert_eq!(
+            PrivateNetProxyConfig::parse("http://localhost:3128").unwrap(),
+            PrivateNetProxyConfig {
+                upstream_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 3128)),
+                sandbox_port: 3128,
+                sandbox_proxy_url: "http://127.0.0.1:3128".into(),
+            }
+        );
+        assert!(PrivateNetProxyConfig::parse("https://127.0.0.1:841").is_err());
+        assert!(PrivateNetProxyConfig::parse("http://192.0.2.1:841").is_err());
+        assert!(PrivateNetProxyConfig::parse("http://127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn private_net_bootstrap_script_uses_hex_port_and_execs_target() {
+        let script = private_net_bootstrap_script(10_841, SANDBOX_PROXY_SOCKET);
+        assert!(script.contains("TCP-LISTEN:10841,bind=127.0.0.1,reuseaddr,fork"));
+        assert!(script.contains("UNIX-CONNECT:/run/order-up-proxy/proxy.sock"));
+        assert!(script.contains(":2A59 00000000:0000 0A "));
+        assert!(script.ends_with("exec \"$@\""));
+    }
+
+    #[test]
+    fn host_proxy_bridge_forwards_bidirectional_traffic_and_cleans_up() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = upstream.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).unwrap();
+            conn.write_all(b"ECHO:").unwrap();
+            conn.write_all(&buf[..n]).unwrap();
+        });
+
+        let prepared = PreparedProxyBridge::bind(upstream_addr).unwrap();
+        let sock_dir = prepared.dir_path().to_path_buf();
+        let sock_path = sock_dir.join("proxy.sock");
+        assert_eq!(
+            std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let mut running = prepared.start().unwrap();
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        client.write_all(b"PING").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "ECHO:PING");
+        server.join().unwrap();
+
+        running.stop();
+        drop(running);
+        assert!(
+            !sock_dir.exists(),
+            "temp socket dir should be deleted on drop"
+        );
+    }
+
+    struct FaultInjectingAccept {
+        inner: UnixListener,
+        scripted: std::collections::VecDeque<io::Error>,
+    }
+
+    impl AcceptSource for FaultInjectingAccept {
+        fn poll_fd(&self) -> libc::c_int {
+            self.inner.as_raw_fd()
+        }
+
+        fn accept_next(&mut self) -> io::Result<UnixStream> {
+            if let Some(err) = self.scripted.pop_front() {
+                return Err(err);
+            }
+            self.inner.accept().map(|(stream, _)| stream)
+        }
+    }
+
+    fn fd_identity(fd: libc::c_int) -> Option<(u64, u64)> {
+        // SAFETY: zero-initialized `libc::stat` filled by `fstat`.
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: probing `fstat` on a descriptor number; `EBADF` returns -1 safely.
+        if unsafe { libc::fstat(fd, &mut info) } != 0 {
+            return None;
+        }
+        Some((info.st_dev as u64, info.st_ino as u64))
+    }
+
+    fn snapshot_pipe_inodes() -> std::collections::BTreeSet<(u64, u64)> {
+        let mut set = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            if let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() {
+                if let Ok(target) = std::fs::read_link(entry.path()) {
+                    if target.to_string_lossy().starts_with("pipe:[") {
+                        if let Some(id) = fd_identity(fd) {
+                            set.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        set
+    }
+
+    fn wait_pid_absent(pid: libc::pid_t, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            // SAFETY: signal 0 probes process existence without delivering a signal.
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn host_proxy_bridge_retries_transient_accept_error_and_closes_fds() {
+        use std::collections::VecDeque;
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = upstream.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).unwrap();
+            conn.write_all(b"ECHO:").unwrap();
+            conn.write_all(&buf[..n]).unwrap();
+        });
+
+        let prepared = PreparedProxyBridge::bind(upstream_addr).unwrap();
+        let sock_dir = prepared.dir_path().to_path_buf();
+        let sock_path = sock_dir.join("proxy.sock");
+
+        let source = FaultInjectingAccept {
+            inner: prepared.listener,
+            scripted: VecDeque::from([
+                io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"),
+                io::Error::new(io::ErrorKind::ConnectionAborted, "simulated ECONNABORTED"),
+            ]),
+        };
+        let mut running = start_bridge_with_source(prepared.dir, source, upstream_addr).unwrap();
+        let stop_w_id = fd_identity(running.stop_w.as_ref().unwrap().as_raw_fd()).unwrap();
+        let err_r_id = fd_identity(running.err_fd()).unwrap();
+
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        client.write_all(b"RETRY_OK").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        drop(client);
+        assert_eq!(reply, "ECHO:RETRY_OK");
+        server.join().unwrap();
+
+        assert!(running.take_error().is_none());
+        running.stop();
+        drop(running);
+        assert!(!sock_dir.exists(), "socket dir removed after bridge stop");
+        let remaining_pipes = snapshot_pipe_inodes();
+        assert!(
+            !remaining_pipes.contains(&stop_w_id),
+            "stop pipe inode {stop_w_id:?} remained open after bridge drop"
+        );
+        assert!(
+            !remaining_pipes.contains(&err_r_id),
+            "error pipe inode {err_r_id:?} remained open after bridge drop"
+        );
+    }
+
+    #[test]
+    fn supervisor_shuts_down_live_child_on_terminal_bridge_error_without_leaking_fds() {
+        use std::collections::VecDeque;
+
+        let upstream_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let prepared = PreparedProxyBridge::bind(upstream_addr).unwrap();
+        let sock_dir = prepared.dir_path().to_path_buf();
+        let sock_path = sock_dir.join("proxy.sock");
+
+        let source = FaultInjectingAccept {
+            inner: prepared.listener,
+            scripted: VecDeque::from([io::Error::from_raw_os_error(libc::EBADF)]),
+        };
+        let running = start_bridge_with_source(prepared.dir, source, upstream_addr).unwrap();
+        let stop_w_id = fd_identity(running.stop_w.as_ref().unwrap().as_raw_fd()).unwrap();
+        let err_r_id = fd_identity(running.err_fd()).unwrap();
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as libc::pid_t;
+
+        // Trigger the listener wake so `accept_next` returns the scripted terminal error
+        // while the child subprocess is still alive.
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            let _ = UnixStream::connect(&sock_path);
+        });
+
+        let started = Instant::now();
+        let outcome =
+            supervise_child_with_bridge(&mut child, running, Duration::from_millis(300)).unwrap();
+        let elapsed = started.elapsed();
+        trigger.join().unwrap();
+
+        match outcome {
+            SupervisedExit::BridgeFailed(failure) => {
+                assert!(
+                    failure.detail.contains("accept failed"),
+                    "unexpected bridge failure message: {}",
+                    failure.detail
+                );
+            }
+            other => panic!("expected BridgeFailed, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "bounded shutdown took too long: {elapsed:?}"
+        );
+        assert!(
+            wait_pid_absent(child_pid, Duration::from_secs(2)),
+            "child pid {child_pid} should be terminated and reaped"
+        );
+        assert!(
+            !sock_dir.exists(),
+            "socket dir should be removed on terminal bridge error"
+        );
+        let remaining_pipes = snapshot_pipe_inodes();
+        assert!(
+            !remaining_pipes.contains(&stop_w_id),
+            "stop pipe inode {stop_w_id:?} remained open after terminal bridge error"
+        );
+        assert!(
+            !remaining_pipes.contains(&err_r_id),
+            "error pipe inode {err_r_id:?} remained open after terminal bridge error"
+        );
+    }
+
+    #[test]
+    fn supervisor_escalates_to_sigkill_when_child_ignores_sigterm_on_terminal_bridge_error() {
+        use std::collections::VecDeque;
+
+        let upstream_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let prepared = PreparedProxyBridge::bind(upstream_addr).unwrap();
+        let sock_dir = prepared.dir_path().to_path_buf();
+        let sock_path = sock_dir.join("proxy.sock");
+
+        let source = FaultInjectingAccept {
+            inner: prepared.listener,
+            scripted: VecDeque::from([io::Error::from_raw_os_error(libc::EBADF)]),
+        };
+        let running = start_bridge_with_source(prepared.dir, source, upstream_addr).unwrap();
+        let stop_w_id = fd_identity(running.stop_w.as_ref().unwrap().as_raw_fd()).unwrap();
+        let err_r_id = fd_identity(running.err_fd()).unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let ready = scratch.path().join("term-ignored");
+        let ready_str = ready.to_string_lossy().into_owned();
+        let script = format!(
+            "trap '' TERM; printf ready > '{ready_str}.tmp' && mv '{ready_str}.tmp' '{ready_str}'; while :; do sleep 1; done"
+        );
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as libc::pid_t;
+
+        // Wait until the child confirms `trap '' TERM` is active before injecting the failure.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "child did not confirm SIGTERM trap");
+
+        let trigger = thread::spawn(move || {
+            let _ = UnixStream::connect(&sock_path);
+        });
+
+        let grace = Duration::from_millis(200);
+        let started = Instant::now();
+        let outcome = supervise_child_with_bridge(&mut child, running, grace).unwrap();
+        let elapsed = started.elapsed();
+        trigger.join().unwrap();
+
+        match outcome {
+            SupervisedExit::BridgeFailed(failure) => {
+                assert!(
+                    failure.detail.contains("accept failed"),
+                    "unexpected bridge failure message: {}",
+                    failure.detail
+                );
+            }
+            other => panic!("expected BridgeFailed, got {other:?}"),
+        }
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected SIGTERM grace wait (~{grace:?}) before SIGKILL escalation, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "SIGKILL escalation took too long: {elapsed:?}"
+        );
+        assert!(
+            wait_pid_absent(child_pid, Duration::from_secs(2)),
+            "SIGTERM-ignoring child pid {child_pid} should be killed and reaped"
+        );
+        assert!(
+            !sock_dir.exists(),
+            "socket dir should be removed after SIGKILL escalation"
+        );
+        let remaining_pipes = snapshot_pipe_inodes();
+        assert!(
+            !remaining_pipes.contains(&stop_w_id),
+            "stop pipe inode {stop_w_id:?} remained open after SIGKILL escalation"
+        );
+        assert!(
+            !remaining_pipes.contains(&err_r_id),
+            "error pipe inode {err_r_id:?} remained open after SIGKILL escalation"
+        );
+    }
+
+    #[test]
+    fn supervisor_aborts_child_and_cleans_up_when_pidfd_open_fails() {
+        let upstream_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let prepared = PreparedProxyBridge::bind(upstream_addr).unwrap();
+        let sock_dir = prepared.dir_path().to_path_buf();
+        let running = prepared.start().unwrap();
+        let stop_w_id = fd_identity(running.stop_w.as_ref().unwrap().as_raw_fd()).unwrap();
+        let err_r_id = fd_identity(running.err_fd()).unwrap();
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as libc::pid_t;
+        SUPERVISED_CHILD_PID.store(child_pid, Ordering::Release);
+
+        let err = supervise_child_with_pidfd(
+            &mut child,
+            running,
+            Err(anyhow!("simulated pidfd_open EMFILE")),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated pidfd_open EMFILE"));
+        assert_eq!(SUPERVISED_CHILD_PID.load(Ordering::Acquire), 0);
+        assert!(
+            wait_pid_absent(child_pid, Duration::from_secs(2)),
+            "child pid {child_pid} should be killed and reaped on pidfd_open error"
+        );
+        assert!(
+            !sock_dir.exists(),
+            "socket dir should be removed on pidfd_open error"
+        );
+        let remaining_pipes = snapshot_pipe_inodes();
+        assert!(!remaining_pipes.contains(&stop_w_id));
+        assert!(!remaining_pipes.contains(&err_r_id));
+    }
+
+    const HARNESS_ENV_MODE: &str = "ORDER_UP_TEST_SUPERVISOR_MODE";
+    const HARNESS_ENV_READY: &str = "ORDER_UP_TEST_SUPERVISOR_READY";
+
+    /// Helper invoked as a disposable subprocess by the supervisor signal/exit tests below.
+    /// No-ops immediately during normal test runs when `ORDER_UP_TEST_SUPERVISOR_MODE` is unset.
+    #[test]
+    fn supervisor_subprocess_harness() {
+        let Ok(mode) = std::env::var(HARNESS_ENV_MODE) else {
+            return;
+        };
+        let ready_file = std::env::var(HARNESS_ENV_READY).expect("ready file path");
+        // Ensure standard termination signals start at SIG_DFL regardless of test runner env.
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: setting default signal disposition in isolated test subprocess.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+        let prepared = PreparedProxyBridge::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)))
+            .expect("bind test proxy bridge");
+        let sock_dir = prepared.dir_path().to_string_lossy().into_owned();
+        let script = match mode.as_str() {
+            "exit-42" => format!(
+                "printf '%s\\n%s\\n' \"$$\" '{sock_dir}' > '{ready_file}.tmp' && mv '{ready_file}.tmp' '{ready_file}'; exit 42"
+            ),
+            "sleep" => format!(
+                "printf '%s\\n%s\\n' \"$$\" '{sock_dir}' > '{ready_file}.tmp' && mv '{ready_file}.tmp' '{ready_file}'; exec sleep 30"
+            ),
+            other => panic!("unknown supervisor harness mode: {other}"),
+        };
+        let mut env = BTreeMap::new();
+        if let Ok(path) = std::env::var("PATH") {
+            env.insert("PATH".into(), path);
+        }
+        let args = vec!["-c".to_owned(), script];
+        run_supervised_bwrap("/bin/sh", &args, &env, &[], prepared).unwrap();
+    }
+
+    fn spawn_supervisor_harness(mode: &str, ready_file: &Path) -> Child {
+        let exe = std::env::current_exe().unwrap();
+        Command::new(exe)
+            .args([
+                "--exact",
+                "coder_launch::tests::supervisor_subprocess_harness",
+                "--nocapture",
+            ])
+            .env(HARNESS_ENV_MODE, mode)
+            .env(HARNESS_ENV_READY, ready_file)
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_harness_ready(ready_file: &Path) -> (libc::pid_t, PathBuf) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(ready_file) {
+                let mut lines = text.lines();
+                if let (Some(pid_str), Some(dir_str)) = (lines.next(), lines.next()) {
+                    if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                        if !dir_str.is_empty() {
+                            return (pid, PathBuf::from(dir_str));
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for harness ready file {}",
+            ready_file.display()
+        );
+    }
+
+    #[test]
+    fn supervisor_preserves_nonzero_exit_and_cleans_socket_dir() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ready = scratch.path().join("ready");
+        let mut sup = spawn_supervisor_harness("exit-42", &ready);
+        let status = sup.wait().unwrap();
+        let (inner_pid, sock_dir) = wait_harness_ready(&ready);
+        assert_eq!(status.code(), Some(42), "supervisor status: {status:?}");
+        assert!(
+            wait_pid_absent(inner_pid, Duration::from_secs(2)),
+            "inner child {inner_pid} should be gone"
+        );
+        assert!(
+            !sock_dir.exists(),
+            "socket dir {} should be removed on nonzero exit",
+            sock_dir.display()
+        );
+    }
+
+    #[test]
+    fn supervisor_forwards_term_int_hup_and_cleans_socket_dir() {
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let scratch = tempfile::tempdir().unwrap();
+            let ready = scratch.path().join(format!("ready-{sig}"));
+            let mut sup = spawn_supervisor_harness("sleep", &ready);
+            let (inner_pid, sock_dir) = wait_harness_ready(&ready);
+            assert!(sock_dir.is_dir(), "socket dir should exist while running");
+
+            // SAFETY: delivering test termination signal to our spawned supervisor subprocess.
+            let rc = unsafe { libc::kill(sup.id() as libc::pid_t, sig) };
+            assert_eq!(rc, 0, "kill({sig}) failed: {}", io::Error::last_os_error());
+
+            let status = sup.wait().unwrap();
+            assert_eq!(
+                status.signal(),
+                Some(sig),
+                "supervisor should propagate terminating signal {sig}, got {status:?}"
+            );
+            assert!(
+                wait_pid_absent(inner_pid, Duration::from_secs(2)),
+                "inner child {inner_pid} should exit after forwarded signal {sig}"
+            );
+            assert!(
+                !sock_dir.exists(),
+                "socket dir {} should be removed after signal {sig}",
+                sock_dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn supervisor_sigkill_keeps_forced_kill_expectations_separate() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ready = scratch.path().join("ready-kill");
+        let mut sup = spawn_supervisor_harness("sleep", &ready);
+        let (inner_pid, sock_dir) = wait_harness_ready(&ready);
+
+        // Forced SIGKILL bypasses Drop and signal handlers (in production `bwrap --die-with-parent`
+        // terminates the sandbox on supervisor SIGKILL; `/tmp` is tmpfs).
+        let _ = sup.kill();
+        let status = sup.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        // Clean up the test harness's unmanaged child and temp dir explicitly.
+        // SAFETY: terminating our own disposable sleep child after supervisor SIGKILL.
+        unsafe {
+            libc::kill(inner_pid, libc::SIGKILL);
+        }
+        let _ = wait_pid_absent(inner_pid, Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }
