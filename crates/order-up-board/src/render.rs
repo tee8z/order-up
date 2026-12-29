@@ -138,7 +138,7 @@ fn fragment_with_options(board: &Board, link_runs: bool) -> Markup {
                             }
                             @if board.attention_count > 0 {
                                 a class="signal decision" href="#andon-calls" {
-                                    "! " (board.attention_count) " at the pass"
+                                    "! " (attention_label(board.attention_count))
                                 }
                             }
                             @if board.gate_blocked {
@@ -582,7 +582,7 @@ fn pipeline_graph(
                             @if board.error_count > 0 {
                                 "■ " (board.error_count) " error"
                             } @else if board.attention_count > 0 {
-                                "! " (board.attention_count) " at the pass"
+                                "! " (attention_label(board.attention_count))
                             } @else if board.coding_count > 0 {
                                 "all moving"
                             } @else {
@@ -1964,6 +1964,14 @@ fn show_caller(item: &Item) -> Option<&str> {
     Some(caller)
 }
 
+fn attention_label(count: usize) -> String {
+    if count == 1 {
+        "1 needs attention".to_string()
+    } else {
+        format!("{count} need attention")
+    }
+}
+
 fn human_attention_reason(reason: &str) -> &str {
     let trimmed = reason.trim();
     if trimmed.eq_ignore_ascii_case("finished") {
@@ -2379,7 +2387,7 @@ mod tests {
         for text in [
             "Kitchen Brigade",
             "! Your call",
-            "! 1 at the pass",
+            "! 1 needs attention",
             "agents ",
             "3.9 of 10 GiB",
             "paseo.service ",

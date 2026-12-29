@@ -1185,20 +1185,33 @@ fn format_budget_parts(budget_gb: Option<f64>, jobs: Option<u64>) -> String {
 /// That is normal parked-on-gate behavior, not a human call — only explicit non-finished attention
 /// reasons (e.g. permission prompts or questions) or idle finished agents with NO active/queued gate
 /// should raise the `! Your call` Andon lamp.
-fn agent_needs_human_call(agent: &PaseoAgent, on_gate: bool) -> bool {
-    if !agent.requires_attention {
+pub(crate) fn is_live_agent(agent: &PaseoAgent) -> bool {
+    !agent.archived && !matches!(agent.status.as_str(), "archived" | "ended" | "closed")
+}
+
+fn is_finished_reason(reason: Option<&str>) -> bool {
+    reason
+        .map(str::trim)
+        .is_none_or(|reason| reason.is_empty() || reason.eq_ignore_ascii_case("finished"))
+}
+
+/// Whether a live Paseo agent genuinely needs a human call right now.
+///
+/// Closed, ended, and archived threads never need a call even if Paseo retains their last
+/// `requires_attention` flag. Likewise, agents parked on a live gate or Order Up run workers
+/// that merely finished their turn (`idle` + `finished`) are owned by the gate or run card,
+/// not raised as `! Your call` on the Builder floor.
+pub(crate) fn agent_needs_human_call(agent: &PaseoAgent, on_gate: bool) -> bool {
+    if !is_live_agent(agent) || !agent.requires_attention {
         return false;
     }
-    if !on_gate {
-        return true;
+    let is_idle_finished =
+        agent.status == "idle" && is_finished_reason(agent.attention_reason.as_deref());
+    if is_idle_finished && (on_gate || agent.kitchen_run.is_some() || agent.order_up_role.is_some())
+    {
+        return false;
     }
-    let is_parked_finished = agent.status == "idle"
-        && agent
-            .attention_reason
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|reason| reason.is_empty() || reason.eq_ignore_ascii_case("finished"));
-    !is_parked_finished
+    true
 }
 
 fn station_signal(signals: impl Iterator<Item = SignalState>) -> SignalState {
@@ -1223,16 +1236,19 @@ fn build_work_units(
         .filter_map(|item| item.agent.as_deref())
         .collect();
 
-    // Active agents on the floor: running, errored, waiting on a human, or attached to a live gate.
+    // Active agents on the floor: live agents that are running, errored, genuinely waiting on
+    // a human, or attached to a live gate. Closed/ended/archived threads are excluded even when
+    // Paseo preserves their trailing `requires_attention` flag.
     let floor_agents: Vec<&PaseoAgent> = live
         .agents
         .iter()
         .filter(|agent| {
-            !agent.archived
+            let on_gate = live_gate_agents.contains(agent.id.as_str());
+            is_live_agent(agent)
                 && (agent.status == "running"
                     || agent.status == "error"
-                    || agent.requires_attention
-                    || live_gate_agents.contains(agent.id.as_str()))
+                    || agent_needs_human_call(agent, on_gate)
+                    || on_gate)
         })
         .collect();
 
@@ -3976,5 +3992,103 @@ mod tests {
         assert_eq!(waiting_json["queue_position"], 1);
         assert!(waiting_json["display_reason"].is_string());
         assert!(waiting_json.get("state").is_none());
+    }
+
+    #[test]
+    fn closed_ended_and_finished_run_workers_never_inflate_attention_or_coding() {
+        let live = Live {
+            agents: vec![
+                PaseoAgent {
+                    id: "closed-finished".into(),
+                    title: Some("Old closed chat".into()),
+                    status: "closed".into(),
+                    requires_attention: true,
+                    attention_reason: Some("finished".into()),
+                    last_activity_at: Some(NOW - 86_400.0),
+                    ..PaseoAgent::default()
+                },
+                PaseoAgent {
+                    id: "closed-error".into(),
+                    title: Some("Old closed errored chat".into()),
+                    status: "closed".into(),
+                    requires_attention: true,
+                    attention_reason: Some("error".into()),
+                    last_activity_at: Some(NOW - 172_800.0),
+                    ..PaseoAgent::default()
+                },
+                PaseoAgent {
+                    id: "ended-finished".into(),
+                    title: Some("Ended chat".into()),
+                    status: "ended".into(),
+                    requires_attention: true,
+                    attention_reason: Some("finished".into()),
+                    ..PaseoAgent::default()
+                },
+                PaseoAgent {
+                    id: "worker-run-only-finished".into(),
+                    title: Some("Order Up coder done (run only)".into()),
+                    status: "idle".into(),
+                    requires_attention: true,
+                    attention_reason: Some("finished".into()),
+                    kitchen_run: Some("run-99".into()),
+                    order_up_role: None,
+                    ..PaseoAgent::default()
+                },
+                PaseoAgent {
+                    id: "worker-role-only-blank".into(),
+                    title: Some("Order Up reviewer done (role only)".into()),
+                    status: "idle".into(),
+                    requires_attention: true,
+                    attention_reason: Some("   ".into()),
+                    kitchen_run: None,
+                    order_up_role: Some("review".into()),
+                    ..PaseoAgent::default()
+                },
+                PaseoAgent {
+                    id: "worker-live-error".into(),
+                    title: Some("Order Up worker crashed".into()),
+                    status: "error".into(),
+                    requires_attention: true,
+                    attention_reason: Some("error".into()),
+                    kitchen_run: Some("run-101".into()),
+                    order_up_role: Some("implement".into()),
+                    ..PaseoAgent::default()
+                },
+                PaseoAgent {
+                    id: "worker-permission".into(),
+                    title: Some("Order Up worker needs permission".into()),
+                    status: "idle".into(),
+                    requires_attention: true,
+                    attention_reason: Some("permission".into()),
+                    kitchen_run: Some("run-100".into()),
+                    order_up_role: Some("implement".into()),
+                    ..PaseoAgent::default()
+                },
+                PaseoAgent {
+                    id: "live-running".into(),
+                    title: Some("Active chat".into()),
+                    status: "running".into(),
+                    ..PaseoAgent::default()
+                },
+            ],
+            ..Live::default()
+        };
+        let board = build(&Ledger::default(), &[], &live, HOST, 50, NOW);
+        // Only the live error worker, permission-blocked worker, and running chat stay on the floor.
+        assert_eq!(board.coding_count, 3);
+        assert_eq!(board.attention_count, 1);
+        assert_eq!(board.error_count, 1);
+        assert_eq!(board.coding[0].signal, SignalState::Stopped);
+        assert_eq!(board.coding[1].signal, SignalState::Decision);
+        assert_eq!(board.coding[2].signal, SignalState::Moving);
+        let ids: Vec<&str> = board
+            .coding
+            .iter()
+            .flat_map(|unit| unit.agents.iter().map(|a| a.id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["worker-live-error", "worker-permission", "live-running"]
+        );
     }
 }

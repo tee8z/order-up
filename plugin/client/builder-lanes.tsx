@@ -37,6 +37,7 @@ import {
   type FastRunsResult,
 } from "../shared/ops-api";
 import { signalSpec, type AndonSignal } from "./andon-view";
+import { attentionLabel } from "./focus";
 import { buildWorkInMotion, formatObservedTime } from "./plugin-views";
 import { formatProviderModel } from "./provider-format";
 import {
@@ -1908,7 +1909,7 @@ export function BuilderLanes({
               {unknown ? "No observation" : builder.errors > 0
                 ? `■ ${builder.errors} stopped`
                 : builder.attention > 0
-                  ? `! ${builder.attention} at the pass`
+                  ? `! ${attentionLabel(builder.attention)}`
                   : [
                       activeCoding > 0 && longestCodingMinutes !== null
                         ? `longest ${duration(longestCodingMinutes)}`
