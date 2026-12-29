@@ -189,6 +189,10 @@ test("mixed API fixture counts owner actions separately from running work and vi
     assert.deepEqual(sidebarCounts(input,{state:legacy,marks:choices}),view.now);
     const tiles=focusProjects(view.model,"now");
     for(const [key,count] of Object.entries(view.now)) assert.equal(tiles.reduce((n,p)=>n+p.now[key],0),count);
+    for(const tile of tiles) {
+      if (tile.now.running > 0) assert.match(tile.labelCounts, /\bworking\b/);
+      if (tile.now.updates > 0) assert.match(tile.labelCounts, /\bready\b/);
+    }
   }
   assert.deepEqual(focus.counts,fixture.sections);
   assert.equal(andon.projects.reduce((n,p)=>n+p.attentionCount,0),focus.now.attention);

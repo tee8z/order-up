@@ -1,5 +1,6 @@
 import {hasBlockingBlock, type CatchupCard} from "../shared/catchup";
-import {buildAndonBoard} from "./andon-view";
+import {builderPulse, type BuilderSummary} from "../shared/builder-board";
+import {buildAndonBoard, type AndonBoardModel} from "./andon-view";
 import {buildCatchupBoard,filterCatchupBoardModel, summarizeCatchupProjects, type CatchupBoardModel} from "./catchup-view";
 
 export const sections = ["now", "waiting", "maintenance", "earlier", "history"] as const;
@@ -103,7 +104,7 @@ export function focusProjects(model: CatchupBoardModel, section: Section) {
     const counts = breakdown.get(project.key)!;
     const label = section === "now" ? [
       counts.attention && attentionLabel(counts.attention),
-      counts.running && counts.running+" running",
+      counts.running && counts.running+" working",
       counts.updates && updateLabel(counts.updates),
     ].filter(Boolean).join(" · ") : String(counts.attention+counts.running+counts.updates);
     return {...project, labelCounts:label, now:counts};
@@ -115,11 +116,53 @@ export function attentionLabel(n:number) {
 }
 
 export function updateLabel(n:number) {
-  return n === 1 ? "1 update" : n+" updates";
+  return n+" ready";
+}
+
+export function countSidebarWorking(
+  builder: BuilderSummary | null | undefined,
+  andon: Pick<AndonBoardModel, "inFlight">,
+): number {
+  const pulse = builderPulse(builder);
+  const coveredAgentIds = new Set<string>();
+  const coveredIssueRefs = new Set<string>();
+  let knownActiveUnits = 0;
+  if (builder?.reachable) {
+    for (const unit of builder.codingUnits ?? []) {
+      if (unit.signal === "stopped" || unit.signal === "decision") continue;
+      knownActiveUnits += 1;
+      if (unit.issueRef) coveredIssueRefs.add(unit.issueRef);
+      for (const agent of unit.agents) {
+        coveredAgentIds.add(agent.id);
+      }
+    }
+  }
+  let extraWorking = 0;
+  const seenExtraIssues = new Set<string>();
+  for (const row of andon.inFlight) {
+    if (row.station !== "working") continue;
+    if (row.agentId && coveredAgentIds.has(row.agentId)) continue;
+    if (row.issueRef && (coveredIssueRefs.has(row.issueRef) || seenExtraIssues.has(row.issueRef))) {
+      continue;
+    }
+    if (row.issueRef) seenExtraIssues.add(row.issueRef);
+    extraWorking += 1;
+  }
+  const benchWorking = pulse?.coding ?? 0;
+  const unidentifiedBench = Math.max(0, benchWorking - knownActiveUnits);
+  return knownActiveUnits + Math.max(unidentifiedBench, extraWorking);
 }
 
 export function sidebarCounts(input: Parameters<typeof buildAndonBoard>[0],
     viewer: {state:Parameters<typeof buildCatchupBoard>[0]["catchupState"]; marks: Marks}) {
   const model = buildCatchupBoard({...input,andon:buildAndonBoard(input),catchupState:viewer.state});
   return focusBoard(model,viewer.marks,"now").now;
+}
+
+export function sidebarRowCounts(input: Parameters<typeof buildAndonBoard>[0],
+    viewer: {state:Parameters<typeof buildCatchupBoard>[0]["catchupState"]; marks: Marks}) {
+  const andon = buildAndonBoard(input);
+  const model = buildCatchupBoard({...input,andon,catchupState:viewer.state});
+  const now = focusBoard(model,viewer.marks,"now").now;
+  return {...now, working: countSidebarWorking(input.builder, andon)};
 }

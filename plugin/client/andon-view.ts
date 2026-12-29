@@ -128,6 +128,7 @@ export type AttentionCard = {
 export type InFlightRow = {
   readonly key: string;
   readonly signal: "moving" | "waiting";
+  readonly station?: "working" | "queued" | "verifying";
   readonly sortOrder: number;
   readonly queuePosition: number | null;
   readonly projectKey: string;
@@ -782,10 +783,18 @@ export function buildAndonBoard(input: {
   const builderUnitByAgent = new Map<string, BuilderWorkUnit>();
   const activeBuilderUnits: BuilderWorkUnit[] = [];
   if (builder?.reachable) {
+    const benchAgentIds = new Set<string>();
+    for (const unit of builder.codingUnits ?? []) {
+      for (const agent of unit.agents) {
+        benchAgentIds.add(agent.id);
+      }
+    }
     for (const unit of builder.activeUnits ?? []) {
       if (unit.station !== "verifying" && unit.station !== "queued") continue;
       activeBuilderUnits.push(unit);
       for (const id of unit.agentIds) {
+        // Dual-station bench companions live in `codingUnits` and are not driving this gate.
+        if (benchAgentIds.has(id)) continue;
         if (!builderUnitByAgent.has(id)) {
           builderUnitByAgent.set(id, unit);
         }
@@ -1048,6 +1057,7 @@ export function buildAndonBoard(input: {
 
     // Not needing owner: check whether it is actively moving or queued on the builder.
     const rowWitness = witnessInFlightBadge(witnessByAgent.get(agent.id));
+    const activeWord = agent.isRunWorker || agent.runId || agent.issueRef ? "Coding" : "Working";
     if (gateUnit) {
       consumedBuilderUnitKeys.add(gateUnit.key);
       const verifying = gateUnit.station === "verifying";
@@ -1056,14 +1066,15 @@ export function buildAndonBoard(input: {
         ? "Verifying"
         : runningAgent
           ? gateUnit.queuePosition
-            ? `Coding · Queued #${gateUnit.queuePosition}`
-            : "Coding · Queued"
+            ? `${activeWord} · Queued #${gateUnit.queuePosition}`
+            : `${activeWord} · Queued`
           : gateUnit.queuePosition
             ? `Queued #${gateUnit.queuePosition}`
             : "Queued";
       inFlight.push({
         key: `agent:${agent.id}`,
         signal: verifying || runningAgent ? "moving" : "waiting",
+        station: verifying ? "verifying" : "queued",
         sortOrder: verifying ? 0 : runningAgent ? 1 : 3,
         queuePosition: gateUnit.queuePosition,
         projectKey: proj.key,
@@ -1086,13 +1097,14 @@ export function buildAndonBoard(input: {
     } else if (isAgentActive(agent)) {
       const runningTurn = agent.status === "running" || agent.status === "initializing";
       const statusLabel = runningTurn
-        ? "Coding"
+        ? activeWord
         : agent.backgroundWorkCount === 1
           ? "1 background job"
           : `${agent.backgroundWorkCount} background jobs`;
       inFlight.push({
         key: `agent:${agent.id}`,
         signal: "moving",
+        station: "working",
         sortOrder: runningTurn ? 1 : 2,
         queuePosition: null,
         projectKey: proj.key,
@@ -1185,6 +1197,7 @@ export function buildAndonBoard(input: {
     inFlight.push({
       key: `builder:${unit.key}`,
       signal: verifying ? "moving" : "waiting",
+      station: verifying ? "verifying" : "queued",
       sortOrder: verifying ? 0 : 3,
       queuePosition: unit.queuePosition,
       projectKey: proj.key,

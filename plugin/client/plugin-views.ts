@@ -10,7 +10,7 @@ import type {
 } from "../shared/builder-board";
 import { normalizeHostAlias } from "../shared/host";
 import type { AndonSignal } from "./andon-view";
-import {attentionLabel} from "./focus";
+import {attentionLabel, updateLabel} from "./focus";
 import { signalSpec } from "./andon-view";
 import { activeTurn, signal as rowSignal, working, type Agent, type Row } from "./board-view";
 
@@ -47,33 +47,46 @@ export function resolveOrderUpEntryTab(_attentionCount = 0): EntryTab {
   return DEFAULT_ORDER_UP_TAB;
 }
 
+export type OrderUpRowCounts = {
+  readonly working?: number;
+  readonly ready?: number;
+};
+
 /**
  * Compact label for Paseo's `order up` sidebar header row.
  * Always keeps `order up` visible so the row stays clearly identified under Paseo's
  * Plugins section; in multi-host / aliased sessions, includes the host alias before any
- * live attention or coding/gating counts (`order up · <alias> · 2 need attention · 3 coding`).
+ * live counts. Places owner blockers first (urgency-first so they never clip on narrow
+ * sidebars), then flows in pipeline order: `working → queued → gating/whole → ready`.
+ * Uses `working` and `ready` so one-off / non-coding threads read accurately alongside
+ * gated engineering runs.
  */
 export function orderUpRowLabel(
   attentionCount: number,
   pulse: BuilderPulse | null,
   hostAlias?: string | null,
+  extra?: OrderUpRowCounts,
 ): string {
   const details: string[] = [];
   if (attentionCount > 0) {
     details.push(attentionLabel(attentionCount));
   }
-  if (pulse) {
-    const gatingWord = pulse.exclusive && pulse.gating > 0 ? "whole" : "gating";
-    if (pulse.coding > 0) {
-      details.push(`${pulse.coding} coding`);
-      if (attentionCount === 0 && pulse.gating > 0) {
-        details.push(`${pulse.gating} ${gatingWord}`);
-      }
-    } else if (pulse.gating > 0) {
-      details.push(`${pulse.gating} ${gatingWord}`);
-    } else if (pulse.queued > 0) {
-      details.push(`${pulse.blocked ? "⊘ " : ""}${pulse.queued} queued`);
-    }
+  const gating = pulse?.gating ?? 0;
+  const queued = pulse?.queued ?? 0;
+  const working = Math.max(0, extra?.working ?? pulse?.coding ?? 0);
+  if (working > 0) {
+    details.push(`${working} working`);
+  }
+  if (queued > 0) {
+    details.push(`${pulse?.blocked ? "⊘ " : ""}${queued} queued`);
+  }
+  if (gating > 0) {
+    const gatingWord = pulse?.exclusive ? "whole" : "gating";
+    details.push(`${gating} ${gatingWord}`);
+  }
+  const ready = Math.max(0, extra?.ready ?? 0);
+  if (ready > 0) {
+    details.push(updateLabel(ready));
   }
   const alias = normalizeHostAlias(hostAlias);
   return alias

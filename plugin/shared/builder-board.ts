@@ -303,17 +303,19 @@ export function builderPulse(summary: PulseSource | null | undefined): BuilderPu
 }
 
 /**
- * `2 coding · 1 gating · 3 queued`; coding and gating always show, queued only when
- * a gate waits. Exclusive runs label the gate count `whole`, and a blocked queue
- * carries `⊘` so a stuck head-of-queue stands out at a glance.
+ * `2 working · 3 queued · 1 gating`; working and gating always show, queued appears
+ * between them when a gate waits (matching the Prep → Ticket Rail → Range pipeline).
+ * Exclusive runs label the gate count `whole`, and a blocked queue carries `⊘` so a
+ * stuck head-of-queue stands out at a glance.
  */
 export function builderPulseLabel(pulse: BuilderPulse): string {
   if (pulse.coding + pulse.gating + pulse.queued === 0) return "idle";
   const gatingWord = pulse.exclusive && pulse.gating > 0 ? "whole" : "gating";
-  const parts = [`${pulse.coding} coding`, `${pulse.gating} ${gatingWord}`];
+  const parts = [`${pulse.coding} working`];
   if (pulse.queued > 0) {
     parts.push(`${pulse.blocked ? "⊘ " : ""}${pulse.queued} queued`);
   }
+  parts.push(`${pulse.gating} ${gatingWord}`);
   return parts.join(" · ");
 }
 
@@ -324,10 +326,11 @@ export function builderPulseA11y(pulse: BuilderPulse): string {
     pulse.exclusive && pulse.gating > 0
       ? `${pulse.gating} whole builder`
       : `${pulse.gating} gating`;
-  const parts = [`${pulse.coding} coding`, gatingPart];
+  const parts = [`${pulse.coding} working`];
   if (pulse.queued > 0) {
     parts.push(`${pulse.queued} queued${pulse.blocked ? ", blocked" : ""}`);
   }
+  parts.push(gatingPart);
   return `Builder: ${parts.join(", ")}`;
 }
 
@@ -343,13 +346,16 @@ export function builderRowLabel(
   const builderPrefix = alias ? `Builder · ${alias}` : "Builder";
   if (failed) return `${builderPrefix}: unreachable`;
   if (!summary) return builderPrefix;
-  if (summary.remote && summary.remote.coverage !== "fresh") {
+  if (summary.remote) {
     const watched = summary.remote.observed > 0 ? ` · ${summary.remote.observed} observed` : "";
-    return `${builderPrefix}: ${summary.remote.coverage}${watched}`;
-  }
-  if (summary.remote?.provisioning) {
-    const watched = summary.remote.observed > 0 ? ` · ${summary.remote.observed} observed` : "";
-    return `${summary.remote.running} running · ${summary.remote.provisioning} provisioning · ${summary.remote.queued} queued${watched}`;
+    if (summary.remote.coverage !== "fresh") {
+      return `${builderPrefix}: ${summary.remote.coverage}${watched}`;
+    }
+    if (summary.remote.queued + summary.remote.provisioning + summary.remote.running === 0) {
+      return `${builderPrefix}: idle${watched}`;
+    }
+    const label = `${summary.remote.queued} queued · ${summary.remote.provisioning} provisioning · ${summary.remote.running} running${watched}`;
+    return alias ? `${alias} · ${label}` : label;
   }
   const pulse = builderPulse(summary);
   if (!pulse) return `${builderPrefix}: unreachable`;

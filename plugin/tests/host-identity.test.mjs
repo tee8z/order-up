@@ -103,9 +103,9 @@ test("orderUpRowLabel keeps order up visible on both single-host and aliased mul
   assert.equal(orderUpRowLabel(0, null), "order up");
   assert.equal(orderUpRowLabel(0, null, "work"), "order up · work");
   assert.equal(orderUpRowLabel(2, null, "lab"), "order up · lab · 2 need attention");
-  assert.equal(orderUpRowLabel(0, pulse, "lab"), "order up · lab · 1 coding · 1 gating");
+  assert.equal(orderUpRowLabel(0, pulse, "lab"), "order up · lab · 1 working · 1 gating");
   assert.equal(orderUpRowLabel(0, exclusivePulse, "builder"), "order up · builder · 1 whole");
-  assert.equal(orderUpRowLabel(2, pulse, "work"), "order up · work · 2 need attention · 1 coding");
+  assert.equal(orderUpRowLabel(2, pulse, "work"), "order up · work · 2 need attention · 1 working · 1 gating");
 });
 
 test("sanitizeExternalUrl and normalizeWebRootUrl reject unsafe or credentialed URLs", () => {

@@ -1655,7 +1655,7 @@ function RemoteFloor({ hostId, first, c }: { hostId: string; first: RemoteBuilde
       </Text>
       {(first.observed_ms !== null || first.observed > 0) && (
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-          {first.running} running · {first.provisioning} provisioning · {first.queued} queued · {first.observed} observed{activityLabel(first.activity)}
+          {first.queued} queued · {first.provisioning} provisioning · {first.running} running · {first.observed} observed{activityLabel(first.activity)}
         </Text>
       )}
       {!page && <Text style={{ color: c.foregroundMuted }}>{query.isLoading ? "Loading workers…" : "Worker page unavailable"}</Text>}
