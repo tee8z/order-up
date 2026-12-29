@@ -80,16 +80,16 @@ test("builderRowLabel formats loading, live counts, unreachable, and RPC failure
   assert.equal(builderRowLabel(undefined, true), "Builder: unreachable");
   assert.equal(builderRowLabel(undefined, true, "work"), "Builder · work: unreachable");
   const live = { reachable: true, coding: 2, running: 1, waiting: 8, url: SAMPLE_BOARD_URL };
-  assert.equal(builderRowLabel(live), "2 coding · 1 gating · 8 queued");
-  assert.equal(builderRowLabel(live, false, "lab"), "lab · 2 coding · 1 gating · 8 queued");
+  assert.equal(builderRowLabel(live), "2 working · 8 queued · 1 gating");
+  assert.equal(builderRowLabel(live, false, "lab"), "lab · 2 working · 8 queued · 1 gating");
   assert.equal(builderRowLabel(live, true), "Builder: unreachable");
-  // Coding and gating keep their places at zero so the two are always comparable.
-  assert.equal(builderRowLabel({ ...live, coding: 3, running: 0, waiting: 0 }), "3 coding · 0 gating");
-  assert.equal(builderRowLabel({ ...live, coding: 0, waiting: 0 }), "0 coding · 1 gating");
-  // A board from before coding counts still reports its gates.
+  // Working and gating keep their places at zero so the two are always comparable.
+  assert.equal(builderRowLabel({ ...live, coding: 3, running: 0, waiting: 0 }), "3 working · 0 gating");
+  assert.equal(builderRowLabel({ ...live, coding: 0, waiting: 0 }), "0 working · 1 gating");
+  // A board from before coding counts still reports its gates in pipeline order.
   assert.equal(
     builderRowLabel({ reachable: true, running: 1, waiting: 2, url: SAMPLE_BOARD_URL }),
-    "0 coding · 1 gating · 2 queued",
+    "0 working · 2 queued · 1 gating",
   );
   assert.equal(
     builderRowLabel({ reachable: true, running: 0, waiting: 0, url: SAMPLE_BOARD_URL }),
@@ -99,7 +99,7 @@ test("builderRowLabel formats loading, live counts, unreachable, and RPC failure
     builderRowLabel({ reachable: true, running: 0, waiting: 0, url: SAMPLE_BOARD_URL }, false, "work"),
     "Builder · work: idle",
   );
-  // An agent that stopped or waits on the owner sits on the coding bench but is not coding.
+  // An agent that stopped or waits on the owner sits on the coding bench but is not working.
   const bench = [{ signal: "stopped" }, { signal: "decision" }, { signal: "moving" }];
   assert.deepEqual(builderPulse({ ...live, coding: 3, codingUnits: bench }), {
     coding: 1,
@@ -108,26 +108,26 @@ test("builderRowLabel formats loading, live counts, unreachable, and RPC failure
     blocked: false,
     exclusive: false,
   });
-  // Exclusive whole-builder runs and blocked queues stand out in the pulse.
+  // Exclusive whole-builder runs and blocked queues stand out in pipeline order.
   assert.deepEqual(
     builderPulse({ ...live, gateBlocked: true, layout: { mode: "exclusive" } }),
     { coding: 2, gating: 1, queued: 8, blocked: true, exclusive: true },
   );
   assert.equal(
     builderRowLabel({ ...live, gateBlocked: true, layout: { mode: "exclusive" } }),
-    "2 coding · 1 whole · ⊘ 8 queued",
+    "2 working · ⊘ 8 queued · 1 whole",
   );
   assert.equal(
     builderRowLabel({ ...live, waiting: 0, layout: { mode: "exclusive" } }),
-    "2 coding · 1 whole",
+    "2 working · 1 whole",
   );
   assert.equal(
     builderRowLabel({ ...live, gateBlocked: true, layout: { mode: "shared" } }),
-    "2 coding · 1 gating · ⊘ 8 queued",
+    "2 working · ⊘ 8 queued · 1 gating",
   );
   assert.equal(
     builderPulseA11y(builderPulse({ ...live, gateBlocked: true, layout: { mode: "exclusive" } })),
-    "Builder: 2 coding, 1 whole builder, 8 queued, blocked",
+    "Builder: 2 working, 8 queued, blocked, 1 whole builder",
   );
   assert.equal(
     builderPulseA11y(builderPulse({ reachable: true, running: 0, waiting: 0, url: SAMPLE_BOARD_URL })),
@@ -1022,6 +1022,15 @@ test("remote groups preserve hidden degradation, unscheduled pods, and zero vs m
     assert.deepEqual(groups.map(([name]) => name), ["node-a", "Unscheduled / Pending"]);
     assert.equal(groups[0][1][0].node_degraded, 2);
     assert.equal(groups[1][1][0].reason, "Scheduling");
+    assert.equal(builderRowLabel(page), "0 queued · 1 provisioning · 4999 running");
+    assert.equal(
+      builderRowLabel({ ...page, remote: { ...page.remote, provisioning: 0, queued: 2, running: 5, observed: 3 } }),
+      "2 queued · 0 provisioning · 5 running · 3 observed",
+    );
+    assert.equal(
+      builderRowLabel({ ...page, remote: { ...page.remote, provisioning: 0, queued: 0, running: 0, observed: 0 } }),
+      "Builder: idle",
+    );
     assert.equal(builderRowLabel({ ...page, remote: { ...page.remote, coverage: "missing" } }), "Builder: missing");
   } finally {
     await srv.close();

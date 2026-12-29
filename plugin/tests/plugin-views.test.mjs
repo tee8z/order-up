@@ -14,6 +14,8 @@ const {
   resolveOrderUpEntryTab,
   summarizeSidebarTicket,
 } = await import("../client/plugin-views.ts");
+const { sidebarRowCounts } = await import("../client/focus.ts");
+const { builderPulse } = await import("../shared/builder-board.ts");
 
 function sampleBuilder(overrides = {}) {
   return {
@@ -177,26 +179,308 @@ test("ORDER_UP_TABS exposes Now, Builder, Evals, Health, and Providers and parse
   assert.equal(parseOrderUpTab(undefined), null);
 });
 
-test("orderUpRowLabel surfaces attention plus live coding/gating pulse without clipping", () => {
+test("orderUpRowLabel surfaces attention first, then pipeline stages and non-coding work", () => {
   const idle = { coding: 0, gating: 0, queued: 0, blocked: false, exclusive: false };
   assert.equal(orderUpRowLabel(0, null), "order up");
   assert.equal(orderUpRowLabel(0, idle), "order up");
-  assert.equal(orderUpRowLabel(0, { ...idle, coding: 3 }), "order up · 3 coding");
-  assert.equal(orderUpRowLabel(0, { ...idle, coding: 1, gating: 1 }), "order up · 1 coding · 1 gating");
+  assert.equal(orderUpRowLabel(0, { ...idle, coding: 3 }), "order up · 3 working");
+  assert.equal(orderUpRowLabel(0, { ...idle, coding: 1, gating: 1 }), "order up · 1 working · 1 gating");
+  assert.equal(
+    orderUpRowLabel(0, { ...idle, coding: 3, queued: 2, gating: 1 }, null, { ready: 4 }),
+    "order up · 3 working · 2 queued · 1 gating · 4 ready",
+  );
   assert.equal(orderUpRowLabel(0, { ...idle, gating: 2 }), "order up · 2 gating");
   assert.equal(orderUpRowLabel(0, { ...idle, gating: 1, exclusive: true }), "order up · 1 whole");
   assert.equal(orderUpRowLabel(0, { ...idle, queued: 2, blocked: true }), "order up · ⊘ 2 queued");
   assert.equal(orderUpRowLabel(1, null), "order up · 1 needs attention");
   assert.equal(orderUpRowLabel(1, idle), "order up · 1 needs attention");
-  assert.equal(orderUpRowLabel(1, { ...idle, coding: 3 }), "order up · 1 needs attention · 3 coding");
+  assert.equal(orderUpRowLabel(1, { ...idle, coding: 3 }), "order up · 1 needs attention · 3 working");
   assert.equal(
-    orderUpRowLabel(1, { ...idle, coding: 2, gating: 1 }),
-    "order up · 1 needs attention · 2 coding",
+    orderUpRowLabel(1, { ...idle, coding: 2, queued: 1, gating: 1 }, null, { ready: 3 }),
+    "order up · 1 needs attention · 2 working · 1 queued · 1 gating · 3 ready",
   );
   assert.equal(orderUpRowLabel(1, { ...idle, gating: 2 }), "order up · 1 needs attention · 2 gating");
   assert.equal(
-    orderUpRowLabel(2, { ...idle, gating: 1, exclusive: true }),
-    "order up · 2 need attention · 1 whole",
+    orderUpRowLabel(2, { ...idle, queued: 3, blocked: true, gating: 1, exclusive: true }),
+    "order up · 2 need attention · ⊘ 3 queued · 1 whole",
+  );
+  // Explicit deduplicated working counts render cleanly alongside pulse gating/queued.
+  assert.equal(
+    orderUpRowLabel(0, null, "lab", { working: 2, ready: 1 }),
+    "order up · lab · 2 working · 1 ready",
+  );
+  assert.equal(
+    orderUpRowLabel(1, { ...idle, gating: 1 }, "lab", { working: 1, ready: 1 }),
+    "order up · lab · 1 needs attention · 1 working · 1 gating · 1 ready",
+  );
+  assert.equal(
+    orderUpRowLabel(0, { ...idle, gating: 1 }, null, { working: 0 }),
+    "order up · 1 gating",
+  );
+});
+
+test("sidebarRowCounts + orderUpRowLabel deduplicate overlapping work by identity across builder and live agents", () => {
+  const NOW = Date.parse("2026-12-29T16:00:00Z");
+  const viewer = { state: null, marks: new Map() };
+  const makeAgent = (id, overrides = {}) => ({
+    id,
+    workspaceId: `ws-${id}`,
+    provider: "codex",
+    model: "gpt-5.4",
+    status: "running",
+    requiresAttention: false,
+    attentionReason: null,
+    backgroundWorkCount: 0,
+    title: `Thread ${id}`,
+    cwd: "/repo/app",
+    lastActivityAt: new Date(NOW - 60_000).toISOString(),
+    runId: null,
+    issueRef: null,
+    projectLabel: null,
+    orderUpTitle: null,
+    isRunWorker: false,
+    ...overrides,
+  });
+  const baseBuilder = (overrides = {}) => ({
+    ...sampleBuilder(),
+    running: 0,
+    waiting: 0,
+    coding: 0,
+    attention: 0,
+    errors: 0,
+    gateBlocked: false,
+    layout: { mode: "shared", slots: [], usedGb: 0, usedJobs: 0, limitGb: 24, limitJobs: 12 },
+    waitingGates: [],
+    staleGates: [],
+    activeUnits: [],
+    codingUnits: [],
+    recentGates: [],
+    repeatFailures: [],
+    witnessAlerts: [],
+    ...overrides,
+  });
+  const renderSidebar = (builder, agents, hostAlias = "lab") => {
+    const input = { projects: [], workspaces: [], board: null, builder, agents, nowMs: NOW };
+    const counts = sidebarRowCounts(input, viewer);
+    return {
+      counts,
+      label: orderUpRowLabel(counts.attention, builderPulse(builder), hostAlias, {
+        working: counts.working,
+        ready: counts.updates,
+      }),
+    };
+  };
+
+  // 1. Attention A (agent needing permission on Gate A) + unrelated working one-off B:
+  // Gate A is consumed into attention (absent from Now.running), so B must stay visible.
+  const caseAttentionPlusOneOff = renderSidebar(
+    baseBuilder({
+      running: 1,
+      coding: 0,
+      activeUnits: [
+        {
+          key: "workstream:APP-1",
+          agentIds: ["agent-a"],
+          project: "tee8z/app",
+          issueRef: "APP-1",
+          title: "Fix deploy",
+          station: "verifying",
+          signal: "decision",
+          attentionReason: "permission",
+          gateLane: "ordinary",
+          queuePosition: null,
+          waitReason: null,
+          minutes: 3,
+        },
+      ],
+    }),
+    [
+      makeAgent("agent-a", { requiresAttention: true, attentionReason: "permission", issueRef: "APP-1" }),
+      makeAgent("agent-b", { status: "idle", backgroundWorkCount: 1, title: "One-off research" }),
+    ],
+  );
+  assert.equal(caseAttentionPlusOneOff.counts.working, 1);
+  assert.equal(
+    caseAttentionPlusOneOff.label,
+    "order up · lab · 1 needs attention · 1 working · 1 gating",
+  );
+
+  // 2. Matching gate-only (Agent A running Gate A, coding=0, gating=1): never double-count as working.
+  const caseGateOnly = renderSidebar(
+    baseBuilder({
+      running: 1,
+      coding: 0,
+      activeUnits: [
+        {
+          key: "workstream:APP-2",
+          agentIds: ["agent-a"],
+          project: "tee8z/app",
+          issueRef: "APP-2",
+          title: "Run tests",
+          station: "verifying",
+          signal: "moving",
+          attentionReason: null,
+          gateLane: "ordinary",
+          queuePosition: null,
+          waitReason: null,
+          minutes: 2,
+        },
+      ],
+    }),
+    [makeAgent("agent-a", { status: "running", issueRef: "APP-2" })],
+  );
+  assert.equal(caseGateOnly.counts.working, 0);
+  assert.equal(caseGateOnly.label, "order up · lab · 1 gating");
+
+  // 3. Mixed coding + independent one-off: C1 & C2 share workstream APP-3 (deduped to 1),
+  // while unrelated one-off B adds +1 so total working is 2.
+  const caseMixedCodingAndOneOff = renderSidebar(
+    baseBuilder({
+      coding: 1,
+      codingUnits: [
+        {
+          key: "workstream:APP-3",
+          project: "tee8z/app",
+          issueRef: "APP-3",
+          title: "Implement feature",
+          place: "app",
+          signal: "moving",
+          attentionReason: null,
+          minutes: 5,
+          agents: [
+            { id: "coder-1", provider: "codex", model: "gpt-5.4", role: "coder", status: "running", requiresAttention: false, attentionReason: null },
+          ],
+          phases: [],
+        },
+      ],
+    }),
+    [
+      makeAgent("coder-1", { issueRef: "APP-3", runId: "run-3", isRunWorker: true }),
+      makeAgent("coder-2", { issueRef: "APP-3", runId: "run-3", isRunWorker: true }),
+      makeAgent("one-off-b", { status: "idle", backgroundWorkCount: 1, title: "Docs Q&A" }),
+    ],
+  );
+  assert.equal(caseMixedCodingAndOneOff.counts.working, 2);
+  assert.equal(caseMixedCodingAndOneOff.label, "order up · lab · 2 working");
+
+  // 4. Queued-only (coding=0, waiting=2, gating=0): queued agents do not inflate working.
+  const caseQueuedOnly = renderSidebar(
+    baseBuilder({
+      waiting: 2,
+      gateBlocked: true,
+      activeUnits: [
+        {
+          key: "workstream:APP-4",
+          agentIds: ["queued-1"],
+          project: "tee8z/app",
+          issueRef: "APP-4",
+          title: "Queued check 1",
+          station: "queued",
+          signal: "waiting",
+          attentionReason: null,
+          gateLane: "ordinary",
+          queuePosition: 1,
+          waitReason: "Waiting for memory",
+          minutes: 4,
+        },
+      ],
+    }),
+    [makeAgent("queued-1", { status: "running", issueRef: "APP-4" })],
+  );
+  assert.equal(caseQueuedOnly.counts.working, 0);
+  assert.equal(caseQueuedOnly.label, "order up · lab · ⊘ 2 queued");
+
+  // 5. Builder unreachable: one-off working and ready threads still surface accurately.
+  const caseNoBuilder = renderSidebar(
+    null,
+    [
+      makeAgent("one-off-1", { status: "running" }),
+      makeAgent("one-off-2", { status: "idle", backgroundWorkCount: 1 }),
+      makeAgent("one-off-done", { status: "idle", requiresAttention: true, attentionReason: "finished" }),
+    ],
+  );
+  assert.equal(caseNoBuilder.counts.working, 2);
+  assert.equal(caseNoBuilder.counts.updates, 1);
+  assert.equal(caseNoBuilder.label, "order up · lab · 2 working · 1 ready");
+
+  // 6. Partially truncated codingUnits: coding=2 with 1 known unit (A) plus live A/B/C
+  // preserves A's known coverage and reconciles unidentified bench (1) against B/C (2) -> 3 working.
+  const caseTruncated = renderSidebar(
+    baseBuilder({
+      coding: 2,
+      codingUnits: [
+        {
+          key: "agent:agent-a",
+          project: null,
+          issueRef: null,
+          title: "Thread A",
+          place: "app",
+          signal: "moving",
+          attentionReason: null,
+          minutes: 3,
+          agents: [
+            { id: "agent-a", provider: "codex", model: "gpt-5.4", role: null, status: "running", requiresAttention: false, attentionReason: null },
+          ],
+          phases: [],
+        },
+      ],
+    }),
+    [makeAgent("agent-a"), makeAgent("agent-b"), makeAgent("agent-c")],
+  );
+  assert.equal(caseTruncated.counts.working, 3);
+  assert.equal(caseTruncated.label, "order up · lab · 3 working");
+
+  // 7. Held dual-station coding bench unit with running companion on a gated workstream:
+  // gate driver G verifies, companion C1 needs permission, running companion C2 stays visible as working.
+  const caseHeldCompanionOnGatedWorkstream = renderSidebar(
+    baseBuilder({
+      running: 1,
+      coding: 1,
+      activeUnits: [
+        {
+          key: "workstream:APP-5",
+          agentIds: ["gate-g", "comp-c1", "comp-c2"],
+          project: "tee8z/app",
+          issueRef: "APP-5",
+          title: "Dual-station run",
+          station: "verifying",
+          signal: "decision",
+          attentionReason: "permission",
+          gateLane: "ordinary",
+          queuePosition: null,
+          waitReason: null,
+          minutes: 4,
+        },
+      ],
+      codingUnits: [
+        {
+          key: "workstream:APP-5:bench",
+          project: "tee8z/app",
+          issueRef: "APP-5",
+          title: "Dual-station run",
+          place: "app",
+          signal: "decision",
+          attentionReason: "permission",
+          minutes: 2,
+          agents: [
+            { id: "comp-c1", provider: "codex", model: "gpt-5.4", role: "coder", status: "running", requiresAttention: true, attentionReason: "permission" },
+            { id: "comp-c2", provider: "claude", model: "claude-opus-5", role: "helper", status: "running", requiresAttention: false, attentionReason: null },
+          ],
+          phases: [],
+        },
+      ],
+    }),
+    [
+      makeAgent("gate-g", { status: "running", issueRef: "APP-5", runId: "run-5", isRunWorker: true }),
+      makeAgent("comp-c1", { status: "running", requiresAttention: true, attentionReason: "permission", issueRef: "APP-5", runId: "run-5" }),
+      makeAgent("comp-c2", { status: "running", issueRef: "APP-5", runId: "run-5" }),
+    ],
+  );
+  assert.equal(caseHeldCompanionOnGatedWorkstream.counts.attention, 1);
+  assert.equal(caseHeldCompanionOnGatedWorkstream.counts.working, 1);
+  assert.equal(
+    caseHeldCompanionOnGatedWorkstream.label,
+    "order up · lab · 1 needs attention · 1 working · 1 gating",
   );
 });
 

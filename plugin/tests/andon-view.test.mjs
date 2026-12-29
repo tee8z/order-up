@@ -394,7 +394,7 @@ test("pending controller board never hides live Paseo agents needing attention",
   assert.equal(model.needsYouCount, 0); // An update, not an owner decision.
   assert.equal(model.attention[0].agentId, "a-1");
   assert.equal(model.inFlight.length, 1);
-  assert.equal(model.inFlight[0].statusLabel, "Coding");
+  assert.equal(model.inFlight[0].statusLabel, "Working");
   assert.equal(sidebarAttentionCount({ board: pendingBoard, builder: null, agents: [a1, a2] }), 0);
 });
 
@@ -681,8 +681,27 @@ test("running coding agents fall back to builder codingUnits minutes when lastAc
   });
 
   assert.equal(model.inFlight.length, 1);
-  assert.equal(model.inFlight[0].statusLabel, "Coding");
+  assert.equal(model.inFlight[0].statusLabel, "Working");
   assert.equal(model.inFlight[0].ageText, "7m");
+
+  // Order Up run workers / workstream agents keep the Coding status label.
+  const codingModel = buildAndonBoard({
+    projects: [project("p1", "app")],
+    workspaces: [workspace("ws-app", "p1", "app")],
+    agents: [
+      agent("coding-2", "ws-app", {
+        status: "running",
+        requiresAttention: false,
+        issueRef: "APP-42",
+        runId: "run-42",
+        isRunWorker: true,
+      }),
+    ],
+    board: null,
+    builder: null,
+    nowMs: NOW,
+  });
+  assert.equal(codingModel.inFlight[0].statusLabel, "Coding");
 });
 
 test("witness alerts surface thrashing/hung in AT THE PASS with sidebar parity, keep long_turn quiet on In Flight, and dedupe existing attention cards", () => {

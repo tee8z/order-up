@@ -23,7 +23,7 @@ export function FocusStrip({focus,selected,select,synced,stale,c}:{
       </Pressable>)}
     </View>
     {selected==="now" && <Text style={{color:c.foregroundMuted,marginTop:10}}>
-      {focus.now.running} running · {updateLabel(focus.now.updates)}
+      {focus.now.running} working · {updateLabel(focus.now.updates)}
     </Text>}
     {selected==="now" && !stale && synced>0 && focus.counts.now===0 &&
       <Text style={{color:c.foreground,marginTop:12}}>No current work or owner decisions. Check Waiting, Maintenance and Earlier for unresolved stops.</Text>}
