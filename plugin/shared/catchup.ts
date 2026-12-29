@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { actionBriefSummarySchema, cleanBriefId } from "./action-brief";
 import { sanitizeExternalUrl, sanitizeNonLoopbackExternalUrl } from "./host";
 
 export const CATCHUP_BUCKETS = [
@@ -59,6 +60,8 @@ export const catchupStateSchema = z.object({
   /** Optional deterministic per-key watermarks so same-second turn/block updates resurface. */
   watermarks: z.record(z.string().max(MAX_KEY_LEN), z.string().max(MAX_WATERMARK_LEN)).optional(),
   receipts: z.record(z.string().max(MAX_KEY_LEN), catchupReceiptSchema),
+  /** Optional latest agent-authored structured Action Brief per agent key (`agent:<id>`). */
+  briefs: z.record(z.string().max(MAX_KEY_LEN), actionBriefSummarySchema).optional(),
   updatedAt: z.number().int().nonnegative(),
 });
 export type CatchupState = z.infer<typeof catchupStateSchema>;
@@ -104,7 +107,14 @@ export type CatchupActor = {
   readonly kind: "persona" | "station" | "runtime";
 };
 
-export type CatchupCardAction = "retry" | "queue" | "publish" | "decide" | "open" | "approve_pass";
+export type CatchupCardAction =
+  | "retry"
+  | "queue"
+  | "publish"
+  | "decide"
+  | "open"
+  | "approve_pass"
+  | "brief_act";
 
 /**
  * Plain-data inline "source of truth" excerpt shown right beside a decision or draft
@@ -130,6 +140,9 @@ export type CatchupBlockBase = {
 export type CatchupShowRow = {
   readonly label: string;
   readonly value: string;
+  readonly secondary?: string | null;
+  readonly actor?: string | null;
+  readonly url?: string | null;
   readonly tone?: CatchupBlockTone;
 };
 
@@ -147,7 +160,9 @@ export type CatchupAskBlock = CatchupBlockBase & {
   readonly prompt: string;
   readonly actionLabel: string;
   readonly actionKind: CatchupCardAction;
-  readonly tone?: "primary" | "warning" | "subtle";
+  readonly tone?: "commit" | "primary" | "warning" | "subtle";
+  readonly briefId?: string | null;
+  readonly briefSlot?: "primary" | "secondary" | null;
 };
 
 /** Targeted unstick prompt (permission, credential, decision, or missing access). */
@@ -834,7 +849,15 @@ function cleanOptionalTimestampMs(raw: unknown): number | null {
 const VALID_SOURCE_KINDS = new Set<string>(CATCHUP_SOURCE_KINDS);
 const VALID_BLOCK_TONES = new Set<string>(CATCHUP_BLOCK_TONES);
 const VALID_SHOW_VARIANTS = new Set<string>(["diff", "metric", "schedule", "evidence", "note"]);
-const VALID_ASK_ACTIONS = new Set<string>(["retry", "queue", "publish", "decide", "open", "approve_pass"]);
+const VALID_ASK_ACTIONS = new Set<string>([
+  "retry",
+  "queue",
+  "publish",
+  "decide",
+  "open",
+  "approve_pass",
+  "brief_act",
+]);
 const VALID_UNSTICK_KINDS = new Set<string>(["permission", "credential", "decision", "access"]);
 
 /**
@@ -891,11 +914,27 @@ export function sanitizeCatchupBlocks(
       for (const r of Array.isArray(item.rows) ? item.rows : []) {
         if (rows.length >= MAX_SHOW_ROWS_PER_BLOCK) break;
         if (!r || typeof r !== "object") continue;
-        const label = cleanShortString(scrubCatchupText(r.label ?? ""), 36);
+        const label = cleanShortString(scrubCatchupText(r.label ?? ""), 64);
         const value = cleanShortString(scrubCatchupText(r.value ?? ""), MAX_BLOCK_TEXT_LEN);
         if (!label || !value) continue;
+        const secondary =
+          typeof r.secondary === "string"
+            ? cleanShortString(scrubCatchupText(r.secondary), 80)
+            : null;
+        const actor =
+          typeof r.actor === "string" && !HEX64.test(r.actor.trim())
+            ? cleanShortString(scrubCatchupText(r.actor), 48)
+            : null;
+        const url = sanitizeNonLoopbackExternalUrl(typeof r.url === "string" ? r.url : null);
         const tone = r.tone && VALID_BLOCK_TONES.has(r.tone) ? r.tone : undefined;
-        rows.push(tone ? { label, value, tone } : { label, value });
+        rows.push({
+          label,
+          value,
+          ...(secondary ? { secondary } : {}),
+          ...(actor ? { actor } : {}),
+          ...(url ? { url } : {}),
+          ...(tone ? { tone } : {}),
+        });
       }
       if (rows.length === 0) continue;
       seenIds.add(id);
@@ -904,16 +943,39 @@ export function sanitizeCatchupBlocks(
       // Enforce strictly one Ask block per card so users never face competing asks.
       if (hasAsk) continue;
       const prompt = cleanReceiptText(item.prompt ?? "", MAX_BLOCK_TEXT_LEN);
-      const actionLabel = cleanShortString(scrubCatchupText(item.actionLabel ?? ""), 32);
+      const actionLabel = cleanShortString(scrubCatchupText(item.actionLabel ?? ""), 36);
       const actionKind = VALID_ASK_ACTIONS.has(item.actionKind) ? item.actionKind : null;
       if (!prompt || !actionLabel || !actionKind) continue;
+      const briefId = actionKind === "brief_act" ? cleanBriefId(item.briefId) : null;
+      if (actionKind === "brief_act" && !briefId) continue;
+      const briefSlot =
+        actionKind === "brief_act"
+          ? item.briefSlot === "secondary"
+            ? "secondary"
+            : "primary"
+          : undefined;
       const tone =
-        item.tone === "primary" || item.tone === "warning" || item.tone === "subtle"
+        item.tone === "commit" ||
+        item.tone === "primary" ||
+        item.tone === "warning" ||
+        item.tone === "subtle"
           ? item.tone
-          : "primary";
+          : actionKind === "brief_act"
+            ? "commit"
+            : "primary";
       hasAsk = true;
       seenIds.add(id);
-      out.push({ id, revision, updatedAtMs, type: "ask", prompt, actionLabel, actionKind, tone });
+      out.push({
+        id,
+        revision,
+        updatedAtMs,
+        type: "ask",
+        prompt,
+        actionLabel,
+        actionKind,
+        tone,
+        ...(briefId ? { briefId, briefSlot } : {}),
+      });
     } else if (item.type === "unstick") {
       const kind = VALID_UNSTICK_KINDS.has(item.kind) ? item.kind : "decision";
       const prompt = cleanReceiptText(item.prompt ?? "", MAX_BLOCK_TEXT_LEN);
@@ -1063,7 +1125,7 @@ export function isWatermarkChecked(params: {
   return true;
 }
 
-export type CatchupAskActionTarget = "approve_pass" | "retry" | "open_agent" | null;
+export type CatchupAskActionTarget = "approve_pass" | "retry" | "open_agent" | "brief_act" | null;
 export type CatchupUnstickActionTarget = "open_url" | "open_agent" | null;
 
 export type CatchupActionCapabilities = {
@@ -1071,6 +1133,7 @@ export type CatchupActionCapabilities = {
   readonly canApprovePass: boolean;
   readonly canRetry: boolean;
   readonly canOpenUrl: boolean;
+  readonly canActBrief?: boolean;
 };
 
 /**
@@ -1083,6 +1146,9 @@ export function resolveAskBlockActionTarget(
   block: CatchupAskBlock,
   caps: CatchupActionCapabilities,
 ): CatchupAskActionTarget {
+  if (block.actionKind === "brief_act") {
+    return caps.canActBrief && block.briefId ? "brief_act" : null;
+  }
   if (block.actionKind === "approve_pass") {
     return caps.canApprovePass ? "approve_pass" : null;
   }

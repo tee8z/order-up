@@ -8,10 +8,16 @@ import type {
   PluginHookPayload,
 } from "@getpaseo/plugin/server";
 import {
+  sanitizeActionBrief,
+  stripInlineEmphasis,
+  type ActionBriefSummary,
+} from "../shared/action-brief";
+import {
   MAX_KEY_LEN,
   MAX_WATERMARK_LEN,
   catchupStateSchema,
   cleanReceiptText,
+  scrubCatchupText,
   type CatchupReceipt,
   type CatchupState,
 } from "../shared/catchup";
@@ -73,11 +79,15 @@ export function pruneCatchupState(state: CatchupState, nowMs = Date.now()): Catc
       watermarkEntries.push([key, wm]);
     }
   }
+  const prunedBriefs = state.briefs
+    ? pruneRecord(state.briefs, (b) => b.createdAtMs, nowMs)
+    : undefined;
   return {
     checked,
     ...(checkedAckEntries.length > 0 ? { checkedAck: Object.fromEntries(checkedAckEntries) } : {}),
     ...(watermarkEntries.length > 0 ? { watermarks: Object.fromEntries(watermarkEntries) } : {}),
     receipts: pruneRecord(state.receipts, (r) => r.at, nowMs),
+    ...(prunedBriefs && Object.keys(prunedBriefs).length > 0 ? { briefs: prunedBriefs } : {}),
     updatedAt: state.updatedAt,
   };
 }
@@ -198,12 +208,118 @@ export async function recordCatchupReceipt(
         checkedAck: current.checkedAck,
         watermarks: current.watermarks,
         receipts: { ...current.receipts, [key]: receipt },
+        briefs: current.briefs,
         updatedAt: nowMs,
       },
       nowMs,
     );
     await writeCatchupStateFile(file, next);
     return next;
+  });
+}
+
+export async function recordCatchupBrief(
+  key: string,
+  brief: ActionBriefSummary,
+  options: { file?: string; nowMs?: number } = {},
+): Promise<CatchupState> {
+  const file = options.file ?? resolveCatchupStateFile();
+  const nowMs = options.nowMs ?? Date.now();
+  return serializeWrite(file, async () => {
+    const current = await readCatchupStateFile(file);
+    const existing = current.briefs?.[key];
+    if (existing && existing.createdAtMs > brief.createdAtMs) {
+      return current;
+    }
+    const leadPlain = cleanReceiptText(stripInlineEmphasis(brief.lead)) ?? "Action brief posted.";
+    const existingReceipt = current.receipts[key];
+    const nextReceipts =
+      !existingReceipt || brief.createdAtMs >= existingReceipt.at
+        ? {
+            ...current.receipts,
+            [key]: {
+              text: leadPlain,
+              at: brief.createdAtMs,
+              source: "summary" as const,
+              turnId: brief.turnId ?? null,
+            },
+          }
+        : current.receipts;
+    const next = pruneCatchupState(
+      {
+        checked: current.checked,
+        checkedAck: current.checkedAck,
+        watermarks: current.watermarks,
+        receipts: nextReceipts,
+        briefs: { ...(current.briefs ?? {}), [key]: brief },
+        updatedAt: nowMs,
+      },
+      nowMs,
+    );
+    await writeCatchupStateFile(file, next);
+    return next;
+  });
+}
+
+export async function stampCatchupBriefTurnId(
+  key: string,
+  briefId: string,
+  turnId: string | null,
+  options: { file?: string; nowMs?: number } = {},
+): Promise<void> {
+  if (!turnId) return;
+  const file = options.file ?? resolveCatchupStateFile();
+  const nowMs = options.nowMs ?? Date.now();
+  await serializeWrite(file, async () => {
+    const current = await readCatchupStateFile(file);
+    const existing = current.briefs?.[key];
+    if (!existing || existing.briefId !== briefId) return;
+    const updated: ActionBriefSummary = { ...existing, turnId };
+    const next = pruneCatchupState(
+      {
+        checked: current.checked,
+        checkedAck: current.checkedAck,
+        watermarks: current.watermarks,
+        receipts: current.receipts,
+        briefs: { ...(current.briefs ?? {}), [key]: updated },
+        updatedAt: nowMs,
+      },
+      nowMs,
+    );
+    await writeCatchupStateFile(file, next);
+  });
+}
+
+export async function markCatchupBriefActed(
+  key: string,
+  briefId: string,
+  acted: { slot: "primary" | "secondary"; label: string; atMs: number },
+  options: { file?: string; nowMs?: number } = {},
+): Promise<void> {
+  const file = options.file ?? resolveCatchupStateFile();
+  const nowMs = options.nowMs ?? Date.now();
+  await serializeWrite(file, async () => {
+    const current = await readCatchupStateFile(file);
+    const existing = current.briefs?.[key];
+    if (!existing || existing.briefId !== briefId) return;
+    const updated: ActionBriefSummary = {
+      ...existing,
+      actedSlot: acted.slot,
+      actedLabel: acted.label,
+      actedAtMs: acted.atMs,
+    };
+    const next = pruneCatchupState(
+      {
+        checked: current.checked,
+        checkedAck: current.checkedAck,
+        watermarks: current.watermarks,
+        receipts: current.receipts,
+        briefs: { ...(current.briefs ?? {}), [key]: updated },
+        updatedAt: nowMs,
+      },
+      nowMs,
+    );
+    await writeCatchupStateFile(file, next);
   });
 }
 
@@ -253,6 +369,7 @@ export async function markCatchupChecked(
         checkedAck: { ...(current.checkedAck ?? {}), [key]: nextAck },
         ...(Object.keys(nextWatermarks).length > 0 ? { watermarks: nextWatermarks } : {}),
         receipts: current.receipts,
+        briefs: current.briefs,
         updatedAt: safeNow,
       },
       safeNow,
@@ -292,6 +409,7 @@ export async function unmarkCatchupChecked(
         checkedAck,
         watermarks,
         receipts: current.receipts,
+        briefs: current.briefs,
         updatedAt: nowMs,
       },
       nowMs,
@@ -451,6 +569,7 @@ export async function catchupStateHandler(
               checkedAck: current.checkedAck,
               watermarks: current.watermarks,
               receipts: nextReceipts,
+              briefs: current.briefs,
               updatedAt: nowMs,
             },
             nowMs,
@@ -463,7 +582,7 @@ export async function catchupStateHandler(
   }
 
   // Project only the RPC response, after any backfill has reloaded the file.
-  // Schema-valid receipts may predate the current redaction rules.
+  // Schema-valid receipts and briefs may predate the current redaction rules.
   const receipts = { ...state.receipts };
   for (const [key, receipt] of Object.entries(state.receipts)) {
     // The board needs at and turnId for checked-state comparisons even when
@@ -471,7 +590,26 @@ export async function catchupStateHandler(
     const text = cleanReceiptText(receipt.text) ?? "Receipt unavailable.";
     receipts[key] = { ...receipt, text };
   }
-  return { ...state, receipts };
+  let briefs: Record<string, ActionBriefSummary> | undefined;
+  if (state.briefs) {
+    const sanitizedBriefs: Record<string, ActionBriefSummary> = {};
+    for (const [key, brief] of Object.entries(state.briefs)) {
+      const cleaned = sanitizeActionBrief(brief, scrubCatchupText, {
+        fallbackBriefId: brief.briefId,
+        nowMs: brief.createdAtMs,
+      });
+      if (!cleaned.ok) continue;
+      sanitizedBriefs[key] = {
+        ...cleaned.brief,
+        ...(brief.turnId !== undefined ? { turnId: brief.turnId } : {}),
+        ...(brief.actedSlot ? { actedSlot: brief.actedSlot } : {}),
+        ...(brief.actedLabel ? { actedLabel: scrubCatchupText(brief.actedLabel).slice(0, 36) } : {}),
+        ...(brief.actedAtMs !== undefined ? { actedAtMs: brief.actedAtMs } : {}),
+      };
+    }
+    if (Object.keys(sanitizedBriefs).length > 0) briefs = sanitizedBriefs;
+  }
+  return { ...state, receipts, ...(briefs ? { briefs } : {}) };
 }
 
 export async function catchupCheckHandler(

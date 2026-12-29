@@ -24,6 +24,7 @@ import { orderUpRowLabel, resolveOrderUpEntryTab } from "./client/plugin-views";
 import { useBuilderLive } from "./client/use-builder-live";
 import { useHostInfo } from "./client/use-host-info";
 import { contributeRunCards } from "./client/run-card";
+import { contributeActionBriefCards } from "./client/action-brief-card";
 
 // One live sidebar header entry per connected order up host, immediately visible at the top
 // of the sidebar on both mobile and desktop. Shows items waiting on the owner plus live SSE
@@ -125,9 +126,11 @@ export default function contribute(client: PluginClientContext) {
   client.addWorkspaceRowBadgeItem({id:"order-up-stage", title:"order up stage", icon:"GitBranch",
     Component:WorkspaceStage});
   const stopRunCards = contributeRunCards(client);
+  const stopActionBriefCards = contributeActionBriefCards(client);
   return () => {
     disposed = true;
     stopRunCards();
+    stopActionBriefCards();
     for (const dispose of disposers) dispose();
     disposers.length = 0;
   };

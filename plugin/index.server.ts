@@ -62,6 +62,7 @@ import {
   verifiedAutonomyHandler,
 } from "./server/ops-api";
 import { registerPaseoThreads } from "./server/paseo-threads";
+import { registerActionBriefs } from "./server/action-brief";
 import {
   orderUpCatchupCheck,
   orderUpCatchupState,
@@ -114,10 +115,12 @@ export default function contribute(server: PluginServerContext) {
   const stopRecordingDecisionTurns = server.addHook("agent.turn.after", decisionTurnEnded);
   const stopCatchupReceipts = server.addHook("agent.turn.after", catchupTurnEnded);
   const stopPaseoThreads = registerPaseoThreads(server);
+  const stopActionBriefs = registerActionBriefs(server);
   return () => {
     stopDecisionInstructions();
     stopRecordingDecisionTurns();
     stopCatchupReceipts();
     stopPaseoThreads();
+    stopActionBriefs();
   };
 }

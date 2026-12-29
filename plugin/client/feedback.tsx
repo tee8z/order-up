@@ -75,6 +75,11 @@ export function RunFeedback(props: FeedbackProps) {
   return <FeedbackForm key={JSON.stringify(target)} {...props} target={target} item={item} />;
 }
 
+export function recommendationButtonLabel(recommendation: string): string {
+  const trimmed = recommendation.trim();
+  return trimmed.length <= 36 ? trimmed : "Use recommendation";
+}
+
 function FeedbackForm({ target, item, colors, hosted, openDiscussion, snapshot }: FeedbackProps & {
   target: FeedbackTarget;
   item: RunQuestion | RunShare;
@@ -82,74 +87,231 @@ function FeedbackForm({ target, item, colors, hosted, openDiscussion, snapshot }
   const reply = useRpc(orderUpThreadRunReply);
   const [draft, setDraft] = useState("");
   const [status, setStatus] = useState<"idle" | "pending" | "accepted" | "stale" | "unknown">("idle");
+  const [acceptedAnswer, setAcceptedAnswer] = useState<string | null>(null);
   const sending = useRef(false);
   const input = useRef<React.ElementRef<typeof TextInput>>(null);
   const worker = "prompt" in item;
   const prompt = worker ? item.prompt : item.question;
   const protectedAction = worker && protectedQuestion(item);
-  const answer = draft.trim();
   const limit = worker ? 12000 : 1600;
+  const recommendation = item.recommendation?.trim() || null;
+  const canQuickRecommend = Boolean(recommendation && recommendation.length <= limit);
+  const alternateOptions = (item.options ?? []).filter(
+    (option) => !recommendation || option.trim().toLowerCase() !== recommendation.toLowerCase(),
+  );
+  const hasStructuredChoices = canQuickRecommend || alternateOptions.length > 0;
+  const [composerOpen, setComposerOpen] = useState(!hasStructuredChoices);
+  const answer = draft.trim();
   const editable = status === "idle" || status === "unknown";
-  const send = async () => {
-    if (sending.current || !editable || !answer || answer.length > limit) return;
+
+  const sendValue = async (rawValue: string) => {
+    const value = rawValue.trim();
+    if (sending.current || !editable || !value || value.length > limit) return;
     sending.current = true;
     setStatus("pending");
     try {
-      const receipt = await reply({ target, answer });
+      const receipt = await reply({ target, answer: value });
       setStatus(receipt.status);
+      if (receipt.status === "accepted") {
+        setAcceptedAnswer(value);
+      }
     } catch {
       setStatus("unknown");
       sending.current = false;
     }
   };
+
   const text = { color: colors.foreground, flexShrink: 1 };
   const muted = { color: colors.foregroundMuted };
-  const button = (label: string, onPress: () => void, disabled = false, selected?: boolean) => (
-    <Pressable accessibilityRole="button" accessibilityLabel={label}
-      accessibilityState={{ disabled, selected }} disabled={disabled} onPress={onPress}
-      style={({ pressed }) => ({ minHeight: 44, padding: 10, justifyContent: "center",
-        borderRadius: 8, borderWidth: 1, borderColor: selected ? colors.accent : colors.border,
-        backgroundColor: selected ? colors.surface2 : colors.surface0, opacity: disabled || pressed ? 0.6 : 1 })}>
-      <Text style={text}>{label}</Text>
-    </Pressable>
+  const button = (
+    label: string,
+    onPress: () => void,
+    options?: {
+      disabled?: boolean;
+      selected?: boolean;
+      tone?: "commit" | "subtle";
+      a11y?: string;
+      testID?: string;
+    },
+  ) => {
+    const disabled = options?.disabled ?? false;
+    const selected = options?.selected;
+    const isCommit = options?.tone === "commit";
+    return (
+      <Pressable
+        testID={options?.testID}
+        accessibilityRole="button"
+        accessibilityLabel={options?.a11y ?? label}
+        accessibilityState={{ disabled, ...(selected !== undefined ? { selected } : {}) }}
+        disabled={disabled}
+        onPress={onPress}
+        style={({ pressed }) => ({
+          minHeight: 44,
+          minWidth: 44,
+          paddingHorizontal: 13,
+          paddingVertical: 10,
+          justifyContent: "center",
+          alignItems: "center",
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: isCommit
+            ? colors.statusSuccess
+            : selected
+              ? colors.accent
+              : colors.border,
+          backgroundColor: isCommit
+            ? colors.statusSuccess
+            : selected
+              ? colors.surface2
+              : colors.surface0,
+          opacity: disabled || pressed ? 0.65 : 1,
+        })}
+      >
+        <Text
+          style={{
+            color: isCommit ? colors.accentForeground : colors.foreground,
+            fontWeight: isCommit ? "700" : "600",
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  };
+
+  const primaryRecLabel = recommendation ? recommendationButtonLabel(recommendation) : null;
+  const showRecTextLine = Boolean(
+    recommendation && (hosted || protectedAction || !canQuickRecommend || primaryRecLabel === "Use recommendation"),
   );
+
   return (
     <View style={{ gap: 8, minWidth: 0, paddingVertical: 8 }}>
       <Text style={muted}>{snapshot.identifier} · Attempt {target.attempt} · {worker
         ? "Worker waiting" : `Shared result · ${item.item_id} · Revision ${item.revision}`}</Text>
       {!worker && <Text selectable style={text}>{item.summary}</Text>}
-      {prompt && (!worker || openDiscussion) && <Text selectable style={text}>{prompt}</Text>}
-      {item.recommendation && <Text style={text}>Suggested answer · {item.recommendation}</Text>}
+      {prompt && (!worker || openDiscussion) && <Text selectable style={[text, { fontWeight: "600" }]}>{prompt}</Text>}
+      {showRecTextLine && recommendation && (
+        <Text selectable style={text}>Recommended · {recommendation}</Text>
+      )}
       {worker && item.rationale && <Text style={muted}>{item.rationale}</Text>}
-      {prompt && <Text style={muted}>{worker ? "An answer can resume this task." : "Feedback is optional. Work continues."}
-        {" "}Use the dedicated workflow for merge, deployment or release approval.</Text>}
-      {item.answer != null ? <Text selectable style={text}>Accepted · {item.answer}</Text>
-        : !prompt || protectedAction ? null
-        : hosted ? <>
+      {prompt && <Text style={muted}>{worker ? "An answer resumes this task." : "Optional feedback — work continues."}
+        {" "}Merge, deploy, and release approvals stay separate.</Text>}
+      {item.answer != null || acceptedAnswer != null ? (
+        <Text testID="feedback-accepted" selectable style={{ color: colors.statusSuccess, fontWeight: "600" }}>
+          ✓ Accepted · {item.answer ?? acceptedAnswer}
+        </Text>
+      ) : !prompt || protectedAction ? null : hosted ? (
+        <>
           {item.options?.map((option, i) => <Text key={i} style={text}>{option}</Text>)}
           <Text style={muted}>In the original chat, send your answer with this reference.</Text>
           <Text selectable style={text}>{discussionReference(target)}</Text>
-        </> : <>
-          {editable && <>
-            {item.options?.map((option, i) => <View key={i}>
-              {button(option, () => {
-                setDraft(option);
-                input.current?.focus();
-              }, option.length > limit, draft === option)}
-            </View>)}
-            <TextInput ref={input} accessibilityLabel={worker ? "Answer to worker question" : "Optional feedback"}
-              placeholder={item.options?.length ? "Choose an option or write a response" : "Write a response"} placeholderTextColor={colors.foregroundMuted}
-              value={draft} onChangeText={setDraft} multiline maxLength={limit}
-              style={{ ...text, minHeight: 64, padding: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }} />
-            {button(worker ? "Send answer" : "Send feedback", send, !answer || answer.length > limit)}
-          </>}
-          {status !== "idle" && <Text accessibilityLiveRegion="polite" style={text}>
-            {status === "pending" ? "Sending…" : status === "accepted" ? "Accepted"
-              : status === "stale" ? "Already answered or changed. Refresh to check the discussion."
-              : "Delivery unconfirmed. Check the discussion before retrying."}
-          </Text>}
-        </>}
-      {openDiscussion && button("Open full discussion", () => openDiscussion(target.conversation))}
+        </>
+      ) : (
+        <>
+          {editable && (
+            <>
+              {/* Two-tier action hierarchy: 1 prominent 1-click recommended action + secondary controls */}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                {canQuickRecommend && recommendation && primaryRecLabel && button(
+                  primaryRecLabel,
+                  () => { void sendValue(recommendation); },
+                  {
+                    tone: "commit",
+                    a11y: `Send recommended answer: ${recommendation}`,
+                    testID: "feedback-primary-recommend",
+                  },
+                )}
+                {hasStructuredChoices && button(
+                  composerOpen ? "Hide custom reply" : "Custom reply",
+                  () => {
+                    setComposerOpen((open) => !open);
+                    if (!composerOpen) input.current?.focus();
+                  },
+                  {
+                    tone: "subtle",
+                    testID: "feedback-toggle-custom",
+                  },
+                )}
+                {openDiscussion && button(
+                  "Open discussion",
+                  () => openDiscussion(target.conversation),
+                  { tone: "subtle", testID: "feedback-open-discussion" },
+                )}
+              </View>
+
+              {alternateOptions.length > 0 && (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {alternateOptions.map((option, i) => (
+                    <View key={i}>
+                      {button(
+                        option,
+                        () => {
+                          setDraft(option);
+                          setComposerOpen(true);
+                          input.current?.focus();
+                        },
+                        {
+                          disabled: option.length > limit,
+                          selected: draft === option,
+                          tone: "subtle",
+                        },
+                      )}
+                    </View>
+                  ))}
+                </View>
+              )}
+
+              {composerOpen && (
+                <View style={{ gap: 8 }}>
+                  <TextInput
+                    ref={input}
+                    accessibilityLabel={worker ? "Answer to worker question" : "Optional feedback"}
+                    placeholder={item.options?.length ? "Choose an option or write a response" : "Write a response"}
+                    placeholderTextColor={colors.foregroundMuted}
+                    value={draft}
+                    onChangeText={setDraft}
+                    multiline
+                    maxLength={limit}
+                    style={{
+                      ...text,
+                      minHeight: 64,
+                      padding: 10,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      borderRadius: 8,
+                    }}
+                  />
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {button(
+                      worker ? "Send answer" : "Send feedback",
+                      () => { void sendValue(draft); },
+                      {
+                        disabled: !answer || answer.length > limit,
+                        tone: canQuickRecommend ? "subtle" : "commit",
+                        testID: "feedback-send-custom",
+                      },
+                    )}
+                  </View>
+                </View>
+              )}
+            </>
+          )}
+          {status !== "idle" && status !== "accepted" && (
+            <Text accessibilityLiveRegion="polite" style={text}>
+              {status === "pending"
+                ? "Sending…"
+                : status === "stale"
+                  ? "Already answered or changed. Refresh to check the discussion."
+                  : "Delivery unconfirmed. Check the discussion before retrying."}
+            </Text>
+          )}
+        </>
+      )}
+      {openDiscussion && (!editable || hosted || !prompt || protectedAction || item.answer != null || acceptedAnswer != null) && (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {button("Open full discussion", () => openDiscussion(target.conversation))}
+        </View>
+      )}
     </View>
   );
 }

@@ -48,6 +48,12 @@ export type CatchupBoardCallbacks = {
   readonly onUncheck?: (card: CatchupCard) => void;
   readonly onRetry?: (runId: string) => void;
   readonly onApprovePass?: (runId: string, head: string) => void;
+  readonly onBriefAct?: (
+    agentId: string,
+    briefId: string,
+    slot: "primary" | "secondary",
+    card: CatchupCard,
+  ) => void;
   readonly onDismissEscalation?: (fingerprint: string) => void;
   readonly onOpenBuilder?: () => void;
   readonly onOpenHealth?: (project?: string) => void;
@@ -56,6 +62,7 @@ export type CatchupBoardCallbacks = {
   readonly checkingKeys?: ReadonlySet<string> | null;
   readonly retryingRunId?: string | null;
   readonly approvingRunId?: string | null;
+  readonly actingBriefId?: string | null;
   readonly dismissingFingerprint?: string | null;
 };
 
@@ -88,32 +95,36 @@ function CardActionButton({
   label: string;
   onPress: () => void;
   c: Colors;
-  tone?: "primary" | "subtle" | "success" | "warning";
+  tone?: "commit" | "primary" | "subtle" | "success" | "warning";
   disabled?: boolean;
   a11y?: string;
 }) {
   const bg =
-    tone === "primary"
-      ? c.accent
-      : tone === "success"
-        ? c.surface2
-        : tone === "warning"
-          ? c.statusWarning
-          : "transparent";
+    tone === "commit"
+      ? c.statusSuccess
+      : tone === "primary"
+        ? c.accent
+        : tone === "success"
+          ? c.surface2
+          : tone === "warning"
+            ? c.statusWarning
+            : "transparent";
   const fg =
-    tone === "primary" || tone === "warning"
+    tone === "commit" || tone === "primary" || tone === "warning"
       ? c.accentForeground
       : tone === "success"
         ? c.statusSuccess
         : c.foreground;
   const borderColor =
-    tone === "primary"
-      ? c.accent
-      : tone === "warning"
-        ? c.statusWarning
-        : tone === "success"
-          ? c.statusSuccess
-          : c.border;
+    tone === "commit"
+      ? c.statusSuccess
+      : tone === "primary"
+        ? c.accent
+        : tone === "warning"
+          ? c.statusWarning
+          : tone === "success"
+            ? c.statusSuccess
+            : c.border;
 
   return (
     <Pressable
@@ -142,7 +153,10 @@ function CardActionButton({
         style={{
           color: fg,
           fontSize: 12,
-          fontWeight: tone === "primary" || tone === "warning" || tone === "success" ? "700" : "600",
+          fontWeight:
+            tone === "commit" || tone === "primary" || tone === "warning" || tone === "success"
+              ? "700"
+              : "600",
         }}
       >
         {label}
@@ -286,6 +300,7 @@ function CatchupBlockList({
   caps,
   isRetrying,
   isApproving,
+  actingBriefId,
 }: {
   blocks: readonly CatchupBlock[];
   card: CatchupCard;
@@ -294,6 +309,7 @@ function CatchupBlockList({
   caps: CatchupActionCapabilities;
   isRetrying: boolean;
   isApproving: boolean;
+  actingBriefId: string | null;
 }) {
   if (blocks.length === 0) return null;
   let openAgentRendered = false;
@@ -327,44 +343,118 @@ function CatchupBlockList({
                   {block.title}
                 </Text>
               )}
-              {block.rows.map((row, idx) => (
-                <View
-                  key={`${row.label}-${idx}`}
-                  style={{
-                    flexDirection: "row",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    paddingVertical: 1.5,
-                  }}
-                >
-                  <Text
-                    numberOfLines={1}
+              {block.rows.map((row, idx) => {
+                const isRichRow = Boolean(row.actor || row.secondary);
+                return (
+                  <View
+                    key={`${row.label}-${idx}`}
                     style={{
-                      color: c.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      marginRight: 8,
-                      flexShrink: 1,
-                      minWidth: 0,
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: isRichRow ? "flex-start" : "space-between",
+                      paddingVertical: 2,
                     }}
                   >
-                    {row.label}
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: row.tone ? toneColor(row.tone, c) : c.foreground,
-                      fontSize: 11.5,
-                      fontWeight: "700",
-                      flexShrink: 1,
-                      minWidth: 0,
-                    }}
-                  >
-                    {row.value}
-                  </Text>
-                </View>
-              ))}
+                    {isRichRow ? (
+                      <>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: row.tone ? toneColor(row.tone, c) : c.foreground,
+                            fontSize: 11.5,
+                            fontWeight: "700",
+                            fontVariant: ["tabular-nums"],
+                            flexShrink: 1,
+                            minWidth: 0,
+                          }}
+                        >
+                          • {row.value}
+                        </Text>
+                        {!!row.secondary && (
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: c.foregroundMuted,
+                              fontSize: 11.5,
+                              fontVariant: ["tabular-nums"],
+                              flexShrink: 1,
+                              minWidth: 0,
+                            }}
+                          >
+                            , {row.secondary}
+                          </Text>
+                        )}
+                        {!!row.actor && (
+                          <View
+                            testID="catchup-show-actor"
+                            style={{
+                              backgroundColor: c.surface1,
+                              borderWidth: 1,
+                              borderColor: c.border,
+                              borderRadius: 5,
+                              paddingHorizontal: 5,
+                              paddingVertical: 1,
+                              marginLeft: 6,
+                              maxWidth: "100%",
+                            }}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: c.accent,
+                                fontSize: 11,
+                                fontWeight: "600",
+                                flexShrink: 1,
+                              }}
+                            >
+                              {row.actor}
+                            </Text>
+                          </View>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: c.foregroundMuted,
+                            fontSize: 11,
+                            fontWeight: "600",
+                            marginRight: 8,
+                            flexShrink: 1,
+                            minWidth: 0,
+                          }}
+                        >
+                          {row.label}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: row.tone ? toneColor(row.tone, c) : c.foreground,
+                            fontSize: 11.5,
+                            fontWeight: "700",
+                            fontVariant: ["tabular-nums"],
+                            flexShrink: 1,
+                            minWidth: 0,
+                          }}
+                        >
+                          {row.value}
+                        </Text>
+                      </>
+                    )}
+                    {!!row.url && callbacks.onOpenUrl && (
+                      <CardActionButton
+                        label="↗"
+                        tone="subtle"
+                        c={c}
+                        a11y={`Open link for ${row.value}`}
+                        onPress={() => callbacks.onOpenUrl!(row.url!)}
+                      />
+                    )}
+                  </View>
+                );
+              })}
             </View>
           );
         }
@@ -372,7 +462,15 @@ function CatchupBlockList({
         if (block.type === "ask") {
           const askTarget = resolveAskBlockActionTarget(block, caps);
           let onAskPress: (() => void) | null = null;
-          if (askTarget === "approve_pass") {
+          if (askTarget === "brief_act" && card.agentId && block.briefId) {
+            onAskPress = () =>
+              callbacks.onBriefAct!(
+                card.agentId!,
+                block.briefId!,
+                block.briefSlot ?? "primary",
+                card,
+              );
+          } else if (askTarget === "approve_pass") {
             onAskPress = () => callbacks.onApprovePass!(card.runId!, card.passHead!);
           } else if (askTarget === "retry") {
             onAskPress = () => callbacks.onRetry!(card.runId!);
@@ -380,15 +478,26 @@ function CatchupBlockList({
             openAgentRendered = true;
             onAskPress = () => callbacks.onOpenAgent!(card.agentId!, card);
           }
+          const isActingBrief = Boolean(
+            block.actionKind === "brief_act" && block.briefId && actingBriefId === block.briefId,
+          );
           const busy =
+            isActingBrief ||
             (block.actionKind === "approve_pass" && isApproving) ||
             (block.actionKind === "retry" && isRetrying);
-          const label =
-            block.actionKind === "approve_pass" && isApproving
+          const label = isActingBrief
+            ? "Sending…"
+            : block.actionKind === "approve_pass" && isApproving
               ? "Submitting…"
               : block.actionKind === "retry" && isRetrying
                 ? "Retrying…"
                 : block.actionLabel;
+          const borderAccent =
+            block.tone === "commit"
+              ? c.statusSuccess
+              : block.tone === "warning"
+                ? c.statusWarning
+                : c.accent;
           return (
             <View
               key={`${block.id}@${block.revision}`}
@@ -397,7 +506,7 @@ function CatchupBlockList({
                 backgroundColor: c.surface2,
                 borderRadius: 8,
                 borderWidth: 1,
-                borderColor: block.tone === "warning" ? c.statusWarning : c.accent,
+                borderColor: borderAccent,
                 paddingHorizontal: 9,
                 paddingVertical: 7,
                 marginBottom: 5,
@@ -549,6 +658,7 @@ function CatchupCardView({
     canApprovePass: Boolean(card.runId && card.passHead && callbacks.onApprovePass),
     canRetry: Boolean(card.runId && callbacks.onRetry),
     canOpenUrl: Boolean(callbacks.onOpenUrl),
+    canActBrief: Boolean(card.agentId && callbacks.onBriefAct),
   };
 
   const sourceOfTruth = sanitizeCatchupSourceContext(card.sourceOfTruth);
@@ -721,15 +831,16 @@ function CatchupCardView({
           caps={actionCaps}
           isRetrying={isRetrying}
           isApproving={isApproving}
+          actingBriefId={callbacks.actingBriefId ?? null}
         />
       )}
 
-      {/* Row 5: Thumb-friendly actions */}
+      {/* Row 5: Thumb-friendly actions (downgrade to subtle whenever a block owns the primary CTA) */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 2 }}>
         {canOpenAgent && !blockHandlesOpenAgent && (
           <CardActionButton
             label={card.bucket === "needs_you" ? "Open thread" : "Open"}
-            tone={card.bucket === "needs_you" ? "primary" : "subtle"}
+            tone={!hasBlocking && card.bucket === "needs_you" ? "primary" : "subtle"}
             c={c}
             a11y={`Open thread for ${card.title}`}
             onPress={() => callbacks.onOpenAgent!(card.agentId!, card)}
@@ -742,7 +853,7 @@ function CatchupCardView({
           callbacks.onApprovePass && (
             <CardActionButton
               label={isApproving ? "Submitting…" : "Approve head"}
-              tone="primary"
+              tone="commit"
               disabled={isApproving}
               c={c}
               a11y={`Approve ${card.title}`}
@@ -794,7 +905,7 @@ function CatchupCardView({
         {card.openBuilder && callbacks.onOpenBuilder && (
           <CardActionButton
             label="Open Builder"
-            tone={!canOpenAgent ? "primary" : "subtle"}
+            tone={!hasBlocking && !canOpenAgent ? "primary" : "subtle"}
             c={c}
             a11y={`Open Builder for ${card.title}`}
             onPress={() => callbacks.onOpenBuilder!()}
@@ -803,7 +914,7 @@ function CatchupCardView({
         {(card.openHealth || Boolean(card.healthProject)) && callbacks.onOpenHealth && (
           <CardActionButton
             label="Inspect in Health"
-            tone={!canOpenAgent ? "primary" : "subtle"}
+            tone={!hasBlocking && !canOpenAgent ? "primary" : "subtle"}
             c={c}
             a11y={`Inspect ${card.title} in Health`}
             onPress={() => callbacks.onOpenHealth!(card.healthProject ?? undefined)}

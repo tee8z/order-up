@@ -8,6 +8,7 @@ const REACT_TEST_HARNESS_URL = "virtual:catchup-react-harness";
 const JSX_RUNTIME_URL = "virtual:catchup-jsx-runtime";
 const REACT_NATIVE_URL = "virtual:catchup-react-native";
 const PASEO_CLIENT_URL = "virtual:catchup-paseo-client";
+const PASEO_CLIENT_UI_URL = "virtual:catchup-paseo-client-ui";
 
 const HARNESS_SOURCE = `
 let currentHookStates = [];
@@ -155,12 +156,54 @@ export const View = "View";
 export const Text = "Text";
 export const Pressable = "Pressable";
 export const ScrollView = "ScrollView";
-export default { View, Text, Pressable, ScrollView };
+export const TextInput = "TextInput";
+export const Platform = {
+  OS: "ios",
+  select(spec) {
+    return spec?.ios ?? spec?.default;
+  },
+};
+export const StyleSheet = {
+  create(styles) {
+    return styles;
+  },
+};
+export default { View, Text, Pressable, ScrollView, TextInput, Platform, StyleSheet };
 `;
 
 const PASEO_CLIENT_SOURCE = `
-export const openExternalUrl = async () => {};
-export default {};
+const rpcHandlers = new Map();
+const openedUrls = [];
+export function __setRpcMock(name, fn) {
+  if (fn === null || fn === undefined) rpcHandlers.delete(name);
+  else rpcHandlers.set(name, fn);
+}
+export function __clearRpcMocks() {
+  rpcHandlers.clear();
+  openedUrls.length = 0;
+}
+export function __getOpenedUrls() {
+  return [...openedUrls];
+}
+export function useRpc(contract) {
+  const name = typeof contract === "string" ? contract : contract?.name;
+  return async (input) => {
+    const fn = rpcHandlers.get(name);
+    if (!fn) throw new Error("Unmocked RPC: " + String(name));
+    return fn(input);
+  };
+}
+export const openExternalUrl = async (url) => {
+  openedUrls.push(url);
+};
+export default { useRpc, openExternalUrl, __setRpcMock, __clearRpcMocks, __getOpenedUrls };
+`;
+
+const PASEO_CLIENT_UI_SOURCE = `
+export const TextInput = "TextInput";
+export const Icon = "Icon";
+export const ExternalLink = "ExternalLink";
+export default { TextInput, Icon, ExternalLink };
 `;
 
 export async function resolve(specifier, context, next) {
@@ -175,6 +218,9 @@ export async function resolve(specifier, context, next) {
   }
   if (specifier === "@getpaseo/plugin/client" || specifier === PASEO_CLIENT_URL) {
     return { url: PASEO_CLIENT_URL, shortCircuit: true };
+  }
+  if (specifier === "@getpaseo/plugin/client/ui" || specifier === PASEO_CLIENT_UI_URL) {
+    return { url: PASEO_CLIENT_UI_URL, shortCircuit: true };
   }
 
   try {
@@ -207,6 +253,9 @@ export async function load(url, context, next) {
   }
   if (url === PASEO_CLIENT_URL) {
     return { format: "module", source: PASEO_CLIENT_SOURCE, shortCircuit: true };
+  }
+  if (url === PASEO_CLIENT_UI_URL) {
+    return { format: "module", source: PASEO_CLIENT_UI_SOURCE, shortCircuit: true };
   }
 
   if (url.startsWith("file://") && (url.endsWith(".tsx") || url.endsWith(".ts"))) {
