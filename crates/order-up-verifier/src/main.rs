@@ -47,14 +47,38 @@ const USAGE: &str = "usage:
   order-up-verifier linode-snapshot
   order-up-verifier linode-serve [--listen ADDR] [--allow-host HOST]";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
+    // Run `coder-launch` on a genuinely single-threaded process before any Tokio worker
+    // threads exist so `sigprocmask` applies process-wide and `fork()` stays single-threaded.
+    if cmd == "coder-launch" {
+        return match run_coder_launch_cli(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                coder_launch::log_launch_refusal(&msg);
+                eprintln!("Line Cook launch refused: {msg}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("order-up-verifier: failed to start async runtime: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main(cmd, args))
+}
+
+async fn async_main(cmd: String, mut args: impl Iterator<Item = String>) -> ExitCode {
     match cmd.as_str() {
         "-h" | "--help" => {
             println!("{USAGE}");
@@ -217,15 +241,6 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        "coder-launch" => match run_coder_launch_cli(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                let msg = format!("{e:#}");
-                coder_launch::log_launch_refusal(&msg);
-                eprintln!("Line Cook launch refused: {msg}");
-                ExitCode::from(1)
-            }
-        },
         "opencode-probe" => {
             let (Some(provider), Some(client_bin), Some(model), Some(prompt)) =
                 (args.next(), args.next(), args.next(), args.next())

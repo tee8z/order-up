@@ -160,6 +160,11 @@ let
         "gemini_key": os.environ.get("GEMINI_API_KEY"),
         "no_browser": os.environ.get("NO_BROWSER"),
         "host_marker": Path("/run/host-marker").exists(),
+        "net_ifaces": [
+            line.split(":", 1)[0].strip()
+            for line in Path("/proc/net/dev").read_text().splitlines()[2:]
+            if ":" in line
+        ],
     }
     print(json.dumps(info))
   '';
@@ -332,7 +337,8 @@ in pkgs.testers.runNixOSTest {
     # 2. Antigravity sandbox, managed settings, and proxy allowlist.
     ag = json.loads(machine.succeed(operator + "order-up-cook-antigravity"))
     assert ag["agy_file_storage"] == "1" and ag["ssh_connection"] is True
-    assert ag["host_marker"] is False and ag["proxy"] == "http://127.0.0.1:841"
+    assert ag["host_marker"] is False and ag["proxy"] == "http://127.0.0.1:10841"
+    assert ag["net_ifaces"] == ["lo"], ag
     ag_settings = json.loads(ag["agy_settings"])
     assert "read_url(*)" in ag_settings["permissions"]["deny"]
     assert ag_settings["enableTerminalSandbox"] is False
@@ -370,11 +376,13 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("runuser -u operator -- ${pkgs.python3}/bin/python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",18999)); s.listen(1); time.sleep(10)' >/dev/null 2>&1 &")
     machine.wait_until_succeeds("${pkgs.iproute2}/bin/ss -tln | grep -q 18999", timeout=10)
     machine.fail(operator + "order-up-cook-openrouter tcp-probe 127.0.0.1 18999")
+    machine.fail(operator + "order-up-cook-antigravity tcp-probe 127.0.0.1 18999")
 
     # 5. Gemini CLI adapter settings, key env, and proxy allowlist.
     machine.succeed("printf 'gm-fixture-key\\n' | install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin /var/lib/order-up-cook/home/gemini-api-key")
     gm = json.loads(machine.succeed(operator + "order-up-cook-gemini"))
     assert gm["gemini_key"] == "gm-fixture-key" and gm["no_browser"] == "1"
+    assert gm["proxy"] == "http://127.0.0.1:10841" and gm["net_ifaces"] == ["lo"], gm
     gm_settings = json.loads(gm["gemini_settings"])
     assert "google_web_search" in gm_settings["tools"]["exclude"] and gm_settings["telemetry"]["enabled"] is False
     assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-gemini https-via-proxy generativelanguage.googleapis.com")
