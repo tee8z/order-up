@@ -4897,6 +4897,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             ingest_url: Some(ingest_url.to_owned()),
                             ingest_token: Some(minted.token),
                             allow_open_revision,
+                            // Only a revalidated PR checkout can select another run's branch.
+                            revision: revision.as_ref().filter(|_| je.isolated).map(|rev| {
+                                order_up_adapters::buzz::DirectPrRevision {
+                                    number: rev.pr_number,
+                                    branch: rev.head_branch.clone(),
+                                    head: rev.pr_head.clone(),
+                                }
+                            }),
                             isolated: je.isolated,
                         },
                         env: if je.isolated && ordinary {

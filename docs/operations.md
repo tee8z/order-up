@@ -68,6 +68,10 @@ For an existing Order Up draft, use the same `--pr NUMBER` on status, checkout a
 Keep the token, signing key and relay identity out of the tools shell.
 A successful publish reports the verified branch, full commit and draft URL. Order Up checks that result independently.
 
+Upgrade the Sandbox manager and worker before enabling the new controller. Older managers reject the revision field.
+For isolated direct `pr-revise` jobs, the controller pins the verified PR number, branch, and live head in `job_events.revision`.
+Workers supporting this field can update an authorized open PR created by another run. A free-form task mentioning a PR does not supply this grant.
+
 For ordinary isolated direct jobs, the controller sends the base commit, target-effective protected paths, and `allow_root_agents_md_edits` flag to the Git helper in `ORDER_UP_PUBLISH_POLICY`.
 Upgraded helpers check the full proposed tree before signing. The controller still checks the fetched branch, including jobs on older images.
 Leave independent review to Order Up. The isolated shell cannot run the provider for `buzz-subagent review`.

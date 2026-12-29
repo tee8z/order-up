@@ -733,6 +733,7 @@ mod tests {
                 ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
                 ingest_token: Some("scoped-token".to_owned()),
                 allow_open_revision: false,
+                revision: None,
                 isolated: true,
             },
             env: BTreeMap::new(),
