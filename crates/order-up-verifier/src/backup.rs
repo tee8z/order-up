@@ -657,30 +657,45 @@ async fn run_snapshot_worker(
 mod tests {
     use super::*;
     use sqlx::sqlite::SqliteConnectOptions;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
-    /// Production `snapshot()` always walks from `/` and fails closed when `/` is
-    /// not owned by `euid` or UID 0. Inside Linux user-namespace build sandboxes
-    /// (such as Nix builds), host root maps to unmapped `overflowuid` (65534) on `/`.
-    /// When `/` is untrusted in the test environment, anchor tests at the test's own
-    /// private `TempDir` (which is still verified by `ensure_trusted_dir` and walked
-    /// with `O_NOFOLLOW`); on ordinary hosts, exercise the full `/` walk unchanged.
+    fn private_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    // Exercise the full production walk unless the environment supplies an
+    // untrusted ancestor (e.g. an unmapped root or a non-sticky shared TMPDIR).
+    // The anchor itself and everything below it still undergo verification.
     fn test_hooks_for_tempdir(tempdir: &Path) -> SnapshotHooks {
         // SAFETY: `geteuid` has no preconditions and never fails.
         let euid = unsafe { libc::geteuid() };
-        let root_trusted = std::fs::metadata("/").is_ok_and(|meta| {
-            let mode = meta.mode();
-            let sticky = (mode & libc::S_ISVTX) != 0;
-            (meta.uid() == euid || meta.uid() == 0) && ((mode & 0o022) == 0 || sticky)
+        let needs_anchor = tempdir.ancestors().skip(1).any(|ancestor| {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(ancestor).unwrap();
+            let shared = meta.mode() & 0o022 != 0 && meta.mode() & libc::S_ISVTX == 0;
+            (meta.uid() != euid && meta.uid() != 0) || shared
         });
-        if root_trusted {
-            SnapshotHooks::default()
-        } else {
-            SnapshotHooks {
-                trusted_anchor: Some(tempdir.to_path_buf()),
-                ..Default::default()
-            }
+        SnapshotHooks {
+            trusted_anchor: needs_anchor.then(|| tempdir.to_path_buf()),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn shared_ancestor_above_private_parent_requires_anchor() {
+        let shared = private_tempdir();
+        std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o2777)).unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let parent = builder.tempdir_in(shared.path()).unwrap();
+        let dir = builder.tempdir_in(parent.path()).unwrap();
+        assert_eq!(
+            test_hooks_for_tempdir(dir.path()).trusted_anchor.as_deref(),
+            Some(dir.path())
+        );
     }
 
     async fn snapshot_in_test_dir(tempdir: &Path, src: &Path, dst: &Path) -> Result<()> {
@@ -697,10 +712,7 @@ mod tests {
         // Use a private 0700 test root so this test also runs cleanly under a
         // permissive umask (0002) while verifying that `snapshot` itself creates
         // missing nested parents with mode 0700 and the published copy with 0600.
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let dir = private_tempdir();
         let src = dir.path().join("runs.sqlite3");
         let nested_parent = dir.path().join("backups/nested");
         let dst = nested_parent.join("runs.sqlite3");
@@ -751,7 +763,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_snapshots_do_not_collide_or_leave_staging_dirs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let src = dir.path().join("runs.sqlite3");
         let backups = dir.path().join("backups");
         let dst = backups.join("runs.sqlite3");
@@ -821,7 +833,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_rejects_untrusted_group_writable_parent_without_sticky_bit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let src = dir.path().join("runs.sqlite3");
         let shared_parent = dir.path().join("shared");
         std::fs::create_dir(&shared_parent).unwrap();
@@ -842,10 +854,10 @@ mod tests {
             .await
             .expect_err("group-writable non-sticky parent must be rejected");
         assert!(
-            err.to_string().contains("untrusted destination directory")
-                && err
-                    .to_string()
-                    .contains(&shared_parent.display().to_string()),
+            err.to_string().contains(&format!(
+                "untrusted destination directory {} (uid=",
+                shared_parent.display()
+            )),
             "unexpected error: {err:#}"
         );
     }
@@ -854,7 +866,7 @@ mod tests {
     async fn snapshot_rejects_untrusted_group_writable_ancestor_without_sticky_bit() {
         use std::os::unix::fs::DirBuilderExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let src = dir.path().join("runs.sqlite3");
         let untrusted_ancestor = dir.path().join("shared-ancestor");
         let private_child = untrusted_ancestor.join("private-backups");
@@ -881,10 +893,10 @@ mod tests {
             .await
             .expect_err("group-writable non-sticky ancestor must be rejected");
         assert!(
-            err.to_string().contains("untrusted destination directory")
-                && err
-                    .to_string()
-                    .contains(&untrusted_ancestor.display().to_string()),
+            err.to_string().contains(&format!(
+                "untrusted destination directory {} (uid=",
+                untrusted_ancestor.display()
+            )),
             "unexpected error: {err:#}"
         );
     }
@@ -893,7 +905,7 @@ mod tests {
     async fn snapshot_stays_anchored_to_original_dir_when_ancestor_renamed() {
         use std::os::unix::fs::DirBuilderExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let src = dir.path().join("runs.sqlite3");
         let ancestor = dir.path().join("ancestor");
         let moved_ancestor = dir.path().join("moved-ancestor");
@@ -969,10 +981,7 @@ mod tests {
     async fn snapshot_rejects_symlinked_destination_and_leaves_target_untouched() {
         use std::os::unix::fs::DirBuilderExt;
 
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let dir = private_tempdir();
         let src = dir.path().join("runs.sqlite3");
         let real_target = dir.path().join("trusted-target");
         std::fs::DirBuilder::new()
@@ -1029,10 +1038,7 @@ mod tests {
     async fn snapshot_cancellation_keeps_staging_alive_during_inflight_vacuum_and_cleans_up() {
         use std::os::unix::fs::DirBuilderExt;
 
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let dir = private_tempdir();
         let src = dir.path().join("runs.sqlite3");
         let backups = dir.path().join("backups");
         std::fs::DirBuilder::new()
@@ -1132,8 +1138,8 @@ mod tests {
 
     #[test]
     fn anchored_helper_rejects_untrusted_anchor_and_paths_outside_anchor() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
+        let outside = private_tempdir();
 
         let err = open_or_create_verified_trusted_dir_from_anchor(dir.path(), outside.path())
             .expect_err("destination outside anchor must be rejected");
