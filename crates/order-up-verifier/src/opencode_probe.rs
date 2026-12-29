@@ -1,10 +1,11 @@
 //! PTY-supervised `opencode` login probe (`nix/order-up-cook-login.sh`).
 //!
 //! Runs `order-up-cook-<provider> serve --hostname 127.0.0.1 --port 0` under a
-//! pseudo-terminal so sending Ctrl-C (`0x03`) / closing the master relays SIGINT
-//! cleanly through setuid `sudo` without `kill(2)` `EPERM`, reads the bound
+//! pseudo-terminal from `/tmp` (with `PWD=/tmp` and `PASEO_AGENT_CWD` cleared)
+//! so sending Ctrl-C (`0x03`) / closing the master relays SIGINT cleanly
+//! through setuid `sudo` without `kill(2)` `EPERM`, reads the bound
 //! `http://127.0.0.1:<port>` URL, runs `<client_bin> --server <url> run -m <model> <prompt>`
-//! from `/tmp`, and tears the helper server down cleanly.
+//! from `/tmp` with `PWD=/tmp`, and tears the helper server down cleanly.
 
 use std::ffi::CStr;
 use std::io::Write;
@@ -16,6 +17,18 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use uuid::Uuid;
+
+/// Working directory guaranteed to exist inside the `order-up-cook` sandbox.
+/// Both `current_dir` and `PWD` must be pinned to this path because OpenCode
+/// inspects inherited `PWD` when choosing its server-side directory.
+const SANDBOX_PROBE_DIR: &str = "/tmp";
+
+#[derive(Debug)]
+struct ProbeOutput {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
 
 fn open_pty_pair() -> Result<(OwnedFd, OwnedFd)> {
     // SAFETY: standard POSIX pseudo-terminal allocation via `/dev/ptmx`.
@@ -47,8 +60,17 @@ fn open_pty_pair() -> Result<(OwnedFd, OwnedFd)> {
 }
 
 pub fn run_opencode_probe(provider: &str, client_bin: &str, model: &str, prompt: &str) -> i32 {
-    match run_inner(provider, client_bin, model, prompt) {
-        Ok(code) => code,
+    let server_bin = format!("order-up-cook-{provider}");
+    match run_probe_with_server_bin(&server_bin, client_bin, model, prompt) {
+        Ok(output) => {
+            if !output.stderr.is_empty() {
+                let _ = std::io::stderr().write_all(&output.stderr);
+            }
+            if !output.stdout.is_empty() {
+                let _ = std::io::stdout().write_all(&output.stdout);
+            }
+            output.exit_code
+        }
         Err(err) => {
             eprintln!("opencode-probe: {err:#}");
             1
@@ -56,7 +78,12 @@ pub fn run_opencode_probe(provider: &str, client_bin: &str, model: &str, prompt:
     }
 }
 
-fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Result<i32> {
+fn run_probe_with_server_bin(
+    server_bin: &str,
+    client_bin: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<ProbeOutput> {
     use std::os::unix::io::AsRawFd;
 
     let pw = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -67,9 +94,11 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
     let slave_out = slave_fd.try_clone().context("dup PTY slave stdout")?;
     let slave_err = slave_fd;
 
-    let mut srv_cmd = Command::new(format!("order-up-cook-{provider}"));
+    let mut srv_cmd = Command::new(server_bin);
     srv_cmd
         .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+        .current_dir(SANDBOX_PROBE_DIR)
+        .env("PWD", SANDBOX_PROBE_DIR)
         .env_remove("PASEO_AGENT_CWD")
         .env("OPENCODE_PASSWORD", &pw)
         .stdin(Stdio::from(slave_in))
@@ -91,7 +120,7 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
 
     let mut srv = srv_cmd
         .spawn()
-        .with_context(|| format!("spawning order-up-cook-{provider} serve"))?;
+        .with_context(|| format!("spawning {server_bin} serve"))?;
 
     let master_raw = master_fd.as_raw_fd();
     static URL_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -102,7 +131,7 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
     let mut bound_url: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs(20);
 
-    let outcome = (|| -> Result<i32> {
+    let outcome = (|| -> Result<ProbeOutput> {
         while Instant::now() < deadline {
             let mut pfd = libc::pollfd {
                 fd: master_raw,
@@ -133,13 +162,18 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
         let Some(url) = bound_url else {
             let tail = String::from_utf8_lossy(&buf);
             let start = tail.len().saturating_sub(1000);
-            let _ = std::io::stderr().write_all(&tail.as_bytes()[start..]);
-            return Ok(1);
+            return Ok(ProbeOutput {
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: tail.as_bytes()[start..].to_vec(),
+            });
         };
 
         let mut client = Command::new(client_bin)
             .args(["--server", &url, "run", "-m", model, prompt])
-            .current_dir("/tmp")
+            .current_dir(SANDBOX_PROBE_DIR)
+            .env("PWD", SANDBOX_PROBE_DIR)
+            .env_remove("PASEO_AGENT_CWD")
             .env("OPENCODE_PASSWORD", &pw)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -162,15 +196,13 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
             );
         };
         let output = client.wait_with_output()?;
-        if !output.stderr.is_empty() {
-            let _ = std::io::stderr().write_all(&output.stderr);
-        }
-        if !output.stdout.is_empty() {
-            let _ = std::io::stdout().write_all(&output.stdout);
-        }
-        Ok(status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+        Ok(ProbeOutput {
+            exit_code: status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
     })();
 
     // Send Ctrl-C over the PTY and close master so the helper server stops cleanly.
@@ -194,4 +226,157 @@ fn run_inner(provider: &str, client_bin: &str, model: &str, prompt: &str) -> Res
     let _ = srv.try_wait();
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_executable(path: &std::path::Path, script: &str) {
+        fs::write(path, script).expect("write fixture script");
+        let mut perms = fs::metadata(path).expect("stat fixture").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod fixture");
+    }
+
+    #[test]
+    fn probe_pins_sandbox_cwd_and_pwd_for_server_and_client() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server_record = dir.path().join("server.record");
+        let client_record = dir.path().join("client.record");
+        let server_bin = dir.path().join("fake-server");
+        let client_bin = dir.path().join("fake-client");
+
+        write_executable(
+            &server_bin,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+trap 'exit 0' INT TERM
+{{
+  printf 'real_pwd=%s\n' "$(pwd -P)"
+  printf 'env_pwd=%s\n' "${{PWD:-}}"
+  printf 'paseo_cwd=%s\n' "${{PASEO_AGENT_CWD:-<unset>}}"
+  printf 'pw=%s\n' "${{OPENCODE_PASSWORD:-}}"
+  printf 'args=%s\n' "$*"
+}} > "{}"
+printf 'opencode server listening on http://127.0.0.1:41234\n'
+while read -r -n 1 _; do :; done
+"#,
+                server_record.display()
+            ),
+        );
+
+        write_executable(
+            &client_bin,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+{{
+  printf 'real_pwd=%s\n' "$(pwd -P)"
+  printf 'env_pwd=%s\n' "${{PWD:-}}"
+  printf 'paseo_cwd=%s\n' "${{PASEO_AGENT_CWD:-<unset>}}"
+  printf 'pw=%s\n' "${{OPENCODE_PASSWORD:-}}"
+  printf 'args=%s\n' "$*"
+}} > "{}"
+printf 'OK\n'
+"#,
+                client_record.display()
+            ),
+        );
+
+        let caller_dir = std::env::current_dir().expect("caller cwd");
+        let out = run_probe_with_server_bin(
+            server_bin.to_str().expect("server utf8"),
+            client_bin.to_str().expect("client utf8"),
+            "maple/kimi-k2-5",
+            "Reply with OK",
+        )
+        .expect("probe run");
+
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+        assert_eq!(
+            std::env::current_dir().expect("caller cwd after"),
+            caller_dir,
+            "probe must not mutate caller cwd"
+        );
+
+        let expected_tmp = fs::canonicalize(SANDBOX_PROBE_DIR)
+            .expect("canonical /tmp")
+            .display()
+            .to_string();
+        let srv_text = fs::read_to_string(&server_record).expect("read server record");
+        let cli_text = fs::read_to_string(&client_record).expect("read client record");
+
+        assert!(
+            srv_text.contains(&format!("real_pwd={expected_tmp}\n")),
+            "{srv_text}"
+        );
+        assert!(srv_text.contains("env_pwd=/tmp\n"), "{srv_text}");
+        assert!(srv_text.contains("paseo_cwd=<unset>\n"), "{srv_text}");
+        assert!(
+            srv_text.contains("args=serve --hostname 127.0.0.1 --port 0\n"),
+            "{srv_text}"
+        );
+
+        assert!(
+            cli_text.contains(&format!("real_pwd={expected_tmp}\n")),
+            "{cli_text}"
+        );
+        assert!(cli_text.contains("env_pwd=/tmp\n"), "{cli_text}");
+        assert!(cli_text.contains("paseo_cwd=<unset>\n"), "{cli_text}");
+        assert!(
+            cli_text.contains(
+                "args=--server http://127.0.0.1:41234 run -m maple/kimi-k2-5 Reply with OK\n"
+            ),
+            "{cli_text}"
+        );
+
+        let srv_pw = srv_text
+            .lines()
+            .find_map(|l| l.strip_prefix("pw="))
+            .expect("server password");
+        let cli_pw = cli_text
+            .lines()
+            .find_map(|l| l.strip_prefix("pw="))
+            .expect("client password");
+        assert!(!srv_pw.is_empty());
+        assert_eq!(srv_pw, cli_pw);
+    }
+
+    #[test]
+    fn probe_reports_failure_when_server_exits_without_url() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server_bin = dir.path().join("failing-server");
+        let client_bin = dir.path().join("unused-client");
+
+        write_executable(
+            &server_bin,
+            "#!/usr/bin/env bash\necho 'server failed to bind' >&2\nexit 1\n",
+        );
+        write_executable(&client_bin, "#!/usr/bin/env bash\nexit 99\n");
+
+        let out = run_probe_with_server_bin(
+            server_bin.to_str().expect("server utf8"),
+            client_bin.to_str().expect("client utf8"),
+            "fixture/model",
+            "Reply with OK",
+        )
+        .expect("probe should return structured failure");
+
+        assert_eq!(out.exit_code, 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("server failed to bind"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
