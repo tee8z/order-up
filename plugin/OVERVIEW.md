@@ -117,7 +117,7 @@ The summary API cannot observe local Paseo agents or device preferences. The sha
 
 Show running work and unseen finished updates separately. Neither contributes to attention. Waiting also includes passive queue rows and viewer snoozes.
 Tiles, sidebar and the Now badge use the same owner actions. Acknowledging or snoozing an update removes it from update counts on all three surfaces.
-History includes recent completions and acknowledged cards. A workstream timestamp change alone does not invalidate a viewer choice.
+History includes recent completions, acknowledged cards, and idle threads whose Paseo attention flag already cleared. Unchecked finished turns with a timestamp leave ready after 24 hours; same-day expirations move to History. A workstream timestamp change alone does not invalidate a viewer choice.
 
 Last sync records the latest successful board read. Last work uses visible source activity across sections. Controller snapshots older than three minutes show as read-only.
 

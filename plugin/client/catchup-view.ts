@@ -325,6 +325,8 @@ function isGenericAttentionReason(reason: string): boolean {
   );
 }
 
+export const FINISHED_READY_TTL_MS = 24 * 60 * 60 * 1000;
+
 export function buildCatchupBoard(input: {
   readonly andon: AndonBoardModel;
   readonly agents: readonly AndonAgentInput[];
@@ -411,8 +413,6 @@ export function buildCatchupBoard(input: {
     if (projectFilter && item.projectKey !== projectFilter) continue;
     const linkedAgent = item.agentId ? agentById.get(item.agentId) ?? null : null;
     if (linkedAgent) coveredAgentIds.add(linkedAgent.id);
-    if (item.runId) coveredRunIds.add(item.runId);
-    if (item.issueRef) coveredIssueRefs.add(item.issueRef);
 
     const linkedWs =
       (item.runId ? workstreamByRun.get(item.runId) : undefined) ??
@@ -452,12 +452,23 @@ export function buildCatchupBoard(input: {
       if (checked && checkedAtMs !== null && Math.max(activityMs, checkedAtMs, ackAtMs ?? 0) < dayStartMs) {
         continue;
       }
-      const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
+      // Unchecked finished one-off turns with a timestamp age out of `ready` after 24h so forgotten chats do not linger.
+      const agedOut = activityMs > 0 && nowMs - activityMs >= FINISHED_READY_TTL_MS;
+      const expired = !checked && agedOut;
+      if (expired && activityMs < dayStartMs) {
+        continue;
+      }
+      if (!expired) {
+        if (item.runId) coveredRunIds.add(item.runId);
+        if (item.issueRef) coveredIssueRefs.add(item.issueRef);
+      }
+      const done = checked || expired;
+      const bucket: CatchupBucket = done ? "done_today" : "ready_to_check";
       const workStartedAtMs = resolveRecentGateWorkStartMs(builder, item.agentId, activityMs);
       cards.push({
         key: item.key,
         bucket,
-        priority: checked ? 20 : 10,
+        priority: done ? 20 : 10,
         containerKey,
         containerLabel,
         actor: buildRuntimeActor(linkedAgent, item.meta, null),
@@ -465,17 +476,17 @@ export function buildCatchupBoard(input: {
         subtitle: item.subtitle,
         context: item.context,
         statusLine: checked ? "Checked · Finished turn" : "Finished turn",
-        statusTone: checked ? "success" : "warning",
+        statusTone: done ? "success" : "warning",
         receipt: receiptEntry?.text ?? item.reason,
         receiptSource: receiptEntry?.source ?? "status",
         activityMs,
         watermarkId,
         workStartedAtMs,
-        waitingSinceMs: activityMs > 0 ? activityMs : null,
+        waitingSinceMs: !done && activityMs > 0 ? activityMs : null,
         ageText: formatAgeMs(activityMs, nowMs) ?? item.ageText,
-        unseen: !checked,
-        canCheck: !checked,
-        checkedAtMs,
+        unseen: !done,
+        canCheck: !done,
+        checkedAtMs: checked && !agedOut ? checkedAtMs : null,
         agentId: item.agentId,
         runId: item.runId,
         issueRef: item.issueRef,
@@ -491,6 +502,9 @@ export function buildCatchupBoard(input: {
       });
       continue;
     }
+
+    if (item.runId) coveredRunIds.add(item.runId);
+    if (item.issueRef) coveredIssueRefs.add(item.issueRef);
 
     const useExcerpt = Boolean(receiptEntry?.text && isGenericAttentionReason(item.reason));
     const actor = buildRuntimeActor(linkedAgent, item.meta, item.kind === "run" ? "Order Up" : null);
@@ -860,11 +874,13 @@ export function buildCatchupBoard(input: {
   }
 
   // 5. Remaining idle Paseo agents active since local midnight:
-  //    - Unseen (never checked or activityMs > checkedAtMs) -> `ready_to_check`
-  //    - Checked (checkedAtMs >= activityMs) -> `done_today`
+  //    Paseo already cleared `requiresAttention` on these threads (or never flagged them unread),
+  //    so they belong in `done_today` (History) rather than inflating the `ready` badge.
   for (const agent of agents) {
     if (agent.status === "closed" || coveredAgentIds.has(agent.id)) continue;
-    if (agent.isRunWorker && agent.runId && coveredRunIds.has(agent.runId)) continue;
+    if (agent.isRunWorker && ((board && !board.pending) || (agent.runId && coveredRunIds.has(agent.runId)))) {
+      continue;
+    }
 
     const key = `agent:${agent.id}`;
     const receiptEntry = lookupReceipt(catchupState, [key]);
@@ -888,41 +904,33 @@ export function buildCatchupBoard(input: {
       agent.title?.trim() ||
       ws?.name?.trim() ||
       "Untitled thread";
-    const { checkedAtMs, checkedWatermarkId } = lookupCheckedState(catchupState, [key]);
     const watermarkId = buildCardWatermarkId({
       activityMs,
       turnId: receiptEntry?.turnId ?? null,
     });
-    const checked = isWatermarkChecked({
-      activityMs,
-      checkedAtMs,
-      watermarkId,
-      checkedWatermarkId,
-    });
-    const bucket: CatchupBucket = checked ? "done_today" : "ready_to_check";
 
     cards.push({
       key,
-      bucket,
-      priority: checked ? 25 : 12,
+      bucket: "done_today",
+      priority: 25,
       containerKey,
       containerLabel: rawLabel,
       actor: buildRuntimeActor(agent, null, null),
       title,
       subtitle: null,
       context: agent.issueRef ?? ws?.branch ?? null,
-      statusLine: checked ? "Checked · Idle" : "Finished · Unseen",
-      statusTone: checked ? "success" : "warning",
+      statusLine: "Idle",
+      statusTone: "success",
       receipt: receiptEntry?.text ?? null,
       receiptSource: receiptEntry?.source ?? null,
       activityMs,
       watermarkId,
       workStartedAtMs: null,
-      waitingSinceMs: activityMs > 0 ? activityMs : null,
+      waitingSinceMs: null,
       ageText: formatAgeMs(activityMs, nowMs),
-      unseen: !checked,
-      canCheck: !checked,
-      checkedAtMs,
+      unseen: false,
+      canCheck: false,
+      checkedAtMs: null,
       agentId: agent.id,
       runId: agent.runId,
       issueRef: agent.issueRef,
