@@ -227,6 +227,10 @@ pub enum PolicyReviewScope {
     /// In-place edits to the cook provider registry or launcher Nix, with an
     /// optional edit to `tests/order-up-provider-registry-vm.nix`.
     CookNix,
+    /// Regular `100644` changes to `nix/**/*.nix` and in-place edits to
+    /// `flake.nix` or `flake.lock`, optionally paired with regular `100644`
+    /// changes to unprotected files.
+    NixModules,
 }
 
 impl PolicyReviewScope {
