@@ -500,6 +500,28 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn advance_pr_watch_published_head(
+        &self,
+        run_id: String,
+        attempt: i64,
+        expected_head: Option<String>,
+        expected_published_head: Option<String>,
+        observed_head: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        self.controller
+            .advance_pr_watch_published_head(
+                conn,
+                &run_id,
+                attempt,
+                expected_head.as_deref(),
+                expected_published_head.as_deref(),
+                &observed_head,
+                now,
+            )
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn update_waiting_summary(
         &self,
         run_id: String,

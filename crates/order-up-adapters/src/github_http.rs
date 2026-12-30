@@ -2778,6 +2778,8 @@ mod tests {
                                                 "commit": {
                                                     "oid": head_q,
                                                     "parents": {
+                                                        "totalCount": 2,
+                                                        "pageInfo": { "hasNextPage": false },
                                                         "nodes": [
                                                             { "oid": "1".repeat(40) },
                                                             { "oid": base_q }
@@ -2866,7 +2868,15 @@ mod tests {
         assert_eq!(info.auto_merge_enabled, Some(false));
         assert_eq!(info.in_merge_queue, Some(false));
         assert_eq!(info.all_commits_signed, Some(true));
-        assert_eq!(info.head_commit_parents, vec!["1".repeat(40), base_oid]);
+        assert_eq!(
+            info.head_commit,
+            Some(crate::github::HeadCommitLineage {
+                oid: head.clone(),
+                parents: vec!["1".repeat(40), base_oid],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            })
+        );
 
         let accepted = client
             .update_pr_branch("acme/demo", 42, &head)

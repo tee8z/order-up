@@ -177,41 +177,50 @@ fn check_signing_requirements(info: &PrBranchUpdateInfo, profile: &TargetProfile
     Ok(())
 }
 
-/// Verify that a fresh PR head commit actually incorporates both the prior head
-/// and the intended base commit (matching GitHub's Update Pull Request Branch merge).
+/// Verify that a fresh PR head commit is an exact two-parent merge commit whose
+/// head commit `oid` equals `head_ref_oid` and whose complete, non-truncated parent
+/// list is exactly two distinct valid lowercase 40-hex SHAs ordered
+/// `[previous_head, expected_base_oid]`.
 ///
-/// An unrelated head movement (e.g. a non-merge commit, force-push, or merge of an
-/// unrelated branch) never satisfies this check.
+/// Rejects wrong parent order, extra/missing/truncated/malformed/ambiguous parent
+/// metadata, mismatched or absent head commit `oid`, unrelated head movements, and
+/// merges against a changed unpinned base commit.
 fn commit_incorporates_base_and_prior_head(
     fresh: &PrBranchUpdateInfo,
     previous_head: &str,
     expected_base_oid: &str,
 ) -> bool {
-    if fresh.head_commit_parents.len() < 2 {
+    if !is_lowercase_40_hex(&fresh.head_ref_oid)
+        || !is_lowercase_40_hex(previous_head)
+        || !is_lowercase_40_hex(expected_base_oid)
+        || previous_head == expected_base_oid
+        || fresh.head_ref_oid == previous_head
+        || fresh.head_ref_oid == expected_base_oid
+    {
         return false;
     }
-    let has_prior_head = fresh
-        .head_commit_parents
-        .iter()
-        .any(|parent| parent == previous_head);
-    if !has_prior_head {
+    let Some(head_commit) = fresh.head_commit.as_ref() else {
+        return false;
+    };
+    if !is_lowercase_40_hex(&head_commit.oid) || head_commit.oid != fresh.head_ref_oid {
         return false;
     }
-    let has_expected_base = fresh
-        .head_commit_parents
-        .iter()
-        .any(|parent| parent == expected_base_oid);
-    if has_expected_base {
-        return true;
+    if head_commit.parents_has_next_page
+        || head_commit.total_parent_count != 2
+        || head_commit.parents.len() != 2
+    {
+        return false;
     }
-    // If default base advanced again between pre-flight and GitHub's merge,
-    // accept only when the merge parent equals the live base OID and the PR is
-    // no longer behind base.
-    fresh.behind_by == Some(0)
-        && fresh
-            .base_ref_oid
-            .as_deref()
-            .is_some_and(|live_base| fresh.head_commit_parents.iter().any(|p| p == live_base))
+    let [first_parent, second_parent] = head_commit.parents.as_slice() else {
+        return false;
+    };
+    if !is_lowercase_40_hex(first_parent)
+        || !is_lowercase_40_hex(second_parent)
+        || first_parent == second_parent
+    {
+        return false;
+    }
+    first_parent == previous_head && second_parent == expected_base_oid
 }
 
 fn check_live_pr_for_branch_update(
@@ -1046,5 +1055,229 @@ impl Controller {
             })),
             BranchUpdateReconcileOutcome::Unresolved { reason } => bail!("{reason}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_up_adapters::github::HeadCommitLineage;
+
+    fn sample_fresh_pr(
+        head_ref_oid: &str,
+        base_ref_oid: &str,
+        behind_by: Option<u64>,
+        head_commit: Option<HeadCommitLineage>,
+    ) -> PrBranchUpdateInfo {
+        PrBranchUpdateInfo {
+            url: "https://github.com/acme/demo/pull/42".to_owned(),
+            number: 42,
+            state: PullRequestState::Open,
+            is_draft: true,
+            is_cross_repository: Some(false),
+            default_branch_name: Some("main".to_owned()),
+            head_ref_name: "order-up/feat".to_owned(),
+            head_ref_oid: head_ref_oid.to_owned(),
+            base_ref_name: "main".to_owned(),
+            base_ref_oid: Some(base_ref_oid.to_owned()),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "CLEAN".to_owned(),
+            behind_by,
+            auto_merge_enabled: Some(false),
+            in_merge_queue: Some(false),
+            all_commits_signed: Some(true),
+            head_commit,
+        }
+    }
+
+    #[test]
+    fn commit_incorporates_base_and_prior_head_enforces_exact_ordered_complete_pair() {
+        let prev = "1".repeat(40);
+        let base = "0".repeat(40);
+        let new_head = "2".repeat(40);
+        let unpinned_base = "9".repeat(40);
+        let extra = "8".repeat(40);
+
+        // Exact valid ordered pair [previous_head, expected_base_oid].
+        let valid = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone(), base.clone()],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(commit_incorporates_base_and_prior_head(
+            &valid, &prev, &base
+        ));
+
+        // Wrong order [expected_base_oid, previous_head] -> rejected.
+        let wrong_order = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![base.clone(), prev.clone()],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &wrong_order,
+            &prev,
+            &base
+        ));
+
+        // Changed unpinned base (even with behind_by == Some(0) and live base matching) -> rejected.
+        let changed_base = sample_fresh_pr(
+            &new_head,
+            &unpinned_base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone(), unpinned_base.clone()],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &changed_base,
+            &prev,
+            &base
+        ));
+
+        // Extra parent (3-parent octopus merge) -> rejected.
+        let octopus = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone(), base.clone(), extra.clone()],
+                total_parent_count: 3,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &octopus, &prev, &base
+        ));
+
+        // Truncated pagination (has_next_page = true) -> rejected.
+        let truncated_page = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone(), base.clone()],
+                total_parent_count: 2,
+                parents_has_next_page: true,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &truncated_page,
+            &prev,
+            &base
+        ));
+
+        // Truncated count (total_parent_count != 2) -> rejected.
+        let truncated_count = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone(), base.clone()],
+                total_parent_count: 3,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &truncated_count,
+            &prev,
+            &base
+        ));
+
+        // Missing head_commit metadata -> rejected.
+        let missing = sample_fresh_pr(&new_head, &base, Some(0), None);
+        assert!(!commit_incorporates_base_and_prior_head(
+            &missing, &prev, &base
+        ));
+
+        // Mismatched head_commit.oid != head_ref_oid -> rejected.
+        let mismatched_oid = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: extra.clone(),
+                parents: vec![prev.clone(), base.clone()],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &mismatched_oid,
+            &prev,
+            &base
+        ));
+
+        // Missing second parent (1-parent commit) -> rejected.
+        let single_parent = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone()],
+                total_parent_count: 1,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &single_parent,
+            &prev,
+            &base
+        ));
+
+        // Non-distinct parents (previous_head == expected_base_oid) -> rejected.
+        let non_distinct = sample_fresh_pr(
+            &new_head,
+            &prev,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone(), prev.clone()],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &non_distinct,
+            &prev,
+            &prev
+        ));
+
+        // Malformed parent SHA -> rejected.
+        let malformed_parent = sample_fresh_pr(
+            &new_head,
+            &base,
+            Some(0),
+            Some(HeadCommitLineage {
+                oid: new_head.clone(),
+                parents: vec![prev.clone(), "A".repeat(40)],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            }),
+        );
+        assert!(!commit_incorporates_base_and_prior_head(
+            &malformed_parent,
+            &prev,
+            &base
+        ));
     }
 }
