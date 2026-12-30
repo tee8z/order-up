@@ -784,6 +784,7 @@ mod tests {
             .unwrap();
         g.comment_pr("example/demo", 7, "hi").await.unwrap();
         assert!(g.update_pr_base("example/demo", 7, "main").await.is_err());
+        assert!(g.update_pr_branch("example/demo", 7, HEAD).await.is_err());
         let ops: Vec<_> = g
             .ledger()
             .events()
@@ -793,7 +794,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ops, ["set_commit_status", "comment_pr", "update_pr_base"]);
+        assert_eq!(
+            ops,
+            [
+                "set_commit_status",
+                "comment_pr",
+                "update_pr_base",
+                "update_pr_branch"
+            ]
+        );
         assert_eq!(forge.writes.load(Ordering::SeqCst), 0);
     }
 

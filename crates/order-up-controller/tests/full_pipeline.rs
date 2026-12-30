@@ -1962,6 +1962,9 @@ struct MockGitHub {
     comments: Mutex<Vec<(u64, String)>>,
     base_updates: Mutex<Vec<(u64, String)>>,
     ready_prs: Mutex<Vec<(u64, String)>>,
+    branch_updates: Mutex<Vec<(u64, String)>>,
+    enable_branch_update_merge: AtomicBool,
+    branch_update_fail: AtomicBool,
     updated_pr_bodies: Mutex<Vec<(u64, String)>>,
     read_only_writes: AtomicBool,
     set_status_calls: AtomicUsize,
@@ -2008,6 +2011,9 @@ impl MockGitHub {
             comments: Mutex::new(Vec::new()),
             base_updates: Mutex::new(Vec::new()),
             ready_prs: Mutex::new(Vec::new()),
+            branch_updates: Mutex::new(Vec::new()),
+            enable_branch_update_merge: AtomicBool::new(false),
+            branch_update_fail: AtomicBool::new(false),
             updated_pr_bodies: Mutex::new(Vec::new()),
             read_only_writes: AtomicBool::new(false),
             set_status_calls: AtomicUsize::new(0),
@@ -2461,6 +2467,76 @@ impl GitHub for MockGitHub {
             .unwrap()
             .push((number, expected_head_sha.to_owned()));
         Ok(())
+    }
+
+    async fn update_pr_branch(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<order_up_adapters::github::PrBranchUpdateAccepted> {
+        self.branch_updates
+            .lock()
+            .unwrap()
+            .push((number, expected_head_sha.to_owned()));
+        if self.branch_update_fail.load(Ordering::SeqCst)
+            || !self.enable_branch_update_merge.load(Ordering::SeqCst)
+        {
+            return Err(AdapterError::refused(
+                None,
+                "PR branch update is not supported by this GitHub client",
+            ));
+        }
+        let bare = self.bare_repo_for(repository).ok_or_else(|| {
+            AdapterError::refused(None, "Missing bare repository for mock branch update")
+        })?;
+        let (branch, base_branch) = {
+            let prs = self.landing_prs.lock().unwrap();
+            let pr = prs.get(&number).ok_or_else(|| {
+                AdapterError::refused(Some(404), format!("PR #{number} not found"))
+            })?;
+            if pr.head_ref_oid != expected_head_sha {
+                return Err(AdapterError::refused(
+                    Some(422),
+                    "expected_head_sha does not match current PR head",
+                ));
+            }
+            (pr.head_ref_name.clone(), pr.base_ref_name.clone())
+        };
+        let work = TempDir::new().unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        let _ = git_stdout(work.path(), &["clone", &bare_str, "."]);
+        let _ = git_stdout(work.path(), &["config", "user.name", "GitHub"]);
+        let _ = git_stdout(work.path(), &["config", "user.email", "noreply@github.com"]);
+        let _ = git_stdout(work.path(), &["checkout", &branch]);
+        let status = std::process::Command::new("git")
+            .current_dir(work.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "merge",
+                "--no-ff",
+                "-m",
+                &format!("Merge branch '{base_branch}' into {branch}"),
+                &format!("origin/{base_branch}"),
+            ])
+            .status()
+            .unwrap();
+        if !status.success() {
+            return Err(AdapterError::refused(
+                Some(422),
+                "merge conflict during update-branch",
+            ));
+        }
+        let new_head = git_stdout(work.path(), &["rev-parse", "HEAD"]);
+        let _ = git_stdout(work.path(), &["push", "origin", &branch]);
+        if let Some(pr) = self.landing_prs.lock().unwrap().get_mut(&number) {
+            pr.head_ref_oid = new_head;
+        }
+        Ok(order_up_adapters::github::PrBranchUpdateAccepted {
+            accepted: true,
+            message: Some("Updating pull request branch.".into()),
+        })
     }
 
     async fn draft_body(
@@ -23355,7 +23431,7 @@ async fn scheduled_dreams_respects_hold_opt_out_global_disable_inline_and_prunin
     close_writer(h_reserved.writer).await;
 }
 #[tokio::test]
-async fn paseo_pr_actions_bind_the_reviewed_head_and_queue_without_approving() {
+async fn paseo_pr_actions_bind_explicit_operator_approval_to_the_reviewed_head() {
     let h = landing_harness("merge='review'", false).await;
     let (id, head) = reviewed_run(&h).await;
     for request in [
@@ -23393,7 +23469,19 @@ async fn paseo_pr_actions_bind_the_reviewed_head_and_queue_without_approving() {
     let entries = h.db.active_land_queue().await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].queued_head, head);
-    assert_eq!(entries[0].queued_by, "controller");
+    assert_eq!(entries[0].queued_by, "person:operator");
+    let receipt_raw =
+        h.db.setting_value(&format!(
+            "land-authorization:{id}:{}:{head}:person:operator",
+            run.attempt
+        ))
+        .await
+        .unwrap()
+        .expect("explicit merge_pr must persist the operator's approval");
+    let receipt: order_up_core::git_queue::GitEnqueue =
+        serde_json::from_value(receipt_raw).unwrap();
+    assert_eq!(receipt.source_head, head);
+    assert!(receipt.has_explicit_human_approval());
     close_writer(h.writer).await;
 }
 
@@ -23557,24 +23645,12 @@ async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_
         "resume_pr must stay restricted to review mode, got: {resume_err}"
     );
 
-    // Now that the PR is eligible, current, reviewed, and ready, `merge_pr` returns
-    // actionable owner guidance to `The Pass > Approve head` without enrolling or approving.
-    let guide_err = h
-        .controller
-        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
+    // Unattended tick on `mode = "approval"` must never silently auto-enroll the ready PR.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
         .await
-        .unwrap_err();
-    assert!(
-        guide_err.to_string().contains("The Pass > Approve head"),
-        "expected Approve head guidance, got: {guide_err}"
-    );
+        .unwrap();
     assert!(h.db.active_land_queue().await.unwrap().is_empty());
-    assert!(h
-        .db
-        .setting_value(&format!("git-approval:{id}:{}:{head}", run.attempt))
-        .await
-        .unwrap()
-        .is_none());
     assert!(h
         .db
         .setting_value(&format!(
@@ -23585,12 +23661,37 @@ async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_
         .unwrap()
         .is_none());
 
-    // Once the human operator explicitly approves via The Pass (`enqueue`), `merge_pr`
-    // no longer instructs them to click Approve head.
-    h.controller
-        .handle_rpc(json!({"action":"enqueue","run_id":id,"head":head}))
+    // Now that the PR is eligible, current, reviewed, and ready, explicit owner-directed
+    // `merge_pr` records `ApprovalProof::human_approved` as `person:operator` and enqueues it.
+    let approved = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
         .await
         .unwrap();
+    assert_eq!(approved["status"], "queued");
+    assert_eq!(approved["head"], head);
+    assert_eq!(approved["pr_url"], run.pr_url.as_deref().unwrap());
+    assert_eq!(approved["approved_by"], "person:operator");
+    let queued_id = approved["id"].as_i64().unwrap();
+
+    let active = h.db.active_land_queue().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, queued_id);
+    assert_eq!(active[0].queued_by, "person:operator");
+
+    let receipt_raw =
+        h.db.setting_value(&format!(
+            "land-authorization:{id}:{}:{head}:person:operator",
+            run.attempt
+        ))
+        .await
+        .unwrap()
+        .expect("land authorization receipt recorded");
+    let receipt: order_up_core::git_queue::GitEnqueue =
+        serde_json::from_value(receipt_raw).unwrap();
+    assert!(receipt.has_explicit_human_approval());
+
+    // Repeat `merge_pr` while already queued refuses safely.
     let already_queued_err = h
         .controller
         .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
@@ -23604,6 +23705,387 @@ async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_
         "already-queued head must return distinct refusal, got: {already_queued_err}"
     );
     close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn explicit_merge_pr_bypasses_exclude_paths_while_keeping_silent_auto_merge_blocked() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Added database migration and verified."
+    })];
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+exclude_paths = ["crates/database/migrations/**"]
+require_zero_unresolved_threads = true
+"#,
+    )
+    .unwrap();
+
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let migration_head = push_file_commit(
+        &h.bare_repo,
+        "order-up/add-migration",
+        Some(&base),
+        "crates/database/migrations/20261230_init.sql",
+        "CREATE TABLE demo (id INTEGER PRIMARY KEY);\n",
+        "feat: add demo migration",
+    );
+    let sandbox_pr = "https://github.com/example/demo/pull/95".to_owned();
+    let mut pr95 = register_open_pr(&h.github, 95, "order-up/add-migration", &migration_head);
+    pr95.is_draft = true;
+    pr95.files = vec!["crates/database/migrations/20261230_init.sql".to_owned()];
+    pr95.unresolved_review_threads = Some(1);
+    h.github.landing_prs.lock().unwrap().insert(95, pr95);
+    *h.github.head_sha.lock().unwrap() = migration_head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: migration_head.clone(),
+            branch: "order-up/add-migration".to_owned(),
+            pr_url: Some(sandbox_pr.clone()),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // Silent auto-enroll is blocked by `exclude_paths` (PR promoted to Open, NOT enqueued).
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(
+        summary.contains("Auto-merge skipped [exclude_paths]"),
+        "expected exclude_paths block on silent auto-merge, got: {summary}"
+    );
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+
+    // Explicit `merge_pr` bypasses `exclude_paths`, but `require_zero_unresolved_threads`
+    // is still strictly enforced!
+    let thread_err = h
+        .controller
+        .handle_rpc(json!({
+            "action": "merge_pr",
+            "run_id": run_id,
+            "head": migration_head
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        thread_err
+            .to_string()
+            .contains("Controller policy requires human intervention"),
+        "expected auto_bounds refusal for unresolved thread, got: {thread_err}"
+    );
+    let routed =
+        h.db.setting_value(&format!("auto-merge-routed:{run_id}:{migration_head}"))
+            .await
+            .unwrap()
+            .expect("routed setting recorded");
+    assert_eq!(routed["bound"], "require_zero_unresolved_threads");
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+
+    // Once the unresolved review thread is resolved, explicit `merge_pr` enrolls the PR
+    // with `person:operator` human approval and `verify_land_policy_for_merge` permits merge.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&95)
+        .unwrap()
+        .unresolved_review_threads = Some(0);
+    let enqueued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "merge_pr",
+            "run_id": run_id,
+            "head": migration_head
+        }))
+        .await
+        .unwrap();
+    assert_eq!(enqueued["status"], "queued");
+    assert_eq!(enqueued["head"], migration_head);
+    assert_eq!(enqueued["pr_url"], sandbox_pr);
+
+    let active = h.db.active_land_queue().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].queued_by, "person:operator");
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let receipt_raw =
+        h.db.setting_value(&format!(
+            "land-authorization:{run_id}:{}:{migration_head}:person:operator",
+            run.attempt
+        ))
+        .await
+        .unwrap()
+        .expect("explicit human approval receipt");
+    let receipt: order_up_core::git_queue::GitEnqueue =
+        serde_json::from_value(receipt_raw).unwrap();
+    assert!(receipt.has_explicit_human_approval());
+
+    // Advance the Land Queue through merge to verify `verify_land_policy_for_merge` also
+    // honors `bypass_exclude_paths` for the explicit human-approved enrollment.
+    for _ in 0..8 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if !h.github.merged_prs.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        h.github.merged_prs.lock().unwrap().len(),
+        1,
+        "explicitly approved migration PR should merge once all other bounds pass"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_uses_github_update_branch_when_unsigned_and_falls_back_on_error() {
+    // Part 1: Server-side GitHub update-branch creates a merge commit when the controller
+    // has no local signing key and `require_signed_commits` is enabled with non-Rebase merge.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Added feature and verified."
+    })];
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+merge_method = "squash"
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+require_signed_commits = true
+"#,
+    )
+    .unwrap();
+    h.github
+        .enable_branch_update_merge
+        .store(true, Ordering::SeqCst);
+
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head = push_file_commit(
+        &h.bare_repo,
+        "order-up/signed-update",
+        Some(&base),
+        "src/feature_signed.rs",
+        "pub fn signed() -> u32 { 1 }\n",
+        "feat: add signed feature",
+    );
+    let sandbox_pr = "https://github.com/example/demo/pull/96".to_owned();
+    let mut pr96 = register_open_pr(&h.github, 96, "order-up/signed-update", &pr_head);
+    pr96.is_draft = true;
+    pr96.files = vec!["src/feature_signed.rs".to_owned()];
+    h.github.landing_prs.lock().unwrap().insert(96, pr96);
+    *h.github.head_sha.lock().unwrap() = pr_head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: pr_head.clone(),
+            branch: "order-up/signed-update".to_owned(),
+            pr_url: Some(sandbox_pr),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+
+    // Advance `main` with an unrelated commit so the PR is behind base before Land Queue runs.
+    let _new_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        Some(&base),
+        "docs/unrelated.md",
+        "# Unrelated\n",
+        "docs: advance main",
+    );
+
+    for _ in 0..8 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if !h.github.merged_prs.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        h.github.branch_updates.lock().unwrap().as_slice(),
+        &[(96, pr_head.clone())],
+        "expected Land Queue to invoke GitHub update_pr_branch"
+    );
+    let merged = h.github.merged_prs.lock().unwrap().clone();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].0, 96);
+    // The merged head must be a 2-parent merge commit created by GitHub update-branch.
+    let parents = git_stdout(
+        &h.bare_repo,
+        &["rev-list", "--parents", "-n", "1", &merged[0].1],
+    );
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "expected 2-parent merge commit from update-branch, got: {parents}"
+    );
+    close_writer(h.writer).await;
+
+    // Part 2: When GitHub update_pr_branch fails/is unsupported, Land Queue falls back
+    // cleanly to local rebase and still lands the PR.
+    let h2 = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h2.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Added feature and verified."
+    })];
+    std::fs::write(
+        h2._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+merge_method = "squash"
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+require_signed_commits = true
+"#,
+    )
+    .unwrap();
+    h2.github.branch_update_fail.store(true, Ordering::SeqCst);
+
+    let base2 = git_stdout(&h2.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let pr_head2 = push_file_commit(
+        &h2.bare_repo,
+        "order-up/fallback-rebase",
+        Some(&base2),
+        "src/feature_fallback.rs",
+        "pub fn fallback() -> u32 { 2 }\n",
+        "feat: add fallback feature",
+    );
+    let sandbox_pr2 = "https://github.com/example/demo/pull/97".to_owned();
+    let mut pr97 = register_open_pr(&h2.github, 97, "order-up/fallback-rebase", &pr_head2);
+    pr97.is_draft = true;
+    pr97.files = vec!["src/feature_fallback.rs".to_owned()];
+    h2.github.landing_prs.lock().unwrap().insert(97, pr97);
+    *h2.github.head_sha.lock().unwrap() = pr_head2.clone();
+    *h2.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: pr_head2.clone(),
+            branch: "order-up/fallback-rebase".to_owned(),
+            pr_url: Some(sandbox_pr2),
+        });
+
+    let queued2 = h2
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id2 = queued2["run_id"].as_str().unwrap().to_owned();
+    let (stage2, summary2) = run_until_stage(&h2, &run_id2, "pr_open", 20).await;
+    assert_eq!(stage2, "pr_open", "summary: {summary2}");
+
+    let _new_main2 = push_file_commit(
+        &h2.bare_repo,
+        "main",
+        Some(&base2),
+        "docs/unrelated2.md",
+        "# Unrelated 2\n",
+        "docs: advance main 2",
+    );
+
+    for _ in 0..8 {
+        h2.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if !h2.github.merged_prs.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        h2.github.branch_updates.lock().unwrap().as_slice(),
+        &[(97, pr_head2.clone())],
+        "expected Land Queue to attempt update_pr_branch first"
+    );
+    let merged2 = h2.github.merged_prs.lock().unwrap().clone();
+    assert_eq!(merged2.len(), 1);
+    assert_eq!(merged2[0].0, 97);
+    // Fallback local rebase produces a single-parent rebased commit.
+    let parents2 = git_stdout(
+        &h2.bare_repo,
+        &["rev-list", "--parents", "-n", "1", &merged2[0].1],
+    );
+    assert_eq!(
+        parents2.split_whitespace().count(),
+        2,
+        "expected single-parent rebased commit from local fallback, got: {parents2}"
+    );
+    close_writer(h2.writer).await;
 }
 
 #[tokio::test]
