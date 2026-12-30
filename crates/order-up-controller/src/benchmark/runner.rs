@@ -4753,12 +4753,12 @@ hours = 1
             Ok(vec![
                 ProviderInfo {
                     provider: "claude".into(),
-                    available: true,
+                    available: Some(true),
                     extra: Default::default(),
                 },
                 ProviderInfo {
                     provider: "codex".into(),
-                    available: true,
+                    available: Some(true),
                     extra: Default::default(),
                 },
             ])

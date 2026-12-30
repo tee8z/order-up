@@ -1635,7 +1635,13 @@ pub(crate) enum RemoteReviewExtraction {
 
 /// Strict JSON value deserializer that rejects duplicate object keys at every
 /// nesting depth before `serde_json::Value` can silently collapse them.
-struct StrictJsonValue(Value);
+pub(crate) struct StrictJsonValue(Value);
+
+impl StrictJsonValue {
+    pub(crate) fn into_inner(self) -> Value {
+        self.0
+    }
+}
 
 impl<'de> serde::Deserialize<'de> for StrictJsonValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -2746,7 +2752,7 @@ impl Paseo for BuzzRelayClient {
                 extra.insert("enabled".to_owned(), Value::Bool(true));
                 ProviderInfo {
                     provider: name.clone(),
-                    available: true,
+                    available: Some(true),
                     extra,
                 }
             })

@@ -1289,14 +1289,774 @@ pub struct SessionSummary {
     pub labels: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedProviderStatus<'a> {
+    Omitted,
+    Value(&'a str),
+    Invalid(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedProviderEnabled {
+    Omitted,
+    Bool(bool),
+    Invalid,
+}
+
+fn validate_provider_id(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        Err("invalid paseo providers output: blank or malformed provider ID")
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_provider_status(extra: &Map<String, Value>) -> ParsedProviderStatus<'_> {
+    match extra.get("status") {
+        None => ParsedProviderStatus::Omitted,
+        Some(Value::Null) => {
+            ParsedProviderStatus::Invalid("invalid paseo providers output: null status field")
+        }
+        Some(Value::String(s)) => {
+            if s.is_empty() || s.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+                ParsedProviderStatus::Invalid(
+                    "invalid paseo providers output: blank or malformed status field",
+                )
+            } else {
+                ParsedProviderStatus::Value(s.as_str())
+            }
+        }
+        Some(_) => {
+            ParsedProviderStatus::Invalid("invalid paseo providers output: non-string status field")
+        }
+    }
+}
+
+fn parse_provider_enabled(extra: &Map<String, Value>) -> ParsedProviderEnabled {
+    match extra.get("enabled") {
+        None => ParsedProviderEnabled::Omitted,
+        Some(Value::Bool(flag)) => ParsedProviderEnabled::Bool(*flag),
+        Some(Value::String(s)) => {
+            if s.eq_ignore_ascii_case("enabled") {
+                ParsedProviderEnabled::Bool(true)
+            } else if s.eq_ignore_ascii_case("disabled") {
+                ParsedProviderEnabled::Bool(false)
+            } else {
+                ParsedProviderEnabled::Invalid
+            }
+        }
+        Some(_) => ParsedProviderEnabled::Invalid,
+    }
+}
+
+const PROVIDER_FAILURE_DIAGNOSTIC_KEYS: &[&str] =
+    &["error", "errorMessage", "error_message", "problem"];
+
+const PROVIDER_ALL_DIAGNOSTIC_KEYS: &[&str] = &[
+    "error",
+    "errorMessage",
+    "error_message",
+    "message",
+    "reason",
+    "problem",
+];
+
+const PROVIDER_DIAG_LOCKED: &str = "Provider credential store is locked; unlock and refresh.";
+const PROVIDER_DIAG_EXPIRED: &str = "Provider authentication expired or signed out.";
+const PROVIDER_DIAG_RATE_LIMIT: &str = "Provider reported a rate limit or quota error.";
+const PROVIDER_DIAG_GENERIC: &str =
+    "Provider reported an error in Paseo; inspect local status or configuration.";
+
+fn provider_has_failure_evidence(extra: &Map<String, Value>) -> bool {
+    PROVIDER_FAILURE_DIAGNOSTIC_KEYS
+        .iter()
+        .any(|key| extra.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+const NEGATION_LOOKBACK_WORDS: usize = 4;
+const MAX_PREFIX_KEYWORD_BYTES: usize = 7;
+
+fn is_negation_word(word: &str) -> bool {
+    matches!(
+        word,
+        "no" | "not"
+            | "never"
+            | "don't"
+            | "doesn't"
+            | "didn't"
+            | "isn't"
+            | "aren't"
+            | "wasn't"
+            | "weren't"
+            | "cannot"
+            | "can't"
+    )
+}
+
+fn is_conjunction_stop(word: &str) -> bool {
+    matches!(word, "and" | "or" | "but" | "however" | "yet")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixWordKind {
+    Negation,
+    ConjunctionStop,
+    Other,
+}
+
+fn classify_prefix_word(word: &str) -> PrefixWordKind {
+    if word.len() > MAX_PREFIX_KEYWORD_BYTES {
+        return PrefixWordKind::Other;
+    }
+    if is_conjunction_stop(word) {
+        PrefixWordKind::ConjunctionStop
+    } else if is_negation_word(word) {
+        PrefixWordKind::Negation
+    } else {
+        PrefixWordKind::Other
+    }
+}
+
+/// Returns `true` when one of the up to four words immediately preceding a
+/// match in a single clause is an explicit negation word, stopping at
+/// coordinating/contrast conjunctions (`and`, `or`, `but`, `however`, `yet`).
+pub(crate) fn prefix_is_locally_negated<'a, I>(rev_prefix_words: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    for word in rev_prefix_words.into_iter().take(NEGATION_LOOKBACK_WORDS) {
+        match classify_prefix_word(word) {
+            PrefixWordKind::ConjunctionStop => return false,
+            PrefixWordKind::Negation => return true,
+            PrefixWordKind::Other => {}
+        }
+    }
+    false
+}
+
+/// Monotonic O(clause.len()) forward tracker for the up to
+/// [`NEGATION_LOOKBACK_WORDS`] ASCII-whitespace-delimited tokens immediately
+/// preceding each candidate match inside a clause.
+///
+/// Equivalent to
+/// `prefix_is_locally_negated(clause[..idx].split_ascii_whitespace().rev())`
+/// while visiting each byte of `clause` at most once with fixed stack state
+/// and zero allocations, preventing quadratic rescanning on long hyphenated or
+/// punctuation-separated tokens.
+struct PrefixWordTracker<'a> {
+    clause: &'a str,
+    cursor: usize,
+    token_start: Option<usize>,
+    recent: [PrefixWordKind; NEGATION_LOOKBACK_WORDS],
+    recent_len: usize,
+    #[cfg(test)]
+    bytes_scanned: usize,
+}
+
+impl<'a> PrefixWordTracker<'a> {
+    fn new(clause: &'a str) -> Self {
+        Self {
+            clause,
+            cursor: 0,
+            token_start: None,
+            recent: [PrefixWordKind::Other; NEGATION_LOOKBACK_WORDS],
+            recent_len: 0,
+            #[cfg(test)]
+            bytes_scanned: 0,
+        }
+    }
+
+    fn push_completed(&mut self, kind: PrefixWordKind) {
+        if self.recent_len < NEGATION_LOOKBACK_WORDS {
+            self.recent[self.recent_len] = kind;
+            self.recent_len += 1;
+        } else {
+            self.recent.copy_within(1.., 0);
+            self.recent[NEGATION_LOOKBACK_WORDS - 1] = kind;
+        }
+    }
+
+    fn classify_token(&self, start: usize, end: usize) -> PrefixWordKind {
+        if end - start > MAX_PREFIX_KEYWORD_BYTES {
+            PrefixWordKind::Other
+        } else {
+            classify_prefix_word(&self.clause[start..end])
+        }
+    }
+
+    fn advance_to(&mut self, idx: usize) {
+        debug_assert!(idx >= self.cursor && idx <= self.clause.len());
+        let bytes = self.clause.as_bytes();
+        while self.cursor < idx {
+            let is_ws = bytes[self.cursor].is_ascii_whitespace();
+            match (self.token_start, is_ws) {
+                (None, false) => self.token_start = Some(self.cursor),
+                (Some(start), true) => {
+                    let kind = self.classify_token(start, self.cursor);
+                    self.push_completed(kind);
+                    self.token_start = None;
+                }
+                _ => {}
+            }
+            self.cursor += 1;
+            #[cfg(test)]
+            {
+                self.bytes_scanned += 1;
+            }
+        }
+    }
+
+    fn is_negated(&self) -> bool {
+        let mut remaining = NEGATION_LOOKBACK_WORDS;
+        if let Some(start) = self.token_start {
+            match self.classify_token(start, self.cursor) {
+                PrefixWordKind::ConjunctionStop => return false,
+                PrefixWordKind::Negation => return true,
+                PrefixWordKind::Other => remaining -= 1,
+            }
+        }
+        for &kind in self.recent[..self.recent_len].iter().rev().take(remaining) {
+            match kind {
+                PrefixWordKind::ConjunctionStop => return false,
+                PrefixWordKind::Negation => return true,
+                PrefixWordKind::Other => {}
+            }
+        }
+        false
+    }
+}
+
+fn scan_clause_unnegated(
+    clause: &str,
+    phrase: &str,
+    #[cfg(test)] scanned_out: Option<&mut usize>,
+) -> bool {
+    if phrase.len() > clause.len() {
+        return false;
+    }
+    let mut tracker = PrefixWordTracker::new(clause);
+    let mut start = 0;
+    let mut matched = false;
+    while let Some(offset) = clause[start..].find(phrase) {
+        let idx = start + offset;
+        let end = idx + phrase.len();
+        let left_ok = clause[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = clause[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            tracker.advance_to(idx);
+            if !tracker.is_negated() {
+                matched = true;
+                break;
+            }
+        }
+        let Some(ch) = clause[idx..].chars().next() else {
+            break;
+        };
+        start = idx + ch.len_utf8();
+    }
+    #[cfg(test)]
+    if let Some(out) = scanned_out {
+        *out += tracker.bytes_scanned;
+    }
+    matched
+}
+
+/// Returns `true` when lowercase ASCII `phrase` appears in `lower_haystack`
+/// delimited on both sides by non-alphanumeric boundaries so substring matches
+/// like `"blocked"` (`"locked"`) or `"authority"` (`"auth"`) never false-fire.
+pub(crate) fn contains_ascii_phrase(lower_haystack: &str, phrase: &str) -> bool {
+    if phrase.is_empty() || phrase.len() > lower_haystack.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = lower_haystack[start..].find(phrase) {
+        let idx = start + offset;
+        let end = idx + phrase.len();
+        let left_ok = lower_haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = lower_haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        let Some(ch) = lower_haystack[idx..].chars().next() else {
+            break;
+        };
+        start = idx + ch.len_utf8();
+    }
+    false
+}
+
+pub(crate) fn contains_any_ascii_phrase(lower_haystack: &str, phrases: &[&str]) -> bool {
+    phrases
+        .iter()
+        .any(|phrase| contains_ascii_phrase(lower_haystack, phrase))
+}
+
+/// Returns `true` when lowercase ASCII `phrase` appears in a
+/// punctuation-delimited clause on non-alphanumeric boundaries without a local
+/// negation word immediately preceding it in that clause.
+pub(crate) fn contains_unnegated_ascii_phrase(lower_haystack: &str, phrase: &str) -> bool {
+    if phrase.is_empty() || phrase.len() > lower_haystack.len() {
+        return false;
+    }
+    for clause in split_diagnostic_clauses(lower_haystack) {
+        if scan_clause_unnegated(
+            clause,
+            phrase,
+            #[cfg(test)]
+            None,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn contains_unnegated_ascii_phrase_with_scan_bytes(
+    lower_haystack: &str,
+    phrase: &str,
+) -> (bool, usize) {
+    if phrase.is_empty() || phrase.len() > lower_haystack.len() {
+        return (false, 0);
+    }
+    let mut bytes_scanned = 0;
+    for clause in split_diagnostic_clauses(lower_haystack) {
+        if scan_clause_unnegated(clause, phrase, Some(&mut bytes_scanned)) {
+            return (true, bytes_scanned);
+        }
+    }
+    (false, bytes_scanned)
+}
+
+pub(crate) fn contains_any_unnegated_ascii_phrase(lower_haystack: &str, phrases: &[&str]) -> bool {
+    phrases
+        .iter()
+        .any(|phrase| contains_unnegated_ascii_phrase(lower_haystack, phrase))
+}
+
+/// Splits diagnostic text into individual punctuation-delimited clauses so
+/// phrase checks never combine unrelated sentences while keeping intra-token
+/// colons and apostrophes (such as `"user:profile"` and `"doesn't"`) intact.
+pub(crate) fn split_diagnostic_clauses(text: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        let is_intra_token = matches!(ch, ':' | '\'')
+            && idx > 0
+            && bytes[idx - 1].is_ascii_alphanumeric()
+            && bytes.get(idx + 1).is_some_and(u8::is_ascii_alphanumeric);
+        let is_sep = !is_intra_token
+            && matches!(
+                ch,
+                '.' | ';'
+                    | ','
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '\n'
+                    | '\r'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '"'
+                    | '\''
+            );
+        if is_sep {
+            if idx > start {
+                clauses.push(&text[start..idx]);
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start < text.len() {
+        clauses.push(&text[start..]);
+    }
+    clauses
+}
+
+const MISSING_KEY_PROVIDERS: &[&str] = &[
+    "provider",
+    "openrouter",
+    "claude",
+    "codex",
+    "maple",
+    "gemini",
+    "grok",
+    "copilot",
+    "antigravity",
+];
+
+/// Matches contiguous missing-key clauses (`"no [<provider>] [api] key stored"`)
+/// within a single sentence/clause so split sentences like
+/// `"No quota data. API key stored."` never trigger missing-key auth recovery.
+fn contains_missing_key_phrase(lower_haystack: &str) -> bool {
+    for clause in split_diagnostic_clauses(lower_haystack) {
+        let words: Vec<&str> = clause.split_ascii_whitespace().collect();
+        for idx in 0..words.len() {
+            if words[idx] != "no" {
+                continue;
+            }
+            let rest = &words[idx + 1..];
+            if rest.starts_with(&["key", "stored"])
+                || rest.starts_with(&["api", "key", "stored"])
+                || (rest.len() >= 3
+                    && MISSING_KEY_PROVIDERS.contains(&rest[0])
+                    && (rest[1..].starts_with(&["key", "stored"])
+                        || rest[1..].starts_with(&["api", "key", "stored"])))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const CREDENTIAL_LOCK_PHRASES: &[&str] = &[
+    "keychain locked",
+    "keychain is locked",
+    "unlock keychain",
+    "unlock the keychain",
+    "unlock your keychain",
+    "unlock macos keychain",
+    "keyring locked",
+    "keyring is locked",
+    "unlock keyring",
+    "unlock the keyring",
+    "unlock your keyring",
+    "credential store locked",
+    "credential store is locked",
+    "credentials locked",
+    "credentials are locked",
+    "unlock credential store",
+    "unlock the credential store",
+    "unlock your credential store",
+    "secret store locked",
+    "secret store is locked",
+    "secret service locked",
+    "secret service is locked",
+    "vault locked",
+    "vault is locked",
+    "unlock vault",
+    "unlock the vault",
+];
+
+/// Standalone transport/proxy protocol terms whose diagnostics (for example
+/// HTTP 407 proxy auth, SOCKS5, SSH, or TLS/mTLS client auth) must not be
+/// misread by unstructured text heuristics as provider credential expiry.
+const TRANSPORT_AUTH_CONTEXT_TERMS: &[&str] = &[
+    "407",
+    "proxy",
+    "socks",
+    "socks4",
+    "socks5",
+    "ssh",
+    "tls",
+    "mtls",
+    "ssl",
+    "x509",
+    "certificate",
+];
+
+const AUTH_LOSS_PHRASES: &[&str] = &[
+    "unauthorized",
+    "unauthenticated",
+    "http 401",
+    "status 401",
+    "not logged in",
+    "not signed in",
+    "signed out",
+    "please sign in",
+    "sign in to",
+    "sign in via",
+    "sign in again",
+    "sign in required",
+    "re-authenticate",
+    "reauthenticate",
+    "provider authentication failed",
+    "oauth authentication failed",
+    "api authentication failed",
+    "credential authentication failed",
+    "token authentication failed",
+    "provider auth failed",
+    "oauth auth failed",
+    "authentication expired",
+    "auth expired",
+    "auth token expired",
+    "invalid api key",
+    "invalid token",
+    "invalid credentials",
+    "invalid credential",
+    "missing api key",
+    "missing credentials",
+    "no api key configured",
+    "api key expired",
+    "api key revoked",
+    "api key invalid",
+    "token expired",
+    "token revoked",
+    "token invalid",
+    "session expired",
+    "oauth expired",
+    "oauth token expired",
+    "login expired",
+    "credentials expired",
+    "credential expired",
+    "expired token",
+    "expired api key",
+    "expired session",
+    "expired credentials",
+    "expired credential",
+    "expired oauth",
+    "expired login",
+];
+
+/// Splits diagnostic text into sentence-level segments (`.`, `;`, `!`, `?`,
+/// `\n`, `\r`) while preserving intra-token dots (e.g. `"1.3"`, `"127.0.0.1"`,
+/// `"proxy.internal"`) and colons (`:`) within the sentence so colon-qualified
+/// transport errors like `"SSH auth failed: invalid credentials"` stay bound to
+/// their transport context while independent sentences like
+/// `"TLS connection established. OAuth token expired."` are evaluated
+/// separately.
+fn split_diagnostic_sentences(text: &str) -> Vec<&str> {
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    for (idx, ch) in text.char_indices() {
+        let is_intra_dot = ch == '.'
+            && idx > 0
+            && bytes[idx - 1].is_ascii_alphanumeric()
+            && bytes.get(idx + 1).is_some_and(u8::is_ascii_alphanumeric);
+        let is_sep = !is_intra_dot && matches!(ch, '.' | ';' | '!' | '?' | '\n' | '\r');
+        if is_sep {
+            let seg = text[start..idx].trim();
+            if !seg.is_empty() {
+                sentences.push(seg);
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
+}
+
+/// Returns `true` when lowercase diagnostic text mentions an unrelated
+/// transport/proxy protocol context (such as HTTP 407, SOCKS, SSH, or TLS).
+fn has_transport_auth_context(lower: &str) -> bool {
+    contains_any_ascii_phrase(lower, TRANSPORT_AUTH_CONTEXT_TERMS)
+}
+
+/// Evaluates `predicate` against each sentence in lowercase diagnostic `lower`
+/// that does not mention an unrelated transport/proxy protocol context.
+pub(crate) fn any_non_transport_sentence(
+    lower: &str,
+    mut predicate: impl FnMut(&str) -> bool,
+) -> bool {
+    split_diagnostic_sentences(lower)
+        .into_iter()
+        .any(|sentence| !has_transport_auth_context(sentence) && predicate(sentence))
+}
+
+/// Conservative unstructured credential-loss classifier shared between
+/// `ProviderInfo::error_detail` and `paseo_usage` when structured
+/// `problem.kind` does not already determine the outcome.
+pub(crate) fn text_indicates_credential_loss(lower: &str) -> bool {
+    any_non_transport_sentence(lower, |sentence| {
+        contains_any_unnegated_ascii_phrase(sentence, AUTH_LOSS_PHRASES)
+            || contains_missing_key_phrase(sentence)
+    })
+}
+
+/// Validates a raw structured `problem.kind` identifier (non-empty, `<= 64`
+/// chars, no whitespace or control characters).
+pub(crate) fn is_valid_strict_identifier(raw: &str, max_chars: usize) -> bool {
+    !raw.is_empty()
+        && raw.chars().count() <= max_chars
+        && !raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StructuredProblem<'a> {
+    Omitted,
+    Valid {
+        kind: Option<&'a str>,
+        detail: Option<&'a str>,
+    },
+    Malformed,
+}
+
+/// Decodes an optional JSON `problem` object once, distinguishing omitted
+/// fields, well-formed structured kinds (known or unknown), and malformed
+/// shapes/discriminants (such as whitespace-padded `" rejected "` or
+/// non-string `kind`/`detail`).
+pub(crate) fn parse_structured_problem(container: &Map<String, Value>) -> StructuredProblem<'_> {
+    match container.get("problem") {
+        None | Some(Value::Null) => StructuredProblem::Omitted,
+        Some(Value::Object(problem)) => {
+            let kind = match problem.get("kind") {
+                None => None,
+                Some(Value::String(s)) if is_valid_strict_identifier(s, 64) => Some(s.as_str()),
+                Some(_) => return StructuredProblem::Malformed,
+            };
+            let detail = match problem.get("detail") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                }
+                Some(_) => return StructuredProblem::Malformed,
+            };
+            StructuredProblem::Valid { kind, detail }
+        }
+        Some(_) => StructuredProblem::Malformed,
+    }
+}
+
+const RATE_LIMIT_PHRASES: &[&str] = &[
+    "429",
+    "rate limit",
+    "rate-limit",
+    "rate limited",
+    "rate-limited",
+    "too many requests",
+    "quota exceeded",
+    "quota limit",
+];
+
+fn classify_provider_diagnostic_detail(extra: &Map<String, Value>) -> Option<&'static str> {
+    let structured_problem = parse_structured_problem(extra);
+
+    // 1. Resolve all recognized structured `problem.kind` values before
+    // evaluating any free-text diagnostics so conflicting text never
+    // overrides authoritative structured auth/lock kinds.
+    let problem_detail = match structured_problem {
+        StructuredProblem::Valid { kind, detail } => {
+            match kind {
+                Some("locked") => return Some(PROVIDER_DIAG_LOCKED),
+                Some("rejected" | "expired" | "unauthenticated" | "unauthorized") => {
+                    return Some(PROVIDER_DIAG_EXPIRED);
+                }
+                _ => {}
+            }
+            detail
+        }
+        StructuredProblem::Malformed => return Some(PROVIDER_DIAG_GENERIC),
+        StructuredProblem::Omitted => None,
+    };
+
+    // 2. Collect each present diagnostic text field independently so a
+    // transport term in one field never masks credential loss in another.
+    let mut fields: Vec<String> = Vec::new();
+    for key in [
+        "error",
+        "errorMessage",
+        "error_message",
+        "message",
+        "reason",
+    ] {
+        if let Some(text) = extra
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(text.to_ascii_lowercase());
+        }
+    }
+    if let Some(detail) = problem_detail {
+        fields.push(detail.to_ascii_lowercase());
+    }
+    if fields.is_empty() && !provider_has_failure_evidence(extra) {
+        return None;
+    }
+
+    if fields
+        .iter()
+        .any(|lower| contains_any_unnegated_ascii_phrase(lower, CREDENTIAL_LOCK_PHRASES))
+    {
+        return Some(PROVIDER_DIAG_LOCKED);
+    }
+    if fields
+        .iter()
+        .any(|lower| text_indicates_credential_loss(lower))
+    {
+        return Some(PROVIDER_DIAG_EXPIRED);
+    }
+    if fields
+        .iter()
+        .any(|lower| contains_any_ascii_phrase(lower, RATE_LIMIT_PHRASES))
+    {
+        return Some(PROVIDER_DIAG_RATE_LIMIT);
+    }
+    Some(PROVIDER_DIAG_GENERIC)
+}
+
 /// Provider availability entry returned by `paseo provider ls`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Deserializes strictly through [`crate::buzz::StrictJsonValue`] so duplicate
+/// object keys at the top level or inside nested `extra` objects are rejected
+/// before materializing `extra`, normalizes untrusted diagnostic fields
+/// (`error`, `errorMessage`, `error_message`, `message`, `reason`, `problem`)
+/// into safe fixed category strings so `Debug`/`Serialize` never echo raw
+/// credentials, preserves omitted (`None`) vs explicit `available`
+/// (`Some(bool)`), and rejects `null`/non-boolean `available`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProviderInfo {
     pub provider: String,
-    #[serde(default)]
-    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for ProviderInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = crate::buzz::StrictJsonValue::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom("invalid provider JSON"))?
+            .into_inner();
+        let Value::Object(mut map) = value else {
+            return Err(serde::de::Error::custom("expected provider JSON object"));
+        };
+        let provider = match map.remove("provider") {
+            Some(Value::String(s)) => s,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "missing or non-string provider field",
+                ))
+            }
+        };
+        let available = match map.remove("available") {
+            None => None,
+            Some(Value::Bool(flag)) => Some(flag),
+            Some(_) => return Err(serde::de::Error::custom("non-boolean available field")),
+        };
+        let mut info = Self {
+            provider,
+            available,
+            extra: map,
+        };
+        info.sanitize_diagnostics();
+        Ok(info)
+    }
 }
 
 impl ProviderInfo {
@@ -1311,33 +2071,45 @@ impl ProviderInfo {
 
     /// Raw Paseo status string (`available`, `unavailable`, `error`, etc.), if present.
     pub fn status(&self) -> Option<&str> {
-        self.extra
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        match parse_provider_status(&self.extra) {
+            ParsedProviderStatus::Value(status) => Some(status),
+            ParsedProviderStatus::Omitted | ParsedProviderStatus::Invalid(_) => None,
+        }
     }
 
     /// Whether the provider is enabled in Paseo.
     ///
     /// Live `paseo provider ls --json` emits `"enabled": "Enabled"` or `"Disabled"`,
-    /// while older fixtures may emit a JSON boolean or omit the field.
+    /// while older fixtures may emit a JSON boolean or omit the field. Explicit
+    /// `null`, unrecognized strings, and non-boolean values fail closed as disabled.
     pub fn is_enabled(&self) -> bool {
-        match self.extra.get("enabled") {
-            Some(Value::Bool(flag)) => *flag,
-            Some(Value::String(s)) => !s.trim().eq_ignore_ascii_case("disabled"),
-            _ => true,
-        }
+        matches!(
+            parse_provider_enabled(&self.extra),
+            ParsedProviderEnabled::Omitted | ParsedProviderEnabled::Bool(true)
+        )
     }
 
     /// Whether Paseo reports this provider as both enabled and available to run sessions.
+    ///
+    /// Shares validation rules with [`parse_paseo_providers_json`]: fails closed on
+    /// malformed provider IDs, explicit `null`/blank/non-string `status` or `enabled`,
+    /// explicit `available: false` contradicting `status: "available"`, and non-null
+    /// failure evidence (`error`, `errorMessage`, `error_message`, `problem`).
     pub fn is_available(&self) -> bool {
-        if !self.is_enabled() {
+        if !self.is_enabled()
+            || validate_provider_id(&self.provider).is_err()
+            || provider_has_failure_evidence(&self.extra)
+        {
             return false;
         }
-        match self.status() {
-            Some(status) => status.eq_ignore_ascii_case("available"),
-            None => self.available,
+        match (self.available, parse_provider_status(&self.extra)) {
+            (_, ParsedProviderStatus::Invalid(_)) => false,
+            (Some(false), _) => false,
+            (Some(true), ParsedProviderStatus::Omitted) => true,
+            (Some(true) | None, ParsedProviderStatus::Value(status)) => {
+                status.eq_ignore_ascii_case("available")
+            }
+            (None, ParsedProviderStatus::Omitted) => false,
         }
     }
 
@@ -1373,6 +2145,7 @@ impl ProviderInfo {
         } else if self
             .status()
             .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+            || provider_has_failure_evidence(&self.extra)
         {
             "error"
         } else {
@@ -1380,27 +2153,116 @@ impl ProviderInfo {
         }
     }
 
-    /// Optional error/diagnostic detail reported by Paseo for an erroring provider.
-    pub fn error_detail(&self) -> Option<&str> {
-        for key in [
-            "error",
-            "errorMessage",
-            "error_message",
-            "message",
-            "reason",
-        ] {
-            if let Some(text) = self
-                .extra
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(text);
+    /// Classifies and strips raw diagnostic fields (`error`, `errorMessage`,
+    /// `error_message`, `message`, `reason`, `problem`) once on decode so
+    /// `Debug` and `Serialize` never reproduce untrusted vendor text or echoed
+    /// credentials, while preserving failure-evidence vs diagnostic-only
+    /// semantics and stable safe categories across round trips.
+    fn sanitize_diagnostics(&mut self) {
+        let has_failure = provider_has_failure_evidence(&self.extra);
+        let detail = classify_provider_diagnostic_detail(&self.extra);
+        let available = self.is_available();
+        for key in PROVIDER_ALL_DIAGNOSTIC_KEYS {
+            self.extra.remove(*key);
+        }
+        if has_failure {
+            let safe = detail.unwrap_or(PROVIDER_DIAG_GENERIC);
+            self.extra
+                .insert("error".to_owned(), Value::String(safe.to_owned()));
+        } else if !available {
+            if let Some(safe) = detail {
+                self.extra
+                    .insert("reason".to_owned(), Value::String(safe.to_owned()));
             }
         }
-        None
     }
+
+    /// Optional sanitized diagnostic detail for a non-available provider.
+    ///
+    /// Classifies raw or already-normalized provider error fields (`error`,
+    /// `errorMessage`, `error_message`, `message`, `reason`, and `problem`)
+    /// internally and returns fixed trusted category text so untrusted CLI
+    /// diagnostics or echoed credentials never escape into API/UI responses.
+    /// Generic and rate-limit messages avoid auth/lock keywords so downstream
+    /// `infer_auth_from_paseo` never spuriously implies authentication loss.
+    pub fn error_detail(&self) -> Option<&'static str> {
+        if self.is_available() {
+            return None;
+        }
+        classify_provider_diagnostic_detail(&self.extra)
+    }
+
+    /// Validates one decoded provider entry against strict snapshot invariants.
+    fn validate_snapshot_entry(&self) -> AdapterResult<()> {
+        validate_provider_id(&self.provider).map_err(AdapterError::malformed)?;
+        let status = match parse_provider_status(&self.extra) {
+            ParsedProviderStatus::Omitted => None,
+            ParsedProviderStatus::Value(s) => Some(s),
+            ParsedProviderStatus::Invalid(msg) => return Err(AdapterError::malformed(msg)),
+        };
+        if matches!(
+            parse_provider_enabled(&self.extra),
+            ParsedProviderEnabled::Invalid
+        ) {
+            return Err(AdapterError::malformed(
+                "invalid paseo providers output: malformed enabled field",
+            ));
+        }
+        if let (Some(avail_flag), Some(status_str)) = (self.available, status) {
+            let status_available = status_str.eq_ignore_ascii_case("available");
+            if avail_flag != status_available {
+                return Err(AdapterError::malformed(
+                    "contradictory paseo provider availability: available disagrees with status",
+                ));
+            }
+        }
+        let positive_availability = self.available == Some(true)
+            || status.is_some_and(|s| s.eq_ignore_ascii_case("available"));
+        if positive_availability && provider_has_failure_evidence(&self.extra) {
+            return Err(AdapterError::malformed(
+                "contradictory paseo provider availability: positive availability with failure evidence",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Strictly validates and decodes `paseo provider ls --json` output after
+/// duplicate-key rejection in [`PaseoCliClient::invoke_strict_sanitized`].
+///
+/// Shares per-row validation with [`ProviderInfo`] and rejects non-array
+/// payloads, non-object rows, case-insensitive duplicate provider IDs,
+/// malformed/null `status`/`enabled`/`available` fields, bidirectional
+/// `available` vs `status` contradictions, and positive availability alongside
+/// non-null failure evidence (`error`/`errorMessage`/`error_message`/`problem`).
+/// Retains `"status": "available"` alongside `"enabled": "Disabled"`/`false`,
+/// which live Paseo emits for installed but administratively disabled providers.
+pub(crate) fn parse_paseo_providers_json(raw: Value) -> AdapterResult<Vec<ProviderInfo>> {
+    let Value::Array(items) = raw else {
+        return Err(AdapterError::malformed(
+            "invalid paseo providers output: expected JSON array",
+        ));
+    };
+    let mut seen_provider_ids: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.is_object() {
+            return Err(AdapterError::malformed(
+                "invalid paseo providers output: expected JSON object entry",
+            ));
+        }
+        let info: ProviderInfo = serde_json::from_value(item).map_err(|_| {
+            AdapterError::malformed("invalid paseo providers output: malformed provider entry")
+        })?;
+        info.validate_snapshot_entry()?;
+        if !seen_provider_ids.insert(info.provider.to_lowercase()) {
+            return Err(AdapterError::malformed(
+                "invalid paseo providers output: duplicate provider ID",
+            ));
+        }
+        out.push(info);
+    }
+    Ok(out)
 }
 
 /// Model offered by a Paseo provider (`paseo provider models`).
@@ -3343,6 +4205,39 @@ impl PaseoCliClient {
             .map_err(|err| AdapterError::malformed(format!("invalid JSON from paseo: {err}")))
     }
 
+    /// Invoke `paseo --json` with recursive duplicate-key rejection and return
+    /// fixed sanitized errors for both subprocess failures and malformed JSON so
+    /// raw stderr, stdout, or offending duplicate keys never escape into
+    /// controller run summaries.
+    async fn invoke_strict_sanitized(
+        &self,
+        args: Vec<String>,
+        timeout: Duration,
+        command_error_message: &'static str,
+        malformed_message: &'static str,
+    ) -> AdapterResult<Value> {
+        let out = self
+            .invoke_raw(args, timeout)
+            .await
+            .map_err(|err| match err {
+                AdapterError::CommandFailed { code, .. } => AdapterError::CommandFailed {
+                    program: "paseo".to_owned(),
+                    code,
+                    stderr_tail: "command failed (details omitted)".to_owned(),
+                },
+                AdapterError::Timeout { timeout, .. } => AdapterError::Timeout {
+                    operation: "paseo".to_owned(),
+                    timeout,
+                },
+                AdapterError::Cancelled { .. } => AdapterError::Cancelled {
+                    operation: "paseo".to_owned(),
+                },
+                _ => AdapterError::unavailable(command_error_message),
+            })?;
+        crate::buzz::parse_strict_json_slice(&out.stdout)
+            .map_err(|_| AdapterError::malformed(malformed_message))
+    }
+
     async fn invoke_raw(
         &self,
         mut args: Vec<String>,
@@ -3528,18 +4423,26 @@ impl Paseo for PaseoCliClient {
 
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
         let raw = self
-            .invoke(vec!["provider".into(), "ls".into()], self.config.timeout)
+            .invoke_strict_sanitized(
+                vec!["provider".into(), "ls".into()],
+                self.config.timeout,
+                "paseo providers lookup failed",
+                "invalid paseo providers output: malformed JSON",
+            )
             .await?;
-        serde_json::from_value(raw).map_err(|err| {
-            AdapterError::malformed(format!("invalid paseo providers output: {err}"))
-        })
+        parse_paseo_providers_json(raw)
     }
 
     async fn usage_reports(&self) -> AdapterResult<Vec<crate::paseo_usage::PaseoUsageObservation>> {
         let raw = self
-            .invoke(vec!["usage".into(), "ls".into()], self.config.timeout)
+            .invoke_strict_sanitized(
+                vec!["usage".into(), "ls".into()],
+                self.config.timeout,
+                "paseo usage lookup failed",
+                "invalid paseo usage output: malformed JSON",
+            )
             .await?;
-        Ok(crate::paseo_usage::parse_paseo_usage_json(raw))
+        crate::paseo_usage::parse_paseo_usage_json(raw)
     }
 
     async fn provider_models(&self, provider: &str) -> AdapterResult<Vec<ProviderModel>> {
@@ -6577,5 +7480,1554 @@ mod remote_paseo_tests {
             json!({"type": "assistant_message", "text": "{not valid json"}),
         ];
         assert!(recover_tie_breaker_verdict(&malformed_json_items, prompt, &dispute_ids).is_err());
+    }
+
+    struct StaticStdoutRunner(&'static str);
+
+    #[async_trait]
+    impl crate::command::CommandRunner for StaticStdoutRunner {
+        async fn run(
+            &self,
+            _spec: crate::command::CommandSpec,
+        ) -> AdapterResult<crate::command::CommandOutput> {
+            Ok(crate::command::CommandOutput {
+                status_code: Some(0),
+                stdout: self.0.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+
+        async fn run_tail(
+            &self,
+            spec: crate::command::CommandSpec,
+            _tail_bytes: usize,
+        ) -> AdapterResult<crate::command::CommandOutput> {
+            self.run(spec).await
+        }
+    }
+
+    fn client_with_stdout(raw_stdout: &'static str) -> PaseoCliClient {
+        PaseoCliClient::new(
+            Arc::new(StaticStdoutRunner(raw_stdout)),
+            PaseoConfig::new("/tmp/paseo"),
+        )
+    }
+
+    #[tokio::test]
+    async fn provider_and_usage_lookups_reject_ambiguous_snapshots_via_shared_fixtures() {
+        #[derive(Clone, Copy)]
+        enum LookupPath {
+            Providers,
+            UsageReports,
+        }
+
+        struct RejectFixture {
+            path: LookupPath,
+            label: &'static str,
+            raw_stdout: &'static str,
+            forbidden_in_error: Option<&'static str>,
+        }
+
+        const OPAQUE_SECRET_KEY: &str = "sk-opaque-dup-key-9f3a7c";
+
+        let fixtures = [
+            // --- Provider lookup rejections ---
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers non-array root",
+                raw_stdout: r#"{"providers":[]}"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers non-object row",
+                raw_stdout: r#"["gemini"]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers missing provider ID",
+                raw_stdout: r#"[{"available":true}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers empty provider ID",
+                raw_stdout: r#"[{"provider":"","available":true}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers blank provider ID",
+                raw_stdout: r#"[{"provider":"   ","available":true}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers whitespace-padded provider ID",
+                raw_stdout: r#"[{"provider":" gemini ","available":true}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers control-char provider ID",
+                raw_stdout: r#"[{"provider":"gemini\n","available":true}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers duplicate ID exact (available then unavailable)",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":"Enabled"},{"provider":"gemini","status":"unavailable","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers duplicate ID exact (unavailable then available)",
+                raw_stdout: r#"[{"provider":"gemini","status":"unavailable","enabled":"Enabled"},{"provider":"gemini","status":"available","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers duplicate ID case-variant",
+                raw_stdout: r#"[{"provider":"gemini","available":true},{"provider":"Gemini","available":true}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers duplicate available JSON key",
+                raw_stdout: r#"[{"provider":"gemini","available":false,"available":true}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers duplicate status JSON key",
+                raw_stdout: r#"[{"provider":"gemini","status":"unavailable","status":"available","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers duplicate enabled JSON key",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":"Disabled","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers opaque duplicate key text never leaks in error",
+                raw_stdout: r#"[{"provider":"gemini","sk-opaque-dup-key-9f3a7c":"a","sk-opaque-dup-key-9f3a7c":"b"}]"#,
+                forbidden_in_error: Some(OPAQUE_SECRET_KEY),
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers opaque invalid available string never leaks in error",
+                raw_stdout: r#"[{"provider":"gemini","available":"sk-opaque-dup-key-9f3a7c"}]"#,
+                forbidden_in_error: Some(OPAQUE_SECRET_KEY),
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers contradictory available=false with status=available",
+                raw_stdout: r#"[{"provider":"gemini","available":false,"status":"available","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers contradictory available=true with status=unavailable",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"status":"unavailable","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers contradictory available=true with status=error",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"status":"error","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers contradictory status=available with non-null error",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":"Enabled","error":"authorization failed"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers contradictory available=true with non-null errorMessage",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"errorMessage":"token expired"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers contradictory status=available with non-null problem",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":"Enabled","problem":{"kind":"rejected"}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers explicit null status",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"status":null}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers explicit null enabled",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"enabled":null}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers explicit null status and enabled",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"status":null,"enabled":null}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers non-string status",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"status":false}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers blank status",
+                raw_stdout: r#"[{"provider":"gemini","available":true,"status":"   "}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers padded status",
+                raw_stdout: r#"[{"provider":"gemini","status":" available ","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers newline status",
+                raw_stdout: r#"[{"provider":"gemini","status":"available\n","enabled":"Enabled"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers padded enabled",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":" Enabled "}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers newline enabled",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":"Enabled\n"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers string available",
+                raw_stdout: r#"[{"provider":"gemini","available":"true","status":"available"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers numeric available",
+                raw_stdout: r#"[{"provider":"gemini","available":1,"status":"available"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers null available",
+                raw_stdout: r#"[{"provider":"gemini","available":null,"status":"available"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers malformed enabled string",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":"false"}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::Providers,
+                label: "providers non-bool/non-string enabled",
+                raw_stdout: r#"[{"provider":"gemini","status":"available","enabled":1}]"#,
+                forbidden_in_error: None,
+            },
+            // --- Usage lookup rejections ---
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage non-array/non-object root",
+                raw_stdout: r#""unexpected""#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage empty wrapper object",
+                raw_stdout: r#"{}"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage non-array reports field",
+                raw_stdout: r#"{"reports":"bad"}"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage ambiguous wrapper with both reports and usage",
+                raw_stdout: r#"{"reports":[],"usage":[]}"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate observedAt collapsing old timestamp to null",
+                raw_stdout: r#"[{"id":"openrouter-key:dup-obs","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available","observedAt":"2026-12-30T11:55:00Z","observedAt":null}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate fetchedAt JSON key",
+                raw_stdout: r#"[{"id":"openrouter-key:dup-fetch","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T11:55:00Z","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available"}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate successfulAt JSON key",
+                raw_stdout: r#"[{"id":"openrouter-key:dup-succ","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","successfulAt":"2026-12-30T11:55:00Z","successfulAt":"2026-12-30T12:00:05Z","report":{"status":"available"}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate refreshDeferred retryAt JSON key",
+                raw_stdout: r#"[{"id":"openrouter-key:dup-retry","sourceId":"openrouter-key","fetchedAt":"2026-12-30T12:00:05Z","refreshDeferred":{"retryAt":"2026-12-30T12:10:00Z","retryAt":"2026-12-30T12:15:00Z"},"report":{"status":"available"}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage opaque duplicate key text never leaks in error",
+                raw_stdout: r#"[{"id":"openrouter-key:dup-secret","sourceId":"openrouter-key","sk-opaque-dup-key-9f3a7c":"a","sk-opaque-dup-key-9f3a7c":"b","report":{"status":"available"}}]"#,
+                forbidden_in_error: Some(OPAQUE_SECRET_KEY),
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate report ID exact",
+                raw_stdout: r#"[{"id":"openrouter-key:paseo","sourceId":"openrouter-key","fetchedAt":"2026-12-30T11:00:00Z","report":{"status":"available"}},{"id":"openrouter-key:paseo","sourceId":"openrouter-key","fetchedAt":"2026-12-30T12:00:00Z","report":{"status":"unavailable","problem":{"kind":"rejected"}}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate report ID case-variant",
+                raw_stdout: r#"[{"id":"openrouter-key:paseo","sourceId":"openrouter-key","report":{"status":"available"}},{"id":"OPENROUTER-KEY:PASEO","sourceId":"openrouter-key","report":{"status":"available"}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate report ID whitespace-trimmed",
+                raw_stdout: r#"[{"id":" openrouter-key:paseo ","sourceId":"openrouter-key","report":{"status":"available"}},{"id":"openrouter-key:paseo","sourceId":"openrouter-key","report":{"status":"available"}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate report ID control-char variant",
+                raw_stdout: r#"[{"id":"openrouter-key:paseo","sourceId":"openrouter-key","report":{"status":"available"}},{"id":"openrouter-key:paseo\u0000","sourceId":"openrouter-key","report":{"status":"available"}}]"#,
+                forbidden_in_error: None,
+            },
+            RejectFixture {
+                path: LookupPath::UsageReports,
+                label: "usage duplicate report ID with partial second row",
+                raw_stdout: r#"[{"id":"openrouter-key:paseo","sourceId":"openrouter-key","report":{"status":"available"}},{"id":"openrouter-key:paseo"}]"#,
+                forbidden_in_error: None,
+            },
+        ];
+
+        for fixture in fixtures {
+            let client = client_with_stdout(fixture.raw_stdout);
+            let err = match fixture.path {
+                LookupPath::Providers => client
+                    .providers()
+                    .await
+                    .expect_err(&format!("expected Malformed for {}", fixture.label)),
+                LookupPath::UsageReports => client
+                    .usage_reports()
+                    .await
+                    .expect_err(&format!("expected Malformed for {}", fixture.label)),
+            };
+            assert!(
+                matches!(err, AdapterError::Malformed { .. }),
+                "expected AdapterError::Malformed for {}, got {err:?}",
+                fixture.label
+            );
+            if let Some(secret) = fixture.forbidden_in_error {
+                assert!(
+                    !err.to_string().contains(secret) && !format!("{err:?}").contains(secret),
+                    "sanitized Malformed error must not echo sensitive token for {}: {err:?}",
+                    fixture.label
+                );
+            }
+        }
+
+        // Positive controls across both lookup paths (including null error/problem and error status).
+        let valid_providers = r#"[{"provider":"gemini","label":"Gemini","status":"available","enabled":"Enabled","error":null,"problem":null},{"provider":"openrouter","available":true},{"provider":"kitchen-openrouter","available":true,"status":"available","enabled":"Enabled"},{"provider":"claude","available":false,"status":"unavailable","enabled":"Enabled"},{"provider":"omp","status":"available","enabled":"Disabled"},{"provider":"muse","status":"error","enabled":"Enabled","error":"auth expired"}]"#;
+        let list = client_with_stdout(valid_providers)
+            .providers()
+            .await
+            .expect("valid providers snapshot should decode");
+        assert_eq!(list.len(), 6);
+        assert!(list[0].is_available());
+        assert_eq!(list[0].available, None);
+        assert!(list[1].is_available());
+        assert_eq!(list[1].available, Some(true));
+        assert!(list[2].is_available());
+        assert!(!list[3].is_available());
+        assert_eq!(list[3].available, Some(false));
+        assert!(!list[4].is_available());
+        assert_eq!(list[4].effective_status(), "disabled");
+        assert!(!list[5].is_available());
+        assert_eq!(list[5].effective_status(), "error");
+
+        for valid_usage in [
+            r#"[{"id":"openrouter-key:clean","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available","observedAt":"2026-12-30T12:00:05Z"}}]"#,
+            r#"{"reports":[{"id":"openrouter-key:wrapped","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available"}}]}"#,
+            r#"{"usage":[{"id":"openrouter-key:usage-key","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available"}}]}"#,
+        ] {
+            let reports = client_with_stdout(valid_usage)
+                .usage_reports()
+                .await
+                .expect("valid usage snapshot should decode");
+            assert_eq!(reports.len(), 1);
+            assert!(!reports[0].reading_timestamp_invalid);
+            assert!(matches!(
+                reports[0].state,
+                order_up_core::provider_onboarding::UsageState::Fresh(_)
+            ));
+        }
+
+        // Direct ProviderInfo deserialization shares fail-closed rules with strict CLI lookup.
+        for (label, raw_entry, expected_enabled, expected_status) in [
+            (
+                "explicit available=false contradicts status=available",
+                json!({"provider": "gemini", "available": false, "status": "available", "enabled": "Enabled"}),
+                true,
+                "unavailable",
+            ),
+            (
+                "status=available with non-null error",
+                json!({"provider": "gemini", "status": "available", "enabled": "Enabled", "error": "authorization failed"}),
+                true,
+                "error",
+            ),
+            (
+                "available=true with non-null problem",
+                json!({"provider": "gemini", "available": true, "problem": {"kind": "rejected"}}),
+                true,
+                "error",
+            ),
+            (
+                "explicit null status",
+                json!({"provider": "gemini", "available": true, "status": null}),
+                true,
+                "unavailable",
+            ),
+            (
+                "explicit null enabled",
+                json!({"provider": "gemini", "available": true, "enabled": null}),
+                false,
+                "disabled",
+            ),
+            (
+                "explicit null status and enabled",
+                json!({"provider": "gemini", "available": true, "status": null, "enabled": null}),
+                false,
+                "disabled",
+            ),
+            (
+                "blank status",
+                json!({"provider": "gemini", "available": true, "status": "   "}),
+                true,
+                "unavailable",
+            ),
+            (
+                "padded status",
+                json!({"provider": "gemini", "status": " available ", "enabled": "Enabled"}),
+                true,
+                "unavailable",
+            ),
+            (
+                "newline status",
+                json!({"provider": "gemini", "status": "available\n", "enabled": "Enabled"}),
+                true,
+                "unavailable",
+            ),
+            (
+                "padded enabled",
+                json!({"provider": "gemini", "status": "available", "enabled": " Enabled "}),
+                false,
+                "disabled",
+            ),
+            (
+                "non-string status",
+                json!({"provider": "gemini", "available": true, "status": 123}),
+                true,
+                "unavailable",
+            ),
+            (
+                "malformed enabled string",
+                json!({"provider": "gemini", "available": true, "enabled": "false"}),
+                false,
+                "disabled",
+            ),
+            (
+                "non-bool enabled",
+                json!({"provider": "gemini", "available": true, "enabled": 1}),
+                false,
+                "disabled",
+            ),
+            (
+                "blank provider ID",
+                json!({"provider": "   ", "available": true}),
+                true,
+                "unavailable",
+            ),
+        ] {
+            let info: ProviderInfo = serde_json::from_value(raw_entry)
+                .unwrap_or_else(|err| panic!("deserialize {label}: {err}"));
+            assert_eq!(
+                info.is_enabled(),
+                expected_enabled,
+                "is_enabled for {label}"
+            );
+            assert!(
+                !info.is_available(),
+                "expected fail-closed is_available for {label}"
+            );
+            assert_eq!(
+                info.effective_status(),
+                expected_status,
+                "effective_status for {label}"
+            );
+        }
+
+        // Direct deserialization rejects explicit null or non-bool `available` outright.
+        for bad_avail in [
+            json!({"provider": "gemini", "available": null, "status": "available"}),
+            json!({"provider": "gemini", "available": "true", "status": "available"}),
+            json!({"provider": "gemini", "available": 1, "status": "available"}),
+        ] {
+            assert!(
+                serde_json::from_value::<ProviderInfo>(bad_avail).is_err(),
+                "expected deserialization error for non-boolean available"
+            );
+        }
+
+        // Direct deserialization rejects duplicate keys (top-level and nested in extra)
+        // without echoing sensitive duplicate key names in errors.
+        for (label, raw_json, forbidden) in [
+            (
+                "duplicate error collapsing failure to null",
+                r#"{"provider":"gemini","available":true,"error":"failed","error":null}"#,
+                None,
+            ),
+            (
+                "duplicate available collapsing false to true",
+                r#"{"provider":"gemini","available":false,"available":true}"#,
+                None,
+            ),
+            (
+                "duplicate status collapsing error to available",
+                r#"{"provider":"gemini","status":"error","status":"available","enabled":"Enabled"}"#,
+                None,
+            ),
+            (
+                "duplicate enabled collapsing Disabled to Enabled",
+                r#"{"provider":"gemini","status":"available","enabled":"Disabled","enabled":"Enabled"}"#,
+                None,
+            ),
+            (
+                "duplicate nested key in extra object",
+                r#"{"provider":"gemini","available":true,"meta":{"k":"v1","k":"v2"}}"#,
+                None,
+            ),
+            (
+                "duplicate nested key in problem object",
+                r#"{"provider":"gemini","status":"error","problem":{"kind":"rejected","kind":"ok"}}"#,
+                None,
+            ),
+            (
+                "opaque duplicate key text never leaks in direct error",
+                r#"{"provider":"gemini","available":true,"sk-opaque-dup-key-9f3a7c":"a","sk-opaque-dup-key-9f3a7c":"b"}"#,
+                Some(OPAQUE_SECRET_KEY),
+            ),
+        ] {
+            let err = serde_json::from_str::<ProviderInfo>(raw_json)
+                .expect_err(&format!("expected direct duplicate-key error for {label}"));
+            if let Some(secret) = forbidden {
+                assert!(
+                    !err.to_string().contains(secret) && !format!("{err:?}").contains(secret),
+                    "direct ProviderInfo error must not leak sensitive key for {label}: {err:?}"
+                );
+            }
+        }
+
+        // Direct deserialization preserves valid status-only, omitted-field legacy,
+        // and contradictory rows through JSON serialization round-trips.
+        let status_only: ProviderInfo = serde_json::from_str(
+            r#"{"provider":"codex","status":"available","enabled":"Enabled"}"#,
+        )
+        .expect("status-only live row");
+        assert_eq!(status_only.available, None);
+        assert!(status_only.is_enabled());
+        assert!(status_only.is_available());
+        let status_only_rt: ProviderInfo =
+            serde_json::from_str(&serde_json::to_string(&status_only).expect("serialize"))
+                .expect("round-trip status-only");
+        assert_eq!(status_only_rt, status_only);
+        assert_eq!(status_only_rt.available, None);
+
+        let legacy_omitted: ProviderInfo =
+            serde_json::from_str(r#"{"provider":"legacy-mock","available":true}"#)
+                .expect("legacy row with omitted status/enabled");
+        assert_eq!(legacy_omitted.available, Some(true));
+        assert!(legacy_omitted.is_enabled());
+        assert!(legacy_omitted.is_available());
+        let legacy_rt: ProviderInfo =
+            serde_json::from_str(&serde_json::to_string(&legacy_omitted).expect("serialize"))
+                .expect("round-trip legacy");
+        assert_eq!(legacy_rt, legacy_omitted);
+
+        let explicit_false_conflict: ProviderInfo = serde_json::from_str(
+            r#"{"provider":"gemini","available":false,"status":"available","enabled":"Enabled"}"#,
+        )
+        .expect("explicit false row");
+        assert_eq!(explicit_false_conflict.available, Some(false));
+        assert!(!explicit_false_conflict.is_available());
+        let conflict_rt: ProviderInfo = serde_json::from_str(
+            &serde_json::to_string(&explicit_false_conflict).expect("serialize"),
+        )
+        .expect("round-trip explicit false conflict");
+        assert_eq!(conflict_rt, explicit_false_conflict);
+        assert!(!conflict_rt.is_available());
+    }
+
+    #[tokio::test]
+    async fn provider_and_usage_diagnostics_and_command_failures_sanitize_opaque_secrets() {
+        const SENTINEL: &str = "opaque-secret-sentinel-7f4e";
+
+        // 1. ProviderInfo::error_detail() returns fixed trusted category text,
+        // preserves Locked / Expired vs generic / rate-limit classification,
+        // strips raw diagnostic fields at decode time so Debug/Serialize never
+        // echo opaque secrets, and round-trips cleanly.
+        let assert_sanitized_roundtrip = |info: &ProviderInfo, label: &str| {
+            let dbg = format!("{info:?}");
+            let serialized = serde_json::to_string(info)
+                .unwrap_or_else(|err| panic!("serialize {label}: {err}"));
+            assert!(
+                !dbg.contains(SENTINEL),
+                "Debug leaked sentinel for {label}: {dbg}"
+            );
+            assert!(
+                !serialized.contains(SENTINEL),
+                "Serialize leaked sentinel for {label}: {serialized}"
+            );
+            let roundtrip: ProviderInfo = serde_json::from_str(&serialized)
+                .unwrap_or_else(|err| panic!("round-trip {label}: {err}"));
+            assert_eq!(roundtrip, *info, "round-trip equality for {label}");
+            assert_eq!(
+                roundtrip.is_available(),
+                info.is_available(),
+                "round-trip is_available for {label}"
+            );
+            assert_eq!(
+                roundtrip.effective_status(),
+                info.effective_status(),
+                "round-trip effective_status for {label}"
+            );
+            assert_eq!(
+                roundtrip.error_detail(),
+                info.error_detail(),
+                "round-trip error_detail for {label}"
+            );
+        };
+
+        let auth_or_lock_keywords = [
+            "locked",
+            "unlock",
+            "unauthorized",
+            "expired",
+            "not logged in",
+            "sign in",
+            "auth",
+        ];
+
+        let generic_negatives = [
+            (
+                "unenrolled connection refused",
+                json!({
+                    "provider": "unenrolled-demo",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("connection refused for key {SENTINEL}")
+                }),
+            ),
+            (
+                "non-string nested error object strips sentinel",
+                json!({
+                    "provider": "demo-nested-err-obj",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": { "secret": SENTINEL, "code": 500 }
+                }),
+            ),
+            (
+                "request blocked by proxy",
+                json!({
+                    "provider": "demo-proxy-block",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "unavailable", "detail": format!("request blocked by proxy ({SENTINEL})") }
+                }),
+            ),
+            (
+                "certificate signed by unknown authority",
+                json!({
+                    "provider": "demo-cert-auth",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "unavailable", "detail": format!("certificate signed by unknown authority ({SENTINEL})") }
+                }),
+            ),
+            (
+                "TLS certificate expired",
+                json!({
+                    "provider": "demo-cert-expired",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("x509: TLS certificate expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "expired certificate phrasing",
+                json!({
+                    "provider": "demo-expired-cert",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("handshake failed: expired certificate ({SENTINEL})")
+                }),
+            ),
+            (
+                "sqlite database locked",
+                json!({
+                    "provider": "demo-db-lock",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("sqlite database is locked ({SENTINEL})")
+                }),
+            ),
+            (
+                "credential store available with unrelated database locked",
+                json!({
+                    "provider": "demo-store-db-lock",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("Credential store available. Database locked. ({SENTINEL})")
+                }),
+            ),
+            (
+                "proxy 407 authentication required",
+                json!({
+                    "provider": "demo-proxy-407",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("HTTP 407 Proxy Authentication Required ({SENTINEL})")
+                }),
+            ),
+            (
+                "proxy 407 authentication failed",
+                json!({
+                    "provider": "demo-proxy-407-failed",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("HTTP 407 Proxy Authentication Failed ({SENTINEL})")
+                }),
+            ),
+            (
+                "socks5 authentication failed",
+                json!({
+                    "provider": "demo-socks5-auth-failed",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("SOCKS5 authentication failed ({SENTINEL})")
+                }),
+            ),
+            (
+                "ssh auth failed invalid credentials",
+                json!({
+                    "provider": "demo-ssh-auth-creds",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("SSH auth failed: invalid credentials ({SENTINEL})")
+                }),
+            ),
+            (
+                "tls client authentication failed invalid credentials",
+                json!({
+                    "provider": "demo-tls-client-auth",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS client authentication failed: invalid credentials ({SENTINEL})")
+                }),
+            ),
+            (
+                "tls 1.3 intra-dot client auth failed invalid credentials",
+                json!({
+                    "provider": "demo-tls-13-client-auth",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS 1.3 client authentication failed: invalid credentials ({SENTINEL})")
+                }),
+            ),
+            (
+                "tls proxy.internal intra-dot auth failed invalid credentials",
+                json!({
+                    "provider": "demo-tls-proxy-host",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS proxy.internal authentication failed: invalid credentials ({SENTINEL})")
+                }),
+            ),
+            (
+                "mtls client auth expired",
+                json!({
+                    "provider": "demo-mtls-expired",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("mTLS client auth expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated expired credentials preserves connected",
+                json!({
+                    "provider": "demo-negated-expired",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("No expired credentials detected. Connection reset. ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated no need to unlock the keychain preserves connected",
+                json!({
+                    "provider": "demo-no-need-unlock",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("No need to unlock the keychain. Connection reset. ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated do not need to unlock the keychain preserves connected",
+                json!({
+                    "provider": "demo-do-not-need-unlock",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("You do not need to unlock the keychain ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated no need to sign in again preserves connected",
+                json!({
+                    "provider": "demo-no-need-sign-in",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("No need to sign in again. Connection reset. ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated invalid api key preserves connected",
+                json!({
+                    "provider": "demo-negated-invalid-key",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No invalid api key found; upstream timeout ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated signed out preserves connected",
+                json!({
+                    "provider": "demo-negated-signed-out",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("Not signed out; connection reset ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated keychain locked preserves connected",
+                json!({
+                    "provider": "demo-negated-keychain-locked",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No keychain locked error; socket closed ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated sign in required preserves connected",
+                json!({
+                    "provider": "demo-negated-sign-in-required",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No sign in required for local endpoint ({SENTINEL})")
+                }),
+            ),
+            (
+                "malformed padded problem kind fails safe to generic",
+                json!({
+                    "provider": "demo-padded-kind",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": " expired ", "detail": format!("OAuth token expired ({SENTINEL})") }
+                }),
+            ),
+            (
+                "explicit null problem kind fails safe to generic",
+                json!({
+                    "provider": "demo-null-kind",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": null, "detail": format!("keyring locked ({SENTINEL})") }
+                }),
+            ),
+            (
+                "no api key required",
+                json!({
+                    "provider": "demo-local-no-key",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("local endpoint offline (no api key required) {SENTINEL}")
+                }),
+            ),
+            (
+                "port containing 429 digits",
+                json!({
+                    "provider": "demo-port-14290",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("connect 127.0.0.1:14290 failed ({SENTINEL})")
+                }),
+            ),
+        ];
+        for (label, raw) in generic_negatives {
+            let info: ProviderInfo = serde_json::from_value(raw).expect(label);
+            assert_sanitized_roundtrip(&info, label);
+            assert_eq!(info.effective_status(), "error", "status for {label}");
+            let detail = info.error_detail().expect(label);
+            assert_eq!(
+                detail,
+                "Provider reported an error in Paseo; inspect local status or configuration.",
+                "generic error expected for {label}, got: {detail}"
+            );
+            assert!(!detail.contains(SENTINEL), "secret leaked for {label}");
+            let detail_lower = detail.to_ascii_lowercase();
+            for kw in auth_or_lock_keywords {
+                assert!(
+                    !detail_lower.contains(kw),
+                    "generic error_detail for {label} must not contain auth/lock keyword `{kw}`: {detail}"
+                );
+            }
+        }
+
+        let rate_limited: ProviderInfo = serde_json::from_value(json!({
+            "provider": "demo-rl",
+            "status": "error",
+            "enabled": "Enabled",
+            "error": format!("HTTP 429 rate limit exceeded ({SENTINEL})")
+        }))
+        .expect("deserialize rate-limited provider");
+        assert_sanitized_roundtrip(&rate_limited, "rate limited");
+        let rl_detail = rate_limited.error_detail().expect("rate-limit detail");
+        assert!(!rl_detail.contains(SENTINEL));
+        let rl_lower = rl_detail.to_ascii_lowercase();
+        for kw in auth_or_lock_keywords {
+            assert!(
+                !rl_lower.contains(kw),
+                "rate-limit error_detail must not contain auth/lock keyword `{kw}`: {rl_detail}"
+            );
+        }
+
+        for (label, raw) in [
+            (
+                "credential store locked",
+                json!({
+                    "provider": "demo-locked",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("credential store locked for {SENTINEL}")
+                }),
+            ),
+            (
+                "keychain unlock required",
+                json!({
+                    "provider": "demo-keychain",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "unavailable", "detail": format!("Please unlock macOS keychain ({SENTINEL})") }
+                }),
+            ),
+            (
+                "problem kind locked",
+                json!({
+                    "provider": "demo-kind-locked",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "locked", "detail": format!("vault unavailable {SENTINEL}") }
+                }),
+            ),
+        ] {
+            let locked: ProviderInfo = serde_json::from_value(raw).expect(label);
+            assert_sanitized_roundtrip(&locked, label);
+            let locked_detail = locked.error_detail().expect(label);
+            assert!(
+                !locked_detail.contains(SENTINEL),
+                "secret leaked for {label}"
+            );
+            assert!(
+                locked_detail.to_ascii_lowercase().contains("locked"),
+                "expected locked classification for {label}: {locked_detail}"
+            );
+        }
+
+        for (label, raw) in [
+            (
+                "unauthorized string error",
+                json!({
+                    "provider": "demo-auth",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("401 unauthorized token {SENTINEL}")
+                }),
+            ),
+            (
+                "oauth token expired",
+                json!({
+                    "provider": "demo-token-exp",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("OAuth token expired for {SENTINEL}")
+                }),
+            ),
+            (
+                "positive clause after negated clause still classifies expired",
+                json!({
+                    "provider": "demo-clause-boundary-exp",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No quota data; OAuth token expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "conjunction stop after negated clause still classifies expired",
+                json!({
+                    "provider": "demo-conj-stop-exp",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No quota but token expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "conjunction stop and within four-word window classifies expired",
+                json!({
+                    "provider": "demo-conj-stop-and",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No quota and token expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "conjunction stop or within four-word window classifies expired",
+                json!({
+                    "provider": "demo-conj-stop-or",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No quota or token expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "conjunction stop however within four-word window classifies expired",
+                json!({
+                    "provider": "demo-conj-stop-however",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No quota however token expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "conjunction stop yet within four-word window classifies expired",
+                json!({
+                    "provider": "demo-conj-stop-yet",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No quota yet token expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "separate tls sentence does not suppress oauth token expired",
+                json!({
+                    "provider": "demo-tls-sep-sentence-exp",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS connection established. OAuth token expired. ({SENTINEL})")
+                }),
+            ),
+            (
+                "separate tls sentence does not suppress missing openrouter key",
+                json!({
+                    "provider": "demo-tls-sep-sentence-missing-key",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS connection established. No OpenRouter API key stored. ({SENTINEL})")
+                }),
+            ),
+            (
+                "session expired sign in again",
+                json!({
+                    "provider": "demo-session-exp",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("session expired; please sign in again ({SENTINEL})")
+                }),
+            ),
+            (
+                "provider authentication failed",
+                json!({
+                    "provider": "demo-prov-auth-fail",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("provider authentication failed ({SENTINEL})")
+                }),
+            ),
+            (
+                "openrouter missing api key",
+                json!({
+                    "provider": "demo-openrouter-missing-key",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": {
+                        "kind": "no_quota",
+                        "detail": format!("No OpenRouter API key stored. Connect OpenRouter in Order Up Providers. ({SENTINEL})")
+                    }
+                }),
+            ),
+            (
+                "problem rejected with secret detail",
+                json!({
+                    "provider": "demo-problem",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "rejected", "detail": format!("bad credential {SENTINEL}") }
+                }),
+            ),
+            (
+                "structured expired overrides conflicting keyring locked text",
+                json!({
+                    "provider": "demo-expired-beats-lock-text",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "expired", "detail": format!("keyring locked ({SENTINEL})") }
+                }),
+            ),
+            (
+                "separate transport error field does not mask credential loss in problem detail",
+                json!({
+                    "provider": "demo-separate-fields",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS proxy retry ({SENTINEL})"),
+                    "problem": { "kind": "no_quota", "detail": format!("OAuth token expired ({SENTINEL})") }
+                }),
+            ),
+        ] {
+            let info: ProviderInfo = serde_json::from_value(raw).expect(label);
+            assert_sanitized_roundtrip(&info, label);
+            assert_eq!(
+                info.effective_status(),
+                "error",
+                "effective_status for {label}"
+            );
+            let detail = info.error_detail().expect(label);
+            assert!(!detail.contains(SENTINEL), "secret leaked for {label}");
+            assert!(
+                detail.to_ascii_lowercase().contains("expired"),
+                "expected auth-loss classification for {label}: {detail}"
+            );
+        }
+
+        // Diagnostic-only fields (`reason`, `message`) preserve `unavailable`
+        // (not promoted to `error`), strip opaque secrets from Debug/Serialize,
+        // and round-trip cleanly.
+        for (label, raw, expected_detail) in [
+            (
+                "diagnostic-only reason generic",
+                json!({
+                    "provider": "demo-reason-generic",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "reason": format!("upstream unreachable ({SENTINEL})")
+                }),
+                PROVIDER_DIAG_GENERIC,
+            ),
+            (
+                "diagnostic-only reason expired",
+                json!({
+                    "provider": "demo-reason-expired",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "reason": format!("OAuth token expired ({SENTINEL})")
+                }),
+                PROVIDER_DIAG_EXPIRED,
+            ),
+            (
+                "diagnostic-only message locked",
+                json!({
+                    "provider": "demo-message-locked",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "message": format!("keyring locked ({SENTINEL})")
+                }),
+                PROVIDER_DIAG_LOCKED,
+            ),
+        ] {
+            let info: ProviderInfo = serde_json::from_value(raw).expect(label);
+            assert_sanitized_roundtrip(&info, label);
+            assert_eq!(info.effective_status(), "unavailable", "status for {label}");
+            assert_eq!(
+                info.error_detail(),
+                Some(expected_detail),
+                "detail for {label}"
+            );
+        }
+
+        let non_string_err: ProviderInfo = serde_json::from_value(json!({
+            "provider": "demo-num-err",
+            "status": "unavailable",
+            "error": 500
+        }))
+        .expect("deserialize non-string error");
+        assert_sanitized_roundtrip(&non_string_err, "non-string error");
+        assert_eq!(non_string_err.effective_status(), "error");
+        let non_str_detail = non_string_err.error_detail().expect("generic fallback");
+        assert!(!non_str_detail.to_ascii_lowercase().contains("auth"));
+
+        let plain_unavail: ProviderInfo = serde_json::from_value(json!({
+            "provider": "demo-unavail",
+            "status": "unavailable",
+            "enabled": "Enabled"
+        }))
+        .expect("deserialize plain unavailable");
+        assert_sanitized_roundtrip(&plain_unavail, "plain unavailable");
+        assert_eq!(plain_unavail.effective_status(), "unavailable");
+        assert_eq!(plain_unavail.error_detail(), None);
+
+        let healthy_with_msg: ProviderInfo = serde_json::from_value(json!({
+            "provider": "demo-ok",
+            "status": "available",
+            "enabled": "Enabled",
+            "message": format!("ready {SENTINEL}"),
+            "reason": format!("healthy {SENTINEL}")
+        }))
+        .expect("deserialize healthy provider");
+        assert_sanitized_roundtrip(&healthy_with_msg, "healthy with message/reason");
+        assert!(healthy_with_msg.is_available());
+        assert_eq!(healthy_with_msg.effective_status(), "available");
+        assert_eq!(healthy_with_msg.error_detail(), None);
+
+        // Shared stub CommandRunner for both CLI stdout sanitization and
+        // invoke_strict_sanitized error-path checks.
+        enum StubOutcome {
+            OkStdout(String),
+            NonZeroExit(i32, String),
+            Timeout(String, Duration),
+            Cancelled(String),
+            Unavailable(String),
+        }
+
+        struct FaultyRunner(StubOutcome);
+
+        #[async_trait]
+        impl crate::command::CommandRunner for FaultyRunner {
+            async fn run(
+                &self,
+                _spec: crate::command::CommandSpec,
+            ) -> AdapterResult<crate::command::CommandOutput> {
+                match &self.0 {
+                    StubOutcome::OkStdout(stdout) => Ok(crate::command::CommandOutput {
+                        status_code: Some(0),
+                        stdout: stdout.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    StubOutcome::NonZeroExit(code, stderr) => Ok(crate::command::CommandOutput {
+                        status_code: Some(*code),
+                        stdout: Vec::new(),
+                        stderr: stderr.as_bytes().to_vec(),
+                    }),
+                    StubOutcome::Timeout(op, dur) => Err(AdapterError::Timeout {
+                        operation: op.clone(),
+                        timeout: *dur,
+                    }),
+                    StubOutcome::Cancelled(op) => Err(AdapterError::Cancelled {
+                        operation: op.clone(),
+                    }),
+                    StubOutcome::Unavailable(msg) => Err(AdapterError::unavailable(msg.clone())),
+                }
+            }
+
+            async fn run_tail(
+                &self,
+                spec: crate::command::CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<crate::command::CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        // Contradictory positive availability + failure evidence stays fail-closed
+        // and strips secrets on direct decode, while CLI providers() rejects it.
+        let contradict_raw = format!(
+            r#"{{"provider":"demo-contradict","available":true,"error":"Bearer {SENTINEL}"}}"#
+        );
+        let contradict: ProviderInfo =
+            serde_json::from_str(&contradict_raw).expect("direct contradictory deserialize");
+        assert_sanitized_roundtrip(&contradict, "contradictory direct decode");
+        assert!(!contradict.is_available());
+        assert_eq!(contradict.effective_status(), "error");
+        assert_eq!(contradict.error_detail(), Some(PROVIDER_DIAG_GENERIC));
+
+        let cli_contradict_client = PaseoCliClient::new(
+            Arc::new(FaultyRunner(StubOutcome::OkStdout(format!(
+                "[{contradict_raw}]"
+            )))),
+            PaseoConfig::new("/tmp/paseo"),
+        );
+        let cli_contradict_err = cli_contradict_client
+            .providers()
+            .await
+            .expect_err("CLI providers() must still reject available:true + error");
+        assert!(matches!(cli_contradict_err, AdapterError::Malformed { .. }));
+        assert!(
+            !cli_contradict_err.to_string().contains(SENTINEL)
+                && !format!("{cli_contradict_err:?}").contains(SENTINEL),
+            "CLI contradictory rejection leaked sentinel: {cli_contradict_err:?}"
+        );
+
+        // CLI providers() strips all six raw diagnostic fields on valid
+        // unavailable/error rows so returned ProviderInfo Debug/Serialize
+        // cannot reproduce echoed credentials.
+        let cli_payload = json!([
+            {
+                "provider": "cli-err",
+                "status": "error",
+                "enabled": "Enabled",
+                "error": format!("err {SENTINEL}"),
+                "errorMessage": format!("errorMessage {SENTINEL}"),
+                "error_message": format!("error_message {SENTINEL}"),
+                "message": format!("message {SENTINEL}"),
+                "reason": format!("reason {SENTINEL}"),
+                "problem": {
+                    "kind": "expired",
+                    "detail": format!("keyring locked {SENTINEL}"),
+                    "extraSecret": SENTINEL
+                }
+            },
+            {
+                "provider": "cli-reason-only",
+                "status": "unavailable",
+                "enabled": "Enabled",
+                "reason": format!("No expired credentials detected. Connection reset. ({SENTINEL})")
+            },
+            {
+                "provider": "cli-healthy",
+                "status": "available",
+                "enabled": "Enabled",
+                "message": format!("ok {SENTINEL}")
+            }
+        ])
+        .to_string();
+        let cli_client = PaseoCliClient::new(
+            Arc::new(FaultyRunner(StubOutcome::OkStdout(cli_payload))),
+            PaseoConfig::new("/tmp/paseo"),
+        );
+        let cli_providers = cli_client
+            .providers()
+            .await
+            .expect("CLI providers() valid rows parse");
+        assert_eq!(cli_providers.len(), 3);
+        for info in &cli_providers {
+            assert_sanitized_roundtrip(info, &info.provider);
+        }
+        assert_eq!(cli_providers[0].effective_status(), "error");
+        assert_eq!(cli_providers[0].error_detail(), Some(PROVIDER_DIAG_EXPIRED));
+        assert_eq!(cli_providers[1].effective_status(), "unavailable");
+        assert_eq!(cli_providers[1].error_detail(), Some(PROVIDER_DIAG_GENERIC));
+        assert!(cli_providers[2].is_available());
+        assert_eq!(cli_providers[2].error_detail(), None);
+
+        // Deterministic linear-scan & equivalence check for repeated
+        // punctuation-separated negated matches: a large
+        // `"not " + "unauthorized-".repeat(N)` token stays negated all the way
+        // to the end while visiting <= input.len() bytes (O(N), not O(N^2)),
+        // preserves exact split_ascii_whitespace semantics, and still detects
+        // genuine subsequent positives (both same-clause via conjunction stop
+        // and separate-sentence).
+        let repeated_negated = format!("not {}", "unauthorized-".repeat(25_000));
+        let (matched_neg, bytes_scanned_neg) =
+            contains_unnegated_ascii_phrase_with_scan_bytes(&repeated_negated, "unauthorized");
+        assert!(
+            !matched_neg,
+            "repeated hyphenated token under `not ` must remain negated through end"
+        );
+        assert!(
+            bytes_scanned_neg <= repeated_negated.len(),
+            "monotonic tracker must scan <= input length bytes (got {bytes_scanned_neg} > {})",
+            repeated_negated.len()
+        );
+        assert!(
+            bytes_scanned_neg + 32 >= repeated_negated.len(),
+            "expected scan to traverse through final negated match near end (scanned {bytes_scanned_neg} of {})",
+            repeated_negated.len()
+        );
+
+        let large_neg_provider: ProviderInfo = serde_json::from_value(json!({
+            "provider": "demo-large-neg",
+            "status": "error",
+            "enabled": "Enabled",
+            "error": format!("{repeated_negated} {SENTINEL}")
+        }))
+        .expect("deserialize large negated provider");
+        assert_sanitized_roundtrip(&large_neg_provider, "large repeated negated provider");
+        assert_eq!(
+            large_neg_provider.error_detail(),
+            Some(PROVIDER_DIAG_GENERIC)
+        );
+
+        let repeated_then_same_clause_pos = format!("{repeated_negated} and unauthorized");
+        let (matched_same_clause, bytes_same_clause) =
+            contains_unnegated_ascii_phrase_with_scan_bytes(
+                &repeated_then_same_clause_pos,
+                "unauthorized",
+            );
+        assert!(
+            matched_same_clause,
+            "genuine positive after conjunction stop following large negated run must match"
+        );
+        assert!(bytes_same_clause <= repeated_then_same_clause_pos.len());
+
+        let repeated_then_sentence_pos = format!("{repeated_negated}. OAuth token expired.");
+        let large_pos_provider: ProviderInfo = serde_json::from_value(json!({
+            "provider": "demo-large-pos",
+            "status": "error",
+            "enabled": "Enabled",
+            "error": format!("{repeated_then_sentence_pos} {SENTINEL}")
+        }))
+        .expect("deserialize large positive provider");
+        assert_sanitized_roundtrip(&large_pos_provider, "large repeated then positive provider");
+        assert_eq!(
+            large_pos_provider.error_detail(),
+            Some(PROVIDER_DIAG_EXPIRED)
+        );
+
+        // Negative control contrasting with short conjunction stops: `"No"` 3
+        // words before `"token expired"` with NO conjunction remains negated.
+        let no_conj_control: ProviderInfo = serde_json::from_value(json!({
+            "provider": "demo-no-conj-control",
+            "status": "error",
+            "enabled": "Enabled",
+            "error": format!("No quota data token expired ({SENTINEL})")
+        }))
+        .expect("deserialize no-conjunction control");
+        assert_eq!(no_conj_control.error_detail(), Some(PROVIDER_DIAG_GENERIC));
+
+        // Exact equivalence between monotonic PrefixWordTracker and reference
+        // reverse split_ascii_whitespace across Unicode, apostrophes, colons,
+        // hyphenation, tabs, and all five conjunctions.
+        for clause in [
+            "not unauthorized-unauthorized-unauthorized",
+            "no-unauthorized token",
+            "café not éxpired — unauthorized",
+            "not naïve-unauthorized and unauthorized",
+            "doesn't\tneed\tto\tunlock keychain",
+            "weren't user:profile unauthorized",
+            "no quota data token expired",
+            "no quota and token expired",
+            "no quota or token expired",
+            "no quota but token expired",
+            "no quota however token expired",
+            "no quota yet token expired",
+        ] {
+            let mut tracker = PrefixWordTracker::new(clause);
+            for idx in clause
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(clause.len()))
+            {
+                tracker.advance_to(idx);
+                let expected =
+                    prefix_is_locally_negated(clause[..idx].split_ascii_whitespace().rev());
+                assert_eq!(
+                    tracker.is_negated(),
+                    expected,
+                    "PrefixWordTracker diverged from reference at byte {idx} of `{clause}`"
+                );
+            }
+            assert_eq!(tracker.bytes_scanned, clause.len());
+        }
+
+        // 2. invoke_strict_sanitized strips raw stderr/details on non-zero exit,
+        // timeout, cancellation, and transport errors for both lookup paths.
+
+        for (label, outcome_factory) in [
+            (
+                "non-zero exit with secret stderr",
+                Box::new(|| {
+                    StubOutcome::NonZeroExit(
+                        2,
+                        format!("error: duplicate key or Bearer {SENTINEL}"),
+                    )
+                }) as Box<dyn Fn() -> StubOutcome>,
+            ),
+            (
+                "timeout with secret operation",
+                Box::new(|| {
+                    StubOutcome::Timeout(format!("paseo --host {SENTINEL}"), Duration::from_secs(7))
+                }),
+            ),
+            (
+                "cancelled with secret operation",
+                Box::new(|| StubOutcome::Cancelled(format!("paseo {SENTINEL}"))),
+            ),
+            (
+                "unavailable with secret message",
+                Box::new(|| StubOutcome::Unavailable(format!("transport failed {SENTINEL}"))),
+            ),
+        ] {
+            for is_providers in [true, false] {
+                let client = PaseoCliClient::new(
+                    Arc::new(FaultyRunner(outcome_factory())),
+                    PaseoConfig::new("/tmp/paseo"),
+                );
+                let err = if is_providers {
+                    client
+                        .providers()
+                        .await
+                        .expect_err(&format!("providers should fail for {label}"))
+                } else {
+                    client
+                        .usage_reports()
+                        .await
+                        .expect_err(&format!("usage_reports should fail for {label}"))
+                };
+                assert!(
+                    !err.to_string().contains(SENTINEL) && !format!("{err:?}").contains(SENTINEL),
+                    "sanitized lookup error leaked sentinel for {label} (providers={is_providers}): {err:?}"
+                );
+                match label {
+                    "non-zero exit with secret stderr" => assert!(matches!(
+                        err,
+                        AdapterError::CommandFailed { code: Some(2), .. }
+                    )),
+                    "timeout with secret operation" => assert!(matches!(
+                        err,
+                        AdapterError::Timeout { timeout, .. } if timeout == Duration::from_secs(7)
+                    )),
+                    "cancelled with secret operation" => {
+                        assert!(matches!(err, AdapterError::Cancelled { .. }))
+                    }
+                    _ => assert!(matches!(err, AdapterError::Unavailable { .. })),
+                }
+            }
+        }
     }
 }
