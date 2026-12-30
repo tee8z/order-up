@@ -18,7 +18,9 @@
 //! - Validates SSH tunnel hostnames against flag/shell injection before printing
 //!   remote-builder forwarding instructions.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -42,6 +44,8 @@ const MAPLE_HOST_PROTOCOL_VERSION: u32 = 3;
 const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const BUILD_INFO_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const IPC_OP_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCEL_OAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// OAuth identity provider supported by Maple's hosted browser sign-in.
 /// Variant names match Maple's serde wire encoding (`"Google"`, `"Github"`, `"Apple"`).
@@ -339,6 +343,16 @@ fn parse_and_validate_authorize_url(
             "authorization URL must use https".to_owned(),
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(MapleOAuthError::InvalidAuthorizeUrl(
+            "authorization URL must not contain credentials".to_owned(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(MapleOAuthError::InvalidAuthorizeUrl(
+            "authorization URL must not contain a fragment".to_owned(),
+        ));
+    }
     if parsed.host_str() != expected.host_str()
         || parsed.port_or_known_default() != expected.port_or_known_default()
     {
@@ -352,12 +366,18 @@ fn parse_and_validate_authorize_url(
         ));
     }
 
+    let mut seen_keys = HashSet::new();
     let mut transport = None;
     let mut provider = None;
     let mut return_port: Option<u16> = None;
     let mut return_state = None;
     let mut session_id = None;
     for (k, v) in parsed.query_pairs() {
+        if !seen_keys.insert(k.as_ref().to_owned()) {
+            return Err(MapleOAuthError::InvalidAuthorizeUrl(
+                "duplicate query parameter in authorization URL".to_owned(),
+            ));
+        }
         match k.as_ref() {
             "transport" => transport = Some(v.into_owned()),
             "provider" => provider = Some(v.into_owned()),
@@ -419,11 +439,149 @@ struct HostHello {
     remote_host: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct HostWelcome {
     version: u32,
-    #[serde(default)]
+    build: Option<String>,
     store: serde_json::Value,
+}
+
+/// JSON value wrapper that rejects duplicate object keys recursively during deserialization.
+struct UniqueJsonValue(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = serde_json::Value;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Number(v.into()))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Number(v.into()))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(v))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(elem) = seq.next_element::<UniqueJsonValue>()? {
+                    items.push(elem.0);
+                }
+                Ok(serde_json::Value::Array(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, UniqueJsonValue>()? {
+                    if out.contains_key(&k) {
+                        return Err(serde::de::Error::custom("duplicate object key"));
+                    }
+                    out.insert(k, v.0);
+                }
+                Ok(serde_json::Value::Object(out))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor).map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for HostWelcome {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct HostWelcomeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HostWelcomeVisitor {
+            type Value = HostWelcome;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a HostWelcome JSON object without duplicate keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen_keys = HashSet::new();
+                let mut version: Option<u32> = None;
+                let mut build: Option<Option<String>> = None;
+                let mut store: Option<serde_json::Value> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen_keys.insert(key.clone()) {
+                        return Err(serde::de::Error::custom("duplicate HostWelcome key"));
+                    }
+                    match key.as_str() {
+                        "version" => {
+                            version = Some(map.next_value::<u32>()?);
+                        }
+                        "build" => {
+                            build = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "store" => {
+                            store = Some(map.next_value::<UniqueJsonValue>()?.0);
+                        }
+                        _ => {
+                            let _ = map.next_value::<UniqueJsonValue>()?;
+                        }
+                    }
+                }
+                let version = version.ok_or_else(|| serde::de::Error::missing_field("version"))?;
+                Ok(HostWelcome {
+                    version,
+                    build: build.flatten(),
+                    store: store.unwrap_or(serde_json::Value::Null),
+                })
+            }
+        }
+
+        // Call `deserialize_map` (not `deserialize_struct`) so positional JSON arrays are rejected.
+        deserializer.deserialize_map(HostWelcomeVisitor)
+    }
 }
 
 #[derive(Serialize)]
@@ -438,7 +596,8 @@ struct HostRequest {
 enum HostIncoming {
     Resync,
     Closed {
-        reason: String,
+        #[serde(default, rename = "reason")]
+        _reason: Option<String>,
     },
     Response {
         id: u64,
@@ -476,9 +635,9 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn read_frame<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+async fn read_frame_bytes<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<T, MapleOAuthError> {
+) -> Result<Vec<u8>, MapleOAuthError> {
     let len = reader
         .read_u32()
         .await
@@ -494,6 +653,13 @@ async fn read_frame<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
         .read_exact(&mut buf)
         .await
         .map_err(|e| MapleOAuthError::Transport(format!("read payload: {e}")))?;
+    Ok(buf)
+}
+
+async fn read_frame<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+    reader: &mut R,
+) -> Result<T, MapleOAuthError> {
+    let buf = read_frame_bytes(reader).await?;
     serde_json::from_slice(&buf)
         .map_err(|e| MapleOAuthError::Transport(format!("decode host frame: {e}")))
 }
@@ -530,8 +696,56 @@ fn build_suppressed_host_serve_command(maple_bin: &str) -> Command {
         .env("BROWSER", resolve_noop_browser_bin())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     cmd
+}
+
+fn verify_ipc_socket_path(socket_path: &Path) -> Result<(), MapleOAuthError> {
+    // SAFETY: `geteuid` is an atomic POSIX syscall with no memory invariants.
+    let expected_uid = unsafe { libc::geteuid() };
+    let sock_meta = std::fs::symlink_metadata(socket_path).map_err(|_| {
+        MapleOAuthError::Transport("Maple native host IPC socket is unavailable".to_owned())
+    })?;
+    if !sock_meta.file_type().is_socket() {
+        return Err(MapleOAuthError::Transport(
+            "refusing Maple native host IPC path that is not a Unix socket".to_owned(),
+        ));
+    }
+    if sock_meta.uid() != expected_uid || (sock_meta.mode() & 0o002) != 0 {
+        return Err(MapleOAuthError::Transport(
+            "refusing Maple native host IPC socket with unexpected owner or permissions".to_owned(),
+        ));
+    }
+    if let Some(parent) = socket_path.parent() {
+        let dir_meta = std::fs::symlink_metadata(parent).map_err(|_| {
+            MapleOAuthError::Transport("Maple native host IPC directory is unavailable".to_owned())
+        })?;
+        if !dir_meta.file_type().is_dir()
+            || dir_meta.uid() != expected_uid
+            || (dir_meta.mode() & 0o002) != 0
+        {
+            return Err(MapleOAuthError::Transport(
+                "refusing Maple native host IPC directory with unexpected owner or permissions"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_peer_uid(stream: &UnixStream) -> Result<(), MapleOAuthError> {
+    // SAFETY: `geteuid` is an atomic POSIX syscall with no memory invariants.
+    let expected_uid = unsafe { libc::geteuid() };
+    let cred = stream.peer_cred().map_err(|_| {
+        MapleOAuthError::Transport("failed to read Maple IPC peer credentials".to_owned())
+    })?;
+    if cred.uid() != expected_uid {
+        return Err(MapleOAuthError::Transport(
+            "refusing Maple native host IPC peer with unexpected user identity".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Client connected to Maple's OS-local native host Unix domain socket.
@@ -542,29 +756,72 @@ pub struct MapleHostClient {
     spawned_host: Option<tokio::process::Child>,
 }
 
+impl Drop for MapleHostClient {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.spawned_host.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 impl MapleHostClient {
     async fn connect_socket(
         socket_path: &Path,
         verified: &VerifiedMapleBuild,
         endpoint: &MapleHostEndpoint,
     ) -> Result<Self, MapleOAuthError> {
-        let mut stream = UnixStream::connect(socket_path).await.map_err(|e| {
-            MapleOAuthError::Transport(format!("connect {}: {e}", socket_path.display()))
-        })?;
+        verify_ipc_socket_path(socket_path)?;
+        let mut stream = tokio::time::timeout(IPC_OP_TIMEOUT, UnixStream::connect(socket_path))
+            .await
+            .map_err(|_| {
+                MapleOAuthError::Transport(
+                    "timed out connecting to Maple native host IPC socket".to_owned(),
+                )
+            })?
+            .map_err(|_| {
+                MapleOAuthError::Transport(
+                    "failed to connect to Maple native host IPC socket".to_owned(),
+                )
+            })?;
+        verify_peer_uid(&stream)?;
+        let expected_build = verified.build_id();
         let hello = HostHello {
             version: MAPLE_HOST_PROTOCOL_VERSION,
             profile: endpoint.profile.clone(),
-            build: verified.build_id(),
+            build: expected_build.clone(),
             mode: "Client",
             remote_host: None,
         };
-        write_frame(&mut stream, &hello).await?;
-        let welcome: HostWelcome = read_frame(&mut stream).await?;
+        tokio::time::timeout(IPC_OP_TIMEOUT, write_frame(&mut stream, &hello))
+            .await
+            .map_err(|_| {
+                MapleOAuthError::Transport("timed out sending Maple host handshake".to_owned())
+            })?
+            .map_err(|_| {
+                MapleOAuthError::Transport("failed to send Maple native host handshake".to_owned())
+            })?;
+        let welcome_bytes = tokio::time::timeout(IPC_OP_TIMEOUT, read_frame_bytes(&mut stream))
+            .await
+            .map_err(|_| {
+                MapleOAuthError::Transport("timed out reading Maple host welcome".to_owned())
+            })?
+            .map_err(|_| {
+                MapleOAuthError::Transport("failed to read Maple native host welcome".to_owned())
+            })?;
+        let welcome: HostWelcome = serde_json::from_slice(&welcome_bytes).map_err(|_| {
+            MapleOAuthError::ProtocolMismatch(
+                "Maple native host welcome frame was invalid".to_owned(),
+            )
+        })?;
         if welcome.version != MAPLE_HOST_PROTOCOL_VERSION {
-            return Err(MapleOAuthError::ProtocolMismatch(format!(
-                "expected protocol v{}, got v{}",
-                MAPLE_HOST_PROTOCOL_VERSION, welcome.version
-            )));
+            return Err(MapleOAuthError::ProtocolMismatch(
+                "Maple native host protocol version is unsupported".to_owned(),
+            ));
+        }
+        if welcome.build.as_deref() != Some(expected_build.as_str()) {
+            return Err(MapleOAuthError::ProtocolMismatch(
+                "running Maple native host build does not match verified Maple build".to_owned(),
+            ));
         }
         if is_locked_store(&welcome.store) {
             return Err(MapleOAuthError::StoreLocked);
@@ -642,12 +899,16 @@ impl MapleHostClient {
                     id: resp_id,
                     result,
                 } if resp_id == id => {
-                    return result.map_err(MapleOAuthError::HostRejected);
+                    return result.map_err(|_| {
+                        MapleOAuthError::HostRejected(
+                            "Maple native host rejected the request".to_owned(),
+                        )
+                    });
                 }
-                HostIncoming::Closed { reason } => {
-                    return Err(MapleOAuthError::Transport(format!(
-                        "Maple host closed connection: {reason}"
-                    )));
+                HostIncoming::Closed { .. } => {
+                    return Err(MapleOAuthError::Transport(
+                        "Maple native host closed the IPC connection".to_owned(),
+                    ));
                 }
                 HostIncoming::Resync | HostIncoming::Event | HostIncoming::Response { .. } => {
                     continue;
@@ -662,9 +923,14 @@ impl MapleHostClient {
         &mut self,
         provider: MapleOAuthProvider,
     ) -> Result<PreparedMapleBrowserAuth, MapleOAuthError> {
-        let val = self
-            .call("oauth_start", serde_json::json!([provider]))
-            .await?;
+        let val = tokio::time::timeout(
+            IPC_OP_TIMEOUT,
+            self.call("oauth_start", serde_json::json!([provider])),
+        )
+        .await
+        .map_err(|_| {
+            MapleOAuthError::Transport("timed out waiting for Maple oauth_start".to_owned())
+        })??;
         let raw_url = val.as_str().ok_or_else(|| {
             MapleOAuthError::InvalidAuthorizeUrl("oauth_start did not return a URL string".into())
         })?;
@@ -711,7 +977,14 @@ impl MapleHostClient {
 
     /// Cancels an active Maple native-host OAuth listener and releases its loopback port.
     pub async fn cancel_oauth(&mut self) -> Result<(), MapleOAuthError> {
-        let _ = self.call("cancel_oauth", serde_json::Value::Null).await?;
+        let _ = tokio::time::timeout(
+            CANCEL_OAUTH_TIMEOUT,
+            self.call("cancel_oauth", serde_json::Value::Null),
+        )
+        .await
+        .map_err(|_| {
+            MapleOAuthError::Transport("timed out waiting for Maple cancel_oauth".to_owned())
+        })??;
         Ok(())
     }
 }
@@ -829,12 +1102,19 @@ mod tests {
             );
         }
 
-        // Reject evil origin, http scheme, privileged port, wrong provider.
+        // Reject evil origin, http scheme, privileged port, wrong provider, userinfo, fragment, and duplicate params.
         for bad_url in [
             "https://evil.example/agent/start?transport=v2&provider=google&native_session_id=s&return_port=43123&return_state=abc",
             "http://auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=s&return_port=43123&return_state=abc",
             "https://auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=s&return_port=80&return_state=abc",
             "https://auth.maple.ai/agent/start?transport=v2&provider=github&native_session_id=s&return_port=43123&return_state=abc",
+            "https://user:pass@auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=s&return_port=43123&return_state=abc",
+            "https://auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=s&return_port=43123&return_state=abc#frag",
+            "https://auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=s&return_port=43123&return_port=43124&return_state=abc",
+            "https://auth.maple.ai/agent/start?transport=v2&provider=google&provider=github&native_session_id=s&return_port=43123&return_state=abc",
+            "https://auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=s&return_port=43123&return_state=&return_state=abc",
+            "https://auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=&native_session_id=s&return_port=43123&return_state=abc",
+            "https://auth.maple.ai/agent/start?transport=v2&provider=google&native_session_id=s&return_port=43123&return_state=abc&extra=1&extra=2",
         ] {
             assert!(
                 parse_and_validate_authorize_url(
@@ -971,6 +1251,344 @@ mod tests {
         assert_eq!(
             *methods_seen.lock().unwrap(),
             vec!["oauth_start", "oauth_wait_for_handoff"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unix_socket_rejects_build_mismatch_symlinks_and_cancels_on_handoff_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("ipc.sock");
+        let symlink_path = tmp.path().join("ipc-link.sock");
+        std::os::unix::fs::symlink(&sock_path, &symlink_path).unwrap();
+
+        let verified = VerifiedMapleBuild::verify(pinned_build_info()).unwrap();
+        let endpoint = MapleHostEndpoint {
+            profile: "test-profile".to_owned(),
+            socket_path: sock_path.clone(),
+        };
+
+        let methods_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&methods_seen);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: mismatched build id (containing sensitive data) must fail closed
+            // without echoing the untrusted build string.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "version": MAPLE_HOST_PROTOCOL_VERSION,
+                        "pid": 1234,
+                        "build": "Bearer sk-secret-build-token /home/private/store\n",
+                        "user_id": null,
+                        "store": "Open"
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Connection 2: handoff stalls -> client times out and sends `cancel_oauth`.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "version": MAPLE_HOST_PROTOCOL_VERSION,
+                        "pid": 1234,
+                        "build": hello["build"],
+                        "user_id": null,
+                        "store": "Open"
+                    }),
+                )
+                .await
+                .unwrap();
+
+                let req1: serde_json::Value = read_frame(&mut s).await.unwrap();
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push(req1["method"].as_str().unwrap().to_owned());
+                // Intentionally do not respond to `oauth_wait_for_handoff`; wait for `cancel_oauth`.
+                let req2: serde_json::Value = read_frame(&mut s).await.unwrap();
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push(req2["method"].as_str().unwrap().to_owned());
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "Response": {
+                            "id": req2["id"],
+                            "result": { "Ok": null }
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Connection 3: HostRejected error containing sensitive token/path must not leak.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "version": MAPLE_HOST_PROTOCOL_VERSION,
+                        "pid": 1234,
+                        "build": hello["build"],
+                        "user_id": null,
+                        "store": "Open"
+                    }),
+                )
+                .await
+                .unwrap();
+                let req: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "Response": {
+                            "id": req["id"],
+                            "result": { "Err": "oauth_grant=secret-grant /var/lib/private/key" }
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Connection 4: Closed reason containing sensitive token/path must not leak.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "version": MAPLE_HOST_PROTOCOL_VERSION,
+                        "pid": 1234,
+                        "build": hello["build"],
+                        "user_id": null,
+                        "store": "Open"
+                    }),
+                )
+                .await
+                .unwrap();
+                let _req: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "Closed": { "reason": "Bearer secret-close-token /home/private/cred" }
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Connection 5: positional JSON array welcome must be rejected.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!([MAPLE_HOST_PROTOCOL_VERSION, hello["build"], "Open"]),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Connection 6: duplicate-key welcome (Locked overridden by Open) must be rejected.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                let build = hello["build"].as_str().unwrap();
+                let raw = format!(
+                    r#"{{"version":{MAPLE_HOST_PROTOCOL_VERSION},"build":"{build}","store":"Locked","store":"Open"}}"#
+                );
+                let bytes = raw.as_bytes();
+                s.write_u32(bytes.len() as u32).await.unwrap();
+                s.write_all(bytes).await.unwrap();
+                s.flush().await.unwrap();
+            }
+
+            // Connection 7: malformed JSON welcome must return fixed ProtocolMismatch.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                let bytes = b"{not-valid-json secret-leak";
+                s.write_u32(bytes.len() as u32).await.unwrap();
+                s.write_all(bytes).await.unwrap();
+                s.flush().await.unwrap();
+            }
+
+            // Connection 8: unsupported protocol version must return fixed ProtocolMismatch.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                write_frame(
+                    &mut s,
+                    &serde_json::json!({
+                        "version": 999,
+                        "build": hello["build"],
+                        "store": "Open"
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Connection 9: duplicate nested keys inside an unknown welcome field must be rejected.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hello: serde_json::Value = read_frame(&mut s).await.unwrap();
+                let build = hello["build"].as_str().unwrap();
+                let raw = format!(
+                    r#"{{"version":{MAPLE_HOST_PROTOCOL_VERSION},"build":"{build}","store":"Open","extra":{{"x":1,"x":2}}}}"#
+                );
+                let bytes = raw.as_bytes();
+                s.write_u32(bytes.len() as u32).await.unwrap();
+                s.write_all(bytes).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+
+        // Symlinked socket path is rejected before connect without exposing private paths.
+        let sym_err = MapleHostClient::connect_socket(&symlink_path, &verified, &endpoint)
+            .await
+            .err()
+            .expect("symlinked socket must fail");
+        assert_eq!(
+            sym_err,
+            MapleOAuthError::Transport(
+                "refusing Maple native host IPC path that is not a Unix socket".to_owned()
+            )
+        );
+        assert!(!sym_err
+            .to_string()
+            .contains(&tmp.path().display().to_string()));
+
+        // Build mismatch is rejected with ProtocolMismatch using a fixed literal message.
+        let mismatch = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .err()
+            .expect("build mismatch must fail");
+        assert_eq!(
+            mismatch,
+            MapleOAuthError::ProtocolMismatch(
+                "running Maple native host build does not match verified Maple build".to_owned()
+            )
+        );
+
+        // Handoff timeout cancels the native listener and returns TimedOut.
+        let mut client = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .unwrap();
+        let err = client
+            .oauth_wait_for_handoff(MapleOAuthProvider::Google, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err, MapleOAuthError::TimedOut);
+        drop(client);
+
+        // HostRejected never echoes raw host error payload.
+        let mut reject_client = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .unwrap();
+        let reject_err = reject_client
+            .oauth_start(MapleOAuthProvider::Google)
+            .await
+            .unwrap_err();
+        assert!(matches!(reject_err, MapleOAuthError::HostRejected(_)));
+        let reject_msg = reject_err.to_string();
+        assert!(!reject_msg.contains("secret-grant"));
+        assert!(!reject_msg.contains("/var/lib/private"));
+        drop(reject_client);
+
+        // Closed never echoes raw host close reason.
+        let mut close_client = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .unwrap();
+        let close_err = close_client
+            .oauth_start(MapleOAuthProvider::Google)
+            .await
+            .unwrap_err();
+        assert!(matches!(close_err, MapleOAuthError::Transport(_)));
+        let close_msg = close_err.to_string();
+        assert!(!close_msg.contains("secret-close-token"));
+        assert!(!close_msg.contains("/home/private"));
+        drop(close_client);
+
+        // Positional JSON array welcome frame is rejected with fixed ProtocolMismatch.
+        let array_err = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .err()
+            .expect("positional array welcome must fail");
+        assert_eq!(
+            array_err,
+            MapleOAuthError::ProtocolMismatch(
+                "Maple native host welcome frame was invalid".to_owned()
+            )
+        );
+
+        // Duplicate-key welcome frame is rejected before any collapsing occurs.
+        let dup_err = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .err()
+            .expect("duplicate-key welcome must fail");
+        assert_eq!(
+            dup_err,
+            MapleOAuthError::ProtocolMismatch(
+                "Maple native host welcome frame was invalid".to_owned()
+            )
+        );
+
+        // Malformed JSON welcome returns fixed ProtocolMismatch with no parser diagnostics.
+        let malformed_err = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .err()
+            .expect("malformed welcome must fail");
+        assert_eq!(
+            malformed_err,
+            MapleOAuthError::ProtocolMismatch(
+                "Maple native host welcome frame was invalid".to_owned()
+            )
+        );
+
+        // Unsupported protocol version returns fixed ProtocolMismatch without peer version echo.
+        let version_err = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .err()
+            .expect("unsupported version must fail");
+        assert_eq!(
+            version_err,
+            MapleOAuthError::ProtocolMismatch(
+                "Maple native host protocol version is unsupported".to_owned()
+            )
+        );
+
+        // Duplicate nested keys inside an unknown welcome field are rejected.
+        let nested_dup_err = MapleHostClient::connect_socket(&sock_path, &verified, &endpoint)
+            .await
+            .err()
+            .expect("duplicate nested key in unknown field must fail");
+        assert_eq!(
+            nested_dup_err,
+            MapleOAuthError::ProtocolMismatch(
+                "Maple native host welcome frame was invalid".to_owned()
+            )
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock IPC server should exit promptly")
+            .unwrap();
+        assert_eq!(
+            *methods_seen.lock().unwrap(),
+            vec!["oauth_wait_for_handoff", "cancel_oauth"]
         );
     }
 }
