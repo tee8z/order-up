@@ -632,10 +632,29 @@ pub async fn record_expediter_sweep(
     )))
 }
 
+/// Expected durable `settings["workstream_expediter"]` state before applying
+/// a thread pointer update inside [`record_expediter_thread`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedExpediterLedger {
+    /// First-use initialization when `settings["workstream_expediter"]` does not
+    /// exist yet in SQLite. Refused if the row already exists.
+    Absent,
+    /// Existing `settings["workstream_expediter"]` row whose `thread` pointer
+    /// matches `None` (sweep committed, no thread launched yet) or `Some(prior)`
+    /// (in-place post or rotation). Refused if the row was deleted mid-flight or
+    /// `thread` drifted concurrently.
+    Existing(Option<ExpediterThreadState>),
+}
+
 /// Unvalidated inputs used to build [`RecordExpediterThreadRequest`].
 #[derive(Debug)]
 pub struct RecordExpediterThreadInput {
     pub config: ExpediterConfig,
+    /// Expected durable ledger state that authorized this update. Checked
+    /// atomically inside the sole-writer transaction so stale updates or
+    /// mid-flight deletions can never recreate, clobber, or double-advance the
+    /// ledger.
+    pub expected_ledger: ExpectedExpediterLedger,
     pub thread: ExpediterThreadState,
 }
 
@@ -645,11 +664,12 @@ pub struct RecordExpediterThreadInput {
 ///
 /// ```compile_fail
 /// use order_up_core::expediter::{ExpediterConfig, ExpediterThreadState};
-/// use order_up_db::RecordExpediterThreadRequest;
+/// use order_up_db::{ExpectedExpediterLedger, RecordExpediterThreadRequest};
 ///
 /// fn bypass(thread: ExpediterThreadState) {
 ///     let _ = RecordExpediterThreadRequest {
 ///         config: ExpediterConfig::default(),
+///         expected_ledger: ExpectedExpediterLedger::Absent,
 ///         thread,
 ///     };
 /// }
@@ -668,6 +688,7 @@ pub struct RecordExpediterThreadInput {
 #[derive(Debug)]
 pub struct RecordExpediterThreadRequest {
     config: ExpediterConfig,
+    expected_ledger: ExpectedExpediterLedger,
     thread: ExpediterThreadState,
 }
 
@@ -675,8 +696,71 @@ impl RecordExpediterThreadRequest {
     pub fn try_new(input: RecordExpediterThreadInput) -> Result<Self> {
         input.config.validate()?;
         input.thread.validate()?;
+        match &input.expected_ledger {
+            ExpectedExpediterLedger::Absent | ExpectedExpediterLedger::Existing(None) => {
+                if input.thread.rotations != 0
+                    || input.thread.turn_count != 1
+                    || input.thread.last_rotated_at.is_some()
+                    || input.thread.last_posted_at != input.thread.created_at
+                {
+                    return Err(OrderUpError::InvalidData(
+                        "initial expediter thread must start at turn 1 with 0 rotations and last_posted_at == created_at"
+                            .to_owned(),
+                    ));
+                }
+            }
+            ExpectedExpediterLedger::Existing(Some(prior)) => {
+                prior.validate()?;
+                let next_uuid = uuid::Uuid::parse_str(&input.thread.agent_id).map_err(|_| {
+                    OrderUpError::InvalidData(
+                        "expediter thread requires canonical UUID `agent_id`".to_owned(),
+                    )
+                })?;
+                let prior_uuid = uuid::Uuid::parse_str(&prior.agent_id).map_err(|_| {
+                    OrderUpError::InvalidData(
+                        "prior expediter thread requires canonical UUID `agent_id`".to_owned(),
+                    )
+                })?;
+                if next_uuid == prior_uuid {
+                    let expected_turn = prior.turn_count.checked_add(1).ok_or_else(|| {
+                        OrderUpError::InvalidData(
+                            "expediter thread turn_count saturated; rotation required".to_owned(),
+                        )
+                    })?;
+                    if input.thread.rotations != prior.rotations
+                        || input.thread.created_at != prior.created_at
+                        || input.thread.last_rotated_at != prior.last_rotated_at
+                        || input.thread.turn_count != expected_turn
+                        || input.thread.last_posted_at < prior.last_posted_at
+                    {
+                        return Err(OrderUpError::InvalidData(
+                            "in-place expediter thread update must advance turn_count by 1 with monotonic last_posted_at"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    let expected_rotations = prior.rotations.checked_add(1).ok_or_else(|| {
+                        OrderUpError::InvalidData(
+                            "expediter thread rotations counter saturated".to_owned(),
+                        )
+                    })?;
+                    if input.thread.rotations != expected_rotations
+                        || input.thread.turn_count != 1
+                        || input.thread.created_at < prior.last_posted_at
+                        || input.thread.last_posted_at != input.thread.created_at
+                        || input.thread.last_rotated_at != Some(input.thread.created_at)
+                    {
+                        return Err(OrderUpError::InvalidData(
+                            "rotated expediter thread must advance rotations by 1, reset turn_count to 1, and preserve monotonic timestamps"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
         Ok(Self {
             config: input.config,
+            expected_ledger: input.expected_ledger,
             thread: input.thread,
         })
     }
@@ -688,12 +772,49 @@ pub async fn record_expediter_thread(
     req: &RecordExpediterThreadRequest,
 ) -> std::result::Result<ExpediterState, OrderWriteError> {
     let raw_text = setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await?;
-    let mut state =
-        ExpediterState::try_parse_str(raw_text.as_deref(), Some(&req.config)).map_err(|_| {
-            OrderUpError::InvalidData(
-                order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE.to_owned(),
+    let mut state = match (&req.expected_ledger, raw_text.as_deref()) {
+        (ExpectedExpediterLedger::Absent, None) => {
+            ExpediterState::try_parse_str(None, Some(&req.config)).map_err(|_| {
+                OrderUpError::InvalidData(
+                    order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE.to_owned(),
+                )
+            })?
+        }
+        (ExpectedExpediterLedger::Absent, Some(raw)) => {
+            let _ = ExpediterState::try_parse_str(Some(raw), Some(&req.config)).map_err(|_| {
+                OrderUpError::InvalidData(
+                    order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE.to_owned(),
+                )
+            })?;
+            return Err(OrderUpError::InvalidData(
+                "expediter thread ledger already exists; refusing first-use initialization"
+                    .to_owned(),
             )
-        })?;
+            .into());
+        }
+        (ExpectedExpediterLedger::Existing(_), None) => {
+            return Err(OrderUpError::InvalidData(
+                "expediter thread ledger missing; refusing to recreate deleted ledger".to_owned(),
+            )
+            .into());
+        }
+        (ExpectedExpediterLedger::Existing(expected_prior), Some(raw)) => {
+            let parsed =
+                ExpediterState::try_parse_str(Some(raw), Some(&req.config)).map_err(|_| {
+                    OrderUpError::InvalidData(
+                        order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE.to_owned(),
+                    )
+                })?;
+            if parsed.thread != *expected_prior {
+                return Err(OrderUpError::InvalidData(
+                    "expediter thread ledger changed concurrently; refusing stale thread update"
+                        .to_owned(),
+                )
+                .into());
+            }
+            parsed
+        }
+    };
     state.thread = Some(req.thread.clone());
     let encoded = serde_json::to_value(&state)
         .map_err(|e| OrderUpError::InvalidData(format!("encode workstream_expediter: {e}")))?;
@@ -782,4 +903,328 @@ fn decode_owner_feedback_reviews(reviews_raw: &str) -> Option<(bool, Vec<u64>)> 
         }
     }
     Some((has_cr, review_ids.into_iter().collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OrderUpWriteDb;
+
+    fn sample_thread(
+        agent_id: uuid::Uuid,
+        created_at: i64,
+        turn_count: u32,
+        rotations: u32,
+        last_rotated_at: Option<i64>,
+    ) -> ExpediterThreadState {
+        ExpediterThreadState {
+            agent_id: agent_id.to_string(),
+            created_at,
+            turn_count,
+            last_posted_at: created_at,
+            rotations,
+            last_rotated_at,
+        }
+    }
+
+    #[test]
+    fn record_expediter_thread_request_enforces_single_step_transitions() {
+        let cfg = ExpediterConfig::default();
+        let id1 = uuid::Uuid::new_v4();
+        let id2 = uuid::Uuid::new_v4();
+
+        // Initial launch must start at turn 1, rotations 0, last_rotated_at None,
+        // and last_posted_at == created_at.
+        let init = sample_thread(id1, 10_000, 1, 0, None);
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Absent,
+                thread: init.clone(),
+            })
+            .is_ok()
+        );
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(None),
+                thread: init.clone(),
+            })
+            .is_ok()
+        );
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(None),
+                thread: sample_thread(id1, 10_000, 1, 1, Some(10_000)),
+            })
+            .is_err()
+        );
+        let mut init_bad_post_ts = init.clone();
+        init_bad_post_ts.last_posted_at = 10_010;
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(None),
+                thread: init_bad_post_ts,
+            })
+            .is_err()
+        );
+
+        // In-place post advances turn_count by 1 with monotonic last_posted_at.
+        let mut posted = init.clone();
+        posted.turn_count = 2;
+        posted.last_posted_at = 10_060;
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(init.clone())),
+                thread: posted.clone(),
+            })
+            .is_ok()
+        );
+
+        // In-place timestamp regression (`10_060 -> 10_000`) is rejected.
+        let mut regressed_post = posted.clone();
+        regressed_post.turn_count = 3;
+        regressed_post.last_posted_at = 10_000;
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(posted.clone())),
+                thread: regressed_post,
+            })
+            .is_err()
+        );
+
+        // Isolated UUID equivalence test: every non-UUID replacement field is valid
+        // (`created_at == last_posted_at == last_rotated_at == 10_060`, `turn_count == 1`,
+        // `rotations == 1`), differing ONLY in hex case of `id1`.
+        let mut same_id_rotated = sample_thread(id1, 10_060, 1, 1, Some(10_060));
+        same_id_rotated.agent_id = id1.to_string().to_ascii_uppercase();
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(init)),
+                thread: same_id_rotated,
+            })
+            .is_err()
+        );
+
+        // Replacement must change agent_id, advance rotations by 1, reset turn_count to 1,
+        // preserve monotonic timestamps (`created_at >= prior.last_posted_at`), and set
+        // `last_posted_at == created_at` and `last_rotated_at == Some(created_at)`.
+        let rotated = sample_thread(id2, 20_000, 1, 1, Some(20_000));
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(posted.clone())),
+                thread: rotated,
+            })
+            .is_ok()
+        );
+
+        // Replacement predating previous thread's last_posted_at (`10_050 < 10_060`) is rejected.
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(posted.clone())),
+                thread: sample_thread(id2, 10_050, 1, 1, Some(10_050)),
+            })
+            .is_err()
+        );
+
+        // Replacement with last_posted_at != created_at is rejected.
+        let mut rot_bad_post_ts = sample_thread(id2, 20_000, 1, 1, Some(20_000));
+        rot_bad_post_ts.last_posted_at = 20_010;
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(posted.clone())),
+                thread: rot_bad_post_ts,
+            })
+            .is_err()
+        );
+
+        // Double-advancing rotations or leaving turn_count != 1 is rejected.
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(posted.clone())),
+                thread: sample_thread(id2, 20_000, 1, 2, Some(20_000)),
+            })
+            .is_err()
+        );
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(posted)),
+                thread: sample_thread(id2, 20_000, 2, 1, Some(20_000)),
+            })
+            .is_err()
+        );
+
+        // Counter saturation: at `turn_count == u32::MAX`, in-place post is rejected
+        // (no unchanged/saturated snapshot can pass), while replacement rotation succeeds.
+        let max_turns = sample_thread(id1, 10_000, u32::MAX, 0, None);
+        let mut same_max_turns = max_turns.clone();
+        same_max_turns.last_posted_at = 10_060;
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(max_turns.clone())),
+                thread: same_max_turns,
+            })
+            .is_err()
+        );
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(max_turns)),
+                thread: sample_thread(id2, 20_000, 1, 1, Some(20_000)),
+            })
+            .is_ok()
+        );
+
+        // At `rotations == u32::MAX`, further rotation is rejected by checked increment.
+        let max_rotations = sample_thread(id1, 10_000, 40, u32::MAX, Some(10_000));
+        assert!(
+            RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+                config: cfg,
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(max_rotations)),
+                thread: sample_thread(id2, 20_000, 1, u32::MAX, Some(20_000)),
+            })
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn record_expediter_thread_advances_ledger_once_and_refuses_stale_cas() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (db, writer) = OrderUpWriteDb::open(&dir.path().join("exp.sqlite3"), 16, None)
+            .await
+            .unwrap();
+        let cfg = ExpediterConfig::default();
+        let id1 = uuid::Uuid::new_v4();
+        let id2 = uuid::Uuid::new_v4();
+        let id3 = uuid::Uuid::new_v4();
+
+        // 1. Existing(None) refuses when the settings row is absent (does not recreate a
+        // deleted or missing ledger).
+        let th1 = sample_thread(id1, 10_000, 1, 0, None);
+        let missing_row_req = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg.clone(),
+            expected_ledger: ExpectedExpediterLedger::Existing(None),
+            thread: th1.clone(),
+        })
+        .unwrap();
+        assert!(db.record_expediter_thread(missing_row_req).await.is_err());
+        assert!(db
+            .setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_none());
+
+        // 2. Explicit first-use Absent initialization succeeds once on an empty DB, then
+        // refuses a duplicate Absent write once the row exists.
+        let first_use_req = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg.clone(),
+            expected_ledger: ExpectedExpediterLedger::Absent,
+            thread: th1.clone(),
+        })
+        .unwrap();
+        let st1 = db.record_expediter_thread(first_use_req).await.unwrap();
+        assert_eq!(st1.thread.as_ref(), Some(&th1));
+
+        let dup_absent = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg.clone(),
+            expected_ledger: ExpectedExpediterLedger::Absent,
+            thread: sample_thread(id2, 10_050, 1, 0, None),
+        })
+        .unwrap();
+        assert!(db.record_expediter_thread(dup_absent).await.is_err());
+
+        // 3. Rotation from th1 -> th2 succeeds once and increments rotations 0 -> 1.
+        let th2 = sample_thread(id2, 20_000, 1, 1, Some(20_000));
+        let rot1 = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg.clone(),
+            expected_ledger: ExpectedExpediterLedger::Existing(Some(th1.clone())),
+            thread: th2.clone(),
+        })
+        .unwrap();
+        let st2 = db.record_expediter_thread(rot1).await.unwrap();
+        assert_eq!(st2.thread.as_ref(), Some(&th2));
+
+        // 4. Stale concurrent rotation built against th1 is refused without overwriting th2
+        // or double-advancing the ledger.
+        let stale_rot = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg.clone(),
+            expected_ledger: ExpectedExpediterLedger::Existing(Some(th1)),
+            thread: sample_thread(id3, 20_010, 1, 1, Some(20_010)),
+        })
+        .unwrap();
+        assert!(db.record_expediter_thread(stale_rot).await.is_err());
+
+        let persisted = db
+            .setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded = ExpediterState::try_parse(Some(&persisted), None).unwrap();
+        assert_eq!(decoded.thread, Some(th2.clone()));
+
+        // 5. Deleting the ledger mid-flight causes Existing(Some(th2)) to fail closed
+        // without recreating a blank ledger.
+        db.delete_setting(WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned())
+            .await
+            .unwrap();
+        let after_del = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg.clone(),
+            expected_ledger: ExpectedExpediterLedger::Existing(Some(th2)),
+            thread: sample_thread(id3, 30_000, 1, 2, Some(30_000)),
+        })
+        .unwrap();
+        assert!(db.record_expediter_thread(after_del).await.is_err());
+        assert!(db
+            .setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_none());
+
+        // 6. Existing(None) succeeds once when a committed sweep ledger exists with
+        // `thread: None`, then refuses a duplicate Existing(None) write.
+        let sweep_only = ExpediterState {
+            config: cfg.clone(),
+            last_sweep_at: Some(29_900),
+            ..ExpediterState::default()
+        };
+        db.set_setting(
+            WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+            serde_json::to_value(&sweep_only).unwrap(),
+        )
+        .await
+        .unwrap();
+        let th_init_existing = sample_thread(id3, 30_000, 1, 0, None);
+        let init_existing_req = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg.clone(),
+            expected_ledger: ExpectedExpediterLedger::Existing(None),
+            thread: th_init_existing.clone(),
+        })
+        .unwrap();
+        let st_existing = db.record_expediter_thread(init_existing_req).await.unwrap();
+        assert_eq!(st_existing.last_sweep_at, Some(29_900));
+        assert_eq!(st_existing.thread.as_ref(), Some(&th_init_existing));
+
+        let dup_existing_none = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: cfg,
+            expected_ledger: ExpectedExpediterLedger::Existing(None),
+            thread: sample_thread(id1, 30_050, 1, 0, None),
+        })
+        .unwrap();
+        assert!(db.record_expediter_thread(dup_existing_none).await.is_err());
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        writer.run(shutdown).await.unwrap();
+    }
 }

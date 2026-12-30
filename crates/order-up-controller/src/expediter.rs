@@ -11,11 +11,13 @@
 //! - Manages one dedicated Paseo `"Order Up Expediter"` thread labeled
 //!   `order-up.role=workstream-expediter`:
 //!   - Verifies exact inspected agent identity, `order-up.role=workstream-expediter`,
-//!     and absence of worker-owned labels before sending or archiving.
+//!     and absence of worker-owned labels before sending or rotating.
 //!   - Requires confirmed `idle` status with no pending permissions (strict
 //!     allowlist); defers on unknown/busy statuses and non-404 inspection errors.
-//!   - Rechecks the old thread immediately before archiving so an owner turn
-//!     that started during replacement launch is never archived.
+//!   - Retains the prior dedicated Expediter thread on rotation without calling
+//!     unconditional `archive_agent` (avoiding the inspect-then-archive race on
+//!     stock Paseo) and advances the durable thread ledger once via compare-and-swap
+//!     after a successful replacement launch.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,8 +34,8 @@ use order_up_core::expediter::{
     EXPEDITER_PASEO_ROLE,
 };
 use order_up_db::{
-    ExpediterSweepOutcome, OrderUpWriteDb, RecordExpediterSweepInput, RecordExpediterSweepRequest,
-    RecordExpediterThreadInput, RecordExpediterThreadRequest,
+    ExpectedExpediterLedger, ExpediterSweepOutcome, OrderUpWriteDb, RecordExpediterSweepInput,
+    RecordExpediterSweepRequest, RecordExpediterThreadInput, RecordExpediterThreadRequest,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -103,8 +105,8 @@ fn is_confirmed_idle(insp: &AgentInspection) -> bool {
 }
 
 fn is_explicit_gone(insp: &AgentInspection) -> bool {
-    insp.archived
-        || (!insp.pending_permissions && insp.status.trim().eq_ignore_ascii_case("closed"))
+    !insp.pending_permissions
+        && (insp.archived || insp.status.trim().eq_ignore_ascii_case("closed"))
 }
 
 /// Runs one deterministic Shadow Expediter sweep and (when enabled, unheld, and
@@ -225,27 +227,27 @@ async fn sync_expediter_paseo_thread(
 
     struct ThreadPostPlan {
         agent_uuid: Uuid,
-        thread: ExpediterThreadState,
+        prior_thread: ExpediterThreadState,
     }
 
     struct ThreadRotatePlan {
-        archive_old: Option<Uuid>,
-        prior_rotations: u32,
+        prior_thread: Option<ExpediterThreadState>,
+        retained_prior: Option<Uuid>,
         reason: Option<ThreadRotationReason>,
     }
 
     enum ThreadAction {
         Defer,
         PostToLive(Box<ThreadPostPlan>),
-        Rotate(ThreadRotatePlan),
+        Rotate(Box<ThreadRotatePlan>),
     }
 
     let action = match existing {
-        None => ThreadAction::Rotate(ThreadRotatePlan {
-            archive_old: None,
-            prior_rotations: 0,
+        None => ThreadAction::Rotate(Box::new(ThreadRotatePlan {
+            prior_thread: None,
+            retained_prior: None,
             reason: None,
-        }),
+        })),
         Some(th) => match Uuid::parse_str(&th.agent_id) {
             Err(_) => {
                 tracing::warn!(
@@ -258,15 +260,15 @@ async fn sync_expediter_paseo_thread(
                     if !is_owned_expediter_agent(&insp, agent_uuid) {
                         tracing::warn!(
                             stored_id = %agent_uuid,
-                            "order-up expediter: stored thread does not match owned Expediter role; refusing to message or archive"
+                            "order-up expediter: stored thread does not match owned Expediter role; refusing to message or rotate"
                         );
                         ThreadAction::Defer
                     } else if is_explicit_gone(&insp) {
-                        ThreadAction::Rotate(ThreadRotatePlan {
-                            archive_old: None,
-                            prior_rotations: th.rotations,
+                        ThreadAction::Rotate(Box::new(ThreadRotatePlan {
+                            prior_thread: Some(th.clone()),
+                            retained_prior: None,
                             reason: rotation_due,
-                        })
+                        }))
                     } else if !is_confirmed_idle(&insp) {
                         let status = order_up_core::land_queue::scrub_secrets(&insp.status);
                         tracing::debug!(
@@ -277,25 +279,25 @@ async fn sync_expediter_paseo_thread(
                         );
                         ThreadAction::Defer
                     } else if let Some(reason) = rotation_due {
-                        ThreadAction::Rotate(ThreadRotatePlan {
-                            archive_old: Some(agent_uuid),
-                            prior_rotations: th.rotations,
+                        ThreadAction::Rotate(Box::new(ThreadRotatePlan {
+                            prior_thread: Some(th.clone()),
+                            retained_prior: Some(agent_uuid),
                             reason: Some(reason),
-                        })
+                        }))
                     } else {
                         ThreadAction::PostToLive(Box::new(ThreadPostPlan {
                             agent_uuid,
-                            thread: th.clone(),
+                            prior_thread: th.clone(),
                         }))
                     }
                 }
                 Err(AdapterError::Refused {
                     status: Some(404), ..
-                }) => ThreadAction::Rotate(ThreadRotatePlan {
-                    archive_old: None,
-                    prior_rotations: th.rotations,
+                }) => ThreadAction::Rotate(Box::new(ThreadRotatePlan {
+                    prior_thread: Some(th.clone()),
+                    retained_prior: None,
                     reason: rotation_due,
-                }),
+                })),
                 Err(err) => {
                     let sanitized = order_up_core::land_queue::scrub_secrets(&err.to_string());
                     tracing::warn!(
@@ -311,23 +313,48 @@ async fn sync_expediter_paseo_thread(
 
     match action {
         ThreadAction::Defer => Ok(()),
-        ThreadAction::PostToLive(mut post) => {
+        ThreadAction::PostToLive(post) => {
             if new_proposals.is_empty() {
                 return Ok(());
             }
-            let digest = build_thread_digest(state, new_proposals, now_unix);
-            paseo.send_agent(post.agent_uuid, &digest).await?;
-            post.thread.turn_count = post.thread.turn_count.saturating_add(1);
-            post.thread.last_posted_at = now_unix;
+            let next_turn = post.prior_thread.turn_count.checked_add(1).ok_or_else(|| {
+                anyhow::anyhow!("expediter thread turn_count saturated; refusing in-place post")
+            })?;
+            let mut updated_thread = post.prior_thread.clone();
+            updated_thread.turn_count = next_turn;
+            updated_thread.last_posted_at = now_unix;
+            // Validate transition invariants (monotonic timestamps, checked counter)
+            // before sending a turn to Paseo.
             let req = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
                 config: cfg.clone(),
-                thread: post.thread,
+                expected_ledger: ExpectedExpediterLedger::Existing(Some(post.prior_thread)),
+                thread: updated_thread,
             })?;
+            let digest = build_thread_digest(state, new_proposals, now_unix);
+            paseo.send_agent(post.agent_uuid, &digest).await?;
             let _ = db.record_expediter_thread(req).await?;
             report.thread_posted = true;
             Ok(())
         }
         ThreadAction::Rotate(plan) => {
+            // Validate rotation counter and monotonic timestamp BEFORE launching a
+            // replacement agent in Paseo so an unrecordable transition never spawns a thread.
+            let (rotated, rotations, last_rotated_at) = match &plan.prior_thread {
+                Some(prior) => {
+                    let next_rotations = prior.rotations.checked_add(1).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "expediter thread rotations counter saturated; refusing rotation"
+                        )
+                    })?;
+                    if now_unix < prior.last_posted_at {
+                        anyhow::bail!(
+                            "expediter sweep clock predates prior thread last_posted_at; refusing rotation"
+                        );
+                    }
+                    (true, next_rotations, Some(now_unix))
+                }
+                None => (false, 0, None),
+            };
             let (provider, model, mode, cwd) = resolve_expediter_actor(db, paseo, config).await?;
             let prompt = build_thread_handoff(state, plan.reason, new_proposals, now_unix);
             let new_agent_id = paseo
@@ -340,58 +367,37 @@ async fn sync_expediter_paseo_thread(
                     prompt,
                 })
                 .await?;
-            // Recheck the old agent right before archiving so an owner turn
-            // that started during provider resolution/launch is never archived.
-            if let Some(old_id) = plan.archive_old {
-                match paseo.inspect_expediter_agent(old_id).await {
-                    Ok(recheck)
-                        if is_owned_expediter_agent(&recheck, old_id)
-                            && is_confirmed_idle(&recheck) =>
-                    {
-                        if let Err(err) = paseo.archive_agent(old_id).await {
-                            let sanitized =
-                                order_up_core::land_queue::scrub_secrets(&err.to_string());
-                            tracing::warn!(
-                                old_agent_id = %old_id,
-                                error = %sanitized,
-                                "order-up expediter: failed to archive rotated Expediter thread"
-                            );
-                        }
-                    }
-                    Ok(recheck) => {
-                        let status = order_up_core::land_queue::scrub_secrets(&recheck.status);
-                        tracing::warn!(
-                            old_agent_id = %old_id,
-                            %status,
-                            pending_permissions = recheck.pending_permissions,
-                            "order-up expediter: skipping archive because old thread is no longer confirmed idle owned Expediter"
-                        );
-                    }
-                    Err(err) => {
-                        let sanitized = order_up_core::land_queue::scrub_secrets(&err.to_string());
-                        tracing::warn!(
-                            old_agent_id = %old_id,
-                            error = %sanitized,
-                            "order-up expediter: skipping archive because pre-archive inspect failed"
-                        );
-                    }
-                }
+            if plan
+                .prior_thread
+                .as_ref()
+                .and_then(|prior| Uuid::parse_str(&prior.agent_id).ok())
+                == Some(new_agent_id)
+            {
+                anyhow::bail!(
+                    "replacement Expediter thread returned the prior agent_id; refusing to advance ledger"
+                );
             }
-            let rotated = existing.is_some();
+            // Retain the prior dedicated Expediter thread without calling unconditional
+            // `paseo.archive_agent`: stock Paseo lacks an atomic conditional idle-archive
+            // check, so inspect-then-archive can race with an intervening owner turn.
+            if let Some(old_id) = plan.retained_prior {
+                tracing::debug!(
+                    old_agent_id = %old_id,
+                    new_agent_id = %new_agent_id,
+                    "order-up expediter: retaining prior Expediter thread after rotation"
+                );
+            }
             let thread = ExpediterThreadState {
                 agent_id: new_agent_id.to_string(),
                 created_at: now_unix,
                 turn_count: 1,
                 last_posted_at: now_unix,
-                rotations: if rotated {
-                    plan.prior_rotations.saturating_add(1)
-                } else {
-                    plan.prior_rotations
-                },
-                last_rotated_at: rotated.then_some(now_unix),
+                rotations,
+                last_rotated_at,
             };
             let req = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
                 config: cfg.clone(),
+                expected_ledger: ExpectedExpediterLedger::Existing(plan.prior_thread),
                 thread,
             })?;
             let _ = db.record_expediter_thread(req).await?;
