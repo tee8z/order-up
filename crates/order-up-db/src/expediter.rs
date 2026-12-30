@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use order_up_core::config::ProjectRegistry;
 use order_up_core::expediter::{
     parse_json_no_duplicate_keys, ExpediterConfig, ExpediterMode, ExpediterProposal,
-    ExpediterState, ExpediterSweepPlan, ExpediterThreadState, RunDriveInput,
+    ExpediterState, ExpediterSummary, ExpediterSweepPlan, ExpediterThreadState, RunDriveInput,
     WORKSTREAM_EXPEDITER_SETTING_KEY,
 };
 use order_up_core::lessons::pr_revise_inputs;
@@ -67,6 +67,27 @@ pub(crate) async fn read_expediter_status_json(
         match ExpediterState::try_parse_str(Some(&raw), None) {
             Ok(state) => serde_json::to_value(&state).unwrap_or_else(|_| fixed_corrupt()),
             Err(_) => fixed_corrupt(),
+        },
+    ))
+}
+
+/// Strictly decodes `settings["workstream_expediter"]` from raw JSON text
+/// (rejecting duplicate keys recursively) and projects aggregate-only telemetry
+/// for `GET /api/v1/summary`.
+///
+/// Never exposes per-run metadata, PR URLs, proposal reasons, thread IDs,
+/// cooldown keys, or raw parser diagnostics.
+pub(crate) async fn read_expediter_summary(
+    conn: &mut SqliteConnection,
+    now_unix: i64,
+) -> Result<Option<ExpediterSummary>> {
+    let Some(raw) = setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        match ExpediterState::try_parse_str(Some(&raw), None) {
+            Ok(state) => ExpediterSummary::from_state(&state, now_unix),
+            Err(_) => ExpediterSummary::corrupt(),
         },
     ))
 }

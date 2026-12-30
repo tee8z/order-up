@@ -1,5 +1,7 @@
 //! Router and HTTP/1 integration tests for `order-up-server`.
 
+mod support;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2204,4 +2206,365 @@ async fn summary_and_workstreams_share_owner_attention_with_legacy_questions() {
             assert_eq!(data["needsYou"], fixture["items"]);
         }
     }
+}
+
+#[tokio::test]
+async fn summary_exposes_aggregate_only_expediter_without_per_run_or_stale_leakage() {
+    use order_up_core::expediter::{
+        DriveStateCounts, ExpediterActionKind, ExpediterConfig, ExpediterMode, ExpediterProposal,
+        ExpediterState, ExpediterSweepPlan, ExpediterThreadState, ThreadDriveState,
+        TrackedRunDrive, MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let (tmp, mut state) = seed_fixture().await;
+    let base_now = 1_800_000_000i64;
+    state.make_mut().fixed_now = Some(time::OffsetDateTime::from_unix_timestamp(base_now).unwrap());
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+
+    // 1. Absent setting omits `expediter` cleanly and preserves security headers & baseline counts.
+    let (status, headers, baseline_body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    let baseline: Value = serde_json::from_slice(&baseline_body).unwrap();
+    assert!(baseline.get("expediter").is_none());
+    let base_needs_you = baseline["needsYouCount"].as_u64().unwrap();
+    let base_signals = baseline["signalsCount"].as_u64().unwrap();
+    let base_active = baseline["activeRuns"].as_u64().unwrap();
+
+    // 2. Fresh shadow sweep with sensitive sentinels exposes strict camelCase aggregates only
+    //    and never leaks per-run/PR/thread/reason fields or alters sidebar counts.
+    let mut exp = ExpediterState {
+        config: ExpediterConfig::default(),
+        thread: Some(ExpediterThreadState {
+            agent_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+            created_at: base_now - 60,
+            turn_count: 2,
+            last_posted_at: base_now,
+            rotations: 0,
+            last_rotated_at: None,
+        }),
+        ..Default::default()
+    };
+    let first_plan = ExpediterSweepPlan {
+        drive_counts: DriveStateCounts {
+            driving: 1,
+            waiting_external: 3,
+            needs_owner: 2,
+            done: 19,
+            parked: 1,
+        },
+        tracked_runs: vec![TrackedRunDrive {
+            run_id: "SENTINEL-RUN-ID-42".to_owned(),
+            identifier: "SENTINEL-ISSUE-42".to_owned(),
+            target_id: "SENTINEL-TARGET-PRIVATE".to_owned(),
+            stage: "pr_open".to_owned(),
+            drive_state: ThreadDriveState::WaitingExternal,
+            reason: "SENTINEL-TRACKED-REASON".to_owned(),
+            updated_at: base_now - 30,
+            pr_url: Some("https://github.com/acme/sentinel-repo/pull/42".to_owned()),
+        }],
+        proposals: vec![ExpediterProposal {
+            fingerprint: "sentinel-fp-42".to_owned(),
+            run_id: "SENTINEL-RUN-ID-42".to_owned(),
+            identifier: "SENTINEL-ISSUE-42".to_owned(),
+            target_id: "SENTINEL-TARGET-PRIVATE".to_owned(),
+            pr_url: Some("https://github.com/acme/sentinel-repo/pull/42".to_owned()),
+            drive_state: ThreadDriveState::WaitingExternal,
+            action: ExpediterActionKind::NudgeOwnerOrAutoLand,
+            reason: "SENTINEL-PROPOSAL-REASON".to_owned(),
+            proposed_at: base_now,
+        }],
+    };
+    exp.apply_sweep(&first_plan, base_now);
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&exp).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_text = String::from_utf8(body.clone()).unwrap();
+    for forbidden in [
+        "SENTINEL-RUN-ID-42",
+        "SENTINEL-ISSUE-42",
+        "SENTINEL-TARGET-PRIVATE",
+        "SENTINEL-TRACKED-REASON",
+        "SENTINEL-PROPOSAL-REASON",
+        "sentinel-repo",
+        "sentinel-fp-42",
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "last_summary",
+        "tracked_runs",
+        "recent_proposals",
+        "drive_counts",
+        "pending_proposals_count",
+        "waiting_external",
+        "needs_owner",
+    ] {
+        assert!(
+            !raw_text.contains(forbidden),
+            "summary response leaked forbidden token `{forbidden}`: {raw_text}"
+        );
+    }
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["needsYouCount"].as_u64().unwrap(), base_needs_you);
+    assert_eq!(json["signalsCount"].as_u64().unwrap(), base_signals);
+    assert_eq!(json["activeRuns"].as_u64().unwrap(), base_active);
+    assert_eq!(
+        json["expediter"],
+        json!({
+            "mode": "shadow",
+            "corrupt": false,
+            "driveCounts": {
+                "driving": 1,
+                "waitingExternal": 3,
+                "needsOwner": 2,
+                "done": 19,
+                "parked": 1
+            },
+            "pendingProposalsCount": 1
+        })
+    );
+
+    // 3. Fresh empty sweep after earlier proposals updates driveCounts while preserving
+    //    bounded shadow history count (matching Health for shadow mode).
+    let t2 = base_now + 300;
+    state.make_mut().fixed_now = Some(time::OffsetDateTime::from_unix_timestamp(t2 + 15).unwrap());
+    let empty_plan = ExpediterSweepPlan {
+        drive_counts: DriveStateCounts {
+            driving: 0,
+            waiting_external: 0,
+            needs_owner: 0,
+            done: 25,
+            parked: 0,
+        },
+        tracked_runs: Vec::new(),
+        proposals: Vec::new(),
+    };
+    assert!(exp.apply_sweep(&empty_plan, t2).is_empty());
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&exp).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["expediter"],
+        json!({
+            "mode": "shadow",
+            "corrupt": false,
+            "driveCounts": {
+                "driving": 0,
+                "waitingExternal": 0,
+                "needsOwner": 0,
+                "done": 25,
+                "parked": 0
+            },
+            "pendingProposalsCount": 1
+        })
+    );
+
+    // 4. Stale sweep scrubs driveCounts and pendingProposalsCount cleanly.
+    state.make_mut().fixed_now = Some(
+        time::OffsetDateTime::from_unix_timestamp(t2 + MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS + 1)
+            .unwrap(),
+    );
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["expediter"],
+        json!({
+            "mode": "shadow",
+            "corrupt": false,
+            "driveCounts": null,
+            "pendingProposalsCount": 0
+        })
+    );
+
+    // 5. Future timestamp (`last_sweep_at > fixed_now`) scrubs counts fail-closed.
+    state.make_mut().fixed_now = Some(time::OffsetDateTime::from_unix_timestamp(t2 - 10).unwrap());
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["expediter"],
+        json!({
+            "mode": "shadow",
+            "corrupt": false,
+            "driveCounts": null,
+            "pendingProposalsCount": 0
+        })
+    );
+
+    // 6. Disabled (`off`) mode scrubs leftover counts/proposals even with fresh timestamp.
+    state.make_mut().fixed_now = Some(time::OffsetDateTime::from_unix_timestamp(t2 + 15).unwrap());
+    let mut off_exp = exp.clone();
+    off_exp.config.mode = ExpediterMode::Off;
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&off_exp).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["expediter"],
+        json!({
+            "mode": "off",
+            "corrupt": false,
+            "driveCounts": null,
+            "pendingProposalsCount": 0
+        })
+    );
+
+    // 6b. Live controller switched to `off` overrides a fresh `shadow` SQLite ledger
+    //     (matching Health when sweeps stop without rewriting the stored ledger).
+    state.make_mut().fixed_now = Some(time::OffsetDateTime::from_unix_timestamp(t2 + 15).unwrap());
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&exp).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let ctrl_tmp = TempDir::new().unwrap();
+    let (write_db, writer) =
+        order_up_db::OrderUpWriteDb::open(&ctrl_tmp.path().join("ctrl.sqlite3"), 8, None)
+            .await
+            .unwrap();
+    let ctrl_cancel = CancellationToken::new();
+    let writer_handle = tokio::spawn({
+        let cancel = ctrl_cancel.clone();
+        async move { writer.run(cancel).await }
+    });
+    let off_ctrl_cfg: order_up_controller::ControllerConfig = serde_json::from_value(json!({
+        "state": ctrl_tmp.path().join("state"),
+        "runtime": "local",
+        "owner": "alice",
+        "repositories": {},
+        "expediter": { "mode": "off" },
+    }))
+    .unwrap();
+    let off_deps =
+        support::build_hermetic_controller_deps(off_ctrl_cfg, Arc::new(write_db), ctrl_tmp.path());
+    state.make_mut().controller = Some(Arc::new(order_up_controller::Controller::new(off_deps)));
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["expediter"],
+        json!({
+            "mode": "off",
+            "corrupt": false,
+            "driveCounts": null,
+            "pendingProposalsCount": 0
+        })
+    );
+    state.make_mut().controller = None;
+    ctrl_cancel.cancel();
+    let _ = writer_handle.await;
+
+    // 7. Duplicate key inside `cooldowns` of an otherwise 100% valid ledger emits fixed
+    //    safe corrupt marker without leaking parser keys.
+    let valid_json = serde_json::to_string(&exp).unwrap();
+    let corrupt_raw = valid_json.replacen(
+        r#""cooldowns":{"#,
+        r#""cooldowns":{"dup_secret_token_999":1800000000,"dup_secret_token_999":1800000001,"#,
+        1,
+    );
+    assert_ne!(corrupt_raw, valid_json);
+    assert!(
+        serde_json::from_str::<ExpediterState>(&corrupt_raw).is_ok(),
+        "fixture must remain valid under permissive serde_json so duplicate-key rejection is isolated"
+    );
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(&corrupt_raw)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (status, _, body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_corrupt = String::from_utf8(body.clone()).unwrap();
+    assert!(!raw_corrupt.contains("dup_secret_token_999"));
+    assert!(!raw_corrupt.contains("duplicate"));
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["expediter"],
+        json!({
+            "mode": "shadow",
+            "corrupt": true,
+            "driveCounts": null,
+            "pendingProposalsCount": 0
+        })
+    );
 }
