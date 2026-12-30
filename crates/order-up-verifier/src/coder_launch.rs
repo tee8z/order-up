@@ -33,7 +33,9 @@ const DIR_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLL
 const SANDBOX_PROXY_DIR: &str = "/run/order-up-proxy";
 const SANDBOX_PROXY_SOCKET: &str = "/run/order-up-proxy/proxy.sock";
 const MAX_PROXY_CONNS: usize = 128;
+const PROXY_THREAD_STACK_BYTES: usize = 128 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_IO_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const BRIDGE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 static SUPERVISED_CHILD_PID: AtomicI32 = AtomicI32::new(0);
@@ -62,9 +64,9 @@ impl SharedHostNetConfig {
 }
 
 /// Isolated private network namespace configuration (`--unshare-all`, no `--share-net`).
-/// Host launcher bridges a per-session Unix socket to the upstream loopback Squid proxy,
-/// and in-sandbox `socat` exposes an unprivileged loopback port before `exec`ing
-/// `order-up-cook-ipc`.
+/// Host launcher bridges a per-session Unix socket (mounted read-only) to the upstream loopback
+/// Squid proxy, and `order-up-cook-ipc` scopes Landlock/FDs before in-sandbox `socat` exposes an
+/// unprivileged loopback port and `exec`s the provider binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrivateNetProxyConfig {
     upstream_addr: SocketAddr,
@@ -144,9 +146,10 @@ fn sandbox_proxy_port(upstream_port: u16) -> u16 {
 
 fn private_net_bootstrap_script(sandbox_port: u16, socket_path: &str) -> String {
     // Check `/proc/net/tcp` for our unprivileged loopback listener (state 0A = LISTEN)
-    // without touching Squid or spawning extra processes.
+    // without touching Squid. `max-children` matches `MAX_PROXY_CONNS` so a sandbox
+    // process cannot fork-bomb `socat` past the host permit ceiling.
     format!(
-        "socat TCP-LISTEN:{sandbox_port},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:{socket_path} </dev/null >/dev/null 2>&1 &\n\
+        "socat TCP-LISTEN:{sandbox_port},bind=127.0.0.1,reuseaddr,fork,max-children={MAX_PROXY_CONNS} UNIX-CONNECT:{socket_path} </dev/null >/dev/null 2>&1 &\n\
          socat_pid=$!\n\
          ready=0\n\
          for ((i = 0; i < 200; i++)); do\n\
@@ -162,6 +165,40 @@ fn private_net_bootstrap_script(sandbox_port: u16, socket_path: &str) -> String 
          fi\n\
          exec \"$@\""
     )
+}
+
+fn build_private_net_proxy_mount_args(proxy_dir_fd: libc::c_int) -> Vec<String> {
+    // Mount `/run/order-up-proxy` read-only: on Linux `connect(2)` to a Unix domain socket
+    // succeeds on a read-only mount while preventing writes/unlinks against host `/tmp`.
+    vec![
+        "--dir".into(),
+        "/run".into(),
+        "--ro-bind-fd".into(),
+        proxy_dir_fd.to_string(),
+        SANDBOX_PROXY_DIR.into(),
+    ]
+}
+
+fn append_sandbox_exec_args(
+    args: &mut Vec<String>,
+    ipc_scope: &str,
+    network_mode: &NetworkMode,
+    binary: &str,
+    arguments: &[String],
+) {
+    // Run `order-up-cook-ipc` BEFORE the private-net bootstrap so `socat` and its children
+    // inherit `close_range(3, ~0, 0)`, `PR_SET_NO_NEW_PRIVS`, and Landlock scoping.
+    args.push(ipc_scope.to_owned());
+    if let NetworkMode::PrivateNetProxy(net) = network_mode {
+        args.extend([
+            "/bin/bash".into(),
+            "-c".into(),
+            net.bootstrap_script(SANDBOX_PROXY_SOCKET),
+            "_".into(),
+        ]);
+    }
+    args.push(binary.to_owned());
+    args.extend(arguments.iter().cloned());
 }
 
 struct ConnPermit {
@@ -204,15 +241,27 @@ fn proxy_unix_to_tcp(mut unix_stream: UnixStream, upstream_addr: SocketAddr, _pe
         return;
     };
     let _ = tcp_stream.set_nodelay(true);
+    let _ = unix_stream.set_read_timeout(Some(PROXY_IO_IDLE_TIMEOUT));
+    let _ = unix_stream.set_write_timeout(Some(PROXY_IO_IDLE_TIMEOUT));
+    let _ = tcp_stream.set_read_timeout(Some(PROXY_IO_IDLE_TIMEOUT));
+    let _ = tcp_stream.set_write_timeout(Some(PROXY_IO_IDLE_TIMEOUT));
     let (Ok(mut unix_reader), Ok(mut tcp_writer)) =
         (unix_stream.try_clone(), tcp_stream.try_clone())
     else {
         return;
     };
-    let upload = thread::spawn(move || {
-        let _ = io::copy(&mut unix_reader, &mut tcp_writer);
-        let _ = tcp_writer.shutdown(Shutdown::Write);
-    });
+    let Ok(upload) = thread::Builder::new()
+        .name("order-up-proxy-upload".into())
+        .stack_size(PROXY_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let _ = io::copy(&mut unix_reader, &mut tcp_writer);
+            let _ = tcp_writer.shutdown(Shutdown::Write);
+        })
+    else {
+        let _ = unix_stream.shutdown(Shutdown::Both);
+        let _ = tcp_stream.shutdown(Shutdown::Both);
+        return;
+    };
     let _ = io::copy(&mut tcp_stream, &mut unix_stream);
     let _ = unix_stream.shutdown(Shutdown::Write);
     let _ = upload.join();
@@ -349,6 +398,7 @@ fn start_bridge_with_source<S: AcceptSource>(
                                 if let Some(permit) = ConnPermit::try_acquire(&active_conns) {
                                     let _ = thread::Builder::new()
                                         .name("order-up-proxy-conn".into())
+                                        .stack_size(PROXY_THREAD_STACK_BYTES)
                                         .spawn(move || {
                                             proxy_unix_to_tcp(stream, upstream_addr, permit);
                                         });
@@ -397,8 +447,16 @@ impl PreparedProxyBridge {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .context("chmod proxy bridge temp dir")?;
         let sock_path = dir.path().join("proxy.sock");
-        let listener =
-            UnixListener::bind(&sock_path).context("bind sandbox proxy bridge Unix socket")?;
+        // Tighten umask around `bind(2)` so `proxy.sock` is never momentarily group-accessible
+        // before `set_permissions(0o600)`.
+        // SAFETY: `umask` is process-local and single-threaded here before `fork()`.
+        let prev_umask = unsafe { libc::umask(0o077) };
+        let bind_res = UnixListener::bind(&sock_path);
+        // SAFETY: restore prior process umask unconditionally.
+        unsafe {
+            libc::umask(prev_umask);
+        }
+        let listener = bind_res.context("bind sandbox proxy bridge Unix socket")?;
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
             .context("chmod sandbox proxy bridge Unix socket")?;
         listener
@@ -632,9 +690,12 @@ fn supervise_child_with_pidfd(
         return Ok(SupervisedExit::BridgeFailed(BridgeFailure { detail }));
     }
 
-    let status = child.wait().context("wait for bwrap child")?;
+    // Clear `SUPERVISED_CHILD_PID` and restore `SIG_DFL` *before* reaping the child so a
+    // late signal cannot target a freshly recycled PID after `wait()` completes (`pidfd`
+    // POLLIN already guarantees the child has exited).
     SUPERVISED_CHILD_PID.store(0, Ordering::Release);
     install_signal_forwarders(libc::SIG_DFL);
+    let status = child.wait().context("wait for bwrap child")?;
     running_bridge.stop();
     drop(running_bridge);
 
@@ -644,6 +705,33 @@ fn supervise_child_with_pidfd(
         Ok(SupervisedExit::Signaled(ChildSignalStatus { signal }))
     } else {
         Ok(SupervisedExit::Exited(ChildExitStatus { code: 1 }))
+    }
+}
+
+struct KeptFdGuard(Vec<libc::c_int>);
+
+impl KeptFdGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn as_mut_vec(&mut self) -> &mut Vec<libc::c_int> {
+        &mut self.0
+    }
+
+    fn as_slice(&self) -> &[libc::c_int] {
+        &self.0
+    }
+
+    fn close_all(&mut self) {
+        close_kept_fds(&self.0);
+        self.0.clear();
+    }
+}
+
+impl Drop for KeptFdGuard {
+    fn drop(&mut self) {
+        self.close_all();
     }
 }
 
@@ -729,10 +817,10 @@ fn run_supervised_bwrap(
     let running_bridge = match prepared_bridge.start() {
         Ok(bridge) => bridge,
         Err(err) => {
-            let _ = child.kill();
-            let _ = child.wait();
             SUPERVISED_CHILD_PID.store(0, Ordering::Release);
             install_signal_forwarders(libc::SIG_DFL);
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(err);
         }
     };
@@ -1125,7 +1213,7 @@ pub fn run_coder_launch(
     }
     std::env::set_current_dir("/")?;
 
-    let mut kept_fds: Vec<libc::c_int> = Vec::new();
+    let mut kept_fds = KeptFdGuard::new();
     let mut args: Vec<String> = vec![
         "--unshare-all".into(),
         "--new-session".into(),
@@ -1206,12 +1294,12 @@ pub fn run_coder_launch(
             account.gid,
             home.display()
         ),
-        &mut kept_fds,
+        kept_fds.as_mut_vec(),
     )?);
     args.extend(account_file(
         "group",
         &format!("order-up-cook:x:{}:\n", account.gid),
-        &mut kept_fds,
+        kept_fds.as_mut_vec(),
     )?);
     args.extend(["--tmpfs".into(), home.to_string_lossy().into_owned()]);
 
@@ -1237,7 +1325,7 @@ pub fn run_coder_launch(
         let state_host = home.join(&spec.state_dir);
         let state_fd = owned_directory(None, &state_host, account.uid, false)?;
         set_inheritable(state_fd)?;
-        kept_fds.push(state_fd);
+        kept_fds.as_mut_vec().push(state_fd);
 
         match &network_mode {
             NetworkMode::Offline => unreachable!("provider spec never uses Offline mode"),
@@ -1248,16 +1336,10 @@ pub fn run_coder_launch(
             }
             NetworkMode::PrivateNetProxy(net) => {
                 let bridge = net.bind_bridge()?;
-                let proxy_dir_fd = owned_directory(None, bridge.dir_path(), account.uid, true)?;
+                let proxy_dir_fd = owned_directory(None, bridge.dir_path(), account.uid, false)?;
                 set_inheritable(proxy_dir_fd)?;
-                kept_fds.push(proxy_dir_fd);
-                args.extend([
-                    "--dir".into(),
-                    "/run".into(),
-                    "--bind-fd".into(),
-                    proxy_dir_fd.to_string(),
-                    SANDBOX_PROXY_DIR.into(),
-                ]);
+                kept_fds.as_mut_vec().push(proxy_dir_fd);
+                args.extend(build_private_net_proxy_mount_args(proxy_dir_fd));
                 env.insert("HTTPS_PROXY".into(), net.sandbox_proxy_url().to_owned());
                 env.insert("HTTP_PROXY".into(), net.sandbox_proxy_url().to_owned());
                 prepared_bridge = Some(bridge);
@@ -1390,7 +1472,7 @@ pub fn run_coder_launch(
                             "opencode-api-key",
                             &key,
                             "/etc/opencode-api-key",
-                            &mut kept_fds,
+                            kept_fds.as_mut_vec(),
                         )?);
                     } else if arguments.first().map(String::as_str) != Some("--version") {
                         bail!(
@@ -1432,12 +1514,12 @@ pub fn run_coder_launch(
             &path,
             op.uid,
             collect,
-            &mut kept_fds,
+            kept_fds.as_mut_vec(),
         )?);
         args.extend(account_file(
             "gitconfig",
             &format!("[safe]\n\tdirectory = {}\n", path.display()),
-            &mut kept_fds,
+            kept_fds.as_mut_vec(),
         )?);
         env.insert("GIT_CONFIG_SYSTEM".into(), "/etc/gitconfig".into());
         path
@@ -1452,30 +1534,23 @@ pub fn run_coder_launch(
         "/".into(),
         "--".into(),
     ]);
-    if let NetworkMode::PrivateNetProxy(net) = &network_mode {
-        args.extend([
-            "/bin/bash".into(),
-            "-c".into(),
-            net.bootstrap_script(SANDBOX_PROXY_SOCKET),
-            "_".into(),
-        ]);
-    }
-    args.extend([cfg.ipc_scope.clone(), binary.to_owned()]);
-    args.extend(arguments.iter().cloned());
+    append_sandbox_exec_args(&mut args, &cfg.ipc_scope, &network_mode, binary, arguments);
 
     if let Some(bridge) = prepared_bridge {
-        return run_supervised_bwrap(&cfg.bwrap, &args, &env, &kept_fds, bridge);
+        let res = run_supervised_bwrap(&cfg.bwrap, &args, &env, kept_fds.as_slice(), bridge);
+        // `run_supervised_bwrap` closes all descriptors in `kept_fds` on every path.
+        kept_fds.as_mut_vec().clear();
+        return res;
     }
 
-    // Keep all inherited descriptors open across exec.
+    // Keep all inherited descriptors open across exec; `KeptFdGuard::drop` closes them
+    // automatically if `execve` fails.
     let err = Command::new(&cfg.bwrap)
         .args(&args)
         .env_clear()
         .envs(&env)
         .exec();
 
-    // Only reached if execve fails; close descriptors cleanly before returning error.
-    close_kept_fds(&kept_fds);
     Err(anyhow!("exec {} failed: {err}", cfg.bwrap))
 }
 
@@ -1689,10 +1764,69 @@ mod tests {
     #[test]
     fn private_net_bootstrap_script_uses_hex_port_and_execs_target() {
         let script = private_net_bootstrap_script(10_841, SANDBOX_PROXY_SOCKET);
-        assert!(script.contains("TCP-LISTEN:10841,bind=127.0.0.1,reuseaddr,fork"));
+        assert!(script.contains("TCP-LISTEN:10841,bind=127.0.0.1,reuseaddr,fork,max-children=128"));
         assert!(script.contains("UNIX-CONNECT:/run/order-up-proxy/proxy.sock"));
         assert!(script.contains(":2A59 00000000:0000 0A "));
         assert!(script.ends_with("exec \"$@\""));
+    }
+
+    #[test]
+    fn private_net_proxy_mounts_read_only_and_scopes_ipc_before_bootstrap() {
+        let upstream_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 841));
+        let prepared = PreparedProxyBridge::bind(upstream_addr).unwrap();
+        // SAFETY: `getuid` is side-effect free.
+        let uid = unsafe { libc::getuid() };
+        // Non-writable ownership check must succeed on the 0700 proxy dir.
+        let fd = owned_directory(None, prepared.dir_path(), uid, false).unwrap();
+        let mounts = build_private_net_proxy_mount_args(fd);
+        // SAFETY: `fd` was returned by `owned_directory` above.
+        unsafe {
+            libc::close(fd);
+        }
+        assert!(
+            mounts.iter().any(|arg| arg == "--ro-bind-fd"),
+            "proxy dir must be mounted read-only: {mounts:?}"
+        );
+        assert!(
+            !mounts.iter().any(|arg| arg == "--bind-fd"),
+            "proxy dir must never be mounted read-write: {mounts:?}"
+        );
+        assert_eq!(mounts.last().map(String::as_str), Some(SANDBOX_PROXY_DIR));
+
+        let net = NetworkMode::for_adapter("codex", "http://127.0.0.1:841").unwrap();
+        let mut private_args = Vec::new();
+        append_sandbox_exec_args(
+            &mut private_args,
+            "/nix/store/fake-order-up-cook-ipc",
+            &net,
+            "/nix/store/fake-codex",
+            &["--version".into()],
+        );
+        assert_eq!(private_args[0], "/nix/store/fake-order-up-cook-ipc");
+        assert_eq!(private_args[1], "/bin/bash");
+        assert_eq!(private_args[2], "-c");
+        assert!(private_args[3].contains("max-children=128"));
+        assert_eq!(private_args[4], "_");
+        assert_eq!(private_args[5], "/nix/store/fake-codex");
+        assert_eq!(private_args[6], "--version");
+
+        let shared = NetworkMode::for_adapter("opencode", "http://127.0.0.1:841").unwrap();
+        let mut shared_args = Vec::new();
+        append_sandbox_exec_args(
+            &mut shared_args,
+            "/nix/store/fake-order-up-cook-ipc",
+            &shared,
+            "/nix/store/fake-opencode",
+            &["serve".into()],
+        );
+        assert_eq!(
+            shared_args,
+            vec![
+                "/nix/store/fake-order-up-cook-ipc",
+                "/nix/store/fake-opencode",
+                "serve"
+            ]
+        );
     }
 
     #[test]
