@@ -1986,7 +1986,14 @@ test("never treats generic 409, agent_request_key_conflict, agent_request_outcom
     turnId: "turn-1",
     item: { type: "user_message", text: wakePromptSeen, clientMessageId: "order-up-wake:ev-outcome-unknown" },
   }];
-  refetchPage = () => ({ entries: timelineEntries, hasOlder: false });
+  refetchPage = () => ({
+    projection: "canonical",
+    gap: false,
+    reset: false,
+    staleCursor: false,
+    entries: timelineEntries,
+    hasOlder: false,
+  });
   clock += 60_000;
   await reconcileBoundRunSnapshot(snap, "srv_test123456", pagedAdapter, seen, { now: () => clock });
   assert.equal(appendCalls, 1);
@@ -2275,43 +2282,50 @@ test("canonical timeline pagination scans beyond 50 entries with cursor guards a
   }, { ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
 
   const page3Item = { type: "plugin", id: "order-up-notice:deep-ev", kind: RUN_NOTICE_KIND };
+  const canonicalMeta = { projection: "canonical", gap: false, reset: false, staleCursor: false };
   pagesByCursor.set("tail", {
+    ...canonicalMeta,
     epoch: "ep1",
     hasOlder: true,
     startCursor: { seq: 121, epoch: "ep1" },
     entries: Array.from({ length: 60 }, (_, i) => makeEntry(180 - i)),
   });
   pagesByCursor.set(121, {
+    ...canonicalMeta,
     epoch: "ep1",
     hasOlder: true,
     startCursor: { seq: 61, epoch: "ep1" },
     entries: Array.from({ length: 60 }, (_, i) => makeEntry(120 - i)),
   });
   pagesByCursor.set(61, {
+    ...canonicalMeta,
     epoch: "ep1",
     hasOlder: false,
     startCursor: { seq: 1, epoch: "ep1" },
     entries: [makeEntry(10, page3Item)],
   });
-  const deepAdapter = makeAdapter(async (opts) =>
-    opts.direction === "tail" ? pagesByCursor.get("tail") : pagesByCursor.get(opts.cursor.seq),
-  );
+  const observedProjections = [];
+  const deepAdapter = makeAdapter(async (opts) => {
+    observedProjections.push(opts.projection);
+    return opts.direction === "tail" ? pagesByCursor.get("tail") : pagesByCursor.get(opts.cursor.seq);
+  });
   assert.equal(await deepAdapter.confirmTimelineItem(agentId, "order-up-notice:deep-ev", RUN_NOTICE_KIND), "confirmed");
   assert.equal(await deepAdapter.confirmTimelineItem(agentId, "order-up-notice:missing-ev", RUN_NOTICE_KIND), "absent");
+  assert.ok(observedProjections.length >= 6 && observedProjections.every((p) => p === "canonical"));
 
   // 2. Cursor guard: non-advancing cursor -> "unknown" (cannot prove absence)
   const stuckAdapter = makeAdapter(async (opts) =>
     opts.direction === "tail"
-      ? { epoch: "ep1", hasOlder: true, startCursor: { seq: 50, epoch: "ep1" }, entries: [] }
-      : { epoch: "ep1", hasOlder: false, startCursor: { seq: 50, epoch: "ep1" }, entries: [] },
+      ? { ...canonicalMeta, epoch: "ep1", hasOlder: true, startCursor: { seq: 50, epoch: "ep1" }, entries: [] }
+      : { ...canonicalMeta, epoch: "ep1", hasOlder: false, startCursor: { seq: 50, epoch: "ep1" }, entries: [] },
   );
   assert.equal(await stuckAdapter.confirmTimelineItem(agentId, "order-up-notice:missing", RUN_NOTICE_KIND), "unknown");
 
   // 3. Cursor guard: epoch change -> "unknown"
   const epochChangeAdapter = makeAdapter(async (opts) =>
     opts.direction === "tail"
-      ? { epoch: "ep1", hasOlder: true, startCursor: { seq: 50, epoch: "ep1" }, entries: [] }
-      : { epoch: "ep2", hasOlder: false, startCursor: { seq: 10, epoch: "ep2" }, entries: [] },
+      ? { ...canonicalMeta, epoch: "ep1", hasOlder: true, startCursor: { seq: 50, epoch: "ep1" }, entries: [] }
+      : { ...canonicalMeta, epoch: "ep2", hasOlder: false, startCursor: { seq: 10, epoch: "ep2" }, entries: [] },
   );
   assert.equal(await epochChangeAdapter.confirmTimelineItem(agentId, "order-up-notice:missing", RUN_NOTICE_KIND), "unknown");
 
@@ -2321,13 +2335,14 @@ test("canonical timeline pagination scans beyond 50 entries with cursor guards a
   const boundedAdapter = makeAdapter(async () => {
     calls++;
     seqCursor -= 60;
-    return { epoch: "ep1", hasOlder: true, startCursor: { seq: seqCursor, epoch: "ep1" }, entries: [] };
+    return { ...canonicalMeta, epoch: "ep1", hasOlder: true, startCursor: { seq: seqCursor, epoch: "ep1" }, entries: [] };
   });
   assert.equal(await boundedAdapter.confirmTimelineItem(agentId, "order-up-notice:missing", RUN_NOTICE_KIND), "unknown");
   assert.equal(calls, TIMELINE_SCAN_MAX_PAGES);
 
-  // 5. Wake confirmation rejects empty/null turnId (rejected prompt) and accepts non-empty turnId
+  // 5. Rejected/queued wake (matching ID, empty/null turnId) returns "unknown" (never "absent" or "confirmed")
   const wakeAdapter = makeAdapter(async () => ({
+    ...canonicalMeta,
     epoch: "ep1",
     hasOlder: false,
     entries: [
@@ -2335,7 +2350,7 @@ test("canonical timeline pagination scans beyond 50 entries with cursor guards a
       { turnId: null, item: { type: "user_message", text: "hello", clientMessageId: "order-up-wake:w1" } },
     ],
   }));
-  assert.equal(await wakeAdapter.confirmWakeMessage(agentId, "order-up-wake:w1", "hello"), "absent");
+  assert.equal(await wakeAdapter.confirmWakeMessage(agentId, "order-up-wake:w1", "hello"), "unknown");
 });
 
 test("rejects missing, blank, or foreign event run_id before any state change, send, or ack for all kinds", async () => {
@@ -2548,4 +2563,308 @@ test("createThreadReconciler uses fresh controller identity (no cache/env fallba
   const callsAfterStop = kitchenStage;
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(kitchenStage, callsAfterStop);
+});
+
+test("deterministic timers: overdue nextAttemptAt never defeats failure backoff on failed poll, malformed poll, failed identity, disappeared run, or resolved question", async t => {
+  const runId = "11111111-1111-4111-8111-111111111111";
+  const agentId = "22222222-2222-4222-8222-222222222222";
+  let clock = 10_000;
+  const scheduled = [];
+  let nextHandle = 1;
+  let activeTimer = null;
+  const setTimer = (fn, ms) => {
+    const h = nextHandle++;
+    scheduled.push(ms);
+    activeTimer = { h, fn, ms };
+    return h;
+  };
+  const clearTimer = (h) => {
+    if (activeTimer?.h === h) activeTimer = null;
+  };
+
+  let runsMode = "pending_question";
+  let kitchenOk = true;
+  let refreshFails = true;
+  const questionSnap = makeSnapshot({
+    binding: { card_message_id: `order-up-run-card:${runId}` },
+    stage: "needs_you",
+    pending_question: makePendingQuestion(runId, "q-timer", 1, "pending"),
+    events: [{
+      run_id: runId, seq: 2, event_id: "ev-q-timer", attempt: 1, kind: "question", stage: "needs_you",
+      summary: "Proceed?", payload_json: JSON.stringify({ question_id: "q-timer" }),
+      record_in_history: true, delivered_to_chat: false, created: "2026-12-17T20:01:00Z",
+    }],
+    latest_seq: 2,
+  });
+
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/v1/paseo/threads/events") {
+      // Keep SSE stream open and idle without emitting frames
+      return new Response(new ReadableStream({ start() {} }), { status: 200 });
+    }
+    if (path === "/api/v1/kitchen") {
+      if (!kitchenOk) return new Response("unavailable", { status: 503 });
+      return Response.json({ owner: "tee8z", paseo_server_id: "srv_test123456" });
+    }
+    if (path === "/api/v1/paseo/threads/runs") {
+      if (runsMode === "503") return new Response("server error", { status: 503 });
+      if (runsMode === "malformed") return Response.json({ not_runs: true });
+      if (runsMode === "empty") return Response.json({ runs: [] });
+      if (runsMode === "resolved") {
+        return Response.json({ runs: [{ ...questionSnap, pending_question: null }] });
+      }
+      return Response.json({ runs: [questionSnap] });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const paseo = {
+    hosts: { async list() { return { self: { serverId: "srv_test123456" } }; } },
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            if (refreshFails) throw new Error("transient lookup");
+            return { agent: { id: agentId, archivedAt: null, activeTurn: null } };
+          },
+          timeline: { async append() { return { seq: 1, epoch: "ep1" }; } },
+          async send() {},
+        };
+      },
+    },
+  };
+
+  const reconciler = createThreadReconciler(
+    { ORDER_UP_SERVER_API: "http://127.0.0.1:1", PASEO_SERVER_ID: "srv_test123456" },
+    { now: () => clock, backoffBaseMs: 30, backoffMaxMs: 500, setTimer, clearTimer },
+  );
+  t.after(() => reconciler.close());
+  reconciler.attach(paseo);
+
+  // Seed a deferred run (sets nextAttemptAt = 10_030)
+  await reconciler.reconcileNow();
+  assert.deepEqual(scheduled, [30]);
+
+  // Advance clock past nextAttemptAt so it is OVERDUE (clock = 10_500 > 10_030)
+  clock = 10_500;
+  const fireActiveTimer = async () => {
+    assert.ok(activeTimer !== null, "expected a scheduled retry timer");
+    const tmr = activeTimer;
+    activeTimer = null;
+    clock += tmr.ms;
+    tmr.fn();
+    // Allow async pollOnce microtasks to settle
+    await new Promise((r) => setTimeout(r, 10));
+  };
+
+  // 1. Failed poll (503) & malformed poll must apply positive exponential backoff (30, 60), NEVER 0ms
+  runsMode = "503";
+  await fireActiveTimer();
+  assert.equal(scheduled.at(-1), 30);
+
+  runsMode = "malformed";
+  await fireActiveTimer();
+  assert.equal(scheduled.at(-1), 60);
+
+  // 2. Failed identity must apply positive exponential backoff (120), NEVER 0ms
+  runsMode = "pending_question";
+  kitchenOk = false;
+  await fireActiveTimer();
+  assert.equal(scheduled.at(-1), 120);
+
+  // 3. Disappeared run retires its stale overdue deadline -> NO retry timer scheduled!
+  kitchenOk = true;
+  runsMode = "empty";
+  await fireActiveTimer();
+  assert.equal(activeTimer, null, "disappeared run must retire stale deadline without scheduling a retry");
+
+  // 4. Re-seed deferred question, make overdue, then resolve question -> retires stale deadline, NO retry timer!
+  runsMode = "pending_question";
+  await reconciler.reconcileNow();
+  assert.ok(activeTimer !== null);
+  clock += 500;
+  runsMode = "resolved";
+  await fireActiveTimer();
+  assert.equal(activeTimer, null, "resolved question must retire stale deadline without scheduling a retry");
+  assert.ok(scheduled.every((ms) => ms >= 30), "no zero-delay or sub-base failure spin loop");
+});
+
+test("projected/gap/reset/staleCursor scans and rejected/queued/unidentified/outcome-unknown wakes never trigger a second send or false ack", async t => {
+  const runId = "11111111-1111-4111-8111-111111111111";
+  const agentId = "22222222-2222-4222-8222-222222222222";
+  const canonical = { projection: "canonical", epoch: "ep1", gap: false, reset: false, staleCursor: false, hasOlder: false };
+
+  // Independent scan checks for non-canonical, gap, reset, staleCursor, rejected, queued, and unidentified wakes
+  const makeProbeAdapter = (page) => makePaseoReconcileAdapter({
+    agents: {
+      ref() {
+        return {
+          async refresh() { return { agent: { id: agentId, archivedAt: null, activeTurn: null } }; },
+          timeline: { async append() { return { seq: 1, epoch: "ep1" }; }, async refetch() { return page; } },
+          async send() {},
+        };
+      },
+    },
+  }, { ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
+
+  assert.equal(await makeProbeAdapter({ ...canonical, projection: "projected", entries: [] }).confirmTimelineItem(agentId, "order-up-notice:e1", RUN_NOTICE_KIND), "unknown");
+  assert.equal(await makeProbeAdapter({ ...canonical, gap: true, entries: [] }).confirmTimelineItem(agentId, "order-up-notice:e1", RUN_NOTICE_KIND), "unknown");
+  assert.equal(await makeProbeAdapter({ ...canonical, reset: true, entries: [] }).confirmTimelineItem(agentId, "order-up-notice:e1", RUN_NOTICE_KIND), "unknown");
+  assert.equal(await makeProbeAdapter({ ...canonical, staleCursor: true, entries: [] }).confirmTimelineItem(agentId, "order-up-notice:e1", RUN_NOTICE_KIND), "unknown");
+
+  // Unidentified wake (matching prompt, no clientMessageId/messageId) -> "unknown"
+  assert.equal(
+    await makeProbeAdapter({
+      ...canonical,
+      entries: [{ turnId: "t1", item: { type: "user_message", text: "exact prompt" } }],
+    }).confirmWakeMessage(agentId, "order-up-wake:e1", "exact prompt"),
+    "unknown",
+  );
+
+  // End-to-end: rejected wake on projected page with gap/staleCursor, AND clean canonical miss after wake error,
+  // must NEVER trigger a second ref.send or false ack until positive acceptance arrives!
+  let clock = 1_000;
+  let sendCount = 0;
+  let wakePromptSeen = "";
+  let pageToReturn = {
+    projection: "projected",
+    epoch: "ep1",
+    gap: true,
+    reset: false,
+    staleCursor: true,
+    hasOlder: false,
+    entries: [],
+  };
+  const acks = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const body = JSON.parse(init.body);
+    acks.push(body);
+    return Response.json({ run_id: runId, delivered_count: body.delivered_event_ids?.length ?? 0 });
+  });
+  const adapter = makePaseoReconcileAdapter({
+    agents: {
+      ref() {
+        return {
+          async refresh() { return { agent: { id: agentId, archivedAt: null, activeTurn: null } }; },
+          timeline: {
+            async append() { return { seq: 1, epoch: "ep1" }; },
+            async refetch() { return pageToReturn; },
+          },
+          async send(prompt) {
+            sendCount++;
+            wakePromptSeen = prompt;
+            throw new Error("agent_request_outcome_unknown");
+          },
+        };
+      },
+    },
+  }, { ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
+  const snap = makeSnapshot({
+    binding: { card_message_id: `order-up-run-card:${runId}` },
+    stage: "ready",
+    events: [{
+      run_id: runId, seq: 2, event_id: "ev-wake-hold", attempt: 1, kind: "ready", stage: "ready",
+      summary: "Ready", payload_json: "{}", record_in_history: true, delivered_to_chat: false,
+      created: "2026-12-17T20:01:00Z",
+    }],
+    latest_seq: 2,
+  });
+  const seen = new Map();
+  const opts = { now: () => clock, backoffBaseMs: 1000, backoffMaxMs: 10_000 };
+
+  // Initial send throws agent_request_outcome_unknown
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(sendCount, 1);
+  assert.equal(acks.length, 0);
+
+  // Retry 1: rejected wake (no turnId) on projected page with gap & staleCursor -> NO second send, NO ack
+  pageToReturn = {
+    projection: "projected", epoch: "ep1", gap: true, reset: false, staleCursor: true, hasOlder: false,
+    entries: [{ turnId: null, item: { type: "user_message", text: wakePromptSeen, clientMessageId: "order-up-wake:ev-wake-hold" } }],
+  };
+  clock += 10_000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(sendCount, 1);
+  assert.equal(acks.length, 0);
+
+  // Retry 2: clean canonical scan miss (empty entries) -> scan miss alone cannot disprove in-flight wake -> NO second send, NO ack
+  pageToReturn = { ...canonical, entries: [] };
+  clock += 10_000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(sendCount, 1);
+  assert.equal(acks.length, 0);
+
+  // Retry 3: positive acceptance (canonical + non-empty turnId + exact messageId + exact prompt) -> acks without resending!
+  pageToReturn = {
+    ...canonical,
+    entries: [{ turnId: "turn-accepted", item: { type: "user_message", text: wakePromptSeen, clientMessageId: "order-up-wake:ev-wake-hold" } }],
+  };
+  clock += 10_000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(sendCount, 1);
+  assert.deepEqual(acks, [{ delivered_event_ids: ["ev-wake-hold"] }]);
+});
+
+test("out-of-order seq 2 deferral and seq 3 delivery preserve watermark so late seq 1 delivers, seq 2 recovers, and seq 3 is never duplicated (including progress events)", async () => {
+  const runId = "11111111-1111-4111-8111-111111111111";
+  let clock = 1_000;
+  let failSeq2 = true;
+  const appended = [];
+  const acks = [];
+  const adapter = {
+    async inspectParent() { return { status: "ok", exists: true, archived: false }; },
+    async appendTimeline(_id, item) {
+      appended.push(item.id);
+      if (item.id === "order-up-notice:ev-2" && failSeq2) {
+        throw new Error("transient failure on seq 2");
+      }
+    },
+    async confirmTimelineItem(_id, itemId) {
+      return itemId === "order-up-notice:ev-2" ? "absent" : "unknown";
+    },
+    async ack(_id, body) { acks.push(body.delivered_event_ids); },
+  };
+  const ev = (seq, kind, history = true) => ({
+    run_id: runId, seq, event_id: `ev-${seq}`, attempt: 1, kind, stage: "coding",
+    summary: `Event ${seq}`, payload_json: "{}", record_in_history: history, delivered_to_chat: false,
+    created: "2026-12-17T20:01:00Z",
+  });
+  const seen = new Map();
+  const opts = { now: () => clock, backoffBaseMs: 1000, backoffMaxMs: 10_000 };
+
+  // Pass 1: seq 2 fails transiently, seq 3 succeeds, seq 4 is a progress event.
+  // maxSeq must NOT jump to 3 or 4 while seq 2 is unresolved!
+  const snap1 = makeSnapshot({
+    binding: { card_message_id: `order-up-run-card:${runId}` },
+    events: [ev(2, "ready"), ev(3, "ready"), ev(4, "progress", false)],
+    latest_seq: 4,
+  });
+  await reconcileBoundRunSnapshot(snap1, "srv_test123456", adapter, seen, opts);
+  assert.deepEqual(appended, ["order-up-notice:ev-2", "order-up-notice:ev-3"]);
+  assert.deepEqual(acks, [["ev-3"]]);
+  assert.equal(seen.get(runId).maxSeq, 0);
+
+  // Pass 2: late seq 1 arrives, seq 2 recovers, seq 3 is NOT duplicated, progress seq 4 still present.
+  failSeq2 = false;
+  clock += 1_000;
+  const snap2 = makeSnapshot({
+    binding: { card_message_id: `order-up-run-card:${runId}` },
+    events: [ev(1, "ready"), ev(2, "ready"), ev(3, "ready"), ev(4, "progress", false)],
+    latest_seq: 4,
+  });
+  await reconcileBoundRunSnapshot(snap2, "srv_test123456", adapter, seen, opts);
+  assert.deepEqual(appended, [
+    "order-up-notice:ev-2",
+    "order-up-notice:ev-3",
+    "order-up-notice:ev-1",
+    "order-up-notice:ev-2",
+  ]);
+  assert.deepEqual(acks, [["ev-3"], ["ev-1", "ev-2"]]);
+  assert.equal(seen.get(runId).maxSeq, 4);
+
+  // Pass 3: replay snap2 -> zero duplicates
+  await reconcileBoundRunSnapshot(snap2, "srv_test123456", adapter, seen, opts);
+  assert.equal(appended.length, 4);
+  assert.equal(acks.length, 2);
 });
