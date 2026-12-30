@@ -17,11 +17,55 @@ use order_up_core::forge::PrRef;
 use order_up_core::format_utc_seconds;
 use order_up_db::{
     OrderUpWriteDb, PrFlakeCheckRequest, RecordTerminalPrRequest, RecordTestOutcomeRequest,
-    RecordWorkLessonRequest, UpdateRunFieldsRequest, UpsertDeliveryPrRequest,
-    UpsertPrCiObservationRequest, UpsertPrOwnerFeedbackRequest,
+    RecordWorkLessonRequest, UpsertDeliveryPrRequest, UpsertPrCiObservationRequest,
+    UpsertPrOwnerFeedbackRequest,
 };
 
+use crate::controller::KeyedAsyncLocks;
 use crate::pipeline::clip_lesson_summary;
+
+/// Verify that a `pr_open` run has no pending/unresolved branch-update intent (failing closed
+/// on any DB or decoding error) and that its `(stage, attempt, head, published_head)` still
+/// matches the snapshot observed by `watch_open_prs`.
+async fn pr_watch_run_is_unblocked(
+    db: &OrderUpWriteDb,
+    run_id: &str,
+    attempt: i64,
+    expected_head: Option<&str>,
+    expected_published_head: Option<&str>,
+) -> bool {
+    match db.pending_pr_branch_update(run_id, attempt).await {
+        Ok(Some(_)) => return false,
+        Err(err) => {
+            tracing::warn!(
+                run_id,
+                attempt,
+                %err,
+                "failing closed in watch_open_prs: unreadable pending PR branch-update state"
+            );
+            return false;
+        }
+        Ok(None) => {}
+    }
+    match db.read_handle().run_by_id(run_id).await {
+        Ok(Some(fresh)) => {
+            fresh.stage == "pr_open"
+                && fresh.attempt == attempt
+                && fresh.head.as_deref() == expected_head
+                && fresh.published_head.as_deref() == expected_published_head
+        }
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(
+                run_id,
+                attempt,
+                %err,
+                "failing closed in watch_open_prs: unable to re-verify run state"
+            );
+            false
+        }
+    }
+}
 
 /// Owner `CHANGES_REQUESTED` feedback observed on an open PR during [`watch_open_prs`].
 #[derive(Debug, Clone)]
@@ -54,6 +98,20 @@ pub async fn watch_open_prs(
     owner: &str,
     now: OffsetDateTime,
 ) -> Result<PrWatchOutcome> {
+    watch_open_prs_with_locks(db, github, tracker, registry, owner, now, None).await
+}
+
+/// Same as [`watch_open_prs`], optionally acquiring the controller's per-PR lock
+/// to serialize open-PR tracking with `update_branch` RPCs and delayed reconciliation.
+pub(crate) async fn watch_open_prs_with_locks(
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    tracker: &dyn Tracker,
+    registry: &ProjectRegistry,
+    owner: &str,
+    now: OffsetDateTime,
+    pr_locks: Option<&KeyedAsyncLocks<(String, u64)>>,
+) -> Result<PrWatchOutcome> {
     let open_runs = db.runs_in_stages(&["pr_open"]).await?;
     let mut settled = 0usize;
     let mut owner_changes: Vec<OwnerChangesObserved> = Vec::new();
@@ -65,9 +123,43 @@ pub async fn watch_open_prs(
         let Some(ref url) = run.pr_url else {
             continue;
         };
+        let parsed_pr_ref = PrRef::parse_github_pr(url);
+        let _pr_guard = match (pr_locks, parsed_pr_ref.as_ref()) {
+            (Some(locks), Some(pr_ref)) => Some(
+                locks
+                    .lock((
+                        pr_ref.repo().path().as_str().to_ascii_lowercase(),
+                        pr_ref.number(),
+                    ))
+                    .await,
+            ),
+            _ => None,
+        };
+        if !pr_watch_run_is_unblocked(
+            db,
+            &run.id,
+            run.attempt,
+            run.head.as_deref(),
+            run.published_head.as_deref(),
+        )
+        .await
+        {
+            continue;
+        }
         let Ok(pr) = github.view_pr(url).await else {
             continue;
         };
+        if !pr_watch_run_is_unblocked(
+            db,
+            &run.id,
+            run.attempt,
+            run.head.as_deref(),
+            run.published_head.as_deref(),
+        )
+        .await
+        {
+            continue;
+        }
 
         if pr.state == PullRequestState::Open {
             let tracked_head = run
@@ -78,7 +170,7 @@ pub async fn watch_open_prs(
             if tracked_head.len() != 40 {
                 continue;
             }
-            let Some(pr_ref) = PrRef::parse_github_pr(url) else {
+            let Some(pr_ref) = parsed_pr_ref else {
                 continue;
             };
             let Some(profile) = registry.targets.get(&run.target_id) else {
@@ -94,28 +186,52 @@ pub async fn watch_open_prs(
 
             if pr.head_ref_oid.len() == 40 {
                 let observed_head = pr.head_ref_oid.as_str();
-                let has_pending_branch_update = db
-                    .pending_pr_branch_update(&run.id, run.attempt)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if observed_head != tracked_head && !has_pending_branch_update {
-                    // PR was cleanly rebased (or updated); keep tracking its live tip instead
-                    // of going blind on CI diagnostics, owner feedback, and flake detection.
-                    let _ = db
-                        .update_run_fields(UpdateRunFieldsRequest {
-                            run_id: run.id.clone(),
-                            published_head: Some(observed_head.to_owned()),
-                            ..Default::default()
-                        })
-                        .await;
+                let mut current_published_head = run.published_head.clone();
+                if observed_head != tracked_head {
+                    // PR was cleanly rebased (or updated); atomically advance published_head
+                    // only when no pending/unresolved branch-update intent exists and the run
+                    // snapshot is still current.
+                    match db
+                        .advance_pr_watch_published_head(
+                            run.id.clone(),
+                            run.attempt,
+                            run.head.clone(),
+                            current_published_head.clone(),
+                            observed_head.to_owned(),
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            current_published_head = Some(observed_head.to_owned());
+                        }
+                        Ok(false) => continue,
+                        Err(err) => {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                attempt = run.attempt,
+                                %err,
+                                "failing closed in watch_open_prs: failed to advance published_head"
+                            );
+                            continue;
+                        }
+                    }
                 }
                 let tracked_head = observed_head;
                 if let Ok(feedback) = github
                     .owner_reviews(&profile.repository, number, tracked_head, owner)
                     .await
                 {
+                    if !pr_watch_run_is_unblocked(
+                        db,
+                        &run.id,
+                        run.attempt,
+                        run.head.as_deref(),
+                        current_published_head.as_deref(),
+                    )
+                    .await
+                    {
+                        continue;
+                    }
                     let reviews_json = serde_json::to_string(&feedback.reviews)?;
                     let _ = db
                         .upsert_pr_owner_feedback(UpsertPrOwnerFeedbackRequest {
@@ -236,6 +352,17 @@ pub async fn watch_open_prs(
                     .required_ci_checks(&profile.repository, number, tracked_head)
                     .await
                 {
+                    if !pr_watch_run_is_unblocked(
+                        db,
+                        &run.id,
+                        run.attempt,
+                        run.head.as_deref(),
+                        current_published_head.as_deref(),
+                    )
+                    .await
+                    {
+                        continue;
+                    }
                     let mut checks: BTreeMap<String, Value> = BTreeMap::new();
                     for check in &ci_report.single_job_failures {
                         let reason = github
@@ -835,5 +962,683 @@ mod tests {
         assert!(!clipped.contains("super_secret_ci_val_99"));
         assert!(!clipped.contains("ghp_ci_check_token_123456"));
         assert!(clipped.contains("[REDACTED]"));
+    }
+
+    mod branch_update_gating_tests {
+        use super::*;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        use async_trait::async_trait;
+        use order_up_adapters::error::{AdapterError, AdapterResult};
+        use order_up_adapters::github::{
+            BranchPrMatch, CiFailureReason, CreateDraftPrRequest, FlakyTestMatch, LandingPrInfo,
+            OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod, PullRequestView,
+            RequiredCiReport,
+        };
+        use order_up_adapters::tracker::NoopTracker;
+        use order_up_db::{
+            controller_store::pending_pr_branch_update_key, InsertRunRequest,
+            PendingPrBranchUpdate, PendingPrBranchUpdateStatus, RecordPrBranchUpdatedRequest,
+            UpdateRunFieldsRequest,
+        };
+        use tempfile::TempDir;
+        use tokio_util::sync::CancellationToken;
+
+        const PR_URL: &str = "https://github.com/acme/demo/pull/42";
+        const REPO: &str = "acme/demo";
+        const TARGET_ID: &str = "demo";
+
+        async fn close_writer(writer: sole_writer::Writer) {
+            let shutdown = CancellationToken::new();
+            shutdown.cancel();
+            writer.run(shutdown).await.unwrap();
+        }
+
+        type RaceHook = Arc<
+            dyn Fn(
+                    &OrderUpWriteDb,
+                )
+                    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        >;
+
+        struct ScriptedWatchGitHub {
+            observed_head: Mutex<String>,
+            view_calls: AtomicUsize,
+            owner_review_calls: AtomicUsize,
+            ci_calls: AtomicUsize,
+            db: Option<OrderUpWriteDb>,
+            on_view_pr: Mutex<Option<RaceHook>>,
+            on_owner_reviews: Mutex<Option<RaceHook>>,
+        }
+
+        impl ScriptedWatchGitHub {
+            fn new(observed_head: &str) -> Self {
+                Self {
+                    observed_head: Mutex::new(observed_head.to_owned()),
+                    view_calls: AtomicUsize::new(0),
+                    owner_review_calls: AtomicUsize::new(0),
+                    ci_calls: AtomicUsize::new(0),
+                    db: None,
+                    on_view_pr: Mutex::new(None),
+                    on_owner_reviews: Mutex::new(None),
+                }
+            }
+
+            fn with_db(mut self, db: OrderUpWriteDb) -> Self {
+                self.db = Some(db);
+                self
+            }
+
+            fn set_observed_head(&self, head: &str) {
+                *self.observed_head.lock().unwrap() = head.to_owned();
+            }
+
+            fn set_on_view_pr(&self, hook: Option<RaceHook>) {
+                *self.on_view_pr.lock().unwrap() = hook;
+            }
+
+            fn set_on_owner_reviews(&self, hook: Option<RaceHook>) {
+                *self.on_owner_reviews.lock().unwrap() = hook;
+            }
+        }
+
+        #[async_trait]
+        impl GitHub for ScriptedWatchGitHub {
+            async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
+                self.view_calls.fetch_add(1, Ordering::SeqCst);
+                let hook = self.on_view_pr.lock().unwrap().take();
+                if let (Some(hook), Some(db)) = (hook, self.db.as_ref()) {
+                    hook(db).await;
+                }
+                Ok(PullRequestView {
+                    url: url.to_owned(),
+                    state: PullRequestState::Open,
+                    head_ref_oid: self.observed_head.lock().unwrap().clone(),
+                    created_at: None,
+                    merged_at: None,
+                    closed_at: None,
+                })
+            }
+
+            async fn owner_reviews(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _head: &str,
+                _owner: &str,
+            ) -> AdapterResult<OwnerReviewSummary> {
+                self.owner_review_calls.fetch_add(1, Ordering::SeqCst);
+                let hook = self.on_owner_reviews.lock().unwrap().take();
+                if let (Some(hook), Some(db)) = (hook, self.db.as_ref()) {
+                    hook(db).await;
+                }
+                Ok(OwnerReviewSummary {
+                    reviews: vec![OwnerReview {
+                        id: 1,
+                        state: "CHANGES_REQUESTED".to_owned(),
+                        body: "Please adjust the guard".to_owned(),
+                        submitted_at: "2026-12-30T21:00:00Z".to_owned(),
+                        comments: Vec::new(),
+                    }],
+                    approved_at: None,
+                    ignored_non_owner: 0,
+                })
+            }
+
+            async fn required_ci_checks(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _head: &str,
+            ) -> AdapterResult<RequiredCiReport> {
+                self.ci_calls.fetch_add(1, Ordering::SeqCst);
+                let mut groups = BTreeMap::new();
+                let failed = job(
+                    501,
+                    1,
+                    "COMPLETED",
+                    Some("FAILURE"),
+                    Some("2026-12-30T21:00:00Z"),
+                );
+                groups.insert("cargo-test".to_owned(), vec![failed.clone()]);
+                Ok(RequiredCiReport {
+                    single_job_failures: vec![failed],
+                    groups,
+                })
+            }
+
+            async fn fetch_pr_lifecycle(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _observed_at: OffsetDateTime,
+            ) -> AdapterResult<PrLifecycleReceipt> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn find_branch_pr(
+                &self,
+                _repository: &str,
+                _base_ref: &str,
+                _branch: &str,
+                _head: &str,
+            ) -> AdapterResult<Option<BranchPrMatch>> {
+                Ok(None)
+            }
+
+            async fn list_open_order_up_prs(
+                &self,
+                _repository: &str,
+            ) -> AdapterResult<Vec<OpenOrderUpPr>> {
+                Ok(Vec::new())
+            }
+
+            async fn create_draft_pr(&self, _req: &CreateDraftPrRequest) -> AdapterResult<String> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn set_commit_status(
+                &self,
+                _repository: &str,
+                _head: &str,
+                _state: &str,
+                _context: &str,
+                _description: &str,
+            ) -> AdapterResult<()> {
+                Ok(())
+            }
+
+            async fn diagnose_ci_failure(
+                &self,
+                _repository: &str,
+                _head: &str,
+                _check: &CheckRunSummary,
+            ) -> AdapterResult<Option<CiFailureReason>> {
+                Ok(None)
+            }
+
+            async fn investigate_flaky_rerun(
+                &self,
+                _repository: &str,
+                _head: &str,
+                _check: &CheckRunSummary,
+            ) -> AdapterResult<Vec<FlakyTestMatch>> {
+                Ok(Vec::new())
+            }
+
+            async fn inspect_pr_for_landing(
+                &self,
+                _repository: &str,
+                _number: u64,
+            ) -> AdapterResult<LandingPrInfo> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn merge_pr(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _expected_head_sha: &str,
+                _method: PrMergeMethod,
+                _commit_body: Option<&str>,
+            ) -> AdapterResult<()> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn open_pr_for_head_branch(
+                &self,
+                _repository: &str,
+                _branch: &str,
+            ) -> AdapterResult<Option<u64>> {
+                Ok(None)
+            }
+
+            async fn mark_pr_ready(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _expected_head_sha: &str,
+            ) -> AdapterResult<()> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn update_pr_body(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _body: &str,
+            ) -> AdapterResult<()> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn comment_pr(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _body: &str,
+            ) -> AdapterResult<()> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+        }
+
+        fn test_registry() -> ProjectRegistry {
+            ProjectRegistry::from_toml_str(
+                "version = 2\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"acme/demo\"\nbranch = \"main\"\ndeployment = \"Open a PR for review.\"\n",
+            )
+            .unwrap()
+        }
+
+        fn sample_intent(
+            run_id: &str,
+            previous_head: &str,
+            expected_base_oid: &str,
+            status: PendingPrBranchUpdateStatus,
+        ) -> PendingPrBranchUpdate {
+            PendingPrBranchUpdate {
+                run_id: run_id.to_owned(),
+                attempt: 1,
+                target_id: TARGET_ID.to_owned(),
+                profile_hash: "profile-hash".to_owned(),
+                repository: REPO.to_owned(),
+                pr_url: PR_URL.to_owned(),
+                pr_number: 42,
+                branch: "order-up/feat".to_owned(),
+                base_branch: "main".to_owned(),
+                previous_head: previous_head.to_owned(),
+                expected_base_oid: expected_base_oid.to_owned(),
+                expected_is_draft: true,
+                actor_owner: "tee8z".to_owned(),
+                server_id: "srv-1".to_owned(),
+                conversation_agent_id: "agent-1".to_owned(),
+                submission_id: "sub-1".to_owned(),
+                status,
+                observed_head: None,
+                reason: None,
+            }
+        }
+
+        async fn seed_open_pr_run(db: &OrderUpWriteDb, run_id: &str, head: &str, base: &str) {
+            static NEXT_ISSUE: std::sync::atomic::AtomicI64 =
+                std::sync::atomic::AtomicI64::new(500);
+            let issue_id = NEXT_ISSUE.fetch_add(1, Ordering::SeqCst);
+            db.insert_run(InsertRunRequest {
+                run_id: Some(run_id.to_owned()),
+                issue_id,
+                identifier: format!("DEMO-{issue_id}"),
+                title: "Test PR".to_owned(),
+                instructions: "Test instructions".to_owned(),
+                fingerprint: format!("fp-{run_id}"),
+                target_id: TARGET_ID.to_owned(),
+                profile_hash: "profile-hash".to_owned(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: "Open PR".to_owned(),
+            })
+            .await
+            .unwrap();
+            db.update_run_fields(UpdateRunFieldsRequest {
+                run_id: run_id.to_owned(),
+                head: Some(head.to_owned()),
+                tree: Some("t".repeat(40)),
+                base: Some(base.to_owned()),
+                pr_url: Some(PR_URL.to_owned()),
+                published_head: Some(head.to_owned()),
+                published_branch: Some("order-up/feat".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        async fn count_feedback_and_ci(db: &OrderUpWriteDb, run_id: &str) -> (usize, usize) {
+            let inputs = db
+                .read_handle()
+                .collect_expediter_inputs(&test_registry())
+                .await
+                .unwrap();
+            let entry = inputs.run_inputs.iter().find(|r| r.run_id == run_id);
+            let fb = usize::from(entry.is_some_and(|r| r.has_unhandled_owner_changes));
+            let ci = entry.map_or(0, |r| r.failing_ci_checks.len());
+            (fb, ci)
+        }
+
+        #[tokio::test]
+        async fn watch_open_prs_fails_closed_on_pending_branch_update_read_error() {
+            let tmp = TempDir::new().unwrap();
+            let (db, writer) = OrderUpWriteDb::open(&tmp.path().join("db.sqlite"), 16, None)
+                .await
+                .unwrap();
+            let head_old = "1".repeat(40);
+            let head_unverified = "9".repeat(40);
+            let base = "0".repeat(40);
+            seed_open_pr_run(&db, "run-read-err", &head_old, &base).await;
+
+            // Corrupt the persisted pending_pr_branch_update setting so reading it returns Err.
+            db.set_setting(
+                pending_pr_branch_update_key("run-read-err", 1),
+                json!({ "corrupted": true }),
+            )
+            .await
+            .unwrap();
+
+            let gh = ScriptedWatchGitHub::new(&head_unverified);
+            let out = watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+
+            assert!(
+                out.owner_changes.is_empty(),
+                "read error must not emit owner_changes on unverified head"
+            );
+            let run = db
+                .read_handle()
+                .run_by_id("run-read-err")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                run.published_head.as_deref(),
+                Some(head_old.as_str()),
+                "read error must not advance published_head to unverified head"
+            );
+            assert_eq!(count_feedback_and_ci(&db, "run-read-err").await, (0, 0));
+            assert_eq!(gh.owner_review_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(gh.ci_calls.load(Ordering::SeqCst), 0);
+
+            close_writer(writer).await;
+        }
+
+        #[tokio::test]
+        async fn watch_open_prs_blocks_side_effects_while_pending_or_unresolved_then_resumes() {
+            let tmp = TempDir::new().unwrap();
+            let (db, writer) = OrderUpWriteDb::open(&tmp.path().join("db.sqlite"), 16, None)
+                .await
+                .unwrap();
+            let head_old = "1".repeat(40);
+            let head_unverified = "7".repeat(40);
+            let head_confirmed = "2".repeat(40);
+            let base = "0".repeat(40);
+            seed_open_pr_run(&db, "run-pending", &head_old, &base).await;
+
+            // 1. Pending intent blocks tracking, owner feedback, owner_changes, and CI.
+            db.create_pending_pr_branch_update(sample_intent(
+                "run-pending",
+                &head_old,
+                &base,
+                PendingPrBranchUpdateStatus::Pending,
+            ))
+            .await
+            .unwrap();
+            let gh = ScriptedWatchGitHub::new(&head_unverified);
+            let out = watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            assert!(out.owner_changes.is_empty());
+            assert_eq!(
+                db.read_handle()
+                    .run_by_id("run-pending")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .published_head
+                    .as_deref(),
+                Some(head_old.as_str())
+            );
+            assert_eq!(count_feedback_and_ci(&db, "run-pending").await, (0, 0));
+            assert_eq!(gh.owner_review_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(gh.ci_calls.load(Ordering::SeqCst), 0);
+
+            // 2. Unresolved unrelated-head intent also blocks all side effects.
+            db.set_setting(
+                pending_pr_branch_update_key("run-pending", 1),
+                serde_json::to_value(sample_intent(
+                    "run-pending",
+                    &head_old,
+                    &base,
+                    PendingPrBranchUpdateStatus::UnresolvedUnrelatedHead,
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let out = watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            assert!(out.owner_changes.is_empty());
+            assert_eq!(
+                db.read_handle()
+                    .run_by_id("run-pending")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .published_head
+                    .as_deref(),
+                Some(head_old.as_str())
+            );
+            assert_eq!(count_feedback_and_ci(&db, "run-pending").await, (0, 0));
+
+            // 3. Once confirmed and intent cleared, normal tracking resumes on confirmed head.
+            let run = db
+                .read_handle()
+                .run_by_id("run-pending")
+                .await
+                .unwrap()
+                .unwrap();
+            db.record_pr_branch_updated(RecordPrBranchUpdatedRequest {
+                expected: run,
+                previous_head: head_old.clone(),
+                new_head: head_confirmed.clone(),
+                new_base: Some(base.clone()),
+                pr_url: PR_URL.to_owned(),
+                pr_number: 42,
+                branch: "order-up/feat".to_owned(),
+                base_branch: "main".to_owned(),
+                is_draft: true,
+                actor_owner: "tee8z".to_owned(),
+                server_id: "srv-1".to_owned(),
+                conversation_agent_id: "agent-1".to_owned(),
+                submission_id: "sub-1".to_owned(),
+            })
+            .await
+            .unwrap();
+            gh.set_observed_head(&head_confirmed);
+            let out = watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.owner_changes.len(), 1);
+            assert_eq!(out.owner_changes[0].tracked_head, head_confirmed);
+            assert_eq!(count_feedback_and_ci(&db, "run-pending").await, (1, 1));
+
+            close_writer(writer).await;
+        }
+
+        #[tokio::test]
+        async fn watch_open_prs_protects_against_stale_reads_racing_intent_or_reconciliation() {
+            let tmp = TempDir::new().unwrap();
+            let (db, writer) = OrderUpWriteDb::open(&tmp.path().join("db.sqlite"), 16, None)
+                .await
+                .unwrap();
+            let head_old = "1".repeat(40);
+            let head_unverified = "8".repeat(40);
+            let head_confirmed = "3".repeat(40);
+            let base = "0".repeat(40);
+
+            // Case A: intent is created while view_pr is in flight.
+            seed_open_pr_run(&db, "run-race-create", &head_old, &base).await;
+            let gh = ScriptedWatchGitHub::new(&head_unverified).with_db(db.clone());
+            let intent_a = sample_intent(
+                "run-race-create",
+                &head_old,
+                &base,
+                PendingPrBranchUpdateStatus::Pending,
+            );
+            gh.set_on_view_pr(Some(Arc::new(move |db| {
+                let db = db.clone();
+                let intent = intent_a.clone();
+                Box::pin(async move {
+                    db.create_pending_pr_branch_update(intent).await.unwrap();
+                })
+            })));
+            let out = watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            assert!(out.owner_changes.is_empty());
+            assert_eq!(
+                db.read_handle()
+                    .run_by_id("run-race-create")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .published_head
+                    .as_deref(),
+                Some(head_old.as_str())
+            );
+            assert_eq!(count_feedback_and_ci(&db, "run-race-create").await, (0, 0));
+
+            // Case B: reconciliation confirms head_old -> head_confirmed while view_pr returns stale head_old.
+            let run_b = db
+                .read_handle()
+                .run_by_id("run-race-create")
+                .await
+                .unwrap()
+                .unwrap();
+            db.clear_pending_pr_branch_update("run-race-create".to_owned(), 1)
+                .await
+                .unwrap();
+            gh.set_observed_head(&head_old);
+            let head_old_b = head_old.clone();
+            let head_confirmed_b = head_confirmed.clone();
+            let base_b = base.clone();
+            gh.set_on_view_pr(Some(Arc::new(move |db| {
+                let db = db.clone();
+                let run = run_b.clone();
+                let head_old = head_old_b.clone();
+                let head_confirmed = head_confirmed_b.clone();
+                let base = base_b.clone();
+                Box::pin(async move {
+                    db.record_pr_branch_updated(RecordPrBranchUpdatedRequest {
+                        expected: run,
+                        previous_head: head_old,
+                        new_head: head_confirmed,
+                        new_base: Some(base),
+                        pr_url: PR_URL.to_owned(),
+                        pr_number: 42,
+                        branch: "order-up/feat".to_owned(),
+                        base_branch: "main".to_owned(),
+                        is_draft: true,
+                        actor_owner: "tee8z".to_owned(),
+                        server_id: "srv-1".to_owned(),
+                        conversation_agent_id: "agent-1".to_owned(),
+                        submission_id: "sub-race-b".to_owned(),
+                    })
+                    .await
+                    .unwrap();
+                })
+            })));
+            let out = watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                out.owner_changes.is_empty(),
+                "stale view_pr racing reconciliation must not emit owner_changes"
+            );
+            assert_eq!(
+                db.read_handle()
+                    .run_by_id("run-race-create")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .published_head
+                    .as_deref(),
+                Some(head_confirmed.as_str()),
+                "stale view_pr must not clobber reconciled published_head"
+            );
+            assert_eq!(count_feedback_and_ci(&db, "run-race-create").await, (0, 0));
+
+            // Case C: intent is created while owner_reviews is in flight.
+            gh.set_observed_head(&head_confirmed);
+            let intent_c = sample_intent(
+                "run-race-create",
+                &head_confirmed,
+                &base,
+                PendingPrBranchUpdateStatus::Pending,
+            );
+            gh.set_on_owner_reviews(Some(Arc::new(move |db| {
+                let db = db.clone();
+                let intent = intent_c.clone();
+                Box::pin(async move {
+                    db.create_pending_pr_branch_update(intent).await.unwrap();
+                })
+            })));
+            let out = watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                out.owner_changes.is_empty(),
+                "intent created during owner_reviews must suppress owner_changes"
+            );
+            assert_eq!(count_feedback_and_ci(&db, "run-race-create").await, (0, 0));
+
+            close_writer(writer).await;
+        }
     }
 }

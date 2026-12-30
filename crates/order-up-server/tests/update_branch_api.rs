@@ -10,9 +10,9 @@ use http_body_util::BodyExt;
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::github::{
     BranchPrMatch, CheckRunSummary, CiFailureReason, CreateDraftPrRequest, FlakyTestMatch, GitHub,
-    LandingChecksSummary, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrBranchUpdateAccepted,
-    PrBranchUpdateInfo, PrLifecycleReceipt, PrMergeMethod, PullRequestState, PullRequestView,
-    RequiredCiReport,
+    HeadCommitLineage, LandingChecksSummary, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary,
+    PrBranchUpdateAccepted, PrBranchUpdateInfo, PrLifecycleReceipt, PrMergeMethod,
+    PullRequestState, PullRequestView, RequiredCiReport,
 };
 use order_up_board::units::Units;
 use order_up_board::web::Config as BuilderConfig;
@@ -334,6 +334,28 @@ fn base_pr_info_with_parents(
     behind_by: Option<u64>,
     head_commit_parents: Vec<String>,
 ) -> PrBranchUpdateInfo {
+    let total_parent_count = head_commit_parents.len() as u64;
+    base_pr_info_with_head_commit(
+        head,
+        base,
+        is_draft,
+        behind_by,
+        Some(HeadCommitLineage {
+            oid: head.to_owned(),
+            parents: head_commit_parents,
+            total_parent_count,
+            parents_has_next_page: false,
+        }),
+    )
+}
+
+fn base_pr_info_with_head_commit(
+    head: &str,
+    base: &str,
+    is_draft: bool,
+    behind_by: Option<u64>,
+    head_commit: Option<HeadCommitLineage>,
+) -> PrBranchUpdateInfo {
     PrBranchUpdateInfo {
         url: "https://github.com/acme/demo/pull/42".to_owned(),
         number: 42,
@@ -355,7 +377,7 @@ fn base_pr_info_with_parents(
         auto_merge_enabled: Some(false),
         in_merge_queue: Some(false),
         all_commits_signed: Some(true),
-        head_commit_parents,
+        head_commit,
     }
 }
 
@@ -1635,4 +1657,249 @@ async fn update_branch_refuses_unknown_peer_and_malformed_or_nested_pinned_task_
     assert!(h.github.calls().is_empty());
 
     close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn update_branch_immediate_and_delayed_confirmation_reject_invalid_parent_proofs_without_extra_writes(
+) {
+    let head_old = "1".repeat(40);
+    let head_new = "2".repeat(40);
+    let base_pinned = "0".repeat(40);
+    let base_unpinned = "9".repeat(40);
+    let extra_parent = "8".repeat(40);
+
+    let invalid_fresh_cases: Vec<(&str, PrBranchUpdateInfo)> = vec![
+        (
+            "wrong parent order [base, previous_head]",
+            base_pr_info_with_parents(
+                &head_new,
+                &base_pinned,
+                true,
+                Some(0),
+                vec![base_pinned.clone(), head_old.clone()],
+            ),
+        ),
+        (
+            "changed unpinned base even when behind_by == 0",
+            base_pr_info_with_parents(
+                &head_new,
+                &base_unpinned,
+                true,
+                Some(0),
+                vec![head_old.clone(), base_unpinned.clone()],
+            ),
+        ),
+        (
+            "extra third parent (octopus merge)",
+            base_pr_info_with_parents(
+                &head_new,
+                &base_pinned,
+                true,
+                Some(0),
+                vec![head_old.clone(), base_pinned.clone(), extra_parent.clone()],
+            ),
+        ),
+        (
+            "truncated parent pagination (has_next_page = true)",
+            base_pr_info_with_head_commit(
+                &head_new,
+                &base_pinned,
+                true,
+                Some(0),
+                Some(HeadCommitLineage {
+                    oid: head_new.clone(),
+                    parents: vec![head_old.clone(), base_pinned.clone()],
+                    total_parent_count: 2,
+                    parents_has_next_page: true,
+                }),
+            ),
+        ),
+        (
+            "missing head_commit metadata (e.g. missing/mismatched oid or malformed parent entry)",
+            base_pr_info_with_head_commit(&head_new, &base_pinned, true, Some(0), None),
+        ),
+        (
+            "mismatched head_commit.oid != headRefOid",
+            base_pr_info_with_head_commit(
+                &head_new,
+                &base_pinned,
+                true,
+                Some(0),
+                Some(HeadCommitLineage {
+                    oid: extra_parent.clone(),
+                    parents: vec![head_old.clone(), base_pinned.clone()],
+                    total_parent_count: 2,
+                    parents_has_next_page: false,
+                }),
+            ),
+        ),
+    ];
+
+    // 1. Immediate confirmation path: every invalid parent proof fails closed on the initial RPC,
+    // invalidates stale approvals, preserves runs.head, and refuses repeat RPCs with zero extra writes.
+    for (idx, (label, bad_fresh)) in invalid_fresh_cases.iter().enumerate() {
+        let h = setup_harness(base_pr_info(&head_old, &base_pinned, true, Some(2))).await;
+        let run_id = seed_run(
+            &h,
+            &head_old,
+            &base_pinned,
+            "pr_open",
+            "order-up/update-branch-test",
+            None,
+            None,
+            "",
+        )
+        .await;
+        let approval_key = format!("git-approval:{run_id}:1:{head_old}");
+        h.write_db
+            .set_setting(
+                approval_key.clone(),
+                json!({ "decision": "approve", "head": head_old }),
+            )
+            .await
+            .unwrap();
+
+        {
+            let mut q = h.github.inspect_queue.lock().unwrap();
+            q.push_back(Ok(base_pr_info(&head_old, &base_pinned, true, Some(2))));
+            q.push_back(Ok(bad_fresh.clone()));
+        }
+        let hdrs = signed_headers(&h.secret, h.owner_chat, &format!("sub-imm-{idx}"));
+        let (st, body) = post_rpc(
+            &h.app,
+            &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+            &hdrs,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "immediate confirmation must reject {label}; body={body}"
+        );
+        assert_eq!(
+            h.github.calls().len(),
+            1,
+            "immediate rejection of {label} must not issue extra GitHub writes"
+        );
+        let run = h
+            .write_db
+            .read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run.head.as_deref(),
+            Some(head_old.as_str()),
+            "immediate rejection of {label} must keep runs.head unchanged"
+        );
+        assert!(
+            h.write_db
+                .setting_value(&approval_key)
+                .await
+                .unwrap()
+                .is_none(),
+            "immediate rejection of {label} must invalidate prior approvals"
+        );
+
+        // Repeat RPC must remain refused with ZERO extra GitHub writes.
+        let hdrs_2 = signed_headers(&h.secret, h.owner_chat, &format!("sub-imm-rep-{idx}"));
+        let (st_2, body_2) = post_rpc(
+            &h.app,
+            &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+            &hdrs_2,
+        )
+        .await;
+        assert_eq!(
+            st_2,
+            StatusCode::BAD_REQUEST,
+            "repeat call after immediate rejection of {label} must stay refused; body={body_2}"
+        );
+        assert_eq!(h.github.calls().len(), 1);
+        close_writer(h.writer).await;
+    }
+
+    // 2. Delayed confirmation path: initial 202 returns `pending`, then delayed read-only
+    // reconciliation observes the invalid parent proof and fails closed without extra writes.
+    for (idx, (label, bad_fresh)) in invalid_fresh_cases.iter().enumerate() {
+        let h = setup_harness(base_pr_info(&head_old, &base_pinned, true, Some(2))).await;
+        let run_id = seed_run(
+            &h,
+            &head_old,
+            &base_pinned,
+            "pr_open",
+            "order-up/update-branch-test",
+            None,
+            None,
+            "",
+        )
+        .await;
+        let approval_key = format!("git-approval:{run_id}:1:{head_old}");
+        h.write_db
+            .set_setting(
+                approval_key.clone(),
+                json!({ "decision": "approve", "head": head_old }),
+            )
+            .await
+            .unwrap();
+
+        {
+            let mut q = h.github.inspect_queue.lock().unwrap();
+            q.push_back(Ok(base_pr_info(&head_old, &base_pinned, true, Some(2))));
+            q.push_back(Ok(base_pr_info(&head_old, &base_pinned, true, Some(2))));
+            q.push_back(Ok(bad_fresh.clone()));
+        }
+        let hdrs = signed_headers(&h.secret, h.owner_chat, &format!("sub-del-{idx}"));
+        let (st, body) = post_rpc(
+            &h.app,
+            &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+            &hdrs,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["status"], "pending");
+        assert_eq!(h.github.calls().len(), 1);
+
+        let confirmed = h
+            .controller
+            .reconcile_pending_branch_updates()
+            .await
+            .unwrap();
+        assert_eq!(confirmed, 0, "delayed confirmation must reject {label}");
+        assert_eq!(
+            h.github.calls().len(),
+            1,
+            "delayed rejection of {label} must not issue extra GitHub writes"
+        );
+        let run = h
+            .write_db
+            .read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.head.as_deref(), Some(head_old.as_str()));
+        assert!(h
+            .write_db
+            .setting_value(&approval_key)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Subsequent RPC sees unresolved intent and refuses with ZERO extra GitHub writes.
+        let hdrs_2 = signed_headers(&h.secret, h.owner_chat, &format!("sub-del-rep-{idx}"));
+        let (st_2, body_2) = post_rpc(
+            &h.app,
+            &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+            &hdrs_2,
+        )
+        .await;
+        assert_eq!(
+            st_2,
+            StatusCode::BAD_REQUEST,
+            "repeat call after delayed rejection of {label} must stay refused; body={body_2}"
+        );
+        assert_eq!(h.github.calls().len(), 1);
+        close_writer(h.writer).await;
+    }
 }

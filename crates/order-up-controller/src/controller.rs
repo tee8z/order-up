@@ -88,7 +88,7 @@ use crate::paseo_watch::{
 use crate::pipeline::{
     clip_lesson_summary, sandbox_status, CoderPollTrackers, PipelineContext, StepSupervisor,
 };
-use crate::pr_watch::{watch_abandoned_publication, watch_open_prs};
+use crate::pr_watch::{watch_abandoned_publication, watch_open_prs_with_locks};
 use crate::quota_shadow::{self, Candidate, ShadowBackend};
 use crate::rollout_receipts::{collect_rollouts, load_sources, resolve_rollout_commits};
 use crate::worktree_hygiene::{
@@ -2990,13 +2990,14 @@ impl Controller {
         };
         if should_watch_prs {
             let reg = self.deps.config.load_registry();
-            match watch_open_prs(
+            match watch_open_prs_with_locks(
                 &self.deps.db,
                 self.deps.github.as_ref(),
                 self.deps.tracker.as_ref(),
                 &reg,
                 &self.deps.config.owner,
                 now,
+                Some(&self.draft_edit_locks),
             )
             .await
             {

@@ -110,6 +110,8 @@ pub(crate) const BRANCH_UPDATE_PR_GRAPHQL: &str = r#"query($owner:String!, $name
           commit {
             oid
             parents(first:5) {
+              totalCount
+              pageInfo { hasNextPage }
               nodes { oid }
             }
           }
@@ -343,6 +345,20 @@ pub struct LandingPrInfo {
     pub squash_commit_body: Option<String>,
 }
 
+/// Complete commit identity and parent list for the PR head commit reported by GitHub.
+///
+/// Only populated when GitHub returns an unambiguous single `headCommit` node whose
+/// `commit.oid` is a valid lowercase 40-hex SHA matching `headRefOid`, with complete
+/// parent pagination metadata (`totalCount == nodes.len()`, `pageInfo.hasNextPage == false`),
+/// and every parent entry is a valid lowercase 40-hex SHA without filtering out malformed entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadCommitLineage {
+    pub oid: String,
+    pub parents: Vec<String>,
+    pub total_parent_count: u64,
+    pub parents_has_next_page: bool,
+}
+
 /// Live PR metadata fetched before executing GitHub's Update Pull Request Branch API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrBranchUpdateInfo {
@@ -370,11 +386,11 @@ pub struct PrBranchUpdateInfo {
     /// `Some(true)` only when every commit in the PR reports `signature.isValid == true`
     /// and the commit list is complete. `None` when not reported by the forge.
     pub all_commits_signed: Option<bool>,
-    /// Parent commit SHAs of `head_ref_oid` reported by GitHub (`headCommit.nodes[0].commit.parents`).
-    /// Used to verify that a branch-update commit actually incorporates both the prior head and
-    /// the intended base commit rather than an unrelated head movement.
+    /// Complete head commit identity and parent list reported by GitHub
+    /// (`headCommit.nodes[0].commit`). `None` when missing, truncated, malformed,
+    /// ambiguous, or inconsistent with `head_ref_oid`.
     #[serde(default)]
-    pub head_commit_parents: Vec<String>,
+    pub head_commit: Option<HeadCommitLineage>,
 }
 
 /// Result of `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch`.
@@ -1627,28 +1643,7 @@ pub(crate) fn parse_branch_update_pr_graphql(
         });
         Some(all_valid)
     });
-    let head_commit_parents = pr
-        .pointer("/headCommit/nodes/0/commit")
-        .filter(|commit| {
-            commit
-                .get("oid")
-                .and_then(Value::as_str)
-                .is_none_or(|oid| oid == head_ref_oid)
-        })
-        .and_then(|commit| commit.pointer("/parents/nodes"))
-        .and_then(Value::as_array)
-        .map(|nodes| {
-            nodes
-                .iter()
-                .filter_map(|n| n.get("oid").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| {
-                    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let head_commit = parse_head_commit_lineage(pr, &head_ref_oid);
     Ok(PrBranchUpdateInfo {
         url,
         number,
@@ -1674,7 +1669,68 @@ pub(crate) fn parse_branch_update_pr_graphql(
         auto_merge_enabled,
         in_merge_queue,
         all_commits_signed,
-        head_commit_parents,
+        head_commit,
+    })
+}
+
+fn is_lowercase_40_hex(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Strictly parse `pullRequest.headCommit` from [`BRANCH_UPDATE_PR_GRAPHQL`].
+///
+/// Fails closed (`None`) unless:
+/// - `head_ref_oid` is a valid lowercase 40-hex SHA;
+/// - `headCommit.nodes` has length 1 (no missing or ambiguous extra commit nodes);
+/// - `commit.oid` is present, valid lowercase 40-hex, and equals `head_ref_oid`;
+/// - `parents.totalCount` is present, `parents.pageInfo.hasNextPage` is explicitly `false`,
+///   and `parents.nodes.len() == totalCount`;
+/// - every element of `parents.nodes` is an object with a valid lowercase 40-hex `oid`
+///   (malformed entries are never filtered out into a valid parent list).
+fn parse_head_commit_lineage(pr: &Value, head_ref_oid: &str) -> Option<HeadCommitLineage> {
+    if !is_lowercase_40_hex(head_ref_oid) {
+        return None;
+    }
+    let nodes = pr
+        .get("headCommit")?
+        .as_object()?
+        .get("nodes")?
+        .as_array()?;
+    if nodes.len() != 1 {
+        return None;
+    }
+    let commit = nodes[0].as_object()?.get("commit")?.as_object()?;
+    let oid = commit.get("oid")?.as_str()?;
+    if !is_lowercase_40_hex(oid) || oid != head_ref_oid {
+        return None;
+    }
+    let parents_conn = commit.get("parents")?.as_object()?;
+    let total_parent_count = parents_conn.get("totalCount")?.as_u64()?;
+    let parents_has_next_page = parents_conn
+        .get("pageInfo")?
+        .as_object()?
+        .get("hasNextPage")?
+        .as_bool()?;
+    if parents_has_next_page {
+        return None;
+    }
+    let parent_nodes = parents_conn.get("nodes")?.as_array()?;
+    if usize::try_from(total_parent_count).ok() != Some(parent_nodes.len()) {
+        return None;
+    }
+    let mut parents = Vec::with_capacity(parent_nodes.len());
+    for node in parent_nodes {
+        let parent_oid = node.as_object()?.get("oid")?.as_str()?;
+        if !is_lowercase_40_hex(parent_oid) {
+            return None;
+        }
+        parents.push(parent_oid.to_owned());
+    }
+    Some(HeadCommitLineage {
+        oid: oid.to_owned(),
+        parents,
+        total_parent_count,
+        parents_has_next_page,
     })
 }
 
@@ -3132,6 +3188,277 @@ mod tests {
                 error,
                 AdapterError::Malformed { message } if message == "Expected a GitHub pull request URL"
             ));
+        }
+    }
+
+    #[test]
+    fn parse_branch_update_pr_graphql_requires_complete_unambiguous_head_commit_lineage() {
+        let head = "2".repeat(40);
+        let prev = "1".repeat(40);
+        let base = "0".repeat(40);
+        let other = "3".repeat(40);
+
+        let payload_with = |head_commit: Value| {
+            json!({
+                "data": {
+                    "repository": {
+                        "defaultBranchRef": { "name": "main" },
+                        "pullRequest": {
+                            "url": "https://github.com/acme/demo/pull/42",
+                            "number": 42,
+                            "state": "OPEN",
+                            "isDraft": true,
+                            "isCrossRepository": false,
+                            "headRefName": "order-up/feat",
+                            "headRefOid": head,
+                            "baseRefName": "main",
+                            "baseRefOid": base,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "autoMergeRequest": null,
+                            "mergeQueueEntry": null,
+                            "headCommit": head_commit,
+                            "allCommits": {
+                                "totalCount": 1,
+                                "nodes": [{ "commit": { "signature": { "isValid": true } } }]
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        // Valid complete two-parent merge commit matching headRefOid.
+        let valid = parse_branch_update_pr_graphql(
+            &payload_with(json!({
+                "nodes": [{
+                    "commit": {
+                        "oid": head,
+                        "parents": {
+                            "totalCount": 2,
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{ "oid": prev }, { "oid": base }]
+                        }
+                    }
+                }]
+            })),
+            42,
+        )
+        .unwrap();
+        assert_eq!(
+            valid.head_commit,
+            Some(HeadCommitLineage {
+                oid: head.clone(),
+                parents: vec![prev.clone(), base.clone()],
+                total_parent_count: 2,
+                parents_has_next_page: false,
+            })
+        );
+
+        let invalid_cases = [
+            (
+                "missing commit.oid",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "parents": {
+                                "totalCount": 2,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": prev }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "mismatched commit.oid",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": other,
+                            "parents": {
+                                "totalCount": 2,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": prev }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "missing totalCount",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": prev }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "missing pageInfo.hasNextPage",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 2,
+                                "nodes": [{ "oid": prev }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "truncated hasNextPage=true",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 2,
+                                "pageInfo": { "hasNextPage": true },
+                                "nodes": [{ "oid": prev }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "truncated totalCount > nodes.len()",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 3,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": prev }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "inconsistent totalCount < nodes.len()",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 1,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": prev }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "malformed parent entry must not be filtered into a valid pair",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 3,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [
+                                    { "oid": prev },
+                                    { "oid": "not-a-valid-sha" },
+                                    { "oid": base }
+                                ]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "null parent entry must not be filtered out",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 3,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": prev }, null, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "whitespace-padded parent oid rejected",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 2,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": format!(" {prev} ") }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "uppercase parent oid rejected",
+                json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": head,
+                            "parents": {
+                                "totalCount": 2,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{ "oid": "A".repeat(40) }, { "oid": base }]
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "ambiguous multiple headCommit nodes",
+                json!({
+                    "nodes": [
+                        {
+                            "commit": {
+                                "oid": head,
+                                "parents": {
+                                    "totalCount": 2,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{ "oid": prev }, { "oid": base }]
+                                }
+                            }
+                        },
+                        {
+                            "commit": {
+                                "oid": other,
+                                "parents": {
+                                    "totalCount": 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{ "oid": prev }]
+                                }
+                            }
+                        }
+                    ]
+                }),
+            ),
+            ("empty headCommit nodes", json!({ "nodes": [] })),
+            ("null headCommit", Value::Null),
+        ];
+
+        for (label, head_commit) in invalid_cases {
+            let parsed = parse_branch_update_pr_graphql(&payload_with(head_commit), 42).unwrap();
+            assert_eq!(
+                parsed.head_commit, None,
+                "expected None head_commit for case: {label}"
+            );
         }
     }
 }

@@ -1965,6 +1965,57 @@ impl ControllerStore {
         Ok(())
     }
 
+    /// Atomically advance `runs.published_head` during `watch_open_prs` ONLY when:
+    /// - no `pending_pr_branch_update` setting exists for `(run_id, attempt)` (including any
+    ///   malformed persisted row, which fails closed), AND
+    /// - the run is still in `pr_open` at the expected `(attempt, head, published_head)`.
+    ///
+    /// Returns `Ok(true)` iff the row was updated; `Ok(false)` when blocked by a pending or
+    /// unresolved branch-update intent or a concurrent run state change.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn advance_pr_watch_published_head(
+        &self,
+        conn: &mut SqliteConnection,
+        run_id: &str,
+        attempt: i64,
+        expected_head: Option<&str>,
+        expected_published_head: Option<&str>,
+        observed_head: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let pending_key = pending_pr_branch_update_key(run_id, attempt);
+        let has_pending: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)")
+                .bind(&pending_key)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        if has_pending {
+            return Ok(false);
+        }
+        let stamp = format_utc_seconds(now);
+        let updated = sqlx::query(
+            "UPDATE runs
+                SET published_head = ?1,
+                    updated = ?2
+              WHERE id = ?3
+                AND attempt = ?4
+                AND stage = 'pr_open'
+                AND head IS ?5
+                AND published_head IS ?6",
+        )
+        .bind(observed_head)
+        .bind(&stamp)
+        .bind(run_id)
+        .bind(attempt)
+        .bind(expected_head)
+        .bind(expected_published_head)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok(updated.rows_affected() == 1)
+    }
+
     pub async fn update_waiting_summary(
         &self,
         conn: &mut SqliteConnection,
