@@ -10292,6 +10292,7 @@ impl Controller {
             &self.deps.db,
             self.deps.paseo.as_ref(),
             self.deps.config.runtime == order_up_core::config::RuntimeMode::Remote,
+            crate::advisor::BackgroundWorkspacePolicy::BindingOrRemote,
             &run,
             run_uuid,
             &checkout,

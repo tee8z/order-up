@@ -1508,12 +1508,20 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
             }))
             .unwrap(),
         ),
-        // launch_coder: run, workspace ls, project ls
+        // launch_coder: workspace ls --background, workspace create --background, run
+        MockCommandRunner::ok_stdout(b"[]".to_vec()),
+        MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&json!({
+                "workspaceId": "wks_local_bg",
+                "cwd": "/tmp/work",
+                "name": format!("order-up-run:{run_id}"),
+                "background": true
+            }))
+            .unwrap(),
+        ),
         MockCommandRunner::ok_stdout(
             serde_json::to_vec(&json!({"agentId": agent_id.to_string()})).unwrap(),
         ),
-        MockCommandRunner::ok_stdout(b"[]".to_vec()),
-        MockCommandRunner::ok_stdout(b"[]".to_vec()),
     ]);
 
     let paseo = PaseoCliClient::new(
@@ -1582,9 +1590,82 @@ async fn paseo_cli_client_observe_review_and_launch_coder() {
         .unwrap();
     assert_eq!(launched, agent_id);
     let calls = runner.calls();
-    assert!(!calls.is_empty());
+    assert_eq!(calls.len(), 7);
     assert!(calls[0].args.iter().any(|arg| arg == "--background"));
     assert!(calls[1].args.iter().any(|arg| arg == "--background"));
+    // Local launch_coder must always create/reuse a background workspace and never rename projects.
+    assert!(calls[4]
+        .args
+        .windows(3)
+        .any(|w| w == ["workspace", "ls", "--background"]));
+    assert!(calls[5]
+        .args
+        .windows(2)
+        .any(|w| w == ["workspace", "create"]));
+    assert!(calls[5].args.iter().any(|arg| arg == "--background"));
+    assert!(calls[6]
+        .args
+        .windows(2)
+        .any(|w| w == ["--workspace", "wks_local_bg"]));
+    assert!(!calls.iter().any(|c| {
+        c.args
+            .iter()
+            .any(|arg| arg == "rename" || arg.contains("order up checkout"))
+    }));
+}
+
+#[tokio::test]
+async fn local_launch_coder_fails_closed_when_background_workspace_creation_fails() {
+    let run_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(b"[]".to_vec()),
+        MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&json!({
+                "workspaceId": "wks_visible",
+                "cwd": "/tmp/work",
+                "name": format!("order-up-run:{run_id}"),
+                "background": false
+            }))
+            .unwrap(),
+        ),
+    ]);
+    let paseo = PaseoCliClient::new(
+        runner.clone(),
+        PaseoConfig::new("/tmp/paseo-home").with_cli_path("paseo"),
+    );
+
+    let err = paseo
+        .launch_coder(&LaunchCoderRequest {
+            run_id,
+            attempt: 1,
+            session: session_id,
+            provider: "codex".into(),
+            model: "gpt-5.4".into(),
+            mode: "workspace-write".into(),
+            cwd: PathBuf::from("/tmp/work"),
+            prompt: "Implement feature".into(),
+            title: "SKILLS-1234 · Attempt 1 · codex".into(),
+            identifier: Some("SKILLS-1234".into()),
+            project_name: Some("order up (public)".into()),
+            task_title: Some("Consolidate skills".into()),
+            kitchen_id: None,
+            repository: None,
+            target_id: None,
+            extra_env: vec![],
+            resume: None,
+            workspace_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("background_workspace_failed"),
+        "expected fail-closed background workspace error, got: {err}"
+    );
+    // Must stop before calling `paseo run` or renaming any foreground project.
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(!calls.iter().any(|c| c.args.iter().any(|a| a == "run")));
 }
 
 #[tokio::test]

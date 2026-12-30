@@ -850,12 +850,25 @@ pub async fn advisor_budget_for_run(
 /// (matching `order-up-cook-launch` read-only mount validation), completes all fallible
 /// setup before reserving advisor budget in SQLite, and archives ephemeral Paseo agents,
 /// workspaces, and projects on both success and failure.
-/// Resolve or create the single controller-owned background workspace for `run`
-/// when running in remote mode or attached to a managed Paseo thread binding.
+/// Controls whether a run must always prepare a controller-owned background
+/// workspace or only when running remotely / under a managed Paseo binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundWorkspacePolicy {
+    /// Always prepare a controller-owned background workspace (coding and review
+    /// checkouts) so unbound local runs never create visible foreground projects.
+    Always,
+    /// Only prepare a shared background workspace for remote runs or managed
+    /// Paseo thread bindings (used by auxiliary advisor turns that otherwise
+    /// create and delete a throwaway background workspace at their review copy).
+    BindingOrRemote,
+}
+
+/// Resolve or create the single controller-owned background workspace for `run`.
 pub(crate) async fn ensure_run_background_workspace_for_binding(
     db: &OrderUpWriteDb,
     paseo: &dyn Paseo,
     is_remote_runtime: bool,
+    policy: BackgroundWorkspacePolicy,
     run: &RunRow,
     run_uuid: Uuid,
     cwd: &Path,
@@ -866,7 +879,9 @@ pub(crate) async fn ensure_run_background_workspace_for_binding(
         .await
         .ok()
         .flatten();
-    let needs_bg = is_remote_runtime || binding.as_ref().is_some_and(|b| b.mode == "managed");
+    let needs_bg = policy == BackgroundWorkspacePolicy::Always
+        || is_remote_runtime
+        || binding.as_ref().is_some_and(|b| b.mode == "managed");
     if !needs_bg {
         return Ok(None);
     }
@@ -2473,5 +2488,139 @@ mod tests {
         );
         assert!(rich_brief.contains("Avoid unbounded sleep on 429"));
         assert!(rich_brief.contains("split_recommended=true"));
+    }
+
+    #[tokio::test]
+    async fn unbound_local_run_background_workspace_policy_always_vs_binding_or_remote() {
+        use async_trait::async_trait;
+        use order_up_adapters::error::AdapterResult;
+        use order_up_adapters::paseo::{
+            AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
+            ObservedSession, Paseo, ProviderFailure, ProviderInfo, ProviderModel,
+            ReviewInventoryEntry,
+        };
+        use order_up_db::InsertRunRequest;
+        use tempfile::TempDir;
+
+        struct BgPolicyPaseo;
+        #[async_trait]
+        impl Paseo for BgPolicyPaseo {
+            async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+                Ok(Vec::new())
+            }
+            async fn provider_models(&self, _: &str) -> AdapterResult<Vec<ProviderModel>> {
+                Ok(Vec::new())
+            }
+            async fn inspect_agent(&self, _: Uuid) -> AdapterResult<AgentInspection> {
+                unreachable!()
+            }
+            async fn wait_provider_failure(
+                &self,
+                _: Uuid,
+            ) -> AdapterResult<Option<ProviderFailure>> {
+                Ok(None)
+            }
+            async fn stop_agent(&self, _: Uuid) -> AdapterResult<()> {
+                Ok(())
+            }
+            async fn stop_run(&self, _: Uuid) -> AdapterResult<Vec<String>> {
+                Ok(Vec::new())
+            }
+            async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
+                Ok(Vec::new())
+            }
+            async fn review_sessions(&self, _: Uuid, _: Uuid) -> AdapterResult<Vec<String>> {
+                Ok(Vec::new())
+            }
+            async fn find_coder(
+                &self,
+                _: &FindSessionQuery,
+            ) -> AdapterResult<Option<ObservedSession>> {
+                Ok(None)
+            }
+            async fn observe_review(
+                &self,
+                _: &order_up_adapters::paseo::ObserveReviewQuery,
+            ) -> AdapterResult<Option<ObservedSession>> {
+                Ok(None)
+            }
+            async fn agent_logs(&self, _: Uuid, _: usize) -> AdapterResult<AgentLogs> {
+                unreachable!()
+            }
+            async fn launch_coder(&self, _: &LaunchCoderRequest) -> AdapterResult<Uuid> {
+                unreachable!()
+            }
+            async fn launch_structured_review(
+                &self,
+                _: &LaunchReviewRequest,
+            ) -> AdapterResult<Value> {
+                unreachable!()
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_task = tokio::spawn({
+            let cancel = writer_cancel.clone();
+            async move { writer.run(cancel).await }
+        });
+        let run_uuid = Uuid::new_v4();
+        let run_id = run_uuid.to_string();
+        db.insert_run(InsertRunRequest {
+            run_id: Some(run_id.clone()),
+            target_id: "order-up-public".into(),
+            issue_id: 9001,
+            identifier: "SKILLS-test".into(),
+            title: "Consolidate skills".into(),
+            instructions: "Update skills".into(),
+            fingerprint: "fp-skills".into(),
+            profile_hash: "ph-skills".into(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(r#"{"kind":"skill-consolidate"}"#.into()),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "coding".into(),
+            initial_summary: "coding".into(),
+        })
+        .await
+        .unwrap();
+        let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+        let paseo = BgPolicyPaseo;
+
+        // Unbound local run with Always policy must resolve a background workspace.
+        let ws = ensure_run_background_workspace_for_binding(
+            &db,
+            &paseo,
+            false,
+            BackgroundWorkspacePolicy::Always,
+            &run,
+            run_uuid,
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ws.as_deref(), Some(format!("bg-{run_uuid}").as_str()));
+
+        // Unbound local run with BindingOrRemote policy returns None (auxiliary advisor turns
+        // create and clean up their own throwaway background workspace at the review copy).
+        let aux_ws = ensure_run_background_workspace_for_binding(
+            &db,
+            &paseo,
+            false,
+            BackgroundWorkspacePolicy::BindingOrRemote,
+            &run,
+            run_uuid,
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(aux_ws, None);
+
+        writer_cancel.cancel();
+        let _ = writer_task.await;
     }
 }
