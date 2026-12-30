@@ -16,15 +16,27 @@ import {
   findModelPerformance,
   formatPctValue,
   orderUpModelsPerformance,
+  orderUpProviderOnboardingCancel,
+  orderUpProviderOnboardingStart,
+  orderUpProviderOnboardingSubmit,
+  orderUpProviderVerify,
   orderUpProviders,
+  type ConnectionUse,
   type ModelPerformanceRow,
+  type PersistedOnboardingSession,
+  type ProviderConnectionSnapshot,
 } from "../shared/ops-api";
 import { decodeAgents, encodeAgentGroup } from "./andon-view";
 import { rank, working } from "./board-view";
 import { ChitDivider, HEAT_LAMP_TINT, passBrassText } from "./pass-ui";
 import { AutomationSchedulePanel } from "./self-correction-panel";
 import {
+  billingScopeLabel,
+  connectionAuthBadge,
+  connectionUsageSummary,
+  connectionVerificationBadge,
   formatProviderModel,
+  formatUsageBalance,
   independenceLabel,
   interactiveProviderStatus,
   normalizedProviderDisplayName,
@@ -32,6 +44,7 @@ import {
   providerHeaderFamilyLabel,
   providerLiveStatusSpec,
   providerModelSummary,
+  providerOnboardingPlan,
   type LiveStatusTone,
 } from "./provider-format";
 
@@ -407,11 +420,23 @@ export function ProvidersView({
 }) {
   const askProviders = useRpc(orderUpProviders);
   const askPerf = useRpc(orderUpModelsPerformance);
+  const verifyProviderRpc = useRpc(orderUpProviderVerify);
+  const startOnboardingRpc = useRpc(orderUpProviderOnboardingStart);
+  const submitOnboardingRpc = useRpc(orderUpProviderOnboardingSubmit);
+  const cancelOnboardingRpc = useRpc(orderUpProviderOnboardingCancel);
   const kitchen = useRpc(kitchenRpc);
   const cache = useQueryClient();
 
   const [notice, setNotice] = useState("");
   const [refreshingCatalogs, setRefreshingCatalogs] = useState(false);
+  const [verifyingProvider, setVerifyingProvider] = useState<string | null>(null);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [connectProviderSlug, setConnectProviderSlug] = useState("maple");
+  const [connectUses, setConnectUses] = useState<ConnectionUse[]>(["usage_reporting"]);
+  const [connectSecret, setConnectSecret] = useState("");
+  const [connectVerifyCoding, setConnectVerifyCoding] = useState(false);
+  const [connectBusy, setConnectBusy] = useState(false);
+  const [activeOnboarding, setActiveOnboarding] = useState<PersistedOnboardingSession | null>(null);
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
   const [pickerRole, setPickerRole] = useState<Record<string, "coding" | "review">>({});
   const [modelQuery, setModelQuery] = useState<Record<string, string>>({});
@@ -476,12 +501,114 @@ export function ProvidersView({
     try {
       const fresh = await askProviders({ refresh: true });
       cache.setQueryData(providersKey, fresh);
-      setNotice(fresh.reachable ? "Refreshed live provider statuses & model catalogs." : fresh.errorMessage ?? "Refresh failed.");
+      setNotice(fresh.reachable ? "Refreshed live provider statuses, usage & model catalogs (zero model turns)." : fresh.errorMessage ?? "Refresh failed.");
     } catch (err) {
       setNotice(cleanRpcError(err instanceof Error ? err.message : String(err)));
     } finally {
       setRefreshingCatalogs(false);
     }
+  };
+
+  const runTargetedVerify = async (providerId: string) => {
+    setVerifyingProvider(providerId);
+    setNotice("");
+    try {
+      const res = await verifyProviderRpc({ provider_id: providerId });
+      if (!res.ok || !res.connection) {
+        setNotice(res.errorMessage ?? `Verification failed for ${providerId}.`);
+      } else if (res.connection.verification.state === "passed") {
+        setNotice(`${res.connection.display_name} coding verification passed.`);
+      } else if (res.connection.verification.state === "failed") {
+        setNotice(res.connection.verification.message);
+      }
+      void cache.invalidateQueries({ queryKey: providersKey });
+    } catch (err) {
+      setNotice(cleanRpcError(err instanceof Error ? err.message : String(err)));
+    } finally {
+      setVerifyingProvider(null);
+    }
+  };
+
+  const toggleConnectUse = (use: ConnectionUse) => {
+    setConnectUses((prev) => {
+      const exists = prev.includes(use);
+      if (exists) {
+        const next = prev.filter((item) => item !== use);
+        return next.length > 0 ? next : prev;
+      }
+      return [...prev, use];
+    });
+  };
+
+  const openConnectFor = (slug: string, uses: ConnectionUse[]) => {
+    setConnectProviderSlug(slug);
+    setConnectUses(uses);
+    setConnectSecret("");
+    setActiveOnboarding(null);
+    setConnectOpen(true);
+  };
+
+  const submitInlineSecretOnboarding = async (
+    plan: ReturnType<typeof providerOnboardingPlan>,
+    retryOnly: boolean,
+  ) => {
+    setConnectBusy(true);
+    setNotice("");
+    try {
+      let session = activeOnboarding;
+      if (!retryOnly) {
+        const started = await startOnboardingRpc({
+          provider_id: plan.targetProviderId,
+          uses: connectUses,
+          mechanism: plan.mechanism,
+        });
+        if (!started.ok || !started.session) {
+          setNotice(started.errorMessage ?? "Could not start provider connection.");
+          return;
+        }
+        session = started.session;
+        setActiveOnboarding(session);
+      }
+      if (!session) return;
+      const submitted = await submitOnboardingRpc({
+        session_id: session.session_id,
+        ...(retryOnly ? { retry_verification: true } : { api_key: connectSecret }),
+        verify_coding: !retryOnly && plan.allowVerifyAfterSave && connectVerifyCoding,
+      });
+      // Always clear raw secret input from component state immediately after submission.
+      setConnectSecret("");
+      if (!submitted.ok || !submitted.session) {
+        setNotice(submitted.errorMessage ?? "Could not save provider credential.");
+        return;
+      }
+      setActiveOnboarding(submitted.session);
+      if (submitted.session.state === "ready") {
+        setNotice(`${plan.title} connected.`);
+      } else if (submitted.session.state === "credential_saved_failed_verify") {
+        setNotice(submitted.session.failure.message);
+      }
+      void cache.invalidateQueries({ queryKey: providersKey });
+    } catch (err) {
+      setConnectSecret("");
+      setNotice(cleanRpcError(err instanceof Error ? err.message : String(err)));
+    } finally {
+      setConnectBusy(false);
+    }
+  };
+
+  const cancelActiveOnboarding = async () => {
+    if (!activeOnboarding) {
+      setConnectOpen(false);
+      return;
+    }
+    try {
+      await cancelOnboardingRpc({ session_id: activeOnboarding.session_id });
+    } catch {
+      // Session may already be terminal.
+    }
+    setActiveOnboarding(null);
+    setConnectSecret("");
+    setConnectOpen(false);
   };
 
   const data = providersQuery.data;
@@ -541,6 +668,18 @@ export function ProvidersView({
     );
   } else {
     const readOnly = data.read_only !== false || data.health?.controller_live !== true;
+    const hostMode = data.host_mode ?? "local_builder";
+    const usageStale = Boolean(data.usage_stale);
+    const connections = data.connections ?? [];
+    const usageReports = data.usage_reports ?? [];
+    const connectionById = new Map<string, ProviderConnectionSnapshot>(
+      connections.map((conn) => [conn.provider_id, conn]),
+    );
+    const onboardingPlan = providerOnboardingPlan({
+      providerSlug: connectProviderSlug,
+      hostMode,
+      uses: connectUses,
+    });
     const disabledSet = new Set(prefs.disabled);
     const enrolledSet = new Set(prefs.enrolled ?? prefs.order);
     const catalogSet = new Set(prefs.catalog_providers ?? []);
@@ -593,7 +732,13 @@ export function ProvidersView({
       >
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
           <ActionChip
-            label={refreshingCatalogs ? "Refreshing catalogs…" : "↻ Refresh live catalogs"}
+            label={connectOpen ? "Close connect" : "+ Connect provider"}
+            tone={connectOpen ? "ghost" : "primary"}
+            onPress={() => setConnectOpen((prev) => !prev)}
+            c={c}
+          />
+          <ActionChip
+            label={refreshingCatalogs ? "Refreshing…" : "↻ Refresh status & usage"}
             disabled={refreshingCatalogs}
             onPress={() => {
               void refreshLiveCatalogs();
@@ -602,6 +747,12 @@ export function ProvidersView({
           />
           {openEvals && (
             <ActionChip label="Open Evals scorecard →" tone="ghost" onPress={openEvals} c={c} />
+          )}
+          {hostMode === "ghost_kitchen_remote" && (
+            <StatusPill label="Ghost Kitchen remote" color={passBrassText(c)} c={c} />
+          )}
+          {usageStale && (
+            <StatusPill label="Usage stale" color={c.statusWarning} c={c} />
           )}
           {readOnly && (
             <StatusPill
@@ -652,6 +803,204 @@ export function ProvidersView({
           >
             <Text style={{ color: c.accent, fontSize: 12.5, fontWeight: "700" }}>Dismiss</Text>
           </Pressable>
+        </View>
+      )}
+
+      {connectOpen && (
+        <View
+          style={{
+            backgroundColor: c.surface1,
+            borderRadius: 10,
+            padding: 13,
+            marginBottom: 14,
+            borderWidth: 1,
+            borderColor: c.accent,
+            borderLeftWidth: 4,
+            borderLeftColor: c.accent,
+          }}
+        >
+          <Text style={{ color: c.foreground, fontSize: 14.5, fontWeight: "700" }}>
+            Connect provider
+          </Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 3 }}>
+            Choose a provider and purpose. Only missing sign-in steps are requested; connecting an account never automatically enables autonomous jobs.
+          </Text>
+
+          <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700", marginTop: 10 }}>
+            1 · PROVIDER
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            {["maple", "codex", "antigravity", "openrouter", "gemini", "claude"].map((slug) => (
+              <ActionChip
+                key={slug}
+                label={normalizedProviderDisplayName(slug, null)}
+                selected={connectProviderSlug === slug}
+                onPress={() => {
+                  setConnectProviderSlug(slug);
+                  setActiveOnboarding(null);
+                }}
+                c={c}
+              />
+            ))}
+          </View>
+
+          <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700", marginTop: 10 }}>
+            2 · PURPOSE
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            {(
+              [
+                ["autonomous_coding", "Autonomous coding"],
+                ["interactive_sessions", "Interactive sessions"],
+                ["usage_reporting", "Usage reporting"],
+              ] as const
+            ).map(([useId, label]) => (
+              <ActionChip
+                key={useId}
+                label={label}
+                selected={connectUses.includes(useId)}
+                onPress={() => {
+                  toggleConnectUse(useId);
+                  setActiveOnboarding(null);
+                }}
+                c={c}
+              />
+            ))}
+          </View>
+
+          <View
+            style={{
+              marginTop: 10,
+              padding: 10,
+              borderRadius: 8,
+              backgroundColor: c.surface0,
+              borderWidth: 1,
+              borderColor: c.border,
+            }}
+          >
+            <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700" }}>
+              {onboardingPlan.title}
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 3 }}>
+              {onboardingPlan.detail}
+            </Text>
+
+            {onboardingPlan.desktopCommand && (
+              <View
+                style={{
+                  marginTop: 8,
+                  padding: 8,
+                  borderRadius: 6,
+                  backgroundColor: c.surface1,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                }}
+              >
+                <Text selectable style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
+                  {onboardingPlan.desktopCommand}
+                </Text>
+              </View>
+            )}
+
+            {onboardingPlan.mode === "inline_secret" && !readOnly && (
+              <View style={{ marginTop: 8 }}>
+                {activeOnboarding?.state === "credential_saved_failed_verify" ? (
+                  <View>
+                    <Text style={{ color: c.statusWarning, fontSize: 12, fontWeight: "700" }}>
+                      Credential saved; verification failed ({activeOnboarding.failure.category})
+                    </Text>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }}>
+                      {activeOnboarding.failure.message}
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
+                      <ActionChip
+                        label={connectBusy ? "Retrying…" : "Retry verification"}
+                        tone="primary"
+                        disabled={connectBusy}
+                        onPress={() => {
+                          void submitInlineSecretOnboarding(onboardingPlan, true);
+                        }}
+                        c={c}
+                      />
+                      <ActionChip
+                        label="Replace credential"
+                        tone="ghost"
+                        disabled={connectBusy}
+                        onPress={() => setActiveOnboarding(null)}
+                        c={c}
+                      />
+                    </View>
+                  </View>
+                ) : (
+                  <View>
+                    <TextInput
+                      accessibilityLabel={onboardingPlan.secretLabel ?? "Provider credential"}
+                      placeholder={`Paste ${onboardingPlan.secretLabel ?? "credential"} (hidden)`}
+                      placeholderTextColor={c.foregroundMuted}
+                      secureTextEntry
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      value={connectSecret}
+                      onChangeText={setConnectSecret}
+                      style={{
+                        color: c.foreground,
+                        backgroundColor: c.surface1,
+                        borderWidth: 1,
+                        borderColor: c.border,
+                        borderRadius: 7,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 13,
+                      }}
+                    />
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
+                      {onboardingPlan.allowVerifyAfterSave && (
+                        <ActionChip
+                          label={connectVerifyCoding ? "✓ Verify coding (small model turn)" : "Verify coding after save"}
+                          selected={connectVerifyCoding}
+                          onPress={() => setConnectVerifyCoding((prev) => !prev)}
+                          c={c}
+                        />
+                      )}
+                      <ActionChip
+                        label={connectBusy ? "Saving…" : "Save connection"}
+                        tone="primary"
+                        disabled={connectBusy || connectSecret.trim().length < 8}
+                        onPress={() => {
+                          void submitInlineSecretOnboarding(onboardingPlan, false);
+                        }}
+                        c={c}
+                      />
+                      <ActionChip
+                        label="Cancel"
+                        tone="ghost"
+                        disabled={connectBusy}
+                        onPress={() => {
+                          void cancelActiveOnboarding();
+                        }}
+                        c={c}
+                      />
+                    </View>
+                  </View>
+                )}
+              </View>
+            )}
+
+            {onboardingPlan.mode === "desktop_cli" && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
+                <ActionChip
+                  label="I completed sign-in · Refresh"
+                  tone="primary"
+                  disabled={refreshingCatalogs}
+                  onPress={() => {
+                    void refreshLiveCatalogs();
+                  }}
+                  c={c}
+                />
+                <ActionChip label="Close" tone="ghost" onPress={() => setConnectOpen(false)} c={c} />
+              </View>
+            )}
+          </View>
         </View>
       )}
 
@@ -907,11 +1256,71 @@ export function ProvidersView({
               </Text>
             )}
 
+            {/* Five-dimension connection, verification & usage strip */}
+            {(() => {
+              const conn = connectionById.get(provider);
+              if (!conn) return null;
+              const authBadge = connectionAuthBadge(conn.auth);
+              const verBadge = connectionVerificationBadge(conn.verification);
+              const usageInfo = connectionUsageSummary(conn.usage);
+              return (
+                <View style={{ marginTop: 6 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+                    <StatusPill label={authBadge.label} color={liveToneColor(authBadge.tone, c)} c={c} />
+                    <StatusPill label={verBadge.label} color={liveToneColor(verBadge.tone, c)} c={c} />
+                    <StatusPill label={usageInfo.label} color={liveToneColor(usageInfo.tone, c)} c={c} />
+                  </View>
+                  {!!verBadge.detail && (
+                    <Text style={{ color: c.statusWarning, fontSize: 11.5, marginTop: 2 }}>
+                      {verBadge.detail}
+                    </Text>
+                  )}
+                  {usageInfo.lines.length > 0 && (
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
+                      {usageInfo.scopeLabel} · {usageInfo.lines.join(" · ")}
+                    </Text>
+                  )}
+                </View>
+              );
+            })()}
+
             {/* Inline model performance & eval badges (LAB-145) */}
             <InlinePerfStrip perf={perf} onOpenEvals={openEvals} c={c} />
 
             {/* Action strip + collapsible model drawer toggle */}
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 4 }}>
+              {!readOnly && hostMode === "local_builder" && (() => {
+                const conn = connectionById.get(provider);
+                const verBadge = conn ? connectionVerificationBadge(conn.verification) : null;
+                const isVerifying = verifyingProvider === provider;
+                return (
+                  <>
+                    <ActionChip
+                      label={
+                        isVerifying
+                          ? "Verifying coding…"
+                          : verBadge?.canRetry
+                            ? "Retry verification"
+                            : "Verify coding"
+                      }
+                      tone={verBadge?.canRetry ? "primary" : "subtle"}
+                      disabled={isVerifying || mutateAgent.isPending}
+                      onPress={() => {
+                        void runTargetedVerify(provider);
+                      }}
+                      c={c}
+                    />
+                    {verBadge?.suggestsReconnect && (
+                      <ActionChip
+                        label="Reconnect"
+                        tone="primary"
+                        onPress={() => openConnectFor(provider, ["autonomous_coding"])}
+                        c={c}
+                      />
+                    )}
+                  </>
+                );
+              })()}
               {!readOnly && (
                 <>
                   <ActionChip
@@ -1251,6 +1660,35 @@ export function ProvidersView({
                           c={c}
                         />
                       </View>
+                      {(() => {
+                        const conn = connectionById.get(entry.provider);
+                        if (!conn) return null;
+                        const usageInfo = connectionUsageSummary(conn.usage);
+                        return (
+                          <View style={{ marginTop: 4 }}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+                              <StatusPill
+                                label={usageInfo.label}
+                                color={liveToneColor(usageInfo.tone, c)}
+                                c={c}
+                              />
+                              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginBottom: 4 }}>
+                                {usageInfo.scopeLabel}
+                                {usageInfo.lines.length > 0 ? ` · ${usageInfo.lines.join(" · ")}` : ""}
+                              </Text>
+                            </View>
+                            {(conn.usage.state === "needs_authorization" ||
+                              conn.usage.state === "insufficient_scope") && (
+                              <ActionChip
+                                label="Connect usage"
+                                tone="subtle"
+                                onPress={() => openConnectFor(entry.provider, ["usage_reporting"])}
+                                c={c}
+                              />
+                            )}
+                          </View>
+                        );
+                      })()}
                       {!!spec.detail && (
                         <Text style={{ color: c.statusDanger, fontSize: 11.5, marginTop: 3 }}>
                           {spec.detail}
@@ -1260,6 +1698,64 @@ export function ProvidersView({
                   );
                 })}
             </View>
+            {usageReports.length > 0 && (
+              <View style={{ marginTop: 6 }}>
+                <ChitDivider marginVertical={8} />
+                <Text
+                  style={{
+                    color: c.foregroundMuted,
+                    fontSize: 10.5,
+                    fontWeight: "700",
+                    letterSpacing: 0.6,
+                    marginBottom: 6,
+                  }}
+                >
+                  ACCOUNT USAGE & BILLING METERS ({usageReports.length}){usageStale ? " · STALE" : ""}
+                </Text>
+                {usageReports.map((report, idx) => (
+                  <View
+                    key={report.report_id}
+                    style={{
+                      borderTopWidth: idx === 0 ? 0 : 1,
+                      borderTopColor: c.border,
+                      paddingVertical: 7,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700" }}>
+                        {report.source_label}
+                        {report.plan_label ? ` · ${report.plan_label}` : ""}
+                      </Text>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+                        <StatusPill
+                          label={billingScopeLabel(report.billing_scope)}
+                          color={passBrassText(c)}
+                          c={c}
+                        />
+                        {report.is_stale && (
+                          <StatusPill label="Stale" color={c.statusWarning} c={c} />
+                        )}
+                      </View>
+                    </View>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
+                      {[
+                        report.account_label ? `Account: ${report.account_label}` : null,
+                        ...report.balances.slice(0, 2).map((b) => formatUsageBalance(b)),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "Connected"}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
           </View>
         </View>
       )}

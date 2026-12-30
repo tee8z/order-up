@@ -323,5 +323,26 @@ async fn ghost_kitchen_remote_mode_surfaces_host_mode_and_refuses_local_cook_act
         .unwrap()
         .contains("Ghost Kitchen"));
 
+    // SSR /providers surfaces Ghost Kitchen remote banner cleanly.
+    let app = router(state.clone());
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/providers")
+        .header(header::HOST, "127.0.0.1:8741")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("Ghost Kitchen remote host mode"));
+
     cancel.cancel();
 }
