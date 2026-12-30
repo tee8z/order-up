@@ -130,6 +130,9 @@ export type CatchupBlockBase = {
 export type CatchupShowRow = {
   readonly label: string;
   readonly value: string;
+  readonly secondary?: string | null;
+  readonly actor?: string | null;
+  readonly url?: string | null;
   readonly tone?: CatchupBlockTone;
 };
 
@@ -147,7 +150,7 @@ export type CatchupAskBlock = CatchupBlockBase & {
   readonly prompt: string;
   readonly actionLabel: string;
   readonly actionKind: CatchupCardAction;
-  readonly tone?: "primary" | "warning" | "subtle";
+  readonly tone?: "commit" | "primary" | "warning" | "subtle";
 };
 
 /** Targeted unstick prompt (permission, credential, decision, or missing access). */
@@ -837,6 +840,80 @@ const VALID_SHOW_VARIANTS = new Set<string>(["diff", "metric", "schedule", "evid
 const VALID_ASK_ACTIONS = new Set<string>(["retry", "queue", "publish", "decide", "open", "approve_pass"]);
 const VALID_UNSTICK_KINDS = new Set<string>(["permission", "credential", "decision", "access"]);
 
+const SENSITIVE_URL_PARAM_RE =
+  /^(?:access_?token|refresh_?token|id_?token|token|auth|authorization|api[_-]?key|key|secret|client_?secret|password|passwd|pwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|session|session_?id|cookie|jwt|bearer|private_?key|credential)$|(?:[_-]token|[_-]secret|[_-]key|[_-]password)$/i;
+const MALFORMED_PERCENT_RE = /%(?![0-9A-Fa-f]{2})/;
+const VALID_PERCENT_SEQ_RE = /%[0-9A-Fa-f]{2}/;
+
+function hasSensitiveUrlText(raw: string): boolean {
+  if (!raw) return false;
+  if (scrubCatchupText(raw) !== raw) return true;
+  const formDecoded = raw.replace(/\+/g, " ");
+  return formDecoded !== raw && scrubCatchupText(formDecoded) !== formDecoded;
+}
+
+function hasSensitiveKeyValueList(rawSegment: string): boolean {
+  if (!rawSegment) return false;
+  for (const part of rawSegment.split(/[&;?#]/)) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    const rawKey = (eq >= 0 ? part.slice(0, eq) : part).trim();
+    const rawVal = eq >= 0 ? part.slice(eq + 1) : "";
+    if (rawKey) {
+      const formKey = rawKey.replace(/\+/g, " ").trim();
+      if (SENSITIVE_URL_PARAM_RE.test(rawKey) || SENSITIVE_URL_PARAM_RE.test(formKey)) {
+        return true;
+      }
+    }
+    if (rawVal && hasSensitiveUrlText(rawVal)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isUnsafeUrlComponent(rawComponent: string, checkKeyValues: boolean): boolean {
+  if (!rawComponent) return false;
+  let current = rawComponent;
+  for (let round = 0; round <= 2; round += 1) {
+    if (hasSensitiveUrlText(current)) return true;
+    if (checkKeyValues && hasSensitiveKeyValueList(current)) return true;
+    if (round === 2) break;
+    if (round > 0 && !VALID_PERCENT_SEQ_RE.test(current)) break;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return true;
+    }
+    if (decoded === current) break;
+    current = decoded;
+  }
+  return false;
+}
+
+/**
+ * Validates an external link URL for card rows: enforces non-loopback http(s) without userinfo
+ * AND rejects malformed percent-encoding or URLs whose pathname, query, or hash-routed fragment
+ * components carry credentials or secret tokens (raw, form-encoded, or double-percent-encoded)
+ * so sensitive values never reach external URL openers.
+ */
+export function sanitizeSafeExternalLinkUrl(raw: string | null | undefined): string | null {
+  const safe = sanitizeNonLoopbackExternalUrl(raw);
+  if (!safe) return null;
+  if (MALFORMED_PERCENT_RE.test(safe)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(safe);
+  } catch {
+    return null;
+  }
+  if (isUnsafeUrlComponent(parsed.pathname, false)) return null;
+  if (parsed.search && isUnsafeUrlComponent(parsed.search.slice(1), true)) return null;
+  if (parsed.hash && isUnsafeUrlComponent(parsed.hash.slice(1), true)) return null;
+  return safe;
+}
+
 /**
  * Sanitizes and bounds an inline "source of truth" context excerpt.
  * Rejects non-http(s) / credentialed URLs and scrubs tokens/secrets/host paths.
@@ -891,11 +968,27 @@ export function sanitizeCatchupBlocks(
       for (const r of Array.isArray(item.rows) ? item.rows : []) {
         if (rows.length >= MAX_SHOW_ROWS_PER_BLOCK) break;
         if (!r || typeof r !== "object") continue;
-        const label = cleanShortString(scrubCatchupText(r.label ?? ""), 36);
+        const label = cleanShortString(scrubCatchupText(r.label ?? ""), 64);
         const value = cleanShortString(scrubCatchupText(r.value ?? ""), MAX_BLOCK_TEXT_LEN);
         if (!label || !value) continue;
+        const secondary =
+          typeof r.secondary === "string"
+            ? cleanShortString(scrubCatchupText(r.secondary), 80)
+            : null;
+        const actor =
+          typeof r.actor === "string" && !HEX64.test(r.actor.trim())
+            ? cleanShortString(scrubCatchupText(r.actor), 48)
+            : null;
+        const url = sanitizeSafeExternalLinkUrl(typeof r.url === "string" ? r.url : null);
         const tone = r.tone && VALID_BLOCK_TONES.has(r.tone) ? r.tone : undefined;
-        rows.push(tone ? { label, value, tone } : { label, value });
+        rows.push({
+          label,
+          value,
+          ...(secondary ? { secondary } : {}),
+          ...(actor ? { actor } : {}),
+          ...(url ? { url } : {}),
+          ...(tone ? { tone } : {}),
+        });
       }
       if (rows.length === 0) continue;
       seenIds.add(id);
@@ -904,11 +997,14 @@ export function sanitizeCatchupBlocks(
       // Enforce strictly one Ask block per card so users never face competing asks.
       if (hasAsk) continue;
       const prompt = cleanReceiptText(item.prompt ?? "", MAX_BLOCK_TEXT_LEN);
-      const actionLabel = cleanShortString(scrubCatchupText(item.actionLabel ?? ""), 32);
+      const actionLabel = cleanShortString(scrubCatchupText(item.actionLabel ?? ""), 36);
       const actionKind = VALID_ASK_ACTIONS.has(item.actionKind) ? item.actionKind : null;
       if (!prompt || !actionLabel || !actionKind) continue;
       const tone =
-        item.tone === "primary" || item.tone === "warning" || item.tone === "subtle"
+        item.tone === "commit" ||
+        item.tone === "primary" ||
+        item.tone === "warning" ||
+        item.tone === "subtle"
           ? item.tone
           : "primary";
       hasAsk = true;
@@ -1138,6 +1234,35 @@ export function resolveBlockActionOwnership(
     }
   }
   return { handlesOpenAgent, handlesApprovePass, handlesRetry };
+}
+
+/**
+ * True when any sanitized `ask` (non-subtle) or `unstick` block resolves to an actionable
+ * filled CTA under `caps`, so footer controls demote to subtle and never compete with it.
+ */
+export function hasActionableBlockPrimary(
+  blocks: readonly CatchupBlock[],
+  caps: CatchupActionCapabilities,
+): boolean {
+  let openAgentRendered = false;
+  for (const block of blocks) {
+    if (block.type === "ask") {
+      const target = resolveAskBlockActionTarget(block, caps);
+      if (target === "open_agent") {
+        if (!openAgentRendered) {
+          openAgentRendered = true;
+          if ((block.tone ?? "primary") !== "subtle") return true;
+        }
+      } else if (target === "approve_pass" || target === "retry") {
+        if ((block.tone ?? "primary") !== "subtle") return true;
+      }
+    } else if (block.type === "unstick") {
+      const target = resolveUnstickBlockActionTarget(block, caps);
+      if (target === "open_url") return true;
+      if (target === "open_agent" && !openAgentRendered) return true;
+    }
+  }
+  return false;
 }
 
 export type CatchupAgingTier = "fresh" | "warming" | "overdue" | "stalled" | "quiet";
