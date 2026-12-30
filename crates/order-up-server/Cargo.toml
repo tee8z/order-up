@@ -44,8 +44,10 @@ uuid.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 ctor.workspace = true
 http-body-util.workspace = true
+order-up-adapters = { path = "../order-up-adapters" }
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }
 tracing-subscriber.workspace = true

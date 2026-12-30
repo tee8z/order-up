@@ -2,6 +2,8 @@
 //! operator-scoped onboarding lifecycle, zero-inference status reads, and Ghost Kitchen
 //! remote host-mode behavior.
 
+mod support;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -10,7 +12,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use order_up_board::units::Units;
 use order_up_board::web::Config as BuilderConfig;
-use order_up_controller::{Controller, ControllerDeps, StartOnboardingRequest};
+use order_up_controller::{Controller, ControllerConfig, StartOnboardingRequest};
 use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_core::provider_onboarding::{AuthMechanismKind, ConnectionUse};
 use order_up_db::OrderUpWriteDb;
@@ -37,14 +39,14 @@ async fn setup_with_controller(
         async move { writer.run(cancel).await }
     });
 
-    let cfg = serde_json::from_value(json!({
+    let cfg: ControllerConfig = serde_json::from_value(json!({
         "state": tmp.path().join("state"),
         "runtime": runtime,
         "owner": "alice",
         "repositories": {},
     }))
     .unwrap();
-    let deps = ControllerDeps::production(cfg, Arc::new(write_db.clone())).unwrap();
+    let deps = support::build_hermetic_controller_deps(cfg, Arc::new(write_db.clone()), tmp.path());
     let controller = Arc::new(Controller::new(deps));
 
     let builder = Arc::new(BuilderConfig {
