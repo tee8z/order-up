@@ -18,7 +18,11 @@ pub(super) enum DraftAction {
 }
 
 impl Controller {
-    async fn require_source_chat(&self, id: &str, origin: &VerifiedPaseoOrigin) -> Result<()> {
+    pub(super) async fn require_source_chat(
+        &self,
+        id: &str,
+        origin: &VerifiedPaseoOrigin,
+    ) -> Result<()> {
         let binding = self
             .deps
             .db

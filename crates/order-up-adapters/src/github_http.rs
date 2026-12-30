@@ -20,14 +20,16 @@ use url::Url;
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::github::{
     classify_ci_billing, classify_ci_runner_image, extract_step_test_names, install_step_regex,
-    parse_commit_checks, parse_landing_pr_graphql, parse_pr_ready_state, parse_pr_ref,
-    parse_rfc3339_utc, reduce_owner_reviews, test_step_regex, validate_expected_head_sha,
-    validate_pr_lifecycle, verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary,
-    CiFailureReason, CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub,
-    LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod,
-    PullRequestState, PullRequestView, RawInlineComment, RawOwnerReview, RequiredCiReport,
-    TestOutcome, ACTIONS_APP_ID, BRANCH_PREFIXES, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES,
-    MARK_PR_READY_GRAPHQL, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
+    parse_branch_update_pr_graphql, parse_commit_checks, parse_compare_behind_by,
+    parse_landing_pr_graphql, parse_pr_ready_state, parse_pr_ref, parse_rfc3339_utc,
+    reduce_owner_reviews, test_step_regex, validate_expected_head_sha, validate_pr_lifecycle,
+    verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary, CiFailureReason,
+    CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr,
+    OwnerReviewSummary, PrBranchUpdateAccepted, PrBranchUpdateInfo, PrLifecycleReceipt,
+    PrMergeMethod, PullRequestState, PullRequestView, RawInlineComment, RawOwnerReview,
+    RequiredCiReport, TestOutcome, ACTIONS_APP_ID, BRANCH_PREFIXES, BRANCH_UPDATE_PR_GRAPHQL,
+    LANDING_PR_GRAPHQL, LOG_TAIL_BYTES, MARK_PR_READY_GRAPHQL, PR_READY_STATE_GRAPHQL,
+    REQUIRED_CHECKS_GRAPHQL,
 };
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -1656,6 +1658,60 @@ impl GitHub for HttpGitHubClient {
         verify_mark_pr_ready_response(&mutated)
     }
 
+    async fn inspect_pr_for_branch_update(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
+        let parsed = self
+            .graphql(
+                repository,
+                BRANCH_UPDATE_PR_GRAPHQL,
+                json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+        let mut info = parse_branch_update_pr_graphql(&parsed, number)?;
+        if let Some(base_oid) = info.base_ref_oid.as_deref() {
+            if validate_expected_head_sha(&info.head_ref_oid, "compare PR head").is_ok() {
+                let compare_path = format!(
+                    "repos/{repository}/compare/{base_oid}...{}",
+                    info.head_ref_oid
+                );
+                if let Ok(cmp) = self.get_json(&compare_path).await {
+                    info.behind_by = parse_compare_behind_by(&cmp);
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    async fn update_pr_branch(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        self.require_write(repository, "update pull request branch")?;
+        validate_expected_head_sha(expected_head_sha, "update PR branch")?;
+        let resp = self
+            .send_write_request(
+                Method::PUT,
+                &format!("repos/{repository}/pulls/{number}/update-branch"),
+                Some(json!({ "expected_head_sha": expected_head_sha })),
+            )
+            .await?;
+        let accepted = resp.status() == StatusCode::ACCEPTED || resp.status() == StatusCode::OK;
+        let message = resp.json::<Value>().await.ok().and_then(|v| {
+            v.get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+        Ok(PrBranchUpdateAccepted { accepted, message })
+    }
+
     async fn draft_body(
         &self,
         repo: &str,
@@ -2775,5 +2831,145 @@ mod tests {
         assert_eq!(degraded_info.all_commits_signed, Some(false));
         assert_eq!(degraded_info.unresolved_review_threads, Some(2));
         assert!(degraded_info.files_truncated);
+    }
+
+    #[tokio::test]
+    async fn inspect_and_update_pr_branch_sends_expected_head_sha_and_parses_state() {
+        let head = "a".repeat(40);
+        let base_oid = "b".repeat(40);
+        let head_q = head.clone();
+        let base_q = base_oid.clone();
+        let head_put = head.clone();
+
+        let app = Router::new()
+            .route(
+                "/graphql",
+                post(move |headers: AxumHeaderMap, Json(_payload): Json<Value>| {
+                    let head_q = head_q.clone();
+                    let base_q = base_q.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer read-tok");
+                        Json(json!({
+                            "data": {
+                                "repository": {
+                                    "defaultBranchRef": { "name": "main" },
+                                    "pullRequest": {
+                                        "url": "https://github.com/acme/demo/pull/42",
+                                        "number": 42,
+                                        "state": "OPEN",
+                                        "isDraft": true,
+                                        "isCrossRepository": false,
+                                        "headRefName": "order-up/feat",
+                                        "headRefOid": head_q,
+                                        "baseRefName": "main",
+                                        "baseRefOid": base_q,
+                                        "mergeable": "MERGEABLE",
+                                        "mergeStateStatus": "BEHIND",
+                                        "autoMergeRequest": null,
+                                        "mergeQueueEntry": null,
+                                        "allCommits": {
+                                            "totalCount": 1,
+                                            "nodes": [{ "commit": { "signature": { "isValid": true } } }]
+                                        }
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/acme/demo/compare/{base_oid}...{head}"),
+                get(move |headers: AxumHeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer read-tok");
+                    Json(json!({ "status": "diverged", "ahead_by": 1, "behind_by": 3 }))
+                }),
+            )
+            .route(
+                "/repos/acme/demo/pulls/42/update-branch",
+                put(move |headers: AxumHeaderMap, Json(payload): Json<Value>| {
+                    let head_put = head_put.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer write-tok");
+                        if payload.get("expected_head_sha").and_then(Value::as_str)
+                            == Some(head_put.as_str())
+                        {
+                            (
+                                axum::http::StatusCode::ACCEPTED,
+                                Json(json!({ "message": "Updating pull request branch." })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(json!({ "message": "expected head sha didn't match current ref" })),
+                            )
+                        }
+                    }
+                }),
+            );
+
+        let base_url = spawn_mock_github(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let read_path = dir.path().join("read-token");
+        let write_path = dir.path().join("write-token");
+        std::fs::write(&read_path, "read-tok\n").unwrap();
+        std::fs::write(&write_path, "write-tok\n").unwrap();
+
+        // Read-only client refuses update_pr_branch.
+        let ro_cfg = HttpGitHubConfig::resolve(Some(true), |key| match key {
+            "GITHUB_READ_TOKEN_FILE" => Some(read_path.clone().into_os_string()),
+            "GITHUB_WRITE_TOKEN_FILE" => Some(write_path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base_url.clone().into()),
+            _ => None,
+        });
+        let ro_client = HttpGitHubClient::new(ro_cfg).unwrap();
+        assert!(ro_client
+            .update_pr_branch("acme/demo", 42, &head)
+            .await
+            .unwrap_err()
+            .is_refused());
+
+        // Read-write client routes reads to read-tok and update-branch to write-tok.
+        let rw_cfg = HttpGitHubConfig::resolve(Some(false), |key| match key {
+            "GITHUB_READ_TOKEN_FILE" => Some(read_path.clone().into_os_string()),
+            "GITHUB_WRITE_TOKEN_FILE" => Some(write_path.clone().into_os_string()),
+            "GITHUB_API_URL" => Some(base_url.clone().into()),
+            _ => None,
+        });
+        let client = HttpGitHubClient::new(rw_cfg).unwrap();
+
+        let info = client
+            .inspect_pr_for_branch_update("acme/demo", 42)
+            .await
+            .unwrap();
+        assert_eq!(info.default_branch_name.as_deref(), Some("main"));
+        assert_eq!(info.behind_by, Some(3));
+        assert_eq!(info.auto_merge_enabled, Some(false));
+        assert_eq!(info.in_merge_queue, Some(false));
+        assert_eq!(info.all_commits_signed, Some(true));
+
+        let accepted = client
+            .update_pr_branch("acme/demo", 42, &head)
+            .await
+            .unwrap();
+        assert!(accepted.accepted);
+        assert_eq!(
+            accepted.message.as_deref(),
+            Some("Updating pull request branch.")
+        );
+
+        // Stale SHA -> 422 error.
+        let stale = "f".repeat(40);
+        assert!(client
+            .update_pr_branch("acme/demo", 42, &stale)
+            .await
+            .is_err());
+
+        // Uppercase SHA rejected locally before network call.
+        let upper = "A".repeat(40);
+        assert!(client
+            .update_pr_branch("acme/demo", 42, &upper)
+            .await
+            .is_err());
     }
 }

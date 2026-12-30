@@ -606,6 +606,37 @@ impl OrderUpWriteDb {
             .await
     }
 
+    pub async fn is_run_superseded(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> order_up_core::Result<bool> {
+        self.controller
+            .is_run_superseded(self.db.readers(), run_id, attempt)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_pr_branch_updated(
+        &self,
+        req: crate::controller_store::RecordPrBranchUpdatedRequest,
+    ) -> std::result::Result<crate::controller_store::PrBranchUpdatedDbOutcome, OrderWriteError>
+    {
+        self.controller
+            .record_pr_branch_updated(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_pr_branch_update_pending(
+        &self,
+        req: crate::controller_store::RecordPrBranchUpdatePendingRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_pr_branch_update_pending(conn, &req, now)
+            .await
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn queue_publish(
         &self,

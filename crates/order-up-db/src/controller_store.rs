@@ -158,6 +158,49 @@ pub struct RecordRunEventRequest {
     pub emit_outbox: bool,
 }
 
+/// Request to atomically record a confirmed GitHub PR branch update, advance
+/// the tracked head, clear stale tree/verification identity, invalidate prior
+/// approvals/land authorizations, and append an audit trail entry.
+#[derive(Debug, Clone)]
+pub struct RecordPrBranchUpdatedRequest {
+    pub expected: RunRow,
+    pub previous_head: String,
+    pub new_head: String,
+    pub new_base: Option<String>,
+    pub pr_url: String,
+    pub pr_number: u64,
+    pub branch: String,
+    pub base_branch: String,
+    pub is_draft: bool,
+    pub actor_owner: String,
+    pub server_id: String,
+    pub conversation_agent_id: String,
+    pub submission_id: String,
+}
+
+/// Result of [`ControllerStore::record_pr_branch_updated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBranchUpdatedDbOutcome {
+    pub invalidated_approvals: u64,
+}
+
+/// Request to audit an accepted (`202 Accepted`) GitHub PR branch update that
+/// has not yet been confirmed with a fresh head commit.
+#[derive(Debug, Clone)]
+pub struct RecordPrBranchUpdatePendingRequest {
+    pub expected: RunRow,
+    pub expected_head: String,
+    pub pr_url: String,
+    pub pr_number: u64,
+    pub branch: String,
+    pub base_branch: String,
+    pub reason: String,
+    pub actor_owner: String,
+    pub server_id: String,
+    pub conversation_agent_id: String,
+    pub submission_id: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2511,6 +2554,193 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// True when the run has been linked to a replacement run or superseded.
+    pub async fn is_run_superseded(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM run_thread_events
+                 WHERE run_id = ?1 AND attempt = ?2
+                   AND kind IN ('superseded', 'replacement_linked')
+            )",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)
+    }
+
+    /// Atomically record a confirmed GitHub PR branch update on a fresh head:
+    /// advances `runs.head` / `runs.published_head`, clears stale `runs.tree`,
+    /// updates `runs.base`, invalidates prior `git-approval:*` and
+    /// `land-authorization:*` receipts, and records an audit event.
+    ///
+    /// Preserves `runs.stage` (never promotes drafts or enqueues landing).
+    pub async fn record_pr_branch_updated(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &RecordPrBranchUpdatedRequest,
+        now: OffsetDateTime,
+    ) -> Result<PrBranchUpdatedDbOutcome> {
+        let current = self.read.run_by_id(conn, &req.expected.id).await?;
+        if current.as_ref() != Some(&req.expected) {
+            return Err(OrderUpError::Conflict(
+                "Run changed while updating PR branch. Refresh the run.".into(),
+            ));
+        }
+        let stamp = format_utc_seconds(now);
+        let short_prev = &req.previous_head[..req.previous_head.len().min(8)];
+        let short_new = &req.new_head[..req.new_head.len().min(8)];
+        let summary = format!(
+            "Updated PR #{} branch `{}` from `{}` ({short_prev} -> {short_new}). Fresh CI and independent review are required; prior approvals invalidated.",
+            req.pr_number, req.branch, req.base_branch
+        );
+        sqlx::query(
+            "UPDATE runs
+                SET head = ?1,
+                    published_head = ?1,
+                    tree = NULL,
+                    base = ?2,
+                    summary = ?3,
+                    updated = ?4
+              WHERE id = ?5 AND attempt = ?6",
+        )
+        .bind(&req.new_head)
+        .bind(&req.new_base)
+        .bind(&summary)
+        .bind(&stamp)
+        .bind(&req.expected.id)
+        .bind(req.expected.attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        let approval_pattern = format!(
+            "git-approval:{}:{}:%",
+            req.expected.id, req.expected.attempt
+        );
+        let auth_pattern = format!(
+            "land-authorization:{}:{}:%",
+            req.expected.id, req.expected.attempt
+        );
+        let deleted = sqlx::query("DELETE FROM settings WHERE key LIKE ?1 OR key LIKE ?2")
+            .bind(&approval_pattern)
+            .bind(&auth_pattern)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+
+        crate::paseo_threads::append_run_thread_event(
+            conn,
+            &crate::paseo_threads::AppendRunThreadEventRequest {
+                run_id: req.expected.id.clone(),
+                attempt: req.expected.attempt,
+                stage: req.expected.stage.clone(),
+                event_id: format!(
+                    "run:{}:att:{}:update_branch:{}:{}",
+                    req.expected.id, req.expected.attempt, req.previous_head, req.new_head
+                ),
+                kind: "pr_branch_updated".into(),
+                summary: summary.clone(),
+                payload_json: serde_json::json!({
+                    "actor_owner": req.actor_owner,
+                    "server_id": req.server_id,
+                    "conversation_agent_id": req.conversation_agent_id,
+                    "submission_id": req.submission_id,
+                    "run_id": req.expected.id,
+                    "attempt": req.expected.attempt,
+                    "pr_url": req.pr_url,
+                    "pr_number": req.pr_number,
+                    "branch": req.branch,
+                    "base_branch": req.base_branch,
+                    "previous_head": req.previous_head,
+                    "new_head": req.new_head,
+                    "is_draft": req.is_draft,
+                    "invalidated_approvals": deleted,
+                    "requires_fresh_ci": true,
+                    "requires_fresh_review": true,
+                })
+                .to_string(),
+                record_in_history: false,
+            },
+            now,
+        )
+        .await?;
+
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: req.expected.id.clone(),
+                stage: req.expected.stage.clone(),
+                summary,
+                stamp: Some(stamp),
+                notice: None,
+                emit_outbox: false,
+            },
+            now,
+        )
+        .await?;
+
+        Ok(PrBranchUpdatedDbOutcome {
+            invalidated_approvals: deleted,
+        })
+    }
+
+    /// Audit an accepted (`202 Accepted`) GitHub PR branch update that has not yet
+    /// surfaced a confirmed fresh head commit. Does not overwrite `runs.head`.
+    pub async fn record_pr_branch_update_pending(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &RecordPrBranchUpdatePendingRequest,
+        now: OffsetDateTime,
+    ) -> Result<()> {
+        let short_head = &req.expected_head[..req.expected_head.len().min(8)];
+        let summary = format!(
+            "PR #{} branch update accepted by GitHub at {short_head}; awaiting fresh head confirmation ({})",
+            req.pr_number, req.reason
+        );
+        crate::paseo_threads::append_run_thread_event(
+            conn,
+            &crate::paseo_threads::AppendRunThreadEventRequest {
+                run_id: req.expected.id.clone(),
+                attempt: req.expected.attempt,
+                stage: req.expected.stage.clone(),
+                event_id: format!(
+                    "run:{}:att:{}:update_branch_pending:{}:{}",
+                    req.expected.id, req.expected.attempt, req.expected_head, req.submission_id
+                ),
+                kind: "pr_branch_update_pending".into(),
+                summary: summary.clone(),
+                payload_json: serde_json::json!({
+                    "actor_owner": req.actor_owner,
+                    "server_id": req.server_id,
+                    "conversation_agent_id": req.conversation_agent_id,
+                    "submission_id": req.submission_id,
+                    "run_id": req.expected.id,
+                    "attempt": req.expected.attempt,
+                    "pr_url": req.pr_url,
+                    "pr_number": req.pr_number,
+                    "branch": req.branch,
+                    "base_branch": req.base_branch,
+                    "expected_head": req.expected_head,
+                    "reason": req.reason,
+                    "confirmed": false,
+                })
+                .to_string(),
+                record_in_history: false,
+            },
+            now,
+        )
+        .await?;
         Ok(())
     }
 

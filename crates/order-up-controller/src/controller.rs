@@ -105,6 +105,7 @@ mod draft_actions;
 mod git_enrollment;
 pub mod repair_events;
 mod reply_delivery;
+mod update_branch;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
 };
@@ -4955,6 +4956,9 @@ impl Controller {
             ControllerRpcRequest::ResumePr(req) => {
                 self.rpc_paseo_pr("resume_pr", &req, origin.verified_paseo_origin)
                     .await
+            }
+            ControllerRpcRequest::UpdateBranch(req) => {
+                Box::pin(self.rpc_update_branch(&req, origin.verified_paseo_origin)).await
             }
             ControllerRpcRequest::DraftDescription(req) => {
                 Box::pin(self.rpc_draft_action(

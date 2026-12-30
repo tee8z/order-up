@@ -94,6 +94,29 @@ pub(crate) const PR_READY_STATE_GRAPHQL: &str = r#"query($owner:String!, $name:S
   }
 }"#;
 
+pub(crate) const BRANCH_UPDATE_PR_GRAPHQL: &str = r#"query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) {
+    defaultBranchRef {
+      name
+    }
+    pullRequest(number:$number) {
+      url number state isDraft isCrossRepository
+      headRefName headRefOid baseRefName baseRefOid
+      mergeable mergeStateStatus
+      autoMergeRequest { enabledAt }
+      mergeQueueEntry { id }
+      allCommits: commits(first:100) {
+        totalCount
+        nodes {
+          commit {
+            signature { isValid }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
 pub(crate) const MARK_PR_READY_GRAPHQL: &str = r#"mutation($id:ID!) {
   markPullRequestReadyForReview(input:{ pullRequestId:$id }) {
     pullRequest {
@@ -308,6 +331,43 @@ pub struct LandingPrInfo {
     /// `Co-authored-by:` / `Signed-off-by:` trailers when appending `Verified-by:`).
     #[serde(default)]
     pub squash_commit_body: Option<String>,
+}
+
+/// Live PR metadata fetched before executing GitHub's Update Pull Request Branch API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrBranchUpdateInfo {
+    pub url: String,
+    pub number: u64,
+    pub state: PullRequestState,
+    pub is_draft: bool,
+    /// Only an explicit `Some(false)` permits updating the PR branch in the base repository.
+    pub is_cross_repository: Option<bool>,
+    /// Repository default branch name reported by GitHub (`defaultBranchRef.name`).
+    pub default_branch_name: Option<String>,
+    pub head_ref_name: String,
+    pub head_ref_oid: String,
+    pub base_ref_name: String,
+    pub base_ref_oid: Option<String>,
+    pub mergeable: String,
+    pub merge_state_status: String,
+    /// Commits `base_ref_oid` is ahead of `head_ref_oid` (`0` means already up to date).
+    /// `None` means unknown and must fail closed.
+    pub behind_by: Option<u64>,
+    /// `Some(true)` when GitHub auto-merge is enabled, `Some(false)` when disabled, `None` when unknown.
+    pub auto_merge_enabled: Option<bool>,
+    /// `Some(true)` when PR is in GitHub's merge queue, `Some(false)` when not, `None` when unknown.
+    pub in_merge_queue: Option<bool>,
+    /// `Some(true)` only when every commit in the PR reports `signature.isValid == true`
+    /// and the commit list is complete. `None` when not reported by the forge.
+    pub all_commits_signed: Option<bool>,
+}
+
+/// Result of `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrBranchUpdateAccepted {
+    /// True when GitHub accepted the asynchronous branch update (`202 Accepted`).
+    pub accepted: bool,
+    pub message: Option<String>,
 }
 
 /// Outcome matched inside Rust cargo test step logs.
@@ -622,6 +682,33 @@ pub trait GitHub: Send + Sync {
         number: u64,
         expected_head_sha: &str,
     ) -> AdapterResult<()>;
+
+    /// Inspect live PR state, default branch, mergeability, behind-by count, auto-merge,
+    /// merge queue, and commit signing status before executing GitHub Update Pull Request Branch.
+    async fn inspect_pr_for_branch_update(
+        &self,
+        _repository: &str,
+        _number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        Err(AdapterError::refused(
+            None,
+            "PR branch update inspection is not supported by this GitHub client",
+        ))
+    }
+
+    /// Invoke GitHub's `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch`
+    /// guarded by `expected_head_sha`.
+    async fn update_pr_branch(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        Err(AdapterError::refused(
+            None,
+            "PR branch update is not supported by this GitHub client",
+        ))
+    }
 
     /// Read the current draft description only if the assigned PR still matches.
     async fn draft_body(
@@ -1438,6 +1525,123 @@ pub(crate) fn validate_expected_head_sha(
         )));
     }
     Ok(())
+}
+
+/// Parse [`BRANCH_UPDATE_PR_GRAPHQL`] into [`PrBranchUpdateInfo`] (with `behind_by: None`
+/// until populated by the compare endpoint).
+pub(crate) fn parse_branch_update_pr_graphql(
+    parsed: &Value,
+    expected_number: u64,
+) -> AdapterResult<PrBranchUpdateInfo> {
+    let repo = parsed
+        .pointer("/data/repository")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| AdapterError::malformed("Missing repository in GraphQL response"))?;
+    let default_branch_name = repo
+        .pointer("/defaultBranchRef/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let pr = repo
+        .get("pullRequest")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| AdapterError::malformed("Missing pullRequest in GraphQL response"))?;
+    let url = pr
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdapterError::malformed("Missing pull request url"))?
+        .to_owned();
+    let number = pr
+        .get("number")
+        .and_then(Value::as_u64)
+        .unwrap_or(expected_number);
+    let state = match pr
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "OPEN" => PullRequestState::Open,
+        "CLOSED" => PullRequestState::Closed,
+        "MERGED" => PullRequestState::Merged,
+        other => {
+            return Err(AdapterError::malformed(format!(
+                "Unexpected pull request state: {other}"
+            )));
+        }
+    };
+    let head_ref_name = pr
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdapterError::malformed("Missing pull request headRefName"))?
+        .to_owned();
+    let base_ref_name = pr
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdapterError::malformed("Missing pull request baseRefName"))?
+        .to_owned();
+    let head_ref_oid = pr
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdapterError::malformed("Missing pull request headRefOid"))?
+        .to_owned();
+    let base_ref_oid = pr
+        .get("baseRefOid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .map(ToOwned::to_owned);
+    let auto_merge_enabled = pr.get("autoMergeRequest").map(|v| !v.is_null());
+    let in_merge_queue = pr.get("mergeQueueEntry").map(|v| !v.is_null());
+    let all_commits_signed = pr.get("allCommits").and_then(|ac| {
+        let total = ac.get("totalCount").and_then(Value::as_u64)? as usize;
+        let nodes = ac.get("nodes").and_then(Value::as_array)?;
+        if total == 0 || nodes.len() < total {
+            return Some(false);
+        }
+        let all_valid = nodes.iter().all(|node| {
+            node.pointer("/commit/signature/isValid")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
+        Some(all_valid)
+    });
+    Ok(PrBranchUpdateInfo {
+        url,
+        number,
+        state,
+        is_draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        is_cross_repository: pr.get("isCrossRepository").and_then(Value::as_bool),
+        default_branch_name,
+        head_ref_name,
+        head_ref_oid,
+        base_ref_name,
+        base_ref_oid,
+        mergeable: pr
+            .get("mergeable")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN")
+            .to_owned(),
+        merge_state_status: pr
+            .get("mergeStateStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN")
+            .to_owned(),
+        behind_by: None,
+        auto_merge_enabled,
+        in_merge_queue,
+        all_commits_signed,
+    })
+}
+
+pub(crate) fn parse_compare_behind_by(parsed: &Value) -> Option<u64> {
+    parsed.get("behind_by").and_then(Value::as_u64)
 }
 
 /// Validate PR state and head SHA from [`PR_READY_STATE_GRAPHQL`] before marking ready.
@@ -2621,6 +2825,86 @@ impl GitHub for GhCliClient {
             )
             .await?;
         verify_mark_pr_ready_response(&mutated)
+    }
+
+    async fn inspect_pr_for_branch_update(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
+        let parsed = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    "graphql".into(),
+                    "-f".into(),
+                    format!("query={BRANCH_UPDATE_PR_GRAPHQL}"),
+                    "-f".into(),
+                    format!("owner={owner}"),
+                    "-f".into(),
+                    format!("name={name}"),
+                    "-F".into(),
+                    format!("number={number}"),
+                ],
+                Duration::from_secs(30),
+                None,
+            )
+            .await?;
+        let mut info = parse_branch_update_pr_graphql(&parsed, number)?;
+        if let Some(base_oid) = info.base_ref_oid.as_deref() {
+            if validate_expected_head_sha(&info.head_ref_oid, "compare PR head").is_ok() {
+                let compare_path = format!(
+                    "repos/{repository}/compare/{base_oid}...{}",
+                    info.head_ref_oid
+                );
+                if let Ok(cmp) = self
+                    .run_gh_json(
+                        vec!["api".into(), compare_path],
+                        Duration::from_secs(30),
+                        None,
+                    )
+                    .await
+                {
+                    info.behind_by = parse_compare_behind_by(&cmp);
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    async fn update_pr_branch(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        validate_expected_head_sha(expected_head_sha, "update PR branch")?;
+        let path = format!("repos/{repository}/pulls/{number}/update-branch");
+        let resp = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    "--method".into(),
+                    "PUT".into(),
+                    path,
+                    "-f".into(),
+                    format!("expected_head_sha={expected_head_sha}"),
+                ],
+                Duration::from_secs(60),
+                None,
+            )
+            .await?;
+        let message = resp
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        Ok(PrBranchUpdateAccepted {
+            accepted: true,
+            message,
+        })
     }
 
     async fn draft_body(
