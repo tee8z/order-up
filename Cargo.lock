@@ -1865,6 +1865,7 @@ dependencies = [
 name = "order-up-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "ctor",
  "hex",
@@ -1873,6 +1874,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "maud",
+ "order-up-adapters",
  "order-up-board",
  "order-up-code-intel",
  "order-up-controller",

@@ -252,8 +252,8 @@ mod tests {
         write_executable(
             &server_bin,
             &format!(
-                r#"#!/usr/bin/env bash
-set -euo pipefail
+                r#"#!/bin/sh
+set -eu
 trap 'exit 0' INT TERM
 {{
   printf 'real_pwd=%s\n' "$(pwd -P)"
@@ -263,7 +263,7 @@ trap 'exit 0' INT TERM
   printf 'args=%s\n' "$*"
 }} > "{}"
 printf 'opencode server listening on http://127.0.0.1:41234\n'
-while read -r -n 1 _; do :; done
+while IFS= read -r _; do :; done
 "#,
                 server_record.display()
             ),
@@ -272,8 +272,8 @@ while read -r -n 1 _; do :; done
         write_executable(
             &client_bin,
             &format!(
-                r#"#!/usr/bin/env bash
-set -euo pipefail
+                r#"#!/bin/sh
+set -eu
 {{
   printf 'real_pwd=%s\n' "$(pwd -P)"
   printf 'env_pwd=%s\n' "${{PWD:-}}"
@@ -360,9 +360,9 @@ printf 'OK\n'
 
         write_executable(
             &server_bin,
-            "#!/usr/bin/env bash\necho 'server failed to bind' >&2\nexit 1\n",
+            "#!/bin/sh\necho 'server failed to bind' >&2\nexit 1\n",
         );
-        write_executable(&client_bin, "#!/usr/bin/env bash\nexit 99\n");
+        write_executable(&client_bin, "#!/bin/sh\nexit 99\n");
 
         let out = run_probe_with_server_bin(
             server_bin.to_str().expect("server utf8"),

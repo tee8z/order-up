@@ -1,13 +1,15 @@
 //! End-to-end binary tests for `order-up provider <status|connect|verify>`
 //! against a live loopback Axum `order-up-server` instance.
 
+mod support;
+
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use order_up_board::units::Units;
 use order_up_board::web::Config as BuilderConfig;
-use order_up_controller::{Controller, ControllerDeps};
+use order_up_controller::{Controller, ControllerConfig};
 use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_db::OrderUpWriteDb;
 use order_up_server::router::router;
@@ -32,14 +34,14 @@ async fn spawn_loopback_server(runtime: &str) -> (TempDir, String, CancellationT
         async move { writer.run(cancel).await }
     });
 
-    let cfg = serde_json::from_value(json!({
+    let cfg: ControllerConfig = serde_json::from_value(json!({
         "state": tmp.path().join("state"),
         "runtime": runtime,
         "owner": "alice",
         "repositories": {},
     }))
     .unwrap();
-    let deps = ControllerDeps::production(cfg, Arc::new(write_db.clone())).unwrap();
+    let deps = support::build_hermetic_controller_deps(cfg, Arc::new(write_db.clone()), tmp.path());
     let controller = Arc::new(Controller::new(deps));
 
     let builder = Arc::new(BuilderConfig {
