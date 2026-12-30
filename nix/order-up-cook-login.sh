@@ -68,7 +68,9 @@ model_turn() {
       [ -n "$client_bin" ] || client_bin=opencode
       # Run the helper server under a PTY via Rust order-up-verifier so closing the
       # master / sending Ctrl-C relays SIGINT through setuid sudo cleanly.
-      answer=$(order-up-verifier opencode-probe "$provider" "$client_bin" "$probe_model" "$probe" 2>"$errors") || status=$?
+      # OpenCode also uses PWD to choose its server-side location. Keep it aligned
+      # with the client's /tmp cwd, which exists inside the cook sandbox.
+      answer=$(cd /tmp && order-up-verifier opencode-probe "$provider" "$client_bin" "$probe_model" "$probe" 2>"$errors") || status=$?
       ;;
     gemini)
       answer=$(timeout 180 env -u PASEO_AGENT_CWD "order-up-cook-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
@@ -216,6 +218,9 @@ EOF
 }
 
 login_api_key() {
+  # API keys are ASCII bytes. Locale collation can make [!-~] reject letters
+  # and digits (for example under en_US.UTF-8).
+  local LC_ALL=C
   local provider=$1 cred_name key_file key=""
   cred_name=$(provider_field "$provider" credentialFile)
   [ -n "$cred_name" ] || die "$provider has no credentialFile configured"
