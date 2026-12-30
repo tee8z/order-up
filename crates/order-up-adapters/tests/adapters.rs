@@ -2534,6 +2534,103 @@ async fn hosted_review_distinguishes_paseo_errors_from_verdicts() {
 }
 
 #[tokio::test]
+async fn local_kitchen_codex_coding_keeps_default_effort() {
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+        json!({"agentId": Uuid::new_v4()}).to_string(),
+    )]);
+    let client = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
+    client
+        .launch_coder(&LaunchCoderRequest {
+            run_id: Uuid::new_v4(),
+            attempt: 1,
+            session: Uuid::new_v4(),
+            provider: "kitchen-codex".into(),
+            model: "test".into(),
+            mode: "workspace-write".into(),
+            cwd: "/tmp/work".into(),
+            prompt: "Implement feature".into(),
+            title: "coding".into(),
+            identifier: None,
+            project_name: None,
+            task_title: None,
+            kitchen_id: None,
+            repository: None,
+            target_id: None,
+            extra_env: vec![],
+            resume: None,
+            workspace_id: Some("wks_local_bg".into()),
+        })
+        .await
+        .unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    let args = &calls[0].args;
+    assert_eq!(args[0], "run");
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--provider", "kitchen-codex"]));
+    assert!(!args
+        .iter()
+        .any(|arg| arg == "--thinking" || arg.starts_with("--thinking=")));
+}
+
+#[tokio::test]
+async fn high_effort_is_scoped_to_local_kitchen_codex_reviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema_path = dir.path().join("review.json");
+    std::fs::write(
+        &schema_path,
+        verdict_schema_with_decisions(&[], false).to_string(),
+    )
+    .unwrap();
+    for (role, provider, hosted, high) in [
+        ("review", "kitchen-codex", false, true),
+        ("second-review", "kitchen-codex", false, true),
+        ("tie-breaker", "kitchen-codex", false, true),
+        ("review_specialist:security", "kitchen-codex", false, true),
+        ("review_specialist:security", "kitchen-maple", false, false),
+        ("review-eval", "kitchen-codex", false, false),
+        ("review", "kitchen-codex", true, false),
+        ("review", "codex", false, false),
+    ] {
+        let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            json!({"verdict":"pass"}).to_string(),
+        )]);
+        let config = PaseoConfig::new("/tmp/home").with_remote_mode(hosted);
+        let client = PaseoCliClient::new(runner.clone(), config);
+        client
+            .launch_structured_review(&LaunchReviewRequest {
+                run_id: Uuid::new_v4(),
+                session: Uuid::new_v4(),
+                role: role.into(),
+                head: "a".repeat(40),
+                provider: provider.into(),
+                model: "test".into(),
+                mode: "read-only".into(),
+                cwd: dir.path().into(),
+                prompt: "Review diff".into(),
+                title: "review".into(),
+                schema_path: schema_path.clone(),
+                wait_timeout: "5m".into(),
+                extra_env: vec![],
+                workspace_id: Some("wks_review".into()),
+            })
+            .await
+            .unwrap();
+        let calls = runner.calls();
+        let args = &calls[0].args;
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "--thinking").count(),
+            usize::from(high)
+        );
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["--thinking", "high"]),
+            high
+        );
+    }
+}
+
+#[tokio::test]
 async fn structured_review_and_turn_use_background_workspaces_and_queries() {
     let dir = tempfile::tempdir().unwrap();
     let schema_path = dir.path().join("review.json");
