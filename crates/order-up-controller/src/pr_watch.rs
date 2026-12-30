@@ -964,6 +964,122 @@ mod tests {
         assert!(clipped.contains("[REDACTED]"));
     }
 
+    #[tokio::test]
+    async fn owner_review_lowercase_t_z_canonicalizes_for_sqlite_review_escapes() {
+        use order_up_adapters::github::{reduce_owner_reviews, RawOwnerReview};
+        use order_up_db::{InsertRunRequest, RecordRoundRequest};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 8, None).await.unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let writer_task = tokio::spawn({
+            let c = cancel.clone();
+            async move { writer.run(c).await }
+        });
+        let head = "a".repeat(40);
+        let run = db
+            .insert_run(InsertRunRequest {
+                run_id: Some("r-canonical-ts".to_owned()),
+                issue_id: 77,
+                identifier: "EX-77".to_owned(),
+                title: "Canonical timestamp check".to_owned(),
+                instructions: "test".to_owned(),
+                fingerprint: "fp-canonical-ts".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: "ph".to_owned(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "queued".to_owned(),
+                initial_summary: String::new(),
+            })
+            .await
+            .unwrap();
+        db.record_round(RecordRoundRequest {
+            run_id: run.run_id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "review".to_owned(),
+            head: Some(head.clone()),
+            started: "2026-12-30T11:58:00Z".to_owned(),
+            finished: Some("2026-12-30T11:59:00Z".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: None,
+            reviewer_provider: Some("codex".to_owned()),
+        })
+        .await
+        .unwrap();
+        db.update_run_fields(UpdateRunFieldsRequest {
+            run_id: run.run_id.clone(),
+            stage: Some("pr_open".to_owned()),
+            head: Some(head.clone()),
+            pr_url: Some("https://github.com/example/demo/pull/42".to_owned()),
+            published_head: Some(head.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Control: raw lowercase `t`/`z` stored directly is ignored by SQLite `julianday()`.
+        db.upsert_pr_owner_feedback(UpsertPrOwnerFeedbackRequest {
+            run_id: run.run_id.clone(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: "https://github.com/example/demo/pull/42".to_owned(),
+            owner: "operator".to_owned(),
+            observed: "2026-12-30T12:01:00+00:00".to_owned(),
+            reviews_json: serde_json::json!([{
+                "id": 9,
+                "body": "",
+                "submitted_at": "2026-12-30t12:00:00.500z",
+                "state": "CHANGES_REQUESTED",
+                "comments": []
+            }])
+            .to_string(),
+        })
+        .await
+        .unwrap();
+        let before = db.read_handle().metrics_snapshot_data().await.unwrap();
+        assert_eq!(before.rounds.len(), 1);
+        assert_eq!(before.rounds[0].signals, None);
+
+        // Reduced through the adapter boundary: lowercase `t`/`z` is canonicalized to uppercase
+        // UTC RFC 3339 (`2026-12-30T12:00:00.5Z`) and recognized by SQLite `review_escapes::forge`.
+        let summary = reduce_owner_reviews(
+            vec![RawOwnerReview {
+                id: 9,
+                body: None,
+                submitted_at: "2026-12-30t12:00:00.500z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            }],
+            Vec::new(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(summary.reviews.len(), 1);
+        assert_eq!(summary.reviews[0].submitted_at, "2026-12-30T12:00:00.5Z");
+        db.upsert_pr_owner_feedback(UpsertPrOwnerFeedbackRequest {
+            run_id: run.run_id.clone(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: "https://github.com/example/demo/pull/42".to_owned(),
+            owner: "operator".to_owned(),
+            observed: "2026-12-30T12:02:00+00:00".to_owned(),
+            reviews_json: serde_json::to_string(&summary.reviews).unwrap(),
+        })
+        .await
+        .unwrap();
+        let after = db.read_handle().metrics_snapshot_data().await.unwrap();
+        assert_eq!(after.rounds.len(), 1);
+        assert_eq!(after.rounds[0].signals.as_deref(), Some("owner"));
+        cancel.cancel();
+        writer_task.await.unwrap().unwrap();
+    }
+
     mod branch_update_gating_tests {
         use super::*;
         use std::sync::{

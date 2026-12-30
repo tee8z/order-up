@@ -778,7 +778,8 @@ fn github_ci_classifiers_owner_reviews_and_flakes() {
             original_line: Some(12),
         }],
         5,
-    );
+    )
+    .unwrap();
     assert_eq!(summary.approved_at.as_deref(), Some("2026-12-09T11:00:00Z"));
     assert_eq!(summary.ignored_non_owner, 5);
     assert_eq!(summary.reviews.len(), 1);
