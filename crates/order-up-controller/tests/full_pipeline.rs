@@ -2511,6 +2511,8 @@ impl GitHub for MockGitHub {
         let _ = git_stdout(work.path(), &["checkout", &branch]);
         let status = std::process::Command::new("git")
             .current_dir(work.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args([
                 "merge",
                 "--no-ff",
@@ -23429,7 +23431,7 @@ async fn scheduled_dreams_respects_hold_opt_out_global_disable_inline_and_prunin
     close_writer(h_reserved.writer).await;
 }
 #[tokio::test]
-async fn paseo_pr_actions_bind_the_reviewed_head_and_queue_without_approving() {
+async fn paseo_pr_actions_bind_explicit_operator_approval_to_the_reviewed_head() {
     let h = landing_harness("merge='review'", false).await;
     let (id, head) = reviewed_run(&h).await;
     for request in [
@@ -23467,7 +23469,19 @@ async fn paseo_pr_actions_bind_the_reviewed_head_and_queue_without_approving() {
     let entries = h.db.active_land_queue().await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].queued_head, head);
-    assert_eq!(entries[0].queued_by, "controller");
+    assert_eq!(entries[0].queued_by, "person:operator");
+    let receipt_raw =
+        h.db.setting_value(&format!(
+            "land-authorization:{id}:{}:{head}:person:operator",
+            run.attempt
+        ))
+        .await
+        .unwrap()
+        .expect("explicit merge_pr must persist the operator's approval");
+    let receipt: order_up_core::git_queue::GitEnqueue =
+        serde_json::from_value(receipt_raw).unwrap();
+    assert_eq!(receipt.source_head, head);
+    assert!(receipt.has_explicit_human_approval());
     close_writer(h.writer).await;
 }
 
