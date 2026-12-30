@@ -5,7 +5,10 @@ const KNOWN_PROVIDER_NAMES: Readonly<Record<string, string>> = {
   antigravity: "Antigravity",
   claude: "Claude",
   codex: "Codex",
+  copilot: "GitHub Copilot",
   gemini: "Gemini",
+  grok: "Grok",
+  maple: "Maple",
   opencode: "OpenCode",
   openrouter: "OpenRouter",
 };
@@ -13,6 +16,7 @@ const KNOWN_PROVIDER_NAMES: Readonly<Record<string, string>> = {
 const KNOWN_FAMILY_NAMES: Readonly<Record<string, string>> = {
   anthropic: "Anthropic",
   google: "Google",
+  maple: "Maple",
   moonshotai: "Moonshot AI",
   openai: "OpenAI",
 };
@@ -258,4 +262,405 @@ export function independenceLabel(tier: string | null | undefined): string | nul
     default:
       return null;
   }
+}
+
+export interface ConnectionBadge {
+  label: string;
+  tone: LiveStatusTone;
+  detail?: string;
+}
+
+export interface UsagePresentation {
+  label: string;
+  tone: LiveStatusTone;
+  scopeLabel: string;
+  stale: boolean;
+  lines: string[];
+  detail?: string;
+}
+
+export function billingScopeLabel(scope: string | null | undefined): string {
+  switch (scope) {
+    case "subscription":
+      return "Subscription";
+    case "api_key_limit":
+      return "API key limit";
+    case "prepaid_credits":
+      return "Prepaid credits";
+    case "rate_limit":
+      return "Rate limit";
+    case "estimated_spend":
+      return "Estimated spend";
+    default:
+      return "Billing relationship unknown";
+  }
+}
+
+export function formatUsageBalance(balance: {
+  label: string;
+  unit: string;
+  used?: number | null;
+  remaining?: number | null;
+  limit?: number | null;
+  resets_at?: string | null;
+}): string {
+  const fmtVal = (v: number): string => {
+    if (balance.unit === "usd") {
+      return new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency: "USD",
+        minimumFractionDigits: 2,
+        maximumFractionDigits: Math.abs(v) < 1 ? 4 : 2,
+      }).format(v);
+    }
+    return new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(v);
+  };
+  const unitSuffix = balance.unit === "usd" ? "" : ` ${balance.unit}`;
+  let core: string;
+  if (balance.remaining != null && balance.limit != null) {
+    core = `${fmtVal(balance.remaining)} / ${fmtVal(balance.limit)}${unitSuffix} left`;
+  } else if (balance.remaining != null) {
+    core = `${fmtVal(balance.remaining)}${unitSuffix} left`;
+  } else if (balance.used != null && balance.limit != null) {
+    core = `${fmtVal(balance.used)} / ${fmtVal(balance.limit)}${unitSuffix} used`;
+  } else if (balance.used != null) {
+    core = `${fmtVal(balance.used)}${unitSuffix} used`;
+  } else {
+    core = "Reported";
+  }
+  return `${balance.label}: ${core}`;
+}
+
+export function connectionAuthBadge(auth: {
+  state: string;
+  account_label?: string | null;
+  auth_method?: string | null;
+  unlock_hint?: string;
+  reason?: string;
+}): ConnectionBadge {
+  switch (auth.state) {
+    case "connected": {
+      const parts = [auth.account_label, auth.auth_method].filter(Boolean);
+      return {
+        label: parts.length ? `Connected · ${parts.join(" · ")}` : "Connected",
+        tone: "success",
+      };
+    }
+    case "awaiting_user":
+      return { label: "Awaiting sign-in", tone: "warning" };
+    case "locked":
+      return { label: "Store locked", tone: "warning", detail: auth.unlock_hint };
+    case "expired":
+      return { label: "Reconnect required", tone: "danger", detail: auth.reason };
+    default:
+      return { label: "Not connected", tone: "muted" };
+  }
+}
+
+export function connectionVerificationBadge(verification: {
+  state: string;
+  model?: string | null;
+  credential_saved?: boolean;
+  category?: string;
+  message?: string;
+}): ConnectionBadge & { canRetry: boolean; suggestsReconnect: boolean } {
+  switch (verification.state) {
+    case "passed":
+      return {
+        label: verification.model ? `Verified · ${verification.model}` : "Verified",
+        tone: "success",
+        canRetry: false,
+        suggestsReconnect: false,
+      };
+    case "running":
+      return {
+        label: "Verifying…",
+        tone: "warning",
+        canRetry: false,
+        suggestsReconnect: false,
+      };
+    case "failed": {
+      const suggestsReconnect = verification.category === "auth_expired";
+      const saved = verification.credential_saved !== false;
+      return {
+        label: saved
+          ? "Credential saved; verification failed"
+          : "Verification failed",
+        tone: suggestsReconnect ? "danger" : "warning",
+        detail: verification.message,
+        canRetry: saved && !suggestsReconnect,
+        suggestsReconnect,
+      };
+    }
+    default:
+      return {
+        label: "Unverified",
+        tone: "muted",
+        canRetry: false,
+        suggestsReconnect: false,
+      };
+  }
+}
+
+function summarizeUsageReportLines(report: {
+  plan_label?: string | null;
+  balances?: ReadonlyArray<{
+    label: string;
+    unit: string;
+    used?: number | null;
+    remaining?: number | null;
+    limit?: number | null;
+    resets_at?: string | null;
+  }>;
+  windows?: ReadonlyArray<{
+    label: string;
+    used_pct?: number | null;
+    remaining_pct?: number | null;
+    resets_at?: string | null;
+  }>;
+}): string[] {
+  const lines: string[] = [];
+  if (report.balances?.length) {
+    for (const bal of report.balances.slice(0, 2)) {
+      lines.push(formatUsageBalance(bal));
+    }
+  } else if (report.windows?.length) {
+    for (const win of report.windows.slice(0, 2)) {
+      if (win.remaining_pct != null) {
+        lines.push(`${win.label}: ${Math.round(win.remaining_pct)}% left`);
+      } else if (win.used_pct != null) {
+        lines.push(`${win.label}: ${Math.round(win.used_pct)}% used`);
+      }
+    }
+  }
+  return lines;
+}
+
+export function connectionUsageSummary(usage: {
+  state: string;
+  reason?: string | null;
+  detail?: string;
+  retry_at?: string | null;
+  billing_scope?: string;
+  plan_label?: string | null;
+  is_stale?: boolean;
+  balances?: ReadonlyArray<{
+    label: string;
+    unit: string;
+    used?: number | null;
+    remaining?: number | null;
+    limit?: number | null;
+    resets_at?: string | null;
+  }>;
+  windows?: ReadonlyArray<{
+    label: string;
+    used_pct?: number | null;
+    remaining_pct?: number | null;
+    resets_at?: string | null;
+  }>;
+  report?: {
+    billing_scope?: string;
+    plan_label?: string | null;
+    balances?: ReadonlyArray<{
+      label: string;
+      unit: string;
+      used?: number | null;
+      remaining?: number | null;
+      limit?: number | null;
+      resets_at?: string | null;
+    }>;
+    windows?: ReadonlyArray<{
+      label: string;
+      used_pct?: number | null;
+      remaining_pct?: number | null;
+      resets_at?: string | null;
+    }>;
+  };
+  cached?: {
+    billing_scope?: string;
+    plan_label?: string | null;
+    balances?: ReadonlyArray<{
+      label: string;
+      unit: string;
+      used?: number | null;
+      remaining?: number | null;
+      limit?: number | null;
+      resets_at?: string | null;
+    }>;
+    windows?: ReadonlyArray<{
+      label: string;
+      used_pct?: number | null;
+      remaining_pct?: number | null;
+      resets_at?: string | null;
+    }>;
+  } | null;
+}): UsagePresentation {
+  switch (usage.state) {
+    case "fresh":
+      return {
+        label: usage.plan_label ? `Usage · ${usage.plan_label}` : "Usage connected",
+        tone: "success",
+        scopeLabel: billingScopeLabel(usage.billing_scope),
+        stale: Boolean(usage.is_stale),
+        lines: summarizeUsageReportLines(usage),
+      };
+    case "stale":
+      return {
+        label: usage.report?.plan_label
+          ? `Usage stale · ${usage.report.plan_label}`
+          : "Usage stale",
+        tone: "warning",
+        scopeLabel: billingScopeLabel(usage.report?.billing_scope),
+        stale: true,
+        lines: usage.report ? summarizeUsageReportLines(usage.report) : [],
+        detail: usage.reason ?? undefined,
+      };
+    case "rate_limited":
+      return {
+        label: usage.retry_at ? `Rate limited until ${usage.retry_at}` : "Usage rate limited",
+        tone: "warning",
+        scopeLabel: billingScopeLabel(usage.cached?.billing_scope),
+        stale: Boolean(usage.cached),
+        lines: usage.cached ? summarizeUsageReportLines(usage.cached) : [],
+      };
+    case "needs_authorization":
+      return {
+        label: "Connect usage",
+        tone: "warning",
+        scopeLabel: "Authorization needed",
+        stale: false,
+        lines: [],
+        detail: usage.reason ?? undefined,
+      };
+    case "insufficient_scope":
+      return {
+        label: "Insufficient billing scope",
+        tone: "warning",
+        scopeLabel: "Scope required",
+        stale: false,
+        lines: [],
+        detail: usage.detail,
+      };
+    case "unavailable":
+      return {
+        label: "Temporarily unavailable",
+        tone: "warning",
+        scopeLabel: "Usage unavailable",
+        stale: false,
+        lines: [],
+        detail: usage.reason ?? undefined,
+      };
+    default:
+      return {
+        label: "Usage unsupported",
+        tone: "muted",
+        scopeLabel: "Billing relationship unknown",
+        stale: false,
+        lines: [],
+        detail: usage.reason ?? undefined,
+      };
+  }
+}
+
+export interface ProviderOnboardingPlan {
+  mode: "ghost_kitchen" | "inline_secret" | "desktop_cli";
+  targetProviderId: string;
+  mechanism: "api_key" | "setup_token" | "browser_callback" | "device_code";
+  title: string;
+  detail: string;
+  desktopCommand?: string;
+  secretLabel?: string;
+  allowVerifyAfterSave: boolean;
+}
+
+export function providerOnboardingPlan(options: {
+  providerSlug: string;
+  hostMode: "local_builder" | "ghost_kitchen_remote";
+  uses: ReadonlyArray<"autonomous_coding" | "interactive_sessions" | "usage_reporting">;
+}): ProviderOnboardingPlan {
+  const slug = bareProviderName(options.providerSlug).toLowerCase() || "maple";
+  const wantsCoding = options.uses.includes("autonomous_coding");
+  const wantsInteractiveOrUsage =
+    options.uses.includes("interactive_sessions") || options.uses.includes("usage_reporting");
+
+  if (options.hostMode === "ghost_kitchen_remote") {
+    return {
+      mode: "ghost_kitchen",
+      targetProviderId: wantsCoding ? `hosted:${slug}` : slug,
+      mechanism: "browser_callback",
+      title: "Manage in Ghost Kitchen Setup",
+      detail:
+        "This host runs in Ghost Kitchen remote mode. Connect or renew hosted work accounts through Ghost Kitchen Setup rather than local builder helpers.",
+      allowVerifyAfterSave: false,
+    };
+  }
+
+  if (slug === "maple" && wantsInteractiveOrUsage && !wantsCoding) {
+    const useArg = options.uses.includes("interactive_sessions") ? "interactive,usage" : "usage";
+    return {
+      mode: "desktop_cli",
+      targetProviderId: "maple",
+      mechanism: "browser_callback",
+      title: "Maple browser sign-in (desktop SSH loopback)",
+      detail:
+        "Connects Maple usage and interactive access using your existing desktop browser over SSH loopback forwarding. No API key or model turn is needed. Mobile/remote-only browsers require a separately qualified relay.",
+      desktopCommand: `order-up provider connect maple --use ${useArg} --oauth-provider google`,
+      allowVerifyAfterSave: false,
+    };
+  }
+
+  if (slug === "codex") {
+    return {
+      mode: "desktop_cli",
+      targetProviderId: wantsCoding ? "kitchen-codex" : "codex",
+      mechanism: "device_code",
+      title: "Codex native device authorization",
+      detail:
+        "Signs in via Codex's native device code flow while keeping the session in Codex's own credential store.",
+      desktopCommand: wantsCoding
+        ? "order-up-cook-login codex"
+        : "codex login --device-auth",
+      allowVerifyAfterSave: wantsCoding,
+    };
+  }
+
+  if (slug === "antigravity") {
+    return {
+      mode: "desktop_cli",
+      targetProviderId: wantsCoding ? "kitchen-antigravity" : "antigravity",
+      mechanism: "browser_callback",
+      title: "Antigravity Google browser sign-in",
+      detail:
+        "Completes Antigravity's native Google sign-in under the intended account owner without copying interactive credentials into the isolated cook home.",
+      desktopCommand: wantsCoding
+        ? "order-up-cook-login antigravity"
+        : "paseo provider login antigravity",
+      allowVerifyAfterSave: wantsCoding,
+    };
+  }
+
+  if (slug === "claude" && wantsCoding) {
+    return {
+      mode: "inline_secret",
+      targetProviderId: "kitchen-claude",
+      mechanism: "setup_token",
+      title: "Claude setup token (isolated cook)",
+      detail:
+        "Paste a hidden Claude setup token for autonomous coding. Interactive Claude sessions and usage telemetry remain separate.",
+      secretLabel: "Claude setup token",
+      allowVerifyAfterSave: true,
+    };
+  }
+
+  return {
+    mode: "inline_secret",
+    targetProviderId: wantsCoding ? `kitchen-${slug}` : slug,
+    mechanism: "api_key",
+    title: `${providerDisplayName(slug)} API key`,
+    detail: wantsCoding
+      ? "Validates the key independently of locale, preserves saved credentials if coding verification fails, and never enables autonomous jobs automatically."
+      : "Validates and connects the API key for usage reporting without invoking a model turn.",
+    secretLabel: `${providerDisplayName(slug)} API key`,
+    allowVerifyAfterSave: wantsCoding,
+  };
 }

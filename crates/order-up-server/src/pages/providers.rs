@@ -45,7 +45,10 @@ fn normalized_provider_name(provider: &str, label: Option<&str>) -> String {
         "antigravity" => "Antigravity".to_owned(),
         "claude" => "Claude".to_owned(),
         "codex" => "Codex".to_owned(),
+        "copilot" => "GitHub Copilot".to_owned(),
         "gemini" => "Gemini".to_owned(),
+        "grok" => "Grok".to_owned(),
+        "maple" => "Maple".to_owned(),
         "opencode" => "OpenCode".to_owned(),
         "openrouter" => "OpenRouter".to_owned(),
         _ => bare.to_owned(),
@@ -169,11 +172,94 @@ fn render_assignment_card(
     }
 }
 
+fn render_connection_chips(conn: &Value) -> Markup {
+    let auth_state = conn
+        .get("auth")
+        .and_then(|v| v.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("missing");
+    let auth_chip = match auth_state {
+        "connected" => signal_chip(Tone::Done, "Auth: connected"),
+        "awaiting_user" => signal_chip(Tone::Decision, "Auth: awaiting sign-in"),
+        "locked" => signal_chip(Tone::Decision, "Auth: locked"),
+        "expired" => signal_chip(Tone::Stopped, "Auth: reconnect required"),
+        _ => signal_chip(Tone::Idle, "Auth: missing"),
+    };
+    let ver_obj = conn.get("verification").and_then(Value::as_object);
+    let ver_state = ver_obj
+        .and_then(|v| v.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("never_checked");
+    let ver_chip = match ver_state {
+        "passed" => signal_chip(Tone::Done, "Coding: verified"),
+        "running" => signal_chip(Tone::Decision, "Coding: verifying"),
+        "failed" => {
+            let saved = ver_obj
+                .and_then(|v| v.get("credential_saved"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            signal_chip(
+                Tone::Stopped,
+                if saved {
+                    "Credential saved; verification failed"
+                } else {
+                    "Coding: verification failed"
+                },
+            )
+        }
+        _ => signal_chip(Tone::Idle, "Coding: unverified"),
+    };
+    let usage_state = conn
+        .get("usage")
+        .and_then(|v| v.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("unsupported");
+    let usage_chip = match usage_state {
+        "fresh" => signal_chip(Tone::Done, "Usage: connected"),
+        "stale" => signal_chip(Tone::Decision, "Usage: stale"),
+        "rate_limited" => signal_chip(Tone::Decision, "Usage: rate limited"),
+        "needs_authorization" => signal_chip(Tone::Decision, "Usage: connect"),
+        "insufficient_scope" => signal_chip(Tone::Decision, "Usage: scope required"),
+        "unavailable" => signal_chip(Tone::Decision, "Usage: unavailable"),
+        _ => signal_chip(Tone::Idle, "Usage: unsupported"),
+    };
+    html! {
+        div class="meta-row small" {
+            (auth_chip)
+            (ver_chip)
+            (usage_chip)
+        }
+    }
+}
+
 fn render_providers_page(
+    snapshot: &Value,
     agents: &Value,
     read_only: bool,
     perf_rows: &[ModelPerformanceRow],
 ) -> Markup {
+    let host_mode = snapshot
+        .get("host_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("local_builder");
+    let usage_stale = snapshot
+        .get("usage_stale")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let connections_by_id: std::collections::BTreeMap<&str, &Value> = snapshot
+        .get("connections")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| Some((c.get("provider_id")?.as_str()?, c)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let usage_reports: Vec<&Value> = snapshot
+        .get("usage_reports")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
     let order: Vec<&str> = agents
         .get("order")
         .and_then(Value::as_array)
@@ -242,6 +328,12 @@ fn render_providers_page(
                 }
             }
             a class="btn" href="/evals" { "View full Evals scorecard →" }
+        }
+
+        @if host_mode == "ghost_kitchen_remote" {
+            div class="banner info" {
+                "Ghost Kitchen remote host mode — hosted provider accounts are connected and renewed in Ghost Kitchen Setup."
+            }
         }
 
         @if read_only {
@@ -363,6 +455,10 @@ fn render_providers_page(
                                 }
                             }
 
+                            @if let Some(conn) = connections_by_id.get(*provider) {
+                                (render_connection_chips(conn))
+                            }
+
                             @if let Some(err) = error_detail {
                                 p class="small" { (signal_chip(Tone::Stopped, err)) }
                             }
@@ -455,6 +551,46 @@ fn render_providers_page(
                 }
             }
         }
+        @if !usage_reports.is_empty() {
+            section class="panel section" {
+                h2 {
+                    "04 · Account usage & billing meters (" (usage_reports.len()) ")"
+                    @if usage_stale { " · stale" }
+                }
+                div class="table-wrap" {
+                    table class="data" {
+                        thead {
+                            tr {
+                                th { "Source" }
+                                th { "Plan" }
+                                th { "Billing scope" }
+                                th { "Freshness" }
+                            }
+                        }
+                        tbody {
+                            @for report in &usage_reports {
+                                @let src = report.get("source_label").and_then(Value::as_str).unwrap_or("Unknown");
+                                @let plan = report.get("plan_label").and_then(Value::as_str).unwrap_or("—");
+                                @let scope = report.get("billing_scope").and_then(Value::as_str).unwrap_or("unknown");
+                                @let stale = report.get("is_stale").and_then(Value::as_bool).unwrap_or(false);
+                                tr {
+                                    td { strong { (src) } }
+                                    td { (plan) }
+                                    td class="mono small" { (scope) }
+                                    td {
+                                        @if stale {
+                                            (signal_chip(Tone::Decision, "Stale"))
+                                        } @else {
+                                            (signal_chip(Tone::Done, "Fresh"))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -465,7 +601,13 @@ pub async fn page(_actor: Actor, State(state): State<AppState>, headers: HeaderM
     } else {
         let stored = state.db.setting_json("agents").await.ok().flatten();
         (
-            serde_json::json!({ "agents": stored.unwrap_or_else(|| serde_json::json!({})) }),
+            serde_json::json!({
+                "host_mode": "local_builder",
+                "usage_stale": false,
+                "agents": stored.unwrap_or_else(|| serde_json::json!({})),
+                "connections": [],
+                "usage_reports": [],
+            }),
             true,
         )
     };
@@ -478,7 +620,7 @@ pub async fn page(_actor: Actor, State(state): State<AppState>, headers: HeaderM
         .map(|r| r.models)
         .unwrap_or_default();
 
-    let body = render_providers_page(&agents, read_only, &perf_rows);
+    let body = render_providers_page(&snapshot_val, &agents, read_only, &perf_rows);
     render_view(
         &state,
         &headers,

@@ -6,8 +6,13 @@ register("./ts-resolve.mjs", import.meta.url);
 
 const {
   bareProviderName,
+  billingScopeLabel,
   cleanActiveSessionTitle,
+  connectionAuthBadge,
+  connectionUsageSummary,
+  connectionVerificationBadge,
   formatProviderModel,
+  formatUsageBalance,
   independenceLabel,
   isGeminiProvider,
   normalizedProviderDisplayName,
@@ -17,6 +22,7 @@ const {
   interactiveProviderStatus,
   providerLiveStatusSpec,
   providerModelSummary,
+  providerOnboardingPlan,
 } = await import("../client/provider-format.ts");
 
 test("providerDisplayName prefers explicit label and formats bare/isolated names", () => {
@@ -150,4 +156,91 @@ test("providerModelSummary shows only eligible roles even with a shared model", 
   assert.deepEqual(providerModelSummary({ allow_review: false }, "a", "b"), ["Coding: a"]);
   assert.deepEqual(providerModelSummary(undefined, "a", "a"), ["Coding: a"]);
   assert.deepEqual(providerModelSummary(undefined, "a", "b"), ["Coding: a", "Review: b"]);
+});
+
+test("Stage 5 onboarding plans, five-dimension badges, and honest usage formatters handle local and Ghost Kitchen modes", () => {
+  assert.equal(providerDisplayName("kitchen-maple"), "Maple");
+  assert.equal(normalizedProviderDisplayName("kitchen-maple", "Kitchen Maple"), "Maple");
+  assert.equal(billingScopeLabel("prepaid_credits"), "Prepaid credits");
+  assert.equal(billingScopeLabel("unknown"), "Billing relationship unknown");
+
+  assert.equal(
+    formatUsageBalance({ label: "Plan credits", unit: "credits", remaining: 199500, limit: 200000 }),
+    "Plan credits: 199,500 / 200,000 credits left",
+  );
+  assert.equal(
+    formatUsageBalance({ label: "Account credits", unit: "usd", remaining: 6.25, limit: 200 }),
+    "Account credits: $6.25 / $200.00 left",
+  );
+
+  // Saved credential + non-auth failure offers retry, NOT reconnect.
+  const proxyFail = connectionVerificationBadge({
+    state: "failed",
+    credential_saved: true,
+    category: "proxy_outage",
+    message: "Credential saved; proxy unreachable.",
+  });
+  assert.equal(proxyFail.label, "Credential saved; verification failed");
+  assert.equal(proxyFail.canRetry, true);
+  assert.equal(proxyFail.suggestsReconnect, false);
+
+  // Auth expired suggests reconnect.
+  const authFail = connectionVerificationBadge({
+    state: "failed",
+    credential_saved: true,
+    category: "auth_expired",
+    message: "Credential saved; 401 unauthorized.",
+  });
+  assert.equal(authFail.canRetry, false);
+  assert.equal(authFail.suggestsReconnect, true);
+
+  assert.equal(connectionAuthBadge({ state: "connected", account_label: "Personal", auth_method: "api_key" }).tone, "success");
+  assert.equal(connectionAuthBadge({ state: "expired", reason: "token expired" }).label, "Reconnect required");
+
+  // Honest usage states never drop to zero.
+  const stale = connectionUsageSummary({
+    state: "stale",
+    reason: "temporarily unreachable",
+    report: {
+      billing_scope: "subscription",
+      plan_label: "Max",
+      balances: [{ label: "Plan credits", unit: "credits", remaining: 199500, limit: 200000 }],
+    },
+  });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.scopeLabel, "Subscription");
+  assert.match(stale.lines[0], /199,500/);
+
+  const needsAuth = connectionUsageSummary({ state: "needs_authorization", reason: "Sign in" });
+  assert.equal(needsAuth.label, "Connect usage");
+
+  // Local Maple usage-only chooses desktop SSH browser flow without API key or inference.
+  const mapleUsage = providerOnboardingPlan({
+    providerSlug: "maple",
+    hostMode: "local_builder",
+    uses: ["usage_reporting"],
+  });
+  assert.equal(mapleUsage.mode, "desktop_cli");
+  assert.equal(mapleUsage.mechanism, "browser_callback");
+  assert.equal(mapleUsage.allowVerifyAfterSave, false);
+  assert.match(mapleUsage.desktopCommand ?? "", /order-up provider connect maple --use usage/);
+
+  // Local Maple coding uses hidden API key flow on isolated kitchen-maple.
+  const mapleCoding = providerOnboardingPlan({
+    providerSlug: "maple",
+    hostMode: "local_builder",
+    uses: ["autonomous_coding"],
+  });
+  assert.equal(mapleCoding.mode, "inline_secret");
+  assert.equal(mapleCoding.targetProviderId, "kitchen-maple");
+  assert.equal(mapleCoding.allowVerifyAfterSave, true);
+
+  // Ghost Kitchen remote mode delegates to Ghost Kitchen Setup.
+  const remotePlan = providerOnboardingPlan({
+    providerSlug: "codex",
+    hostMode: "ghost_kitchen_remote",
+    uses: ["autonomous_coding"],
+  });
+  assert.equal(remotePlan.mode, "ghost_kitchen");
+  assert.match(remotePlan.title, /Ghost Kitchen/);
 });
