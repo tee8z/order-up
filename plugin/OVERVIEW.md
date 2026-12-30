@@ -90,6 +90,8 @@ Weekday triage points to the private digest and keeps previews out of tracker re
 
 In the conversation that started a run, use `order_up_share_result` with the run ID, attempt, stable `item_id`, positive integer `revision` and summary. Add a question, recommendation and labeled options when feedback would help. Keep routine updates in the team thread. Use the existing decision flow when work must stop for an answer.
 
+On a local host, `RunFeedback` promotes a `recommendation` to a one-click primary button and folds free-form replies behind **Custom reply**.
+
 The lead can credit an implementation or visual worker from this attempt by supplying its `author_agent_id` and an immutable `artifact_ref`. The reference grants no access to the artifact.
 
 - The tool posts to `/api/v1/runs/{id}/shares` with the signed conversation headers. The daemon supplies the owner as `recipient`. Retry the same content with the same revision. Increment the revision to replace an item and request fresh feedback.
