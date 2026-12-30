@@ -324,6 +324,16 @@ fn base_pr_info(
     is_draft: bool,
     behind_by: Option<u64>,
 ) -> PrBranchUpdateInfo {
+    base_pr_info_with_parents(head, base, is_draft, behind_by, vec![base.to_owned()])
+}
+
+fn base_pr_info_with_parents(
+    head: &str,
+    base: &str,
+    is_draft: bool,
+    behind_by: Option<u64>,
+    head_commit_parents: Vec<String>,
+) -> PrBranchUpdateInfo {
     PrBranchUpdateInfo {
         url: "https://github.com/acme/demo/pull/42".to_owned(),
         number: 42,
@@ -345,12 +355,18 @@ fn base_pr_info(
         auto_merge_enabled: Some(false),
         in_merge_queue: Some(false),
         all_commits_signed: Some(true),
+        head_commit_parents,
     }
 }
 
 struct UpdateBranchHarness {
     _tmp: TempDir,
     app: axum::Router,
+    controller: Arc<Controller>,
+    state_dir: std::path::PathBuf,
+    projects_toml: std::path::PathBuf,
+    paseo_home: std::path::PathBuf,
+    mock_bin: std::path::PathBuf,
     write_db: OrderUpWriteDb,
     writer: Writer,
     github: ScriptedBranchUpdateGitHub,
@@ -358,6 +374,29 @@ struct UpdateBranchHarness {
     secret: String,
     owner_chat: Uuid,
     other_chat: Uuid,
+}
+
+impl UpdateBranchHarness {
+    fn restarted_controller(&self) -> Controller {
+        let mut cfg: ControllerConfig = serde_json::from_value(json!({
+            "state": self.state_dir,
+            "owner": "tee8z",
+            "projects_file": self.projects_toml,
+            "runtime": "remote",
+            "remote_paseo_cwd": "/tmp/assistant",
+        }))
+        .unwrap();
+        cfg.github_write_enabled = true;
+        cfg.remote_ci_require_checks = true;
+        let mut deps = ControllerDeps::production(cfg, Arc::new(self.write_db.clone())).unwrap();
+        deps.github = Arc::new(self.github.clone());
+        deps.paseo = Arc::new(order_up_adapters::paseo::PaseoCliClient::new(
+            Arc::new(order_up_adapters::command::TokioCommandRunner::new()),
+            order_up_adapters::paseo::PaseoConfig::new(&self.paseo_home)
+                .with_cli_path(self.mock_bin.join("paseo")),
+        ));
+        Controller::new(deps)
+    }
 }
 
 async fn setup_harness(initial_info: PrBranchUpdateInfo) -> UpdateBranchHarness {
@@ -410,6 +449,18 @@ approvers = ["person:tee8z"]
         .mutations()
         .clock()
         .pin(Some(datetime!(2026-12-30 18:00:00 UTC)));
+    write_db
+        .set_setting(
+            "paseo_release".to_owned(),
+            json!({
+                "running": "0.17.4",
+                "verified": "0.17.4",
+                "verified_match": true,
+                "refused_clients": []
+            }),
+        )
+        .await
+        .unwrap();
 
     let github = ScriptedBranchUpdateGitHub::new(initial_info);
 
@@ -448,13 +499,13 @@ approvers = ["person:tee8z"]
     let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
         writer: Some(write_db.clone()),
-        controller: Some(controller),
+        controller: Some(controller.clone()),
         api_write_token: None,
         forecasts: None,
         builder,
         logs_dir: None,
         bundled_benchmarks: None,
-        projects_file: Some(projects_toml),
+        projects_file: Some(projects_toml.clone()),
         fallback_registry: registry,
         limits: Limits::default(),
         live_environments: vec![],
@@ -470,6 +521,11 @@ approvers = ["person:tee8z"]
     UpdateBranchHarness {
         _tmp: tmp,
         app,
+        controller,
+        state_dir,
+        projects_toml,
+        paseo_home,
+        mock_bin,
         write_db,
         writer,
         github,
@@ -586,6 +642,21 @@ async fn post_rpc(
     (status, json)
 }
 
+async fn get_run_detail(app: &axum::Router, run_id: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/runs/{run_id}"))
+        .header(header::HOST, "127.0.0.1:8741")
+        .header(LOCAL_API_HEADER, "1")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
 #[tokio::test]
 async fn update_branch_positive_confirms_fresh_head_preserves_draft_and_invalidates_approvals() {
     let head_old = "1".repeat(40);
@@ -621,11 +692,18 @@ async fn update_branch_positive_confirms_fresh_head_preserves_draft_and_invalida
         .await
         .unwrap();
 
-    // Pre-flight inspect returns behind_by = 2 (draft=true); post-update inspect returns fresh head (draft=true).
+    // Pre-flight inspect returns behind_by = 2 (draft=true); post-update inspect returns fresh
+    // merge commit incorporating both head_old and base_old (draft=true).
     {
         let mut q = h.github.inspect_queue.lock().unwrap();
         q.push_back(Ok(base_pr_info(&head_old, &base_old, true, Some(2))));
-        q.push_back(Ok(base_pr_info(&head_new, &base_new, true, Some(0))));
+        q.push_back(Ok(base_pr_info_with_parents(
+            &head_new,
+            &base_new,
+            true,
+            Some(0),
+            vec![head_old.clone(), base_old.clone()],
+        )));
     }
 
     let hdrs = signed_headers(&h.secret, h.owner_chat, "sub-pos-12345");
@@ -702,6 +780,13 @@ async fn update_branch_positive_confirms_fresh_head_preserves_draft_and_invalida
     assert_eq!(payload["run_id"], run_id);
     assert_eq!(payload["previous_head"], head_old);
     assert_eq!(payload["new_head"], head_new);
+
+    // GET /api/v1/runs/{id} (consumed by run_pr) returns the confirmed new head.
+    let (get_st, detail) = get_run_detail(&h.app, &run_id).await;
+    assert_eq!(get_st, StatusCode::OK, "detail={detail}");
+    assert_eq!(detail["run"]["head"], head_new);
+    assert_eq!(detail["run"]["published_head"], head_new);
+    assert_eq!(detail["run"]["tree"], Value::Null);
 
     close_writer(h.writer).await;
 }
@@ -1129,11 +1214,12 @@ async fn update_branch_ambiguous_outcomes_unknown_preflight_and_pending_confirma
         .unwrap();
     assert_eq!(run.head.as_deref(), Some(head.as_str()));
 
-    // 3. GitHub accepts 202, and re-inspection fails transiently -> pending (not confirmed).
+    // 3. GitHub accepts 202, and re-inspection fails transiently -> pending (not confirmed),
+    // and repeat call performs read-only reconciliation without issuing a second GitHub write!
+    h.github.clear_calls();
     let owner_hdrs_2 = signed_headers(&h.secret, h.owner_chat, "sub-ambig-456");
     {
         let mut q = h.github.inspect_queue.lock().unwrap();
-        q.push_back(Ok(base_pr_info(&head, &base, true, Some(2))));
         q.push_back(Err(AdapterError::unavailable("transient github error")));
     }
     let (st, body) = post_rpc(
@@ -1148,6 +1234,405 @@ async fn update_branch_ambiguous_outcomes_unknown_preflight_and_pending_confirma
     assert_eq!(body["status"], "pending");
     assert_eq!(body["confirmed"], false);
     assert_eq!(body["new_head"], Value::Null);
+    assert!(
+        h.github.calls().is_empty(),
+        "repeat call while pending must never issue a second GitHub write"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn update_branch_delayed_confirmation_across_stopped_draft_hold_restart_and_run_pr_api() {
+    let head_old = "1".repeat(40);
+    let head_new = "2".repeat(40);
+    let base_old = "0".repeat(40);
+    let base_new = "9".repeat(40);
+
+    let h = setup_harness(base_pr_info(&head_old, &base_old, true, Some(2))).await;
+    // Stopped draft run in `needs_you` (not polled by `watch_open_prs`).
+    let run_id = seed_run(
+        &h,
+        &head_old,
+        &base_old,
+        "needs_you",
+        "order-up/update-branch-test",
+        None,
+        None,
+        "",
+    )
+    .await;
+
+    let approval_key = format!("git-approval:{run_id}:1:{head_old}");
+    let auth_key = format!("land-authorization:{run_id}:1:{head_old}:person:tee8z");
+    h.write_db
+        .set_setting(
+            approval_key.clone(),
+            json!({"decision": "approve", "head": head_old}),
+        )
+        .await
+        .unwrap();
+    h.write_db
+        .set_setting(auth_key.clone(), json!({"source_head": head_old}))
+        .await
+        .unwrap();
+
+    // 1. Initial call: GitHub returns 202 Accepted, immediate re-inspect still sees head_old -> pending.
+    {
+        let mut q = h.github.inspect_queue.lock().unwrap();
+        q.push_back(Ok(base_pr_info(&head_old, &base_old, true, Some(2))));
+        q.push_back(Ok(base_pr_info(&head_old, &base_old, true, Some(2))));
+    }
+    let hdrs = signed_headers(&h.secret, h.owner_chat, "sub-delay-001");
+    let (st, body) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "update_branch");
+    assert_eq!(body["status"], "pending");
+    assert_eq!(body["confirmed"], false);
+    assert_eq!(h.github.calls().len(), 1);
+
+    // run_pr API (`GET /api/v1/runs/{id}`) truthfully still shows head_old while pending.
+    let (get_st, detail) = get_run_detail(&h.app, &run_id).await;
+    assert_eq!(get_st, StatusCode::OK);
+    assert_eq!(detail["run"]["head"], head_old);
+
+    // 2. Stale approval / publish_pr / merge_pr are blocked while pending.
+    let (pub_st, pub_body) = post_rpc(
+        &h.app,
+        &json!({ "action": "publish_pr", "run_id": run_id, "head": head_old }),
+        &[],
+    )
+    .await;
+    assert_eq!(pub_st, StatusCode::BAD_REQUEST, "body={pub_body}");
+    assert!(
+        pub_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("branch update is pending"),
+        "expected pending block, got {pub_body}"
+    );
+
+    // 3. Repeat update_branch call while still unchanged -> returns pending with ZERO repeat write.
+    {
+        h.github
+            .inspect_queue
+            .lock()
+            .unwrap()
+            .push_back(Ok(base_pr_info(&head_old, &base_old, true, Some(2))));
+    }
+    let hdrs_repeat = signed_headers(&h.secret, h.owner_chat, "sub-delay-002");
+    let (st, repeat_body) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+        &hdrs_repeat,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={repeat_body}");
+    assert_eq!(repeat_body["status"], "pending");
+    assert_eq!(
+        h.github.calls().len(),
+        1,
+        "repeat call must never retry GitHub write"
+    );
+
+    // 4. Execution hold (`git_pause`) defers reconciliation without mutating run or approvals.
+    h.write_db
+        .set_setting("git_pause".to_owned(), json!(true))
+        .await
+        .unwrap();
+    let deferred = h
+        .controller
+        .reconcile_pending_branch_updates()
+        .await
+        .unwrap();
+    assert_eq!(deferred, 0);
+    assert_eq!(
+        h.write_db
+            .read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .head
+            .as_deref(),
+        Some(head_old.as_str())
+    );
+    h.write_db
+        .delete_setting("git_pause".to_owned())
+        .await
+        .unwrap();
+
+    // 5. Simulate controller restart after hold clears; GitHub now surfaces the merge commit
+    // incorporating both head_old and base_old. Read-only reconciliation confirms it!
+    {
+        h.github
+            .inspect_queue
+            .lock()
+            .unwrap()
+            .push_back(Ok(base_pr_info_with_parents(
+                &head_new,
+                &base_new,
+                true,
+                Some(0),
+                vec![head_old.clone(), base_old.clone()],
+            )));
+    }
+    let restarted = h.restarted_controller();
+    let confirmed = restarted.reconcile_pending_branch_updates().await.unwrap();
+    assert_eq!(confirmed, 1);
+    assert_eq!(
+        h.github.calls().len(),
+        1,
+        "restart reconciliation must be read-only and never retry GitHub write"
+    );
+
+    // 6. Verify run_pr API (`GET /api/v1/runs/{id}`) now returns head_new, tree cleared,
+    // old approvals invalidated, and pending intent cleared.
+    let (get_st, detail_after) = get_run_detail(&h.app, &run_id).await;
+    assert_eq!(get_st, StatusCode::OK);
+    assert_eq!(detail_after["run"]["head"], head_new);
+    assert_eq!(detail_after["run"]["published_head"], head_new);
+    assert_eq!(detail_after["run"]["tree"], Value::Null);
+    assert_eq!(detail_after["run"]["stage"], "needs_you");
+    assert!(h
+        .write_db
+        .setting_value(&approval_key)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h.write_db.setting_value(&auth_key).await.unwrap().is_none());
+    assert!(h
+        .write_db
+        .pending_pr_branch_update(&run_id, 1)
+        .await
+        .unwrap()
+        .is_none());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn update_branch_rejects_unrelated_head_movement_and_ambiguous_write_without_retrying() {
+    let head_old = "1".repeat(40);
+    let head_unrelated = "7".repeat(40);
+    let base_old = "0".repeat(40);
+
+    let h = setup_harness(base_pr_info(&head_old, &base_old, true, Some(2))).await;
+    let run_id = seed_run(
+        &h,
+        &head_old,
+        &base_old,
+        "pr_open",
+        "order-up/update-branch-test",
+        None,
+        None,
+        "",
+    )
+    .await;
+    let approval_key = format!("git-approval:{run_id}:1:{head_old}");
+    h.write_db
+        .set_setting(
+            approval_key.clone(),
+            json!({"decision": "approve", "head": head_old}),
+        )
+        .await
+        .unwrap();
+
+    // 1. Ambiguous transport error from update_pr_branch -> returns pending, persists intent, never retries.
+    {
+        h.github
+            .inspect_queue
+            .lock()
+            .unwrap()
+            .push_back(Ok(base_pr_info(&head_old, &base_old, true, Some(2))));
+        h.github
+            .update_queue
+            .lock()
+            .unwrap()
+            .push_back(Err(AdapterError::unavailable("connection reset")));
+    }
+    let hdrs = signed_headers(&h.secret, h.owner_chat, "sub-unrel-001");
+    let (st, body) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "update_branch");
+    assert_eq!(body["status"], "pending");
+    assert_eq!(h.github.calls().len(), 1);
+
+    // 2. GitHub moves to an unrelated single-parent commit (does NOT incorporate base_old).
+    // Reconciliation must NEVER trust head_unrelated into runs.head, must invalidate old approval,
+    // and must block repeat writes.
+    {
+        h.github
+            .inspect_queue
+            .lock()
+            .unwrap()
+            .push_back(Ok(base_pr_info_with_parents(
+                &head_unrelated,
+                &base_old,
+                true,
+                Some(2),
+                vec![head_old.clone()],
+            )));
+    }
+    let confirmed = h
+        .controller
+        .reconcile_pending_branch_updates()
+        .await
+        .unwrap();
+    assert_eq!(confirmed, 0);
+
+    let (get_st, detail) = get_run_detail(&h.app, &run_id).await;
+    assert_eq!(get_st, StatusCode::OK);
+    assert_eq!(
+        detail["run"]["head"], head_old,
+        "unrelated head must never become trusted in runs.head"
+    );
+    assert!(
+        h.write_db
+            .setting_value(&approval_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "stale approval must be invalidated when unrelated head is observed"
+    );
+
+    // 3. Repeat update_branch call is refused without issuing another GitHub write.
+    let hdrs_2 = signed_headers(&h.secret, h.owner_chat, "sub-unrel-002");
+    let (st, err_body) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": run_id, "head": head_old }),
+        &hdrs_2,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={err_body}");
+    assert_eq!(h.github.calls().len(), 1);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn update_branch_refuses_unknown_peer_and_malformed_or_nested_pinned_task_metadata() {
+    let head = "1".repeat(40);
+    let base = "0".repeat(40);
+    let h = setup_harness(base_pr_info(&head, &base, true, Some(1))).await;
+    let hdrs = signed_headers(&h.secret, h.owner_chat, "sub-meta-001");
+
+    // 1. Malformed JSON task_spec -> refused.
+    let malformed_run = seed_run(
+        &h,
+        &head,
+        &base,
+        "pr_open",
+        "order-up/malformed-spec",
+        Some("{not-valid-json".to_owned()),
+        None,
+        "",
+    )
+    .await;
+    let (st, _) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": malformed_run, "head": head }),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Non-object JSON task_spec -> refused.
+    let array_spec_run = seed_run(
+        &h,
+        &head,
+        &base,
+        "pr_open",
+        "order-up/array-spec",
+        Some("[\"implement\"]".to_owned()),
+        None,
+        "",
+    )
+    .await;
+    let (st, _) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": array_spec_run, "head": head }),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. Nested pinned-parent metadata -> refused.
+    let nested_pinned_run = seed_run(
+        &h,
+        &head,
+        &base,
+        "pr_open",
+        "order-up/nested-pinned",
+        Some(json!({ "kind": "implement", "meta": { "parent_pr": 19 } }).to_string()),
+        None,
+        "",
+    )
+    .await;
+    let (st, _) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": nested_pinned_run, "head": head }),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Nested release metadata -> refused.
+    let nested_release_run = seed_run(
+        &h,
+        &head,
+        &base,
+        "pr_open",
+        "order-up/nested-release",
+        Some(json!({ "kind": "implement", "labels": [{ "release_tag": "v1.2.3" }] }).to_string()),
+        None,
+        "",
+    )
+    .await;
+    let (st, _) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": nested_release_run, "head": head }),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. Unknown/missing paseo_release peer -> refused.
+    let clean_run = seed_run(
+        &h,
+        &head,
+        &base,
+        "pr_open",
+        "order-up/update-branch-test",
+        None,
+        None,
+        "",
+    )
+    .await;
+    h.write_db
+        .delete_setting("paseo_release".to_owned())
+        .await
+        .unwrap();
+    let (st, body) = post_rpc(
+        &h.app,
+        &json!({ "action": "update_branch", "run_id": clean_run, "head": head }),
+        &hdrs,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(h.github.calls().is_empty());
 
     close_writer(h.writer).await;
 }

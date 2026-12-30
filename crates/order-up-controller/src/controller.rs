@@ -2970,6 +2970,15 @@ impl Controller {
             }
         }
 
+        // 6b. Reconcile any persisted pending PR branch updates via read-only GitHub inspection
+        // (covers pr_open and stopped draft runs across ticks and restarts).
+        if let Err(err) = self.reconcile_pending_branch_updates().await {
+            tracing::warn!(
+                error = %err,
+                "order-up-controller: pending PR branch update reconciliation failed"
+            );
+        }
+
         // 7. Open PR watch & abandoned-publication watch.
         let should_watch_prs = {
             let mut st = self.lock_tick_state();

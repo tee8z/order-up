@@ -105,6 +105,16 @@ pub(crate) const BRANCH_UPDATE_PR_GRAPHQL: &str = r#"query($owner:String!, $name
       mergeable mergeStateStatus
       autoMergeRequest { enabledAt }
       mergeQueueEntry { id }
+      headCommit: commits(last:1) {
+        nodes {
+          commit {
+            oid
+            parents(first:5) {
+              nodes { oid }
+            }
+          }
+        }
+      }
       allCommits: commits(first:100) {
         totalCount
         nodes {
@@ -360,6 +370,11 @@ pub struct PrBranchUpdateInfo {
     /// `Some(true)` only when every commit in the PR reports `signature.isValid == true`
     /// and the commit list is complete. `None` when not reported by the forge.
     pub all_commits_signed: Option<bool>,
+    /// Parent commit SHAs of `head_ref_oid` reported by GitHub (`headCommit.nodes[0].commit.parents`).
+    /// Used to verify that a branch-update commit actually incorporates both the prior head and
+    /// the intended base commit rather than an unrelated head movement.
+    #[serde(default)]
+    pub head_commit_parents: Vec<String>,
 }
 
 /// Result of `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch`.
@@ -1612,6 +1627,28 @@ pub(crate) fn parse_branch_update_pr_graphql(
         });
         Some(all_valid)
     });
+    let head_commit_parents = pr
+        .pointer("/headCommit/nodes/0/commit")
+        .filter(|commit| {
+            commit
+                .get("oid")
+                .and_then(Value::as_str)
+                .is_none_or(|oid| oid == head_ref_oid)
+        })
+        .and_then(|commit| commit.pointer("/parents/nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|n| n.get("oid").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| {
+                    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Ok(PrBranchUpdateInfo {
         url,
         number,
@@ -1637,6 +1674,7 @@ pub(crate) fn parse_branch_update_pr_graphql(
         auto_merge_enabled,
         in_merge_queue,
         all_commits_signed,
+        head_commit_parents,
     })
 }
 

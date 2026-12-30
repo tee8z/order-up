@@ -2867,6 +2867,19 @@ mod tests {
                                         "mergeStateStatus": "BEHIND",
                                         "autoMergeRequest": null,
                                         "mergeQueueEntry": null,
+                                        "headCommit": {
+                                            "nodes": [{
+                                                "commit": {
+                                                    "oid": head_q,
+                                                    "parents": {
+                                                        "nodes": [
+                                                            { "oid": "1".repeat(40) },
+                                                            { "oid": base_q }
+                                                        ]
+                                                    }
+                                                }
+                                            }]
+                                        },
                                         "allCommits": {
                                             "totalCount": 1,
                                             "nodes": [{ "commit": { "signature": { "isValid": true } } }]
@@ -2947,6 +2960,7 @@ mod tests {
         assert_eq!(info.auto_merge_enabled, Some(false));
         assert_eq!(info.in_merge_queue, Some(false));
         assert_eq!(info.all_commits_signed, Some(true));
+        assert_eq!(info.head_commit_parents, vec!["1".repeat(40), base_oid]);
 
         let accepted = client
             .update_pr_branch("acme/demo", 42, &head)
