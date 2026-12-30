@@ -323,6 +323,12 @@ async fn verify_land_policy_proof(
         .run_by_id(id)
         .await?
         .context("Run removed")?;
+    ensure!(
+        db.pending_pr_branch_update(&run.id, run.attempt)
+            .await?
+            .is_none(),
+        "A pull request branch update is pending or unresolved for this run; refresh before landing."
+    );
     let head = &entry.queued_head;
     let proof: GitEnqueue = serde_json::from_value(
         db.setting_value(&pr_receipt_key(&run, head, &entry.queued_by))
@@ -684,6 +690,14 @@ impl Controller {
     }
 
     async fn enroll_git(&self, run: &RunRow, head: &str, manual: bool) -> Result<Option<i64>> {
+        ensure!(
+            self.deps
+                .db
+                .pending_pr_branch_update(&run.id, run.attempt)
+                .await?
+                .is_none(),
+            "A pull request branch update is pending or unresolved for this run; refresh before approving or landing."
+        );
         let profile = self
             .git_target(&run.target_id)
             .context("Git landing disabled")?;
@@ -771,6 +785,14 @@ impl Controller {
         ensure!(
             !self.git_paused().await?,
             "Execution is on hold or the builder is reserved"
+        );
+        ensure!(
+            self.deps
+                .db
+                .pending_pr_branch_update(&run.id, run.attempt)
+                .await?
+                .is_none(),
+            "A pull request branch update is pending or unresolved for this run; refresh before acting on this PR."
         );
         if !profile.uses_git_queue() {
             return self.enroll_pr(run, &profile, request).await;
@@ -942,6 +964,14 @@ impl Controller {
         ensure!(
             !self.git_paused().await?,
             "Execution is on hold or the builder is reserved"
+        );
+        ensure!(
+            self.deps
+                .db
+                .pending_pr_branch_update(&run.id, run.attempt)
+                .await?
+                .is_none(),
+            "A pull request branch update is pending or unresolved for this run; refresh before acting on this PR."
         );
         let used = recovery::recovery_requests(&self.deps.db, entry.id).await;
         ensure!(
@@ -1136,6 +1166,14 @@ impl Controller {
         ensure!(
             !self.git_paused().await?,
             "Execution is on hold or the builder is reserved"
+        );
+        ensure!(
+            self.deps
+                .db
+                .pending_pr_branch_update(&run.id, run.attempt)
+                .await?
+                .is_none(),
+            "A pull request branch update is pending or unresolved for this run; refresh before acting on this PR."
         );
         match (target_mode, action) {
             (PaseoPrTargetMode::Review, "publish_pr") if run.stage != "pr_open" => {

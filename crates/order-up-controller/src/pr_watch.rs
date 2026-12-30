@@ -94,7 +94,13 @@ pub async fn watch_open_prs(
 
             if pr.head_ref_oid.len() == 40 {
                 let observed_head = pr.head_ref_oid.as_str();
-                if observed_head != tracked_head {
+                let has_pending_branch_update = db
+                    .pending_pr_branch_update(&run.id, run.attempt)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if observed_head != tracked_head && !has_pending_branch_update {
                     // PR was cleanly rebased (or updated); keep tracking its live tip instead
                     // of going blind on CI diagnostics, owner feedback, and flake detection.
                     let _ = db

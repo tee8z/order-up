@@ -17,8 +17,8 @@ use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::github::{
     BranchPrMatch, CheckRunSummary, CiFailureReason, CommitChecksReport, CreateDraftPrRequest,
     FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary,
-    PrBranchUpdateAccepted, PrLifecycleReceipt, PrMergeMethod, PullRequestState, PullRequestView,
-    RequiredCiReport,
+    PrBranchUpdateAccepted, PrBranchUpdateInfo, PrLifecycleReceipt, PrMergeMethod,
+    PullRequestState, PullRequestView, RequiredCiReport,
 };
 use time::OffsetDateTime;
 
@@ -430,6 +430,16 @@ impl GitHub for DryRunGitHub {
             None,
             format!("{DRY_RUN_SIMULATED}: marking PR ready is not allowed in dry-run"),
         ))
+    }
+
+    async fn inspect_pr_for_branch_update(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        self.inner
+            .inspect_pr_for_branch_update(repository, number)
+            .await
     }
 
     async fn update_pr_branch(

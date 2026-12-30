@@ -158,6 +158,108 @@ pub struct RecordRunEventRequest {
     pub emit_outbox: bool,
 }
 
+/// Key prefix for persisted pending PR branch-update intents in `settings`.
+pub const PENDING_PR_BRANCH_UPDATE_PREFIX: &str = "pr-branch-update-pending:";
+
+/// Setting key for one run attempt's persisted pending PR branch-update intent.
+pub fn pending_pr_branch_update_key(run_id: &str, attempt: i64) -> String {
+    format!("{PENDING_PR_BRANCH_UPDATE_PREFIX}{run_id}:{attempt}")
+}
+
+/// Lifecycle state of a persisted [`PendingPrBranchUpdate`] intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingPrBranchUpdateStatus {
+    /// GitHub write was initiated/accepted and awaits read-only confirmation of
+    /// a merge commit incorporating both `previous_head` and `expected_base_oid`.
+    Pending,
+    /// An unrelated head movement or policy/ref/draft violation was observed on
+    /// GitHub while pending. Old approvals have been invalidated; repeat writes
+    /// and stale landing remain blocked until human/fresh-run intervention.
+    UnresolvedUnrelatedHead,
+}
+
+/// Durable pending intent for an explicit `update_branch` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingPrBranchUpdate {
+    pub run_id: String,
+    pub attempt: i64,
+    pub target_id: String,
+    pub profile_hash: String,
+    pub repository: String,
+    pub pr_url: String,
+    pub pr_number: u64,
+    pub branch: String,
+    pub base_branch: String,
+    pub previous_head: String,
+    pub expected_base_oid: String,
+    pub expected_is_draft: bool,
+    pub actor_owner: String,
+    pub server_id: String,
+    pub conversation_agent_id: String,
+    pub submission_id: String,
+    pub status: PendingPrBranchUpdateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request to mark a pending branch update unresolved after observing an unrelated
+/// head movement or unsafe post-write state, invalidating stale approvals without
+/// trusting the unrelated head into `runs.head`.
+#[derive(Debug, Clone)]
+pub struct MarkPrBranchUpdateUnresolvedRequest {
+    pub intent: PendingPrBranchUpdate,
+    pub stage: String,
+    pub observed_head: Option<String>,
+    pub reason: String,
+}
+
+/// Request to atomically record a confirmed GitHub PR branch update, advance
+/// the tracked head, clear stale tree/verification identity, invalidate prior
+/// approvals/land authorizations, and append an audit trail entry.
+#[derive(Debug, Clone)]
+pub struct RecordPrBranchUpdatedRequest {
+    pub expected: RunRow,
+    pub previous_head: String,
+    pub new_head: String,
+    pub new_base: Option<String>,
+    pub pr_url: String,
+    pub pr_number: u64,
+    pub branch: String,
+    pub base_branch: String,
+    pub is_draft: bool,
+    pub actor_owner: String,
+    pub server_id: String,
+    pub conversation_agent_id: String,
+    pub submission_id: String,
+}
+
+/// Result of [`ControllerStore::record_pr_branch_updated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBranchUpdatedDbOutcome {
+    pub invalidated_approvals: u64,
+}
+
+/// Request to audit an accepted (`202 Accepted`) GitHub PR branch update that
+/// has not yet been confirmed with a fresh head commit.
+#[derive(Debug, Clone)]
+pub struct RecordPrBranchUpdatePendingRequest {
+    pub expected: RunRow,
+    pub expected_head: String,
+    pub pr_url: String,
+    pub pr_number: u64,
+    pub branch: String,
+    pub base_branch: String,
+    pub reason: String,
+    pub actor_owner: String,
+    pub server_id: String,
+    pub conversation_agent_id: String,
+    pub submission_id: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2511,6 +2613,369 @@ impl ControllerStore {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// True when the run has been linked to a replacement run or superseded.
+    pub async fn is_run_superseded(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM run_thread_events
+                 WHERE run_id = ?1 AND attempt = ?2
+                   AND kind IN ('superseded', 'replacement_linked')
+            )",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)
+    }
+
+    /// Read a persisted pending PR branch-update intent for `(run_id, attempt)`.
+    pub async fn pending_pr_branch_update(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+        attempt: i64,
+    ) -> Result<Option<PendingPrBranchUpdate>> {
+        let key = pending_pr_branch_update_key(run_id, attempt);
+        let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?1")
+            .bind(&key)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let parsed: PendingPrBranchUpdate = serde_json::from_str(&raw).map_err(|_| {
+            OrderUpError::Conflict(
+                "Malformed pending PR branch-update state; refusing to proceed.".into(),
+            )
+        })?;
+        Ok(Some(parsed))
+    }
+
+    /// List all persisted pending PR branch-update intents (for tick and restart reconciliation).
+    pub async fn list_pending_pr_branch_updates(
+        &self,
+        pool: &sqlx::SqlitePool,
+    ) -> Result<Vec<PendingPrBranchUpdate>> {
+        let pattern = format!("{PENDING_PR_BRANCH_UPDATE_PREFIX}%");
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key LIKE ?1 ORDER BY key ASC")
+                .bind(&pattern)
+                .fetch_all(pool)
+                .await
+                .map_err(db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for raw in rows {
+            if let Ok(parsed) = serde_json::from_str::<PendingPrBranchUpdate>(&raw) {
+                out.push(parsed);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically persist a new pending PR branch-update intent before invoking GitHub.
+    /// Rejects duplicate intents for the same `(run_id, attempt)` to block repeat writes.
+    pub async fn create_pending_pr_branch_update(
+        &self,
+        conn: &mut SqliteConnection,
+        intent: &PendingPrBranchUpdate,
+        _now: OffsetDateTime,
+    ) -> Result<()> {
+        let key = pending_pr_branch_update_key(&intent.run_id, intent.attempt);
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)")
+                .bind(&key)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        if exists {
+            return Err(OrderUpError::Conflict(
+                "A PR branch update is already pending for this run attempt.".into(),
+            ));
+        }
+        let value = serde_json::to_value(intent)
+            .map_err(|e| OrderUpError::InvalidInput(format!("Invalid pending intent: {e}")))?;
+        self.set_setting(conn, &key, &value).await
+    }
+
+    /// Remove a pending PR branch-update intent ONLY after a deterministic non-ambiguous
+    /// refusal from GitHub where no write occurred.
+    pub async fn clear_pending_pr_branch_update(
+        &self,
+        conn: &mut SqliteConnection,
+        run_id: &str,
+        attempt: i64,
+    ) -> Result<()> {
+        let key = pending_pr_branch_update_key(run_id, attempt);
+        self.delete_setting(conn, &key).await
+    }
+
+    /// Mark a pending PR branch update unresolved (e.g. unrelated head movement on GitHub).
+    /// Does NOT advance `runs.head`, atomically invalidates prior approvals/authorizations,
+    /// keeps the blocking intent persisted, and records an audit event.
+    pub async fn mark_pr_branch_update_unresolved(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &MarkPrBranchUpdateUnresolvedRequest,
+        now: OffsetDateTime,
+    ) -> Result<u64> {
+        let mut updated = req.intent.clone();
+        updated.status = PendingPrBranchUpdateStatus::UnresolvedUnrelatedHead;
+        updated.observed_head = req.observed_head.clone();
+        updated.reason = Some(req.reason.clone());
+        let key = pending_pr_branch_update_key(&updated.run_id, updated.attempt);
+        let value = serde_json::to_value(&updated)
+            .map_err(|e| OrderUpError::InvalidInput(format!("Invalid unresolved intent: {e}")))?;
+        self.set_setting(conn, &key, &value).await?;
+
+        let approval_pattern = format!("git-approval:{}:{}:%", updated.run_id, updated.attempt);
+        let auth_pattern = format!(
+            "land-authorization:{}:{}:%",
+            updated.run_id, updated.attempt
+        );
+        let deleted = sqlx::query("DELETE FROM settings WHERE key LIKE ?1 OR key LIKE ?2")
+            .bind(&approval_pattern)
+            .bind(&auth_pattern)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+
+        let summary = format!(
+            "PR #{} branch update unresolved ({}); prior approvals invalidated and repeat writes blocked.",
+            updated.pr_number, req.reason
+        );
+        crate::paseo_threads::append_run_thread_event(
+            conn,
+            &crate::paseo_threads::AppendRunThreadEventRequest {
+                run_id: updated.run_id.clone(),
+                attempt: updated.attempt,
+                stage: req.stage.clone(),
+                event_id: format!(
+                    "run:{}:att:{}:update_branch_unresolved:{}:{}",
+                    updated.run_id,
+                    updated.attempt,
+                    updated.previous_head,
+                    req.observed_head.as_deref().unwrap_or("unknown")
+                ),
+                kind: "pr_branch_update_unresolved".into(),
+                summary: summary.clone(),
+                payload_json: serde_json::json!({
+                    "actor_owner": updated.actor_owner,
+                    "server_id": updated.server_id,
+                    "conversation_agent_id": updated.conversation_agent_id,
+                    "submission_id": updated.submission_id,
+                    "run_id": updated.run_id,
+                    "attempt": updated.attempt,
+                    "pr_url": updated.pr_url,
+                    "pr_number": updated.pr_number,
+                    "branch": updated.branch,
+                    "base_branch": updated.base_branch,
+                    "previous_head": updated.previous_head,
+                    "expected_base_oid": updated.expected_base_oid,
+                    "observed_head": req.observed_head,
+                    "reason": req.reason,
+                    "invalidated_approvals": deleted,
+                })
+                .to_string(),
+                record_in_history: false,
+            },
+            now,
+        )
+        .await?;
+
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: updated.run_id.clone(),
+                stage: req.stage.clone(),
+                summary,
+                stamp: Some(format_utc_seconds(now)),
+                notice: None,
+                emit_outbox: false,
+            },
+            now,
+        )
+        .await?;
+
+        Ok(deleted)
+    }
+
+    /// Atomically record a confirmed GitHub PR branch update on a fresh head:
+    /// advances `runs.head` / `runs.published_head`, clears stale `runs.tree`,
+    /// updates `runs.base`, invalidates prior `git-approval:*` and
+    /// `land-authorization:*` receipts, and records an audit event.
+    ///
+    /// Preserves `runs.stage` (never promotes drafts or enqueues landing).
+    pub async fn record_pr_branch_updated(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &RecordPrBranchUpdatedRequest,
+        now: OffsetDateTime,
+    ) -> Result<PrBranchUpdatedDbOutcome> {
+        let current = self.read.run_by_id(conn, &req.expected.id).await?;
+        if current.as_ref() != Some(&req.expected) {
+            return Err(OrderUpError::Conflict(
+                "Run changed while updating PR branch. Refresh the run.".into(),
+            ));
+        }
+        let stamp = format_utc_seconds(now);
+        let short_prev = &req.previous_head[..req.previous_head.len().min(8)];
+        let short_new = &req.new_head[..req.new_head.len().min(8)];
+        let summary = format!(
+            "Updated PR #{} branch `{}` from `{}` ({short_prev} -> {short_new}). Fresh CI and independent review are required; prior approvals invalidated.",
+            req.pr_number, req.branch, req.base_branch
+        );
+        sqlx::query(
+            "UPDATE runs
+                SET head = ?1,
+                    published_head = ?1,
+                    tree = NULL,
+                    base = ?2,
+                    summary = ?3,
+                    updated = ?4
+              WHERE id = ?5 AND attempt = ?6",
+        )
+        .bind(&req.new_head)
+        .bind(&req.new_base)
+        .bind(&summary)
+        .bind(&stamp)
+        .bind(&req.expected.id)
+        .bind(req.expected.attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        let approval_pattern = format!(
+            "git-approval:{}:{}:%",
+            req.expected.id, req.expected.attempt
+        );
+        let auth_pattern = format!(
+            "land-authorization:{}:{}:%",
+            req.expected.id, req.expected.attempt
+        );
+        let deleted = sqlx::query("DELETE FROM settings WHERE key LIKE ?1 OR key LIKE ?2")
+            .bind(&approval_pattern)
+            .bind(&auth_pattern)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+
+        let pending_key = pending_pr_branch_update_key(&req.expected.id, req.expected.attempt);
+        self.delete_setting(conn, &pending_key).await?;
+
+        crate::paseo_threads::append_run_thread_event(
+            conn,
+            &crate::paseo_threads::AppendRunThreadEventRequest {
+                run_id: req.expected.id.clone(),
+                attempt: req.expected.attempt,
+                stage: req.expected.stage.clone(),
+                event_id: format!(
+                    "run:{}:att:{}:update_branch:{}:{}",
+                    req.expected.id, req.expected.attempt, req.previous_head, req.new_head
+                ),
+                kind: "pr_branch_updated".into(),
+                summary: summary.clone(),
+                payload_json: serde_json::json!({
+                    "actor_owner": req.actor_owner,
+                    "server_id": req.server_id,
+                    "conversation_agent_id": req.conversation_agent_id,
+                    "submission_id": req.submission_id,
+                    "run_id": req.expected.id,
+                    "attempt": req.expected.attempt,
+                    "pr_url": req.pr_url,
+                    "pr_number": req.pr_number,
+                    "branch": req.branch,
+                    "base_branch": req.base_branch,
+                    "previous_head": req.previous_head,
+                    "new_head": req.new_head,
+                    "is_draft": req.is_draft,
+                    "invalidated_approvals": deleted,
+                    "requires_fresh_ci": true,
+                    "requires_fresh_review": true,
+                })
+                .to_string(),
+                record_in_history: false,
+            },
+            now,
+        )
+        .await?;
+
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: req.expected.id.clone(),
+                stage: req.expected.stage.clone(),
+                summary,
+                stamp: Some(stamp),
+                notice: None,
+                emit_outbox: false,
+            },
+            now,
+        )
+        .await?;
+
+        Ok(PrBranchUpdatedDbOutcome {
+            invalidated_approvals: deleted,
+        })
+    }
+
+    /// Audit an accepted (`202 Accepted`) GitHub PR branch update that has not yet
+    /// surfaced a confirmed fresh head commit. Does not overwrite `runs.head`.
+    pub async fn record_pr_branch_update_pending(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &RecordPrBranchUpdatePendingRequest,
+        now: OffsetDateTime,
+    ) -> Result<()> {
+        let short_head = &req.expected_head[..req.expected_head.len().min(8)];
+        let summary = format!(
+            "PR #{} branch update accepted by GitHub at {short_head}; awaiting fresh head confirmation ({})",
+            req.pr_number, req.reason
+        );
+        crate::paseo_threads::append_run_thread_event(
+            conn,
+            &crate::paseo_threads::AppendRunThreadEventRequest {
+                run_id: req.expected.id.clone(),
+                attempt: req.expected.attempt,
+                stage: req.expected.stage.clone(),
+                event_id: format!(
+                    "run:{}:att:{}:update_branch_pending:{}:{}",
+                    req.expected.id, req.expected.attempt, req.expected_head, req.submission_id
+                ),
+                kind: "pr_branch_update_pending".into(),
+                summary: summary.clone(),
+                payload_json: serde_json::json!({
+                    "actor_owner": req.actor_owner,
+                    "server_id": req.server_id,
+                    "conversation_agent_id": req.conversation_agent_id,
+                    "submission_id": req.submission_id,
+                    "run_id": req.expected.id,
+                    "attempt": req.expected.attempt,
+                    "pr_url": req.pr_url,
+                    "pr_number": req.pr_number,
+                    "branch": req.branch,
+                    "base_branch": req.base_branch,
+                    "expected_head": req.expected_head,
+                    "reason": req.reason,
+                    "confirmed": false,
+                })
+                .to_string(),
+                record_in_history: false,
+            },
+            now,
+        )
+        .await?;
         Ok(())
     }
 

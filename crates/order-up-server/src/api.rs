@@ -916,6 +916,7 @@ enum BoundRunIntakeAction {
     EnqueueRun,
     AttachSession,
     ResumePr,
+    UpdateBranch,
     DraftDescription,
     EditDraftDescription,
     LinkReplacement,
@@ -926,6 +927,7 @@ impl BoundRunIntakeAction {
         match action {
             "post_run_share" => Some(Self::PostRunShare),
             "resume_pr" => Some(Self::ResumePr),
+            "update_branch" => Some(Self::UpdateBranch),
             "draft_description" => Some(Self::DraftDescription),
             "edit_draft_description" => Some(Self::EditDraftDescription),
             "link_replacement" => Some(Self::LinkReplacement),
@@ -954,6 +956,7 @@ impl BoundRunIntakeAction {
                 .map_err(|err| format!("Invalid attach_session request: {err}")),
             Self::PostRunShare
             | Self::ResumePr
+            | Self::UpdateBranch
             | Self::DraftDescription
             | Self::EditDraftDescription
             | Self::LinkReplacement => {
