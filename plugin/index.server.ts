@@ -44,6 +44,7 @@ import {
   orderUpLessons,
   orderUpModelsPerformance,
   orderUpProviderConnections,
+  orderUpProviderDisconnect,
   orderUpProviderOnboardingCancel,
   orderUpProviderOnboardingGet,
   orderUpProviderOnboardingStart,
@@ -64,6 +65,7 @@ import {
   lessonsHandler,
   modelsPerformanceHandler,
   providerConnectionsHandler,
+  providerDisconnectHandler,
   providerOnboardingCancelHandler,
   providerOnboardingGetHandler,
   providerOnboardingStartHandler,
@@ -120,6 +122,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpProviders, providersSnapshotHandler);
   server.handle(orderUpProviderConnections, providerConnectionsHandler);
   server.handle(orderUpProviderVerify, providerVerifyHandler);
+  server.handle(orderUpProviderDisconnect, providerDisconnectHandler);
   server.handle(orderUpProviderOnboardingStart, providerOnboardingStartHandler);
   server.handle(orderUpProviderOnboardingGet, providerOnboardingGetHandler);
   server.handle(orderUpProviderOnboardingSubmit, providerOnboardingSubmitHandler);

@@ -579,7 +579,7 @@ sequenceDiagram
 ```
 
 The coding account uses provider credentials for separate coding and review sessions. The verifier receives no provider or publishing credentials.
-See [provider policy](../kitchen/agents.toml), [review criteria](../kitchen/review-schema.json) and [hosted setup](buzz-paseo.md) for remote workers.
+See [provider onboarding](provider-onboarding.md), [provider policy](../kitchen/agents.toml), [review criteria](../kitchen/review-schema.json) and [hosted setup](buzz-paseo.md) for remote workers.
 
 ## Merge through The Pass
 

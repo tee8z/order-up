@@ -656,6 +656,18 @@ export const providerConnectionSnapshot = z.object({
   enrollment: enrollmentState,
   last_observed_at: z.string(),
   next_action: nextProviderAction,
+  replacement_behavior: z
+    .discriminatedUnion("mode", [
+      z.object({
+        mode: z.literal("staged_verified_before_activate"),
+        broker_name: z.string(),
+      }),
+      z.object({
+        mode: z.literal("in_place_replacement_required"),
+        disclosure: z.string(),
+      }),
+    ])
+    .nullish(),
 });
 export type ProviderConnectionSnapshot = z.infer<typeof providerConnectionSnapshot>;
 
@@ -685,6 +697,7 @@ export const persistedOnboardingSession = z.discriminatedUnion("state", [
     state: z.literal("credential_saved_failed_verify"),
     ...onboardingSessionMetaFields,
     failure: verificationFailure,
+    saved_connection_revision: z.number().int().nullish(),
   }),
   z.object({ state: z.literal("expired"), ...onboardingSessionMetaFields }),
   z.object({ state: z.literal("cancelled"), ...onboardingSessionMetaFields }),
@@ -702,6 +715,7 @@ export const providerConnectionsResult = z.object({
   observed_at: z.string().nullable().default(null),
   host_mode: providerHostMode.default("local_builder"),
   usage_stale: z.boolean().default(false),
+  credential_writer_available: z.boolean().default(false),
   connections: z.array(providerConnectionSnapshot).default([]),
   usage_reports: z.array(accountUsageReport).default([]),
 });
@@ -713,6 +727,43 @@ export const verifyProviderResult = z.object({
   connection: providerConnectionSnapshot.nullable().default(null),
 });
 export type VerifyProviderResult = z.infer<typeof verifyProviderResult>;
+
+export const upstreamRevocationMode = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("provider_dashboard_required"),
+    dashboard_hint: z.string(),
+  }),
+  z.object({
+    mode: z.literal("local_session_only"),
+  }),
+]);
+
+export const providerDisconnectOutcome = z.object({
+  provider_id: z.string(),
+  disconnected_at: z.string(),
+  uses: z.array(connectionUse).default([]),
+  auth: authState,
+  verification: verificationState,
+  usage: usageState,
+  effect: z.object({
+    local_state_cleared: z.boolean(),
+    local_credentials_removed: z.boolean().default(false),
+    disables_future_jobs: z.boolean(),
+    isolated_cook_unchanged: z.boolean(),
+    active_runs_in_flight: z.number().int().default(0),
+    upstream_revocation: upstreamRevocationMode,
+    disclosure: z.string(),
+  }),
+});
+export type ProviderDisconnectOutcome = z.infer<typeof providerDisconnectOutcome>;
+
+export const disconnectProviderResult = z.object({
+  ok: z.boolean(),
+  conflict: z.boolean().default(false),
+  errorMessage: z.string().nullable().default(null),
+  outcome: providerDisconnectOutcome.nullable().default(null),
+});
+export type DisconnectProviderResult = z.infer<typeof disconnectProviderResult>;
 
 export const onboardingSessionResult = z.object({
   ok: z.boolean(),
@@ -728,6 +779,7 @@ export const providersSnapshotResult = z.object({
   read_only: z.boolean().default(true),
   host_mode: providerHostMode.default("local_builder"),
   usage_stale: z.boolean().default(false),
+  credential_writer_available: z.boolean().default(false),
   health: z
     .object({
       worker_ready: z.boolean().default(false),
@@ -937,6 +989,16 @@ export const orderUpProviderVerify = defineRpc({
   output: verifyProviderResult,
 });
 
+export const orderUpProviderDisconnect = defineRpc({
+  name: "order-up.providers.disconnect",
+  input: z.object({
+    provider_id: z.string().min(1).max(128),
+    uses: z.array(connectionUse).max(3).optional(),
+    force: z.boolean().optional(),
+  }),
+  output: disconnectProviderResult,
+});
+
 export const orderUpProviderOnboardingStart = defineRpc({
   name: "order-up.providers.onboarding.start",
   input: z.object({
@@ -964,6 +1026,7 @@ export const orderUpProviderOnboardingSubmit = defineRpc({
     account_label: z.string().max(128).optional(),
     verify_coding: z.boolean().optional(),
     retry_verification: z.boolean().optional(),
+    stage_replacement: z.boolean().optional(),
     model: z.string().max(128).optional(),
   }),
   output: onboardingSessionResult,

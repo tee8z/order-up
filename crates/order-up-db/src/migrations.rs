@@ -1351,6 +1351,150 @@ async fn verify_baseline_schema_with_renames(
     Ok(())
 }
 
+/// Reverts a disposable test database down to migration `45` so tests can
+/// assert intermediate version-45 state independently of re-applying `46`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn migrate_down_to_45_for_test(path: &Path) -> Result<()> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    let mut conn = SqliteConnection::connect_with(&opts).await?;
+    MIGRATOR.undo(&mut conn, 45).await?;
+    conn.close().await?;
+    Ok(())
+}
+
+/// Applies all pending embedded migrations (e.g. `45 -> 46`) against a
+/// disposable test database.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn migrate_up_latest_for_test(path: &Path) -> Result<()> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    let mut conn = SqliteConnection::connect_with(&opts).await?;
+    MIGRATOR.run(&mut conn).await?;
+    conn.close().await?;
+    Ok(())
+}
+
+/// Reads `(state, payload_json)` for one `provider_onboarding_sessions` row
+/// directly from SQLite at any schema version >= 45 for migration tests.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn read_onboarding_session_raw_for_test(
+    path: &Path,
+    session_id: &str,
+) -> Result<Option<(String, String)>> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    let mut conn = SqliteConnection::connect_with(&opts).await?;
+    let row = sqlx::query(
+        "SELECT state, payload_json FROM provider_onboarding_sessions WHERE session_id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    conn.close().await?;
+    match row {
+        Some(r) => Ok(Some((r.try_get("state")?, r.try_get("payload_json")?))),
+        None => Ok(None),
+    }
+}
+
+/// Inserts a raw `provider_onboarding_sessions` row at version 45 so migration
+/// tests can verify `0046.up.sql` independently of `0046.down.sql`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn insert_onboarding_session_raw_for_test(
+    path: &Path,
+    session: &order_up_core::provider_onboarding::PersistedOnboardingSession,
+) -> Result<()> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    let mut conn = SqliteConnection::connect_with(&opts).await?;
+    let meta = session.meta();
+    let payload_json = serde_json::to_string(session)?;
+    sqlx::query(
+        "INSERT INTO provider_onboarding_sessions \
+         (session_id, operator, provider_id, owner, state, mechanism, payload_json, created_at, expires_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&meta.session_id)
+    .bind(&meta.operator)
+    .bind(meta.provider_id.canonical_id())
+    .bind(meta.owner.as_str())
+    .bind(session.state_name())
+    .bind(meta.mechanism.as_str())
+    .bind(payload_json)
+    .bind(meta.created_at)
+    .bind(meta.expires_at)
+    .bind(meta.updated_at)
+    .execute(&mut conn)
+    .await?;
+    conn.close().await?;
+    Ok(())
+}
+
+/// Reads raw `verification_json` for one `provider_connections` row directly
+/// from SQLite at any schema version >= 45 for migration tests.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn read_provider_connection_verification_raw_for_test(
+    path: &Path,
+    provider_id: &str,
+) -> Result<Option<String>> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    let mut conn = SqliteConnection::connect_with(&opts).await?;
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT verification_json FROM provider_connections WHERE provider_id = ?",
+    )
+    .bind(provider_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    conn.close().await?;
+    Ok(raw)
+}
+
+/// Inserts or replaces a raw `provider_connections` row at version 45 (before
+/// the `revision` column exists) so migration tests can verify `0046.up.sql`
+/// independently of `0046.down.sql`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn insert_provider_connection_v45_raw_for_test(
+    path: &Path,
+    conn_row: &crate::provider_onboarding::StoredProviderConnection,
+) -> Result<()> {
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    let mut conn = SqliteConnection::connect_with(&opts).await?;
+    sqlx::query(
+        "INSERT INTO provider_connections \
+         (provider_id, owner, install_json, auth_json, verification_json, usage_json, enrollment_json, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(provider_id) DO UPDATE SET \
+             owner = excluded.owner, \
+             install_json = excluded.install_json, \
+             auth_json = excluded.auth_json, \
+             verification_json = excluded.verification_json, \
+             usage_json = excluded.usage_json, \
+             enrollment_json = excluded.enrollment_json, \
+             updated_at = excluded.updated_at",
+    )
+    .bind(conn_row.provider_id.canonical_id())
+    .bind(conn_row.owner.as_str())
+    .bind(serde_json::to_string(&conn_row.install)?)
+    .bind(serde_json::to_string(&conn_row.auth)?)
+    .bind(serde_json::to_string(&conn_row.verification)?)
+    .bind(serde_json::to_string(&conn_row.usage)?)
+    .bind(serde_json::to_string(&conn_row.enrollment)?)
+    .bind(&conn_row.updated_at)
+    .execute(&mut conn)
+    .await?;
+    conn.close().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,7 +1576,7 @@ mod tests {
             ups,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25,
-                26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45
+                26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46
             ]
         );
         for v in ups {

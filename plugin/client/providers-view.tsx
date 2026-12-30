@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   useAgents,
@@ -16,7 +16,9 @@ import {
   findModelPerformance,
   formatPctValue,
   orderUpModelsPerformance,
+  orderUpProviderDisconnect,
   orderUpProviderOnboardingCancel,
+  orderUpProviderOnboardingGet,
   orderUpProviderOnboardingStart,
   orderUpProviderOnboardingSubmit,
   orderUpProviderVerify,
@@ -32,19 +34,25 @@ import { ChitDivider, HEAT_LAMP_TINT, passBrassText } from "./pass-ui";
 import { AutomationSchedulePanel } from "./self-correction-panel";
 import {
   billingScopeLabel,
+  canAcceptInlineSecretInput,
+  connectDrawerControlState,
   connectionAuthBadge,
   connectionUsageSummary,
   connectionVerificationBadge,
+  executeInlineSecretOnboarding,
   formatProviderModel,
   formatUsageBalance,
   independenceLabel,
+  inlineSecretWorkflowGuidance,
   interactiveProviderStatus,
+  mergeHostInteractiveProviders,
   normalizedProviderDisplayName,
   providerFamilyLabel,
   providerHeaderFamilyLabel,
   providerLiveStatusSpec,
   providerModelSummary,
   providerOnboardingPlan,
+  safeVerificationFailureMessage,
   type LiveStatusTone,
 } from "./provider-format";
 
@@ -421,7 +429,9 @@ export function ProvidersView({
   const askProviders = useRpc(orderUpProviders);
   const askPerf = useRpc(orderUpModelsPerformance);
   const verifyProviderRpc = useRpc(orderUpProviderVerify);
+  const disconnectProviderRpc = useRpc(orderUpProviderDisconnect);
   const startOnboardingRpc = useRpc(orderUpProviderOnboardingStart);
+  const getOnboardingRpc = useRpc(orderUpProviderOnboardingGet);
   const submitOnboardingRpc = useRpc(orderUpProviderOnboardingSubmit);
   const cancelOnboardingRpc = useRpc(orderUpProviderOnboardingCancel);
   const kitchen = useRpc(kitchenRpc);
@@ -430,6 +440,8 @@ export function ProvidersView({
   const [notice, setNotice] = useState("");
   const [refreshingCatalogs, setRefreshingCatalogs] = useState(false);
   const [verifyingProvider, setVerifyingProvider] = useState<string | null>(null);
+  const [disconnectingProvider, setDisconnectingProvider] = useState<string | null>(null);
+  const [forceDisconnectConfirm, setForceDisconnectConfirm] = useState<string | null>(null);
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectProviderSlug, setConnectProviderSlug] = useState("maple");
   const [connectUses, setConnectUses] = useState<ConnectionUse[]>(["usage_reporting"]);
@@ -437,6 +449,20 @@ export function ProvidersView({
   const [connectVerifyCoding, setConnectVerifyCoding] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
   const [activeOnboarding, setActiveOnboarding] = useState<PersistedOnboardingSession | null>(null);
+  const connectAttemptSeqRef = useRef(0);
+  const connectAbortRef = useRef<AbortController | null>(null);
+  const inFlightRetryOnlyRef = useRef(false);
+  // Session ID fenced from automatic `/cancel` once submission has begun until
+  // reconciliation confirms the session is still `awaiting_user`.
+  const fencedSessionIdRef = useRef<string | null>(null);
+  const activeAwaitingSessionIdRef = useRef<string | null>(null);
+  const cancelOnboardingRpcRef = useRef(cancelOnboardingRpc);
+  cancelOnboardingRpcRef.current = cancelOnboardingRpc;
+  activeAwaitingSessionIdRef.current =
+    activeOnboarding?.state === "awaiting_user" &&
+    activeOnboarding.session_id !== fencedSessionIdRef.current
+      ? activeOnboarding.session_id
+      : null;
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
   const [pickerRole, setPickerRole] = useState<Record<string, "coding" | "review">>({});
   const [modelQuery, setModelQuery] = useState<Record<string, string>>({});
@@ -519,13 +545,44 @@ export function ProvidersView({
       } else if (res.connection.verification.state === "passed") {
         setNotice(`${res.connection.display_name} coding verification passed.`);
       } else if (res.connection.verification.state === "failed") {
-        setNotice(res.connection.verification.message);
+        setNotice(
+          safeVerificationFailureMessage(
+            res.connection.verification.category,
+            res.connection.verification.credential_saved,
+          ),
+        );
+      } else if (res.connection.auth.state === "connected") {
+        setNotice(`${res.connection.display_name} reconnected from live Paseo status.`);
       }
       void cache.invalidateQueries({ queryKey: providersKey });
     } catch (err) {
       setNotice(cleanRpcError(err instanceof Error ? err.message : String(err)));
     } finally {
       setVerifyingProvider(null);
+    }
+  };
+
+  const runDisconnect = async (providerId: string, force: boolean) => {
+    setDisconnectingProvider(providerId);
+    setNotice("");
+    try {
+      const res = await disconnectProviderRpc({ provider_id: providerId, force });
+      if (!res.ok || !res.outcome) {
+        if (res.conflict && !force) {
+          setForceDisconnectConfirm(providerId);
+        }
+        setNotice(res.errorMessage ?? `Could not disconnect ${providerId}.`);
+      } else {
+        setForceDisconnectConfirm(null);
+        setNotice(res.outcome.effect.disclosure);
+      }
+    } catch (err) {
+      setNotice(
+        `${cleanRpcError(err instanceof Error ? err.message : String(err))} Refreshing provider status to confirm current state.`,
+      );
+    } finally {
+      setDisconnectingProvider(null);
+      void cache.invalidateQueries({ queryKey: providersKey });
     }
   };
 
@@ -540,80 +597,267 @@ export function ProvidersView({
     });
   };
 
+  const invalidateConnectAttempt = (cancelExisting: boolean) => {
+    connectAttemptSeqRef.current += 1;
+    connectAbortRef.current?.abort();
+    connectAbortRef.current = null;
+    inFlightRetryOnlyRef.current = false;
+    setConnectBusy(false);
+    setConnectSecret("");
+    const awaitingId = activeAwaitingSessionIdRef.current;
+    activeAwaitingSessionIdRef.current = null;
+    if (cancelExisting && awaitingId) {
+      void cancelOnboardingRpcRef.current({ session_id: awaitingId }).catch(() => {});
+    }
+    setActiveOnboarding(null);
+  };
+
   const openConnectFor = (slug: string, uses: ConnectionUse[]) => {
+    if (connectBusy) return;
+    invalidateConnectAttempt(true);
     setConnectProviderSlug(slug);
     setConnectUses(uses);
-    setConnectSecret("");
-    setActiveOnboarding(null);
     setConnectOpen(true);
+  };
+
+  const applyActiveSession = (next: PersistedOnboardingSession | null) => {
+    activeAwaitingSessionIdRef.current =
+      next?.state === "awaiting_user" && next.session_id !== fencedSessionIdRef.current
+        ? next.session_id
+        : null;
+    setActiveOnboarding(next);
   };
 
   const submitInlineSecretOnboarding = async (
     plan: ReturnType<typeof providerOnboardingPlan>,
     retryOnly: boolean,
   ) => {
+    connectAbortRef.current?.abort();
+    const controller = new AbortController();
+    connectAbortRef.current = controller;
+    const attemptSeq = ++connectAttemptSeqRef.current;
+    const isCancelled = () => connectAttemptSeqRef.current !== attemptSeq || controller.signal.aborted;
+    inFlightRetryOnlyRef.current = retryOnly;
     setConnectBusy(true);
     setNotice("");
+    const submittedSecret = connectSecret;
+    setConnectSecret("");
+    let latestRevalidated: typeof providersQuery.data | undefined;
+    let revalidationFailed = false;
     try {
-      let session = activeOnboarding;
-      if (!retryOnly) {
-        const started = await startOnboardingRpc({
-          provider_id: plan.targetProviderId,
-          uses: connectUses,
-          mechanism: plan.mechanism,
-        });
-        if (!started.ok || !started.session) {
-          setNotice(started.errorMessage ?? "Could not start provider connection.");
-          return;
-        }
-        session = started.session;
-        setActiveOnboarding(session);
-      }
-      if (!session) return;
-      const submitted = await submitOnboardingRpc({
-        session_id: session.session_id,
-        ...(retryOnly ? { retry_verification: true } : { api_key: connectSecret }),
-        verify_coding: !retryOnly && plan.allowVerifyAfterSave && connectVerifyCoding,
+      const result = await executeInlineSecretOnboarding({
+        plan,
+        retryOnly,
+        secret: submittedSecret,
+        uses: connectUses,
+        verifyCoding: connectVerifyCoding,
+        activeSession: activeOnboarding,
+        revalidateProviders: async () => {
+          try {
+            const latest = await askProviders({ refresh: false });
+            latestRevalidated = latest;
+            revalidationFailed = false;
+            return latest;
+          } catch (err) {
+            revalidationFailed = true;
+            throw err;
+          }
+        },
+        startOnboarding: (input) => startOnboardingRpc(input),
+        getOnboarding: (sessionId) => getOnboardingRpc({ session_id: sessionId }),
+        submitOnboarding: (input) => submitOnboardingRpc(input),
+        cancelOnboarding: (sessionId) => cancelOnboardingRpcRef.current({ session_id: sessionId }),
+        isCancelled,
+        signal: controller.signal,
+        onSessionChange: (nextSession) => {
+          if (!isCancelled()) {
+            applyActiveSession(nextSession);
+          }
+        },
+        onSubmitStart: (submittingSession) => {
+          fencedSessionIdRef.current = submittingSession.session_id;
+          activeAwaitingSessionIdRef.current = null;
+        },
       });
-      // Always clear raw secret input from component state immediately after submission.
-      setConnectSecret("");
-      if (!submitted.ok || !submitted.session) {
-        setNotice(submitted.errorMessage ?? "Could not save provider credential.");
+      if (isCancelled() || result.cancelled) {
+        if (result.invalidateProviders) {
+          void cache.invalidateQueries({ queryKey: providersKey });
+        }
         return;
       }
-      setActiveOnboarding(submitted.session);
-      if (submitted.session.state === "ready") {
-        setNotice(`${plan.title} connected.`);
-      } else if (submitted.session.state === "credential_saved_failed_verify") {
-        setNotice(submitted.session.failure.message);
+      if (
+        latestRevalidated !== undefined &&
+        (!latestRevalidated.reachable ||
+          latestRevalidated.read_only !== false ||
+          latestRevalidated.health?.controller_live !== true ||
+          latestRevalidated.host_mode === "ghost_kitchen_remote" ||
+          latestRevalidated.credential_writer_available !== true)
+      ) {
+        cache.setQueryData(providersKey, latestRevalidated);
+      } else if (revalidationFailed) {
+        cache.setQueryData(
+          providersKey,
+          (prev: typeof providersQuery.data) =>
+            prev ? { ...prev, credential_writer_available: false } : prev,
+        );
       }
-      void cache.invalidateQueries({ queryKey: providersKey });
-    } catch (err) {
-      setConnectSecret("");
-      setNotice(cleanRpcError(err instanceof Error ? err.message : String(err)));
+      // Restore cancellable state ONLY when reconciliation confirmed the session
+      // is still `awaiting_user` on the server.
+      if (
+        result.session?.state === "awaiting_user" &&
+        fencedSessionIdRef.current === result.session.session_id
+      ) {
+        fencedSessionIdRef.current = null;
+      }
+      // Apply unconditionally (never compare against the stale `activeOnboarding`
+      // captured at invocation start, which may be `null` before `onSessionChange`
+      // wrote an intermediate `awaiting_user` session).
+      applyActiveSession(result.session);
+      if (result.notice) {
+        setNotice(result.notice);
+      }
+      if (result.invalidateProviders) {
+        void cache.invalidateQueries({ queryKey: providersKey });
+      }
+    } catch {
+      if (!isCancelled()) {
+        setNotice(
+          retryOnly
+            ? "Could not reach order-up-server to retry provider verification."
+            : "Could not reach order-up-server to save provider credential.",
+        );
+      }
     } finally {
-      setConnectBusy(false);
+      if (!isCancelled()) {
+        if (connectAbortRef.current === controller) {
+          connectAbortRef.current = null;
+        }
+        setConnectSecret("");
+        inFlightRetryOnlyRef.current = false;
+        setConnectBusy(false);
+      }
     }
   };
 
   const cancelActiveOnboarding = async () => {
-    if (!activeOnboarding) {
-      setConnectOpen(false);
+    const current = activeOnboarding;
+    const awaitingId = activeAwaitingSessionIdRef.current;
+    connectAttemptSeqRef.current += 1;
+    connectAbortRef.current?.abort();
+    connectAbortRef.current = null;
+    inFlightRetryOnlyRef.current = false;
+    setConnectBusy(false);
+    setConnectSecret("");
+    activeAwaitingSessionIdRef.current = null;
+    setActiveOnboarding(null);
+    setConnectOpen(false);
+    const sessionIdToCancel =
+      current?.state === "starting" ||
+      (current?.state === "awaiting_user" &&
+        current.session_id !== fencedSessionIdRef.current)
+        ? current.session_id
+        : awaitingId;
+    if (!sessionIdToCancel) {
       return;
     }
     try {
-      await cancelOnboardingRpc({ session_id: activeOnboarding.session_id });
+      await cancelOnboardingRpcRef.current({ session_id: sessionIdToCancel });
     } catch {
       // Session may already be terminal.
     }
-    setActiveOnboarding(null);
-    setConnectSecret("");
-    setConnectOpen(false);
   };
 
   const data = providersQuery.data;
   const prefs: AgentPreferences | null = data?.agents ?? null;
   const perfRows = perfQuery.data?.models ?? [];
+
+  const currentOnboardingPlan = useMemo(
+    () =>
+      providerOnboardingPlan({
+        providerSlug: connectProviderSlug,
+        hostMode: data?.host_mode ?? "local_builder",
+        uses: connectUses,
+      }),
+    [connectProviderSlug, data?.host_mode, connectUses],
+  );
+
+  const capabilityPermitsInlineEntry = canAcceptInlineSecretInput({
+    connectOpen,
+    data,
+    hasPrefs: Boolean(prefs),
+    queryError: providersQuery.isError,
+    planMode: currentOnboardingPlan.mode,
+    activeOnboardingState: null,
+  });
+
+  const inlineSecretInputPermitted = canAcceptInlineSecretInput({
+    connectOpen,
+    data,
+    hasPrefs: Boolean(prefs),
+    queryError: providersQuery.isError,
+    planMode: currentOnboardingPlan.mode,
+    activeOnboardingState: activeOnboarding?.state ?? null,
+  });
+
+  useEffect(() => {
+    if (!inlineSecretInputPermitted && connectSecret !== "") {
+      setConnectSecret("");
+    }
+  }, [inlineSecretInputPermitted, connectSecret]);
+
+  useEffect(() => {
+    if (capabilityPermitsInlineEntry) return;
+    // Preserve secret-free retries (`credential_saved_failed_verify`) and active
+    // `verifying` status reconciliation when writer availability drops; cancel
+    // and clear any capability-blocked `awaiting_user` session and invalidate
+    // any in-flight secret submission.
+    if (
+      inFlightRetryOnlyRef.current ||
+      activeOnboarding?.state === "credential_saved_failed_verify" ||
+      activeOnboarding?.state === "verifying"
+    ) {
+      return;
+    }
+    const awaitingId = activeAwaitingSessionIdRef.current;
+    if (awaitingId || connectBusy) {
+      connectAttemptSeqRef.current += 1;
+      connectAbortRef.current?.abort();
+      connectAbortRef.current = null;
+      activeAwaitingSessionIdRef.current = null;
+      if (connectBusy) {
+        setConnectBusy(false);
+      }
+      if (awaitingId) {
+        setActiveOnboarding(null);
+        void cancelOnboardingRpcRef.current({ session_id: awaitingId }).catch(() => {});
+      } else if (activeOnboarding?.state === "awaiting_user") {
+        // Session is fenced (submission already started / outcome unknown):
+        // clear UI state locally without issuing `/cancel`.
+        setActiveOnboarding(null);
+      }
+    }
+  }, [capabilityPermitsInlineEntry, connectBusy, activeOnboarding?.state]);
+
+  useEffect(
+    () => () => {
+      connectAttemptSeqRef.current += 1;
+      connectAbortRef.current?.abort();
+      connectAbortRef.current = null;
+      inFlightRetryOnlyRef.current = false;
+      const awaitingId = activeAwaitingSessionIdRef.current;
+      activeAwaitingSessionIdRef.current = null;
+      if (awaitingId) {
+        void cancelOnboardingRpcRef.current({ session_id: awaitingId }).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const drawerControls = connectDrawerControlState({
+    connectOpen,
+    connectBusy,
+    activeOnboardingState: activeOnboarding?.state ?? null,
+  });
 
   const activeByProvider = useMemo(() => {
     const map = new Map<string, { count: number; models: string[] }>();
@@ -655,7 +899,7 @@ export function ProvidersView({
           Provider settings unavailable
         </Text>
         <Text style={{ color: c.foregroundMuted, fontSize: 13, marginTop: 4 }}>
-          {data?.errorMessage ?? "Could not reach /api/v1/providers on order-up-server."}
+          {notice || data?.errorMessage || "Could not reach /api/v1/providers on order-up-server."}
         </Text>
         <ActionChip
           label="Retry"
@@ -670,21 +914,24 @@ export function ProvidersView({
     const readOnly = data.read_only !== false || data.health?.controller_live !== true;
     const hostMode = data.host_mode ?? "local_builder";
     const usageStale = Boolean(data.usage_stale);
+    const credentialWriterAvailable =
+      !providersQuery.isError && data.credential_writer_available === true;
     const connections = data.connections ?? [];
     const usageReports = data.usage_reports ?? [];
     const connectionById = new Map<string, ProviderConnectionSnapshot>(
       connections.map((conn) => [conn.provider_id, conn]),
     );
-    const onboardingPlan = providerOnboardingPlan({
-      providerSlug: connectProviderSlug,
-      hostMode,
-      uses: connectUses,
-    });
+    const onboardingPlan = currentOnboardingPlan;
+    const inlineSecretGuidance = inlineSecretWorkflowGuidance(
+      onboardingPlan,
+      credentialWriterAvailable,
+    );
     const disabledSet = new Set(prefs.disabled);
     const enrolledSet = new Set(prefs.enrolled ?? prefs.order);
     const catalogSet = new Set(prefs.catalog_providers ?? []);
-    const hostInteractiveProviders: BuilderProviderEntry[] = (prefs.builder_providers ?? []).filter(
-      (entry) => !entry.isolated,
+    const hostInteractiveProviders: BuilderProviderEntry[] = mergeHostInteractiveProviders(
+      prefs.builder_providers,
+      connections,
     );
     const readyHostCount = hostInteractiveProviders.filter((e) => e.available).length;
     const nowUnix = Date.now() / 1000;
@@ -734,7 +981,15 @@ export function ProvidersView({
           <ActionChip
             label={connectOpen ? "Close connect" : "+ Connect provider"}
             tone={connectOpen ? "ghost" : "primary"}
-            onPress={() => setConnectOpen((prev) => !prev)}
+            disabled={drawerControls.toggleConnectDisabled}
+            onPress={() => {
+              if (connectOpen) {
+                void cancelActiveOnboarding();
+              } else {
+                invalidateConnectAttempt(true);
+                setConnectOpen(true);
+              }
+            }}
             c={c}
           />
           <ActionChip
@@ -835,9 +1090,10 @@ export function ProvidersView({
                 key={slug}
                 label={normalizedProviderDisplayName(slug, null)}
                 selected={connectProviderSlug === slug}
+                disabled={drawerControls.selectorDisabled}
                 onPress={() => {
+                  invalidateConnectAttempt(true);
                   setConnectProviderSlug(slug);
-                  setActiveOnboarding(null);
                 }}
                 c={c}
               />
@@ -859,9 +1115,10 @@ export function ProvidersView({
                 key={useId}
                 label={label}
                 selected={connectUses.includes(useId)}
+                disabled={drawerControls.selectorDisabled}
                 onPress={() => {
+                  invalidateConnectAttempt(true);
                   toggleConnectUse(useId);
-                  setActiveOnboarding(null);
                 }}
                 c={c}
               />
@@ -885,6 +1142,35 @@ export function ProvidersView({
               {onboardingPlan.detail}
             </Text>
 
+            {(() => {
+              const targetConn = connectionById.get(onboardingPlan.targetProviderId);
+              if (
+                targetConn?.auth.state === "connected" &&
+                targetConn.replacement_behavior?.mode === "in_place_replacement_required"
+              ) {
+                return (
+                  <View
+                    style={{
+                      marginTop: 8,
+                      padding: 8,
+                      borderRadius: 6,
+                      backgroundColor: c.surface1,
+                      borderWidth: 1,
+                      borderColor: c.statusWarning,
+                    }}
+                  >
+                    <Text style={{ color: c.statusWarning, fontSize: 11.5, fontWeight: "700" }}>
+                      In-place replacement notice
+                    </Text>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5, marginTop: 2 }}>
+                      {targetConn.replacement_behavior.disclosure}
+                    </Text>
+                  </View>
+                );
+              }
+              return null;
+            })()}
+
             {onboardingPlan.desktopCommand && (
               <View
                 style={{
@@ -904,19 +1190,48 @@ export function ProvidersView({
 
             {onboardingPlan.mode === "inline_secret" && !readOnly && (
               <View style={{ marginTop: 8 }}>
-                {activeOnboarding?.state === "credential_saved_failed_verify" ? (
+                {activeOnboarding?.state === "verifying" ? (
+                  <View>
+                    <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>
+                      Verification in progress
+                    </Text>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }}>
+                      Your credential is being verified on order-up-server. Check status without re-entering credentials.
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
+                      <ActionChip
+                        label={connectBusy ? "Checking…" : "Check verification status"}
+                        tone="primary"
+                        disabled={drawerControls.checkVerifyingDisabled}
+                        onPress={() => {
+                          void submitInlineSecretOnboarding(onboardingPlan, true);
+                        }}
+                        c={c}
+                      />
+                      <ActionChip
+                        label="Close"
+                        tone="ghost"
+                        disabled={drawerControls.closeVerifyingDisabled}
+                        onPress={() => {
+                          void cancelActiveOnboarding();
+                        }}
+                        c={c}
+                      />
+                    </View>
+                  </View>
+                ) : activeOnboarding?.state === "credential_saved_failed_verify" ? (
                   <View>
                     <Text style={{ color: c.statusWarning, fontSize: 12, fontWeight: "700" }}>
                       Credential saved; verification failed ({activeOnboarding.failure.category})
                     </Text>
                     <Text style={{ color: c.foregroundMuted, fontSize: 12, marginTop: 2 }}>
-                      {activeOnboarding.failure.message}
+                      {safeVerificationFailureMessage(activeOnboarding.failure.category)}
                     </Text>
                     <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
                       <ActionChip
                         label={connectBusy ? "Retrying…" : "Retry verification"}
                         tone="primary"
-                        disabled={connectBusy}
+                        disabled={drawerControls.retryActionsDisabled}
                         onPress={() => {
                           void submitInlineSecretOnboarding(onboardingPlan, true);
                         }}
@@ -925,8 +1240,55 @@ export function ProvidersView({
                       <ActionChip
                         label="Replace credential"
                         tone="ghost"
-                        disabled={connectBusy}
-                        onPress={() => setActiveOnboarding(null)}
+                        disabled={drawerControls.retryActionsDisabled}
+                        onPress={() => {
+                          invalidateConnectAttempt(true);
+                        }}
+                        c={c}
+                      />
+                    </View>
+                  </View>
+                ) : inlineSecretGuidance.kind === "local_workflow_required" ? (
+                  <View>
+                    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                      {inlineSecretGuidance.message}
+                    </Text>
+                    <View
+                      style={{
+                        marginTop: 6,
+                        padding: 8,
+                        borderRadius: 6,
+                        backgroundColor: c.surface1,
+                        borderWidth: 1,
+                        borderColor: c.border,
+                      }}
+                    >
+                      <Text selectable style={{ color: c.accent, fontSize: 12, fontWeight: "600" }}>
+                        {inlineSecretGuidance.command}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
+                      {inlineSecretGuidance.canReconnectFromPaseo && (
+                        <ActionChip
+                          label={
+                            verifyingProvider === inlineSecretGuidance.targetProviderId
+                              ? "Reconnecting…"
+                              : "Reconnect from Paseo"
+                          }
+                          tone="primary"
+                          disabled={verifyingProvider === inlineSecretGuidance.targetProviderId}
+                          onPress={() => {
+                            void runTargetedVerify(inlineSecretGuidance.targetProviderId);
+                          }}
+                          c={c}
+                        />
+                      )}
+                      <ActionChip
+                        label="Close"
+                        tone="ghost"
+                        onPress={() => {
+                          void cancelActiveOnboarding();
+                        }}
                         c={c}
                       />
                     </View>
@@ -940,6 +1302,7 @@ export function ProvidersView({
                       secureTextEntry
                       autoCapitalize="none"
                       autoCorrect={false}
+                      editable={drawerControls.secretInputEditable}
                       value={connectSecret}
                       onChangeText={setConnectSecret}
                       style={{
@@ -958,6 +1321,7 @@ export function ProvidersView({
                         <ActionChip
                           label={connectVerifyCoding ? "✓ Verify coding (small model turn)" : "Verify coding after save"}
                           selected={connectVerifyCoding}
+                          disabled={drawerControls.verifyToggleDisabled}
                           onPress={() => setConnectVerifyCoding((prev) => !prev)}
                           c={c}
                         />
@@ -965,7 +1329,7 @@ export function ProvidersView({
                       <ActionChip
                         label={connectBusy ? "Saving…" : "Save connection"}
                         tone="primary"
-                        disabled={connectBusy || connectSecret.trim().length < 8}
+                        disabled={drawerControls.saveDisabled || connectSecret.trim().length < 8}
                         onPress={() => {
                           void submitInlineSecretOnboarding(onboardingPlan, false);
                         }}
@@ -974,7 +1338,7 @@ export function ProvidersView({
                       <ActionChip
                         label="Cancel"
                         tone="ghost"
-                        disabled={connectBusy}
+                        disabled={drawerControls.cancelInputDisabled}
                         onPress={() => {
                           void cancelActiveOnboarding();
                         }}
@@ -997,7 +1361,15 @@ export function ProvidersView({
                   }}
                   c={c}
                 />
-                <ActionChip label="Close" tone="ghost" onPress={() => setConnectOpen(false)} c={c} />
+                <ActionChip
+                  label="Close"
+                  tone="ghost"
+                  disabled={drawerControls.desktopCloseDisabled}
+                  onPress={() => {
+                    void cancelActiveOnboarding();
+                  }}
+                  c={c}
+                />
               </View>
             )}
           </View>
@@ -1314,9 +1686,33 @@ export function ProvidersView({
                       <ActionChip
                         label="Reconnect"
                         tone="primary"
+                        disabled={drawerControls.cardConnectDisabled}
                         onPress={() => openConnectFor(provider, ["autonomous_coding"])}
                         c={c}
                       />
+                    )}
+                    {conn && conn.auth.state === "connected" && (
+                      forceDisconnectConfirm === provider ? (
+                        <ActionChip
+                          label={disconnectingProvider === provider ? "Disconnecting…" : "Confirm force disconnect"}
+                          tone="primary"
+                          disabled={disconnectingProvider === provider}
+                          onPress={() => {
+                            void runDisconnect(provider, true);
+                          }}
+                          c={c}
+                        />
+                      ) : (
+                        <ActionChip
+                          label={disconnectingProvider === provider ? "Disconnecting…" : "Disconnect"}
+                          tone="ghost"
+                          disabled={disconnectingProvider === provider || mutateAgent.isPending}
+                          onPress={() => {
+                            void runDisconnect(provider, false);
+                          }}
+                          c={c}
+                        />
+                      )
                     )}
                   </>
                 );
@@ -1677,15 +2073,64 @@ export function ProvidersView({
                                 {usageInfo.lines.length > 0 ? ` · ${usageInfo.lines.join(" · ")}` : ""}
                               </Text>
                             </View>
-                            {(conn.usage.state === "needs_authorization" ||
-                              conn.usage.state === "insufficient_scope") && (
-                              <ActionChip
-                                label="Connect usage"
-                                tone="subtle"
-                                onPress={() => openConnectFor(entry.provider, ["usage_reporting"])}
-                                c={c}
-                              />
-                            )}
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
+                              {(conn.usage.state === "needs_authorization" ||
+                                conn.usage.state === "insufficient_scope") && (
+                                <ActionChip
+                                  label="Connect usage"
+                                  tone="subtle"
+                                  disabled={drawerControls.cardConnectDisabled}
+                                  onPress={() => openConnectFor(entry.provider, ["usage_reporting"])}
+                                  c={c}
+                                />
+                              )}
+                              {!readOnly && conn.auth.state !== "connected" && (
+                                <ActionChip
+                                  label={
+                                    verifyingProvider === conn.provider_id
+                                      ? "Reconnecting…"
+                                      : "Reconnect from Paseo"
+                                  }
+                                  tone="primary"
+                                  disabled={verifyingProvider === conn.provider_id}
+                                  onPress={() => {
+                                    void runTargetedVerify(conn.provider_id);
+                                  }}
+                                  c={c}
+                                />
+                              )}
+                              {!readOnly && conn.auth.state === "connected" && (
+                                forceDisconnectConfirm === conn.provider_id ? (
+                                  <ActionChip
+                                    label={
+                                      disconnectingProvider === conn.provider_id
+                                        ? "Disconnecting…"
+                                        : "Confirm force disconnect"
+                                    }
+                                    tone="primary"
+                                    disabled={disconnectingProvider === conn.provider_id}
+                                    onPress={() => {
+                                      void runDisconnect(conn.provider_id, true);
+                                    }}
+                                    c={c}
+                                  />
+                                ) : (
+                                  <ActionChip
+                                    label={
+                                      disconnectingProvider === conn.provider_id
+                                        ? "Disconnecting…"
+                                        : "Disconnect"
+                                    }
+                                    tone="ghost"
+                                    disabled={disconnectingProvider === conn.provider_id}
+                                    onPress={() => {
+                                      void runDisconnect(conn.provider_id, false);
+                                    }}
+                                    c={c}
+                                  />
+                                )
+                              )}
+                            </View>
                           </View>
                         );
                       })()}

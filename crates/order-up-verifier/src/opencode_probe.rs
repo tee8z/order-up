@@ -78,6 +78,32 @@ pub fn run_opencode_probe(provider: &str, client_bin: &str, model: &str, prompt:
     }
 }
 
+fn prepare_server_command(server_bin: &str, password: &str) -> Command {
+    let mut cmd = Command::new(server_bin);
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+        .current_dir(SANDBOX_PROBE_DIR)
+        .env("PWD", SANDBOX_PROBE_DIR)
+        .env_remove("PASEO_AGENT_CWD")
+        .env("OPENCODE_PASSWORD", password);
+    cmd
+}
+
+fn prepare_client_command(
+    client_bin: &str,
+    url: &str,
+    model: &str,
+    prompt: &str,
+    password: &str,
+) -> Command {
+    let mut cmd = Command::new(client_bin);
+    cmd.args(["--server", url, "run", "-m", model, prompt])
+        .current_dir(SANDBOX_PROBE_DIR)
+        .env("PWD", SANDBOX_PROBE_DIR)
+        .env_remove("PASEO_AGENT_CWD")
+        .env("OPENCODE_PASSWORD", password);
+    cmd
+}
+
 fn run_probe_with_server_bin(
     server_bin: &str,
     client_bin: &str,
@@ -94,13 +120,8 @@ fn run_probe_with_server_bin(
     let slave_out = slave_fd.try_clone().context("dup PTY slave stdout")?;
     let slave_err = slave_fd;
 
-    let mut srv_cmd = Command::new(server_bin);
+    let mut srv_cmd = prepare_server_command(server_bin, &pw);
     srv_cmd
-        .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-        .current_dir(SANDBOX_PROBE_DIR)
-        .env("PWD", SANDBOX_PROBE_DIR)
-        .env_remove("PASEO_AGENT_CWD")
-        .env("OPENCODE_PASSWORD", &pw)
         .stdin(Stdio::from(slave_in))
         .stdout(Stdio::from(slave_out))
         .stderr(Stdio::from(slave_err));
@@ -169,12 +190,7 @@ fn run_probe_with_server_bin(
             });
         };
 
-        let mut client = Command::new(client_bin)
-            .args(["--server", &url, "run", "-m", model, prompt])
-            .current_dir(SANDBOX_PROBE_DIR)
-            .env("PWD", SANDBOX_PROBE_DIR)
-            .env_remove("PASEO_AGENT_CWD")
-            .env("OPENCODE_PASSWORD", &pw)
+        let mut client = prepare_client_command(client_bin, &url, model, prompt, &pw)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -239,6 +255,64 @@ mod tests {
         let mut perms = fs::metadata(path).expect("stat fixture").permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).expect("chmod fixture");
+    }
+
+    fn redact_password_lines(text: &str) -> String {
+        text.lines()
+            .map(|line| {
+                if line.starts_with("pw=") {
+                    "pw=[REDACTED]"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn prepared_commands_pin_pwd_and_remove_paseo_agent_cwd_before_shell_startup() {
+        let srv = prepare_server_command("/bin/opencode", "fixture-password");
+        assert_eq!(
+            srv.get_current_dir(),
+            Some(std::path::Path::new(SANDBOX_PROBE_DIR))
+        );
+        let srv_envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = srv.get_envs().collect();
+        assert!(
+            srv_envs.contains(&(
+                std::ffi::OsStr::new("PWD"),
+                Some(std::ffi::OsStr::new(SANDBOX_PROBE_DIR)),
+            )),
+            "server command must explicitly set PWD=/tmp before shell normalization"
+        );
+        assert!(
+            srv_envs.contains(&(std::ffi::OsStr::new("PASEO_AGENT_CWD"), None)),
+            "server command must explicitly remove inherited PASEO_AGENT_CWD"
+        );
+
+        let cli = prepare_client_command(
+            "/bin/opencode",
+            "http://127.0.0.1:41234",
+            "maple/kimi-k2-5",
+            "Reply with OK",
+            "fixture-password",
+        );
+        assert_eq!(
+            cli.get_current_dir(),
+            Some(std::path::Path::new(SANDBOX_PROBE_DIR))
+        );
+        let cli_envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cli.get_envs().collect();
+        assert!(
+            cli_envs.contains(&(
+                std::ffi::OsStr::new("PWD"),
+                Some(std::ffi::OsStr::new(SANDBOX_PROBE_DIR)),
+            )),
+            "client command must explicitly set PWD=/tmp before shell normalization"
+        );
+        assert!(
+            cli_envs.contains(&(std::ffi::OsStr::new("PASEO_AGENT_CWD"), None)),
+            "client command must explicitly remove inherited PASEO_AGENT_CWD"
+        );
     }
 
     #[test]
@@ -316,28 +390,31 @@ printf 'OK\n'
         let srv_text = fs::read_to_string(&server_record).expect("read server record");
         let cli_text = fs::read_to_string(&client_record).expect("read client record");
 
+        let srv_safe = redact_password_lines(&srv_text);
+        let cli_safe = redact_password_lines(&cli_text);
+
         assert!(
             srv_text.contains(&format!("real_pwd={expected_tmp}\n")),
-            "{srv_text}"
+            "{srv_safe}"
         );
-        assert!(srv_text.contains("env_pwd=/tmp\n"), "{srv_text}");
-        assert!(srv_text.contains("paseo_cwd=<unset>\n"), "{srv_text}");
+        assert!(srv_text.contains("env_pwd=/tmp\n"), "{srv_safe}");
+        assert!(srv_text.contains("paseo_cwd=<unset>\n"), "{srv_safe}");
         assert!(
             srv_text.contains("args=serve --hostname 127.0.0.1 --port 0\n"),
-            "{srv_text}"
+            "{srv_safe}"
         );
 
         assert!(
             cli_text.contains(&format!("real_pwd={expected_tmp}\n")),
-            "{cli_text}"
+            "{cli_safe}"
         );
-        assert!(cli_text.contains("env_pwd=/tmp\n"), "{cli_text}");
-        assert!(cli_text.contains("paseo_cwd=<unset>\n"), "{cli_text}");
+        assert!(cli_text.contains("env_pwd=/tmp\n"), "{cli_safe}");
+        assert!(cli_text.contains("paseo_cwd=<unset>\n"), "{cli_safe}");
         assert!(
             cli_text.contains(
                 "args=--server http://127.0.0.1:41234 run -m maple/kimi-k2-5 Reply with OK\n"
             ),
-            "{cli_text}"
+            "{cli_safe}"
         );
 
         let srv_pw = srv_text
@@ -349,7 +426,10 @@ printf 'OK\n'
             .find_map(|l| l.strip_prefix("pw="))
             .expect("client password");
         assert!(!srv_pw.is_empty());
-        assert_eq!(srv_pw, cli_pw);
+        assert!(
+            srv_pw == cli_pw,
+            "server and client must share the generated per-probe password"
+        );
     }
 
     #[test]

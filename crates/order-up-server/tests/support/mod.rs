@@ -6,7 +6,7 @@
 //! absent inside pure Nix build sandboxes.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
@@ -20,13 +20,24 @@ use order_up_controller::{ControllerConfig, ControllerDeps};
 use order_up_core::config::RuntimeMode;
 use order_up_db::OrderUpWriteDb;
 
-/// Hermetic test double that never spawns host subprocesses (`paseo`, `gh`,
-/// `git`, or `order-up-verifier`) and never depends on host NixOS paths.
-struct OfflineCommandRunner;
+/// Hermetic test double that records every attempted subprocess before refusing
+/// execution, so integration tests can assert zero coding probes or commands.
+#[derive(Default)]
+pub struct RecordingOfflineCommandRunner {
+    calls: Mutex<Vec<CommandSpec>>,
+}
+
+impl RecordingOfflineCommandRunner {
+    #[allow(dead_code)]
+    pub fn calls(&self) -> Vec<CommandSpec> {
+        self.calls.lock().unwrap().clone()
+    }
+}
 
 #[async_trait]
-impl CommandRunner for OfflineCommandRunner {
+impl CommandRunner for RecordingOfflineCommandRunner {
     async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+        self.calls.lock().unwrap().push(spec.clone());
         Err(AdapterError::Unavailable {
             status: None,
             retry_after: None,
@@ -43,15 +54,16 @@ impl CommandRunner for OfflineCommandRunner {
     }
 }
 
-/// Builds a hermetic [`ControllerDeps`] suitable for both `local` and `remote`
-/// integration tests inside pure Nix sandboxes without touching host state.
-pub fn build_hermetic_controller_deps(
+/// Builds a hermetic [`ControllerDeps`] with a caller-provided [`CommandRunner`]
+/// suitable for both `local` and `remote` integration tests inside pure Nix
+/// sandboxes without touching host state.
+pub fn build_hermetic_controller_deps_with_runner(
     cfg: ControllerConfig,
     db: Arc<OrderUpWriteDb>,
     root: &Path,
+    runner: Arc<dyn CommandRunner>,
 ) -> ControllerDeps {
     let is_local = cfg.runtime == RuntimeMode::Local;
-    let runner: Arc<dyn CommandRunner> = Arc::new(OfflineCommandRunner);
     let paseo_cfg = if is_local {
         PaseoConfig::new(root.join("paseo"))
     } else {
@@ -77,4 +89,20 @@ pub fn build_hermetic_controller_deps(
         sandbox_control: None,
         remote_execution: None,
     }
+}
+
+/// Builds a hermetic [`ControllerDeps`] suitable for both `local` and `remote`
+/// integration tests inside pure Nix sandboxes without touching host state.
+#[allow(dead_code)]
+pub fn build_hermetic_controller_deps(
+    cfg: ControllerConfig,
+    db: Arc<OrderUpWriteDb>,
+    root: &Path,
+) -> ControllerDeps {
+    build_hermetic_controller_deps_with_runner(
+        cfg,
+        db,
+        root,
+        Arc::new(RecordingOfflineCommandRunner::default()),
+    )
 }

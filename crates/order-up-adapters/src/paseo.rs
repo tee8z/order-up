@@ -1321,18 +1321,26 @@ impl ProviderInfo {
     /// Whether the provider is enabled in Paseo.
     ///
     /// Live `paseo provider ls --json` emits `"enabled": "Enabled"` or `"Disabled"`,
-    /// while older fixtures may emit a JSON boolean or omit the field.
+    /// while older fixtures may emit a JSON boolean or omit the field. Any
+    /// unrecognized string or non-boolean value fails closed as disabled.
     pub fn is_enabled(&self) -> bool {
         match self.extra.get("enabled") {
+            None | Some(Value::Null) => true,
             Some(Value::Bool(flag)) => *flag,
-            Some(Value::String(s)) => !s.trim().eq_ignore_ascii_case("disabled"),
-            _ => true,
+            Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("enabled"),
+            Some(_) => false,
         }
     }
 
     /// Whether Paseo reports this provider as both enabled and available to run sessions.
     pub fn is_available(&self) -> bool {
         if !self.is_enabled() {
+            return false;
+        }
+        if matches!(
+            self.extra.get("status"),
+            Some(value) if !value.is_null() && !value.is_string()
+        ) {
             return false;
         }
         match self.status() {
@@ -1401,6 +1409,81 @@ impl ProviderInfo {
         }
         None
     }
+}
+
+/// Strictly validates and decodes `paseo provider ls --json` output after
+/// duplicate-key rejection.
+///
+/// Rejects non-array payloads, contradictory `available` vs `status` fields in
+/// either direction (`available=false` with `status="available"`, or
+/// `available=true` with a non-`"available"` status such as `"unavailable"` or
+/// `"error"`), non-string or blank `status` fields, non-boolean `available`
+/// fields, and malformed `enabled` values so contradictory records can never
+/// authorize provider reconnection.
+pub fn parse_paseo_providers_json(raw: Value) -> AdapterResult<Vec<ProviderInfo>> {
+    let Value::Array(items) = raw else {
+        return Err(AdapterError::malformed(
+            "invalid paseo providers output: expected JSON array",
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Value::Object(ref obj) = item {
+            let status_str = match obj.get("status") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err(AdapterError::malformed(
+                            "invalid paseo providers output: blank status field",
+                        ));
+                    }
+                    Some(trimmed)
+                }
+                Some(_) => {
+                    return Err(AdapterError::malformed(
+                        "invalid paseo providers output: non-string status field",
+                    ));
+                }
+            };
+            if let Some(enabled_val) = obj.get("enabled") {
+                let valid_enabled = match enabled_val {
+                    Value::Null | Value::Bool(_) => true,
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        trimmed.eq_ignore_ascii_case("enabled")
+                            || trimmed.eq_ignore_ascii_case("disabled")
+                    }
+                    _ => false,
+                };
+                if !valid_enabled {
+                    return Err(AdapterError::malformed(
+                        "invalid paseo providers output: malformed enabled field",
+                    ));
+                }
+            }
+            if let Some(avail_val) = obj.get("available") {
+                let Some(avail_flag) = avail_val.as_bool() else {
+                    return Err(AdapterError::malformed(
+                        "invalid paseo providers output: non-boolean available field",
+                    ));
+                };
+                if let Some(status) = status_str {
+                    let status_available = status.eq_ignore_ascii_case("available");
+                    if avail_flag != status_available {
+                        return Err(AdapterError::malformed(
+                            "contradictory paseo provider availability: available disagrees with status",
+                        ));
+                    }
+                }
+            }
+        }
+        let info: ProviderInfo = serde_json::from_value(item).map_err(|err| {
+            AdapterError::malformed(format!("invalid paseo providers output: {err}"))
+        })?;
+        out.push(info);
+    }
+    Ok(out)
 }
 
 /// Model offered by a Paseo provider (`paseo provider models`).
@@ -3528,16 +3611,14 @@ impl Paseo for PaseoCliClient {
 
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
         let raw = self
-            .invoke(vec!["provider".into(), "ls".into()], self.config.timeout)
+            .invoke_strict(vec!["provider".into(), "ls".into()], self.config.timeout)
             .await?;
-        serde_json::from_value(raw).map_err(|err| {
-            AdapterError::malformed(format!("invalid paseo providers output: {err}"))
-        })
+        parse_paseo_providers_json(raw)
     }
 
     async fn usage_reports(&self) -> AdapterResult<Vec<crate::paseo_usage::PaseoUsageObservation>> {
         let raw = self
-            .invoke(vec!["usage".into(), "ls".into()], self.config.timeout)
+            .invoke_strict(vec!["usage".into(), "ls".into()], self.config.timeout)
             .await?;
         Ok(crate::paseo_usage::parse_paseo_usage_json(raw))
     }
@@ -6570,5 +6651,173 @@ mod remote_paseo_tests {
             json!({"type": "assistant_message", "text": "{not valid json"}),
         ];
         assert!(recover_tie_breaker_verdict(&malformed_json_items, prompt, &dispute_ids).is_err());
+    }
+
+    #[tokio::test]
+    async fn usage_reports_rejects_duplicate_json_keys_strictly() {
+        struct StaticStdoutRunner(&'static str);
+
+        #[async_trait]
+        impl crate::command::CommandRunner for StaticStdoutRunner {
+            async fn run(
+                &self,
+                _spec: crate::command::CommandSpec,
+            ) -> AdapterResult<crate::command::CommandOutput> {
+                Ok(crate::command::CommandOutput {
+                    status_code: Some(0),
+                    stdout: self.0.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: crate::command::CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<crate::command::CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        for (label, raw_stdout) in [
+            (
+                "duplicate observedAt collapsing old timestamp to null",
+                r#"[{"id":"openrouter-key:dup-obs","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available","observedAt":"2026-12-30T11:55:00Z","observedAt":null}}]"#,
+            ),
+            (
+                "duplicate fetchedAt",
+                r#"[{"id":"openrouter-key:dup-fetch","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T11:55:00Z","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available"}}]"#,
+            ),
+            (
+                "duplicate successfulAt",
+                r#"[{"id":"openrouter-key:dup-succ","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","successfulAt":"2026-12-30T11:55:00Z","successfulAt":"2026-12-30T12:00:05Z","report":{"status":"available"}}]"#,
+            ),
+        ] {
+            let runner = Arc::new(StaticStdoutRunner(raw_stdout));
+            let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/paseo"));
+            let err = client
+                .usage_reports()
+                .await
+                .expect_err(&format!("expected strict JSON error for {label}"));
+            assert!(
+                matches!(err, AdapterError::Malformed { .. }),
+                "expected Malformed for {label}, got {err:?}"
+            );
+        }
+
+        // Positive control: unique keys decode cleanly through `invoke_strict`.
+        let valid_stdout = r#"[{"id":"openrouter-key:clean","sourceId":"openrouter-key","sourceLabel":"OpenRouter","fetchedAt":"2026-12-30T12:00:05Z","report":{"status":"available","observedAt":"2026-12-30T12:00:05Z"}}]"#;
+        let runner = Arc::new(StaticStdoutRunner(valid_stdout));
+        let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/paseo"));
+        let reports = client
+            .usage_reports()
+            .await
+            .expect("valid usage JSON should parse");
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].reading_timestamp_invalid);
+    }
+
+    #[tokio::test]
+    async fn providers_rejects_duplicate_json_keys_and_conflicting_availability() {
+        struct StaticStdoutRunner(&'static str);
+
+        #[async_trait]
+        impl crate::command::CommandRunner for StaticStdoutRunner {
+            async fn run(
+                &self,
+                _spec: crate::command::CommandSpec,
+            ) -> AdapterResult<crate::command::CommandOutput> {
+                Ok(crate::command::CommandOutput {
+                    status_code: Some(0),
+                    stdout: self.0.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: crate::command::CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<crate::command::CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        for (label, raw_stdout) in [
+            (
+                "duplicate available key collapsing false to true",
+                r#"[{"provider":"gemini","available":false,"available":true}]"#,
+            ),
+            (
+                "duplicate status key collapsing unavailable to available",
+                r#"[{"provider":"gemini","status":"unavailable","status":"available","enabled":"Enabled"}]"#,
+            ),
+            (
+                "duplicate enabled key collapsing Disabled to Enabled",
+                r#"[{"provider":"gemini","status":"available","enabled":"Disabled","enabled":"Enabled"}]"#,
+            ),
+            (
+                "contradictory available=false with status=available",
+                r#"[{"provider":"gemini","available":false,"status":"available","enabled":"Enabled"}]"#,
+            ),
+            (
+                "contradictory available=true with status=unavailable",
+                r#"[{"provider":"gemini","available":true,"status":"unavailable","enabled":"Enabled"}]"#,
+            ),
+            (
+                "contradictory available=true with status=error",
+                r#"[{"provider":"gemini","available":true,"status":"error","enabled":"Enabled"}]"#,
+            ),
+            (
+                "non-string status field",
+                r#"[{"provider":"gemini","available":true,"status":false}]"#,
+            ),
+            (
+                "blank status field",
+                r#"[{"provider":"gemini","available":true,"status":"   "}]"#,
+            ),
+            (
+                "string available field",
+                r#"[{"provider":"gemini","available":"true","status":"available"}]"#,
+            ),
+            (
+                "numeric available field",
+                r#"[{"provider":"gemini","available":1,"status":"available"}]"#,
+            ),
+            (
+                "null available field",
+                r#"[{"provider":"gemini","available":null,"status":"available"}]"#,
+            ),
+            (
+                "malformed enabled string",
+                r#"[{"provider":"gemini","status":"available","enabled":"false"}]"#,
+            ),
+        ] {
+            let runner = Arc::new(StaticStdoutRunner(raw_stdout));
+            let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/paseo"));
+            let err = client
+                .providers()
+                .await
+                .expect_err(&format!("expected strict provider JSON error for {label}"));
+            assert!(
+                matches!(err, AdapterError::Malformed { .. }),
+                "expected Malformed for {label}, got {err:?}"
+            );
+        }
+
+        // Positive control: unique non-contradictory provider records decode cleanly.
+        let valid_stdout = r#"[{"provider":"gemini","label":"Gemini","status":"available","enabled":"Enabled"},{"provider":"openrouter","available":true},{"provider":"codex","available":true,"status":"available","enabled":"Enabled"},{"provider":"claude","available":false,"status":"unavailable","enabled":"Enabled"},{"provider":"omp","status":"available","enabled":"Disabled"}]"#;
+        let runner = Arc::new(StaticStdoutRunner(valid_stdout));
+        let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/paseo"));
+        let list = client
+            .providers()
+            .await
+            .expect("valid providers JSON should parse");
+        assert_eq!(list.len(), 5);
+        assert!(list[0].is_available());
+        assert!(list[1].is_available());
+        assert!(list[2].is_available());
+        assert!(!list[3].is_available());
+        assert!(!list[4].is_available());
     }
 }

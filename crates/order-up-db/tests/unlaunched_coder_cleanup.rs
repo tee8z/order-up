@@ -186,9 +186,11 @@ async fn seed_closed_legacy_unlaunched_run(
             ),
             reviewer_provider: None,
         },
+        None,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .expect("coding assignment commits");
 
     // Controller checkpoint restoration occurs before `cook_session` (valid positive attempts).
     if attempt > 0 {

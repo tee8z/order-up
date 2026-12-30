@@ -18,6 +18,23 @@ pub struct PaseoUsageObservation {
     pub source_id: String,
     pub source_label: String,
     pub provider_hint: Option<String>,
+    /// Outer refresh timestamp (`fetchedAt`) reported by Paseo for this entry,
+    /// preserved separately from any cached `lastSuccessful` report timestamp so
+    /// post-change error observations (`NeedsAuthorization`, `InsufficientScope`,
+    /// uncached `RateLimited`) can be distinguished from pre-change observations
+    /// without weakening cached balance isolation.
+    pub fetched_at: Option<String>,
+    /// Reading-age timestamp `lastSuccessful.fetchedAt` when this observation
+    /// carries a cached `lastSuccessful` report, preserved separately from both
+    /// the outer `fetchedAt` and outer `successfulAt` so conflicting pre-change
+    /// timestamps are never collapsed or masked.
+    pub cached_fetched_at: Option<String>,
+    /// Set to `true` when any present non-null timestamp field (`observedAt`,
+    /// `successfulAt`, `fetchedAt`, or `lastSuccessful` timestamps) failed
+    /// strict raw RFC 3339 validation (non-string, blank, whitespace-padded,
+    /// overlong, or unparseable). Downstream freshness and reconnect checks
+    /// must fail closed rather than falling back to an outer timestamp.
+    pub reading_timestamp_invalid: bool,
     pub state: UsageState,
 }
 
@@ -53,6 +70,44 @@ fn opt_str(obj: &serde_json::Map<String, Value>, key: &str, max_chars: usize) ->
     obj.get(key)
         .and_then(Value::as_str)
         .and_then(|s| clean_text(s, max_chars))
+}
+
+/// Validates a raw JSON timestamp field BEFORE any text trimming or collapsing.
+///
+/// - Absent or `null` returns `(None, false)` (legitimately omitted).
+/// - A raw ASCII string with no whitespace/control chars, length `<= 64`, raw
+///   `T`/`t` at byte 10, and valid RFC 3339 syntax returns `(Some(raw), false)`.
+/// - Any other present value (non-string number/object/array/bool, blank,
+///   whitespace-padded, overlong, non-`T`/`t` separator such as `X`, or invalid
+///   RFC 3339) returns `(None, true)` so callers fail closed instead of silently
+///   falling back to an outer timestamp.
+fn parse_strict_timestamp_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> (Option<String>, bool) {
+    match obj.get(key) {
+        None | Some(Value::Null) => (None, false),
+        Some(Value::String(raw)) => {
+            if raw.is_empty()
+                || raw.len() > 64
+                || !raw.is_ascii()
+                || raw
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                || !matches!(raw.as_bytes().get(10), Some(b'T' | b't'))
+            {
+                return (None, true);
+            }
+            if time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                .is_ok()
+            {
+                (Some(raw.clone()), false)
+            } else {
+                (None, true)
+            }
+        }
+        Some(_) => (None, true),
+    }
 }
 
 fn opt_finite_f64(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
@@ -233,28 +288,32 @@ fn parse_available_report(
     successful_at: Option<String>,
     r: &serde_json::Map<String, Value>,
     is_stale: bool,
-) -> AccountUsageReport {
+) -> (AccountUsageReport, bool) {
     let windows = parse_windows(r.get("windows"));
     let balances = parse_balances(r.get("balances"));
     let details = parse_details(r.get("details"));
     let (billing_scope, billing_evidence) = classify_billing(source_id, report_id, &balances);
-    AccountUsageReport {
-        report_id: report_id.to_owned(),
-        source_id: source_id.to_owned(),
-        source_label: source_label.to_owned(),
-        provider: provider_hint.clone(),
-        account_label,
-        plan_label: opt_str(r, "planLabel", 128),
-        billing_scope,
-        billing_evidence,
-        observed_at: opt_str(r, "observedAt", 64),
-        fetched_at,
-        successful_at,
-        windows,
-        balances,
-        details,
-        is_stale,
-    }
+    let (observed_at, observed_at_invalid) = parse_strict_timestamp_field(r, "observedAt");
+    (
+        AccountUsageReport {
+            report_id: report_id.to_owned(),
+            source_id: source_id.to_owned(),
+            source_label: source_label.to_owned(),
+            provider: provider_hint.clone(),
+            account_label,
+            plan_label: opt_str(r, "planLabel", 128),
+            billing_scope,
+            billing_evidence,
+            observed_at,
+            fetched_at,
+            successful_at,
+            windows,
+            balances,
+            details,
+            is_stale,
+        },
+        observed_at_invalid,
+    )
 }
 
 fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
@@ -265,30 +324,47 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
     let provider_hint =
         opt_str(obj, "provider", 64).or_else(|| infer_provider_from_source_id(&source_id));
     let account_label = extract_account_label(obj);
-    let fetched_at = opt_str(obj, "fetchedAt", 64);
-    let successful_at = opt_str(obj, "successfulAt", 64);
+    let (fetched_at, fetched_at_invalid) = parse_strict_timestamp_field(obj, "fetchedAt");
+    let (successful_at, successful_at_invalid) = parse_strict_timestamp_field(obj, "successfulAt");
 
+    let mut last_successful_ts_invalid = false;
+    let mut last_successful_fetched_at: Option<String> = None;
     let last_successful = obj
         .get("lastSuccessful")
         .and_then(Value::as_object)
         .and_then(|ls| {
-            let ls_fetched = opt_str(ls, "fetchedAt", 64);
+            let (ls_fetched, ls_fetched_invalid) = parse_strict_timestamp_field(ls, "fetchedAt");
             let ls_report = ls.get("report").and_then(Value::as_object)?;
-            Some(Box::new(parse_available_report(
+            // Preserve BOTH reading-age timestamps independently: keep
+            // `lastSuccessful.fetchedAt` in `fetched_at` / `cached_fetched_at`
+            // and keep outer `successfulAt` in `successful_at` without letting
+            // either overwrite the other (or fall back to outer failed `fetchedAt`).
+            last_successful_fetched_at = ls_fetched.clone();
+            let (parsed_ls, ls_observed_invalid) = parse_available_report(
                 &report_id,
                 &source_id,
                 &source_label,
                 &provider_hint,
                 account_label.clone(),
-                ls_fetched.clone().or_else(|| fetched_at.clone()),
-                successful_at.clone().or(ls_fetched),
+                ls_fetched,
+                successful_at.clone(),
                 ls_report,
                 true,
-            )))
+            );
+            last_successful_ts_invalid =
+                ls_fetched_invalid || ls_observed_invalid || successful_at_invalid;
+            Some(Box::new(parsed_ls))
         });
 
-    let deferred = obj.get("refreshDeferred").and_then(Value::as_object);
-    let deferred_retry_at = deferred.and_then(|d| opt_str(d, "retryAt", 64));
+    let (refresh_deferred, deferred_retry_at, deferred_invalid) = match obj.get("refreshDeferred") {
+        None | Some(Value::Null) => (false, None, false),
+        Some(Value::Object(d)) => {
+            let (retry_at, retry_invalid) = parse_strict_timestamp_field(d, "retryAt");
+            let incomplete = retry_at.is_none();
+            (true, retry_at, retry_invalid || incomplete)
+        }
+        Some(_) => (true, None, true),
+    };
 
     let report_obj = obj.get("report").and_then(Value::as_object);
     let status = report_obj
@@ -297,23 +373,26 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
         .map(str::trim)
         .unwrap_or("unavailable");
 
+    let mut reading_timestamp_invalid = fetched_at_invalid || deferred_invalid;
+    let mut cached_fetched_at = None;
     let state = match status {
         "available" => {
             let r = report_obj?;
-            let report = parse_available_report(
+            let (report, observed_invalid) = parse_available_report(
                 &report_id,
                 &source_id,
                 &source_label,
                 &provider_hint,
                 account_label,
-                fetched_at,
+                fetched_at.clone(),
                 successful_at,
                 r,
-                deferred_retry_at.is_some(),
+                refresh_deferred,
             );
-            if let Some(retry_at) = deferred_retry_at {
+            reading_timestamp_invalid |= observed_invalid || successful_at_invalid;
+            if refresh_deferred {
                 UsageState::RateLimited {
-                    retry_at: Some(retry_at),
+                    retry_at: deferred_retry_at,
                     cached: Some(Box::new(report)),
                 }
             } else {
@@ -389,7 +468,15 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
                 .or(deferred_retry_at);
             let error_msg = report_obj.and_then(|r| opt_str(r, "error", 200));
             let lower = error_msg.as_deref().unwrap_or("").to_ascii_lowercase();
-            if retry_at.is_some() || lower.contains("429") || lower.contains("rate limit") {
+            if retry_at.is_some()
+                || refresh_deferred
+                || lower.contains("429")
+                || lower.contains("rate limit")
+            {
+                if last_successful.is_some() {
+                    reading_timestamp_invalid |= last_successful_ts_invalid;
+                    cached_fetched_at = last_successful_fetched_at;
+                }
                 UsageState::RateLimited {
                     retry_at,
                     cached: last_successful,
@@ -401,6 +488,8 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
                     }),
                 }
             } else if let Some(cached) = last_successful {
+                reading_timestamp_invalid |= last_successful_ts_invalid;
+                cached_fetched_at = last_successful_fetched_at;
                 UsageState::Stale {
                     report: cached,
                     reason: error_msg.unwrap_or_else(|| {
@@ -423,6 +512,9 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
         source_id,
         source_label,
         provider_hint,
+        fetched_at,
+        cached_fetched_at,
+        reading_timestamp_invalid,
         state,
     })
 }
@@ -688,5 +780,352 @@ mod tests {
             parsed[2].state,
             UsageState::NeedsAuthorization { .. }
         ));
+    }
+
+    #[test]
+    fn last_successful_never_inherits_outer_failed_refresh_fetched_at() {
+        let raw = json!([
+            {
+                "id": "maple:acct-old",
+                "sourceId": "maple",
+                "sourceLabel": "Maple",
+                "fetchedAt": "2026-12-29T23:55:00Z",
+                "lastSuccessful": {
+                    "report": {
+                        "status": "available",
+                        "planLabel": "Max",
+                        "observedAt": "2026-12-29T22:00:00Z",
+                        "windows": [],
+                        "balances": [{ "id": "credits", "label": "Credits", "unit": "credits", "remaining": 500 }]
+                    }
+                },
+                "report": {
+                    "status": "error",
+                    "error": "upstream timeout"
+                }
+            }
+        ]);
+        let parsed = parse_paseo_usage_json(raw);
+        assert_eq!(parsed.len(), 1);
+        let UsageState::Stale { ref report, .. } = parsed[0].state else {
+            panic!("expected Stale report, got {:?}", parsed[0].state);
+        };
+        assert_eq!(report.observed_at.as_deref(), Some("2026-12-29T22:00:00Z"));
+        assert_eq!(
+            report.fetched_at, None,
+            "lastSuccessful without fetchedAt must not inherit outer failed refresh fetchedAt"
+        );
+        assert_eq!(report.successful_at, None);
+        assert_eq!(
+            parsed[0].fetched_at.as_deref(),
+            Some("2026-12-29T23:55:00Z"),
+            "outer observation fetched_at should be preserved separately from cached report timestamps"
+        );
+    }
+
+    #[test]
+    fn error_and_auth_observations_preserve_outer_fetched_at() {
+        let raw = json!([
+            {
+                "id": "maple:acct-new",
+                "sourceId": "maple",
+                "sourceLabel": "Maple",
+                "fetchedAt": "2026-12-29T23:56:00Z",
+                "report": {
+                    "status": "unavailable",
+                    "problem": {
+                        "kind": "rejected",
+                        "detail": "Maple session expired"
+                    }
+                }
+            },
+            {
+                "id": "claude:acct-new",
+                "sourceId": "claude",
+                "sourceLabel": "Claude",
+                "fetchedAt": "2026-12-29T23:57:00Z",
+                "report": {
+                    "status": "unavailable",
+                    "problem": {
+                        "kind": "no_quota",
+                        "detail": "403 missing user:profile scope"
+                    }
+                }
+            },
+            {
+                "id": "openrouter:acct-new",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-29T23:58:00Z",
+                "report": {
+                    "status": "error",
+                    "error": "429 rate limited",
+                    "retryAt": "2026-12-30T00:05:00Z"
+                }
+            }
+        ]);
+        let parsed = parse_paseo_usage_json(raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0].fetched_at.as_deref(),
+            Some("2026-12-29T23:56:00Z")
+        );
+        assert!(matches!(
+            parsed[0].state,
+            UsageState::NeedsAuthorization { .. }
+        ));
+        assert_eq!(
+            parsed[1].fetched_at.as_deref(),
+            Some("2026-12-29T23:57:00Z")
+        );
+        assert!(matches!(
+            parsed[1].state,
+            UsageState::InsufficientScope { .. }
+        ));
+        assert_eq!(
+            parsed[2].fetched_at.as_deref(),
+            Some("2026-12-29T23:58:00Z")
+        );
+        assert!(matches!(
+            parsed[2].state,
+            UsageState::RateLimited { cached: None, .. }
+        ));
+    }
+
+    #[test]
+    fn strict_timestamp_validation_marks_malformed_raw_timestamps_invalid_without_fallback() {
+        let raw = serde_json::json!([
+            {
+                "id": "openrouter-key:non-string",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": 1735560005
+                }
+            },
+            {
+                "id": "openrouter-key:blank",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": "   "
+                }
+            },
+            {
+                "id": "openrouter-key:padded",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": " 2026-12-30T12:00:05Z "
+                }
+            },
+            {
+                "id": "openrouter-key:bad-successful",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "successfulAt": { "unix": 1735560005 },
+                "report": {
+                    "status": "available",
+                    "observedAt": "2026-12-30T12:00:05Z"
+                }
+            },
+            {
+                "id": "openrouter-key:cached-bad-observed",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "lastSuccessful": {
+                    "fetchedAt": "2026-12-30T12:00:05Z",
+                    "report": {
+                        "status": "available",
+                        "observedAt": ["2026-12-30T12:00:05Z"]
+                    }
+                },
+                "report": {
+                    "status": "error",
+                    "error": "upstream timeout"
+                }
+            },
+            {
+                "id": "openrouter-key:bad-sep-observed",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": "2026-12-30X12:00:05Z"
+                }
+            },
+            {
+                "id": "openrouter-key:bad-sep-fetched",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30X12:00:05Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": "2026-12-30T12:00:05Z"
+                }
+            },
+            {
+                "id": "openrouter-key:legit-missing-observed",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": null
+                }
+            },
+            {
+                "id": "openrouter-key:valid-lower-t",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30t12:00:05Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": "2026-12-30t12:00:05Z"
+                }
+            }
+        ]);
+
+        let parsed = parse_paseo_usage_json(raw);
+        assert_eq!(parsed.len(), 9);
+        for (idx, label) in [
+            (0, "non-string observedAt"),
+            (1, "blank observedAt"),
+            (2, "whitespace-padded observedAt"),
+            (3, "non-string successfulAt"),
+            (4, "cached non-string observedAt"),
+            (5, "non-T/t separator X in observedAt"),
+            (6, "non-T/t separator X in fetchedAt"),
+        ] {
+            assert!(
+                parsed[idx].reading_timestamp_invalid,
+                "expected reading_timestamp_invalid=true for {label}"
+            );
+        }
+        // Legitimately absent/null observedAt with valid RFC 3339 fetchedAt remains valid.
+        assert!(!parsed[7].reading_timestamp_invalid);
+        assert_eq!(
+            parsed[7].fetched_at.as_deref(),
+            Some("2026-12-30T12:00:05Z")
+        );
+        match &parsed[7].state {
+            UsageState::Fresh(report) => {
+                assert_eq!(report.observed_at, None);
+                assert_eq!(report.fetched_at.as_deref(), Some("2026-12-30T12:00:05Z"));
+            }
+            other => panic!("expected Fresh for legit-missing-observed, got {other:?}"),
+        }
+        // Valid lowercase `t` at byte 10 passes strict validation verbatim.
+        assert!(!parsed[8].reading_timestamp_invalid);
+        assert_eq!(
+            parsed[8].fetched_at.as_deref(),
+            Some("2026-12-30t12:00:05Z")
+        );
+        match &parsed[8].state {
+            UsageState::Fresh(report) => {
+                assert_eq!(report.observed_at.as_deref(), Some("2026-12-30t12:00:05Z"));
+                assert_eq!(report.fetched_at.as_deref(), Some("2026-12-30t12:00:05Z"));
+            }
+            other => panic!("expected Fresh for valid-lower-t, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cached_last_successful_preserves_both_successful_at_and_last_successful_fetched_at() {
+        let raw = json!([{
+            "id": "maple:cached-conflict",
+            "sourceId": "maple",
+            "sourceLabel": "Maple",
+            "fetchedAt": "2026-12-30T12:10:00Z",
+            "successfulAt": "2026-12-30T11:50:00Z",
+            "lastSuccessful": {
+                "fetchedAt": "2026-12-30T12:05:00Z",
+                "report": {
+                    "status": "available",
+                    "observedAt": null,
+                    "balances": [{ "id": "credits", "label": "Credits", "unit": "credits", "remaining": 50.0 }]
+                }
+            },
+            "report": {
+                "status": "error",
+                "error": "upstream timeout"
+            }
+        }]);
+        let parsed = parse_paseo_usage_json(raw);
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].reading_timestamp_invalid);
+        assert_eq!(
+            parsed[0].cached_fetched_at.as_deref(),
+            Some("2026-12-30T12:05:00Z")
+        );
+        match &parsed[0].state {
+            UsageState::Stale { report, .. } => {
+                assert_eq!(report.observed_at, None);
+                assert_eq!(report.fetched_at.as_deref(), Some("2026-12-30T12:05:00Z"));
+                assert_eq!(
+                    report.successful_at.as_deref(),
+                    Some("2026-12-30T11:50:00Z"),
+                    "lastSuccessful.fetchedAt must never overwrite a present outer successfulAt"
+                );
+            }
+            other => panic!("expected Stale cached report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refresh_deferred_missing_blank_or_malformed_retry_at_never_becomes_fresh() {
+        for (label, deferred_value) in [
+            ("missing retryAt", json!({})),
+            ("null retryAt", json!({ "retryAt": null })),
+            ("empty retryAt", json!({ "retryAt": "" })),
+            ("blank retryAt", json!({ "retryAt": "   " })),
+            ("numeric retryAt", json!({ "retryAt": 1735560000 })),
+            (
+                "malformed separator retryAt",
+                json!({ "retryAt": "2026-12-30X12:15:00Z" }),
+            ),
+            ("non-object refreshDeferred bool", json!(true)),
+            ("non-object refreshDeferred string", json!("soon")),
+        ] {
+            let raw = json!([{
+                "id": "openrouter-key:deferred-bad",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "fetchedAt": "2026-12-30T12:00:05Z",
+                "refreshDeferred": deferred_value,
+                "report": {
+                    "status": "available",
+                    "observedAt": "2026-12-30T12:00:05Z",
+                    "balances": [{ "id": "credits", "label": "Remaining", "unit": "usd", "remaining": 50.0 }]
+                }
+            }]);
+            let parsed = parse_paseo_usage_json(raw);
+            assert_eq!(parsed.len(), 1, "expected 1 observation for {label}");
+            assert!(
+                parsed[0].reading_timestamp_invalid,
+                "expected reading_timestamp_invalid for {label}"
+            );
+            match &parsed[0].state {
+                UsageState::RateLimited {
+                    retry_at,
+                    cached: Some(report),
+                } => {
+                    assert_eq!(*retry_at, None, "expected None retry_at for {label}");
+                    assert!(report.is_stale, "cached report must be stale for {label}");
+                }
+                other => {
+                    panic!("expected RateLimited (never Fresh) for {label}, got {other:?}")
+                }
+            }
+        }
     }
 }

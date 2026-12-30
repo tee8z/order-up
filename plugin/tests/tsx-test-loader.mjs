@@ -9,6 +9,7 @@ const JSX_RUNTIME_URL = "virtual:catchup-jsx-runtime";
 const REACT_NATIVE_URL = "virtual:catchup-react-native";
 const PASEO_CLIENT_URL = "virtual:catchup-paseo-client";
 const PASEO_CLIENT_UI_URL = "virtual:catchup-paseo-client-ui";
+const REACT_QUERY_URL = "virtual:catchup-react-query";
 
 const HARNESS_SOURCE = `
 let currentHookStates = [];
@@ -193,10 +194,13 @@ export function useRpc(contract) {
     return fn(input);
   };
 }
+export function useAgents() {
+  return [];
+}
 export const openExternalUrl = async (url) => {
   openedUrls.push(url);
 };
-export default { useRpc, openExternalUrl, __setRpcMock, __clearRpcMocks, __getOpenedUrls };
+export default { useRpc, useAgents, openExternalUrl, __setRpcMock, __clearRpcMocks, __getOpenedUrls };
 `;
 
 const PASEO_CLIENT_UI_SOURCE = `
@@ -204,6 +208,75 @@ export const TextInput = "TextInput";
 export const Icon = "Icon";
 export const ExternalLink = "ExternalLink";
 export default { TextInput, Icon, ExternalLink };
+`;
+
+const REACT_QUERY_SOURCE = `
+const queryResults = new Map();
+const invalidations = [];
+function keyStr(queryKey) {
+  return JSON.stringify(queryKey);
+}
+export function __setQueryData(queryKey, result) {
+  queryResults.set(keyStr(queryKey), result);
+}
+export function __clearQueryData() {
+  queryResults.clear();
+  invalidations.length = 0;
+}
+export function __getInvalidations() {
+  return [...invalidations];
+}
+export function useQuery(opts) {
+  const hit = queryResults.get(keyStr(opts.queryKey));
+  if (hit) {
+    return {
+      data: hit.data,
+      isLoading: false,
+      isError: Boolean(hit.isError),
+      error: hit.error ?? null,
+      refetch: async () => hit,
+    };
+  }
+  return {
+    data: undefined,
+    isLoading: false,
+    isError: false,
+    error: null,
+    refetch: async () => ({ data: undefined }),
+  };
+}
+export function useMutation(opts) {
+  return {
+    isPending: false,
+    mutate: (input) => {
+      Promise.resolve(opts.mutationFn(input))
+        .then((res) => opts.onSuccess?.(res))
+        .catch((err) => opts.onError?.(err));
+    },
+    mutateAsync: (input) => opts.mutationFn(input),
+  };
+}
+export function useQueryClient() {
+  return {
+    invalidateQueries: async ({ queryKey }) => {
+      invalidations.push(queryKey);
+    },
+    setQueryData: (queryKey, next) => {
+      const k = keyStr(queryKey);
+      const prev = queryResults.get(k)?.data;
+      const value = typeof next === "function" ? next(prev) : next;
+      queryResults.set(k, { data: value, isError: false });
+    },
+  };
+}
+export default {
+  useQuery,
+  useMutation,
+  useQueryClient,
+  __setQueryData,
+  __clearQueryData,
+  __getInvalidations,
+};
 `;
 
 export async function resolve(specifier, context, next) {
@@ -221,6 +294,9 @@ export async function resolve(specifier, context, next) {
   }
   if (specifier === "@getpaseo/plugin/client/ui" || specifier === PASEO_CLIENT_UI_URL) {
     return { url: PASEO_CLIENT_UI_URL, shortCircuit: true };
+  }
+  if (specifier === "@tanstack/react-query" || specifier === REACT_QUERY_URL) {
+    return { url: REACT_QUERY_URL, shortCircuit: true };
   }
 
   try {
@@ -256,6 +332,9 @@ export async function load(url, context, next) {
   }
   if (url === PASEO_CLIENT_UI_URL) {
     return { format: "module", source: PASEO_CLIENT_UI_SOURCE, shortCircuit: true };
+  }
+  if (url === REACT_QUERY_URL) {
+    return { format: "module", source: REACT_QUERY_SOURCE, shortCircuit: true };
   }
 
   if (url.startsWith("file://") && (url.endsWith(".tsx") || url.endsWith(".ts"))) {

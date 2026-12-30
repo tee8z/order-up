@@ -958,6 +958,7 @@ async fn atomic_setting_cas_and_multi_step_writes_prevent_races_and_partial_comm
                 detail: None,
                 reviewer_provider: None,
             },
+            None,
         )
         .await;
     assert!(fail.is_err());

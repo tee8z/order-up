@@ -112,7 +112,8 @@ pub use pr_advance::{
     AutoReviseCapReached, AutoReviseConflict, AutoReviseCooldown, AutoReviseQueued,
 };
 pub use provider_onboarding::{
-    CreateOnboardingSessionOutcome, OnboardingSessionLookup, StoredProviderConnection,
+    CreateOnboardingSessionOutcome, DisconnectBlocked, DisconnectCommitted, DisconnectDbOutcome,
+    OnboardingSessionLookup, StoredProviderConnection,
 };
 pub use review_checks::{
     evaluate_quiet_checks, QuietReviewCheck, RecordReviewCheckHit, ReviewCheckHitRow,

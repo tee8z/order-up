@@ -732,36 +732,61 @@ impl OrderUpWriteDb {
         Ok(())
     }
 
-    /// Atomically records model memory, coding session, assignment round, and daily start
-    /// before launching the coding agent.
+    /// Atomically verifies inside the sole-writer transaction that
+    /// `settings.agents` (strictly decoded through the duplicate-rejecting
+    /// policy boundary) still matches `expected_agents_revision` (`None` when
+    /// absent, `Some(rev)` when present), then records model memory, coding
+    /// session, assignment round, and daily start before launching the coding
+    /// agent. Returns `Ok(None)` without mutating SQLite on policy drift so the
+    /// caller can replan cleanly.
     #[sole_writer::write(conn, now)]
     pub async fn begin_coding_assignment(
         &self,
         model: (String, String),
         session: RecordCodingSessionRequest,
         round: RecordRoundRequest,
-    ) -> std::result::Result<i64, OrderWriteError> {
+        expected_agents_revision: Option<u64>,
+    ) -> std::result::Result<Option<i64>, OrderWriteError> {
+        let current_rev = crate::provider_onboarding::get_strict_agents_preferences(conn)
+            .await
+            .map_err(OrderWriteError::from)?
+            .map(|prefs| prefs.revision);
+        if current_rev != expected_agents_revision {
+            return Ok(None);
+        }
         let round_id = self
             .controller
             .commit_coding_assignment(conn, model, &session, round, now)
             .await?;
-        Ok(round_id)
+        Ok(Some(round_id))
     }
 
-    /// Atomically queries currently occupied coder providers on the writer connection,
-    /// invokes `select` to pick an idle coder, and records model memory, coding session,
-    /// assignment round, and daily start inside one sole-writer transaction.
+    /// Atomically verifies inside the sole-writer transaction that
+    /// `settings.agents` (strictly decoded through the duplicate-rejecting
+    /// policy boundary) still matches `expected_agents_revision`, queries
+    /// currently occupied coder providers on the writer connection, invokes
+    /// `select` to pick an idle coder, and records model memory, coding
+    /// session, assignment round, and daily start. Returns `Ok(None)` without
+    /// invoking `select` or mutating SQLite on policy drift.
     #[sole_writer::write(conn, now)]
     pub async fn begin_coding_assignment_selecting<T, F>(
         &self,
+        expected_agents_revision: Option<u64>,
         select: F,
-    ) -> std::result::Result<(i64, T), OrderWriteError>
+    ) -> std::result::Result<Option<(i64, T)>, OrderWriteError>
     where
         T: Send + 'static,
         F: FnOnce(&[String]) -> order_up_core::Result<CodingAssignmentSelection<T>>
             + Send
             + 'static,
     {
+        let current_rev = crate::provider_onboarding::get_strict_agents_preferences(conn)
+            .await
+            .map_err(OrderWriteError::from)?
+            .map(|prefs| prefs.revision);
+        if current_rev != expected_agents_revision {
+            return Ok(None);
+        }
         let busy = self.controller.occupied_coder_providers(conn).await?;
         let CodingAssignmentSelection {
             model,
@@ -773,7 +798,7 @@ impl OrderUpWriteDb {
             .controller
             .commit_coding_assignment(conn, model, &session, round, now)
             .await?;
-        Ok((round_id, output))
+        Ok(Some((round_id, output)))
     }
 
     /// Atomically binds the launched Paseo agent ID onto the coding session and moves the
@@ -914,6 +939,61 @@ impl OrderUpWriteDb {
         self.controller.remember_models(conn, &[model]).await?;
         let row = self.controller.record_run_event(conn, &event, now).await?;
         Ok(row)
+    }
+
+    /// Atomically checks that `settings.agents` (strictly decoded through the
+    /// duplicate-rejecting policy boundary) still matches
+    /// `expected_agents_revision` (`None` when the row is absent, or `Some(rev)`
+    /// matching the persisted integer revision, defaulting absent `revision` on
+    /// an existing object to `0`), then records the reviewer's model and moves
+    /// the run into `reviewing` inside one sole-writer SQLite transaction.
+    ///
+    /// Returns `Ok(None)` without mutating `runs` or `models` if `settings.agents`
+    /// changed concurrently (for example due to a provider disconnect while the
+    /// run was still in `review_queued`) so the caller can replan cleanly.
+    #[sole_writer::write(conn, now)]
+    pub async fn begin_review_if_agents_revision(
+        &self,
+        model: (String, String),
+        event: RecordRunEventRequest,
+        expected_agents_revision: Option<u64>,
+    ) -> std::result::Result<Option<RunRow>, OrderWriteError> {
+        let current_rev = crate::provider_onboarding::get_strict_agents_preferences(conn)
+            .await
+            .map_err(OrderWriteError::from)?
+            .map(|prefs| prefs.revision);
+        if current_rev != expected_agents_revision {
+            return Ok(None);
+        }
+        self.controller.remember_models(conn, &[model]).await?;
+        let row = self.controller.record_run_event(conn, &event, now).await?;
+        Ok(Some(row))
+    }
+
+    /// Atomically checks that `settings.agents` (strictly decoded through the
+    /// duplicate-rejecting policy boundary) still matches
+    /// `expected_agents_revision`, then records `model` inside one sole-writer
+    /// SQLite transaction.
+    ///
+    /// Returns `Ok(false)` without mutating `models` if `settings.agents`
+    /// changed concurrently (for example due to a forced disconnect during
+    /// parallel verification+review planning) so the caller can replan before
+    /// launching a review session.
+    #[sole_writer::write(conn)]
+    pub async fn remember_models_if_agents_revision(
+        &self,
+        model: (String, String),
+        expected_agents_revision: Option<u64>,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let current_rev = crate::provider_onboarding::get_strict_agents_preferences(conn)
+            .await
+            .map_err(OrderWriteError::from)?
+            .map(|prefs| prefs.revision);
+        if current_rev != expected_agents_revision {
+            return Ok(false);
+        }
+        self.controller.remember_models(conn, &[model]).await?;
+        Ok(true)
     }
 
     #[sole_writer::write(conn)]
@@ -2174,6 +2254,43 @@ impl OrderUpWriteDb {
         self.controller.setting_typed(self.db.readers(), key).await
     }
 
+    /// Reads `settings.agents` through the duplicate-rejecting strict parser so
+    /// planning and authorization reject ambiguous `disabled`/`revision` rows
+    /// identically.
+    pub async fn strict_agents_preferences(
+        &self,
+    ) -> order_up_core::Result<Option<order_up_core::settings::StoredAgentPreferences>> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::provider_onboarding::get_strict_agents_preferences(&mut conn).await
+    }
+
+    /// Reads the actual persisted `provider_onboarding_sessions` row scoped to
+    /// `operator` without synthesizing a transient `Expired` state from the
+    /// reader clock.
+    pub async fn get_persisted_onboarding_session_for_operator(
+        &self,
+        session_id: String,
+        operator: String,
+    ) -> order_up_core::Result<crate::provider_onboarding::OnboardingSessionLookup> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::provider_onboarding::get_persisted_onboarding_session_for_operator(
+            &mut conn,
+            &session_id,
+            &operator,
+        )
+        .await
+    }
+
     pub async fn verifier_deferrals(&self) -> order_up_core::Result<BTreeMap<(String, i64), f64>> {
         self.controller.verifier_deferrals(self.db.readers()).await
     }
@@ -3099,6 +3216,41 @@ impl OrderUpWriteDb {
         Ok(crate::paseo_threads::reserve_tie_breaker_session(conn, &req, now).await?)
     }
 
+    /// Atomically verifies that `settings.agents` (strictly decoded through the
+    /// duplicate-rejecting policy boundary) still matches
+    /// `expected_agents_revision`, then reserves the one-per-run tie-breaker
+    /// session and records `model` inside one sole-writer SQLite transaction.
+    ///
+    /// Returns `Ok(None)` without writing `run_worker_sessions` or
+    /// `assignment_models` when `settings.agents` changed concurrently, keeping
+    /// the one-per-run tie-breaker budget unspent so the caller can replan or
+    /// defer cleanly.
+    #[sole_writer::write(conn, now)]
+    pub async fn reserve_tie_breaker_session_if_agents_revision(
+        &self,
+        model: (String, String),
+        req: crate::paseo_threads::RecordWorkerSessionRequest,
+        expected_agents_revision: Option<u64>,
+    ) -> std::result::Result<Option<crate::paseo_threads::TieBreakerReservation>, OrderWriteError>
+    {
+        let current_rev = crate::provider_onboarding::get_strict_agents_preferences(conn)
+            .await
+            .map_err(OrderWriteError::from)?
+            .map(|prefs| prefs.revision);
+        if current_rev != expected_agents_revision {
+            return Ok(None);
+        }
+        let reservation =
+            crate::paseo_threads::reserve_tie_breaker_session(conn, &req, now).await?;
+        if matches!(
+            reservation,
+            crate::paseo_threads::TieBreakerReservation::Reserved
+        ) {
+            self.controller.remember_models(conn, &[model]).await?;
+        }
+        Ok(Some(reservation))
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn record_worker_session(
         &self,
@@ -3206,8 +3358,24 @@ impl OrderUpWriteDb {
     pub async fn upsert_provider_connection(
         &self,
         record: crate::provider_onboarding::StoredProviderConnection,
-    ) -> std::result::Result<(), OrderWriteError> {
+    ) -> std::result::Result<i64, OrderWriteError> {
         Ok(crate::provider_onboarding::upsert_provider_connection(conn, &record).await?)
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_provider_connection_if_revision(
+        &self,
+        expected_revision: Option<i64>,
+        record: crate::provider_onboarding::StoredProviderConnection,
+    ) -> std::result::Result<Option<i64>, OrderWriteError> {
+        Ok(
+            crate::provider_onboarding::upsert_provider_connection_if_revision(
+                conn,
+                expected_revision,
+                &record,
+            )
+            .await?,
+        )
     }
 
     #[sole_writer::write(conn, _now)]
@@ -3232,6 +3400,203 @@ impl OrderUpWriteDb {
             crate::provider_onboarding::update_onboarding_session(conn, &expected_state, &next)
                 .await?,
         )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn update_onboarding_session_if_unexpired(
+        &self,
+        expected_state: String,
+        next: order_up_core::provider_onboarding::PersistedOnboardingSession,
+        now_unix_override: Option<i64>,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let effective_now = now_unix_override.unwrap_or_else(|| now.unix_timestamp());
+        Ok(
+            crate::provider_onboarding::update_onboarding_session_if_unexpired(
+                conn,
+                &expected_state,
+                &next,
+                effective_now,
+            )
+            .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn check_onboarding_ready_for_promotion(
+        &self,
+        session_id: String,
+        operator: String,
+        expected_state: String,
+        provider_id: order_up_core::provider_onboarding::ProviderInstanceId,
+        expected_revision: Option<i64>,
+        now_unix_override: Option<i64>,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let effective_now = now_unix_override.unwrap_or_else(|| now.unix_timestamp());
+        Ok(
+            crate::provider_onboarding::check_onboarding_ready_for_promotion(
+                conn,
+                &session_id,
+                &operator,
+                &expected_state,
+                &provider_id,
+                expected_revision,
+                effective_now,
+            )
+            .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn save_onboarding_connection_if_unexpired(
+        &self,
+        session_id: String,
+        operator: String,
+        expected_state: String,
+        expected_revision: Option<i64>,
+        next_conn: crate::provider_onboarding::StoredProviderConnection,
+        now_unix_override: Option<i64>,
+    ) -> std::result::Result<Option<i64>, OrderWriteError> {
+        let effective_now = now_unix_override.unwrap_or_else(|| now.unix_timestamp());
+        Ok(
+            crate::provider_onboarding::save_onboarding_connection_if_unexpired(
+                conn,
+                &session_id,
+                &operator,
+                &expected_state,
+                expected_revision,
+                &next_conn,
+                effective_now,
+            )
+            .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn finalize_onboarding_activation(
+        &self,
+        expected_state: String,
+        next_session: order_up_core::provider_onboarding::PersistedOnboardingSession,
+        expected_revision: Option<i64>,
+        next_conn: crate::provider_onboarding::StoredProviderConnection,
+        now_unix_override: Option<i64>,
+    ) -> std::result::Result<Option<i64>, OrderWriteError> {
+        let effective_now = now_unix_override.unwrap_or_else(|| now.unix_timestamp());
+        Ok(crate::provider_onboarding::finalize_onboarding_activation(
+            conn,
+            &expected_state,
+            &next_session,
+            expected_revision,
+            &next_conn,
+            effective_now,
+        )
+        .await?)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn, now)]
+    pub async fn expire_onboarding_session_for_test(
+        &self,
+        session_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        let expired_at = now.unix_timestamp().saturating_sub(5);
+        let created_at = expired_at.saturating_sub(60);
+        sqlx::query(
+            "UPDATE provider_onboarding_sessions \
+             SET created_at = MIN(created_at, ?), \
+                 expires_at = ?, \
+                 payload_json = json_set(payload_json, '$.expires_at', ?) \
+             WHERE session_id = ?",
+        )
+        .bind(created_at)
+        .bind(expired_at)
+        .bind(expired_at)
+        .bind(&session_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn)]
+    pub async fn set_raw_setting_for_test(
+        &self,
+        key: String,
+        raw_value: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&key)
+        .bind(&raw_value)
+        .execute(&mut *conn)
+        .await
+        .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn)]
+    pub async fn set_onboarding_sessions_table_offline_for_test(
+        &self,
+        offline: bool,
+    ) -> std::result::Result<(), OrderWriteError> {
+        let sql = if offline {
+            "ALTER TABLE provider_onboarding_sessions RENAME TO provider_onboarding_sessions_offline"
+        } else {
+            "ALTER TABLE provider_onboarding_sessions_offline RENAME TO provider_onboarding_sessions"
+        };
+        sqlx::query(sql)
+            .execute(&mut *conn)
+            .await
+            .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn remembered_models_for_test(&self) -> order_up_core::Result<Vec<(String, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT provider, model FROM assignment_models ORDER BY provider, model",
+        )
+        .fetch_all(self.db.readers())
+        .await
+        .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        Ok(rows)
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn recover_stale_running_verifications(
+        &self,
+        stale_after_secs: i64,
+    ) -> std::result::Result<usize, OrderWriteError> {
+        Ok(
+            crate::provider_onboarding::recover_stale_running_verifications(
+                conn,
+                now.unix_timestamp(),
+                stale_after_secs,
+            )
+            .await?,
+        )
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn disconnect_provider_atomic(
+        &self,
+        next_conn: crate::provider_onboarding::StoredProviderConnection,
+        check_executing_runs: bool,
+        force: bool,
+        disable_in_agents_policy: bool,
+    ) -> std::result::Result<crate::provider_onboarding::DisconnectDbOutcome, OrderWriteError> {
+        Ok(crate::provider_onboarding::disconnect_provider_atomic(
+            conn,
+            &next_conn,
+            check_executing_runs,
+            force,
+            disable_in_agents_policy,
+            now.unix_timestamp(),
+        )
+        .await?)
     }
 }
 
@@ -3400,7 +3765,7 @@ mod tests {
 
         let assign = |db: OrderUpWriteDb, run_id: String| async move {
             let (_round_id, chosen) = db
-                .begin_coding_assignment_selecting(move |busy| {
+                .begin_coding_assignment_selecting(None, move |busy| {
                     let provider = if busy.iter().any(|p| p == "claude") {
                         "codex".to_owned()
                     } else {
@@ -3442,7 +3807,8 @@ mod tests {
                     })
                 })
                 .await
-                .unwrap();
+                .unwrap()
+                .expect("policy revision unchanged");
             chosen
         };
 
