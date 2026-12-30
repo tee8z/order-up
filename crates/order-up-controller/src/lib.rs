@@ -44,6 +44,7 @@ mod pr_advance;
 pub mod pr_evidence;
 pub mod pr_revise;
 pub mod pr_watch;
+pub mod provider_cli;
 mod provider_onboarding;
 mod quota_shadow;
 pub mod research_fanout;

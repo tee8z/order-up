@@ -214,6 +214,49 @@ fn parse_details(raw: Option<&Value>) -> Vec<UsageDetail> {
     out
 }
 
+fn extract_account_label(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    opt_str(obj, "account", 128).or_else(|| {
+        obj.get("account")
+            .and_then(Value::as_object)
+            .and_then(|acct| opt_str(acct, "label", 128))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_available_report(
+    report_id: &str,
+    source_id: &str,
+    source_label: &str,
+    provider_hint: &Option<String>,
+    account_label: Option<String>,
+    fetched_at: Option<String>,
+    successful_at: Option<String>,
+    r: &serde_json::Map<String, Value>,
+    is_stale: bool,
+) -> AccountUsageReport {
+    let windows = parse_windows(r.get("windows"));
+    let balances = parse_balances(r.get("balances"));
+    let details = parse_details(r.get("details"));
+    let (billing_scope, billing_evidence) = classify_billing(source_id, report_id, &balances);
+    AccountUsageReport {
+        report_id: report_id.to_owned(),
+        source_id: source_id.to_owned(),
+        source_label: source_label.to_owned(),
+        provider: provider_hint.clone(),
+        account_label,
+        plan_label: opt_str(r, "planLabel", 128),
+        billing_scope,
+        billing_evidence,
+        observed_at: opt_str(r, "observedAt", 64),
+        fetched_at,
+        successful_at,
+        windows,
+        balances,
+        details,
+        is_stale,
+    }
+}
+
 fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
     let obj = raw.as_object()?;
     let report_id = opt_str(obj, "id", 160)?;
@@ -221,9 +264,31 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
     let source_label = opt_str(obj, "sourceLabel", 96).unwrap_or_else(|| source_id.clone());
     let provider_hint =
         opt_str(obj, "provider", 64).or_else(|| infer_provider_from_source_id(&source_id));
-    let account_label = opt_str(obj, "account", 128);
+    let account_label = extract_account_label(obj);
     let fetched_at = opt_str(obj, "fetchedAt", 64);
     let successful_at = opt_str(obj, "successfulAt", 64);
+
+    let last_successful = obj
+        .get("lastSuccessful")
+        .and_then(Value::as_object)
+        .and_then(|ls| {
+            let ls_fetched = opt_str(ls, "fetchedAt", 64);
+            let ls_report = ls.get("report").and_then(Value::as_object)?;
+            Some(Box::new(parse_available_report(
+                &report_id,
+                &source_id,
+                &source_label,
+                &provider_hint,
+                account_label.clone(),
+                ls_fetched.clone().or_else(|| fetched_at.clone()),
+                successful_at.clone().or(ls_fetched),
+                ls_report,
+                true,
+            )))
+        });
+
+    let deferred = obj.get("refreshDeferred").and_then(Value::as_object);
+    let deferred_retry_at = deferred.and_then(|d| opt_str(d, "retryAt", 64));
 
     let report_obj = obj.get("report").and_then(Value::as_object);
     let status = report_obj
@@ -235,29 +300,25 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
     let state = match status {
         "available" => {
             let r = report_obj?;
-            let windows = parse_windows(r.get("windows"));
-            let balances = parse_balances(r.get("balances"));
-            let details = parse_details(r.get("details"));
-            let (billing_scope, billing_evidence) =
-                classify_billing(&source_id, &report_id, &balances);
-            let report = AccountUsageReport {
-                report_id: report_id.clone(),
-                source_id: source_id.clone(),
-                source_label: source_label.clone(),
-                provider: provider_hint.clone(),
+            let report = parse_available_report(
+                &report_id,
+                &source_id,
+                &source_label,
+                &provider_hint,
                 account_label,
-                plan_label: opt_str(r, "planLabel", 128),
-                billing_scope,
-                billing_evidence,
-                observed_at: opt_str(r, "observedAt", 64),
                 fetched_at,
                 successful_at,
-                windows,
-                balances,
-                details,
-                is_stale: false,
-            };
-            UsageState::Fresh(Box::new(report))
+                r,
+                deferred_retry_at.is_some(),
+            );
+            if let Some(retry_at) = deferred_retry_at {
+                UsageState::RateLimited {
+                    retry_at: Some(retry_at),
+                    cached: Some(Box::new(report)),
+                }
+            } else {
+                UsageState::Fresh(Box::new(report))
+            }
         }
         "unavailable" => {
             let problem = report_obj
@@ -272,7 +333,7 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
                 .or_else(|| report_obj.and_then(|r| opt_str(r, "error", 200)));
 
             match problem_kind {
-                Some("rejected") => UsageState::NeedsAuthorization {
+                Some("rejected" | "expired") => UsageState::NeedsAuthorization {
                     reason: detail.unwrap_or_else(|| {
                         "Usage authorization expired or rejected; reconnect required.".to_owned()
                     }),
@@ -288,6 +349,14 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
                             detail: detail.unwrap_or_else(|| {
                                 "Token lacks billing/profile scope for usage reporting.".to_owned()
                             }),
+                        }
+                    } else if lower.contains("not signed in")
+                        || lower.contains("sign in")
+                        || (lower.contains("no ") && lower.contains("key stored"))
+                    {
+                        UsageState::NeedsAuthorization {
+                            reason: detail
+                                .unwrap_or_else(|| "Sign in to enable usage reporting.".to_owned()),
                         }
                     } else {
                         UsageState::Unavailable {
@@ -315,18 +384,27 @@ fn parse_single_entry(raw: &Value) -> Option<PaseoUsageObservation> {
             }
         }
         "error" => {
-            let retry_at = report_obj.and_then(|r| opt_str(r, "retryAt", 64));
+            let retry_at = report_obj
+                .and_then(|r| opt_str(r, "retryAt", 64))
+                .or(deferred_retry_at);
             let error_msg = report_obj.and_then(|r| opt_str(r, "error", 200));
             let lower = error_msg.as_deref().unwrap_or("").to_ascii_lowercase();
             if retry_at.is_some() || lower.contains("429") || lower.contains("rate limit") {
                 UsageState::RateLimited {
                     retry_at,
-                    cached: None,
+                    cached: last_successful,
                 }
             } else if lower.contains("no ") && lower.contains("key stored") {
                 UsageState::NeedsAuthorization {
                     reason: error_msg.unwrap_or_else(|| {
                         "Connect credentials to enable usage reporting.".to_owned()
+                    }),
+                }
+            } else if let Some(cached) = last_successful {
+                UsageState::Stale {
+                    report: cached,
+                    reason: error_msg.unwrap_or_else(|| {
+                        "Usage refresh failed; showing last known reading.".to_owned()
                     }),
                 }
             } else {
@@ -515,6 +593,100 @@ mod tests {
                 retry_at: Some(_),
                 cached: None
             }
+        ));
+    }
+
+    #[test]
+    fn parses_paseo_021_account_object_last_successful_and_refresh_deferred() {
+        let raw = json!([
+            {
+                "id": "maple:acct_7",
+                "sourceId": "maple",
+                "sourceLabel": "Maple",
+                "account": { "label": "Personal" },
+                "fetchedAt": "2026-12-29T23:40:00Z",
+                "successfulAt": "2026-12-29T23:00:00Z",
+                "refreshDeferred": {
+                    "reason": "429 · Maple usage API rate limited.",
+                    "retryAt": "2026-12-29T23:45:00Z"
+                },
+                "report": {
+                    "status": "available",
+                    "planLabel": "Max",
+                    "observedAt": "2026-12-29T23:00:00Z",
+                    "windows": [],
+                    "balances": [
+                        { "id": "plan_credits", "label": "Plan credits", "unit": "credits", "remaining": 199000, "limit": 200000 }
+                    ]
+                }
+            },
+            {
+                "id": "openrouter-key:paseo",
+                "sourceId": "openrouter-key",
+                "sourceLabel": "OpenRouter",
+                "account": { "label": "API key" },
+                "fetchedAt": "2026-12-29T23:41:00Z",
+                "lastSuccessful": {
+                    "fetchedAt": "2026-12-29T23:00:00Z",
+                    "report": {
+                        "status": "available",
+                        "planLabel": "$100 limit",
+                        "windows": [],
+                        "balances": [
+                            { "id": "credits", "label": "Account credits", "unit": "usd", "remaining": 6.25, "limit": 200.0 }
+                        ]
+                    }
+                },
+                "report": {
+                    "status": "error",
+                    "error": "OpenRouter usage service is temporarily unavailable (HTTP 503)."
+                }
+            },
+            {
+                "id": "maple:signed-out",
+                "sourceId": "maple",
+                "sourceLabel": "Maple",
+                "report": {
+                    "status": "unavailable",
+                    "problem": {
+                        "kind": "no_quota",
+                        "detail": "Maple is not signed in. Sign in via Order Up Providers."
+                    }
+                }
+            }
+        ]);
+
+        let parsed = parse_paseo_usage_json(raw);
+        assert_eq!(parsed.len(), 3);
+        let UsageState::RateLimited {
+            retry_at: Some(retry),
+            cached: Some(cached_maple),
+        } = &parsed[0].state
+        else {
+            panic!(
+                "expected RateLimited with cached Maple report: {:?}",
+                parsed[0].state
+            );
+        };
+        assert_eq!(retry, "2026-12-29T23:45:00Z");
+        assert_eq!(cached_maple.account_label.as_deref(), Some("Personal"));
+        assert!(cached_maple.is_stale);
+
+        let UsageState::Stale {
+            report: cached_or, ..
+        } = &parsed[1].state
+        else {
+            panic!(
+                "expected Stale with cached OpenRouter report: {:?}",
+                parsed[1].state
+            );
+        };
+        assert_eq!(cached_or.balances[0].remaining, Some(6.25));
+        assert!(cached_or.is_stale);
+
+        assert!(matches!(
+            parsed[2].state,
+            UsageState::NeedsAuthorization { .. }
         ));
     }
 }

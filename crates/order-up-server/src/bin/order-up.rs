@@ -29,6 +29,9 @@ async fn main() -> ExitCode {
     } else if args.peek().is_some_and(|arg| arg == "advisor-mcp") {
         args.next();
         order_up_controller::advisor_mcp::run_stdio_bridge_cli(args.collect()).await
+    } else if args.peek().is_some_and(|arg| arg == "provider") {
+        args.next();
+        order_up_controller::provider_cli::run_cli(args.collect()).await
     } else if args.peek().is_some_and(|arg| arg == "code-intel") {
         args.next();
         order_up_code_intel::cli::run_cli(args.collect()).await

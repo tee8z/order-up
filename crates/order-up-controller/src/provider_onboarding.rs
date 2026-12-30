@@ -95,7 +95,7 @@ impl std::fmt::Debug for SubmitOnboardingRequest {
 }
 
 /// Response payload for `GET /api/v1/providers/connections`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConnectionsSnapshot {
     pub observed_at: String,
     pub host_mode: ProviderHostMode,

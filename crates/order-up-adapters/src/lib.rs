@@ -20,6 +20,7 @@ pub mod git;
 pub mod github;
 pub mod github_http;
 pub mod linear;
+pub mod maple_oauth;
 pub mod notify;
 pub mod paseo;
 pub mod paseo_usage;
