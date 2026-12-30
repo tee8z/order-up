@@ -9,11 +9,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
+use url::Url;
 
 use crate::command::{run_checked, run_tail_checked, CommandRunner, CommandSpec};
 use crate::error::{AdapterError, AdapterResult};
 use order_up_core::config::RequiredActionsChecks;
+use order_up_core::expediter::parse_json_no_duplicate_keys;
 use order_up_core::forge::PrRef;
+
+/// Maximum number of REST/GraphQL pages followed for a single paginated GitHub read.
+pub(crate) const MAX_PAGINATION_PAGES: usize = 20;
+
+const CLI_GITHUB_API_BASE_URL: &str = "https://api.github.com";
 
 /// GitHub's official Actions App ID. Checks from other apps are excluded from
 /// required GitHub Actions diagnostics and rerun flake detection.
@@ -802,12 +809,57 @@ pub fn parse_pr_url(url: &str) -> AdapterResult<(String, u64)> {
     Ok((pr.repo().path().as_str().to_owned(), pr.number()))
 }
 
-/// Parse an RFC 3339 timestamp with mandatory UTC offset and convert to UTC.
+/// Parse a strict RFC 3339 timestamp with mandatory UTC offset and convert to UTC.
+///
+/// Rejects leading or trailing whitespace, non-`T`/`t` date-time separators, malformed
+/// fractional or offset suffixes, and UTC conversions outside canonical years `0000..=9999`
+/// without panicking.
 pub fn parse_rfc3339_utc(raw: &str) -> AdapterResult<OffsetDateTime> {
-    let parsed = OffsetDateTime::parse(raw, &Rfc3339).map_err(|err| {
-        AdapterError::malformed(format!("Invalid GitHub timestamp `{raw}`: {err}"))
-    })?;
-    Ok(parsed.to_offset(UtcOffset::UTC))
+    let err = || AdapterError::malformed("Invalid GitHub RFC3339 timestamp");
+    let bytes = raw.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || !bytes[17..19].iter().all(u8::is_ascii_digit)
+        || bytes[17] > b'5'
+    {
+        return Err(err());
+    }
+    let rest = &bytes[19..];
+    let offset = if rest.first() == Some(&b'.') {
+        let frac_len = rest[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 || frac_len > 9 {
+            return Err(err());
+        }
+        &rest[1 + frac_len..]
+    } else {
+        rest
+    };
+    let valid_offset = matches!(offset, [b'Z' | b'z'])
+        || (offset.len() == 6
+            && matches!(offset[0], b'+' | b'-')
+            && offset[1].is_ascii_digit()
+            && offset[2].is_ascii_digit()
+            && offset[3] == b':'
+            && offset[4].is_ascii_digit()
+            && offset[5].is_ascii_digit());
+    if !valid_offset {
+        return Err(err());
+    }
+    let parsed = OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| err())?;
+    let utc = parsed.checked_to_offset(UtcOffset::UTC).ok_or_else(err)?;
+    if !(0..=9999).contains(&utc.year()) {
+        return Err(err());
+    }
+    Ok(utc)
 }
 
 /// Validate a GitHub REST PR payload against expected identity and monotonic timestamps.
@@ -1031,54 +1083,403 @@ pub fn extract_step_test_names(
         .collect()
 }
 
-/// Reduce raw owner reviews + inline comments, letting a later `APPROVED`
-/// review on the same commit supersede older `CHANGES_REQUESTED`/`COMMENTED`.
-pub fn reduce_owner_reviews(
-    reviews: Vec<RawOwnerReview>,
-    comments: Vec<RawInlineComment>,
+fn is_valid_github_login(login: &str) -> bool {
+    let base = login.strip_suffix("[bot]").unwrap_or(login);
+    let bytes = base.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 39
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+    {
+        return false;
+    }
+    let mut prev_sep = false;
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() {
+            prev_sep = false;
+        } else if matches!(b, b'-' | b'_') && !prev_sep {
+            prev_sep = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_commit_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn optional_json_string(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    err_msg: &str,
+) -> AdapterResult<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(AdapterError::malformed(err_msg)),
+    }
+}
+
+fn optional_json_i64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    err_msg: &str,
+) -> AdapterResult<Option<i64>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| AdapterError::malformed(err_msg)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmittedReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+}
+
+impl SubmittedReviewState {
+    fn parse(raw: &str) -> AdapterResult<Self> {
+        match raw {
+            "APPROVED" => Ok(Self::Approved),
+            "CHANGES_REQUESTED" => Ok(Self::ChangesRequested),
+            "COMMENTED" => Ok(Self::Commented),
+            "DISMISSED" => Ok(Self::Dismissed),
+            _ => Err(AdapterError::malformed("invalid owner review state")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "APPROVED",
+            Self::ChangesRequested => "CHANGES_REQUESTED",
+            Self::Commented => "COMMENTED",
+            Self::Dismissed => "DISMISSED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingReviewRecord {
+    id: u64,
+    login_lower: String,
+    commit_id: Option<String>,
+    body: String,
+}
+
+impl PendingReviewRecord {
+    fn parse(
+        id: u64,
+        login_lower: String,
+        obj: &serde_json::Map<String, Value>,
+        body: String,
+    ) -> AdapterResult<Self> {
+        let commit_id = match obj.get("commit_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if is_valid_commit_sha(s) => Some(s.to_ascii_lowercase()),
+            _ => return Err(AdapterError::malformed("invalid owner review commit_id")),
+        };
+        Ok(Self {
+            id,
+            login_lower,
+            commit_id,
+            body,
+        })
+    }
+}
+
+fn format_canonical_utc_rfc3339(ts: OffsetDateTime) -> AdapterResult<String> {
+    ts.format(&Rfc3339)
+        .map_err(|_| AdapterError::malformed("invalid owner review submitted_at"))
+}
+
+#[derive(Debug, Clone)]
+struct SubmittedReviewRecord {
+    id: u64,
+    login_lower: String,
+    commit_id: String,
+    state: SubmittedReviewState,
+    submitted_at: OffsetDateTime,
+    submitted_at_utc: String,
+    body: String,
+}
+
+impl SubmittedReviewRecord {
+    fn parse_json(
+        id: u64,
+        login_lower: String,
+        obj: &serde_json::Map<String, Value>,
+        state_raw: &str,
+        body: String,
+    ) -> AdapterResult<Self> {
+        let state = SubmittedReviewState::parse(state_raw)?;
+        let commit_id = obj
+            .get("commit_id")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_commit_sha(s))
+            .ok_or_else(|| AdapterError::malformed("invalid owner review commit_id"))?
+            .to_ascii_lowercase();
+        let submitted_at_raw = obj
+            .get("submitted_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AdapterError::malformed("invalid owner review submitted_at"))?;
+        let submitted_at = parse_rfc3339_utc(submitted_at_raw)
+            .map_err(|_| AdapterError::malformed("invalid owner review submitted_at"))?;
+        let submitted_at_utc = format_canonical_utc_rfc3339(submitted_at)?;
+        Ok(Self {
+            id,
+            login_lower,
+            commit_id,
+            state,
+            submitted_at,
+            submitted_at_utc,
+            body,
+        })
+    }
+
+    fn from_raw(raw: RawOwnerReview) -> AdapterResult<Self> {
+        if raw.id == 0 {
+            return Err(AdapterError::malformed("invalid owner review id"));
+        }
+        let state = SubmittedReviewState::parse(&raw.state)?;
+        let submitted_at = parse_rfc3339_utc(&raw.submitted_at)
+            .map_err(|_| AdapterError::malformed("invalid owner review submitted_at"))?;
+        let submitted_at_utc = format_canonical_utc_rfc3339(submitted_at)?;
+        Ok(Self {
+            id: raw.id,
+            login_lower: String::new(),
+            commit_id: String::new(),
+            state,
+            submitted_at,
+            submitted_at_utc,
+            body: raw.body.unwrap_or_default(),
+        })
+    }
+
+    fn matches_evidence(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.login_lower == other.login_lower
+            && self.commit_id == other.commit_id
+            && self.state == other.state
+            && self.submitted_at == other.submitted_at
+            && self.body == other.body
+    }
+
+    fn ordering_key(&self) -> (OffsetDateTime, u64) {
+        (self.submitted_at, self.id)
+    }
+
+    fn is_actionable_candidate(&self, latest_approved: Option<(OffsetDateTime, u64)>) -> bool {
+        matches!(
+            self.state,
+            SubmittedReviewState::Commented | SubmittedReviewState::ChangesRequested
+        ) && latest_approved.is_none_or(|approved| self.ordering_key() > approved)
+    }
+
+    fn into_owner_review(self) -> OwnerReview {
+        OwnerReview {
+            id: self.id,
+            body: self.body,
+            submitted_at: self.submitted_at_utc,
+            state: self.state.as_str().to_owned(),
+            comments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ValidatedReviewRecord {
+    Pending(PendingReviewRecord),
+    Submitted(SubmittedReviewRecord),
+}
+
+impl ValidatedReviewRecord {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Pending(p) => p.id,
+            Self::Submitted(s) => s.id,
+        }
+    }
+
+    fn login_lower(&self) -> &str {
+        match self {
+            Self::Pending(p) => &p.login_lower,
+            Self::Submitted(s) => &s.login_lower,
+        }
+    }
+
+    fn matches_evidence(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pending(a), Self::Pending(b)) => a == b,
+            (Self::Submitted(a), Self::Submitted(b)) => a.matches_evidence(b),
+            _ => false,
+        }
+    }
+
+    fn parse_json(row: Value) -> AdapterResult<Self> {
+        let Some(obj) = row.as_object() else {
+            return Err(AdapterError::malformed("invalid owner review record"));
+        };
+        // Validate reviewer identity and all row evidence BEFORE non-owner or head filtering.
+        let login = obj
+            .get("user")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_github_login(s))
+            .ok_or_else(|| AdapterError::malformed("invalid owner review user login"))?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| AdapterError::malformed("invalid owner review id"))?;
+        let state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::malformed("invalid owner review state"))?;
+        let body =
+            optional_json_string(obj, "body", "invalid owner review body")?.unwrap_or_default();
+        let login_lower = login.to_ascii_lowercase();
+        let is_pending_draft =
+            state == "PENDING" && matches!(obj.get("submitted_at"), None | Some(Value::Null));
+        if is_pending_draft {
+            Ok(Self::Pending(PendingReviewRecord::parse(
+                id,
+                login_lower,
+                obj,
+                body,
+            )?))
+        } else {
+            Ok(Self::Submitted(SubmittedReviewRecord::parse_json(
+                id,
+                login_lower,
+                obj,
+                state,
+                body,
+            )?))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedInlineComment {
+    id: u64,
+    login_lower: String,
+    review: Option<u64>,
+    body: String,
+    path: Option<String>,
+    line: Option<i64>,
+    side: Option<String>,
+    original_line: Option<i64>,
+}
+
+impl ValidatedInlineComment {
+    fn parse_json(row: Value) -> AdapterResult<Self> {
+        let Some(obj) = row.as_object() else {
+            return Err(AdapterError::malformed("invalid owner inline comment"));
+        };
+        let login = obj
+            .get("user")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_github_login(s))
+            .ok_or_else(|| AdapterError::malformed("invalid owner inline comment user login"))?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| AdapterError::malformed("invalid owner inline comment id"))?;
+        let review = match obj.get("pull_request_review_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|&rid| rid > 0).ok_or_else(|| {
+                AdapterError::malformed("invalid owner inline comment review id")
+            })?),
+        };
+        let body = optional_json_string(obj, "body", "invalid owner inline comment body")?
+            .unwrap_or_default();
+        let path = optional_json_string(obj, "path", "invalid owner inline comment path")?;
+        let line = optional_json_i64(obj, "line", "invalid owner inline comment line")?;
+        let side = optional_json_string(obj, "side", "invalid owner inline comment side")?;
+        let original_line = optional_json_i64(
+            obj,
+            "original_line",
+            "invalid owner inline comment original_line",
+        )?;
+        Ok(Self {
+            id,
+            login_lower: login.to_ascii_lowercase(),
+            review,
+            body,
+            path,
+            line,
+            side,
+            original_line,
+        })
+    }
+
+    fn from_raw(raw: RawInlineComment) -> AdapterResult<Self> {
+        if raw.id == 0 {
+            return Err(AdapterError::malformed("invalid owner inline comment id"));
+        }
+        if raw.review == Some(0) {
+            return Err(AdapterError::malformed(
+                "invalid owner inline comment review id",
+            ));
+        }
+        Ok(Self {
+            id: raw.id,
+            login_lower: String::new(),
+            review: raw.review,
+            body: raw.body.unwrap_or_default(),
+            path: raw.path,
+            line: raw.line,
+            side: raw.side,
+            original_line: raw.original_line,
+        })
+    }
+}
+
+fn latest_approved_review(
+    reviews: &[SubmittedReviewRecord],
+) -> Option<(OffsetDateTime, u64, String)> {
+    reviews
+        .iter()
+        .filter(|r| r.state == SubmittedReviewState::Approved)
+        .max_by_key(|r| r.ordering_key())
+        .map(|r| (r.submitted_at, r.id, r.submitted_at_utc.clone()))
+}
+
+fn reduce_validated_owner_reviews(
+    reviews: Vec<SubmittedReviewRecord>,
+    latest_approved: Option<(OffsetDateTime, u64, String)>,
+    comments: Vec<ValidatedInlineComment>,
     ignored_non_owner: usize,
 ) -> OwnerReviewSummary {
-    let approved: Option<(String, u64)> = reviews
-        .iter()
-        .filter(|r| r.state == "APPROVED")
-        .map(|r| (r.submitted_at.clone(), r.id))
-        .max();
-    let (approved_ts, approved_id) = match &approved {
-        Some((ts, id)) => (ts.as_str(), *id),
-        None => ("", 0),
-    };
-    let approved_at = approved.as_ref().map(|(ts, _)| ts.clone());
+    let approved_key = latest_approved.as_ref().map(|(ts, id, _)| (*ts, *id));
+    let approved_at = latest_approved.map(|(_, _, raw)| raw);
 
     let mut indexed: BTreeMap<u64, (OwnerReview, BTreeMap<u64, OwnerInlineComment>)> =
         BTreeMap::new();
     for review in reviews {
-        if !matches!(review.state.as_str(), "COMMENTED" | "CHANGES_REQUESTED") {
+        if !review.is_actionable_candidate(approved_key) {
             continue;
         }
-        if (review.submitted_at.as_str(), review.id) <= (approved_ts, approved_id) {
-            continue;
-        }
-        indexed.insert(
-            review.id,
-            (
-                OwnerReview {
-                    id: review.id,
-                    body: review.body.unwrap_or_default(),
-                    submitted_at: review.submitted_at,
-                    state: review.state,
-                    comments: Vec::new(),
-                },
-                BTreeMap::new(),
-            ),
-        );
+        indexed.insert(review.id, (review.into_owner_review(), BTreeMap::new()));
     }
 
     for item in comments {
         let Some(review_id) = item.review else {
             continue;
         };
-        let body = item.body.unwrap_or_default();
-        if body.trim().is_empty() {
+        if item.body.trim().is_empty() {
             continue;
         }
         if let Some((_, comment_map)) = indexed.get_mut(&review_id) {
@@ -1086,7 +1487,7 @@ pub fn reduce_owner_reviews(
                 item.id,
                 OwnerInlineComment {
                     id: item.id,
-                    body,
+                    body: item.body,
                     path: item.path,
                     line: item.line,
                     side: item.side,
@@ -1100,7 +1501,12 @@ pub fn reduce_owner_reviews(
         .into_values()
         .filter_map(|(mut review, comment_map)| {
             review.comments = comment_map.into_values().collect();
-            if !review.body.trim().is_empty() || !review.comments.is_empty() {
+            // Always preserve unsuperseded `CHANGES_REQUESTED` reviews independently of display
+            // body or inline comments so a bodyless blocking review can never appear clean.
+            if review.state == SubmittedReviewState::ChangesRequested.as_str()
+                || !review.body.trim().is_empty()
+                || !review.comments.is_empty()
+            {
                 Some(review)
             } else {
                 None
@@ -1113,6 +1519,838 @@ pub fn reduce_owner_reviews(
         approved_at,
         ignored_non_owner,
     }
+}
+
+/// Streaming page-by-page validator/accumulator for GitHub PR review pages.
+///
+/// Shared by both [`GhCliClient::owner_reviews`] and
+/// [`crate::github_http::HttpGitHubClient::owner_reviews`] so CLI and HTTP transports validate
+/// every review row and cross-page duplicate-ID invariant before following the next pagination
+/// link, without buffering unvalidated pages in memory.
+pub(crate) struct OwnerReviewsAccumulator {
+    head_lower: String,
+    owner_lower: String,
+    seen_by_id: BTreeMap<u64, ValidatedReviewRecord>,
+}
+
+impl OwnerReviewsAccumulator {
+    pub(crate) fn new(head: &str, owner: &str) -> AdapterResult<Self> {
+        if !is_valid_github_login(owner) {
+            return Err(AdapterError::malformed("invalid owner login"));
+        }
+        if !is_valid_commit_sha(head) {
+            return Err(AdapterError::malformed("invalid head commit SHA"));
+        }
+        Ok(Self {
+            head_lower: head.to_ascii_lowercase(),
+            owner_lower: owner.to_ascii_lowercase(),
+            seen_by_id: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn ingest_page(&mut self, rows: Vec<Value>) -> AdapterResult<()> {
+        // Normalize and deduplicate ALL rows (owner and non-owner) across pages and commits
+        // BEFORE filtering so conflicting duplicate IDs always fail closed on the offending page
+        // while identical pagination overlaps count once.
+        for row in rows {
+            let record = ValidatedReviewRecord::parse_json(row)?;
+            let id = record.id();
+            if let Some(prev) = self.seen_by_id.get(&id) {
+                if !prev.matches_evidence(&record) {
+                    return Err(AdapterError::malformed(
+                        "conflicting duplicate owner review id",
+                    ));
+                }
+                continue;
+            }
+            self.seen_by_id.insert(id, record);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_reviews(self) -> ParsedOwnerReviews {
+        let mut head_owner_reviews = Vec::new();
+        let mut ignored_non_owner = 0usize;
+        for record in self.seen_by_id.into_values() {
+            if record.login_lower() != self.owner_lower {
+                ignored_non_owner += 1;
+                continue;
+            }
+            if let ValidatedReviewRecord::Submitted(submitted) = record {
+                if submitted.commit_id == self.head_lower {
+                    head_owner_reviews.push(submitted);
+                }
+            }
+        }
+
+        let latest_approved = latest_approved_review(&head_owner_reviews);
+        ParsedOwnerReviews {
+            owner_lower: self.owner_lower,
+            head_owner_reviews,
+            latest_approved,
+            ignored_non_owner,
+            seen_comments_by_id: BTreeMap::new(),
+        }
+    }
+}
+
+/// Validated owner review rows awaiting optional page-by-page inline-comment ingestion and final
+/// reduction.
+pub(crate) struct ParsedOwnerReviews {
+    owner_lower: String,
+    head_owner_reviews: Vec<SubmittedReviewRecord>,
+    latest_approved: Option<(OffsetDateTime, u64, String)>,
+    ignored_non_owner: usize,
+    seen_comments_by_id: BTreeMap<u64, ValidatedInlineComment>,
+}
+
+impl ParsedOwnerReviews {
+    pub(crate) fn needs_inline_comments(&self) -> bool {
+        let approved_key = self.latest_approved.as_ref().map(|(ts, id, _)| (*ts, *id));
+        self.head_owner_reviews
+            .iter()
+            .any(|r| r.is_actionable_candidate(approved_key))
+    }
+
+    pub(crate) fn ingest_comment_page(&mut self, rows: Vec<Value>) -> AdapterResult<()> {
+        for row in rows {
+            let comment = ValidatedInlineComment::parse_json(row)?;
+            insert_validated_inline_comment(&mut self.seen_comments_by_id, comment)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> OwnerReviewSummary {
+        let mut owner_comments = Vec::new();
+        let mut ignored_comments = 0usize;
+        for comment in self.seen_comments_by_id.into_values() {
+            if comment.login_lower != self.owner_lower {
+                ignored_comments += 1;
+                continue;
+            }
+            owner_comments.push(comment);
+        }
+
+        reduce_validated_owner_reviews(
+            self.head_owner_reviews,
+            self.latest_approved,
+            owner_comments,
+            self.ignored_non_owner + ignored_comments,
+        )
+    }
+}
+
+fn insert_validated_inline_comment(
+    seen_by_id: &mut BTreeMap<u64, ValidatedInlineComment>,
+    comment: ValidatedInlineComment,
+) -> AdapterResult<()> {
+    if let Some(prev) = seen_by_id.get(&comment.id) {
+        if prev != &comment {
+            return Err(AdapterError::malformed(
+                "conflicting duplicate owner inline comment id",
+            ));
+        }
+        return Ok(());
+    }
+    seen_by_id.insert(comment.id, comment);
+    Ok(())
+}
+
+/// Reduce raw owner reviews + inline comments, letting a later `APPROVED`
+/// review on the same commit supersede older `CHANGES_REQUESTED`/`COMMENTED`.
+///
+/// Fails closed with [`AdapterError::Malformed`] on invalid IDs, non-canonical states,
+/// unparseable timestamps, or conflicting duplicate review/comment IDs while tolerating
+/// identical pagination overlaps and preserving bodyless unsuperseded `CHANGES_REQUESTED`
+/// reviews independently of display content.
+pub fn reduce_owner_reviews(
+    reviews: Vec<RawOwnerReview>,
+    comments: Vec<RawInlineComment>,
+    ignored_non_owner: usize,
+) -> AdapterResult<OwnerReviewSummary> {
+    let mut seen_reviews: BTreeMap<u64, SubmittedReviewRecord> = BTreeMap::new();
+    for review in reviews {
+        let record = SubmittedReviewRecord::from_raw(review)?;
+        if let Some(prev) = seen_reviews.get(&record.id) {
+            if !prev.matches_evidence(&record) {
+                return Err(AdapterError::malformed(
+                    "conflicting duplicate owner review id",
+                ));
+            }
+            continue;
+        }
+        seen_reviews.insert(record.id, record);
+    }
+
+    let validated_reviews: Vec<SubmittedReviewRecord> = seen_reviews.into_values().collect();
+    let latest_approved = latest_approved_review(&validated_reviews);
+    let mut seen_comments: BTreeMap<u64, ValidatedInlineComment> = BTreeMap::new();
+    for comment in comments {
+        insert_validated_inline_comment(
+            &mut seen_comments,
+            ValidatedInlineComment::from_raw(comment)?,
+        )?;
+    }
+
+    Ok(reduce_validated_owner_reviews(
+        validated_reviews,
+        latest_approved,
+        seen_comments.into_values().collect(),
+        ignored_non_owner,
+    ))
+}
+
+/// Decode a strict UTF-8 JSON array response page while rejecting duplicate object keys.
+pub(crate) fn parse_strict_json_array_bytes(bytes: &[u8]) -> AdapterResult<Vec<Value>> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| AdapterError::malformed("Invalid UTF-8 JSON response body from GitHub"))?;
+    let page = parse_json_no_duplicate_keys(raw)
+        .map_err(|_| AdapterError::malformed("Invalid owner review JSON from GitHub"))?;
+    let Value::Array(arr) = page else {
+        return Err(AdapterError::malformed(
+            "GitHub paginated endpoint returned non-array",
+        ));
+    };
+    Ok(arr)
+}
+
+/// Trim HTTP optional whitespace (RFC 9110 OWS: SP and HTAB only).
+fn trim_ows(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t'))
+}
+
+/// Validate an RFC 9110 / RFC 7230 HTTP `token` (`1*tchar`).
+fn is_valid_http_token_bytes(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_http_token(s: &str) -> bool {
+    is_valid_http_token_bytes(s.as_bytes())
+}
+
+fn split_link_values(header: &str) -> AdapterResult<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_angles = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in header.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if in_angles {
+            match ch {
+                '>' => in_angles = false,
+                '<' => {
+                    return Err(AdapterError::malformed(
+                        "Malformed GitHub Link pagination header",
+                    ));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '<' => in_angles = true,
+            '>' => {
+                return Err(AdapterError::malformed(
+                    "Malformed GitHub Link pagination header",
+                ));
+            }
+            '"' => in_quotes = true,
+            ',' => {
+                parts.push(trim_ows(&header[start..idx]));
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_angles || in_quotes || escaped {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link pagination header",
+        ));
+    }
+    parts.push(trim_ows(&header[start..]));
+    Ok(parts)
+}
+
+fn is_uri_unreserved_or_sub_delim(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+fn is_uri_pchar(b: u8) -> bool {
+    is_uri_unreserved_or_sub_delim(b) || matches!(b, b':' | b'@')
+}
+
+fn is_valid_pct_seq(s: &str, allowed: impl Fn(u8) -> bool) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !allowed(b) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_valid_uri_authority(authority: &str, require_host: bool) -> bool {
+    let (userinfo, host_port) = match authority.split_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, authority),
+    };
+    if userinfo
+        .is_some_and(|u| !is_valid_pct_seq(u, |b| is_uri_unreserved_or_sub_delim(b) || b == b':'))
+    {
+        return false;
+    }
+    let (host, port) = if host_port.starts_with('[') {
+        let Some(close_idx) = host_port.find(']') else {
+            return false;
+        };
+        let literal = &host_port[..=close_idx];
+        let rest = &host_port[close_idx + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(p) = rest.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        let inner = &literal[1..literal.len() - 1];
+        if inner.is_empty()
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            || url::Host::parse(literal).is_err()
+        {
+            return false;
+        }
+        (literal, port)
+    } else {
+        let (h, p) = match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        };
+        if !is_valid_pct_seq(h, is_uri_unreserved_or_sub_delim) {
+            return false;
+        }
+        (h, p)
+    };
+    if require_host && host.is_empty() {
+        return false;
+    }
+    !port.is_some_and(|p| {
+        !p.is_empty() && (!p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err())
+    })
+}
+
+/// Component-aware RFC 3986 URI / URI-reference validation (scheme, authority/IP-literal,
+/// pchar path, query, fragment, well-formed `%XX` escapes, and `http:`/`https:` authority-slash
+/// syntax) run before `Url::parse` so invalid delimiters (e.g. `\`, `[` in path/query, second `#`
+/// in fragment) or WHATWG scheme-slash repairs cannot slip past on either `next` or non-`next`
+/// Link entries or extension relations.
+fn is_valid_rfc3986_uri(raw: &str, require_absolute: bool) -> bool {
+    let (before_frag, frag) = match raw.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (raw, None),
+    };
+    if frag.is_some_and(|f| !is_valid_pct_seq(f, |b| is_uri_pchar(b) || matches!(b, b'/' | b'?'))) {
+        return false;
+    }
+    let (before_query, query) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (before_frag, None),
+    };
+    if query.is_some_and(|q| !is_valid_pct_seq(q, |b| is_uri_pchar(b) || matches!(b, b'/' | b'?')))
+    {
+        return false;
+    }
+
+    // RFC 3986 §3.1 / §4.2: a ':' before the first '/' introduces a scheme; otherwise this is a
+    // relative reference (path-noscheme forbids ':' in the first path segment).
+    let scheme_colon = before_query
+        .find([':', '/'])
+        .filter(|&idx| before_query.as_bytes()[idx] == b':');
+    if let Some(colon_idx) = scheme_colon {
+        let scheme = &before_query[..colon_idx];
+        let sbytes = scheme.as_bytes();
+        if sbytes.is_empty()
+            || !sbytes[0].is_ascii_alphabetic()
+            || !sbytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return false;
+        }
+        let hier = &before_query[colon_idx + 1..];
+        let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        if let Some(after_slashes) = hier.strip_prefix("//") {
+            let (authority, path) = match after_slashes.split_once('/') {
+                Some((a, p)) => (a, p),
+                None => (after_slashes, ""),
+            };
+            if !is_valid_uri_authority(authority, is_http)
+                || !is_valid_pct_seq(path, |b| is_uri_pchar(b) || b == b'/')
+            {
+                return false;
+            }
+        } else if is_http || !is_valid_pct_seq(hier, |b| is_uri_pchar(b) || b == b'/') {
+            return false;
+        }
+        true
+    } else {
+        if require_absolute {
+            return false;
+        }
+        if let Some(after_slashes) = before_query.strip_prefix("//") {
+            let (authority, path) = match after_slashes.split_once('/') {
+                Some((a, p)) => (a, p),
+                None => (after_slashes, ""),
+            };
+            is_valid_uri_authority(authority, false)
+                && is_valid_pct_seq(path, |b| is_uri_pchar(b) || b == b'/')
+        } else {
+            is_valid_pct_seq(before_query, |b| is_uri_pchar(b) || b == b'/')
+        }
+    }
+}
+
+/// Parse an absolute RFC 3986 URI after strict component-aware validation.
+fn parse_strict_rfc3986_url(raw: &str) -> Option<Url> {
+    if raw.is_empty() || !is_valid_rfc3986_uri(raw, true) {
+        return None;
+    }
+    Url::parse(raw).ok()
+}
+
+fn split_link_params(link_value: &str) -> AdapterResult<(&str, Vec<&str>)> {
+    if !link_value.starts_with('<') {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link pagination header",
+        ));
+    }
+    let Some(close_idx) = link_value.find('>') else {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link pagination header",
+        ));
+    };
+    let target = &link_value[1..close_idx];
+    if !is_valid_rfc3986_uri(target, false) {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link pagination header",
+        ));
+    }
+    let rest = trim_ows(&link_value[close_idx + 1..]);
+    if rest.is_empty() {
+        return Ok((target, Vec::new()));
+    }
+    if !rest.starts_with(';') {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link pagination header",
+        ));
+    }
+    let mut params = Vec::new();
+    let mut start = 1usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices().skip(1) {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '<' | '>' => {
+                return Err(AdapterError::malformed(
+                    "Malformed GitHub Link pagination header",
+                ));
+            }
+            ';' => {
+                params.push(trim_ows(&rest[start..idx]));
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || escaped {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link pagination header",
+        ));
+    }
+    params.push(trim_ows(&rest[start..]));
+    Ok((target, params))
+}
+
+fn is_valid_reg_rel_type(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+enum LinkParamValue<'a> {
+    Token(&'a str),
+    Quoted(String),
+}
+
+fn parse_quoted_string(raw: &str) -> AdapterResult<String> {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link quoted parameter",
+        ));
+    };
+    let mut unquoted = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            unquoted.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Err(AdapterError::malformed(
+                "Malformed GitHub Link quoted parameter",
+            ));
+        } else {
+            unquoted.push(ch);
+        }
+    }
+    if escaped {
+        return Err(AdapterError::malformed(
+            "Malformed GitHub Link quoted parameter",
+        ));
+    }
+    Ok(unquoted)
+}
+
+fn parse_link_param_value(raw: &str) -> AdapterResult<LinkParamValue<'_>> {
+    let trimmed = trim_ows(raw);
+    if trimmed.starts_with('"') {
+        Ok(LinkParamValue::Quoted(parse_quoted_string(trimmed)?))
+    } else if is_valid_http_token(trimmed) {
+        Ok(LinkParamValue::Token(trimmed))
+    } else {
+        Err(AdapterError::malformed(
+            "Malformed GitHub Link parameter value",
+        ))
+    }
+}
+
+fn rel_param_is_next(value: &LinkParamValue<'_>) -> AdapterResult<bool> {
+    match value {
+        LinkParamValue::Token(token) => {
+            if !is_valid_reg_rel_type(token) {
+                return Err(AdapterError::malformed(
+                    "Malformed GitHub Link rel parameter",
+                ));
+            }
+            Ok(token.eq_ignore_ascii_case("next"))
+        }
+        LinkParamValue::Quoted(unquoted) => {
+            // RFC 8288 §3.3 + RFC 3986: quoted `relation-types` are `relation-type *( 1*SP
+            // relation-type )` where every token is printable ASCII graphic (`reg-rel-type` or
+            // RFC 3986 URI), with no leading/trailing SP and no non-SP whitespace or controls
+            // (ASCII or Unicode).
+            if unquoted.is_empty()
+                || unquoted.starts_with(' ')
+                || unquoted.ends_with(' ')
+                || unquoted.bytes().any(|b| b != b' ' && !b.is_ascii_graphic())
+            {
+                return Err(AdapterError::malformed(
+                    "Malformed GitHub Link rel parameter",
+                ));
+            }
+            let mut is_next = false;
+            for token in unquoted.split(' ').filter(|s| !s.is_empty()) {
+                if !is_valid_reg_rel_type(token) && parse_strict_rfc3986_url(token).is_none() {
+                    return Err(AdapterError::malformed(
+                        "Malformed GitHub Link rel parameter",
+                    ));
+                }
+                if token.eq_ignore_ascii_case("next") {
+                    is_next = true;
+                }
+            }
+            Ok(is_next)
+        }
+    }
+}
+
+/// Decode a raw `Link` header field value as strict UTF-8 without ASCII control bytes
+/// (other than HTAB) and trim outer HTTP OWS (SP and HTAB only).
+pub(crate) fn decode_link_header_bytes(bytes: &[u8]) -> AdapterResult<&str> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| AdapterError::malformed("Unreadable GitHub Link pagination header"))?;
+    if text.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(AdapterError::malformed(
+            "Unreadable GitHub Link pagination header",
+        ));
+    }
+    Ok(trim_ows(text))
+}
+
+/// Extract RFC 8288 `rel="next"` URL across one or more `Link` header field values while
+/// enforcing same-origin / no-userinfo safety and rejecting malformed syntax or ambiguous
+/// distinct `next` targets within a header or across split headers.
+pub(crate) fn parse_next_link_values<S: AsRef<str>>(
+    headers: &[S],
+    expected_base: &str,
+) -> AdapterResult<Option<String>> {
+    let base_url = Url::parse(expected_base)
+        .map_err(|e| AdapterError::refused(None, format!("invalid GitHub API base URL: {e}")))?;
+    let mut found: Option<String> = None;
+
+    for header in headers {
+        let header = decode_link_header_bytes(header.as_ref().as_bytes())?;
+        for part in split_link_values(header)? {
+            if part.is_empty() {
+                continue;
+            }
+            let (target, params) = split_link_params(part)?;
+            let mut rel_count = 0usize;
+            let mut is_next = false;
+            for seg in params {
+                if seg.is_empty() {
+                    continue;
+                }
+                let Some((raw_key, raw_val)) = seg.split_once('=') else {
+                    if !is_valid_http_token(seg)
+                        || seg.eq_ignore_ascii_case("rel")
+                        || seg.eq_ignore_ascii_case("anchor")
+                    {
+                        return Err(AdapterError::malformed("Malformed GitHub Link parameter"));
+                    }
+                    continue;
+                };
+                let key = trim_ows(raw_key);
+                if !is_valid_http_token(key) {
+                    return Err(AdapterError::malformed("Malformed GitHub Link parameter"));
+                }
+                let value = parse_link_param_value(raw_val)?;
+                if key.eq_ignore_ascii_case("anchor") {
+                    return Err(AdapterError::malformed(
+                        "Unsupported GitHub Link anchor parameter",
+                    ));
+                }
+                if !key.eq_ignore_ascii_case("rel") {
+                    continue;
+                }
+                rel_count += 1;
+                if rel_count > 1 {
+                    return Err(AdapterError::malformed(
+                        "Ambiguous GitHub Link rel parameter",
+                    ));
+                }
+                if rel_param_is_next(&value)? {
+                    is_next = true;
+                }
+            }
+            if rel_count == 0 {
+                return Err(AdapterError::malformed("Missing GitHub Link rel parameter"));
+            }
+            if !is_next {
+                continue;
+            }
+            let parsed = parse_strict_rfc3986_url(target).ok_or_else(|| {
+                AdapterError::malformed("Invalid URL in GitHub Link rel=next header")
+            })?;
+            let raw_authority_has_userinfo = target
+                .split_once("://")
+                .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+                .is_some_and(|authority| authority.contains('@'));
+            if parsed.scheme() != base_url.scheme()
+                || parsed.host_str() != base_url.host_str()
+                || parsed.port_or_known_default() != base_url.port_or_known_default()
+                || raw_authority_has_userinfo
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(AdapterError::refused(
+                    None,
+                    "Refused cross-origin or credentialed GitHub pagination link",
+                ));
+            }
+            let next_str = parsed.to_string();
+            if let Some(prev) = &found {
+                if prev != &next_str {
+                    return Err(AdapterError::malformed(
+                        "Conflicting GitHub Link rel=next headers",
+                    ));
+                }
+            } else {
+                found = Some(next_str);
+            }
+        }
+    }
+
+    Ok(found)
+}
+
+pub(crate) fn canonical_pagination_url(raw: &str) -> AdapterResult<String> {
+    let mut parsed =
+        Url::parse(raw).map_err(|_| AdapterError::malformed("Invalid GitHub pagination URL"))?;
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
+}
+
+fn is_valid_http_version(proto: &str) -> bool {
+    let Some(ver) = proto.strip_prefix("HTTP/") else {
+        return false;
+    };
+    match ver.as_bytes() {
+        [major] => matches!(major, b'2' | b'3'),
+        [major, b'.', minor] => matches!(
+            (major, minor),
+            (b'1', b'0' | b'1') | (b'2', b'0') | (b'3', b'0')
+        ),
+        _ => false,
+    }
+}
+
+fn parse_gh_include_response(stdout: &[u8]) -> AdapterResult<(Vec<String>, &[u8])> {
+    let mut pos = 0usize;
+    let mut status_seen = false;
+    let mut link_headers = Vec::new();
+    while pos < stdout.len() {
+        let Some(rel_nl) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            return Err(AdapterError::malformed(
+                "Invalid HTTP header framing from gh api --include",
+            ));
+        };
+        let nl_idx = pos + rel_nl;
+        let mut line = &stdout[pos..nl_idx];
+        if let Some(stripped) = line.strip_suffix(b"\r") {
+            line = stripped;
+        }
+        pos = nl_idx + 1;
+
+        if !status_seen {
+            let status_line = std::str::from_utf8(line).map_err(|_| {
+                AdapterError::malformed("Invalid HTTP status line from gh api --include")
+            })?;
+            if status_line
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            {
+                return Err(AdapterError::malformed(
+                    "Invalid HTTP status line from gh api --include",
+                ));
+            }
+            let Some((proto, after_proto)) = status_line.split_once(' ') else {
+                return Err(AdapterError::malformed(
+                    "Unexpected HTTP status line from gh api --include",
+                ));
+            };
+            let code = match after_proto.split_once(' ') {
+                Some((c, _)) => c,
+                None => after_proto,
+            };
+            if !is_valid_http_version(proto)
+                || code.len() != 3
+                || !code.starts_with('2')
+                || !code.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(AdapterError::malformed(
+                    "Unexpected HTTP status line from gh api --include",
+                ));
+            }
+            status_seen = true;
+            continue;
+        }
+
+        if line.is_empty() {
+            return Ok((link_headers, &stdout[pos..]));
+        }
+
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            return Err(AdapterError::malformed(
+                "Unsupported folded HTTP header from gh api --include",
+            ));
+        }
+        let Some(colon_idx) = line.iter().position(|&b| b == b':') else {
+            return Err(AdapterError::malformed(
+                "Invalid HTTP header line from gh api --include",
+            ));
+        };
+        let name = &line[..colon_idx];
+        if !is_valid_http_token_bytes(name) {
+            return Err(AdapterError::malformed(
+                "Invalid HTTP header name from gh api --include",
+            ));
+        }
+        if name.eq_ignore_ascii_case(b"link") {
+            let value = decode_link_header_bytes(&line[colon_idx + 1..])?;
+            link_headers.push(value.to_owned());
+        }
+    }
+
+    Err(AdapterError::malformed(
+        "Missing HTTP header terminator from gh api --include",
+    ))
 }
 
 fn truncate_subsec(ts: OffsetDateTime) -> OffsetDateTime {
@@ -1865,46 +3103,57 @@ impl GhCliClient {
         }
     }
 
-    async fn owner_records_jsonl(
+    async fn paginate_array_strict<F>(
         &self,
-        endpoint: &str,
-        owner: &str,
-        projection: &str,
-    ) -> AdapterResult<(Vec<Value>, usize)> {
-        let owner_json = serde_json::to_string(&owner.to_ascii_lowercase())
-            .map_err(|err| AdapterError::malformed(format!("invalid owner login: {err}")))?;
-        let condition = format!(r#"((.user.login // "") | ascii_downcase) == {owner_json}"#);
-        let jq = format!(
-            ".[] | if {condition} then ({projection}) else {{\"ignored\":true}} end | @json"
-        );
-        let output = self
-            .run_gh_lines(
+        initial_path: &str,
+        mut on_page: F,
+    ) -> AdapterResult<()>
+    where
+        F: FnMut(Vec<Value>) -> AdapterResult<()>,
+    {
+        let initial_url = canonical_pagination_url(&format!(
+            "{CLI_GITHUB_API_BASE_URL}/{}",
+            initial_path.trim_start_matches('/')
+        ))?;
+        let mut next_url = Some(initial_url);
+        let mut seen_urls: BTreeSet<String> = BTreeSet::new();
+
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            if !seen_urls.insert(url.clone()) {
+                return Err(AdapterError::malformed("GitHub pagination loop detected"));
+            }
+            // Pass the full validated origin-locked URL with `--hostname github.com` and `--` so
+            // URL-shaped paths such as `/https://other.example/` or leading dashes can never
+            // pivot origin or be interpreted as CLI flags.
+            let spec = self.gh_spec(
                 vec![
                     "api".into(),
-                    "--paginate".into(),
-                    format!("{endpoint}?per_page=100"),
-                    "--jq".into(),
-                    jq,
+                    "--include".into(),
+                    "--hostname".into(),
+                    "github.com".into(),
+                    "--".into(),
+                    url,
                 ],
                 Duration::from_secs(30),
-            )
-            .await?;
-        let mut kept = Vec::new();
-        let mut ignored = 0usize;
-        for line in output.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let row: Value = serde_json::from_str(line).map_err(|err| {
-                AdapterError::malformed(format!("invalid review JSON line: {err}"))
-            })?;
-            if row.get("ignored").and_then(Value::as_bool) == Some(true) {
-                ignored += 1;
-            } else {
-                kept.push(row);
+            );
+            let out = run_checked(self.runner.as_ref(), spec).await?;
+            let (link_headers, body_bytes) = parse_gh_include_response(&out.stdout)?;
+            let link_next = parse_next_link_values(&link_headers, CLI_GITHUB_API_BASE_URL)?;
+            let arr = parse_strict_json_array_bytes(body_bytes)?;
+            on_page(arr)?;
+            if let Some(candidate) = link_next {
+                next_url = Some(canonical_pagination_url(&candidate)?);
             }
         }
-        Ok((kept, ignored))
+        if next_url.is_some() {
+            return Err(AdapterError::malformed(
+                "GitHub pagination exceeded page cap",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2486,60 +3735,20 @@ impl GitHub for GhCliClient {
         head: &str,
         owner: &str,
     ) -> AdapterResult<OwnerReviewSummary> {
+        let mut reviews = OwnerReviewsAccumulator::new(head, owner)?;
         let base_endpoint = format!("repos/{repository}/pulls/{number}");
-        let head_json = serde_json::to_string(head)
-            .map_err(|err| AdapterError::malformed(format!("invalid head SHA: {err}")))?;
-        let review_projection = format!(
-            "select(.commit_id == {head_json} and .submitted_at != null) | {{id,body,submitted_at,state}}"
-        );
-        let (raw_review_values, mut ignored) = self
-            .owner_records_jsonl(
-                &format!("{base_endpoint}/reviews"),
-                owner,
-                &review_projection,
-            )
-            .await?;
-
-        let mut raw_reviews = Vec::with_capacity(raw_review_values.len());
-        for value in raw_review_values {
-            let review: RawOwnerReview = serde_json::from_value(value).map_err(|err| {
-                AdapterError::malformed(format!("invalid owner review record: {err}"))
-            })?;
-            raw_reviews.push(review);
-        }
-
-        let has_candidate = {
-            let approved = raw_reviews
-                .iter()
-                .filter(|r| r.state == "APPROVED")
-                .map(|r| (r.submitted_at.as_str(), r.id))
-                .max()
-                .unwrap_or(("", 0));
-            raw_reviews.iter().any(|r| {
-                matches!(r.state.as_str(), "COMMENTED" | "CHANGES_REQUESTED")
-                    && (r.submitted_at.as_str(), r.id) > approved
+        self.paginate_array_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
+            reviews.ingest_page(page)
+        })
+        .await?;
+        let mut parsed = reviews.finish_reviews();
+        if parsed.needs_inline_comments() {
+            self.paginate_array_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
+                parsed.ingest_comment_page(page)
             })
-        };
-
-        let mut raw_comments = Vec::new();
-        if has_candidate {
-            let (comment_values, ignored_comments) = self
-                .owner_records_jsonl(
-                    &format!("{base_endpoint}/comments"),
-                    owner,
-                    "{id,review:.pull_request_review_id,body,path,line,side,original_line}",
-                )
-                .await?;
-            ignored += ignored_comments;
-            for value in comment_values {
-                let comment: RawInlineComment = serde_json::from_value(value).map_err(|err| {
-                    AdapterError::malformed(format!("invalid owner inline comment: {err}"))
-                })?;
-                raw_comments.push(comment);
-            }
+            .await?;
         }
-
-        Ok(reduce_owner_reviews(raw_reviews, raw_comments, ignored))
+        Ok(parsed.finish())
     }
 
     async fn investigate_flaky_rerun(
@@ -3133,5 +4342,421 @@ mod tests {
                 AdapterError::Malformed { message } if message == "Expected a GitHub pull request URL"
             ));
         }
+    }
+
+    #[test]
+    fn parse_rfc3339_utc_enforces_strict_syntax_and_checked_utc_range() {
+        let whole = parse_rfc3339_utc("2026-12-30T11:00:00Z").unwrap();
+        let frac = parse_rfc3339_utc("2026-12-30T11:00:00.500Z").unwrap();
+        assert!(frac > whole);
+        assert_eq!(frac.nanosecond(), 500_000_000);
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-30t13:00:00.500+02:00").unwrap(),
+            frac
+        );
+        assert!(parse_rfc3339_utc("0000-01-01T01:00:00+01:00").is_ok());
+        assert!(parse_rfc3339_utc("9999-12-31T22:59:59-01:00").is_ok());
+        let ns_a = parse_rfc3339_utc("2026-12-30T11:00:00.123456788Z").unwrap();
+        let ns_b = parse_rfc3339_utc("2026-12-30T11:00:00.123456789Z").unwrap();
+        assert!(ns_b > ns_a);
+        assert!(parse_rfc3339_utc("2016-12-31T23:59:59.999999999Z").is_ok());
+
+        for bad in [
+            "",
+            "2026-12-30T11:00:00",
+            "2026-12-30X11:00:00Z",
+            "2026-12-30 11:00:00Z",
+            " 2026-12-30T11:00:00Z",
+            "2026-12-30T11:00:00Z\n",
+            "2026-12-30T11:00:00.Z",
+            "2026-12-30T11:00:00.1234567891Z",
+            "2026-12-30T11:00:00.1234567892Z",
+            "2016-12-31T23:59:60Z",
+            "2016-12-31T23:59:60.500Z",
+            "2016-12-31T23:59:60+00:00",
+            "2026-12-30T11:00:00+01:00:00",
+            "9999-12-31T23:59:59-01:00",
+            "0000-01-01T00:00:00+01:00",
+        ] {
+            assert!(
+                matches!(parse_rfc3339_utc(bad), Err(AdapterError::Malformed { .. })),
+                "expected malformed timestamp for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_valid_github_login_accepts_users_bots_and_rejects_punctuation() {
+        for ok in [
+            "a",
+            "operator",
+            "OpErAtOr",
+            "foo-bar-1",
+            "jdoe_acme",
+            "coderabbitai[bot]",
+            "github-actions[bot]",
+        ] {
+            assert!(is_valid_github_login(ok), "expected valid login {ok:?}");
+        }
+        for bad in [
+            "",
+            " operator ",
+            "operator\n",
+            "@operator",
+            "operator/",
+            "operator.name",
+            "-operator",
+            "operator-",
+            "_operator",
+            "operator_",
+            "op--er",
+            "op__er",
+            "op-_er",
+            "[bot]",
+            "operator[admin]",
+            "operator[bot]extra",
+            "operator[bot][bot]",
+            &"a".repeat(40),
+        ] {
+            assert!(
+                !is_valid_github_login(bad),
+                "expected invalid login {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_next_link_values_handles_case_quoting_split_headers_and_conflicts() {
+        let base = "https://api.github.com";
+        let repo_id = parse_next_link_values(
+            &[
+                r#"<https://api.github.com/repos/a/b/pulls/1/reviews?page=1>; title="a, b; rel=next"; rel="prev""#,
+                r#"<https://api.github.com/repositories/42/pulls/1/reviews?page=2>; REL="Next""#,
+            ],
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            repo_id.as_deref(),
+            Some("https://api.github.com/repositories/42/pulls/1/reviews?page=2")
+        );
+
+        let identical_dup = parse_next_link_values(
+            &[
+                "\t <https://api.github.com/repositories/42/pulls/1/reviews?page=2&cursor=a%3Db>\t;\ttitle\t=\t\"caf\u{00e9}\"\t;\trel\t=\tnext\t",
+                r#"<https://api.github.com:443/repositories/42/pulls/1/reviews?page=2&cursor=a%3Db>; title*=UTF-8''caf%C3%A9;  rel = "https://example.org/rel%20custom   urn:example:rel  next" "#,
+            ],
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            identical_dup.as_deref(),
+            Some("https://api.github.com/repositories/42/pulls/1/reviews?page=2&cursor=a%3Db")
+        );
+
+        // Valid relative non-next reference, bracketed IPv6 literal, and escaped delimiters.
+        let relative_and_ipv6 = parse_next_link_values(
+            &[
+                r#"</repos/a/b/pulls/1/reviews?page=1>; rel="prev", <http://[::1]:8080/p%5B1%5D?q=a%23b#sec%231>; rel="first", <https://api.github.com/repositories/42/pulls/1/reviews?page=2&tag=%5Bok%5D>; rel="https://example.org/rel%231 next""#,
+            ],
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            relative_and_ipv6.as_deref(),
+            Some("https://api.github.com/repositories/42/pulls/1/reviews?page=2&tag=%5Bok%5D")
+        );
+        let ipv6_next = parse_next_link_values(
+            &[r#"<http://[::1]:8080/repos/a/b/pulls/1/reviews?page=2>; rel="next""#],
+            "http://[::1]:8080",
+        )
+        .unwrap();
+        assert_eq!(
+            ipv6_next.as_deref(),
+            Some("http://[::1]:8080/repos/a/b/pulls/1/reviews?page=2")
+        );
+        // Valid '@' outside authority (in path, query, and fragment) remains allowed.
+        let at_outside_authority = parse_next_link_values(
+            &[
+                r#"<https://api.github.com/repositories/42/@team/reviews?page=2&actor=a@b#tag@1>; rel="next""#,
+            ],
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            at_outside_authority.as_deref(),
+            Some("https://api.github.com/repositories/42/@team/reviews?page=2&actor=a@b#tag@1")
+        );
+
+        for malformed in [
+            vec![
+                r#"<https://api.github.com/p?page=2>; rel="next", <https://api.github.com/p?page=3>; rel="next""#,
+            ],
+            vec![
+                r#"<https://api.github.com/p?page=2>; rel="next""#,
+                r#"<https://api.github.com/p?page=3>; rel="next""#,
+            ],
+            vec![
+                r#"<https://api.github.com/p?page=1>; rel="prev", <https://api.github.com/p?page=2"#,
+            ],
+            vec![
+                r#"<https://api.github.com/p?page=1>; title="x"; <https://api.github.com/p?page=2>; rel="next""#,
+            ],
+            // Missing required rel parameter on any nonempty Link entry.
+            vec![r#"<https://api.github.com/p?page=2>; title="next""#],
+            vec![r#"<https://api.github.com/p?page=2>"#],
+            vec![
+                r#"<https://api.github.com/p?page=2>; rel="next", <https://api.github.com/p?page=3>; title="last""#,
+            ],
+            vec![r#"<https://api.github.com/p?page=2>; rel="prev"; rel="next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel"#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="   ""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel=" next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="next ""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="\ next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="next\ ""#],
+            vec!["<https://api.github.com/p?page=2>; rel=\"prev\tnext\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"prev\\\tnext\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"\thttps://example.org/rel next\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"https://example.org/a\u{00a0} next\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"prev\u{2003}next\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"\u{0085}next\""],
+            // Invalid RFC 3986 URI characters, component delimiters, percent escapes, and scheme-slash repair inside extension rel.
+            vec![r#"<https://api.github.com/p?page=2>; rel="https://example.org\\rel next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="https://example.org/rel%ZZ next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="https://example.org/rel%2 next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="https:example.org/rel next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="https://example.org/rel#one#two next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="https://example.org/rel[bad] next""#],
+            // Non-OWS Unicode whitespace and ASCII controls at every structural boundary.
+            vec!["\u{0085}<https://api.github.com/p?page=2>; rel=\"next\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"next\"\u{0085}"],
+            vec!["<https://api.github.com/p?page=1>; rel=\"prev\",\u{00a0}<https://api.github.com/p?page=2>; rel=\"next\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"next\",\u{0085}"],
+            vec!["<https://api.github.com/p?page=2>\u{00a0}; rel=\"next\""],
+            vec!["<https://api.github.com/p?page=2>;\u{00a0}rel=\"next\""],
+            vec!["<https://api.github.com/p?page=2>; rel\u{00a0}=\"next\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\u{0085}next"],
+            vec!["<https://api.github.com/p?page=2>; rel=next\u{0085}"],
+            vec!["<https://api.github.com/p?page=2>; rel=\u{0085}\"next\""],
+            vec!["<https://api.github.com/p?page=2>; rel=\"next\"\u{00a0}"],
+            vec!["<https://api.github.com/p?page=2>; rel=\"next\"; title=\"caf\u{00e9}\"\u{0085}"],
+            vec!["<https://api.github.com/p?page=2>; rel=\"next\"; foo=bar\u{00a0}"],
+            vec!["<https://api.github.com/p?page=2>; rel=\"next\"; \u{0085}"],
+            vec!["<https://api.github.com/p?page=2>; rel=\x0bnext"],
+            vec!["<https://api.github.com/p?page=2>; rel=\x0cnext"],
+            // Invalid RFC 3986 characters, component delimiters, percent escapes, and scheme-slash repair inside `<URI-Reference>` (both next and non-next).
+            vec!["< https://api.github.com/p?page=2 >; rel=\"next\""],
+            vec!["<https://api.github.com/p?page=2\t>; rel=\"next\""],
+            vec!["<\u{0085}https://api.github.com/p?page=2>; rel=\"next\""],
+            vec![r#"<https://api.github.com\p?page=2>; rel=next"#],
+            vec![
+                r#"<https://api.github.com\p?page=1>; rel="prev", <https://api.github.com/p?page=2>; rel="next""#,
+            ],
+            vec![r#"<https://api.github.com/p?page=2&x=%GG>; rel="next""#],
+            vec![r#"<https://api.github.com/p?page=2&x=%2>; rel="next""#],
+            vec![r#"<https://api.github.com/p?page=2&x=%>; rel="next""#],
+            vec![r#"<https://api.github.com/p?page=2&q={bad}>; rel="next""#],
+            vec![r#"<https://api.github.com/p[bad]>; rel="next""#],
+            vec![
+                r#"<https://api.github.com/p[bad]>; rel="prev", <https://api.github.com/p?page=2>; rel="next""#,
+            ],
+            vec![r#"<https://api.github.com/p?a[0]=1>; rel="next""#],
+            vec![r#"<https://api.github.com/p?page=2#one#two>; rel="next""#],
+            vec![r#"<https://[not-ipv6]/p?page=2>; rel="next""#],
+            vec![r#"<https:api.github.com/p?page=2>; rel="next""#],
+            vec![r#"<https:///api.github.com/p?page=2>; rel="next""#],
+            vec![
+                r#"<https:api.github.com/p?page=1>; rel=prev, <https://api.github.com/p?page=2>; rel=next"#,
+            ],
+            vec![
+                r#"<https:///api.github.com/p?page=1>; rel=prev, <https://api.github.com/p?page=2>; rel=next"#,
+            ],
+            // Unsupported RFC 8288 §3.2 anchor parameters (valued or valueless, next or non-next).
+            vec![
+                r#"<https://api.github.com/repos/a/b/pulls/43/reviews?page=2>; rel=next; anchor="/repos/a/b/pulls/43/reviews""#,
+            ],
+            vec![
+                r#"<https://api.github.com/p?page=2>; rel="next"; ANCHOR="/other""#,
+            ],
+            vec![r#"<https://api.github.com/p?page=2>; rel="next"; anchor"#],
+            vec![
+                r#"<https://api.github.com/p?page=1>; rel="prev"; anchor="/other", <https://api.github.com/p?page=2>; rel="next""#,
+            ],
+            vec![
+                r#"<https://api.github.com/p?page=1>; rel="prev"; anchor, <https://api.github.com/p?page=2>; rel="next""#,
+            ],
+            vec![r#"</relative/only>; rel="next""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel=next="#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="prev next=""#],
+            vec![r#"<https://api.github.com/p?page=2>; rel="foo"bar""#],
+            vec![r#"<>; rel="next""#],
+        ] {
+            assert!(
+                matches!(
+                    parse_next_link_values(&malformed, base),
+                    Err(AdapterError::Malformed { .. })
+                ),
+                "expected malformed for {malformed:?}"
+            );
+        }
+
+        for refused in [
+            r#"<https://evil.example/p?page=2>; rel="next""#,
+            r#"<https://user:pass@api.github.com/p?page=2>; rel="next""#,
+            r#"<https://@api.github.com/p?page=2>; rel="next""#,
+            r#"<https://:@api.github.com/p?page=2>; rel="next""#,
+            r#"<http://api.github.com/p?page=2>; rel="next""#,
+            r#"<https://api.github.com:8443/p?page=2>; rel="next""#,
+        ] {
+            assert!(
+                parse_next_link_values(&[refused], base)
+                    .unwrap_err()
+                    .is_refused(),
+                "expected refused for {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_gh_include_response_enforces_framing_and_utf8_link_headers() {
+        let (links, body) = parse_gh_include_response(
+            b"HTTP/2.0 200 OK\nContent-Type: application/json\r\nLink:\t <https://api.github.com/repositories/1/pulls/2/reviews?page=2>; rel=\"next\" \t\r\n\r\n[]",
+        )
+        .unwrap();
+        assert_eq!(
+            links,
+            vec![r#"<https://api.github.com/repositories/1/pulls/2/reviews?page=2>; rel="next""#]
+        );
+        assert_eq!(body, b"[]");
+
+        // Valid HTTP protocol versions emitted by gh api --include.
+        for valid_status in [
+            "HTTP/1.0 200 OK",
+            "HTTP/1.1 200 OK",
+            "HTTP/2 200",
+            "HTTP/2.0 200 OK",
+            "HTTP/3 200",
+        ] {
+            let raw = format!("{valid_status}\n\r\n[]");
+            let (links, body) = parse_gh_include_response(raw.as_bytes()).unwrap();
+            assert!(links.is_empty());
+            assert_eq!(body, b"[]");
+        }
+
+        // Non-OWS Unicode leading a Link header value is preserved so parse_next_link_values rejects it.
+        let (links, _) = parse_gh_include_response(
+            "HTTP/2.0 200 OK\nLink: \u{0085}<https://api.github.com/p?page=2>; rel=\"next\"\r\n\r\n[]"
+                .as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_next_link_values(&links, "https://api.github.com"),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        for bad in [
+            b"[]".as_slice(),
+            b"HTTP/2.0 500 Internal Server Error\n\r\n[]".as_slice(),
+            b"HTTP/bogus 200 OK\n\r\n[]".as_slice(),
+            b"HTTP/1 200 OK\n\r\n[]".as_slice(),
+            b"HTTP/1.9 200 OK\n\r\n[]".as_slice(),
+            b"HTTP/2.1 200 OK\n\r\n[]".as_slice(),
+            b"HTTP/2.0  200 OK\n\r\n[]".as_slice(),
+            b"HTTP/2.0 200OK\n\r\n[]".as_slice(),
+            b" HTTP/2.0 200 OK\n\r\n[]".as_slice(),
+            b"HTTP/2.0\t200 OK\n\r\n[]".as_slice(),
+            b"HTTP/2.0\x0c200 OK\n\r\n[]".as_slice(),
+            b"HTTP/2.0 200 OK\x0b\n\r\n[]".as_slice(),
+            b"HTTP/2.0 200 OK\nLink: <https://api.github.com/p?page=2>; rel=\"next\"\r\n".as_slice(),
+            b"HTTP/2.0 200 OK\n\tcontinuation\r\n\r\n[]".as_slice(),
+            b"HTTP/2.0 200 OK\nBrokenHeaderWithoutColon\r\n\r\n[]".as_slice(),
+            b"HTTP/2.0 200 OK\nBad(Name): value\r\n\r\n[]".as_slice(),
+            b"HTTP/2.0 200 OK\nLink: <https://api.github.com/p?page=2>; rel=\"next\"\r\nLink: \xff\xfe\r\n\r\n[]".as_slice(),
+        ] {
+            assert!(
+                matches!(parse_gh_include_response(bad), Err(AdapterError::Malformed { .. })),
+                "expected malformed for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reduce_owner_reviews_rejects_malformed_and_preserves_bodyless_change_requests() {
+        let bodyless = reduce_owner_reviews(
+            vec![RawOwnerReview {
+                id: 10,
+                body: None,
+                submitted_at: "2026-12-30t12:00:00.500+02:00".into(),
+                state: "CHANGES_REQUESTED".into(),
+            }],
+            vec![],
+            0,
+        )
+        .unwrap();
+        assert_eq!(bodyless.reviews.len(), 1);
+        assert_eq!(bodyless.reviews[0].id, 10);
+        assert_eq!(bodyless.reviews[0].state, "CHANGES_REQUESTED");
+        assert_eq!(bodyless.reviews[0].body, "");
+        assert_eq!(bodyless.reviews[0].submitted_at, "2026-12-30T10:00:00.5Z");
+
+        // Conflicting duplicate review ID fails closed before approval reduction.
+        assert!(matches!(
+            reduce_owner_reviews(
+                vec![
+                    RawOwnerReview {
+                        id: 10,
+                        body: None,
+                        submitted_at: "2026-12-30T10:00:00Z".into(),
+                        state: "CHANGES_REQUESTED".into(),
+                    },
+                    RawOwnerReview {
+                        id: 10,
+                        body: None,
+                        submitted_at: "2026-12-30T10:00:00Z".into(),
+                        state: "APPROVED".into(),
+                    },
+                ],
+                vec![],
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        // Conflicting duplicate inline comment ID fails closed even when one copy has empty body.
+        assert!(matches!(
+            reduce_owner_reviews(
+                vec![RawOwnerReview {
+                    id: 10,
+                    body: Some("note".into()),
+                    submitted_at: "2026-12-30T10:00:00Z".into(),
+                    state: "COMMENTED".into(),
+                }],
+                vec![
+                    RawInlineComment {
+                        id: 77,
+                        review: Some(10),
+                        body: Some("".into()),
+                        path: Some("a.rs".into()),
+                        line: Some(1),
+                        side: Some("RIGHT".into()),
+                        original_line: Some(1),
+                    },
+                    RawInlineComment {
+                        id: 77,
+                        review: Some(10),
+                        body: Some("fix this".into()),
+                        path: Some("a.rs".into()),
+                        line: Some(1),
+                        side: Some("RIGHT".into()),
+                        original_line: Some(1),
+                    },
+                ],
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
     }
 }
