@@ -1152,6 +1152,18 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads `settings["workstream_expediter"]` strictly (rejecting duplicate keys)
+    /// and projects aggregate-only telemetry for `GET /api/v1/summary`.
+    pub async fn expediter_summary(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<order_up_core::expediter::ExpediterSummary>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::expediter::read_expediter_summary(snap.conn(), now_unix).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads self-contained Fleet instance metadata from `settings['fleet_meta']`,
     /// falling back to `settings['target_repositories']` when only the target map exists.
     pub async fn fleet_meta(&self) -> Result<Option<FleetInstanceMeta>> {

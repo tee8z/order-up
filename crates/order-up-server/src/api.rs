@@ -81,6 +81,8 @@ pub struct SummaryResponse {
     pub public_url: Option<String>,
     #[serde(rename = "fleetEnabled")]
     pub fleet_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expediter: Option<order_up_core::expediter::ExpediterSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,7 +175,7 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
     let now = state.now();
     let now_unix = now.unix_timestamp() as f64;
     let registry = state.load_registry();
-    let (overview_res, open_orders_res, stored_res, flow_res, board, nightly_res) = tokio::join!(
+    let (overview_res, open_orders_res, stored_res, flow_res, board, nightly_res, expediter_res) = tokio::join!(
         state.db.runs_overview(now_unix),
         state.db.list_orders(Some(OrderState::Open)),
         state.db.focused_workstreams(now),
@@ -182,6 +184,7 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
             .flow_map(&registry, &state.limits, now, 7, &state.live_environments),
         state.order_up_board(),
         state.db.nightly_sweep_state(),
+        state.db.expediter_summary(now.unix_timestamp()),
     );
     let overview = match overview_res {
         Ok(o) => o,
@@ -207,6 +210,15 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
         Err(_) => (None, 0, order_up_core::format_utc_seconds(now)),
     };
     let nightly_failures = nightly_res.ok().map_or(0, |n| n.failing_targets().len());
+    let expediter = if state
+        .controller
+        .as_ref()
+        .is_some_and(|c| c.expediter_mode() == order_up_core::expediter::ExpediterMode::Off)
+    {
+        Some(order_up_core::expediter::ExpediterSummary::off())
+    } else {
+        expediter_res.ok().flatten()
+    };
     let needs_you_count = (overview.needs_call_count + open_offers).max(stored_needs);
     let signals_count = overview.needs_call_count
         + open_offers
@@ -230,6 +242,7 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
         host_alias: state.host_alias.clone(),
         public_url: state.public_url.clone(),
         fleet_enabled: state.fleet.is_some(),
+        expediter,
     })
 }
 

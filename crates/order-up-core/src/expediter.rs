@@ -77,6 +77,10 @@ const MAX_RECENT_PROPOSALS: usize = 100;
 const MAX_COOLDOWN_ENTRIES: usize = 500;
 const MAX_TRACKED_RUNS: usize = 500;
 
+/// Minimum freshness window (seconds) for aggregate `/api/v1/summary` Expediter
+/// counts; the effective window is `max(2 * sweep_interval_secs, 600)`.
+pub const MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS: i64 = 600;
+
 fn default_true() -> bool {
     true
 }
@@ -245,6 +249,119 @@ impl DriveStateCounts {
             ThreadDriveState::NeedsOwner => self.needs_owner = self.needs_owner.saturating_add(1),
             ThreadDriveState::Done => self.done = self.done.saturating_add(1),
             ThreadDriveState::Parked => self.parked = self.parked.saturating_add(1),
+        }
+    }
+}
+
+/// Aggregate-only drive-state counts serialized on `GET /api/v1/summary`.
+///
+/// Uses strict camelCase keys matching `SummaryResponse` and Ghost Kitchen's
+/// `parseOrderUpExpediterSummary` contract (never emits dual snake/camel aliases).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpediterSummaryDriveCounts {
+    pub driving: u32,
+    pub waiting_external: u32,
+    pub needs_owner: u32,
+    pub done: u32,
+    pub parked: u32,
+}
+
+impl From<&DriveStateCounts> for ExpediterSummaryDriveCounts {
+    fn from(counts: &DriveStateCounts) -> Self {
+        Self {
+            driving: counts.driving,
+            waiting_external: counts.waiting_external,
+            needs_owner: counts.needs_owner,
+            done: counts.done,
+            parked: counts.parked,
+        }
+    }
+}
+
+/// Strictly aggregate-only Order Up Expediter telemetry for `GET /api/v1/summary`.
+///
+/// Deliberately omits all per-run, per-PR, per-target, proposal-reason,
+/// thread-ID, cooldown, and parser-diagnostic fields.
+///
+/// Wire semantics:
+/// - `pendingProposalsCount` reports the bounded shadow proposal history count
+///   (`recent_proposals.len()`, capped at `MAX_RECENT_PROPOSALS`) matching Health
+///   for [`ExpediterMode::Shadow`] only (retained across empty sweeps; not a
+///   queue of outstanding actions and never extrapolated to non-shadow modes).
+/// - When corrupt, disabled (`off`), uninitialized (`last_sweep_at == None`),
+///   stale, or carrying a future/non-positive timestamp, `driveCounts` is `None`
+///   (`null` on the wire) and `pendingProposalsCount` is `0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpediterSummary {
+    pub mode: ExpediterMode,
+    pub corrupt: bool,
+    pub drive_counts: Option<ExpediterSummaryDriveCounts>,
+    pub pending_proposals_count: usize,
+}
+
+impl ExpediterSummary {
+    /// Fixed fail-closed summary emitted when `settings["workstream_expediter"]`
+    /// is present in SQLite but fails strict decoding (duplicate keys, invalid
+    /// schema, unsafe identity metadata, etc.).
+    pub fn corrupt() -> Self {
+        Self {
+            mode: ExpediterMode::Shadow,
+            corrupt: true,
+            drive_counts: None,
+            pending_proposals_count: 0,
+        }
+    }
+
+    /// Summary emitted when the Expediter is disabled (`off`) via live
+    /// controller configuration or persisted ledger mode.
+    pub fn off() -> Self {
+        Self {
+            mode: ExpediterMode::Off,
+            corrupt: false,
+            drive_counts: None,
+            pending_proposals_count: 0,
+        }
+    }
+
+    /// Projects a validated [`ExpediterState`] into strictly aggregate-only
+    /// telemetry for `GET /api/v1/summary`.
+    pub fn from_state(state: &ExpediterState, now_unix: i64) -> Self {
+        match state.config.mode {
+            ExpediterMode::Off => Self::off(),
+            ExpediterMode::Shadow => {
+                let freshness_window =
+                    i64::try_from(state.config.sweep_interval_secs.saturating_mul(2))
+                        .unwrap_or(i64::MAX)
+                        .max(MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS);
+                let is_fresh = state.last_sweep_at.is_some_and(|sweep_at| {
+                    sweep_at > 0
+                        && now_unix
+                            .checked_sub(sweep_at)
+                            .is_some_and(|age| (0..=freshness_window).contains(&age))
+                });
+                if !is_fresh {
+                    return Self {
+                        mode: ExpediterMode::Shadow,
+                        corrupt: false,
+                        drive_counts: None,
+                        pending_proposals_count: 0,
+                    };
+                }
+                let recent_shadow_count = state
+                    .recent_proposals
+                    .iter()
+                    .filter(|prop| prop.proposed_at > 0 && prop.proposed_at <= now_unix)
+                    .count()
+                    .min(MAX_RECENT_PROPOSALS);
+                Self {
+                    mode: ExpediterMode::Shadow,
+                    corrupt: false,
+                    drive_counts: Some(ExpediterSummaryDriveCounts::from(&state.drive_counts)),
+                    pending_proposals_count: recent_shadow_count,
+                }
+            }
         }
     }
 }
@@ -1867,5 +1984,202 @@ mod tests {
         assert!(!restored_json.contains("opaque123"));
         assert!(!restored_json.contains("alice:"));
         assert!(restored_json.contains("https://github.com/acme/demo/pull/1"));
+    }
+
+    #[test]
+    fn expediter_summary_covers_fresh_empty_sweep_stale_future_off_and_corrupt() {
+        let now = 1_800_000_000;
+        let cfg = ExpediterConfig::default();
+
+        // 1. Uninitialized shadow ledger (last_sweep_at = None) omits counts and proposals.
+        let uninit = ExpediterState {
+            config: cfg.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ExpediterSummary::from_state(&uninit, now),
+            ExpediterSummary {
+                mode: ExpediterMode::Shadow,
+                corrupt: false,
+                drive_counts: None,
+                pending_proposals_count: 0,
+            }
+        );
+
+        // 2. Fresh shadow sweep with proposals serializes strict camelCase without snake aliases.
+        let mut state = uninit;
+        let first_plan = ExpediterSweepPlan {
+            drive_counts: DriveStateCounts {
+                driving: 1,
+                waiting_external: 2,
+                needs_owner: 1,
+                done: 4,
+                parked: 0,
+            },
+            tracked_runs: Vec::new(),
+            proposals: vec![
+                ExpediterProposal {
+                    fingerprint: "fp-1".to_owned(),
+                    run_id: "run-1".to_owned(),
+                    identifier: "DEMO-1".to_owned(),
+                    target_id: "demo".to_owned(),
+                    pr_url: Some("https://github.com/acme/demo/pull/1".to_owned()),
+                    drive_state: ThreadDriveState::WaitingExternal,
+                    action: ExpediterActionKind::NudgeOwnerOrAutoLand,
+                    reason: "Open PR idle".to_owned(),
+                    proposed_at: now,
+                },
+                ExpediterProposal {
+                    fingerprint: "fp-2".to_owned(),
+                    run_id: "run-2".to_owned(),
+                    identifier: "DEMO-2".to_owned(),
+                    target_id: "demo".to_owned(),
+                    pr_url: None,
+                    drive_state: ThreadDriveState::NeedsOwner,
+                    action: ExpediterActionKind::EmitActionBrief,
+                    reason: "Needs call".to_owned(),
+                    proposed_at: now,
+                },
+            ],
+        };
+        let accepted = state.apply_sweep(&first_plan, now);
+        assert_eq!(accepted.len(), 2);
+
+        let fresh =
+            ExpediterSummary::from_state(&state, now + MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS);
+        assert_eq!(
+            fresh,
+            ExpediterSummary {
+                mode: ExpediterMode::Shadow,
+                corrupt: false,
+                drive_counts: Some(ExpediterSummaryDriveCounts {
+                    driving: 1,
+                    waiting_external: 2,
+                    needs_owner: 1,
+                    done: 4,
+                    parked: 0,
+                }),
+                pending_proposals_count: 2,
+            }
+        );
+        let wire = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(wire["mode"], "shadow");
+        assert_eq!(wire["corrupt"], false);
+        assert_eq!(wire["pendingProposalsCount"], 2);
+        assert_eq!(wire["driveCounts"]["waitingExternal"], 2);
+        assert_eq!(wire["driveCounts"]["needsOwner"], 1);
+        assert!(wire.get("pending_proposals_count").is_none());
+        assert!(wire.get("drive_counts").is_none());
+        assert!(wire["driveCounts"].get("waiting_external").is_none());
+        assert!(wire["driveCounts"].get("needs_owner").is_none());
+
+        // 3. Fresh empty sweep after earlier proposals updates driveCounts while preserving
+        //    bounded shadow history count (matching Health for shadow mode).
+        let t2 = now + 300;
+        let empty_plan = ExpediterSweepPlan {
+            drive_counts: DriveStateCounts {
+                driving: 0,
+                waiting_external: 0,
+                needs_owner: 0,
+                done: 6,
+                parked: 1,
+            },
+            tracked_runs: Vec::new(),
+            proposals: Vec::new(),
+        };
+        assert!(state.apply_sweep(&empty_plan, t2).is_empty());
+        assert_eq!(
+            ExpediterSummary::from_state(&state, t2 + 30),
+            ExpediterSummary {
+                mode: ExpediterMode::Shadow,
+                corrupt: false,
+                drive_counts: Some(ExpediterSummaryDriveCounts {
+                    driving: 0,
+                    waiting_external: 0,
+                    needs_owner: 0,
+                    done: 6,
+                    parked: 1,
+                }),
+                pending_proposals_count: 2,
+            }
+        );
+
+        // 4. Stale sweep (past freshness window) scrubs counts and proposal count.
+        assert_eq!(
+            ExpediterSummary::from_state(&state, t2 + MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS + 1),
+            ExpediterSummary {
+                mode: ExpediterMode::Shadow,
+                corrupt: false,
+                drive_counts: None,
+                pending_proposals_count: 0,
+            }
+        );
+
+        // 5. Larger sweep_interval_secs widens freshness window to 2 * sweep_interval_secs.
+        let mut slow_state = state.clone();
+        slow_state.config.sweep_interval_secs = 1_800;
+        assert!(ExpediterSummary::from_state(&slow_state, t2 + 3_600)
+            .drive_counts
+            .is_some());
+        assert!(ExpediterSummary::from_state(&slow_state, t2 + 3_601)
+            .drive_counts
+            .is_none());
+
+        // 6. Future or non-positive last_sweep_at scrubs counts and proposals fail-closed.
+        for bad_sweep in [t2 + 1, t2 + 300, i64::MAX, 0, -10] {
+            let mut bad = state.clone();
+            bad.last_sweep_at = Some(bad_sweep);
+            assert_eq!(
+                ExpediterSummary::from_state(&bad, t2),
+                ExpediterSummary {
+                    mode: ExpediterMode::Shadow,
+                    corrupt: false,
+                    drive_counts: None,
+                    pending_proposals_count: 0,
+                },
+                "expected bad last_sweep_at={bad_sweep} to be treated as non-fresh"
+            );
+        }
+
+        // 7. Proposal timestamp interval:
+        //    - `last_sweep_at < proposed_at <= now_unix` (e.g. retained proposal after
+        //      clock rollback + empty sweep) is counted to match Health.
+        //    - `proposed_at > now_unix` (strictly future at request time) is excluded.
+        let mut rollback_prop = state.clone();
+        rollback_prop.recent_proposals[0].proposed_at = t2 + 15;
+        assert_eq!(
+            ExpediterSummary::from_state(&rollback_prop, t2 + 30).pending_proposals_count,
+            2
+        );
+        let mut future_prop = state.clone();
+        future_prop.recent_proposals[0].proposed_at = t2 + 60;
+        assert_eq!(
+            ExpediterSummary::from_state(&future_prop, t2 + 30).pending_proposals_count,
+            1
+        );
+
+        // 8. Mode `off` scrubs leftover drive_counts and recent_proposals.
+        let mut off_state = state.clone();
+        off_state.config.mode = ExpediterMode::Off;
+        assert_eq!(
+            ExpediterSummary::from_state(&off_state, t2 + 10),
+            ExpediterSummary {
+                mode: ExpediterMode::Off,
+                corrupt: false,
+                drive_counts: None,
+                pending_proposals_count: 0,
+            }
+        );
+
+        // 9. Corrupt ledger emits fixed safe marker with valid mode and zero counts.
+        assert_eq!(
+            ExpediterSummary::corrupt(),
+            ExpediterSummary {
+                mode: ExpediterMode::Shadow,
+                corrupt: true,
+                drive_counts: None,
+                pending_proposals_count: 0,
+            }
+        );
     }
 }

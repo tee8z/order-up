@@ -669,3 +669,200 @@ async fn reviewed_assumptions_follow_only_the_current_target_attempt_and_head() 
         );
     }
 }
+
+#[tokio::test]
+async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_corrupt() {
+    use order_up_core::expediter::{
+        DriveStateCounts, ExpediterActionKind, ExpediterConfig, ExpediterMode, ExpediterProposal,
+        ExpediterState, ExpediterSummary, ExpediterSummaryDriveCounts, ExpediterSweepPlan,
+        ExpediterThreadState, ThreadDriveState, TrackedRunDrive,
+        MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("expediter_summary.sqlite3");
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        .await
+        .unwrap();
+
+    let db = OrderUpReadDb::open(&db_path).await.unwrap();
+    let now = 1_800_000_000;
+
+    // 1. Absent setting -> None.
+    assert_eq!(db.expediter_summary(now).await.unwrap(), None);
+
+    // 2. Fresh shadow sweep with earlier proposals and rich per-run fields.
+    let mut state = ExpediterState {
+        config: ExpediterConfig::default(),
+        thread: Some(ExpediterThreadState {
+            agent_id: "12345678-1234-1234-1234-1234567890ab".to_owned(),
+            created_at: now - 100,
+            turn_count: 3,
+            last_posted_at: now,
+            rotations: 1,
+            last_rotated_at: Some(now - 50),
+        }),
+        ..Default::default()
+    };
+    let first_plan = ExpediterSweepPlan {
+        drive_counts: DriveStateCounts {
+            driving: 2,
+            waiting_external: 3,
+            needs_owner: 1,
+            done: 11,
+            parked: 1,
+        },
+        tracked_runs: vec![TrackedRunDrive {
+            run_id: "run-secret-1".to_owned(),
+            identifier: "SECRET-IDENT-99".to_owned(),
+            target_id: "private-target".to_owned(),
+            stage: "pr_open".to_owned(),
+            drive_state: ThreadDriveState::WaitingExternal,
+            reason: "Private tracked reason".to_owned(),
+            updated_at: now - 10,
+            pr_url: Some("https://github.com/acme/private/pull/77".to_owned()),
+        }],
+        proposals: vec![ExpediterProposal {
+            fingerprint: "fp-shadow-1".to_owned(),
+            run_id: "run-secret-1".to_owned(),
+            identifier: "SECRET-IDENT-99".to_owned(),
+            target_id: "private-target".to_owned(),
+            pr_url: Some("https://github.com/acme/private/pull/77".to_owned()),
+            drive_state: ThreadDriveState::WaitingExternal,
+            action: ExpediterActionKind::NudgeOwnerOrAutoLand,
+            reason: "Private proposal detail".to_owned(),
+            proposed_at: now,
+        }],
+    };
+    state.apply_sweep(&first_plan, now);
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&state).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        db.expediter_summary(now + 10).await.unwrap(),
+        Some(ExpediterSummary {
+            mode: ExpediterMode::Shadow,
+            corrupt: false,
+            drive_counts: Some(ExpediterSummaryDriveCounts {
+                driving: 2,
+                waiting_external: 3,
+                needs_owner: 1,
+                done: 11,
+                parked: 1,
+            }),
+            pending_proposals_count: 1,
+        })
+    );
+
+    // 3. Fresh empty sweep after earlier proposals updates driveCounts and keeps
+    //    bounded shadow history length matching Health.
+    let t2 = now + 300;
+    let empty_plan = ExpediterSweepPlan {
+        drive_counts: DriveStateCounts {
+            driving: 0,
+            waiting_external: 0,
+            needs_owner: 0,
+            done: 15,
+            parked: 0,
+        },
+        tracked_runs: Vec::new(),
+        proposals: Vec::new(),
+    };
+    assert!(state.apply_sweep(&empty_plan, t2).is_empty());
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&state).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.expediter_summary(t2 + 10).await.unwrap(),
+        Some(ExpediterSummary {
+            mode: ExpediterMode::Shadow,
+            corrupt: false,
+            drive_counts: Some(ExpediterSummaryDriveCounts {
+                driving: 0,
+                waiting_external: 0,
+                needs_owner: 0,
+                done: 15,
+                parked: 0,
+            }),
+            pending_proposals_count: 1,
+        })
+    );
+
+    // 4. Stale sweep and future-dated sweep both scrub counts and proposal count.
+    assert_eq!(
+        db.expediter_summary(t2 + MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS + 1)
+            .await
+            .unwrap(),
+        Some(ExpediterSummary {
+            mode: ExpediterMode::Shadow,
+            corrupt: false,
+            drive_counts: None,
+            pending_proposals_count: 0,
+        })
+    );
+    assert_eq!(
+        db.expediter_summary(t2 - 5).await.unwrap(),
+        Some(ExpediterSummary {
+            mode: ExpediterMode::Shadow,
+            corrupt: false,
+            drive_counts: None,
+            pending_proposals_count: 0,
+        })
+    );
+
+    // 5. Mode `off` scrubs leftover counts and proposals.
+    let mut off_state = state.clone();
+    off_state.config.mode = ExpediterMode::Off;
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&off_state).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.expediter_summary(t2 + 10).await.unwrap(),
+        Some(ExpediterSummary {
+            mode: ExpediterMode::Off,
+            corrupt: false,
+            drive_counts: None,
+            pending_proposals_count: 0,
+        })
+    );
+
+    // 6. Duplicate key inside `cooldowns` of an otherwise 100% valid ledger fails
+    //    closed with the fixed corrupt marker and zero key leakage.
+    let valid_json = serde_json::to_string(&state).unwrap();
+    let dup_raw = valid_json.replacen(
+        r#""cooldowns":{"#,
+        r#""cooldowns":{"secret_sentinel_key_xyz":1800000000,"secret_sentinel_key_xyz":1800000001,"#,
+        1,
+    );
+    assert_ne!(dup_raw, valid_json);
+    assert!(
+        serde_json::from_str::<ExpediterState>(&dup_raw).is_ok(),
+        "fixture must remain valid under permissive serde_json so duplicate-key rejection is isolated"
+    );
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(&dup_raw)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let corrupt = db.expediter_summary(t2 + 10).await.unwrap().unwrap();
+    assert_eq!(corrupt, ExpediterSummary::corrupt());
+    let serialized = serde_json::to_string(&corrupt).unwrap();
+    assert!(!serialized.contains("secret_sentinel_key_xyz"));
+}
