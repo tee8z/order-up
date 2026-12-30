@@ -1014,6 +1014,96 @@ fn render_self_correction_and_schedule(
                             p class="small" { (signal_chip(Tone::Stopped, &format!("{bw_escalations} active escalation(s)"))) }
                         }
                     }
+
+                    @let exp_raw = sched.expediter.as_ref();
+                    @let exp_configured_off = exp_raw
+                        .and_then(|v| v.get("disabled"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    @let exp_corrupt_msg = exp_raw.and_then(|v| {
+                        let is_corrupt = v.get("corrupt").and_then(Value::as_bool) == Some(true)
+                            || (!exp_configured_off
+                                && order_up_core::expediter::ExpediterState::try_parse(
+                                    Some(v),
+                                    None,
+                                )
+                                .is_err());
+                        is_corrupt
+                            .then_some(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE)
+                    });
+                    @let exp_state = if exp_configured_off || exp_corrupt_msg.is_some() {
+                        None
+                    } else {
+                        exp_raw.and_then(|v| {
+                            order_up_core::expediter::ExpediterState::try_parse(Some(v), None).ok()
+                        })
+                    };
+                    @let exp_mode = if exp_configured_off {
+                        "off"
+                    } else if exp_corrupt_msg.is_some() {
+                        "corrupt"
+                    } else {
+                        exp_state
+                            .as_ref()
+                            .map(|s| s.config.mode.as_str())
+                            .unwrap_or("shadow")
+                    };
+                    @let exp_needs_owner = exp_state
+                        .as_ref()
+                        .map(|s| s.drive_counts.needs_owner)
+                        .unwrap_or(0);
+                    @let exp_proposals = exp_state
+                        .as_ref()
+                        .map(|s| s.recent_proposals.len())
+                        .unwrap_or(0);
+                    article class=(if exp_corrupt_msg.is_some() || exp_needs_owner > 0 { "item-card stopped" } else if exp_mode != "off" { "item-card moving" } else { "item-card idle" }) {
+                        div class="row-between" {
+                            strong { "Order Up Expediter" }
+                            (signal_chip(
+                                if exp_corrupt_msg.is_some() || exp_needs_owner > 0 {
+                                    Tone::Stopped
+                                } else if exp_mode == "off" {
+                                    Tone::Idle
+                                } else {
+                                    Tone::Done
+                                },
+                                if exp_corrupt_msg.is_some() { "corrupt ledger" } else { exp_mode }
+                            ))
+                        }
+                        p class="muted small" {
+                            "Keeps active work moving · Status & follow-ups only — start new work in a workspace thread."
+                        }
+                        @if let Some(ref err_msg) = exp_corrupt_msg {
+                            p class="small" { (signal_chip(Tone::Stopped, "Fail-closed: unreadable ledger")) " " (err_msg) }
+                        } @else if exp_configured_off {
+                            p class="muted small" { "Disabled by controller configuration (`expediter.mode = \"off\"`)." }
+                        } @else if let Some(ref exp) = exp_state {
+                            @if let Some(ref sum) = exp.last_summary {
+                                p class="small" { (sum) }
+                            }
+                            @if let Some(ref th) = exp.thread {
+                                @let short_agent: String = th.agent_id.chars().take(8).collect();
+                                p class="muted small" {
+                                    "Paseo thread: "
+                                    code { (short_agent) }
+                                    " · " (th.turn_count) "/" (exp.config.thread_max_turns) " turns"
+                                    @if th.rotations > 0 { " · auto-rotated " (th.rotations) "×" }
+                                }
+                            }
+                            @if exp_proposals > 0 {
+                                ul class="small" {
+                                    @for prop in exp.recent_proposals.iter().take(3) {
+                                        li {
+                                            strong { (prop.identifier) }
+                                            " [" (prop.action.as_str()) "] — " (prop.reason)
+                                        }
+                                    }
+                                }
+                            }
+                        } @else {
+                            p class="muted small" { "Awaiting first shadow sweep." }
+                        }
+                    }
                 }
             }
         }
@@ -1209,6 +1299,9 @@ pub async fn page(
             snap.controller_live = health.controller_live;
             snap.worker_ready = Some(health.worker_ready);
             snap.health_message = health.message;
+            if controller.expediter_mode() == order_up_core::expediter::ExpediterMode::Off {
+                snap.expediter = Some(serde_json::json!({ "disabled": true, "mode": "off" }));
+            }
         }
     }
     let advisor = match perf_res {
@@ -1335,5 +1428,157 @@ mod tests {
         assert!(form.contains(&format!(r#"name="proposal_id" value="{id}""#)));
         assert!(!form.contains("avoid-unwrap"));
         assert!(!form.contains("missing"));
+    }
+
+    #[test]
+    fn expediter_card_renders_drive_counts_thread_and_escapes_proposals() {
+        use order_up_core::evals::{ScheduleSnapshotResponse, SkillConsolidateSummary};
+        use order_up_core::expediter::{
+            DriveStateCounts, ExpediterActionKind, ExpediterConfig, ExpediterProposal,
+            ExpediterState, ExpediterThreadState, ThreadDriveState,
+        };
+
+        let exp = ExpediterState {
+            config: ExpediterConfig::default(),
+            last_sweep_at: Some(1_800_000_000),
+            last_summary: Some("2 driving · 1 waiting · 1 needs owner · 0 parked".to_owned()),
+            drive_counts: DriveStateCounts {
+                driving: 2,
+                waiting_external: 1,
+                needs_owner: 1,
+                done: 5,
+                parked: 0,
+            },
+            tracked_runs: Vec::new(),
+            recent_proposals: vec![ExpediterProposal {
+                fingerprint: "fp1".to_owned(),
+                run_id: "r1".to_owned(),
+                identifier: "DEMO-42".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: None,
+                drive_state: ThreadDriveState::WaitingExternal,
+                action: ExpediterActionKind::EnqueueReviseForCi,
+                reason: "Failing <script> check".to_owned(),
+                proposed_at: 1_800_000_000,
+            }],
+            cooldowns: std::collections::BTreeMap::new(),
+            thread: Some(ExpediterThreadState {
+                agent_id: "12345678-1234-1234-1234-1234567890ab".to_owned(),
+                created_at: 1_799_990_000,
+                turn_count: 7,
+                last_posted_at: 1_800_000_000,
+                rotations: 2,
+                last_rotated_at: Some(1_799_990_000),
+            }),
+        };
+        let sched = ScheduleSnapshotResponse {
+            observed_at: "2026-12-29T15:00:00Z".to_owned(),
+            read_only: true,
+            controller_live: true,
+            worker_ready: Some(true),
+            health_message: "ok".to_owned(),
+            schedule: serde_json::json!({"enabled": false, "hour": 9, "minute": 0, "last": null}),
+            builder_watcher: serde_json::json!({}),
+            skill_consolidate: SkillConsolidateSummary::default(),
+            expediter: Some(serde_json::to_value(&exp).unwrap()),
+        };
+        let rendered = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(rendered.contains("Order Up Expediter"));
+        assert!(rendered.contains("Keeps active work moving"));
+        assert!(rendered.contains("7/40 turns"));
+        assert!(rendered.contains("auto-rotated 2×"));
+        assert!(rendered.contains("DEMO-42"));
+        assert!(rendered.contains("Failing &lt;script&gt; check"));
+        assert!(!rendered.contains("<script>"));
+
+        // Standalone JWT / AWS credentials embedded in a legacy stored proposal must
+        // be scrubbed before rendering on Health.
+        let mut cred_exp = exp.clone();
+        cred_exp.recent_proposals[0].reason =
+            "CI failed on eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890 and AKIAIOSFODNN7EXAMPLE"
+                .to_owned();
+        let mut cred_sched = sched.clone();
+        cred_sched.expediter = Some(serde_json::to_value(&cred_exp).unwrap());
+        let cred_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&cred_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(!cred_html.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!cred_html.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(cred_html.contains("[REDACTED]"));
+
+        // Corrupt ledger must render a fixed sanitized message and never leak raw
+        // parser diagnostics or sensitive keys/values from malformed stored JSON.
+        let mut corrupt_sched = sched.clone();
+        corrupt_sched.expediter = Some(serde_json::json!({
+            "corrupt": true,
+            "error": "duplicate JSON object key `ghp_sensitive_secret_999`"
+        }));
+        let corrupt_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&corrupt_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(corrupt_html.contains("corrupt ledger"));
+        assert!(corrupt_html.contains(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE));
+        assert!(!corrupt_html.contains("ghp_sensitive_secret_999"));
+
+        let mut raw_bad_sched = sched.clone();
+        raw_bad_sched.expediter =
+            Some(serde_json::json!({ "unexpected_secret_key_888": "ghp_raw_secret_777" }));
+        let raw_bad_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&raw_bad_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(raw_bad_html.contains("corrupt ledger"));
+        assert!(raw_bad_html.contains(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE));
+        assert!(!raw_bad_html.contains("unexpected_secret_key_888"));
+        assert!(!raw_bad_html.contains("ghp_raw_secret_777"));
+
+        // Disabled controller mode must render `off` even if older shadow state existed.
+        let mut off_sched = sched;
+        off_sched.expediter = Some(serde_json::json!({ "disabled": true, "mode": "off" }));
+        let off_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&off_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(off_html.contains("Disabled by controller configuration"));
     }
 }

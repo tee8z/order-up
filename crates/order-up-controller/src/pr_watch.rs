@@ -8,7 +8,9 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use order_up_adapters::github::{detect_successful_rerun, GitHub, OwnerReview, PullRequestState};
+use order_up_adapters::github::{
+    detect_successful_rerun, CheckRunSummary, GitHub, OwnerReview, PullRequestState,
+};
 use order_up_adapters::tracker::{CreateIssueRequest, Tracker};
 use order_up_core::config::ProjectRegistry;
 use order_up_core::forge::PrRef;
@@ -235,7 +237,7 @@ pub async fn watch_open_prs(
                             .await
                             .ok()
                             .flatten();
-                        let name_clipped: String = check.name.chars().take(150).collect();
+                        let name_clipped = scrub_and_clip_check_name(&check.name);
                         checks.insert(
                             check.database_id.to_string(),
                             json!({
@@ -244,16 +246,36 @@ pub async fn watch_open_prs(
                                 "url": check.details_url,
                                 "reason": reason.map(|r| r.as_str()),
                                 "retry_after": if reason.is_some() { 0.0 } else { now.unix_timestamp() as f64 + 900.0 },
+                                "active_failure": true,
                             }),
                         );
                     }
-                    // Retain failed checks also when a rerun already exists.
-                    for check in ci_report.groups.values().flatten().filter(|c| {
-                        c.status == "COMPLETED" && c.conclusion.as_deref() == Some("FAILURE")
-                    }) {
-                        checks.entry(check.database_id.to_string()).or_insert_with(||json!({
-                            "completed":check.completed_at, "name":check.name, "url":check.details_url
-                        }));
+                    // Retain failed checks also when a rerun already exists (for review-escape
+                    // attribution), but mark `active_failure` true only when the group's latest
+                    // check run is still a completed FAILURE with no in-flight rerun.
+                    for jobs in ci_report.groups.values() {
+                        let active_failure_id = latest_active_failure_id(jobs);
+                        for check in jobs.iter().filter(|c| {
+                            c.status == "COMPLETED" && c.conclusion.as_deref() == Some("FAILURE")
+                        }) {
+                            let is_active = active_failure_id == Some(check.database_id);
+                            let safe_name = scrub_and_clip_check_name(&check.name);
+                            checks
+                                .entry(check.database_id.to_string())
+                                .and_modify(|existing| {
+                                    if let Some(obj) = existing.as_object_mut() {
+                                        obj.insert("active_failure".to_owned(), json!(is_active));
+                                    }
+                                })
+                                .or_insert_with(|| {
+                                    json!({
+                                        "completed": check.completed_at,
+                                        "name": safe_name,
+                                        "url": check.details_url,
+                                        "active_failure": is_active,
+                                    })
+                                });
+                        }
                     }
                     let checks_json = serde_json::to_string(&checks)?;
                     let _ = db
@@ -608,4 +630,204 @@ pub async fn watch_abandoned_publication(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Scrub credentials from an externally supplied GitHub CI check name before
+/// clipping and persisting it into `pr_ci_observations.checks`.
+fn scrub_and_clip_check_name(name: &str) -> String {
+    order_up_core::land_queue::scrub_secrets(name)
+        .chars()
+        .take(150)
+        .collect()
+}
+
+/// Returns the `database_id` of the latest check run in `jobs` iff no rerun is
+/// currently in flight and the latest completed run ended in `FAILURE`.
+///
+/// Historical failures that were later recovered by a `SUCCESS` rerun or
+/// superseded by an in-progress rerun return `None`, allowing `pr_ci_observations`
+/// to keep historical records for review-escape attribution while preventing the
+/// Expediter from raising stale CI revision proposals.
+fn latest_active_failure_id(jobs: &[CheckRunSummary]) -> Option<u64> {
+    if jobs.is_empty() || jobs.iter().any(|j| j.status != "COMPLETED") {
+        return None;
+    }
+    // Order primarily by completion timestamp and workflow run identity so a
+    // newer workflow's attempt 1 outranks an older workflow's attempt 2 on the
+    // same commit, while attempts within the same workflow compare by run_attempt.
+    let latest = jobs.iter().max_by_key(|j| {
+        (
+            j.completed_at.as_deref().unwrap_or(""),
+            j.workflow_run_id.unwrap_or(0),
+            j.run_attempt.unwrap_or(0),
+            j.database_id,
+        )
+    })?;
+    (latest.conclusion.as_deref() == Some("FAILURE")).then_some(latest.database_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job_in_workflow(
+        database_id: u64,
+        workflow_run_id: u64,
+        attempt: u64,
+        status: &str,
+        conclusion: Option<&str>,
+        completed_at: Option<&str>,
+    ) -> CheckRunSummary {
+        CheckRunSummary {
+            database_id,
+            name: "cargo-test".to_owned(),
+            status: status.to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+            completed_at: completed_at.map(str::to_owned),
+            details_url: format!("https://example.invalid/{database_id}"),
+            workflow_run_id: Some(workflow_run_id),
+            run_attempt: Some(attempt),
+        }
+    }
+
+    fn job(
+        database_id: u64,
+        attempt: u64,
+        status: &str,
+        conclusion: Option<&str>,
+        completed_at: Option<&str>,
+    ) -> CheckRunSummary {
+        job_in_workflow(database_id, 77, attempt, status, conclusion, completed_at)
+    }
+
+    #[test]
+    fn latest_active_failure_id_clears_recovered_and_in_flight_reruns() {
+        // Attempt 1 failed, attempt 2 succeeded -> no active failure.
+        let recovered = vec![
+            job(
+                10,
+                1,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job(
+                20,
+                2,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:05:00Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&recovered), None);
+
+        // Attempt 1 failed, attempt 2 still running -> no active failure yet.
+        let in_flight = vec![
+            job(
+                10,
+                1,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job(20, 2, "IN_PROGRESS", None, None),
+        ];
+        assert_eq!(latest_active_failure_id(&in_flight), None);
+
+        // Attempt 1 failed, attempt 2 also failed -> attempt 2 is the active failure.
+        let still_failing = vec![
+            job(
+                10,
+                1,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job(
+                20,
+                2,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:05:00Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&still_failing), Some(20));
+
+        // Older workflow attempt 2 failed, newer distinct workflow attempt 1 succeeded -> recovered.
+        let newer_workflow_recovered = vec![
+            job_in_workflow(
+                100,
+                1000,
+                2,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job_in_workflow(
+                200,
+                2000,
+                1,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:05:00Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&newer_workflow_recovered), None);
+
+        // Older workflow attempt 2 failed, newer distinct workflow attempt 1 also failed -> newer wins.
+        let newer_workflow_failed = vec![
+            job_in_workflow(
+                100,
+                1000,
+                2,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job_in_workflow(
+                200,
+                2000,
+                1,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:05:00Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&newer_workflow_failed), Some(200));
+
+        // Equal completion timestamps across distinct workflows: newer workflow_run_id
+        // must outrank older workflow's higher attempt number and higher database_id.
+        let equal_ts_newer_workflow = vec![
+            job_in_workflow(
+                999,
+                1000,
+                2,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job_in_workflow(
+                100,
+                2000,
+                1,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&equal_ts_newer_workflow), None);
+    }
+
+    #[test]
+    fn scrub_and_clip_check_name_redacts_before_clipping() {
+        let raw = format!(
+            "deploy API_KEY=super_secret_ci_val_99 ghp_ci_check_token_123456 {}",
+            "x".repeat(200)
+        );
+        let clipped = scrub_and_clip_check_name(&raw);
+        assert!(clipped.chars().count() <= 150);
+        assert!(!clipped.contains("super_secret_ci_val_99"));
+        assert!(!clipped.contains("ghp_ci_check_token_123456"));
+        assert!(clipped.contains("[REDACTED]"));
+    }
 }

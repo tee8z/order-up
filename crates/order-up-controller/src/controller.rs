@@ -350,6 +350,7 @@ pub struct TickReport {
     pub rollouts_collected: usize,
     pub prs_settled: usize,
     pub auto_revisions_queued: usize,
+    pub expediter_proposals_recorded: usize,
     pub stations_visited: usize,
     pub offers_created: usize,
     pub land_merged: usize,
@@ -401,6 +402,7 @@ struct TickState {
     land_dequeued_reconcile_task: Option<tokio::task::JoinHandle<DequeuedReconcileThrottle>>,
     next_builder_watcher: Option<Instant>,
     builder_watcher_task: Option<tokio::task::JoinHandle<()>>,
+    next_expediter_sweep: Option<Instant>,
     discovery_cancel: Option<CancellationToken>,
     discovery_task: Option<tokio::task::JoinHandle<()>>,
     next_paseo_watch_unix: Option<i64>,
@@ -910,6 +912,7 @@ impl Controller {
                 land_dequeued_reconcile_task: None,
                 next_builder_watcher: None,
                 builder_watcher_task: None,
+                next_expediter_sweep: None,
                 discovery_cancel: None,
                 discovery_task: None,
                 next_paseo_watch_unix: None,
@@ -3352,6 +3355,44 @@ impl Controller {
             }
         }
 
+        // 10c-2. Workstream Expediter (default-on shadow mode: classifies ThreadDriveState,
+        // records deduplicated shadow proposals, and maintains the auto-rotating Paseo
+        // "Order Up Expediter" thread only when new proposals fire or rotation is due).
+        let expediter_cfg = crate::expediter::effective_expediter_config(&self.deps.config);
+        if expediter_cfg.mode != order_up_core::expediter::ExpediterMode::Off {
+            let should_sweep_expediter = if inline_steps {
+                true
+            } else {
+                let mut st = self.lock_tick_state();
+                let due = st.next_expediter_sweep.is_none_or(|t| mono >= t);
+                if due {
+                    st.next_expediter_sweep =
+                        Some(mono + Duration::from_secs(expediter_cfg.sweep_interval_secs.max(60)));
+                }
+                due
+            };
+            if should_sweep_expediter {
+                match crate::expediter::run_expediter_sweep(
+                    &self.deps.db,
+                    self.deps.paseo.as_ref(),
+                    &self.deps.config,
+                    now,
+                )
+                .await
+                {
+                    Ok(exp_out) => {
+                        report.expediter_proposals_recorded = exp_out.proposals_recorded;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "order-up-controller: workstream expediter sweep failed"
+                        );
+                    }
+                }
+            }
+        }
+
         // 10d. Periodic Paseo SDK release watch (every 6h with persisted backoff;
         // single-flight background task; skipped in inline tests and trackerless setups).
         if !inline_steps
@@ -4647,6 +4688,10 @@ impl Controller {
                 ready,
             }));
         ready
+    }
+
+    pub fn expediter_mode(&self) -> order_up_core::expediter::ExpediterMode {
+        crate::expediter::effective_expediter_config(&self.deps.config).mode
     }
 
     pub async fn health(&self) -> HealthStatus {
@@ -6416,6 +6461,11 @@ impl Controller {
             .unwrap_or_default();
         let schedule = serde_json::to_value(sched_obj)?;
         let builder_watcher = serde_json::to_value(self.load_builder_watcher_state().await)?;
+        let expediter = if self.expediter_mode() == order_up_core::expediter::ExpediterMode::Off {
+            Some(json!({ "disabled": true, "mode": "off" }))
+        } else {
+            self.deps.db.read_handle().expediter_status_json().await?
+        };
         let policy = self.deps.config.load_agent_policy();
         let stored_agents = self.deps.db.setting_value("agents").await?;
         let prefs = policy.effective_preferences(stored_agents.as_ref());
@@ -6478,6 +6528,7 @@ impl Controller {
             "runs": enriched_runs,
             "schedule": schedule,
             "builder_watcher": builder_watcher,
+            "expediter": expediter,
             "health": {
                 "worker_ready": health.worker_ready,
                 "controller_live": health.controller_live,

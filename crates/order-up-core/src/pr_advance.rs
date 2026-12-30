@@ -5,9 +5,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// SQLite `settings` key storing serialized [`AutoReviseLedger`].
 pub const PR_AUTO_REVISE_SETTING_KEY: &str = "pr_auto_revise_state";
+
+/// Deterministic SHA-256 batch key identifying one exact owner `CHANGES_REQUESTED`
+/// review set on one exact PR head commit (keyed by normalized PR URL rather than
+/// target ID so re-enrolling a repository preserves deduplication).
+pub fn review_batch_key(normalized_pr_url: &str, tracked_head: &str, review_ids: &[u64]) -> String {
+    let unique: BTreeSet<u64> = review_ids.iter().copied().collect();
+    let mut h = Sha256::new();
+    h.update(b"order-up:auto-revise:v1\0");
+    h.update(normalized_pr_url.as_bytes());
+    h.update(b"\0");
+    h.update(tracked_head.to_ascii_lowercase().as_bytes());
+    h.update(b"\0");
+    for id in unique {
+        h.update(id.to_string().as_bytes());
+        h.update(b",");
+    }
+    hex::encode(h.finalize())
+}
 
 /// Default maximum automatic `pr-revise` runs queued per pull request.
 const DEFAULT_MAX_AUTO_REVISIONS_PER_PR: u32 = 2;

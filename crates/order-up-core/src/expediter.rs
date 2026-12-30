@@ -1,0 +1,1871 @@
+//! Durable `ThreadDriveState` lifecycle model and deterministic Shadow Workstream
+//! Expediter tripwires, state persistence, and auto-rotating Paseo thread handoff.
+//!
+//! Zero-LLM spine:
+//! - Classifies every workstream run into an explicit [`ThreadDriveState`]
+//!   (`driving`, `waiting_external`, `needs_owner`, `done`, `parked`) so owner
+//!   attention reflects only genuine `needs_owner` blockers.
+//! - Evaluates deterministic stall/CI/review tripwires with per-fingerprint
+//!   cooldowns and strict object-only, duplicate-key-rejecting JSON ledger
+//!   decoding (fail-closed on corrupt stored state).
+//! - Tracks an optional dedicated Paseo `"Order Up Expediter"` thread and
+//!   determines when to auto-rotate (compact) it cleanly from durable SQLite
+//!   state without ever losing workstream context.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::{OrderUpError, Result};
+
+/// Settings key storing [`ExpediterState`] in `runs.sqlite3`.
+pub const WORKSTREAM_EXPEDITER_SETTING_KEY: &str = "workstream_expediter";
+
+/// Fixed, sanitized diagnostic returned by HTTP/API and Health UI surfaces when
+/// `settings["workstream_expediter"]` cannot be decoded strictly (never exposes
+/// raw parser keys or malformed input fragments).
+pub const CORRUPT_EXPEDITER_LEDGER_MESSAGE: &str =
+    "Workstream Expediter ledger is unreadable or malformed; inspect server logs.";
+
+/// Paseo `--label order-up.role=...` value for the dedicated Expediter thread.
+/// Carrying `order-up.role` ensures `order-up-board` excludes the idle thread
+/// from `attention_count` unless it errors or requests a permission.
+pub const EXPEDITER_PASEO_ROLE: &str = "workstream-expediter";
+
+const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 300;
+const MIN_SWEEP_INTERVAL_SECS: u64 = 60;
+const MAX_SWEEP_INTERVAL_SECS: u64 = 3_600;
+
+const DEFAULT_STALL_THRESHOLD_SECS: u64 = 1_800;
+const MIN_STALL_THRESHOLD_SECS: u64 = 300;
+const MAX_STALL_THRESHOLD_SECS: u64 = 86_400;
+
+const DEFAULT_PR_CI_GRACE_SECS: u64 = 600;
+const MIN_PR_CI_GRACE_SECS: u64 = 60;
+const MAX_PR_CI_GRACE_SECS: u64 = 86_400;
+
+const DEFAULT_PR_REVIEW_STALE_SECS: u64 = 14_400;
+const MIN_PR_REVIEW_STALE_SECS: u64 = 600;
+const MAX_PR_REVIEW_STALE_SECS: u64 = 7 * 86_400;
+
+const DEFAULT_NEEDS_OWNER_BRIEF_SECS: u64 = 300;
+const MIN_NEEDS_OWNER_BRIEF_SECS: u64 = 60;
+const MAX_NEEDS_OWNER_BRIEF_SECS: u64 = 86_400;
+
+const DEFAULT_PROPOSAL_COOLDOWN_SECS: u64 = 3_600;
+const MIN_PROPOSAL_COOLDOWN_SECS: u64 = 300;
+const MAX_PROPOSAL_COOLDOWN_SECS: u64 = 86_400;
+
+const DEFAULT_MAX_PROPOSALS_PER_PASS: usize = 20;
+const MIN_MAX_PROPOSALS_PER_PASS: usize = 1;
+const MAX_MAX_PROPOSALS_PER_PASS: usize = 100;
+
+const DEFAULT_THREAD_MAX_TURNS: u32 = 40;
+const MIN_THREAD_MAX_TURNS: u32 = 5;
+const MAX_THREAD_MAX_TURNS: u32 = 200;
+
+const DEFAULT_THREAD_MAX_AGE_SECS: u64 = 7 * 86_400;
+const MIN_THREAD_MAX_AGE_SECS: u64 = 3_600;
+const MAX_THREAD_MAX_AGE_SECS: u64 = 30 * 86_400;
+
+const MAX_RECENT_PROPOSALS: usize = 100;
+const MAX_COOLDOWN_ENTRIES: usize = 500;
+const MAX_TRACKED_RUNS: usize = 500;
+
+fn default_true() -> bool {
+    true
+}
+fn default_sweep_interval_secs() -> u64 {
+    DEFAULT_SWEEP_INTERVAL_SECS
+}
+fn default_stall_threshold_secs() -> u64 {
+    DEFAULT_STALL_THRESHOLD_SECS
+}
+fn default_pr_ci_grace_secs() -> u64 {
+    DEFAULT_PR_CI_GRACE_SECS
+}
+fn default_pr_review_stale_secs() -> u64 {
+    DEFAULT_PR_REVIEW_STALE_SECS
+}
+fn default_needs_owner_brief_secs() -> u64 {
+    DEFAULT_NEEDS_OWNER_BRIEF_SECS
+}
+fn default_proposal_cooldown_secs() -> u64 {
+    DEFAULT_PROPOSAL_COOLDOWN_SECS
+}
+fn default_max_proposals_per_pass() -> usize {
+    DEFAULT_MAX_PROPOSALS_PER_PASS
+}
+fn default_thread_max_turns() -> u32 {
+    DEFAULT_THREAD_MAX_TURNS
+}
+fn default_thread_max_age_secs() -> u64 {
+    DEFAULT_THREAD_MAX_AGE_SECS
+}
+
+/// Strict JSON value deserializer that rejects duplicate object keys recursively
+/// at every depth so a malformed persisted setting cannot silently collapse keys.
+struct UniqueKeysValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeysValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueVisitor;
+
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueKeysValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueKeysValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueKeysValue(Value::Number(Number::from(v))))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueKeysValue(Value::Number(Number::from(v))))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let num = Number::from_f64(v).ok_or_else(|| E::custom("non-finite JSON number"))?;
+                Ok(UniqueKeysValue(Value::Number(num)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueKeysValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueKeysValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueKeysValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueKeysValue(Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<UniqueKeysValue>()? {
+                    out.push(item.0);
+                }
+                Ok(UniqueKeysValue(Value::Array(out)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = Map::new();
+                while let Some((key, val)) = map.next_entry::<String, UniqueKeysValue>()? {
+                    if out.contains_key(&key) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate JSON object key `{key}`"
+                        )));
+                    }
+                    out.insert(key, val.0);
+                }
+                Ok(UniqueKeysValue(Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+/// Parses raw JSON text while rejecting duplicate object keys at any nesting depth.
+pub fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value> {
+    serde_json::from_str::<UniqueKeysValue>(raw)
+        .map(|u| u.0)
+        .map_err(|e| OrderUpError::InvalidData(format!("strict JSON decode: {e}")))
+}
+
+/// Explicit lifecycle state of an Order Up workstream run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadDriveState {
+    Driving,
+    WaitingExternal,
+    NeedsOwner,
+    Done,
+    Parked,
+}
+
+impl ThreadDriveState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Driving => "driving",
+            Self::WaitingExternal => "waiting_external",
+            Self::NeedsOwner => "needs_owner",
+            Self::Done => "done",
+            Self::Parked => "parked",
+        }
+    }
+}
+
+/// Aggregate counts of observed runs by [`ThreadDriveState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriveStateCounts {
+    pub driving: u32,
+    pub waiting_external: u32,
+    pub needs_owner: u32,
+    pub done: u32,
+    pub parked: u32,
+}
+
+impl DriveStateCounts {
+    fn inc(&mut self, state: ThreadDriveState) {
+        match state {
+            ThreadDriveState::Driving => self.driving = self.driving.saturating_add(1),
+            ThreadDriveState::WaitingExternal => {
+                self.waiting_external = self.waiting_external.saturating_add(1);
+            }
+            ThreadDriveState::NeedsOwner => self.needs_owner = self.needs_owner.saturating_add(1),
+            ThreadDriveState::Done => self.done = self.done.saturating_add(1),
+            ThreadDriveState::Parked => self.parked = self.parked.saturating_add(1),
+        }
+    }
+}
+
+/// Operating mode for the Workstream Expediter.
+///
+/// Defaults to [`Self::Shadow`]: observes and logs proposed actions plus
+/// updates the dedicated Paseo Expediter thread without mutating runs or PRs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpediterMode {
+    #[default]
+    Shadow,
+    Off,
+}
+
+impl ExpediterMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Configuration for the controller Workstream Expediter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpediterConfig {
+    #[serde(default)]
+    pub mode: ExpediterMode,
+    #[serde(default = "default_sweep_interval_secs")]
+    pub sweep_interval_secs: u64,
+    #[serde(default = "default_stall_threshold_secs")]
+    pub stall_threshold_secs: u64,
+    #[serde(default = "default_pr_ci_grace_secs")]
+    pub pr_ci_grace_secs: u64,
+    #[serde(default = "default_pr_review_stale_secs")]
+    pub pr_review_stale_secs: u64,
+    #[serde(default = "default_needs_owner_brief_secs")]
+    pub needs_owner_brief_secs: u64,
+    #[serde(default = "default_proposal_cooldown_secs")]
+    pub proposal_cooldown_secs: u64,
+    #[serde(default = "default_max_proposals_per_pass")]
+    pub max_proposals_per_pass: usize,
+    /// Manage one dedicated, auto-rotating Paseo `"Order Up Expediter"` thread
+    /// that receives concise shadow digests and can be queried interactively.
+    #[serde(default = "default_true")]
+    pub paseo_thread_enabled: bool,
+    /// Rotate (archive and recreate from durable SQLite state) the Expediter
+    /// Paseo thread once it reaches this many controller-posted turns while idle.
+    #[serde(default = "default_thread_max_turns")]
+    pub thread_max_turns: u32,
+    /// Rotate the Expediter Paseo thread once it reaches this age in seconds while idle.
+    #[serde(default = "default_thread_max_age_secs")]
+    pub thread_max_age_secs: u64,
+}
+
+impl Default for ExpediterConfig {
+    fn default() -> Self {
+        Self {
+            mode: ExpediterMode::Shadow,
+            sweep_interval_secs: DEFAULT_SWEEP_INTERVAL_SECS,
+            stall_threshold_secs: DEFAULT_STALL_THRESHOLD_SECS,
+            pr_ci_grace_secs: DEFAULT_PR_CI_GRACE_SECS,
+            pr_review_stale_secs: DEFAULT_PR_REVIEW_STALE_SECS,
+            needs_owner_brief_secs: DEFAULT_NEEDS_OWNER_BRIEF_SECS,
+            proposal_cooldown_secs: DEFAULT_PROPOSAL_COOLDOWN_SECS,
+            max_proposals_per_pass: DEFAULT_MAX_PROPOSALS_PER_PASS,
+            paseo_thread_enabled: true,
+            thread_max_turns: DEFAULT_THREAD_MAX_TURNS,
+            thread_max_age_secs: DEFAULT_THREAD_MAX_AGE_SECS,
+        }
+    }
+}
+
+impl ExpediterConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_SWEEP_INTERVAL_SECS..=MAX_SWEEP_INTERVAL_SECS).contains(&self.sweep_interval_secs)
+        {
+            return Err(OrderUpError::Config(format!(
+                "expediter.sweep_interval_secs must be between {MIN_SWEEP_INTERVAL_SECS} and {MAX_SWEEP_INTERVAL_SECS}"
+            )));
+        }
+        if !(MIN_STALL_THRESHOLD_SECS..=MAX_STALL_THRESHOLD_SECS)
+            .contains(&self.stall_threshold_secs)
+        {
+            return Err(OrderUpError::Config(format!(
+                "expediter.stall_threshold_secs must be between {MIN_STALL_THRESHOLD_SECS} and {MAX_STALL_THRESHOLD_SECS}"
+            )));
+        }
+        if !(MIN_PR_CI_GRACE_SECS..=MAX_PR_CI_GRACE_SECS).contains(&self.pr_ci_grace_secs) {
+            return Err(OrderUpError::Config(format!(
+                "expediter.pr_ci_grace_secs must be between {MIN_PR_CI_GRACE_SECS} and {MAX_PR_CI_GRACE_SECS}"
+            )));
+        }
+        if !(MIN_PR_REVIEW_STALE_SECS..=MAX_PR_REVIEW_STALE_SECS)
+            .contains(&self.pr_review_stale_secs)
+        {
+            return Err(OrderUpError::Config(format!(
+                "expediter.pr_review_stale_secs must be between {MIN_PR_REVIEW_STALE_SECS} and {MAX_PR_REVIEW_STALE_SECS}"
+            )));
+        }
+        if !(MIN_NEEDS_OWNER_BRIEF_SECS..=MAX_NEEDS_OWNER_BRIEF_SECS)
+            .contains(&self.needs_owner_brief_secs)
+        {
+            return Err(OrderUpError::Config(format!(
+                "expediter.needs_owner_brief_secs must be between {MIN_NEEDS_OWNER_BRIEF_SECS} and {MAX_NEEDS_OWNER_BRIEF_SECS}"
+            )));
+        }
+        if !(MIN_PROPOSAL_COOLDOWN_SECS..=MAX_PROPOSAL_COOLDOWN_SECS)
+            .contains(&self.proposal_cooldown_secs)
+        {
+            return Err(OrderUpError::Config(format!(
+                "expediter.proposal_cooldown_secs must be between {MIN_PROPOSAL_COOLDOWN_SECS} and {MAX_PROPOSAL_COOLDOWN_SECS}"
+            )));
+        }
+        if !(MIN_MAX_PROPOSALS_PER_PASS..=MAX_MAX_PROPOSALS_PER_PASS)
+            .contains(&self.max_proposals_per_pass)
+        {
+            return Err(OrderUpError::Config(format!(
+                "expediter.max_proposals_per_pass must be between {MIN_MAX_PROPOSALS_PER_PASS} and {MAX_MAX_PROPOSALS_PER_PASS}"
+            )));
+        }
+        if !(MIN_THREAD_MAX_TURNS..=MAX_THREAD_MAX_TURNS).contains(&self.thread_max_turns) {
+            return Err(OrderUpError::Config(format!(
+                "expediter.thread_max_turns must be between {MIN_THREAD_MAX_TURNS} and {MAX_THREAD_MAX_TURNS}"
+            )));
+        }
+        if !(MIN_THREAD_MAX_AGE_SECS..=MAX_THREAD_MAX_AGE_SECS).contains(&self.thread_max_age_secs)
+        {
+            return Err(OrderUpError::Config(format!(
+                "expediter.thread_max_age_secs must be between {MIN_THREAD_MAX_AGE_SECS} and {MAX_THREAD_MAX_AGE_SECS}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Allowlisted proposed action recorded by the Shadow Expediter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpediterActionKind {
+    NudgeOrInspect,
+    EnqueueReviseForCi,
+    NudgeOwnerOrAutoLand,
+    EmitActionBrief,
+}
+
+impl ExpediterActionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NudgeOrInspect => "nudge_or_inspect",
+            Self::EnqueueReviseForCi => "enqueue_revise_for_ci",
+            Self::NudgeOwnerOrAutoLand => "nudge_owner_or_auto_land",
+            Self::EmitActionBrief => "emit_action_brief",
+        }
+    }
+}
+
+/// Validate an opaque identity or deduplication key (`run_id`, proposal
+/// `fingerprint`, `cooldowns` key) at read and write boundaries without mutating it.
+///
+/// Rejects empty, whitespace-padded, non-token, or credential-bearing values
+/// (including Order Up's own `oue_` ingest tokens and common forge/API/JWT
+/// prefixes) so unsafe metadata fails closed instead of leaking or silently
+/// altering dedup keys.
+pub fn validate_safe_identity(label: &str, value: &str) -> Result<()> {
+    let lower = value.to_ascii_lowercase();
+    let has_known_prefix = crate::land_queue::CREDENTIAL_PREFIXES_CI
+        .iter()
+        .any(|prefix| lower.contains(prefix))
+        || crate::land_queue::CREDENTIAL_PREFIXES_EXACT
+            .iter()
+            .any(|prefix| value.contains(prefix));
+
+    if value.is_empty()
+        || value != value.trim()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || has_known_prefix
+        || crate::land_queue::scrub_secrets(value) != value
+    {
+        return Err(OrderUpError::InvalidData(format!(
+            "expediter `{label}` contains invalid or unsafe identity metadata"
+        )));
+    }
+    Ok(())
+}
+
+/// One deduplicated shadow proposal produced by [`evaluate_expediter_sweep`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpediterProposal {
+    pub fingerprint: String,
+    pub run_id: String,
+    pub identifier: String,
+    pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    pub drive_state: ThreadDriveState,
+    pub action: ExpediterActionKind,
+    pub reason: String,
+    pub proposed_at: i64,
+}
+
+/// Remove URL userinfo (`user[:pass]@`) from every `scheme://...`, leading `//...`,
+/// or embedded protocol-relative `//...` authority in `raw`, then scrub credential
+/// shapes with `scrub_secrets`.
+pub fn sanitize_pr_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut cursor = 0;
+    while let Some(rel) = trimmed[cursor..].find("//") {
+        let slash_pos = cursor + rel;
+        let after_slashes = slash_pos + 2;
+        if trimmed[after_slashes..].starts_with('/') {
+            // Preserve the first `/` and re-evaluate from the second `/` so runs like
+            // `///user:pass@host` still strip userinfo after the final `//`.
+            out.push_str(&trimmed[cursor..slash_pos + 1]);
+            cursor = slash_pos + 1;
+            continue;
+        }
+        out.push_str(&trimmed[cursor..after_slashes]);
+        let rest = &trimmed[after_slashes..];
+        // Terminate only on RFC 3986 authority delimiters (`/`, `?`, `#`), WHATWG
+        // backslash (`\`), whitespace, and framing quotes/angle brackets so legal
+        // RFC 3986 userinfo sub-delimiters (`,`, `;`, `&`, `'`, `(`, `)`, etc.)
+        // never end the authority scan before `@`.
+        let auth_end = rest
+            .find(['/', '?', '#', '\\', ' ', '\t', '\n', '\r', '"', '<', '>'])
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            out.push_str(host);
+        } else {
+            out.push_str(authority);
+        }
+        cursor = after_slashes + auth_end;
+    }
+    out.push_str(&trimmed[cursor..]);
+    crate::land_queue::scrub_secrets(&out)
+}
+
+impl ExpediterProposal {
+    /// Scrub credential shapes and URL userinfo from all externally supplied display fields.
+    pub fn sanitize_display_fields(&mut self) {
+        self.identifier = crate::land_queue::scrub_secrets(&self.identifier);
+        self.target_id = crate::land_queue::scrub_secrets(&self.target_id);
+        self.pr_url = self.pr_url.as_deref().map(sanitize_pr_url);
+        self.reason = crate::land_queue::scrub_secrets(&self.reason);
+    }
+}
+
+/// One non-terminal run's projected [`ThreadDriveState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackedRunDrive {
+    pub run_id: String,
+    pub identifier: String,
+    pub target_id: String,
+    pub stage: String,
+    pub drive_state: ThreadDriveState,
+    pub reason: String,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+}
+
+impl TrackedRunDrive {
+    /// Scrub credential shapes and URL userinfo from all externally supplied display fields.
+    pub fn sanitize_display_fields(&mut self) {
+        self.identifier = crate::land_queue::scrub_secrets(&self.identifier);
+        self.target_id = crate::land_queue::scrub_secrets(&self.target_id);
+        self.stage = crate::land_queue::scrub_secrets(&self.stage);
+        self.pr_url = self.pr_url.as_deref().map(sanitize_pr_url);
+        self.reason = crate::land_queue::scrub_secrets(&self.reason);
+    }
+}
+
+/// Reason why the dedicated Paseo Expediter thread should auto-rotate (compact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadRotationReason {
+    TurnLimitReached,
+    AgeLimitReached,
+}
+
+/// Durable pointer and rotation counters for the dedicated Paseo Expediter thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpediterThreadState {
+    pub agent_id: String,
+    pub created_at: i64,
+    pub turn_count: u32,
+    pub last_posted_at: i64,
+    pub rotations: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rotated_at: Option<i64>,
+}
+
+impl ExpediterThreadState {
+    /// Shared canonical validation enforced identically by persisted ledger decoding
+    /// and write-token construction.
+    pub fn validate(&self) -> Result<()> {
+        if self.agent_id != self.agent_id.trim() || Uuid::parse_str(&self.agent_id).is_err() {
+            return Err(OrderUpError::InvalidData(
+                "expediter thread requires canonical UUID `agent_id`".to_owned(),
+            ));
+        }
+        if self.created_at <= 0 || self.last_posted_at < self.created_at {
+            return Err(OrderUpError::InvalidData(
+                "expediter thread timestamps are invalid".to_owned(),
+            ));
+        }
+        if let Some(rot_at) = self.last_rotated_at {
+            if rot_at <= 0 || rot_at < self.created_at {
+                return Err(OrderUpError::InvalidData(
+                    "expediter thread `last_rotated_at` is invalid".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn needs_rotation(
+        &self,
+        cfg: &ExpediterConfig,
+        now_unix: i64,
+    ) -> Option<ThreadRotationReason> {
+        if self.turn_count >= cfg.thread_max_turns {
+            return Some(ThreadRotationReason::TurnLimitReached);
+        }
+        let age = now_unix.saturating_sub(self.created_at);
+        if age >= cfg.thread_max_age_secs as i64 {
+            return Some(ThreadRotationReason::AgeLimitReached);
+        }
+        None
+    }
+}
+
+/// Persistent Workstream Expediter state stored in `settings["workstream_expediter"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpediterState {
+    pub config: ExpediterConfig,
+    pub last_sweep_at: Option<i64>,
+    pub last_summary: Option<String>,
+    pub drive_counts: DriveStateCounts,
+    pub tracked_runs: Vec<TrackedRunDrive>,
+    pub recent_proposals: Vec<ExpediterProposal>,
+    pub cooldowns: BTreeMap<String, i64>,
+    pub thread: Option<ExpediterThreadState>,
+}
+
+impl ExpediterState {
+    /// Strictly decode raw JSON text stored in `settings["workstream_expediter"]`,
+    /// rejecting duplicate object keys recursively before schema validation.
+    pub fn try_parse_str(raw: Option<&str>, seed_cfg: Option<&ExpediterConfig>) -> Result<Self> {
+        let Some(text) = raw else {
+            return Self::try_parse(None, seed_cfg);
+        };
+        let val = parse_json_no_duplicate_keys(text).map_err(|e| {
+            OrderUpError::InvalidData(format!("settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] {e}"))
+        })?;
+        Self::try_parse(Some(&val), seed_cfg)
+    }
+
+    /// Strictly decode a pre-parsed JSON value for `settings["workstream_expediter"]`.
+    ///
+    /// - `None` returns a clean default state seeded with `seed_cfg`.
+    /// - Any present non-object, positional JSON array, unknown field, missing
+    ///   canonical field, invalid thread ID/timestamps, or out-of-range config
+    ///   fails closed with `InvalidData`.
+    pub fn try_parse(value: Option<&Value>, seed_cfg: Option<&ExpediterConfig>) -> Result<Self> {
+        let Some(raw) = value else {
+            let mut state = Self::default();
+            if let Some(cfg) = seed_cfg {
+                cfg.validate()?;
+                state.config = cfg.clone();
+            }
+            return Ok(state);
+        };
+        let Some(root) = raw.as_object() else {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected JSON object"
+            )));
+        };
+        if !root.get("config").is_some_and(Value::is_object) {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected object `config`"
+            )));
+        }
+        if !root.get("drive_counts").is_some_and(Value::is_object) {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected object `drive_counts`"
+            )));
+        }
+        if !root.get("cooldowns").is_some_and(Value::is_object) {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected object `cooldowns`"
+            )));
+        }
+        if let Some(thread_val) = root.get("thread") {
+            if !thread_val.is_null() && !thread_val.is_object() {
+                return Err(OrderUpError::InvalidData(format!(
+                    "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: `thread` must be null or JSON object"
+                )));
+            }
+        }
+        let Some(tracked) = root.get("tracked_runs").and_then(Value::as_array) else {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected array `tracked_runs`"
+            )));
+        };
+        if tracked.iter().any(|item| !item.is_object()) {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: every `tracked_runs` item must be an object"
+            )));
+        }
+        let Some(proposals) = root.get("recent_proposals").and_then(Value::as_array) else {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected array `recent_proposals`"
+            )));
+        };
+        if proposals.iter().any(|item| !item.is_object()) {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: every `recent_proposals` item must be an object"
+            )));
+        }
+
+        let mut state: Self = serde_json::from_value(raw.clone()).map_err(|e| {
+            OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: {e}"
+            ))
+        })?;
+        state.config.validate()?;
+        if let Some(ref th) = state.thread {
+            th.validate()?;
+        }
+        // Reject unsafe identity or deduplication keys fail-closed rather than
+        // mutating them or exposing credential-bearing metadata.
+        for key in state.cooldowns.keys() {
+            validate_safe_identity("cooldowns key", key)?;
+        }
+        for run in &state.tracked_runs {
+            validate_safe_identity("tracked_runs.run_id", &run.run_id)?;
+        }
+        for prop in &state.recent_proposals {
+            validate_safe_identity("recent_proposals.fingerprint", &prop.fingerprint)?;
+            validate_safe_identity("recent_proposals.run_id", &prop.run_id)?;
+        }
+        // Sanitize all restored external display text before exposing via API/Health
+        // or re-persisting on later sweeps.
+        if let Some(ref mut summary) = state.last_summary {
+            *summary = crate::land_queue::scrub_secrets(summary);
+        }
+        for run in &mut state.tracked_runs {
+            run.sanitize_display_fields();
+        }
+        for prop in &mut state.recent_proposals {
+            prop.sanitize_display_fields();
+        }
+        Ok(state)
+    }
+
+    /// Apply a completed sweep plan inside the sole-writer transaction,
+    /// enforcing per-fingerprint cooldowns and retention bounds.
+    ///
+    /// Returns the proposals newly accepted (not suppressed by cooldown).
+    pub fn apply_sweep(
+        &mut self,
+        plan: &ExpediterSweepPlan,
+        now_unix: i64,
+    ) -> Vec<ExpediterProposal> {
+        let cooldown = self.config.proposal_cooldown_secs as i64;
+        let mut accepted = Vec::new();
+        for proposal in &plan.proposals {
+            if let Some(&prev_at) = self.cooldowns.get(&proposal.fingerprint) {
+                if now_unix.saturating_sub(prev_at) < cooldown {
+                    continue;
+                }
+            }
+            self.cooldowns
+                .insert(proposal.fingerprint.clone(), now_unix);
+            let mut scrubbed = proposal.clone();
+            scrubbed.sanitize_display_fields();
+            accepted.push(scrubbed);
+        }
+
+        if !accepted.is_empty() {
+            let mut merged = accepted.clone();
+            merged.append(&mut self.recent_proposals);
+            merged.truncate(MAX_RECENT_PROPOSALS);
+            self.recent_proposals = merged;
+        }
+
+        // Bound cooldown map by evicting oldest entries when exceeding cap.
+        if self.cooldowns.len() > MAX_COOLDOWN_ENTRIES {
+            let mut by_age: Vec<(i64, String)> = self
+                .cooldowns
+                .iter()
+                .map(|(k, &ts)| (ts, k.clone()))
+                .collect();
+            by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let drop_n = self.cooldowns.len() - MAX_COOLDOWN_ENTRIES;
+            for (_, key) in by_age.into_iter().take(drop_n) {
+                self.cooldowns.remove(&key);
+            }
+        }
+
+        self.drive_counts = plan.drive_counts.clone();
+        self.tracked_runs = plan
+            .tracked_runs
+            .iter()
+            .take(MAX_TRACKED_RUNS)
+            .cloned()
+            .map(|mut run| {
+                run.sanitize_display_fields();
+                run
+            })
+            .collect();
+        self.last_sweep_at = Some(now_unix);
+        self.last_summary = Some(format!(
+            "{} driving · {} waiting · {} needs owner · {} parked ({} new shadow proposal(s))",
+            self.drive_counts.driving,
+            self.drive_counts.waiting_external,
+            self.drive_counts.needs_owner,
+            self.drive_counts.parked,
+            accepted.len()
+        ));
+        accepted
+    }
+}
+
+/// Snapshot input for classifying a single run into [`ThreadDriveState`] and
+/// evaluating deterministic Shadow Expediter tripwires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDriveInput {
+    pub run_id: String,
+    pub identifier: String,
+    pub target_id: String,
+    pub stage: String,
+    pub cancel: bool,
+    pub updated_unix: i64,
+    pub pr_url: Option<String>,
+    pub tracked_head: Option<String>,
+    pub has_pending_question: bool,
+    pub in_active_land_queue: bool,
+    pub has_active_revise_run: bool,
+    pub failing_ci_checks: Vec<String>,
+    /// Earliest completion (or fallback observation) unix timestamp of failing
+    /// checks on `tracked_head`, so repeated 5-minute PR watcher polls do not
+    /// reset CI failure grace.
+    pub ci_failed_since_unix: Option<i64>,
+    /// True when a matching `pr_ci_observations` row exists for the current head
+    /// and PR URL but failed strict decoding (e.g. duplicate keys or malformed
+    /// `active_failure`); suppresses both CI-revision and clean-CI recommendations.
+    pub ci_observation_invalid: bool,
+    pub has_unhandled_owner_changes: bool,
+    /// True when a matching `pr_owner_feedback` row exists for the current head
+    /// and PR URL but failed strict decoding (e.g. duplicate keys, missing `state`,
+    /// or missing `id` on a `CHANGES_REQUESTED` review); suppresses clean-evidence
+    /// recommendations such as `NudgeOwnerOrAutoLand`.
+    pub owner_feedback_invalid: bool,
+    /// True when `[targets.<id>.pr_advance].auto_revise_on_owner_changes` is enabled
+    /// for the run's target profile (false when opted out or target missing).
+    pub auto_revise_enabled: bool,
+    pub auto_revise_cap_reached: bool,
+    /// True when `settings["pr_auto_revise_state"]` is present but malformed;
+    /// fails closed to `NeedsOwner` on owner `CHANGES_REQUESTED`.
+    pub auto_revise_budget_unreadable: bool,
+    pub auto_bounds_enabled: bool,
+}
+
+/// Pure output of [`evaluate_expediter_sweep`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpediterSweepPlan {
+    pub drive_counts: DriveStateCounts,
+    pub tracked_runs: Vec<TrackedRunDrive>,
+    pub proposals: Vec<ExpediterProposal>,
+}
+
+fn is_terminal_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "done" | "merged" | "closed" | "cancelled" | "superseded" | "abandoned"
+    )
+}
+
+fn is_owner_blocked_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "needs_you" | "failed" | "interrupted" | "publication_attention" | "ready"
+    )
+}
+
+fn is_driving_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "claiming"
+            | "queued"
+            | "preparing"
+            | "coding"
+            | "packaging"
+            | "verification_queued"
+            | "checking"
+            | "review_queued"
+            | "reviewing"
+            | "publish_queued"
+            | "publishing"
+            | "publication_retry"
+            | "landing"
+    )
+}
+
+fn classify_run_drive_state(
+    input: &RunDriveInput,
+    hold_active: bool,
+) -> (ThreadDriveState, String) {
+    if input.cancel || is_terminal_stage(input.stage.as_str()) {
+        return (
+            ThreadDriveState::Done,
+            format!("terminal stage `{}`", input.stage),
+        );
+    }
+    if input.has_pending_question {
+        return (
+            ThreadDriveState::NeedsOwner,
+            "pending worker question awaiting owner reply".to_owned(),
+        );
+    }
+    if is_owner_blocked_stage(input.stage.as_str()) {
+        return (
+            ThreadDriveState::NeedsOwner,
+            format!("run in `{}` requires owner decision", input.stage),
+        );
+    }
+    if hold_active && input.stage == "queued" {
+        return (
+            ThreadDriveState::Parked,
+            "queued while execution_hold is active".to_owned(),
+        );
+    }
+    if input.in_active_land_queue {
+        return (
+            ThreadDriveState::Driving,
+            "queued in Land Queue for merge verification".to_owned(),
+        );
+    }
+    if input.has_active_revise_run {
+        return (
+            ThreadDriveState::Driving,
+            "active revision run in progress for this PR".to_owned(),
+        );
+    }
+    if is_driving_stage(input.stage.as_str()) {
+        return (
+            ThreadDriveState::Driving,
+            format!("active in stage `{}`", input.stage),
+        );
+    }
+    if input.stage == "pr_open" {
+        if input.has_unhandled_owner_changes && !input.auto_revise_enabled {
+            return (
+                ThreadDriveState::NeedsOwner,
+                "owner requested changes and automatic revision is disabled for this target"
+                    .to_owned(),
+            );
+        }
+        if input.has_unhandled_owner_changes && input.auto_revise_budget_unreadable {
+            return (
+                ThreadDriveState::NeedsOwner,
+                "owner requested changes and auto-revise ledger is unreadable".to_owned(),
+            );
+        }
+        if input.auto_revise_cap_reached && input.has_unhandled_owner_changes {
+            return (
+                ThreadDriveState::NeedsOwner,
+                "owner requested changes and auto-revise cap reached".to_owned(),
+            );
+        }
+        if input.ci_observation_invalid || input.owner_feedback_invalid {
+            return (
+                ThreadDriveState::WaitingExternal,
+                "open PR has unreadable cached CI or owner-review observation".to_owned(),
+            );
+        }
+        if !input.failing_ci_checks.is_empty() {
+            return (
+                ThreadDriveState::WaitingExternal,
+                format!(
+                    "open PR has {} failing required CI check(s)",
+                    input.failing_ci_checks.len()
+                ),
+            );
+        }
+        if input.has_unhandled_owner_changes {
+            return (
+                ThreadDriveState::WaitingExternal,
+                "open PR awaiting automatic revision for owner changes".to_owned(),
+            );
+        }
+        return (
+            ThreadDriveState::WaitingExternal,
+            "open PR awaiting review or landing".to_owned(),
+        );
+    }
+    (
+        ThreadDriveState::Parked,
+        format!("unclassified stage `{}`", input.stage),
+    )
+}
+
+fn proposal_fingerprint(
+    action: ExpediterActionKind,
+    run_id: &str,
+    stage: &str,
+    anchor: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"order-up:expediter:v1\0");
+    h.update(action.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(run_id.as_bytes());
+    h.update(b"\0");
+    h.update(stage.as_bytes());
+    h.update(b"\0");
+    h.update(anchor.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// Pure, deterministic classifier + Shadow Expediter tripwire evaluator.
+///
+/// Zero I/O, zero LLM calls. When `hold_active` is true, runs are still classified
+/// (with queued runs marked `Parked`) and no active-mutation proposals are emitted
+/// (fail-closed).
+pub fn evaluate_expediter_sweep(
+    inputs: &[RunDriveInput],
+    prev_cooldowns: &BTreeMap<String, i64>,
+    cfg: &ExpediterConfig,
+    hold_active: bool,
+    now_unix: i64,
+) -> ExpediterSweepPlan {
+    let mut counts = DriveStateCounts::default();
+    let mut tracked_runs = Vec::new();
+    let mut proposals = Vec::new();
+    let cooldown = cfg.proposal_cooldown_secs as i64;
+
+    let mut ordered: Vec<&RunDriveInput> = inputs.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.updated_unix
+            .cmp(&b.updated_unix)
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+
+    for input in ordered {
+        let (drive_state, reason) = classify_run_drive_state(input, hold_active);
+        counts.inc(drive_state);
+        if drive_state != ThreadDriveState::Done {
+            let mut tracked = TrackedRunDrive {
+                run_id: input.run_id.clone(),
+                identifier: input.identifier.clone(),
+                target_id: input.target_id.clone(),
+                stage: input.stage.clone(),
+                drive_state,
+                reason: reason.clone(),
+                updated_at: input.updated_unix,
+                pr_url: input.pr_url.clone(),
+            };
+            tracked.sanitize_display_fields();
+            tracked_runs.push(tracked);
+        }
+
+        if cfg.mode == ExpediterMode::Off
+            || hold_active
+            || proposals.len() >= cfg.max_proposals_per_pass
+        {
+            continue;
+        }
+
+        let age = now_unix.saturating_sub(input.updated_unix);
+        let candidate: Option<(ExpediterActionKind, String, String)> = match drive_state {
+            ThreadDriveState::Driving
+                if !input.in_active_land_queue && age >= cfg.stall_threshold_secs as i64 =>
+            {
+                Some((
+                    ExpediterActionKind::NudgeOrInspect,
+                    format!(
+                        "Run {} has been in `{}` for {}m without stage movement; inspect worker or nudge.",
+                        input.identifier,
+                        input.stage,
+                        age / 60
+                    ),
+                    format!("stall:{}", input.updated_unix),
+                ))
+            }
+            ThreadDriveState::WaitingExternal
+                if input.stage == "pr_open"
+                    && !input.ci_observation_invalid
+                    && !input.owner_feedback_invalid
+                    && !input.failing_ci_checks.is_empty()
+                    && !input.has_active_revise_run
+                    && !input.in_active_land_queue =>
+            {
+                let ci_age = input
+                    .ci_failed_since_unix
+                    .map(|ts| now_unix.saturating_sub(ts))
+                    .unwrap_or(age);
+                if ci_age >= cfg.pr_ci_grace_secs as i64 {
+                    let head = input.tracked_head.as_deref().unwrap_or("unknown");
+                    let short_head: String = head.chars().take(12).collect();
+                    let checks_list = input
+                        .failing_ci_checks
+                        .iter()
+                        .take(3)
+                        .map(|c| crate::land_queue::scrub_secrets(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Some((
+                        ExpediterActionKind::EnqueueReviseForCi,
+                        crate::land_queue::scrub_secrets(&format!(
+                            "Open PR for {} has failing required CI ({checks_list}) on `{short_head}` for {}m with no active revision; propose `pr-revise`.",
+                            input.identifier,
+                            ci_age / 60
+                        )),
+                        format!("ci:{head}:{checks_list}"),
+                    ))
+                } else {
+                    None
+                }
+            }
+            ThreadDriveState::WaitingExternal
+                if input.stage == "pr_open"
+                    && !input.ci_observation_invalid
+                    && !input.owner_feedback_invalid
+                    && input.failing_ci_checks.is_empty()
+                    && !input.has_unhandled_owner_changes
+                    && !input.has_active_revise_run
+                    && !input.in_active_land_queue
+                    && age >= cfg.pr_review_stale_secs as i64 =>
+            {
+                let head = input.tracked_head.as_deref().unwrap_or("unknown");
+                let hint = if input.auto_bounds_enabled {
+                    "eligible for auto_bounds check / Land Queue enrollment"
+                } else {
+                    "awaiting owner review or Land Queue enrollment"
+                };
+                Some((
+                    ExpediterActionKind::NudgeOwnerOrAutoLand,
+                    format!(
+                        "Open PR for {} has been idle for {}h with no failing CI ({hint}).",
+                        input.identifier,
+                        age / 3_600
+                    ),
+                    format!("stale-pr:{head}"),
+                ))
+            }
+            ThreadDriveState::NeedsOwner if age >= cfg.needs_owner_brief_secs as i64 => Some((
+                ExpediterActionKind::EmitActionBrief,
+                format!(
+                    "{} needs owner call ({reason}) for {}m; propose crisp Action Brief.",
+                    input.identifier,
+                    age / 60
+                ),
+                format!("needs-owner:{}:{}", input.updated_unix, reason),
+            )),
+            _ => None,
+        };
+
+        if let Some((action, prop_reason, anchor)) = candidate {
+            let fp = proposal_fingerprint(action, &input.run_id, &input.stage, &anchor);
+            if prev_cooldowns
+                .get(&fp)
+                .is_some_and(|&prev_at| now_unix.saturating_sub(prev_at) < cooldown)
+            {
+                continue;
+            }
+            let mut proposal = ExpediterProposal {
+                fingerprint: fp,
+                run_id: input.run_id.clone(),
+                identifier: input.identifier.clone(),
+                target_id: input.target_id.clone(),
+                pr_url: input.pr_url.clone(),
+                drive_state,
+                action,
+                reason: prop_reason,
+                proposed_at: now_unix,
+            };
+            proposal.sanitize_display_fields();
+            proposals.push(proposal);
+        }
+    }
+
+    ExpediterSweepPlan {
+        drive_counts: counts,
+        tracked_runs,
+        proposals,
+    }
+}
+
+/// Build a concise digest posted to the dedicated Paseo `"Order Up Expediter"`
+/// thread when new shadow proposals fire.
+pub fn build_thread_digest(
+    state: &ExpediterState,
+    new_proposals: &[ExpediterProposal],
+    now_unix: i64,
+) -> String {
+    let mut lines = vec![format!(
+        "[Order Up Expediter · {} mode · ts={now_unix}]",
+        state.config.mode.as_str()
+    )];
+    lines.push(format!(
+        "Workstream state: {} driving · {} waiting_external · {} needs_owner · {} parked",
+        state.drive_counts.driving,
+        state.drive_counts.waiting_external,
+        state.drive_counts.needs_owner,
+        state.drive_counts.parked,
+    ));
+    if !new_proposals.is_empty() {
+        lines.push(format!("New shadow proposals ({}):", new_proposals.len()));
+        for prop in new_proposals.iter().take(10) {
+            let pr_suffix = prop
+                .pr_url
+                .as_deref()
+                .map(|u| format!(" ({})", sanitize_pr_url(u)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{}] {} ({}){}: {}",
+                prop.action.as_str(),
+                prop.identifier,
+                prop.target_id,
+                pr_suffix,
+                prop.reason
+            ));
+        }
+    }
+    lines.push(
+        "No mutations were executed (shadow mode). Reply anytime for a status overview or to adjust expediter policy."
+            .to_owned(),
+    );
+    crate::land_queue::scrub_secrets(&lines.join("\n"))
+}
+
+/// Build the initial seed prompt when creating or auto-rotating (compacting) the
+/// dedicated Paseo `"Order Up Expediter"` thread from durable SQLite state.
+pub fn build_thread_handoff(
+    state: &ExpediterState,
+    rotation_reason: Option<ThreadRotationReason>,
+    new_proposals: &[ExpediterProposal],
+    now_unix: i64,
+) -> String {
+    let mut lines = vec![
+        "You are the **Order Up Expediter** thread — keeps active work moving (status & follow-ups only).".to_owned(),
+        "Scope: provide concise status overviews and track in-flight workstreams. Do not start new features or unrelated tasks here; if asked to create new work, direct the owner to start a dedicated workspace thread.".to_owned(),
+        "Durable workstream state lives in Order Up SQLite (`settings[\"workstream_expediter\"]`), not in chat memory.".to_owned(),
+    ];
+    if let Some(reason) = rotation_reason {
+        let label = match reason {
+            ThreadRotationReason::TurnLimitReached => "turn limit reached",
+            ThreadRotationReason::AgeLimitReached => "age limit reached",
+        };
+        lines.push(format!(
+            "This thread was automatically rotated ({label}) and re-seeded cleanly from SQLite."
+        ));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "Current ThreadDriveState counts: {} driving · {} waiting_external · {} needs_owner · {} parked",
+        state.drive_counts.driving,
+        state.drive_counts.waiting_external,
+        state.drive_counts.needs_owner,
+        state.drive_counts.parked,
+    ));
+    let active_snapshot: Vec<&TrackedRunDrive> = state.tracked_runs.iter().take(12).collect();
+    if !active_snapshot.is_empty() {
+        lines.push("Tracked open workstreams:".to_owned());
+        for run in active_snapshot {
+            let pr_suffix = run
+                .pr_url
+                .as_deref()
+                .map(|u| format!(" · {}", sanitize_pr_url(u)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- {} [{}] ({} / {}): {}{}",
+                run.identifier,
+                run.drive_state.as_str(),
+                run.target_id,
+                run.stage,
+                run.reason,
+                pr_suffix
+            ));
+        }
+    }
+    if !new_proposals.is_empty() {
+        lines.push(String::new());
+        lines.push(build_thread_digest(state, new_proposals, now_unix));
+    } else {
+        lines.push(
+            "Acknowledge this handoff briefly in 1–2 sentences and wait quietly until the owner asks for an overview or the controller posts new proposals."
+                .to_owned(),
+        );
+    }
+    crate::land_queue::scrub_secrets(&lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_input(run_id: &str, stage: &str, updated_unix: i64) -> RunDriveInput {
+        RunDriveInput {
+            run_id: run_id.to_owned(),
+            identifier: format!("DEMO-{run_id}"),
+            target_id: "demo".to_owned(),
+            stage: stage.to_owned(),
+            cancel: false,
+            updated_unix,
+            pr_url: None,
+            tracked_head: None,
+            has_pending_question: false,
+            in_active_land_queue: false,
+            has_active_revise_run: false,
+            failing_ci_checks: Vec::new(),
+            ci_failed_since_unix: None,
+            ci_observation_invalid: false,
+            has_unhandled_owner_changes: false,
+            owner_feedback_invalid: false,
+            auto_revise_enabled: true,
+            auto_revise_cap_reached: false,
+            auto_revise_budget_unreadable: false,
+            auto_bounds_enabled: false,
+        }
+    }
+
+    #[test]
+    fn config_default_is_shadow_and_validates_bounds() {
+        let cfg = ExpediterConfig::default();
+        assert_eq!(cfg.mode, ExpediterMode::Shadow);
+        assert!(cfg.paseo_thread_enabled);
+        assert!(cfg.validate().is_ok());
+
+        for bad in [
+            ExpediterConfig {
+                sweep_interval_secs: 10,
+                ..ExpediterConfig::default()
+            },
+            ExpediterConfig {
+                stall_threshold_secs: 60,
+                ..ExpediterConfig::default()
+            },
+            ExpediterConfig {
+                thread_max_turns: 1,
+                ..ExpediterConfig::default()
+            },
+            ExpediterConfig {
+                max_proposals_per_pass: 0,
+                ..ExpediterConfig::default()
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn try_parse_fails_closed_on_malformed_positional_duplicate_keys_and_bad_thread() {
+        let absent = ExpediterState::try_parse_str(None, None).unwrap();
+        assert_eq!(absent.config.mode, ExpediterMode::Shadow);
+
+        // Duplicate keys at root or nested object must fail closed.
+        let valid_json = serde_json::to_string(&absent).unwrap();
+        let dup_cooldown = valid_json.replacen(
+            r#""cooldowns":{}"#,
+            r#""cooldowns":{"a":1},"cooldowns":{}"#,
+            1,
+        );
+        assert!(ExpediterState::try_parse_str(Some(&dup_cooldown), None).is_err());
+
+        // Non-UUID thread agent_id and invalid thread timestamps must fail closed.
+        for bad_thread in [
+            json!({
+                "agent_id": "not-a-uuid-💀",
+                "created_at": 1000,
+                "turn_count": 1,
+                "last_posted_at": 1000,
+                "rotations": 0
+            }),
+            json!({
+                "agent_id": "00000000-0000-0000-0000-000000000001",
+                "created_at": 0,
+                "turn_count": 1,
+                "last_posted_at": 1000,
+                "rotations": 0
+            }),
+            json!({
+                "agent_id": "00000000-0000-0000-0000-000000000001",
+                "created_at": 1000,
+                "turn_count": 1,
+                "last_posted_at": 900,
+                "rotations": 0
+            }),
+        ] {
+            let mut val = serde_json::to_value(&absent).unwrap();
+            val["thread"] = bad_thread;
+            assert!(ExpediterState::try_parse(Some(&val), None).is_err());
+        }
+
+        // Positional JSON arrays and malformed structures must fail closed.
+        for bad in [
+            json!({}),
+            json!([]),
+            json!([{}, null, null, {}, [], [], {}, null]),
+            json!({
+                "config": ["shadow", 300, 1800, 600, 14400, 300, 3600, 20, true, 40, 604800],
+                "last_sweep_at": null,
+                "last_summary": null,
+                "drive_counts": {"driving":0,"waiting_external":0,"needs_owner":0,"done":0,"parked":0},
+                "tracked_runs": [],
+                "recent_proposals": [],
+                "cooldowns": {},
+                "thread": null
+            }),
+            json!({
+                "config": {},
+                "last_sweep_at": null,
+                "last_summary": null,
+                "drive_counts": [0, 0, 0, 0, 0],
+                "tracked_runs": [],
+                "recent_proposals": [],
+                "cooldowns": {},
+                "thread": null
+            }),
+            json!({
+                "config": {},
+                "last_sweep_at": null,
+                "last_summary": null,
+                "drive_counts": {"driving":0,"waiting_external":0,"needs_owner":0,"done":0,"parked":0},
+                "tracked_runs": [["r1", "id", "t", "coding", "driving", "ok", 1, null]],
+                "recent_proposals": [],
+                "cooldowns": {},
+                "thread": null
+            }),
+            json!({
+                "config": {"unknown_field": true},
+                "last_sweep_at": null,
+                "last_summary": null,
+                "drive_counts": {"driving":0,"waiting_external":0,"needs_owner":0,"done":0,"parked":0},
+                "tracked_runs": [],
+                "recent_proposals": [],
+                "cooldowns": {},
+                "thread": null
+            }),
+        ] {
+            assert!(
+                ExpediterState::try_parse(Some(&bad), None).is_err(),
+                "must reject malformed state: {bad}"
+            );
+        }
+
+        // Round-trip of canonical serialized state succeeds.
+        let val = serde_json::to_value(&absent).unwrap();
+        assert_eq!(ExpediterState::try_parse(Some(&val), None).unwrap(), absent);
+    }
+
+    #[test]
+    fn covers_full_active_and_terminal_stage_vocabulary() {
+        let now = 100_000;
+        let cases: &[(&str, ThreadDriveState)] = &[
+            ("claiming", ThreadDriveState::Driving),
+            ("queued", ThreadDriveState::Driving),
+            ("preparing", ThreadDriveState::Driving),
+            ("coding", ThreadDriveState::Driving),
+            ("packaging", ThreadDriveState::Driving),
+            ("verification_queued", ThreadDriveState::Driving),
+            ("checking", ThreadDriveState::Driving),
+            ("review_queued", ThreadDriveState::Driving),
+            ("reviewing", ThreadDriveState::Driving),
+            ("publish_queued", ThreadDriveState::Driving),
+            ("publishing", ThreadDriveState::Driving),
+            ("publication_retry", ThreadDriveState::Driving),
+            ("landing", ThreadDriveState::Driving),
+            ("pr_open", ThreadDriveState::WaitingExternal),
+            ("needs_you", ThreadDriveState::NeedsOwner),
+            ("failed", ThreadDriveState::NeedsOwner),
+            ("interrupted", ThreadDriveState::NeedsOwner),
+            ("publication_attention", ThreadDriveState::NeedsOwner),
+            ("ready", ThreadDriveState::NeedsOwner),
+            ("done", ThreadDriveState::Done),
+            ("merged", ThreadDriveState::Done),
+            ("closed", ThreadDriveState::Done),
+            ("cancelled", ThreadDriveState::Done),
+            ("superseded", ThreadDriveState::Done),
+            ("abandoned", ThreadDriveState::Done),
+        ];
+        for (stage, expected) in cases {
+            let input = sample_input(stage, stage, now - 10);
+            let (got, _) = classify_run_drive_state(&input, false);
+            assert_eq!(got, *expected, "stage `{stage}` misclassified");
+        }
+    }
+
+    #[test]
+    fn classifies_drive_states_and_emits_bounded_shadow_proposals() {
+        let now = 100_000;
+        let cfg = ExpediterConfig::default();
+
+        let mut pr_ci_fail = sample_input("ci", "pr_open", now - 900);
+        pr_ci_fail.pr_url = Some("https://github.com/acme/demo/pull/10".to_owned());
+        pr_ci_fail.tracked_head = Some("a".repeat(40));
+        pr_ci_fail.failing_ci_checks = vec!["cargo-test".to_owned()];
+        pr_ci_fail.ci_failed_since_unix = Some(now - 700);
+
+        let mut pr_stale = sample_input("stale", "pr_open", now - 20_000);
+        pr_stale.pr_url = Some("https://github.com/acme/demo/pull/11".to_owned());
+        pr_stale.tracked_head = Some("b".repeat(40));
+        pr_stale.auto_bounds_enabled = true;
+
+        // Corrupt auto-revise ledger + owner CHANGES_REQUESTED must fail closed to NeedsOwner.
+        let mut pr_corrupt_budget = sample_input("corrupt", "pr_open", now - 600);
+        pr_corrupt_budget.pr_url = Some("https://github.com/acme/demo/pull/12".to_owned());
+        pr_corrupt_budget.tracked_head = Some("c".repeat(40));
+        pr_corrupt_budget.has_unhandled_owner_changes = true;
+        pr_corrupt_budget.auto_revise_budget_unreadable = true;
+
+        let stalled_packaging = sample_input("stall", "packaging", now - 2_400);
+        let fresh_coding = sample_input("fresh", "coding", now - 60);
+        let needs_you = sample_input("need", "needs_you", now - 600);
+        let done = sample_input("done", "merged", now - 10);
+
+        let inputs = vec![
+            pr_ci_fail,
+            pr_stale,
+            pr_corrupt_budget,
+            stalled_packaging,
+            fresh_coding,
+            needs_you,
+            done,
+        ];
+        let plan = evaluate_expediter_sweep(&inputs, &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(plan.drive_counts.driving, 2);
+        assert_eq!(plan.drive_counts.waiting_external, 2);
+        assert_eq!(plan.drive_counts.needs_owner, 2);
+        assert_eq!(plan.drive_counts.done, 1);
+        assert_eq!(plan.proposals.len(), 5);
+
+        // Apply to state and verify cooldown suppresses duplicates on immediate re-sweep.
+        let mut state = ExpediterState::default();
+        let accepted_1 = state.apply_sweep(&plan, now);
+        assert_eq!(accepted_1.len(), 5);
+        let plan_2 = evaluate_expediter_sweep(&inputs, &state.cooldowns, &cfg, false, now + 60);
+        assert!(plan_2.proposals.is_empty());
+
+        // Execution hold parks queued runs and suppresses proposals fail-closed.
+        let queued = vec![sample_input("q1", "queued", now - 5_000)];
+        let held_plan = evaluate_expediter_sweep(&queued, &BTreeMap::new(), &cfg, true, now);
+        assert_eq!(held_plan.drive_counts.parked, 1);
+        assert!(held_plan.proposals.is_empty());
+    }
+
+    #[test]
+    fn thread_rotation_triggers_on_turn_limit_or_age() {
+        let cfg = ExpediterConfig::default();
+        let th = ExpediterThreadState {
+            agent_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+            created_at: 10_000,
+            turn_count: 10,
+            last_posted_at: 10_500,
+            rotations: 0,
+            last_rotated_at: None,
+        };
+        assert!(th.validate().is_ok());
+        assert_eq!(th.needs_rotation(&cfg, 11_000), None);
+        assert_eq!(
+            th.needs_rotation(&cfg, 10_000 + cfg.thread_max_age_secs as i64),
+            Some(ThreadRotationReason::AgeLimitReached)
+        );
+        let full = ExpediterThreadState {
+            turn_count: cfg.thread_max_turns,
+            ..th
+        };
+        assert_eq!(
+            full.needs_rotation(&cfg, 11_000),
+            Some(ThreadRotationReason::TurnLimitReached)
+        );
+    }
+
+    #[test]
+    fn multibyte_tracked_head_and_auto_revise_eligibility_classify_safely() {
+        let now = 20_000_i64;
+        let cfg = ExpediterConfig::default();
+
+        // Multibyte head crossing byte offset 12 must never panic.
+        let mut ci_run = sample_input("ci-utf8", "pr_open", now - 4_000);
+        ci_run.tracked_head = Some("abcdefghij🔥klmn".to_owned());
+        ci_run.failing_ci_checks = vec!["check".to_owned()];
+        ci_run.ci_failed_since_unix = Some(now - 900);
+        let plan = evaluate_expediter_sweep(&[ci_run], &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(plan.proposals.len(), 1);
+        assert!(plan.proposals[0].reason.contains("abcdefghij🔥k"));
+
+        // Opted-out target with unhandled owner CHANGES_REQUESTED must surface as NeedsOwner.
+        let mut opted_out = sample_input("opt-out", "pr_open", now - 100);
+        opted_out.has_unhandled_owner_changes = true;
+        opted_out.auto_revise_enabled = false;
+        let plan = evaluate_expediter_sweep(&[opted_out], &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(plan.drive_counts.needs_owner, 1);
+        assert!(plan.tracked_runs[0].reason.contains("disabled"));
+
+        // Active revision run keeps the PR in Driving even if the cap was reached by that run.
+        let mut revising = sample_input("rev-active", "pr_open", now - 100);
+        revising.has_active_revise_run = true;
+        revising.auto_revise_cap_reached = true;
+        let plan = evaluate_expediter_sweep(&[revising], &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(plan.drive_counts.driving, 1);
+        assert_eq!(plan.drive_counts.needs_owner, 0);
+
+        // Externally supplied CI check names carrying credential assignments,
+        // standalone JWTs, or AWS access keys must be scrubbed before persistence
+        // in proposals or delivery to Paseo.
+        let jwt_secret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890";
+        let aws_akia = "AKIAIOSFODNN7EXAMPLE";
+        let aws_asia = "ASIAIOSFODNN7EXAMPLE";
+        let mut secret_ci = sample_input("ci-secret", "pr_open", now - 4_000);
+        secret_ci.tracked_head = Some("deadbeefcafebabe1234".to_owned());
+        secret_ci.failing_ci_checks = vec![
+            "deploy API_KEY=super_secret_val_42 token=ghp_fake987654321".to_owned(),
+            format!("auth {jwt_secret} {aws_akia}"),
+            format!("sts {aws_asia}"),
+        ];
+        secret_ci.ci_failed_since_unix = Some(now - 900);
+        let secret_plan =
+            evaluate_expediter_sweep(&[secret_ci], &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(secret_plan.proposals.len(), 1);
+        let forbidden = [
+            "super_secret_val_42",
+            "ghp_fake987654321",
+            jwt_secret,
+            "eyJhbGciOiJIUzI1NiJ9",
+            aws_akia,
+            aws_asia,
+        ];
+        let reason = &secret_plan.proposals[0].reason;
+        for secret in forbidden {
+            assert!(!reason.contains(secret), "reason leaked {secret}");
+        }
+        let mut state = ExpediterState::default();
+        let _ = state.apply_sweep(&secret_plan, now);
+        let digest = build_thread_digest(&state, &secret_plan.proposals, now);
+        let handoff = build_thread_handoff(&state, None, &secret_plan.proposals, now);
+        for surface in [serde_json::to_string(&state).unwrap(), digest, handoff] {
+            for secret in forbidden {
+                assert!(!surface.contains(secret), "surface leaked {secret}");
+            }
+            // Scrubbing must remain idempotent across all credential shapes.
+            assert_eq!(
+                crate::land_queue::scrub_secrets(&surface),
+                surface,
+                "scrub_secrets must be idempotent"
+            );
+        }
+
+        // Prefix overlap with sensitive assignment keys (including dot-qualified
+        // keys and credential-bearing keys) must redact the assigned secret AND
+        // redact any real credential embedded in the key itself.
+        for (input_text, forbidden_parts) in [
+            (
+                "ASIA_ACCESS_TOKEN=private_value_123",
+                &["private_value_123"][..],
+            ),
+            ("OUE_API_KEY=private_value_456", &["private_value_456"][..]),
+            (
+                "\"OUE_API_KEY\": \"private_value_789\"",
+                &["private_value_789"][..],
+            ),
+            ("OUE_TOKEN: private_value_000", &["private_value_000"][..]),
+            (
+                "OUE_CONFIG.access_token=private_dot_eq_111",
+                &["private_dot_eq_111"][..],
+            ),
+            (
+                "OUE_CONFIG.access_token: private_dot_colon_222",
+                &["private_dot_colon_222"][..],
+            ),
+            (
+                "ghp_secret123456_token=private_both_333",
+                &["ghp_secret123456", "private_both_333"][..],
+            ),
+            (
+                "\"ghp_secret123456_token\": \"private_both_444\"",
+                &["ghp_secret123456", "private_both_444"][..],
+            ),
+            (
+                "oue_0123456789abcdef_token=private_both_555",
+                &["oue_0123456789abcdef", "private_both_555"][..],
+            ),
+            (
+                "AKIAIOSFODNN7EXAMPLE_token=private_both_666",
+                &["AKIAIOSFODNN7EXAMPLE", "private_both_666"][..],
+            ),
+            (
+                "Bearer ghp_nested_scheme_777_token=private_both_777",
+                &["ghp_nested_scheme_777", "private_both_777"][..],
+            ),
+            (
+                "token=ghp_nested_assign_888_token=private_both_888",
+                &["ghp_nested_assign_888", "private_both_888"][..],
+            ),
+            (
+                r#"\"ghp_escaped_json_999_token\": \"private_both_999\""#,
+                &["ghp_escaped_json_999", "private_both_999"][..],
+            ),
+            (
+                "OUE_CONFIG.ghp_embedded_dot_000_token=private_both_000",
+                &["ghp_embedded_dot_000", "private_both_000"][..],
+            ),
+            (
+                "Bearer config.OUE_TOKEN: private_qualified_111",
+                &["private_qualified_111"][..],
+            ),
+            (
+                "token=ghp_nested_bt_222_token=`private_bt_222`",
+                &["ghp_nested_bt_222", "private_bt_222"][..],
+            ),
+            (
+                "Bearer ghp_nested_bt_333_token=`private_bt_333`",
+                &["ghp_nested_bt_333", "private_bt_333"][..],
+            ),
+            (
+                r#"token=ghp_nested_eq_444_token="private_eq_444""#,
+                &["ghp_nested_eq_444", "private_eq_444"][..],
+            ),
+            (
+                r#"token=ghp_nested_esc_555_token=\"private_esc_555\""#,
+                &["ghp_nested_esc_555", "private_esc_555"][..],
+            ),
+            (
+                "Bearer config.AKIAx/access_token: private_slash_666",
+                &["private_slash_666"][..],
+            ),
+            (
+                "Bearer config.AKIAIOSFODNN7EXAMPLE/access_token: private_slash_777",
+                &["AKIAIOSFODNN7EXAMPLE", "private_slash_777"][..],
+            ),
+            (
+                "Bearer config[0].AKIAIOSFODNN7EXAMPLE/access_token: private_bracket_akia_111",
+                &["AKIAIOSFODNN7EXAMPLE", "private_bracket_akia_111"][..],
+            ),
+            (
+                "Bearer config[0].ASIAIOSFODNN7EXAMPLE/access_token: private_bracket_asia_222",
+                &["ASIAIOSFODNN7EXAMPLE", "private_bracket_asia_222"][..],
+            ),
+            (
+                "Bearer config[0].AKIAx/access_token: private_bracket_short_333",
+                &["private_bracket_short_333"][..],
+            ),
+            (
+                r#"Bearer "config:AKIAIOSFODNN7EXAMPLE/access_token": private_quoted_colon_akia_444"#,
+                &["AKIAIOSFODNN7EXAMPLE", "private_quoted_colon_akia_444"][..],
+            ),
+            (
+                r#"Bearer "config:ASIAIOSFODNN7EXAMPLE/access_token": private_quoted_colon_asia_555"#,
+                &["ASIAIOSFODNN7EXAMPLE", "private_quoted_colon_asia_555"][..],
+            ),
+            (
+                r#""config:AKIAIOSFODNN7EXAMPLE/access_token": "private_json_colon_akia_666""#,
+                &["AKIAIOSFODNN7EXAMPLE", "private_json_colon_akia_666"][..],
+            ),
+            (
+                r#""config:ASIAIOSFODNN7EXAMPLE/access_token": "private_json_colon_asia_777""#,
+                &["ASIAIOSFODNN7EXAMPLE", "private_json_colon_asia_777"][..],
+            ),
+            (
+                "token=ghp_nested_bt_ws_888_token=` Bearer private_bt_ws_888`",
+                &["ghp_nested_bt_ws_888", "private_bt_ws_888"][..],
+            ),
+            (
+                "Bearer ghp_nested_bt_ws_999_token=` Bearer private_bt_ws_999`",
+                &["ghp_nested_bt_ws_999", "private_bt_ws_999"][..],
+            ),
+            (
+                "Bearer ghp_nested_sch_ws_010_token=Bearer ` private_sch_ws_010`",
+                &["ghp_nested_sch_ws_010", "private_sch_ws_010"][..],
+            ),
+            (
+                r#"token=ghp_nested_esc_ws_020_token=\" Bearer private_esc_ws_020\""#,
+                &["ghp_nested_esc_ws_020", "private_esc_ws_020"][..],
+            ),
+        ] {
+            let scrubbed = crate::land_queue::scrub_secrets(input_text);
+            for leaked_val in forbidden_parts {
+                assert!(
+                    !scrubbed.contains(leaked_val),
+                    "scrub_secrets exposed `{leaked_val}` for `{input_text}` -> `{scrubbed}`"
+                );
+            }
+            assert!(scrubbed.contains("[REDACTED]"));
+            assert_eq!(crate::land_queue::scrub_secrets(&scrubbed), scrubbed);
+        }
+
+        // Repeated non-token `oue_` and slash-separated credential prefixes (with or
+        // without an assignment delimiter) must run in linear O(n) time and still
+        // scrub all secrets cleanly and idempotently.
+        for (pathological, forbidden) in [
+            (
+                format!("{}token=after_oue_repeat_99", "oue_".repeat(25_000)),
+                &["after_oue_repeat_99"][..],
+            ),
+            (format!("{}token", "ghp_x/".repeat(25_000)), &["ghp_x"][..]),
+            (
+                format!("{}token", "AKIAIOSFODNN7EXAMPLE/".repeat(25_000)),
+                &["AKIAIOSFODNN7EXAMPLE"][..],
+            ),
+            (
+                format!(
+                    "{}token=after_slash_asia_99",
+                    "ASIAIOSFODNN7EXAMPLE/".repeat(25_000)
+                ),
+                &["ASIAIOSFODNN7EXAMPLE", "after_slash_asia_99"][..],
+            ),
+        ] {
+            let repeated_scrubbed = crate::land_queue::scrub_secrets(&pathological);
+            for leaked_val in forbidden {
+                assert!(
+                    !repeated_scrubbed.contains(leaked_val),
+                    "pathological scrub exposed `{leaked_val}`"
+                );
+            }
+            assert_eq!(
+                crate::land_queue::scrub_secrets(&repeated_scrubbed),
+                repeated_scrubbed
+            );
+        }
+
+        // URL userinfo must be removed from `pr_url` across sanitize_pr_url,
+        // proposals, tracked runs, restored ledgers, and Paseo thread messages.
+        let cred_url = "https://alice:opaque123@github.com/acme/demo/pull/1";
+        assert_eq!(
+            sanitize_pr_url(cred_url),
+            "https://github.com/acme/demo/pull/1"
+        );
+        assert_eq!(
+            sanitize_pr_url("https://alice:p@ss@github.com/acme/demo/pull/1?token=secret999"),
+            "https://github.com/acme/demo/pull/1?token=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_pr_url("//bob:pw99@github.com/acme/demo/pull/2"),
+            "//github.com/acme/demo/pull/2"
+        );
+        assert_eq!(
+            sanitize_pr_url("https://example.invalid/pr/1?next=//alice:opaque@other.invalid/"),
+            "https://example.invalid/pr/1?next=//other.invalid/"
+        );
+        assert_eq!(
+            sanitize_pr_url("https://example.invalid/pr/1?next=//alice:opaque@other.invalid&ok=1"),
+            "https://example.invalid/pr/1?next=//other.invalid&ok=1"
+        );
+        assert_eq!(
+            sanitize_pr_url("https://example.invalid/a///alice:opaque@other.invalid/p"),
+            "https://example.invalid/a///other.invalid/p"
+        );
+        assert_eq!(
+            sanitize_pr_url("https://alice:opaque,part;x&y@example.invalid/pr/1"),
+            "https://example.invalid/pr/1"
+        );
+        assert_eq!(
+            sanitize_pr_url(
+                "https://example.invalid/pr/1?next=//alice:opaque,part;x&y@other.invalid/p"
+            ),
+            "https://example.invalid/pr/1?next=//other.invalid/p"
+        );
+        let mut prop_with_url = ExpediterProposal {
+            fingerprint: "fp-url-1".to_owned(),
+            run_id: "r-url-1".to_owned(),
+            identifier: "DEMO-URL".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: Some(cred_url.to_owned()),
+            drive_state: ThreadDriveState::WaitingExternal,
+            action: ExpediterActionKind::EnqueueReviseForCi,
+            reason: "CI check failed".to_owned(),
+            proposed_at: now,
+        };
+        let mut run_with_url = TrackedRunDrive {
+            run_id: "r-url-1".to_owned(),
+            identifier: "DEMO-URL".to_owned(),
+            target_id: "demo".to_owned(),
+            stage: "pr_open".to_owned(),
+            drive_state: ThreadDriveState::WaitingExternal,
+            reason: "Waiting on CI".to_owned(),
+            updated_at: now,
+            pr_url: Some(cred_url.to_owned()),
+        };
+        // Even before calling sanitize_display_fields, digest & handoff strip userinfo.
+        let raw_state = ExpediterState {
+            tracked_runs: vec![run_with_url.clone()],
+            recent_proposals: vec![prop_with_url.clone()],
+            ..Default::default()
+        };
+        let digest = build_thread_digest(&raw_state, std::slice::from_ref(&prop_with_url), now);
+        let handoff =
+            build_thread_handoff(&raw_state, None, std::slice::from_ref(&prop_with_url), now);
+        for rendered in [&digest, &handoff] {
+            assert!(!rendered.contains("opaque123"));
+            assert!(!rendered.contains("alice:"));
+            assert!(rendered.contains("https://github.com/acme/demo/pull/1"));
+        }
+        prop_with_url.sanitize_display_fields();
+        run_with_url.sanitize_display_fields();
+        assert_eq!(
+            prop_with_url.pr_url.as_deref(),
+            Some("https://github.com/acme/demo/pull/1")
+        );
+        assert_eq!(
+            run_with_url.pr_url.as_deref(),
+            Some("https://github.com/acme/demo/pull/1")
+        );
+        let raw_json = serde_json::to_string(&raw_state).unwrap();
+        let restored = ExpediterState::try_parse_str(Some(&raw_json), None).unwrap();
+        let restored_json = serde_json::to_string(&restored).unwrap();
+        assert!(!restored_json.contains("opaque123"));
+        assert!(!restored_json.contains("alice:"));
+        assert!(restored_json.contains("https://github.com/acme/demo/pull/1"));
+    }
+}

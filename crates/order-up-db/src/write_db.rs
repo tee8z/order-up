@@ -3029,6 +3029,27 @@ impl OrderUpWriteDb {
         crate::pr_advance::admit_auto_revise_run(&self.controller, conn, &req, now).await
     }
 
+    /// Atomically persists a validated Shadow Workstream Expediter sweep into
+    /// `settings["workstream_expediter"]` inside one sole-writer transaction,
+    /// re-checking `execution_hold` and failing closed on corrupt ledger state.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_expediter_sweep(
+        &self,
+        req: crate::expediter::RecordExpediterSweepRequest,
+    ) -> std::result::Result<crate::expediter::ExpediterSweepOutcome, OrderWriteError> {
+        crate::expediter::record_expediter_sweep(&self.controller, conn, &req).await
+    }
+
+    /// Atomically persists the dedicated auto-rotating Paseo `"Order Up Expediter"`
+    /// thread pointer and turn/rotation counters without clobbering concurrent sweep state.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_expediter_thread(
+        &self,
+        req: crate::expediter::RecordExpediterThreadRequest,
+    ) -> std::result::Result<order_up_core::expediter::ExpediterState, OrderWriteError> {
+        crate::expediter::record_expediter_thread(&self.controller, conn, &req).await
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn save_run_background_workspace(
         &self,

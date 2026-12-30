@@ -217,6 +217,33 @@ max_auto_revisions_per_pr = 2       # 1..=5 automatic revisions per PR
 auto_revise_cooldown_secs = 300     # 60..=86400 seconds between automatic revisions
 ```
 
+### Workstream Expediter
+
+Order Up runs a deterministic Workstream Expediter in `shadow` mode by default to keep active work visible without burning LLM tokens when healthy.
+Each sweep classifies open runs into an explicit `ThreadDriveState` (`driving`, `waiting_external`, `needs_owner`, `done`, or `parked`) and records cooldown-bounded shadow proposals in `settings["workstream_expediter"]`.
+Shadow mode never mutates runs, branches, or pull requests.
+
+When `paseo_thread_enabled` is `true`, the controller maintains one dedicated `"Order Up Expediter"` Paseo thread (`order-up.role=workstream-expediter`) for status overviews and follow-ups only.
+The controller posts to that thread only when new proposals fire and never interrupts an active turn.
+Once the thread reaches `thread_max_turns` (default `40`) or `thread_max_age_secs` (default 7 days) while idle, the controller archives it and opens a fresh thread seeded from SQLite.
+
+Configure or disable the expediter in the controller `config.json`:
+
+```json
+{
+  "expediter": {
+    "mode": "shadow",
+    "sweep_interval_secs": 300,
+    "paseo_thread_enabled": true,
+    "thread_max_turns": 40,
+    "thread_max_age_secs": 604800
+  }
+}
+```
+
+Set `"mode": "off"` to disable sweeps completely, or `"paseo_thread_enabled": false` to keep local shadow telemetry without managing a Paseo thread.
+The expediter fails closed during an active or unreadable `execution_hold` or when its stored ledger is malformed.
+
 ## Agent approvals
 
 To delegate approval, list `agent:release-risk` in `approvers` and add the definition below to the reviewed `agents_policy_file`.
