@@ -214,8 +214,47 @@ function stripAndRejectForbiddenKeys(obj: Record<string, unknown>): void {
   }
 }
 
+export type ParentInspectResult =
+  | {
+      status: "ok";
+      exists: true;
+      archived: boolean;
+      turnActive?: boolean;
+      agentId?: string;
+    }
+  | {
+      status: "not_found";
+      exists: false;
+      archived: false;
+    }
+  | {
+      status: "transient_error";
+      exists?: false;
+      archived?: false;
+      error?: string;
+    }
+  | {
+      status: "id_mismatch";
+      exists?: false;
+      archived?: false;
+      returnedAgentId?: string | null;
+    }
+  | {
+      status?: undefined;
+      exists: boolean;
+      archived: boolean;
+      turnActive?: boolean;
+      agentId?: string;
+    };
+
+export type QuestionPendingCheckResult = boolean | "pending" | "resolved" | "transient_error";
+
+export type AckResult = void | { ok?: boolean; status?: number };
+
+export type TimelineConfirmResult = "confirmed" | "absent" | "unknown";
+
 export interface ReconcileAdapter {
-  inspectParent(agentId: string): Promise<{ exists: boolean; archived: boolean; turnActive?: boolean }>;
+  inspectParent(agentId: string): Promise<ParentInspectResult>;
   appendTimeline(
     agentId: string,
     item: { type: "plugin"; id: string; kind: string; version: number; data: Record<string, unknown> },
@@ -231,6 +270,28 @@ export interface ReconcileAdapter {
     prompt: string,
     options: { messageId: string },
   ): Promise<void>;
+  /**
+   * Optional canonical timeline scan for a deterministic plugin timeline item
+   * after an uncertain append outcome:
+   * - `"confirmed"`: exact deterministic item was positively observed.
+   * - `"absent"`: complete paginated scan proved the item was never written.
+   * - `"unknown"`: scan failed or was incomplete; cannot prove absence.
+   */
+  confirmTimelineItem?(agentId: string, itemId: string, kind: string): Promise<TimelineConfirmResult>;
+  /**
+   * Optional canonical timeline scan for an accepted deterministic wake message
+   * after an uncertain send outcome.
+   */
+  confirmWakeMessage?(agentId: string, messageId: string, prompt: string): Promise<TimelineConfirmResult>;
+  /**
+   * Optional live verification called before delayed delivery of a `question`
+   * notice to confirm the question is still pending on the server.
+   */
+  verifyQuestionPending?(
+    runId: string,
+    attempt: number,
+    questionId: string,
+  ): Promise<QuestionPendingCheckResult>;
   ack(
     runId: string,
     body: {
@@ -239,7 +300,218 @@ export interface ReconcileAdapter {
       parent_unavailable?: boolean;
       reason?: string;
     },
-  ): Promise<void>;
+  ): Promise<AckResult>;
+}
+
+export const PARENT_DEFER_BASE_MS = 1_000;
+export const PARENT_DEFER_MAX_MS = 60_000;
+export const CONFIRMED_MISS_THRESHOLD = 2;
+export const MAX_ACK_EVENT_IDS = 100;
+export const TIMELINE_SCAN_PAGE_LIMIT = 60;
+export const TIMELINE_SCAN_MAX_PAGES = 20;
+
+export function computeDeferBackoffMs(
+  attempt: number,
+  baseMs: number = PARENT_DEFER_BASE_MS,
+  maxMs: number = PARENT_DEFER_MAX_MS,
+): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const exp = Math.min(safeAttempt - 1, 20);
+  return Math.min(maxMs, baseMs * Math.pow(2, exp));
+}
+
+export interface EventDeliveryState {
+  seq?: number;
+  timelineStatus: "pending" | "sent" | "uncertain" | "conflict";
+  timelineOutcomeUnknown?: boolean;
+  wakeStatus: "not_needed" | "pending" | "sent" | "uncertain" | "conflict";
+  acked: boolean;
+}
+
+export interface RunReconcileState {
+  maxSeq: number;
+  ids: Set<string>;
+  cardPlaced: boolean;
+  bindingKey?: string;
+  consecutiveParentMisses?: number;
+  deferAttempts?: number;
+  nextAttemptAt?: number;
+  cardAckPending?: boolean;
+  cardUncertain?: boolean;
+  cardOutcomeUnknown?: boolean;
+  cardConflict?: boolean;
+  deferredEvents?: Set<string>;
+  eventDelivery?: Map<string, EventDeliveryState>;
+  resumedDelivery?: Map<string, "sent" | "uncertain" | "outcome_unknown" | "conflict">;
+  resumedAcked?: Set<string>;
+}
+
+export interface ReconcileOptions {
+  hostedChatReplies?: boolean;
+  localOwner?: string | null;
+  now?: () => number;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+}
+
+type NormalizedParentInspect =
+  | { status: "ok"; archived: boolean; turnActive: boolean; agentId: string }
+  | { status: "not_found" }
+  | { status: "transient_error" }
+  | { status: "id_mismatch" };
+
+function normalizeParentInspection(expectedAgentId: string, raw: ParentInspectResult): NormalizedParentInspect {
+  if (!raw || typeof raw !== "object") return { status: "transient_error" };
+  if (raw.status === "transient_error") return { status: "transient_error" };
+  if (raw.status === "id_mismatch") return { status: "id_mismatch" };
+  if (raw.status === "not_found") return { status: "not_found" };
+  if (raw.status === "ok" || raw.exists) {
+    if (raw.agentId !== undefined && raw.agentId !== expectedAgentId) {
+      return { status: "id_mismatch" };
+    }
+    return {
+      status: "ok",
+      archived: Boolean(raw.archived),
+      turnActive: Boolean(raw.turnActive),
+      agentId: raw.agentId ?? expectedAgentId,
+    };
+  }
+  return { status: "not_found" };
+}
+
+function isKeyConflictError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("agent_request_key_conflict");
+}
+
+function isOutcomeUnknownError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("agent_request_outcome_unknown");
+}
+
+function retireDeferral(state: RunReconcileState): void {
+  state.nextAttemptAt = undefined;
+  state.deferAttempts = 0;
+}
+
+function minUnresolvedSeq(
+  state: RunReconcileState,
+  pendingNotices: ReadonlyArray<{ ev: RunThreadEvent }>,
+): number | undefined {
+  let minSeq: number | undefined;
+  for (const item of pendingNotices) {
+    if (minSeq === undefined || item.ev.seq < minSeq) minSeq = item.ev.seq;
+  }
+  if (state.eventDelivery) {
+    for (const entry of state.eventDelivery.values()) {
+      const resolved =
+        entry.timelineStatus === "sent" &&
+        (entry.wakeStatus === "sent" || entry.wakeStatus === "not_needed") &&
+        entry.acked;
+      if (!resolved && entry.seq !== undefined) {
+        if (minSeq === undefined || entry.seq < minSeq) minSeq = entry.seq;
+      }
+    }
+  }
+  return minSeq;
+}
+
+async function invokeAck(
+  adapter: ReconcileAdapter,
+  runId: string,
+  body: Parameters<ReconcileAdapter["ack"]>[1],
+): Promise<void> {
+  const result = await adapter.ack(runId, body);
+  if (result && typeof result === "object") {
+    if ("ok" in result && result.ok === false) {
+      throw new Error("Order Up ack was not accepted.");
+    }
+    if (
+      "status" in result &&
+      typeof result.status === "number" &&
+      (result.status < 200 || result.status >= 300)
+    ) {
+      throw new Error(`Order Up ack failed (HTTP ${result.status}).`);
+    }
+  }
+}
+
+async function ackInBatches(
+  adapter: ReconcileAdapter,
+  runId: string,
+  cardMessageId: string | undefined,
+  eventIds: string[],
+  onBatchAcked: (ackedCard: boolean, ackedIds: string[]) => void,
+): Promise<void> {
+  if (!cardMessageId && eventIds.length === 0) return;
+  if (eventIds.length === 0) {
+    await invokeAck(adapter, runId, { card_message_id: cardMessageId });
+    onBatchAcked(true, []);
+    return;
+  }
+  for (let i = 0; i < eventIds.length; i += MAX_ACK_EVENT_IDS) {
+    const chunk = eventIds.slice(i, i + MAX_ACK_EVENT_IDS);
+    const includeCard = i === 0 && Boolean(cardMessageId);
+    await invokeAck(adapter, runId, {
+      ...(includeCard ? { card_message_id: cardMessageId } : {}),
+      delivered_event_ids: chunk,
+    });
+    onBatchAcked(includeCard, chunk);
+  }
+}
+
+function validateBindingKey(
+  snapshot: RunThreadSnapshot,
+  localServerId: string | null,
+  options?: { localOwner?: string | null },
+): string | null {
+  const { binding } = snapshot;
+  const server = localServerId?.trim() ?? "";
+  if (!server) return null;
+  if (binding.run_id !== snapshot.run_id || !binding.run_id.trim()) return null;
+  if (!binding.owner.trim() || !binding.paseo_server_id.trim()) return null;
+  if (!binding.conversation_agent_id.trim() || !binding.submission_id.trim()) return null;
+  if (binding.paseo_server_id !== server) return null;
+  if (options && "localOwner" in options) {
+    const expectedOwner = options.localOwner?.trim() ?? "";
+    if (!expectedOwner || binding.owner !== expectedOwner) return null;
+  }
+  return JSON.stringify([
+    binding.run_id,
+    binding.owner,
+    binding.paseo_server_id,
+    binding.conversation_agent_id,
+    binding.submission_id,
+  ]);
+}
+
+export function isQuestionStillPending(
+  snapshot: RunThreadSnapshot,
+  attempt: number,
+  questionId: string | null,
+  eventRunId: string,
+): boolean {
+  if (typeof eventRunId !== "string" || !eventRunId.trim() || eventRunId !== snapshot.run_id) {
+    return false;
+  }
+  if (attempt !== snapshot.attempt) return false;
+  const normalizedId = typeof questionId === "string" ? questionId.trim() : "";
+  if (!normalizedId) return false;
+  const pq = snapshot.pending_question;
+  if (!pq) return false;
+  if (pq.status !== "pending") return false;
+  if (pq.run_id !== snapshot.run_id) return false;
+  if (pq.attempt !== attempt) return false;
+  if (!pq.question_id.trim() || pq.question_id !== normalizedId) return false;
+  return true;
+}
+
+function recordDeferral(
+  state: RunReconcileState,
+  now: () => number,
+  backoffBaseMs: number,
+  backoffMaxMs: number,
+): void {
+  state.deferAttempts = (state.deferAttempts ?? 0) + 1;
+  state.nextAttemptAt = now() + computeDeferBackoffMs(state.deferAttempts, backoffBaseMs, backoffMaxMs);
 }
 
 const WAKE_EVENT_KINDS = new Set([
@@ -301,208 +573,758 @@ export function formatAssistantWakePrompt(
 async function reconcileResumedPr(
   snapshot: RunThreadSnapshot,
   adapter: ReconcileAdapter,
-  seen: Set<string>,
-) {
+  state: RunReconcileState,
+): Promise<boolean> {
   const { run_id: runId, attempt, events, binding } = snapshot;
   const markerId = `run:${runId}:att:${attempt}:pr_resume`;
   const marker = events.find((ev) => ev.event_id === markerId && ev.kind === "pr_resume");
-  if (!marker || marker.run_id !== runId || marker.attempt !== attempt) return;
+  if (!marker || marker.run_id !== runId || marker.attempt !== attempt) return false;
   const pending = events.filter((ev) =>
     ev.run_id === runId && ev.attempt === attempt && !ev.delivered_to_chat &&
     (ev === marker || (ev.kind === "pr_resume_notice" && ev.event_id.startsWith(markerId + ":notice:") &&
       ev.seq > marker.seq && ev.stage === snapshot.stage)),
   );
-  if (!pending.length) return;
+  if (!pending.length) return false;
   const observer = z.object({ observer_agent_id: z.string().uuid() }).safeParse(JSON.parse(marker.payload_json));
-  if (!observer.success) return;
+  if (!observer.success) return false;
   const agentId = observer.data.observer_agent_id;
-  if (agentId === binding.conversation_agent_id) return;
-  const chat = await adapter.inspectParent(agentId);
-  if (!chat.exists || chat.archived || chat.turnActive) return;
+  if (agentId === binding.conversation_agent_id) return false;
+  let rawChat: ParentInspectResult;
+  try {
+    rawChat = await adapter.inspectParent(agentId);
+  } catch {
+    return true;
+  }
+  const chat = normalizeParentInspection(agentId, rawChat);
+  if (chat.status === "transient_error" || chat.status === "id_mismatch") return true;
+  if (chat.status !== "ok" || chat.archived || chat.turnActive) return false;
 
+  state.resumedDelivery ??= new Map();
+  state.resumedAcked ??= new Set();
   const pr = snapshot.pr_url?.match(/\/pull\/(\d+)$/)?.[1];
   const title = pr ? `PR #${pr} · ${snapshot.identifier}` : snapshot.identifier;
   const common = { runId, title, targetId: snapshot.target_id };
+  const confirmedIds: string[] = [];
+  let needsRetry = false;
   for (const ev of pending) {
     const id = `order-up-follow:${ev.event_id}`;
-    if (!seen.has(id)) {
-      const card = ev === marker;
-      await adapter.appendTimeline(agentId, {
-        type: "plugin", id,
-        kind: card ? RUN_CARD_KIND : RUN_NOTICE_KIND,
-        version: card ? RUN_CARD_VERSION : RUN_NOTICE_VERSION,
-        data: card ? { ...common, identifier: snapshot.identifier, readOnly: true } : {
-          ...common, eventId: ev.event_id, seq: ev.seq, attempt, stage: ev.stage,
-          kind: ev.stage === "needs_you" ? "needs_input" : ev.stage,
-          summary: presentResumedPr(snapshot).headline,
-          prUrl: snapshot.pr_url, prIsDraft: snapshot.pr_is_draft,
-          checksStatus: snapshot.checks_status, reviewStatus: snapshot.review_status,
-        },
-      });
-      seen.add(id);
+    const card = ev === marker;
+    const itemKind = card ? RUN_CARD_KIND : RUN_NOTICE_KIND;
+    let status = state.resumedDelivery.get(id);
+    if (!status && state.ids.has(id)) {
+      status = "sent";
+      state.resumedDelivery.set(id, "sent");
+    }
+    if (status === "conflict") {
+      continue;
+    }
+    if (status === "uncertain" || status === "outcome_unknown") {
+      const probe: TimelineConfirmResult =
+        typeof adapter.confirmTimelineItem === "function"
+          ? await adapter.confirmTimelineItem(agentId, id, itemKind).catch(() => "unknown" as const)
+          : "unknown";
+      if (probe === "confirmed") {
+        status = "sent";
+        state.resumedDelivery.set(id, "sent");
+        state.ids.add(id);
+      } else if (probe === "absent" && status === "uncertain") {
+        status = undefined;
+      } else {
+        needsRetry = true;
+        continue;
+      }
+    }
+    if (!status) {
+      try {
+        await adapter.appendTimeline(agentId, {
+          type: "plugin", id,
+          kind: itemKind,
+          version: card ? RUN_CARD_VERSION : RUN_NOTICE_VERSION,
+          data: card ? { ...common, identifier: snapshot.identifier, readOnly: true } : {
+            ...common, eventId: ev.event_id, seq: ev.seq, attempt, stage: ev.stage,
+            kind: ev.stage === "needs_you" ? "needs_input" : ev.stage,
+            summary: presentResumedPr(snapshot).headline,
+            prUrl: snapshot.pr_url, prIsDraft: snapshot.pr_is_draft,
+            checksStatus: snapshot.checks_status, reviewStatus: snapshot.review_status,
+          },
+        });
+        status = "sent";
+        state.resumedDelivery.set(id, "sent");
+        state.ids.add(id);
+      } catch (err) {
+        state.resumedDelivery.set(
+          id,
+          isKeyConflictError(err) ? "conflict" : isOutcomeUnknownError(err) ? "outcome_unknown" : "uncertain",
+        );
+        needsRetry = true;
+        continue;
+      }
+    }
+    if (status === "sent" && !state.resumedAcked.has(ev.event_id)) {
+      confirmedIds.push(ev.event_id);
     }
   }
-  await adapter.ack(runId, { delivered_event_ids: pending.map((ev) => ev.event_id) });
+  await ackInBatches(adapter, runId, undefined, confirmedIds, (_ackedCard, ackedIds) => {
+    for (const ackedId of ackedIds) state.resumedAcked!.add(ackedId);
+  });
+  return needsRetry;
+}
+
+function parseEventPayload(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore malformed auxiliary payload
+  }
+  return {};
 }
 
 /**
  * Pure, testable reconciliation step for one bound run snapshot:
- * - Never revives or redirects if the parent conversation is archived/deleted/inaccessible.
- * - Places ONE card keyed by `order-up-run-card:<runId>`.
- * - Records each `record_in_history && !delivered_to_chat` event ONCE with deterministic ID
- *   `order-up-notice:<eventId>`, ignoring out-of-order or already-delivered events.
+ * - Enforces binding to owner, local server, conversation, and submission.
+ * - Transient lookup errors and mismatched IDs defer with bounded exponential backoff
+ *   and never mark the chat unavailable or redirect to another chat.
+ * - Requires two consecutive confirmed misses before marking unavailable; archived
+ *   chats are marked unavailable immediately.
+ * - Verifies `question` notices are still pending before delayed delivery.
+ * - Places ONE card keyed by `order-up-run-card:<runId>` and ONE notice per event keyed by
+ *   `order-up-notice:<eventId>` (wake keyed by `order-up-wake:<eventId>`), avoiding duplicate
+ *   sends on uncertain results, key conflicts, or failed acknowledgments.
+ * - Requires successful ack responses.
  */
 export async function reconcileBoundRunSnapshot(
   snapshot: RunThreadSnapshot,
   localServerId: string | null,
   adapter: ReconcileAdapter,
-  seenEventsByRun: Map<string, { maxSeq: number; ids: Set<string>; cardPlaced: boolean }>,
-  options?: { hostedChatReplies?: boolean },
+  seenEventsByRun: Map<string, RunReconcileState>,
+  options?: ReconcileOptions,
 ): Promise<void> {
   const hostedChatReplies = options?.hostedChatReplies ?? isHostedChatRepliesEnabled();
+  const now = options?.now ?? Date.now;
+  const backoffBaseMs = options?.backoffBaseMs ?? PARENT_DEFER_BASE_MS;
+  const backoffMaxMs = options?.backoffMaxMs ?? PARENT_DEFER_MAX_MS;
+
+  const bindingKey = validateBindingKey(snapshot, localServerId, options);
+  if (!bindingKey) {
+    const existingState = seenEventsByRun.get(snapshot.run_id);
+    if (existingState) retireDeferral(existingState);
+    return;
+  }
+
   const { binding } = snapshot;
-  if (localServerId && binding.paseo_server_id !== localServerId) return;
-  const state = seenEventsByRun.get(snapshot.run_id) ?? {
+  const state: RunReconcileState = seenEventsByRun.get(snapshot.run_id) ?? {
     maxSeq: 0,
     ids: new Set<string>(),
     cardPlaced: Boolean(binding.card_message_id),
   };
   seenEventsByRun.set(snapshot.run_id, state);
+  if (state.bindingKey && state.bindingKey !== bindingKey) {
+    retireDeferral(state);
+    return;
+  }
+  state.bindingKey = bindingKey;
+  state.eventDelivery ??= new Map<string, EventDeliveryState>();
+  state.deferredEvents ??= new Set<string>();
+
+  let resumedNeedsRetry = false;
   if (localServerId) {
     try {
-      await reconcileResumedPr(snapshot, adapter, state.ids);
+      resumedNeedsRetry = await reconcileResumedPr(snapshot, adapter, state);
     } catch {
       // A failed receipt stays pending and must not block delivery to the original chat.
+      resumedNeedsRetry = true;
     }
   }
-  if (binding.parent_unavailable) return;
+  if (binding.parent_unavailable) {
+    if (resumedNeedsRetry) recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+    else retireDeferral(state);
+    return;
+  }
 
-  const needsCard = !binding.card_message_id && !state.cardPlaced;
-  const pendingNotices: RunThreadEvent[] = [];
+  if (binding.card_message_id) {
+    state.cardPlaced = true;
+    state.cardAckPending = false;
+    state.cardUncertain = false;
+    state.cardOutcomeUnknown = false;
+    state.cardConflict = false;
+  }
+
+  const pendingNotices: Array<{
+    ev: RunThreadEvent;
+    payload: Record<string, unknown>;
+    questionId: string | null;
+  }> = [];
   const retryReceipts: string[] = [];
+  const nonHistorySeqs: number[] = [];
   for (const ev of snapshot.events) {
+    // Reject missing, blank, or foreign event run_id before any state change, send, or ack.
+    if (typeof ev.run_id !== "string" || !ev.run_id.trim() || ev.run_id !== snapshot.run_id) {
+      continue;
+    }
     if (!ev.record_in_history || ev.delivered_to_chat) {
-      // A later progress event must not advance past a deferred history notice.
-      if (pendingNotices.length === 0 && ev.seq > state.maxSeq) state.maxSeq = ev.seq;
+      if (ev.delivered_to_chat) {
+        state.eventDelivery.set(ev.event_id, {
+          seq: ev.seq,
+          timelineStatus: "sent",
+          wakeStatus: "sent",
+          acked: true,
+        });
+        state.deferredEvents.delete(ev.event_id);
+      }
+      nonHistorySeqs.push(ev.seq);
       state.ids.add(ev.event_id);
       continue;
     }
+
+    const payload = parseEventPayload(ev.payload_json);
+    const questionId =
+      typeof payload.question_id === "string" && payload.question_id.trim()
+        ? payload.question_id.trim()
+        : null;
+
+    const existing = state.eventDelivery.get(ev.event_id);
+    if (existing) {
+      existing.seq = ev.seq;
+      if (existing.timelineStatus === "conflict" || existing.wakeStatus === "conflict") {
+        // Key conflict means a different intent collided on this key: never resend or falsely ack.
+        continue;
+      }
+      if (existing.timelineStatus === "uncertain") {
+        if (typeof adapter.confirmTimelineItem === "function") {
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+          pendingNotices.push({ ev, payload, questionId });
+        }
+        continue;
+      }
+      if (existing.wakeStatus === "uncertain") {
+        if (typeof adapter.confirmWakeMessage === "function") {
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+          pendingNotices.push({ ev, payload, questionId });
+        }
+        continue;
+      }
+      if (
+        existing.timelineStatus === "sent" &&
+        (existing.wakeStatus === "sent" || existing.wakeStatus === "not_needed")
+      ) {
+        if (!existing.acked) retryReceipts.push(ev.event_id);
+        continue;
+      }
+      // Timeline was already sent, only wake is still pending: re-check question pending state.
+      if (ev.kind === "question") {
+        state.deferredEvents.add(ev.event_id);
+        if (!isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)) {
+          existing.wakeStatus = "not_needed";
+          continue;
+        }
+      }
+      pendingNotices.push({ ev, payload, questionId });
+      continue;
+    }
+
     // A skipped question was never delivered. Never retry a receipt for it.
-    if (ev.kind === "question" && ev.attempt !== snapshot.attempt) continue;
+    if (
+      ev.kind === "question" &&
+      !isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)
+    ) {
+      continue;
+    }
     if (state.ids.has(ev.event_id)) {
-      if (ev.kind === "share_reply" || ev.kind === "question") retryReceipts.push(ev.event_id);
+      retryReceipts.push(ev.event_id);
       continue;
     }
     // Feedback is paged by receipt. A later decision can arrive before the
     // next feedback page, so use the stable event ID for these notices.
     if (ev.kind !== "share_reply" && ev.seq <= state.maxSeq) continue;
-    pendingNotices.push(ev);
+    pendingNotices.push({ ev, payload, questionId });
   }
-  if (retryReceipts.length) await adapter.ack(snapshot.run_id, { delivered_event_ids: retryReceipts });
-  if (!needsCard && pendingNotices.length === 0) return;
 
-  const parent = await adapter.inspectParent(binding.conversation_agent_id);
-  if (!parent.exists || parent.archived) {
-    const reason = parent.archived
-      ? "Originating conversation was archived; retaining result in Order Up and Inbox."
-      : "Originating conversation is deleted or inaccessible; retaining result in Order Up and Inbox.";
-    await adapter.ack(snapshot.run_id, { parent_unavailable: true, reason });
+  // Advance maxSeq only for non-history/already-delivered events strictly before any unresolved seq.
+  const preSendUnresolved = minUnresolvedSeq(state, pendingNotices);
+  for (const seq of nonHistorySeqs) {
+    if ((preSendUnresolved === undefined || seq < preSendUnresolved) && seq > state.maxSeq) {
+      state.maxSeq = seq;
+    }
+  }
+
+  const retryCardAck = Boolean(!binding.card_message_id && state.cardAckPending);
+  if (retryCardAck || retryReceipts.length > 0) {
+    const cardId = retryCardAck ? `order-up-run-card:${snapshot.run_id}` : undefined;
+    await ackInBatches(adapter, snapshot.run_id, cardId, retryReceipts, (ackedCard, ackedIds) => {
+      if (ackedCard) state.cardAckPending = false;
+      for (const id of ackedIds) {
+        const entry = state.eventDelivery!.get(id);
+        if (entry) entry.acked = true;
+        state.ids.add(id);
+      }
+    });
+  }
+
+  const needsCardSend = !binding.card_message_id && !state.cardPlaced && !state.cardUncertain && !state.cardConflict;
+  const needsCardConfirm = Boolean(
+    !binding.card_message_id &&
+      state.cardUncertain &&
+      !state.cardConflict &&
+      typeof adapter.confirmTimelineItem === "function",
+  );
+  if (!needsCardSend && !needsCardConfirm && pendingNotices.length === 0) {
+    if (resumedNeedsRetry) recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+    else retireDeferral(state);
     return;
   }
 
+  if (state.nextAttemptAt !== undefined && now() < state.nextAttemptAt) return;
+
+  const markQuestionsDeferred = () => {
+    for (const item of pendingNotices) {
+      if (item.ev.kind === "question") state.deferredEvents!.add(item.ev.event_id);
+    }
+  };
+
+  let rawParent: ParentInspectResult;
+  try {
+    rawParent = await adapter.inspectParent(binding.conversation_agent_id);
+  } catch (err) {
+    rawParent = {
+      status: "transient_error",
+      exists: false,
+      archived: false,
+      error: err instanceof Error ? err.message : "Transient parent lookup failure",
+    };
+  }
+  const parent = normalizeParentInspection(binding.conversation_agent_id, rawParent);
+
+  if (parent.status === "transient_error" || parent.status === "id_mismatch") {
+    state.consecutiveParentMisses = 0;
+    markQuestionsDeferred();
+    recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+    return;
+  }
+
+  if (parent.status === "not_found") {
+    state.consecutiveParentMisses = (state.consecutiveParentMisses ?? 0) + 1;
+    if (state.consecutiveParentMisses < CONFIRMED_MISS_THRESHOLD) {
+      markQuestionsDeferred();
+      recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+      return;
+    }
+    await invokeAck(adapter, snapshot.run_id, {
+      parent_unavailable: true,
+      reason: "Originating conversation is deleted or inaccessible; retaining result in Order Up and Inbox.",
+    });
+    state.consecutiveParentMisses = 0;
+    state.deferAttempts = 0;
+    state.nextAttemptAt = undefined;
+    return;
+  }
+
+  if (parent.archived) {
+    await invokeAck(adapter, snapshot.run_id, {
+      parent_unavailable: true,
+      reason: "Originating conversation was archived; retaining result in Order Up and Inbox.",
+    });
+    state.consecutiveParentMisses = 0;
+    state.deferAttempts = 0;
+    state.nextAttemptAt = undefined;
+    return;
+  }
+
+  state.consecutiveParentMisses = 0;
+  state.deferAttempts = 0;
+  state.nextAttemptAt = undefined;
+
   // Paseo folds items before the final assistant reply into the tool summary.
   // The agent.turn.after hook reconciles again, even if the run hasn't changed.
-  if (parent.turnActive) return;
-
-  let cardMessageId: string | undefined;
-  if (needsCard) {
-    const id = `order-up-run-card:${snapshot.run_id}`;
-    await adapter.appendTimeline(binding.conversation_agent_id, {
-      type: "plugin",
-      id,
-      kind: RUN_CARD_KIND,
-      version: RUN_CARD_VERSION,
-      data: {
-        runId: snapshot.run_id,
-        identifier: snapshot.identifier,
-        targetId: snapshot.target_id,
-        title: snapshot.title,
-        submissionId: binding.submission_id,
-        ...(hostedChatReplies ? { hostedChatReplies: true } : {}),
-      },
-    });
-    state.cardPlaced = true;
-    cardMessageId = id;
+  if (parent.turnActive) {
+    markQuestionsDeferred();
+    return;
   }
+
+  let needsBackoff = resumedNeedsRetry;
+  let cardMessageId: string | undefined;
+  const cardId = `order-up-run-card:${snapshot.run_id}`;
+  let shouldSendCard = needsCardSend;
+  if (needsCardConfirm && typeof adapter.confirmTimelineItem === "function") {
+    const probe = await adapter
+      .confirmTimelineItem(binding.conversation_agent_id, cardId, RUN_CARD_KIND)
+      .catch(() => "unknown" as const);
+    if (probe === "confirmed") {
+      state.cardUncertain = false;
+      state.cardOutcomeUnknown = false;
+      state.cardPlaced = true;
+      state.cardAckPending = true;
+      cardMessageId = cardId;
+    } else if (probe === "absent" && !state.cardOutcomeUnknown) {
+      state.cardUncertain = false;
+      shouldSendCard = true;
+    } else {
+      needsBackoff = true;
+    }
+  }
+  if (shouldSendCard) {
+    try {
+      await adapter.appendTimeline(binding.conversation_agent_id, {
+        type: "plugin",
+        id: cardId,
+        kind: RUN_CARD_KIND,
+        version: RUN_CARD_VERSION,
+        data: {
+          runId: snapshot.run_id,
+          identifier: snapshot.identifier,
+          targetId: snapshot.target_id,
+          title: snapshot.title,
+          submissionId: binding.submission_id,
+          ...(hostedChatReplies ? { hostedChatReplies: true } : {}),
+        },
+      });
+      state.cardPlaced = true;
+      state.cardAckPending = true;
+      cardMessageId = cardId;
+    } catch (err) {
+      if (isKeyConflictError(err)) {
+        state.cardConflict = true;
+      } else {
+        state.cardUncertain = true;
+        if (isOutcomeUnknownError(err)) state.cardOutcomeUnknown = true;
+        needsBackoff = true;
+      }
+      // Do not block unrelated notices because card placement failed.
+      markQuestionsDeferred();
+    }
+  }
+
+  const checkLiveQuestionPending = async (
+    ev: RunThreadEvent,
+    questionId: string | null,
+  ): Promise<"pending" | "resolved" | "transient_error"> => {
+    if (!questionId || !isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)) {
+      return "resolved";
+    }
+    if (typeof adapter.verifyQuestionPending !== "function") return "pending";
+    try {
+      const res = await adapter.verifyQuestionPending(snapshot.run_id, ev.attempt, questionId);
+      if (res === true || res === "pending") return "pending";
+      if (res === false || res === "resolved") return "resolved";
+      return "transient_error";
+    } catch {
+      return "transient_error";
+    }
+  };
 
   const deliveredIds: string[] = [];
-  for (const ev of pendingNotices) {
-    let payload: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(ev.payload_json);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        payload = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // ignore malformed auxiliary payload
-    }
-    const noticeId = `order-up-notice:${ev.event_id}`;
-    await adapter.appendTimeline(binding.conversation_agent_id, {
-      type: "plugin",
-      id: noticeId,
-      kind: RUN_NOTICE_KIND,
-      version: RUN_NOTICE_VERSION,
-      data: {
-        runId: snapshot.run_id,
-        eventId: ev.event_id,
-        seq: ev.seq,
-        attempt: ev.attempt,
-        kind: ev.kind,
-        stage: ev.stage,
-        title: snapshot.title,
-        targetId: snapshot.target_id,
-        summary: ev.summary,
-        questionId: typeof payload.question_id === "string" ? payload.question_id : null,
-        prUrl: snapshot.pr_url,
-        prIsDraft: snapshot.pr_is_draft,
-        checksStatus: snapshot.checks_status,
-        reviewStatus: snapshot.review_status,
-      },
-    });
+  const deliveredSeqs: number[] = [];
+  for (const { ev, payload, questionId } of pendingNotices) {
     const wakePrompt = formatAssistantWakePrompt(snapshot, ev, payload, { hostedChatReplies });
-    if (wakePrompt && typeof adapter.wakeParent === "function") {
-      await adapter.wakeParent(binding.conversation_agent_id, wakePrompt, {
-        messageId: `order-up-wake:${ev.event_id}`,
-      });
+    const needsWake = Boolean(wakePrompt && typeof adapter.wakeParent === "function");
+    const entry: EventDeliveryState = state.eventDelivery.get(ev.event_id) ?? {
+      seq: ev.seq,
+      timelineStatus: "pending",
+      wakeStatus: needsWake ? "pending" : "not_needed",
+      acked: false,
+    };
+    entry.seq = ev.seq;
+    state.eventDelivery.set(ev.event_id, entry);
+
+    const noticeId = `order-up-notice:${ev.event_id}`;
+    if (entry.timelineStatus === "uncertain") {
+      if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+      const probe: TimelineConfirmResult =
+        typeof adapter.confirmTimelineItem === "function"
+          ? await adapter
+              .confirmTimelineItem(binding.conversation_agent_id, noticeId, RUN_NOTICE_KIND)
+              .catch(() => "unknown" as const)
+          : "unknown";
+      if (probe === "confirmed") {
+        entry.timelineStatus = "sent";
+        entry.timelineOutcomeUnknown = false;
+      } else if (probe === "absent" && !entry.timelineOutcomeUnknown) {
+        // Complete canonical scan proved notice was never written: recover with same deterministic ID.
+        entry.timelineStatus = "pending";
+      } else {
+        needsBackoff = true;
+        continue;
+      }
     }
-    state.ids.add(ev.event_id);
-    if (ev.seq > state.maxSeq) state.maxSeq = ev.seq;
-    deliveredIds.push(ev.event_id);
+
+    if (entry.timelineStatus === "pending") {
+      if (ev.kind === "question") {
+        if (!questionId || !isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)) {
+          state.deferredEvents.delete(ev.event_id);
+          continue;
+        }
+        if (state.deferredEvents.has(ev.event_id)) {
+          const check = await checkLiveQuestionPending(ev, questionId);
+          if (check === "resolved") {
+            state.deferredEvents.delete(ev.event_id);
+            continue;
+          }
+          if (check === "transient_error") {
+            needsBackoff = true;
+            continue;
+          }
+        }
+      }
+
+      try {
+        await adapter.appendTimeline(binding.conversation_agent_id, {
+          type: "plugin",
+          id: noticeId,
+          kind: RUN_NOTICE_KIND,
+          version: RUN_NOTICE_VERSION,
+          data: {
+            runId: snapshot.run_id,
+            eventId: ev.event_id,
+            seq: ev.seq,
+            attempt: ev.attempt,
+            kind: ev.kind,
+            stage: ev.stage,
+            title: snapshot.title,
+            targetId: snapshot.target_id,
+            summary: ev.summary,
+            questionId,
+            prUrl: snapshot.pr_url,
+            prIsDraft: snapshot.pr_is_draft,
+            checksStatus: snapshot.checks_status,
+            reviewStatus: snapshot.review_status,
+          },
+        });
+        entry.timelineStatus = "sent";
+        entry.timelineOutcomeUnknown = false;
+      } catch (err) {
+        if (isKeyConflictError(err)) {
+          entry.timelineStatus = "conflict";
+        } else {
+          entry.timelineStatus = "uncertain";
+          if (isOutcomeUnknownError(err)) entry.timelineOutcomeUnknown = true;
+          needsBackoff = true;
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+        }
+        // Do not let an unresolved item suppress unrelated later notices.
+        continue;
+      }
+    }
+
+    const wakeMessageId = `order-up-wake:${ev.event_id}`;
+    if (entry.timelineStatus === "sent" && entry.wakeStatus === "uncertain") {
+      if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+      const probe: TimelineConfirmResult =
+        wakePrompt && typeof adapter.confirmWakeMessage === "function"
+          ? await adapter
+              .confirmWakeMessage(binding.conversation_agent_id, wakeMessageId, wakePrompt)
+              .catch(() => "unknown" as const)
+          : "unknown";
+      if (probe === "confirmed") {
+        entry.wakeStatus = "sent";
+      } else {
+        // A scan miss alone cannot disprove an in-flight, queued, rejected, or outcome-unknown wake:
+        // hold without resending or falsely acking until positive acceptance is observed.
+        needsBackoff = true;
+        continue;
+      }
+    }
+
+    if (
+      entry.timelineStatus === "sent" &&
+      entry.wakeStatus === "pending" &&
+      wakePrompt &&
+      typeof adapter.wakeParent === "function"
+    ) {
+      if (ev.kind === "question") {
+        // Recheck delayed questions immediately before wake (including confirmed uncertain appends & pending wakes).
+        if (!questionId || !isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)) {
+          entry.wakeStatus = "not_needed";
+          state.deferredEvents.delete(ev.event_id);
+          continue;
+        }
+        if (state.deferredEvents.has(ev.event_id)) {
+          const check = await checkLiveQuestionPending(ev, questionId);
+          if (check === "resolved") {
+            entry.wakeStatus = "not_needed";
+            state.deferredEvents.delete(ev.event_id);
+            continue;
+          }
+          if (check === "transient_error") {
+            needsBackoff = true;
+            continue;
+          }
+        }
+      }
+
+      try {
+        await adapter.wakeParent(binding.conversation_agent_id, wakePrompt, {
+          messageId: wakeMessageId,
+        });
+        entry.wakeStatus = "sent";
+      } catch (err) {
+        if (isKeyConflictError(err)) {
+          entry.wakeStatus = "conflict";
+        } else {
+          entry.wakeStatus = "uncertain";
+          needsBackoff = true;
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+        }
+        continue;
+      }
+    }
+
+    if (
+      entry.timelineStatus === "sent" &&
+      (entry.wakeStatus === "sent" || entry.wakeStatus === "not_needed")
+    ) {
+      state.ids.add(ev.event_id);
+      state.deferredEvents.delete(ev.event_id);
+      deliveredIds.push(ev.event_id);
+      deliveredSeqs.push(ev.seq);
+    }
   }
 
-  if (cardMessageId || deliveredIds.length > 0) {
-    await adapter.ack(snapshot.run_id, {
-      ...(cardMessageId ? { card_message_id: cardMessageId } : {}),
-      ...(deliveredIds.length > 0 ? { delivered_event_ids: deliveredIds } : {}),
-    });
+  if (needsBackoff) {
+    recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+  }
+
+  await ackInBatches(adapter, snapshot.run_id, cardMessageId, deliveredIds, (ackedCard, ackedIds) => {
+    if (ackedCard) state.cardAckPending = false;
+    for (const id of ackedIds) {
+      const entry = state.eventDelivery!.get(id);
+      if (entry) entry.acked = true;
+    }
+  });
+
+  // Advance maxSeq only for events strictly below any still-unresolved seq, so out-of-order
+  // delivery of later notices never drops an earlier unseen event on a subsequent snapshot.
+  const postAckUnresolved = minUnresolvedSeq(state, []);
+  for (const seq of [...nonHistorySeqs, ...deliveredSeqs]) {
+    if ((postAckUnresolved === undefined || seq < postAckUnresolved) && seq > state.maxSeq) {
+      state.maxSeq = seq;
+    }
   }
 }
 
-function makePaseoReconcileAdapter(paseo: PaseoApi, env: NodeJS.ProcessEnv = process.env): ReconcileAdapter {
+type TimelineEntryVerdict = "confirmed" | "ambiguous" | "none";
+
+async function scanAgentTimeline(
+  ref: ReturnType<PaseoApi["agents"]["ref"]>,
+  classifyEntry: (entry: { item?: unknown; turnId?: string | null }) => TimelineEntryVerdict,
+): Promise<TimelineConfirmResult> {
+  if (typeof ref.timeline?.refetch !== "function") return "unknown";
+  const isValidCanonicalPage = (p: unknown): p is {
+    projection?: unknown;
+    epoch?: unknown;
+    reset?: unknown;
+    staleCursor?: unknown;
+    gap?: unknown;
+    hasOlder?: unknown;
+    startCursor?: { seq?: unknown; epoch?: unknown } | null;
+    entries?: unknown[];
+    error?: unknown;
+  } => {
+    if (!p || typeof p !== "object") return false;
+    const obj = p as Record<string, unknown>;
+    if (obj.error) return false;
+    if (!Array.isArray(obj.entries)) return false;
+    if (obj.projection !== "canonical") return false;
+    if (obj.gap === true || obj.reset === true || obj.staleCursor === true) return false;
+    return true;
+  };
+  try {
+    let page: unknown = await ref.timeline.refetch({
+      direction: "tail",
+      projection: "canonical",
+      limit: TIMELINE_SCAN_PAGE_LIMIT,
+      wholeTurns: true,
+    });
+    let pages = 0;
+    let sawAmbiguous = false;
+    for (;;) {
+      if (!isValidCanonicalPage(page)) return "unknown";
+      for (const entry of page.entries ?? []) {
+        const verdict = classifyEntry(entry as { item?: unknown; turnId?: string | null });
+        if (verdict === "confirmed") return "confirmed";
+        if (verdict === "ambiguous") sawAmbiguous = true;
+      }
+      if (!page.hasOlder) return sawAmbiguous ? "unknown" : "absent";
+      pages++;
+      if (pages >= TIMELINE_SCAN_MAX_PAGES) return "unknown";
+      const cursor = page.startCursor;
+      if (!cursor || typeof cursor.seq !== "number" || typeof cursor.epoch !== "string") {
+        return "unknown";
+      }
+      const nextPage: unknown = await ref.timeline.refetch({
+        direction: "before",
+        projection: "canonical",
+        cursor: { seq: cursor.seq, epoch: cursor.epoch },
+        limit: TIMELINE_SCAN_PAGE_LIMIT,
+        wholeTurns: true,
+      });
+      if (!isValidCanonicalPage(nextPage)) return "unknown";
+      if (nextPage.epoch !== cursor.epoch) return "unknown";
+      if (nextPage.startCursor && typeof nextPage.startCursor.seq === "number" && nextPage.startCursor.seq >= cursor.seq) {
+        return "unknown";
+      }
+      page = nextPage;
+    }
+  } catch {
+    return "unknown";
+  }
+}
+
+export function makePaseoReconcileAdapter(
+  paseo: PaseoApi,
+  env: NodeJS.ProcessEnv = process.env,
+): ReconcileAdapter {
   return {
-    async inspectParent(agentId: string) {
+    async inspectParent(agentId: string): Promise<ParentInspectResult> {
       try {
         const ref = paseo.agents.ref(agentId);
         const refreshed = await ref.refresh();
-        const agent = refreshed?.agent;
-        if (!agent || agent.id !== agentId) return { exists: false, archived: false };
+        // Per @getpaseo/client (`refresh(): Promise<PaseoAgentRefetchResult | null>`),
+        // a missing agent resolves to top-level `null`.
+        if (refreshed === null) {
+          return { status: "not_found", exists: false, archived: false };
+        }
+        if (!refreshed || typeof refreshed !== "object" || !("agent" in refreshed)) {
+          return {
+            status: "transient_error",
+            exists: false,
+            archived: false,
+            error: "Malformed parent refresh response",
+          };
+        }
+        const agent = refreshed.agent;
+        if (!agent || typeof agent !== "object") {
+          return {
+            status: "transient_error",
+            exists: false,
+            archived: false,
+            error: "Malformed parent agent payload",
+          };
+        }
+        if (typeof agent.id !== "string" || agent.id !== agentId) {
+          return {
+            status: "id_mismatch",
+            exists: false,
+            archived: false,
+            returnedAgentId: typeof agent.id === "string" ? agent.id : null,
+          };
+        }
         return {
+          status: "ok",
           exists: true,
           archived: Boolean(agent.archivedAt),
           turnActive: agent.activeTurn === undefined ? agent.status === "running" : agent.activeTurn !== null,
+          agentId: agent.id,
         };
-      } catch {
-        return { exists: false, archived: false };
+      } catch (err) {
+        // Never infer deletion from thrown errors (including unrelated 404s).
+        return {
+          status: "transient_error",
+          exists: false,
+          archived: false,
+          error: err instanceof Error ? err.message : "Transient parent lookup error",
+        };
       }
     },
     async appendTimeline(agentId, item) {
@@ -514,15 +1336,87 @@ function makePaseoReconcileAdapter(paseo: PaseoApi, env: NodeJS.ProcessEnv = pro
     },
     async wakeParent(agentId, prompt, { messageId }) {
       const ref = paseo.agents.ref(agentId);
-      if (typeof ref.send !== "function") return;
+      if (typeof ref.send !== "function") {
+        throw new Error("Paseo client does not support sending agent messages.");
+      }
       await ref.send(prompt, { messageId });
     },
-    async ack(runId, body) {
-      await orderUpPost(`/api/v1/paseo/threads/runs/${encodeURIComponent(runId)}/ack`, body, {
-        timeoutMs: 10_000,
-        maxBytes: 16_384,
-        env,
+    async confirmTimelineItem(agentId, itemId, kind) {
+      const ref = paseo.agents.ref(agentId);
+      return scanAgentTimeline(ref, (entry) => {
+        const item = entry?.item as { type?: unknown; id?: unknown; kind?: unknown } | undefined;
+        return item?.type === "plugin" && item.id === itemId && item.kind === kind ? "confirmed" : "none";
       });
+    },
+    async confirmWakeMessage(agentId, messageId, prompt) {
+      const ref = paseo.agents.ref(agentId);
+      // Paseo retains rejected/queued prompts as user_message items without a provider turnId.
+      // Only a user_message with a non-empty turnId, matching prompt, and exact deterministic
+      // clientMessageId/messageId counts as accepted delivery. Rejected, queued, or unidentified
+      // matching messages classify as "ambiguous" -> "unknown" (held without resend or false ack).
+      return scanAgentTimeline(ref, (entry) => {
+        const item = entry?.item as {
+          type?: unknown;
+          text?: unknown;
+          clientMessageId?: unknown;
+          messageId?: unknown;
+        } | undefined;
+        if (item?.type !== "user_message") return "none";
+        const matchesId = item.clientMessageId === messageId || item.messageId === messageId;
+        const hasAnyId = Boolean(
+          (typeof item.clientMessageId === "string" && item.clientMessageId.trim()) ||
+            (typeof item.messageId === "string" && item.messageId.trim()),
+        );
+        const hasTurn = typeof entry?.turnId === "string" && entry.turnId.trim().length > 0;
+        if (matchesId && item.text === prompt && hasTurn) return "confirmed";
+        if (matchesId || (!hasAnyId && item.text === prompt)) return "ambiguous";
+        return "none";
+      });
+    },
+    async verifyQuestionPending(runId, attempt, questionId) {
+      const live = await fetchRunSnapshot(runId, env, true);
+      if (live.error !== null) return "transient_error";
+      if (!live.snapshot) return "resolved";
+      return isQuestionStillPending(live.snapshot, attempt, questionId, runId) ? "pending" : "resolved";
+    },
+    async ack(runId, body) {
+      const reply = await orderUpPost(
+        `/api/v1/paseo/threads/runs/${encodeURIComponent(runId)}/ack`,
+        body,
+        {
+          timeoutMs: 10_000,
+          maxBytes: 16_384,
+          env,
+        },
+      );
+      if (reply.status < 200 || reply.status >= 300) {
+        throw new Error(extractErrorMessage(reply.body, `Order Up ack failed (HTTP ${reply.status}).`));
+      }
+      if (!reply.body.trim()) {
+        throw new Error("Order Up ack returned empty response.");
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(reply.body);
+      } catch {
+        throw new Error("Order Up ack returned malformed JSON.");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Order Up ack returned unexpected receipt.");
+      }
+      const receipt = parsed as { run_id?: unknown; delivered_count?: unknown };
+      if (receipt.run_id !== runId) {
+        throw new Error("Order Up ack returned mismatched run_id receipt.");
+      }
+      const expectedMax = Array.isArray(body.delivered_event_ids) ? body.delivered_event_ids.length : 0;
+      if (
+        typeof receipt.delivered_count !== "number" ||
+        !Number.isSafeInteger(receipt.delivered_count) ||
+        receipt.delivered_count < 0 ||
+        receipt.delivered_count > expectedMax
+      ) {
+        throw new Error("Order Up ack returned invalid delivered_count receipt.");
+      }
     },
   };
 }
@@ -569,40 +1463,166 @@ function parseSseBlock(block: string): { event: string | null; data: string | nu
   return { event, data: dataLines.length > 0 ? dataLines.join("\n") : null };
 }
 
+async function readFreshDeliveryIdentity(
+  paseo: PaseoApi,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ ok: true; owner: string; serverId: string } | { ok: false }> {
+  try {
+    const [reply, localServerId] = await Promise.all([
+      orderUpGet("/api/v1/kitchen", { timeoutMs: 3_000, maxBytes: 16_384, env }),
+      readLocalServerId(paseo, env),
+    ]);
+    if (reply.status !== 200 || !localServerId) return { ok: false };
+    const parsed = JSON.parse(reply.body) as { owner?: unknown; paseo_server_id?: unknown };
+    const owner = typeof parsed.owner === "string" && parsed.owner.trim() ? parsed.owner.trim() : null;
+    const kitchenServerId =
+      typeof parsed.paseo_server_id === "string" && parsed.paseo_server_id.trim()
+        ? parsed.paseo_server_id.trim()
+        : null;
+    if (!owner) return { ok: false };
+    if (kitchenServerId && kitchenServerId !== localServerId) return { ok: false };
+    return { ok: true, owner, serverId: localServerId };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * Background reconciler linking `order-up-server`'s `/api/v1/paseo/threads/events`
  * SSE stream to originating Paseo conversations. Reconnects cleanly after
- * controller or daemon restarts without duplicating cards or notices.
+ * controller or daemon restarts without duplicating cards or notices, and schedules
+ * coalesced bounded retries for deferred work and failed acks even on an idle stream.
  */
-function createThreadReconciler(
+export function createThreadReconciler(
   env: NodeJS.ProcessEnv = process.env,
-  options?: { hostedChatReplies?: boolean },
+  options?: {
+    hostedChatReplies?: boolean;
+    now?: () => number;
+    backoffBaseMs?: number;
+    backoffMaxMs?: number;
+    setTimer?: (fn: () => void, ms: number) => unknown;
+    clearTimer?: (handle: unknown) => void;
+  },
 ) {
   const stop = new AbortController();
-  const seenEvents = new Map<string, { maxSeq: number; ids: Set<string>; cardPlaced: boolean }>();
+  const seenEvents = new Map<string, RunReconcileState>();
   const hostedChatReplies = options?.hostedChatReplies ?? isHostedChatRepliesEnabled(env);
+  const now = options?.now ?? Date.now;
+  const backoffBaseMs = Math.max(1, options?.backoffBaseMs ?? PARENT_DEFER_BASE_MS);
+  const backoffMaxMs = Math.max(backoffBaseMs, options?.backoffMaxMs ?? PARENT_DEFER_MAX_MS);
+  const setTimerFn = options?.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearTimerFn = options?.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   let paseo: PaseoApi | null = null;
   let running = false;
   let inFlight: Promise<void> = Promise.resolve();
+  let retryTimer: unknown = null;
+  let retryScheduledAt: number | null = null;
+  let batchFailureAttempts = 0;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimerFn(retryTimer);
+      retryTimer = null;
+      retryScheduledAt = null;
+    }
+  };
+
+  const scheduleRetry = (delayMs: number) => {
+    if (stop.signal.aborted) return;
+    // Never schedule a zero-delay spin loop.
+    const clamped = Math.max(1, Math.min(Math.ceil(delayMs), backoffMaxMs));
+    const targetAt = now() + clamped;
+    // Coalesce: keep an existing timer if it will fire at or before targetAt.
+    if (retryTimer !== null && retryScheduledAt !== null && retryScheduledAt <= targetAt) {
+      return;
+    }
+    clearRetryTimer();
+    retryScheduledAt = targetAt;
+    retryTimer = setTimerFn(() => {
+      retryTimer = null;
+      retryScheduledAt = null;
+      if (stop.signal.aborted) return;
+      void pollOnce();
+    }, clamped);
+  };
+
+  const schedulePendingWorkRetry = (hadBatchFailure: boolean) => {
+    if (stop.signal.aborted) return;
+    let earliestNextAttemptAt: number | null = null;
+    let hasUnackedWork = false;
+    for (const state of seenEvents.values()) {
+      if (state.nextAttemptAt !== undefined) {
+        if (earliestNextAttemptAt === null || state.nextAttemptAt < earliestNextAttemptAt) {
+          earliestNextAttemptAt = state.nextAttemptAt;
+        }
+      }
+      if (state.cardAckPending) hasUnackedWork = true;
+      if (state.eventDelivery) {
+        for (const entry of state.eventDelivery.values()) {
+          if (
+            !entry.acked &&
+            entry.timelineStatus === "sent" &&
+            (entry.wakeStatus === "sent" || entry.wakeStatus === "not_needed")
+          ) {
+            hasUnackedWork = true;
+            break;
+          }
+        }
+      }
+    }
+    if (hadBatchFailure || hasUnackedWork) {
+      batchFailureAttempts++;
+      // Always apply positive bounded exponential backoff on failures; never let an overdue
+      // nextAttemptAt collapse failure backoff to 0ms.
+      scheduleRetry(computeDeferBackoffMs(batchFailureAttempts, backoffBaseMs, backoffMaxMs));
+      return;
+    }
+    batchFailureAttempts = 0;
+    if (earliestNextAttemptAt !== null) {
+      const remaining = earliestNextAttemptAt - now();
+      scheduleRetry(remaining > 0 ? remaining : backoffBaseMs);
+    }
+  };
 
   const processBatch = (runs: RunThreadSnapshot[]) => {
     inFlight = inFlight
       .then(async () => {
         if (!paseo || stop.signal.aborted) return;
-        const localServerId = await readLocalServerId(paseo, env);
+        const identity = await readFreshDeliveryIdentity(paseo, env);
+        if (!identity.ok) {
+          if (runs.length > 0 || seenEvents.size > 0) {
+            schedulePendingWorkRetry(true);
+          }
+          return;
+        }
+        const presentRunIds = new Set(runs.map((r) => r.run_id));
+        for (const [runId, state] of seenEvents.entries()) {
+          if (!presentRunIds.has(runId)) {
+            // Retire stale deadlines for disappeared runs without losing delivery history or active follow-ups.
+            retireDeferral(state);
+          }
+        }
         const adapter = makePaseoReconcileAdapter(paseo, env);
+        let hadFailure = false;
         for (const snap of runs) {
           if (stop.signal.aborted) break;
           try {
-            await reconcileBoundRunSnapshot(snap, localServerId, adapter, seenEvents, {
+            await reconcileBoundRunSnapshot(snap, identity.serverId, adapter, seenEvents, {
               hostedChatReplies,
+              localOwner: identity.owner,
+              now,
+              backoffBaseMs,
+              backoffMaxMs,
             });
           } catch {
-            // retry on next SSE event or poll
+            hadFailure = true;
           }
         }
+        schedulePendingWorkRetry(hadFailure);
       })
-      .catch(() => {});
+      .catch(() => {
+        schedulePendingWorkRetry(true);
+      });
     return inFlight;
   };
 
@@ -616,9 +1636,15 @@ function createThreadReconciler(
         maxBytes: 2 * 1024 * 1024,
         env,
       });
-      if (reply.status !== 200) return;
+      if (reply.status !== 200) {
+        schedulePendingWorkRetry(true);
+        return;
+      }
       const parsed = JSON.parse(reply.body) as { runs?: unknown };
-      if (!Array.isArray(parsed.runs)) return;
+      if (!Array.isArray(parsed.runs)) {
+        schedulePendingWorkRetry(true);
+        return;
+      }
       const valid: RunThreadSnapshot[] = [];
       for (const item of parsed.runs) {
         const res = runThreadSnapshotSchema.safeParse(item);
@@ -626,7 +1652,7 @@ function createThreadReconciler(
       }
       await processBatch(valid);
     } catch {
-      // retry on next reconnect tick
+      schedulePendingWorkRetry(true);
     }
   };
 
@@ -707,6 +1733,7 @@ function createThreadReconciler(
     },
     close() {
       stop.abort();
+      clearRetryTimer();
     },
   };
 }
