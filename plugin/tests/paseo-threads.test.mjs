@@ -22,11 +22,14 @@ const {
 const { noticeLabel, noticeTone } = await import("../client/run-notice-label.ts");
 const {
   ENQUEUE_RUN_TOOL_DESCRIPTION,
+  computeDeferBackoffMs,
   formatAssistantWakePrompt,
   isHostedChatRepliesEnabled,
+  makePaseoReconcileAdapter,
   prTargetedKindError,
   readOriginSecret,
   reconcileBoundRunSnapshot,
+  recoverErroneouslyUnavailableRun,
   registerPaseoThreads,
   signOriginPayload,
 } = await import("../server/paseo-threads.ts");
@@ -153,6 +156,20 @@ test("reconcileBoundRunSnapshot places one card, skips routine notices, records 
     binding: { card_message_id: "order-up-run-card:11111111-1111-4111-8111-111111111111" },
     stage: "needs_you",
     attempt: 2,
+    pending_question: {
+      question_id: "q1",
+      run_id: "11111111-1111-4111-8111-111111111111",
+      attempt: 2,
+      worker_agent_id: null,
+      prompt: "Should I also cover the expired checkout case?",
+      status: "pending",
+      answer: null,
+      answered_by: null,
+      answered_at: null,
+      reply_id: null,
+      created: "2026-12-17T20:01:00Z",
+      updated: "2026-12-17T20:01:00Z",
+    },
     events: [
       ...snap1.events,
       {
@@ -794,6 +811,20 @@ test("ORDER_UP_HOSTED_CHAT_REPLIES switches wake prompts, run cards, and reply R
 
   const snapshot = makeSnapshot({
     stage: "needs_you",
+    pending_question: {
+      question_id: "q-1",
+      run_id: "11111111-1111-4111-8111-111111111111",
+      attempt: 1,
+      worker_agent_id: null,
+      prompt: "Which target branch?",
+      status: "pending",
+      answer: null,
+      answered_by: null,
+      answered_at: null,
+      reply_id: null,
+      created: "2026-12-17T20:01:00Z",
+      updated: "2026-12-17T20:01:00Z",
+    },
     events: [
       {
         run_id: "11111111-1111-4111-8111-111111111111",
@@ -1103,8 +1134,10 @@ test("a later decision does not suppress a deferred feedback page", async () => 
   };
   const seen = new Map();
   const notice = (seq, kind) => ({
+    run_id: "11111111-1111-4111-8111-111111111111",
     seq, event_id: String(seq), attempt: 1, kind, stage: "coding", summary: kind,
-    payload_json: "{}", record_in_history: true, delivered_to_chat: false,
+    payload_json: kind === "question" ? JSON.stringify({ question_id: "q-decision" }) : "{}",
+    record_in_history: true, delivered_to_chat: false,
   });
   const first = notice(1, "share_reply");
   const second = notice(2, "share_reply");
@@ -1112,7 +1145,26 @@ test("a later decision does not suppress a deferred feedback page", async () => 
   const stale = { ...notice(4, "question"), attempt: 1 };
   decision.attempt = 2;
   const deliver = events => {
-    const snap = makeSnapshot({ attempt: 2, binding: { card_message_id: "card" }, events, latest_seq: 4 });
+    const snap = makeSnapshot({
+      attempt: 2,
+      binding: { card_message_id: "card" },
+      pending_question: {
+        question_id: "q-decision",
+        run_id: "11111111-1111-4111-8111-111111111111",
+        attempt: 2,
+        worker_agent_id: null,
+        prompt: "question",
+        status: "pending",
+        answer: null,
+        answered_by: null,
+        answered_at: null,
+        reply_id: null,
+        created: "2026-12-17T20:00:00Z",
+        updated: "2026-12-17T20:00:00Z",
+      },
+      events,
+      latest_seq: 4,
+    });
     return reconcileBoundRunSnapshot(snap, snap.binding.paseo_server_id, adapter, seen);
   };
   for (const page of [[first, decision, stale], [second]]) {
@@ -1258,7 +1310,25 @@ test("scope, revision, current question, protected workflow and recipient are re
 });
 
 test("ten workers, a visual replacement and a lost blocker receipt produce one hosted interruption", async () => {
-  const snapshot = makeSnapshot({ attempt: 2, binding: { card_message_id: "lead-card" }, stage: "needs_you" });
+  const snapshot = makeSnapshot({
+    attempt: 2,
+    binding: { card_message_id: "lead-card" },
+    stage: "needs_you",
+    pending_question: {
+      question_id: "blocker",
+      run_id: "11111111-1111-4111-8111-111111111111",
+      attempt: 2,
+      worker_agent_id: null,
+      prompt: "blocker",
+      status: "pending",
+      answer: null,
+      answered_by: null,
+      answered_at: null,
+      reply_id: null,
+      created: "2026-12-17T20:00:00Z",
+      updated: "2026-12-17T20:00:00Z",
+    },
+  });
   const append = (kind, payload, history = false, attempt = snapshot.attempt) => {
     const seq = snapshot.events.length + 1;
     snapshot.events.push({ run_id: snapshot.run_id, seq, event_id: kind + seq, attempt, kind,
@@ -1481,4 +1551,640 @@ test("run card retry follows server next_actions, not stage or attempt", () => {
   assert.deepEqual(resolveRunCardActions(retryable, true), { canRetry: false, canCancel: false });
   assert.deepEqual(resolveRunCardActions(null, false), { canRetry: false, canCancel: false });
   assert.deepEqual(resolveRunCardActions(undefined, false), { canRetry: false, canCancel: false });
+});
+
+function makePendingQuestion(runId, questionId, attempt = 1, status = "pending") {
+  return {
+    question_id: questionId,
+    run_id: runId,
+    attempt,
+    worker_agent_id: null,
+    prompt: "Proceed with synthetic fixture?",
+    status,
+    answer: status === "answered" ? "yes" : null,
+    answered_by: status === "answered" ? "tee8z" : null,
+    answered_at: status === "answered" ? "2026-12-17T20:05:00Z" : null,
+    reply_id: null,
+    created: "2026-12-17T20:01:00Z",
+    updated: "2026-12-17T20:01:00Z",
+  };
+}
+
+test("transient parent lookup errors and mismatched IDs defer with bounded exponential backoff and never mark unavailable or redirect", async () => {
+  assert.equal(computeDeferBackoffMs(1, 1000, 60_000), 1000);
+  assert.equal(computeDeferBackoffMs(2, 1000, 60_000), 2000);
+  assert.equal(computeDeferBackoffMs(3, 1000, 60_000), 4000);
+  assert.equal(computeDeferBackoffMs(7, 1000, 60_000), 60_000);
+  assert.equal(computeDeferBackoffMs(50, 1000, 60_000), 60_000);
+
+  let clock = 10_000;
+  let inspectCalls = 0;
+  const responses = [
+    () => { throw new Error("ECONNRESET daemon restarting"); },
+    () => ({ status: "transient_error", exists: false, archived: false, error: "503" }),
+    () => ({ status: "ok", exists: true, archived: false, agentId: "99999999-9999-4999-8999-999999999999" }),
+    () => ({ status: "id_mismatch", exists: false, archived: false, returnedAgentId: "88888888-8888-4888-8888-888888888888" }),
+    () => ({ status: "ok", exists: true, archived: false, turnActive: false, agentId: "22222222-2222-4222-8222-222222222222" }),
+  ];
+  const appended = [];
+  const woken = [];
+  const acks = [];
+  const adapter = {
+    async inspectParent() {
+      const fn = responses[Math.min(inspectCalls++, responses.length - 1)];
+      return fn();
+    },
+    async appendTimeline(agentId, item) { appended.push({ agentId, item }); },
+    async wakeParent(agentId, prompt, options) { woken.push({ agentId, prompt, options }); },
+    async ack(runId, body) { acks.push({ runId, body }); },
+  };
+  const snap = makeSnapshot({
+    binding: { card_message_id: "order-up-run-card:11111111-1111-4111-8111-111111111111" },
+    stage: "ready",
+    events: [{
+      run_id: "11111111-1111-4111-8111-111111111111",
+      seq: 2,
+      event_id: "ev-ready-1",
+      attempt: 1,
+      kind: "ready",
+      stage: "ready",
+      summary: "Draft ready",
+      payload_json: "{}",
+      record_in_history: true,
+      delivered_to_chat: false,
+      created: "2026-12-17T20:01:00Z",
+    }],
+    latest_seq: 2,
+  });
+  const seen = new Map();
+  const opts = { now: () => clock, backoffBaseMs: 1000, backoffMaxMs: 5000 };
+
+  // Attempt 1: thrown transient error -> backoff 1000ms
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 1);
+  assert.equal(acks.length, 0);
+
+  // Within backoff window -> skipped without calling inspectParent
+  clock += 999;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 1);
+
+  // Attempt 2 (at +1000ms): transient_error -> backoff 2000ms
+  clock += 1;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 2);
+  assert.equal(acks.length, 0);
+
+  // Within 2000ms window -> skipped
+  clock += 1999;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 2);
+
+  // Attempt 3: mismatched agentId on ok payload -> backoff 4000ms, never redirects or marks unavailable
+  clock += 1;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 3);
+  assert.equal(appended.length, 0);
+  assert.equal(acks.length, 0);
+
+  // Attempt 4: explicit id_mismatch -> backoff capped at 5000ms
+  clock += 4000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 4);
+  assert.equal(appended.length, 0);
+  assert.equal(acks.length, 0);
+
+  // Still inside capped 5000ms window at +4999ms
+  clock += 4999;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 4);
+
+  // Attempt 5: confirmed live parent with exact ID -> delivers to original conversation only
+  clock += 1;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(inspectCalls, 5);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].agentId, snap.binding.conversation_agent_id);
+  assert.equal(woken.length, 1);
+  assert.equal(woken[0].agentId, snap.binding.conversation_agent_id);
+  assert.equal(acks.length, 1);
+  assert.deepEqual(acks[0].body, { delivered_event_ids: ["ev-ready-1"] });
+});
+
+test("requires two consecutive confirmed misses before parent_unavailable, resets on transient/live, and handles archived immediately", async () => {
+  let clock = 1_000;
+  const acks = [];
+  let mode = "not_found";
+  const adapter = {
+    async inspectParent() {
+      if (mode === "not_found") return { status: "not_found", exists: false, archived: false };
+      if (mode === "transient") return { status: "transient_error", exists: false, archived: false };
+      if (mode === "archived") return { status: "ok", exists: true, archived: true };
+      return { status: "ok", exists: true, archived: false };
+    },
+    async appendTimeline() {},
+    async ack(runId, body) { acks.push({ runId, body }); },
+  };
+  const snap = makeSnapshot();
+  const seen = new Map();
+  const opts = { now: () => clock, backoffBaseMs: 1000, backoffMaxMs: 10_000 };
+
+  // Confirmed miss #1 -> defers, does NOT mark unavailable
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(acks.length, 0);
+
+  // Intervening transient error resets consecutive miss counter
+  clock += 1000;
+  mode = "transient";
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(acks.length, 0);
+
+  // Confirmed miss #1 again (not consecutive with earlier miss) -> still does NOT mark unavailable
+  clock += 2000;
+  mode = "not_found";
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(acks.length, 0);
+
+  // Confirmed miss #2 (consecutive!) -> marks parent_unavailable
+  clock += 4000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen, opts);
+  assert.equal(acks.length, 1);
+  assert.equal(acks[0].body.parent_unavailable, true);
+  assert.match(acks[0].body.reason, /deleted or inaccessible/i);
+
+  // Archived chat is marked parent_unavailable immediately on first inspection
+  mode = "archived";
+  const archivedAcks = [];
+  await reconcileBoundRunSnapshot(
+    makeSnapshot({ run_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", binding: { run_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } }),
+    "srv_test123456",
+    { ...adapter, async ack(runId, body) { archivedAcks.push({ runId, body }); } },
+    new Map(),
+    opts,
+  );
+  assert.equal(archivedAcks.length, 1);
+  assert.equal(archivedAcks[0].body.parent_unavailable, true);
+  assert.match(archivedAcks[0].body.reason, /archived/i);
+});
+
+test("enforces binding to owner, local server, conversation, and submission and rejects drift", async () => {
+  const appended = [];
+  const acks = [];
+  const adapter = {
+    async inspectParent() { return { status: "ok", exists: true, archived: false }; },
+    async appendTimeline(agentId, item) { appended.push({ agentId, item }); },
+    async ack(runId, body) { acks.push({ runId, body }); },
+  };
+  const seen = new Map();
+
+  // Missing localServerId, wrong server, wrong owner, empty submission_id -> all refused
+  await reconcileBoundRunSnapshot(makeSnapshot(), null, adapter, seen, { localOwner: "tee8z" });
+  await reconcileBoundRunSnapshot(makeSnapshot(), "srv_other", adapter, seen, { localOwner: "tee8z" });
+  await reconcileBoundRunSnapshot(makeSnapshot(), "srv_test123456", adapter, seen, { localOwner: "other-owner" });
+  await reconcileBoundRunSnapshot(makeSnapshot(), "srv_test123456", adapter, seen, { localOwner: null });
+  await reconcileBoundRunSnapshot(makeSnapshot({ binding: { submission_id: "   " } }), "srv_test123456", adapter, seen, { localOwner: "tee8z" });
+  assert.equal(appended.length, 0);
+  assert.equal(acks.length, 0);
+
+  // Valid binding places card
+  const valid = makeSnapshot();
+  await reconcileBoundRunSnapshot(valid, "srv_test123456", adapter, seen, { localOwner: "tee8z" });
+  assert.equal(appended.length, 1);
+  assert.equal(acks.length, 1);
+
+  // Drifted conversation_agent_id or submission_id on subsequent snapshot -> refused
+  const driftedChat = makeSnapshot({
+    binding: {
+      card_message_id: "order-up-run-card:11111111-1111-4111-8111-111111111111",
+      conversation_agent_id: "77777777-7777-4777-8777-777777777777",
+    },
+    events: [{
+      run_id: valid.run_id, seq: 2, event_id: "ev-drift", attempt: 1, kind: "ready", stage: "ready",
+      summary: "Ready", payload_json: "{}", record_in_history: true, delivered_to_chat: false,
+      created: "2026-12-17T20:02:00Z",
+    }],
+  });
+  await reconcileBoundRunSnapshot(driftedChat, "srv_test123456", adapter, seen, { localOwner: "tee8z" });
+  assert.equal(appended.length, 1);
+  assert.equal(acks.length, 1);
+});
+
+test("verifies question is still pending before delayed delivery (snapshot and live check)", async () => {
+  const runId = "11111111-1111-4111-8111-111111111111";
+  const questionEvent = {
+    run_id: runId,
+    seq: 2,
+    event_id: "ev-q-delayed",
+    attempt: 1,
+    kind: "question",
+    stage: "needs_you",
+    summary: "Proceed?",
+    payload_json: JSON.stringify({ question_id: "q-delayed" }),
+    record_in_history: true,
+    delivered_to_chat: false,
+    created: "2026-12-17T20:01:00Z",
+  };
+  const appended = [];
+  const woken = [];
+  const acks = [];
+  let turnActive = true;
+  let liveStatus = "resolved";
+  const adapter = {
+    async inspectParent() { return { status: "ok", exists: true, archived: false, turnActive }; },
+    async verifyQuestionPending() { return liveStatus; },
+    async appendTimeline(agentId, item) { appended.push({ agentId, item }); },
+    async wakeParent(agentId, prompt, options) { woken.push({ agentId, prompt, options }); },
+    async ack(id, body) { acks.push({ id, body }); },
+  };
+  const seen = new Map();
+  const snap = makeSnapshot({
+    binding: { card_message_id: `order-up-run-card:${runId}` },
+    stage: "needs_you",
+    pending_question: makePendingQuestion(runId, "q-delayed", 1, "pending"),
+    events: [questionEvent],
+    latest_seq: 2,
+  });
+
+  // Pass 1: deferred because parent turn is active
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
+  assert.equal(appended.length, 0);
+
+  // Pass 2: parent idle, stale snapshot still has pending_question, but live check says resolved -> skipped
+  turnActive = false;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seen);
+  assert.equal(appended.length, 0);
+  assert.equal(woken.length, 0);
+  assert.equal(acks.length, 0);
+
+  // Also skipped directly when snapshot shows answered or replaced question
+  const answeredSnap = makeSnapshot({
+    binding: { card_message_id: `order-up-run-card:${runId}` },
+    stage: "coding",
+    pending_question: makePendingQuestion(runId, "q-delayed", 1, "answered"),
+    events: [questionEvent],
+    latest_seq: 2,
+  });
+  liveStatus = "pending";
+  await reconcileBoundRunSnapshot(answeredSnap, "srv_test123456", adapter, new Map());
+  assert.equal(appended.length, 0);
+
+  // Missing/empty question_id, wrong run_id, or wrong attempt are rejected
+  const invalidQuestions = [
+    { ...questionEvent, event_id: "ev-q-empty", payload_json: JSON.stringify({ question_id: "   " }) },
+    { ...questionEvent, event_id: "ev-q-missing", payload_json: "{}" },
+    { ...questionEvent, event_id: "ev-q-wrong-run", run_id: "99999999-9999-4999-8999-999999999999" },
+    { ...questionEvent, event_id: "ev-q-wrong-att", attempt: 2 },
+  ];
+  await reconcileBoundRunSnapshot(
+    makeSnapshot({
+      binding: { card_message_id: `order-up-run-card:${runId}` },
+      stage: "needs_you",
+      pending_question: makePendingQuestion(runId, "q-delayed", 1, "pending"),
+      events: invalidQuestions,
+      latest_seq: 5,
+    }),
+    "srv_test123456",
+    adapter,
+    new Map(),
+  );
+  assert.equal(appended.length, 0);
+  assert.equal(woken.length, 0);
+  assert.equal(acks.length, 0);
+
+  // When still pending both in snapshot and live check after delay -> delivers once
+  const seenLive = new Map();
+  turnActive = true;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seenLive);
+  turnActive = false;
+  liveStatus = "pending";
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, seenLive);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].item.id, "order-up-notice:ev-q-delayed");
+  assert.equal(woken.length, 1);
+  assert.equal(woken[0].options.messageId, "order-up-wake:ev-q-delayed");
+  assert.equal(acks.length, 1);
+});
+
+test("never treats generic 409, agent_request_key_conflict, agent_request_outcome_unknown, or missing ref.send as delivery; only positive timeline confirmation resolves uncertain outcomes", async t => {
+  const runId = "11111111-1111-4111-8111-111111111111";
+  const agentId = "22222222-2222-4222-8222-222222222222";
+  const makeReadySnap = (cardId = `order-up-run-card:${runId}`, eventId = "ev-ready-dup") => makeSnapshot({
+    binding: { card_message_id: cardId },
+    stage: "ready",
+    events: [{
+      run_id: runId, seq: 2, event_id: eventId, attempt: 1, kind: "ready", stage: "ready",
+      summary: "Ready", payload_json: "{}", record_in_history: true, delivered_to_chat: false,
+      created: "2026-12-17T20:01:00Z",
+    }],
+    latest_seq: 2,
+  });
+
+  // 1. Generic 409 / uniqueness message / agent_request_key_conflict must NEVER falsely ack or blindly resend
+  for (const err of [
+    Object.assign(new Error("409 conflict: already exists"), { status: 409 }),
+    Object.assign(new Error("SQLITE_CONSTRAINT_UNIQUE"), { code: "SQLITE_CONSTRAINT_UNIQUE" }),
+    new Error("agent_request_key_conflict"),
+  ]) {
+    let clock = 1000;
+    let sendCalls = 0;
+    const acks = [];
+    const adapter = {
+      async inspectParent() { return { status: "ok", exists: true, archived: false }; },
+      async appendTimeline() { sendCalls++; throw err; },
+      async wakeParent() { assert.fail("must not wake after failed timeline append"); },
+      async ack(_id, body) { acks.push(body); },
+    };
+    const seen = new Map();
+    await reconcileBoundRunSnapshot(makeReadySnap(), "srv_test123456", adapter, seen, { now: () => clock });
+    clock += 60_000;
+    await reconcileBoundRunSnapshot(makeReadySnap(), "srv_test123456", adapter, seen, { now: () => clock });
+    assert.equal(sendCalls, 1);
+    assert.equal(acks.length, 0);
+  }
+
+  // 2. agent_request_outcome_unknown on wakeParent via real adapter:
+  //    - rejected user_message (no turnId) or wrong prompt does NOT confirm
+  //    - positive timeline confirmation (turnId + exact messageId + exact prompt) resolves & acks without resending
+  let clock = 1000;
+  let timelineEntries = [];
+  let appendCalls = 0;
+  let sendCalls = 0;
+  let wakePromptSeen = "";
+  const ackBodies = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const body = JSON.parse(init.body);
+    ackBodies.push(body);
+    return new Response(JSON.stringify({ run_id: runId, delivered_count: body.delivered_event_ids?.length ?? 0 }), { status: 200 });
+  });
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() { return { agent: { id: agentId, archivedAt: null, activeTurn: null } }; },
+          timeline: {
+            async append() { appendCalls++; return { seq: 1, epoch: "e1" }; },
+            async refetch() { return { entries: timelineEntries }; },
+          },
+          async send(prompt) {
+            sendCalls++;
+            wakePromptSeen = prompt;
+            throw new Error("agent_request_outcome_unknown");
+          },
+        };
+      },
+    },
+  };
+  const realAdapter = makePaseoReconcileAdapter(paseo, { ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
+  const seen = new Map();
+  const snap = makeReadySnap(`order-up-run-card:${runId}`, "ev-outcome-unknown");
+
+  // Initial attempt: timeline succeeds, wake throws agent_request_outcome_unknown -> no ack
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", realAdapter, seen, { now: () => clock });
+  assert.equal(appendCalls, 1);
+  assert.equal(sendCalls, 1);
+  assert.equal(ackBodies.length, 0);
+
+  // Retry with rejected user_message (turnId: null) -> still unconfirmed, no resend, no ack
+  timelineEntries = [{
+    turnId: null,
+    item: { type: "user_message", text: wakePromptSeen, clientMessageId: "order-up-wake:ev-outcome-unknown" },
+  }];
+  clock += 60_000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", realAdapter, seen, { now: () => clock });
+  assert.equal(appendCalls, 1);
+  assert.equal(sendCalls, 1);
+  assert.equal(ackBodies.length, 0);
+
+  // Retry with positive evidence (accepted turnId + exact deterministic messageId + prompt) -> acks without resending
+  timelineEntries = [{
+    turnId: "turn-1",
+    item: { type: "user_message", text: wakePromptSeen, clientMessageId: "order-up-wake:ev-outcome-unknown" },
+  }];
+  clock += 60_000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", realAdapter, seen, { now: () => clock });
+  assert.equal(appendCalls, 1);
+  assert.equal(sendCalls, 1);
+  assert.deepEqual(ackBodies, [{ delivered_event_ids: ["ev-outcome-unknown"] }]);
+
+  // 3. Missing ref.send on real adapter must throw and never falsely ack
+  const noSendAdapter = makePaseoReconcileAdapter({
+    agents: {
+      ref() {
+        return {
+          async refresh() { return { agent: { id: agentId, archivedAt: null, activeTurn: null } }; },
+          timeline: { async append() { return { seq: 1, epoch: "e1" }; } },
+        };
+      },
+    },
+  }, { ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
+  const prevAckCount = ackBodies.length;
+  await reconcileBoundRunSnapshot(makeReadySnap(`order-up-run-card:${runId}`, "ev-no-send"), "srv_test123456", noSendAdapter, new Map());
+  assert.equal(ackBodies.length, prevAckCount);
+});
+
+test("makePaseoReconcileAdapter follows pinned SDK refresh contract, requires valid matching ack receipts, and chunks >100 event acks without losing events", async t => {
+  const agentId = "22222222-2222-4222-8222-222222222222";
+  const runId = "11111111-1111-4111-8111-111111111111";
+  let refreshFn = async () => ({ agent: { id: agentId, archivedAt: null, activeTurn: null } });
+  let appendCount = 0;
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          refresh: () => refreshFn(),
+          timeline: { async append() { appendCount++; return { seq: appendCount, epoch: "e1" }; } },
+          async send() {},
+        };
+      },
+    },
+  };
+  const adapter = makePaseoReconcileAdapter(paseo, { ORDER_UP_SERVER_API: "http://127.0.0.1:1" });
+
+  // Pinned SDK contract: top-level null = confirmed not_found; malformed / { agent: null } / thrown 404 = transient_error
+  refreshFn = async () => ({ agent: { id: "other-agent-id", archivedAt: null } });
+  assert.equal((await adapter.inspectParent(agentId)).status, "id_mismatch");
+
+  refreshFn = async () => { throw new Error("fetch failed"); };
+  assert.equal((await adapter.inspectParent(agentId)).status, "transient_error");
+
+  refreshFn = async () => { throw Object.assign(new Error("unrelated 404"), { status: 404 }); };
+  assert.equal((await adapter.inspectParent(agentId)).status, "transient_error");
+
+  refreshFn = async () => ({});
+  assert.equal((await adapter.inspectParent(agentId)).status, "transient_error");
+
+  refreshFn = async () => ({ agent: null });
+  assert.equal((await adapter.inspectParent(agentId)).status, "transient_error");
+
+  refreshFn = async () => null;
+  assert.equal((await adapter.inspectParent(agentId)).status, "not_found");
+
+  // Top-level null through real adapter requires two consecutive confirmed misses before parent_unavailable
+  let clock = 1000;
+  const ackPosts = [];
+  let ackResponse = (_body) => new Response(JSON.stringify({ run_id: runId, delivered_count: 0 }), { status: 200 });
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const body = JSON.parse(init.body);
+    ackPosts.push(body);
+    return ackResponse(body);
+  });
+  const nullSeen = new Map();
+  const snap = makeSnapshot();
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, nullSeen, { now: () => clock });
+  assert.equal(ackPosts.length, 0);
+  clock += 1000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, nullSeen, { now: () => clock });
+  assert.equal(ackPosts.length, 1);
+  assert.equal(ackPosts[0].parent_unavailable, true);
+
+  // Unrelated 404 thrown by refresh never marks parent_unavailable even across retries
+  refreshFn = async () => { throw Object.assign(new Error("proxy 404"), { status: 404 }); };
+  const err404Seen = new Map();
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, err404Seen, { now: () => clock });
+  clock += 2000;
+  await reconcileBoundRunSnapshot(snap, "srv_test123456", adapter, err404Seen, { now: () => clock });
+  assert.equal(ackPosts.length, 1);
+
+  // Strict ack receipt validation: reject 503, blank 200, {} 200, missing delivered_count, wrong run_id
+  ackResponse = () => new Response(JSON.stringify({ error: "db locked" }), { status: 503 });
+  await assert.rejects(() => adapter.ack(runId, { delivered_event_ids: ["e1"] }), /db locked/);
+
+  ackResponse = () => new Response("", { status: 200 });
+  await assert.rejects(() => adapter.ack(runId, { delivered_event_ids: ["e1"] }), /empty response/);
+
+  ackResponse = () => new Response("{}", { status: 200 });
+  await assert.rejects(() => adapter.ack(runId, { delivered_event_ids: ["e1"] }), /mismatched run_id/);
+
+  ackResponse = () => new Response(JSON.stringify({ run_id: runId }), { status: 200 });
+  await assert.rejects(() => adapter.ack(runId, { delivered_event_ids: ["e1"] }), /delivered_count/);
+
+  ackResponse = () => new Response(JSON.stringify({ run_id: "wrong-run", delivered_count: 1 }), { status: 200 });
+  await assert.rejects(() => adapter.ack(runId, { delivered_event_ids: ["e1"] }), /mismatched run_id/);
+
+  // >100 delivered events: chunked at 100 so server cap never drops events; failed 2nd chunk retries ack-only without resending
+  refreshFn = async () => ({ agent: { id: agentId, archivedAt: null, activeTurn: null } });
+  const bigEvents = Array.from({ length: 125 }, (_, i) => ({
+    run_id: runId,
+    seq: i + 1,
+    event_id: `ev-share-${i + 1}`,
+    attempt: 1,
+    kind: "share_reply",
+    stage: "coding",
+    summary: `Feedback ${i + 1}`,
+    payload_json: "{}",
+    record_in_history: true,
+    delivered_to_chat: false,
+    created: "2026-12-17T20:01:00Z",
+  }));
+  const bigSnap = makeSnapshot({ events: bigEvents, latest_seq: 125 });
+  const chunkBatches = [];
+  let failSecondBatch = true;
+  ackResponse = (body) => {
+    chunkBatches.push(body);
+    if (failSecondBatch && chunkBatches.length === 2) {
+      return new Response(JSON.stringify({ error: "transient ack failure" }), { status: 503 });
+    }
+    return new Response(JSON.stringify({ run_id: runId, delivered_count: body.delivered_event_ids?.length ?? 0 }), { status: 200 });
+  };
+  appendCount = 0;
+  const bigSeen = new Map();
+  await assert.rejects(
+    reconcileBoundRunSnapshot(bigSnap, "srv_test123456", adapter, bigSeen),
+    /transient ack failure/,
+  );
+  assert.equal(appendCount, 126); // 1 card + 125 notices
+  assert.equal(chunkBatches.length, 2);
+  assert.equal(chunkBatches[0].card_message_id, `order-up-run-card:${runId}`);
+  assert.equal(chunkBatches[0].delivered_event_ids.length, 100);
+  assert.equal(chunkBatches[1].card_message_id, undefined);
+  assert.equal(chunkBatches[1].delivered_event_ids.length, 25);
+
+  // Retry: ack-only for the remaining 25 events, ZERO additional timeline appends
+  failSecondBatch = false;
+  await reconcileBoundRunSnapshot(bigSnap, "srv_test123456", adapter, bigSeen);
+  assert.equal(appendCount, 126);
+  assert.equal(chunkBatches.length, 3);
+  assert.equal(chunkBatches[2].card_message_id, undefined);
+  assert.equal(chunkBatches[2].delivered_event_ids.length, 25);
+  assert.equal(chunkBatches[2].delivered_event_ids[0], "ev-share-101");
+  assert.equal(chunkBatches[2].delivered_event_ids[24], "ev-share-125");
+});
+
+test("erroneously unavailable records stay disabled by default and opt-in recovery refuses historical, archived, or card-less runs without replaying notices", async () => {
+  const runId = "11111111-1111-4111-8111-111111111111";
+  const appended = [];
+  const woken = [];
+  const acks = [];
+  let parentResult = { status: "ok", exists: true, archived: false, agentId: "22222222-2222-4222-8222-222222222222" };
+  const adapter = {
+    async inspectParent() { return parentResult; },
+    async appendTimeline(id, item) { appended.push({ id, item }); },
+    async wakeParent(id, prompt) { woken.push({ id, prompt }); },
+    async ack(id, body) { acks.push({ id, body }); },
+  };
+  const unavailableActive = makeSnapshot({
+    stage: "coding",
+    binding: {
+      card_message_id: `order-up-run-card:${runId}`,
+      parent_unavailable: true,
+      parent_unavailable_reason: "Originating conversation is deleted or inaccessible; retaining result in Order Up and Inbox.",
+    },
+    events: [{
+      run_id: runId, seq: 2, event_id: "ev-old-notice", attempt: 1, kind: "ready", stage: "coding",
+      summary: "Old notice", payload_json: "{}", record_in_history: true, delivered_to_chat: false,
+      created: "2026-12-17T20:01:00Z",
+    }],
+  });
+
+  // Default reconciliation never re-enables parent_unavailable or replays notices
+  await reconcileBoundRunSnapshot(unavailableActive, "srv_test123456", adapter, new Map(), { localOwner: "tee8z" });
+  assert.equal(appended.length, 0);
+  assert.equal(woken.length, 0);
+  assert.equal(acks.length, 0);
+
+  // Opt-in recovery refuses historical/terminal runs
+  assert.deepEqual(
+    await recoverErroneouslyUnavailableRun({ ...unavailableActive, stage: "merged" }, "srv_test123456", adapter, { localOwner: "tee8z" }),
+    { recovered: false, reason: "historical_run" },
+  );
+  // Refuses archived reasons and archived parents
+  assert.deepEqual(
+    await recoverErroneouslyUnavailableRun(
+      { ...unavailableActive, binding: { ...unavailableActive.binding, parent_unavailable_reason: "Originating conversation was archived" } },
+      "srv_test123456",
+      adapter,
+      { localOwner: "tee8z" },
+    ),
+    { recovered: false, reason: "archived_reason" },
+  );
+  // Refuses card-less records (needs separate server-side reset rollout decision)
+  assert.deepEqual(
+    await recoverErroneouslyUnavailableRun(
+      { ...unavailableActive, binding: { ...unavailableActive.binding, card_message_id: null } },
+      "srv_test123456",
+      adapter,
+      { localOwner: "tee8z" },
+    ),
+    { recovered: false, reason: "requires_server_reset_without_card" },
+  );
+  // Refuses mismatched owner/server or mismatched parent ID
+  assert.deepEqual(
+    await recoverErroneouslyUnavailableRun(unavailableActive, "srv_test123456", adapter, { localOwner: "other" }),
+    { recovered: false, reason: "binding_mismatch" },
+  );
+  parentResult = { status: "id_mismatch", exists: false, archived: false, returnedAgentId: "other" };
+  assert.deepEqual(
+    await recoverErroneouslyUnavailableRun(unavailableActive, "srv_test123456", adapter, { localOwner: "tee8z" }),
+    { recovered: false, reason: "id_mismatch" },
+  );
+
+  // Active erroneously unavailable run with confirmed live parent recovers cleanly without replaying notices
+  parentResult = { status: "ok", exists: true, archived: false, agentId: unavailableActive.binding.conversation_agent_id };
+  assert.deepEqual(
+    await recoverErroneouslyUnavailableRun(unavailableActive, "srv_test123456", adapter, { localOwner: "tee8z" }),
+    { recovered: true, reason: "recovered" },
+  );
+  assert.equal(appended.length, 0);
+  assert.equal(woken.length, 0);
+  assert.deepEqual(acks, [{ id: runId, body: { card_message_id: `order-up-run-card:${runId}` } }]);
 });
