@@ -40,7 +40,9 @@ curl -fsS http://127.0.0.1:8741/ready
 ```
 
 Expect distinct user IDs and `"mode":"controller"`. Configure two independent model families before starting a ticket.
-Run `order-up-cook-login status` to test access. This sends one request per provider and may incur charges.
+Run `order-up provider status` for zero-inference connection checks, or `order-up provider verify <provider>` for an explicit coding probe.
+See [provider onboarding](provider-onboarding.md) for Maple browser sign-in, Paseo usage meters, rotation, and disconnect rules.
+Legacy `order-up-cook-login status` sends one request per provider and may incur charges.
 Use a disposable repository and confirm the draft PR matches the verified commit.
 
 For GitHub repositories, [test the local PR gate](operations.md#replace-github-actions-with-a-local-pr-gate) before replacing required checks.

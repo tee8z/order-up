@@ -80,8 +80,8 @@ pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJob
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
 pub use order_up_adapters::cluster;
 pub use provider_onboarding::{
-    ProviderConnectionsSnapshot, StartOnboardingRequest, SubmitOnboardingRequest,
-    VerifyProviderRequest,
+    DisconnectProviderRequest, ProviderConnectionsSnapshot, StartOnboardingRequest,
+    SubmitOnboardingRequest, VerifyProviderRequest,
 };
 pub use research_fanout::{
     is_valid_shard_key, research_output_schema_json, run_research_shards, ResearchExecutionContext,

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -627,11 +627,20 @@ impl<K: Ord> KeyedAsyncLocks<K> {
 
 struct CachedProviders {
     observed_at: Instant,
+    generation: u64,
     providers: Arc<[ProviderInfo]>,
+}
+
+enum LiveProvidersFetch {
+    Reachable(Arc<[ProviderInfo]>),
+    Malformed,
+    StaleGeneration,
+    Unavailable,
 }
 
 struct CachedUsage {
     observed_at: Instant,
+    generation: u64,
     reports: Arc<[PaseoUsageObservation]>,
 }
 
@@ -657,6 +666,9 @@ pub struct Controller {
     shutting_down: Arc<AtomicBool>,
     live_providers_cache: Arc<watch::Sender<Option<Arc<CachedProviders>>>>,
     live_usage_cache: Arc<watch::Sender<Option<Arc<CachedUsage>>>>,
+    provider_cache_generation: Arc<AtomicU64>,
+    provider_lifecycle_locks: Arc<KeyedAsyncLocks<String>>,
+    pending_promotions: Arc<crate::provider_onboarding::PendingPromotedStore>,
     model_catalog_cache: Arc<std::sync::Mutex<BTreeMap<String, CachedModelCatalog>>>,
     verifier_ready_cache: Arc<watch::Sender<Option<CachedVerifierReady>>>,
     watcher_run_lock: Arc<Mutex<()>>,
@@ -939,6 +951,11 @@ impl Controller {
             shutting_down: Arc::new(AtomicBool::new(false)),
             live_providers_cache: Arc::new(watch::channel(None).0),
             live_usage_cache: Arc::new(watch::channel(None).0),
+            provider_cache_generation: Arc::new(AtomicU64::new(0)),
+            provider_lifecycle_locks: Arc::new(KeyedAsyncLocks::default()),
+            pending_promotions: Arc::new(
+                crate::provider_onboarding::PendingPromotedStore::default(),
+            ),
             model_catalog_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             verifier_ready_cache: Arc::new(watch::channel(None).0),
             watcher_run_lock: Arc::new(Mutex::new(())),
@@ -1020,64 +1037,119 @@ impl Controller {
         provider_cooldowns
     }
 
-    async fn live_paseo_providers(&self, force_refresh: bool) -> (bool, Arc<[ProviderInfo]>) {
+    async fn fetch_live_paseo_providers(&self, force_refresh: bool) -> LiveProvidersFetch {
+        let gen_before = self.provider_cache_generation.load(Ordering::SeqCst);
         if !force_refresh {
             let cached = (*self.live_providers_cache.borrow())
                 .as_ref()
                 .map(Arc::clone);
             if let Some(cached) = cached {
-                if cached.observed_at.elapsed() < LIVE_PROVIDERS_TTL {
-                    return (true, Arc::clone(&cached.providers));
+                if cached.generation == gen_before
+                    && cached.observed_at.elapsed() < LIVE_PROVIDERS_TTL
+                    && self.provider_cache_generation.load(Ordering::SeqCst) == gen_before
+                {
+                    return LiveProvidersFetch::Reachable(Arc::clone(&cached.providers));
                 }
             }
         }
         match self.deps.paseo.providers().await {
             Ok(list) => {
+                // If onboarding or disconnect invalidated caches while this
+                // Paseo subprocess was in flight, drop the stale response so it
+                // never repopulates the cache or overrides the new account.
+                if self.provider_cache_generation.load(Ordering::SeqCst) != gen_before {
+                    return LiveProvidersFetch::StaleGeneration;
+                }
                 let providers: Arc<[ProviderInfo]> = Arc::from(list);
                 self.live_providers_cache
                     .send_replace(Some(Arc::new(CachedProviders {
                         observed_at: Instant::now(),
+                        generation: gen_before,
                         providers: Arc::clone(&providers),
                     })));
-                (true, providers)
+                if self.provider_cache_generation.load(Ordering::SeqCst) != gen_before {
+                    return LiveProvidersFetch::StaleGeneration;
+                }
+                LiveProvidersFetch::Reachable(providers)
             }
-            Err(_) => {
+            Err(err) => {
+                if force_refresh {
+                    return if matches!(err, order_up_adapters::AdapterError::Malformed { .. }) {
+                        LiveProvidersFetch::Malformed
+                    } else if self.provider_cache_generation.load(Ordering::SeqCst) != gen_before {
+                        LiveProvidersFetch::StaleGeneration
+                    } else {
+                        LiveProvidersFetch::Unavailable
+                    };
+                }
+                if self.provider_cache_generation.load(Ordering::SeqCst) != gen_before {
+                    return LiveProvidersFetch::StaleGeneration;
+                }
                 let cached = (*self.live_providers_cache.borrow())
                     .as_ref()
                     .map(Arc::clone);
                 if let Some(cached) = cached {
-                    if cached.observed_at.elapsed() < LIVE_PROVIDERS_MAX_STALE {
-                        return (true, Arc::clone(&cached.providers));
+                    if cached.generation == gen_before
+                        && cached.observed_at.elapsed() < LIVE_PROVIDERS_MAX_STALE
+                    {
+                        return LiveProvidersFetch::Reachable(Arc::clone(&cached.providers));
                     }
                 }
-                (false, Arc::from([]))
+                LiveProvidersFetch::Unavailable
             }
         }
     }
 
+    async fn live_paseo_providers(&self, force_refresh: bool) -> (bool, Arc<[ProviderInfo]>) {
+        match self.fetch_live_paseo_providers(force_refresh).await {
+            LiveProvidersFetch::Reachable(list) => (true, list),
+            LiveProvidersFetch::Malformed
+            | LiveProvidersFetch::StaleGeneration
+            | LiveProvidersFetch::Unavailable => (false, Arc::from([])),
+        }
+    }
+
     async fn live_paseo_usage(&self, force_refresh: bool) -> (bool, Arc<[PaseoUsageObservation]>) {
+        let gen_before = self.provider_cache_generation.load(Ordering::SeqCst);
         if !force_refresh {
             let cached = (*self.live_usage_cache.borrow()).as_ref().map(Arc::clone);
             if let Some(cached) = cached {
-                if cached.observed_at.elapsed() < LIVE_USAGE_TTL {
+                if cached.generation == gen_before
+                    && cached.observed_at.elapsed() < LIVE_USAGE_TTL
+                    && self.provider_cache_generation.load(Ordering::SeqCst) == gen_before
+                {
                     return (false, Arc::clone(&cached.reports));
                 }
             }
         }
         match self.deps.paseo.usage_reports().await {
             Ok(list) => {
+                if self.provider_cache_generation.load(Ordering::SeqCst) != gen_before {
+                    return (true, Arc::from([]));
+                }
                 let reports: Arc<[PaseoUsageObservation]> = Arc::from(list);
                 self.live_usage_cache
                     .send_replace(Some(Arc::new(CachedUsage {
                         observed_at: Instant::now(),
+                        generation: gen_before,
                         reports: Arc::clone(&reports),
                     })));
+                if self.provider_cache_generation.load(Ordering::SeqCst) != gen_before {
+                    return (true, Arc::from([]));
+                }
                 (false, reports)
             }
             Err(_) => {
+                if force_refresh
+                    || self.provider_cache_generation.load(Ordering::SeqCst) != gen_before
+                {
+                    return (true, Arc::from([]));
+                }
                 let cached = (*self.live_usage_cache.borrow()).as_ref().map(Arc::clone);
                 if let Some(cached) = cached {
-                    if cached.observed_at.elapsed() < LIVE_USAGE_MAX_STALE {
+                    if cached.generation == gen_before
+                        && cached.observed_at.elapsed() < LIVE_USAGE_MAX_STALE
+                    {
                         return (true, Arc::clone(&cached.reports));
                     }
                 }
@@ -1091,23 +1163,56 @@ impl Controller {
         ProviderHostMode::from_runtime(self.deps.config.runtime)
     }
 
+    async fn reconcile_pending_promotions(&self) {
+        if !self.pending_promotions.is_empty().await {
+            let _ = self.pending_promotions.reconcile_all(&self.deps.db).await;
+        }
+    }
+
     async fn build_connections_snapshot(
         &self,
         refresh_providers: bool,
         refresh_usage: bool,
-    ) -> crate::provider_onboarding::ProviderConnectionsSnapshot {
+    ) -> std::result::Result<crate::provider_onboarding::ProviderConnectionsSnapshot, OrderUpError>
+    {
+        self.reconcile_pending_promotions().await;
         let policy = self.deps.config.load_agent_policy();
         let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
         let prefs = policy.effective_preferences(stored_agents.as_ref());
         let (paseo_reachable, live_list) = self.live_paseo_providers(refresh_providers).await;
         let (usage_stale, usage_observations) = self.live_paseo_usage(refresh_usage).await;
-        let stored_connections = self
+        // Propagate persisted connection read/decode errors instead of falling back
+        // to an empty list, which would strip disconnect and account-change guards
+        // and risk exposing cached usage for disconnected or replaced accounts.
+        let mut stored_connections = self
             .deps
             .db
             .read_handle()
             .list_provider_connections()
-            .await
-            .unwrap_or_default();
+            .await?;
+        if stored_connections.iter().any(|c| {
+            matches!(
+                c.verification,
+                order_up_core::provider_onboarding::VerificationState::Running { .. }
+            )
+        }) {
+            let recovered = self
+                .deps
+                .db
+                .recover_stale_running_verifications(
+                    crate::provider_onboarding::STALE_RUNNING_VERIFICATION_SECS,
+                )
+                .await
+                .map_err(|e| OrderUpError::Database(e.to_string()))?;
+            if recovered > 0 {
+                stored_connections = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .list_provider_connections()
+                    .await?;
+            }
+        }
         let observed_at = format_utc_seconds(self.deps.db.now());
         let host_mode = self.host_mode();
         let connections = crate::provider_onboarding::build_provider_connections(
@@ -1121,15 +1226,29 @@ impl Controller {
             &stored_connections,
             &observed_at,
         );
-        let usage_reports =
-            crate::provider_onboarding::deduplicate_usage_reports(&usage_observations, usage_stale);
-        crate::provider_onboarding::ProviderConnectionsSnapshot {
+        let usage_reports = crate::provider_onboarding::deduplicate_usage_reports(
+            &usage_observations,
+            &stored_connections,
+            usage_stale,
+        );
+        Ok(crate::provider_onboarding::ProviderConnectionsSnapshot {
             observed_at,
             host_mode,
             usage_stale,
+            credential_writer_available: false,
             connections,
             usage_reports,
-        }
+        })
+    }
+
+    fn invalidate_provider_caches(&self) -> u64 {
+        let next_gen = self
+            .provider_cache_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.live_usage_cache.send_replace(None);
+        self.live_providers_cache.send_replace(None);
+        next_gen
     }
 
     /// Five-dimension provider connection & Paseo usage snapshot (`GET /api/v1/providers/connections`).
@@ -1137,12 +1256,18 @@ impl Controller {
     pub async fn provider_connections_snapshot(
         &self,
         refresh: bool,
-    ) -> crate::provider_onboarding::ProviderConnectionsSnapshot {
+    ) -> std::result::Result<crate::provider_onboarding::ProviderConnectionsSnapshot, OrderUpError>
+    {
         self.build_connections_snapshot(refresh, refresh).await
     }
 
-    /// Explicit, targeted coding verification probe (`POST /api/v1/providers/{id}/verify`).
-    /// Preserves saved credentials on probe failure.
+    /// Explicit, targeted verification (`POST /api/v1/providers/{id}/verify`).
+    ///
+    /// - For isolated cook coding providers (`kitchen-*`), runs a targeted coding
+    ///   probe and preserves saved credentials on probe failure.
+    /// - For operator-owned providers (`openrouter`, `gemini`, `maple`, etc.),
+    ///   checks live non-inference Paseo availability or fresh usage to reconnect
+    ///   a locally restored credential while invalidating prior account usage.
     pub async fn verify_provider(
         &self,
         provider_id_raw: &str,
@@ -1151,17 +1276,83 @@ impl Controller {
         let provider_id = ProviderInstanceId::parse(provider_id_raw).ok_or_else(|| {
             OrderUpError::InvalidInput(format!("Invalid provider_id '{provider_id_raw}'."))
         })?;
-        let policy = self.deps.config.load_agent_policy();
-        crate::provider_onboarding::run_targeted_verification(
-            &self.deps.db,
-            self.deps.runner.as_ref(),
-            self.host_mode(),
-            &policy,
-            &provider_id,
-            model.as_deref(),
-        )
-        .await?;
-        let snap = self.build_connections_snapshot(false, false).await;
+        let _lifecycle_guard = self
+            .provider_lifecycle_locks
+            .lock(provider_id.canonical_id())
+            .await;
+        self.reconcile_pending_promotions().await;
+        if provider_id.credential_owner()
+            == order_up_core::provider_onboarding::CredentialOwner::Operator
+        {
+            if model.is_some() {
+                return Err(OrderUpError::InvalidInput(
+                    "Operator provider reconnection checks live Paseo availability or usage without running coding inference; omit `model`."
+                        .to_owned(),
+                ));
+            }
+            let expected_revision = self
+                .deps
+                .db
+                .read_handle()
+                .get_provider_connection(provider_id.clone())
+                .await?
+                .map(|c| c.revision);
+            let verify_gen = self.invalidate_provider_caches();
+            let (paseo_reachable, live_list) = match self.fetch_live_paseo_providers(true).await {
+                LiveProvidersFetch::Reachable(list) => (true, list),
+                LiveProvidersFetch::Malformed => {
+                    return Err(OrderUpError::Conflict(format!(
+                        "Paseo returned malformed or contradictory provider availability data; refusing reconnection for '{}' until Paseo provider status is valid.",
+                        provider_id.canonical_id()
+                    )));
+                }
+                LiveProvidersFetch::StaleGeneration => {
+                    return Err(OrderUpError::Conflict(format!(
+                        "Provider cache state changed concurrently while verifying '{}'; refusing reconnection until a consistent Paseo snapshot is observed.",
+                        provider_id.canonical_id()
+                    )));
+                }
+                LiveProvidersFetch::Unavailable => (false, Arc::from([])),
+            };
+            if self.provider_cache_generation.load(Ordering::SeqCst) != verify_gen {
+                return Err(OrderUpError::Conflict(format!(
+                    "Provider cache state changed concurrently while verifying '{}'; refusing reconnection until a consistent Paseo snapshot is observed.",
+                    provider_id.canonical_id()
+                )));
+            }
+            let (usage_stale, usage_observations) = self.live_paseo_usage(true).await;
+            if self.provider_cache_generation.load(Ordering::SeqCst) != verify_gen {
+                return Err(OrderUpError::Conflict(format!(
+                    "Provider cache state changed concurrently while verifying '{}'; refusing reconnection until a consistent Paseo snapshot is observed.",
+                    provider_id.canonical_id()
+                )));
+            }
+            crate::provider_onboarding::reconnect_operator_provider_from_paseo(
+                &self.deps.db,
+                &provider_id,
+                model.as_deref(),
+                paseo_reachable,
+                &live_list,
+                &usage_observations,
+                usage_stale,
+                expected_revision,
+            )
+            .await?;
+            self.invalidate_provider_caches();
+        } else {
+            let policy = self.deps.config.load_agent_policy();
+            let _ = crate::provider_onboarding::run_targeted_verification(
+                &self.deps.db,
+                self.deps.runner.as_ref(),
+                self.host_mode(),
+                &policy,
+                &provider_id,
+                model.as_deref(),
+                None,
+            )
+            .await?;
+        }
+        let snap = self.build_connections_snapshot(false, false).await?;
         snap.connections
             .into_iter()
             .find(|c| c.provider_id == provider_id)
@@ -1171,6 +1362,36 @@ impl Controller {
                     provider_id.canonical_id()
                 ))
             })
+    }
+
+    /// Disconnect a provider connection after active-run coordination and disclose
+    /// local vs upstream revocation boundaries.
+    pub async fn disconnect_provider(
+        &self,
+        provider_id_raw: &str,
+        req: crate::provider_onboarding::DisconnectProviderRequest,
+    ) -> std::result::Result<
+        order_up_core::provider_onboarding::ProviderDisconnectOutcome,
+        OrderUpError,
+    > {
+        let provider_id = ProviderInstanceId::parse(provider_id_raw).ok_or_else(|| {
+            OrderUpError::InvalidInput(format!("Invalid provider_id '{provider_id_raw}'."))
+        })?;
+        let _lifecycle_guard = self
+            .provider_lifecycle_locks
+            .lock(provider_id.canonical_id())
+            .await;
+        self.reconcile_pending_promotions().await;
+        let outcome = crate::provider_onboarding::disconnect_provider(
+            &self.deps.db,
+            self.deps.runner.as_ref(),
+            self.host_mode(),
+            &provider_id,
+            req,
+        )
+        .await?;
+        self.invalidate_provider_caches();
+        Ok(outcome)
     }
 
     /// Start a bounded, operator-scoped provider onboarding session.
@@ -1205,17 +1426,31 @@ impl Controller {
         session_id: &str,
         req: crate::provider_onboarding::SubmitOnboardingRequest,
     ) -> std::result::Result<PersistedOnboardingSession, OrderUpError> {
+        let session =
+            crate::provider_onboarding::get_onboarding_session(&self.deps.db, operator, session_id)
+                .await?;
+        let _lifecycle_guard = self
+            .provider_lifecycle_locks
+            .lock(session.meta().provider_id.canonical_id())
+            .await;
+        self.reconcile_pending_promotions().await;
         let policy = self.deps.config.load_agent_policy();
-        crate::provider_onboarding::submit_onboarding_session(
+        let stager: Arc<dyn crate::provider_onboarding::CredentialStager> =
+            Arc::new(crate::provider_onboarding::NoopCredentialStager);
+        let result = crate::provider_onboarding::submit_onboarding_session_with_pending_promotions(
             &self.deps.db,
             self.deps.runner.as_ref(),
+            stager,
+            Arc::clone(&self.pending_promotions),
             self.host_mode(),
             &policy,
             operator,
             session_id,
             req,
         )
-        .await
+        .await?;
+        self.invalidate_provider_caches();
+        Ok(result)
     }
 
     /// Cancel an active onboarding session owned by `operator`.
@@ -2841,8 +3076,9 @@ impl Controller {
                 .await;
         }
 
-        // 3. Reconcile pending coder cleanups.
+        // 3. Reconcile pending coder cleanups and any deferred promoted-credential reconciliations.
         self.reconcile_pending_coders().await;
+        self.reconcile_pending_promotions().await;
 
         // 4. Rollout receipts (every 60s, or always on first tick).
         let should_collect_rollouts = {
@@ -5349,11 +5585,13 @@ impl Controller {
             .await
     }
 
-    /// Fast cached provider, routing, and model-catalog snapshot for `GET /api/v1/providers` (`LAB-143`).
-    ///
-    /// When `refresh == false`, serves cached provider state and stored/cached catalogs
-    /// without blocking on Lific or fresh Paseo model-catalog subprocesses.
-    pub async fn providers_snapshot(&self, refresh: bool) -> Value {
+    /// Fallible variant of [`Self::providers_snapshot`] used by HTTP API handlers
+    /// so persisted `provider_connections` read/decode errors propagate cleanly
+    /// as redacted `500` responses rather than fabricating empty `200` snapshots.
+    pub async fn try_providers_snapshot(
+        &self,
+        refresh: bool,
+    ) -> std::result::Result<Value, OrderUpError> {
         let policy = self.deps.config.load_agent_policy();
         let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
         let prefs = policy.effective_preferences(stored_agents.as_ref());
@@ -5361,13 +5599,14 @@ impl Controller {
             .enriched_agents_json_with_mode(&policy, &prefs, refresh, refresh)
             .await;
         // Reuse the provider list just cached above while refreshing Paseo usage when asked.
-        let conn_snap = self.build_connections_snapshot(false, refresh).await;
+        let conn_snap = self.build_connections_snapshot(false, refresh).await?;
         let health = self.health().await;
-        json!({
+        Ok(json!({
             "observed_at": conn_snap.observed_at,
             "read_only": false,
             "host_mode": conn_snap.host_mode,
             "usage_stale": conn_snap.usage_stale,
+            "credential_writer_available": conn_snap.credential_writer_available,
             "health": {
                 "worker_ready": health.worker_ready,
                 "controller_live": health.controller_live,
@@ -5376,7 +5615,57 @@ impl Controller {
             "agents": agents,
             "connections": conn_snap.connections,
             "usage_reports": conn_snap.usage_reports,
-        })
+        }))
+    }
+
+    /// Fast cached provider, routing, and model-catalog snapshot for SSR pages (`LAB-143`).
+    ///
+    /// When `refresh == false`, serves cached provider state and stored/cached catalogs
+    /// without blocking on Lific or fresh Paseo model-catalog subprocesses. If persisted
+    /// `provider_connections` cannot be decoded, suppresses usage projections and logs
+    /// only a sanitized error category (never raw Serde diagnostics or persisted values).
+    pub async fn providers_snapshot(&self, refresh: bool) -> Value {
+        match self.try_providers_snapshot(refresh).await {
+            Ok(payload) => payload,
+            Err(err) => {
+                let error_category = match err {
+                    OrderUpError::Database(_) => "database",
+                    OrderUpError::InvalidData(_) => "invalid_data",
+                    OrderUpError::Config(_) => "config",
+                    OrderUpError::NotFound(_) => "not_found",
+                    OrderUpError::InvalidInput(_) => "invalid_input",
+                    OrderUpError::Conflict(_) => "conflict",
+                    OrderUpError::Forbidden(_) => "forbidden",
+                    OrderUpError::RouteMoved(_) => "route_moved",
+                };
+                tracing::warn!(
+                    error_category,
+                    "failed to read persisted provider_connections; suppressing usage projections"
+                );
+                let policy = self.deps.config.load_agent_policy();
+                let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
+                let prefs = policy.effective_preferences(stored_agents.as_ref());
+                let agents = self
+                    .enriched_agents_json_with_mode(&policy, &prefs, false, false)
+                    .await;
+                let health = self.health().await;
+                json!({
+                    "observed_at": format_utc_seconds(self.deps.db.now()),
+                    "read_only": false,
+                    "host_mode": self.host_mode(),
+                    "usage_stale": true,
+                    "credential_writer_available": false,
+                    "health": {
+                        "worker_ready": health.worker_ready,
+                        "controller_live": health.controller_live,
+                        "message": health.message,
+                    },
+                    "agents": agents,
+                    "connections": [],
+                    "usage_reports": [],
+                })
+            }
+        }
     }
 
     async fn enriched_agents_json_with_mode(
@@ -11148,6 +11437,7 @@ mod paseo_selector_tests {
             .live_providers_cache
             .send_replace(Some(Arc::new(super::CachedProviders {
                 observed_at: Instant::now(),
+                generation: 0,
                 providers: Arc::clone(&seeded),
             })));
 
@@ -11203,6 +11493,698 @@ mod paseo_selector_tests {
             );
             assert!(cache.contains_key("fresh-provider"));
         }
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_provider_usage_refresh_is_dropped_after_cache_invalidation() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct GatedUsageRunner {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            payload: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl order_up_adapters::command::CommandRunner for GatedUsageRunner {
+            async fn run(
+                &self,
+                _spec: order_up_adapters::command::CommandSpec,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(order_up_adapters::command::CommandOutput {
+                    status_code: Some(0),
+                    stdout: self.payload.clone(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: order_up_adapters::command::CommandSpec,
+                _tail_bytes: usize,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                self.run(spec).await
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 8, None)
+            .await
+            .unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+        let cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": tmp.path().join("state"),
+            "runtime": "remote",
+            "owner": "tee8z",
+            "remote_paseo_cwd": "/home/paseo/assistant",
+        }))
+        .unwrap();
+        let mut deps = super::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let stale_payload = serde_json::json!({
+            "schemaVersion": 1,
+            "reports": [{
+                "reportId": "maple:acct_old",
+                "sourceId": "maple",
+                "sourceLabel": "Maple",
+                "provider": "maple",
+                "accountLabel": "Old Account",
+                "status": "available",
+                "observedAt": "2026-12-29T20:00:00Z",
+                "fetchedAt": "2026-12-29T20:00:00Z",
+                "balances": []
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        deps.paseo = Arc::new(order_up_adapters::paseo::PaseoCliClient::new(
+            Arc::new(GatedUsageRunner {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                payload: stale_payload,
+            }),
+            order_up_adapters::paseo::PaseoConfig::new(tmp.path().join("paseo")),
+        ));
+        let controller = Arc::new(super::Controller::new(deps));
+
+        let ctrl_task = Arc::clone(&controller);
+        let in_flight = tokio::spawn(async move { ctrl_task.live_paseo_usage(true).await });
+
+        // Wait until the pre-rotation Paseo usage subprocess is actively in flight.
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("usage runner should start");
+
+        // Rotation / disconnect invalidates provider caches while the old request is in flight.
+        controller.invalidate_provider_caches();
+        release.notify_one();
+
+        let (stale, reports) = in_flight.await.unwrap();
+        assert!(
+            stale && reports.is_empty(),
+            "in-flight usage refresh started before invalidation must be dropped, got stale={stale} reports={reports:?}"
+        );
+        assert!(
+            controller.live_usage_cache.borrow().is_none(),
+            "invalidated in-flight refresh must never repopulate live_usage_cache"
+        );
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn operator_verify_rejects_malformed_paseo_providers_before_usage_fallback_and_preserves_valid_empty_list(
+    ) {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct ScriptablePaseoRunner {
+            providers_stdout: Arc<Mutex<Vec<u8>>>,
+            usage_stdout: Arc<Mutex<Vec<u8>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl order_up_adapters::command::CommandRunner for ScriptablePaseoRunner {
+            async fn run(
+                &self,
+                spec: order_up_adapters::command::CommandSpec,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                let stdout = if spec.args.first().map(String::as_str) == Some("provider") {
+                    self.providers_stdout.lock().unwrap().clone()
+                } else {
+                    self.usage_stdout.lock().unwrap().clone()
+                };
+                Ok(order_up_adapters::command::CommandOutput {
+                    status_code: Some(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: order_up_adapters::command::CommandSpec,
+                _tail_bytes: usize,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                self.run(spec).await
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 8, None)
+            .await
+            .unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+        let projects_file = tmp.path().join("projects.toml");
+        std::fs::write(
+            &projects_file,
+            "version = 2\n\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"example/demo\"\nbranch = \"main\"\ndeployment = \"Test target.\"\n",
+        )
+        .unwrap();
+        let mut cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": tmp.path().join("state"),
+            "runtime": "local",
+            "owner": "tee8z",
+            "projects_file": projects_file,
+        }))
+        .unwrap();
+        cfg.github_write_enabled = false;
+
+        let providers_stdout = Arc::new(Mutex::new(b"[]".to_vec()));
+        let usage_stdout = Arc::new(Mutex::new(b"[]".to_vec()));
+        let mut deps = super::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        deps.paseo = Arc::new(order_up_adapters::paseo::PaseoCliClient::new(
+            Arc::new(ScriptablePaseoRunner {
+                providers_stdout: Arc::clone(&providers_stdout),
+                usage_stdout: Arc::clone(&usage_stdout),
+            }),
+            order_up_adapters::paseo::PaseoConfig::new(tmp.path().join("paseo")),
+        ));
+        let controller = super::Controller::new(deps);
+        let openrouter =
+            order_up_core::provider_onboarding::ProviderInstanceId::parse("openrouter").unwrap();
+
+        // 1. Disconnect operator OpenRouter so AuthState::Missing is persisted.
+        let disc = controller
+            .disconnect_provider(
+                "openrouter",
+                crate::DisconnectProviderRequest {
+                    uses: vec![],
+                    force: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            disc.auth,
+            order_up_core::provider_onboarding::AuthState::Missing
+        );
+        let disconnected_row = db
+            .read_handle()
+            .get_provider_connection(openrouter.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let disconnected_rev = disconnected_row.revision;
+
+        // Prepare a strictly post-disconnect valid fresh OpenRouter usage reading.
+        let disc_ts = time::OffsetDateTime::parse(
+            &disconnected_row.updated_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let after_iso = (disc_ts + time::Duration::seconds(10))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let valid_usage = serde_json::json!([{
+            "id": "openrouter-key:acct_fresh",
+            "sourceId": "openrouter-key",
+            "sourceLabel": "OpenRouter",
+            "fetchedAt": after_iso,
+            "successfulAt": after_iso,
+            "report": {
+                "status": "available",
+                "observedAt": after_iso,
+                "balances": [{
+                    "id": "credits",
+                    "label": "Remaining",
+                    "unit": "usd",
+                    "remaining": 42.0,
+                    "limit": 100.0
+                }]
+            }
+        }])
+        .to_string()
+        .into_bytes();
+        *usage_stdout.lock().unwrap() = valid_usage;
+
+        // 2. Real forced `Controller::verify_provider` MUST preserve `AdapterError::Malformed`
+        //    from `PaseoCliClient::providers` (duplicate keys or contradictory availability)
+        //    and reject BEFORE usage fallback with a fixed safe error, preserving Missing
+        //    and the exact revision.
+        for (label, malformed_json) in [
+            (
+                "duplicate available key",
+                r#"[{"provider":"openrouter","available":false,"available":true}]"#,
+            ),
+            (
+                "duplicate status key",
+                r#"[{"provider":"openrouter","status":"unavailable","status":"available","enabled":"Enabled"}]"#,
+            ),
+            (
+                "contradictory available=true with status=unavailable",
+                r#"[{"provider":"openrouter","available":true,"status":"unavailable","enabled":"Enabled"}]"#,
+            ),
+        ] {
+            *providers_stdout.lock().unwrap() = malformed_json.as_bytes().to_vec();
+            let err = controller
+                .verify_provider("openrouter", None)
+                .await
+                .expect_err(&format!(
+                    "expected Conflict on malformed providers ({label})"
+                ));
+            match err {
+                order_up_core::OrderUpError::Conflict(msg) => {
+                    assert!(
+                        msg.contains("malformed or contradictory provider availability"),
+                        "expected fixed safe conflict message for {label}, got: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("duplicate") && !msg.contains("serde"),
+                        "must not leak raw parser diagnostics for {label}: {msg}"
+                    );
+                }
+                other => panic!("expected Conflict for {label}, got {other:?}"),
+            }
+            let still_missing = db
+                .read_handle()
+                .get_provider_connection(openrouter.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                still_missing.auth,
+                order_up_core::provider_onboarding::AuthState::Missing,
+                "malformed provider list ({label}) must not authorize reconnect via usage fallback"
+            );
+            assert_eq!(
+                still_missing.revision, disconnected_rev,
+                "malformed provider list ({label}) must not advance revision"
+            );
+        }
+
+        // 3. Legitimate valid empty provider list `[]` + valid fresh usage MUST still
+        //    authorize usage-only reconnection cleanly.
+        *providers_stdout.lock().unwrap() = b"[]".to_vec();
+        let reconnected = controller
+            .verify_provider("openrouter", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reconnected.auth,
+            order_up_core::provider_onboarding::AuthState::Connected { .. }
+        ));
+        let reconnected_row = db
+            .read_handle()
+            .get_provider_connection(openrouter.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reconnected_row.revision > disconnected_rev);
+
+        // 4. Ordinary `!force_refresh` caching remains preserved: valid cached providers
+        //    continue serving within TTL and `LIVE_PROVIDERS_MAX_STALE`, whereas forced
+        //    refresh reports `LiveProvidersFetch::Malformed`.
+        controller.invalidate_provider_caches();
+        *providers_stdout.lock().unwrap() =
+            br#"[{"provider":"codex","status":"available","enabled":"Enabled"}]"#.to_vec();
+        let (ok_live, fresh_list) = controller.live_paseo_providers(false).await;
+        assert!(ok_live && fresh_list.len() == 1);
+        *providers_stdout.lock().unwrap() =
+            br#"[{"provider":"codex","available":true,"status":"unavailable"}]"#.to_vec();
+        let (ok_cached, cached_list) = controller.live_paseo_providers(false).await;
+        assert!(ok_cached && Arc::ptr_eq(&fresh_list, &cached_list));
+        // Expire TTL (still inside MAX_STALE) -> ordinary `!force_refresh` falls back to stale cache.
+        let gen = controller
+            .provider_cache_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        controller
+            .live_providers_cache
+            .send_replace(Some(Arc::new(super::CachedProviders {
+                observed_at: Instant::now() - super::LIVE_PROVIDERS_TTL - Duration::from_secs(5),
+                generation: gen,
+                providers: Arc::clone(&fresh_list),
+            })));
+        let (ok_stale, stale_list) = controller.live_paseo_providers(false).await;
+        assert!(ok_stale && Arc::ptr_eq(&fresh_list, &stale_list));
+        assert!(matches!(
+            controller.fetch_live_paseo_providers(true).await,
+            super::LiveProvidersFetch::Malformed
+        ));
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn operator_verify_fails_closed_when_cache_generation_changes_during_forced_provider_fetch(
+    ) {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct GatedProviderRunner {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            providers_stdout: Vec<u8>,
+            usage_stdout: Arc<Mutex<Vec<u8>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl order_up_adapters::command::CommandRunner for GatedProviderRunner {
+            async fn run(
+                &self,
+                spec: order_up_adapters::command::CommandSpec,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                let stdout = if spec.args.first().map(String::as_str) == Some("provider") {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    self.providers_stdout.clone()
+                } else {
+                    self.usage_stdout.lock().unwrap().clone()
+                };
+                Ok(order_up_adapters::command::CommandOutput {
+                    status_code: Some(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: order_up_adapters::command::CommandSpec,
+                _tail_bytes: usize,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                self.run(spec).await
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 8, None)
+            .await
+            .unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+        let projects_file = tmp.path().join("projects.toml");
+        std::fs::write(
+            &projects_file,
+            "version = 2\n\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"example/demo\"\nbranch = \"main\"\ndeployment = \"Test target.\"\n",
+        )
+        .unwrap();
+        let mut cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": tmp.path().join("state"),
+            "runtime": "local",
+            "owner": "tee8z",
+            "projects_file": projects_file,
+        }))
+        .unwrap();
+        cfg.github_write_enabled = false;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let usage_stdout = Arc::new(Mutex::new(b"[]".to_vec()));
+        let duplicate_providers =
+            br#"[{"provider":"openrouter","available":false},{"provider":"openrouter","available":true}]"#
+                .to_vec();
+
+        let mut deps = super::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        deps.paseo = Arc::new(order_up_adapters::paseo::PaseoCliClient::new(
+            Arc::new(GatedProviderRunner {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                providers_stdout: duplicate_providers,
+                usage_stdout: Arc::clone(&usage_stdout),
+            }),
+            order_up_adapters::paseo::PaseoConfig::new(tmp.path().join("paseo")),
+        ));
+        let controller = Arc::new(super::Controller::new(deps));
+        let openrouter =
+            order_up_core::provider_onboarding::ProviderInstanceId::parse("openrouter").unwrap();
+
+        let disc = controller
+            .disconnect_provider(
+                "openrouter",
+                crate::DisconnectProviderRequest {
+                    uses: vec![],
+                    force: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            disc.auth,
+            order_up_core::provider_onboarding::AuthState::Missing
+        );
+        let disconnected_row = db
+            .read_handle()
+            .get_provider_connection(openrouter.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let disconnected_rev = disconnected_row.revision;
+
+        let disc_ts = time::OffsetDateTime::parse(
+            &disconnected_row.updated_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let after_iso = (disc_ts + time::Duration::seconds(10))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        *usage_stdout.lock().unwrap() = serde_json::json!([{
+            "id": "openrouter-key:acct_fresh",
+            "sourceId": "openrouter-key",
+            "sourceLabel": "OpenRouter",
+            "fetchedAt": after_iso,
+            "successfulAt": after_iso,
+            "report": {
+                "status": "available",
+                "observedAt": after_iso,
+                "balances": [{
+                    "id": "credits",
+                    "label": "Remaining",
+                    "unit": "usd",
+                    "remaining": 42.0,
+                    "limit": 100.0
+                }]
+            }
+        }])
+        .to_string()
+        .into_bytes();
+
+        let ctrl_task = Arc::clone(&controller);
+        let verify_handle =
+            tokio::spawn(async move { ctrl_task.verify_provider("openrouter", None).await });
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("provider ls should enter gated runner");
+
+        // Concurrent disconnect/verification on another provider invalidates the shared
+        // cache generation while `fetch_live_paseo_providers(true)` is in flight.
+        controller.invalidate_provider_caches();
+        release.notify_one();
+
+        let err = verify_handle
+            .await
+            .unwrap()
+            .expect_err("generation change during forced provider fetch must fail closed");
+        assert!(
+            matches!(err, order_up_core::OrderUpError::Conflict(_)),
+            "expected Conflict on concurrent generation invalidation, got {err:?}"
+        );
+        let still_missing = db
+            .read_handle()
+            .get_provider_connection(openrouter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            still_missing.auth,
+            order_up_core::provider_onboarding::AuthState::Missing
+        );
+        assert_eq!(still_missing.revision, disconnected_rev);
+        assert!(
+            controller.live_providers_cache.borrow().is_none(),
+            "stale provider list must not repopulate live_providers_cache after invalidation"
+        );
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn operator_verify_fails_closed_when_cache_generation_changes_during_forced_usage_fetch()
+    {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct GatedUsageVerifyRunner {
+            usage_entered: Arc<Notify>,
+            usage_release: Arc<Notify>,
+            providers_stdout: Vec<u8>,
+            usage_stdout: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl order_up_adapters::command::CommandRunner for GatedUsageVerifyRunner {
+            async fn run(
+                &self,
+                spec: order_up_adapters::command::CommandSpec,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                let stdout = if spec.args.first().map(String::as_str) == Some("provider") {
+                    self.providers_stdout.clone()
+                } else {
+                    self.usage_entered.notify_one();
+                    self.usage_release.notified().await;
+                    self.usage_stdout.clone()
+                };
+                Ok(order_up_adapters::command::CommandOutput {
+                    status_code: Some(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: order_up_adapters::command::CommandSpec,
+                _tail_bytes: usize,
+            ) -> order_up_adapters::AdapterResult<order_up_adapters::command::CommandOutput>
+            {
+                self.run(spec).await
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = order_up_db::OrderUpWriteDb::open(&db_path, 8, None)
+            .await
+            .unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+        let projects_file = tmp.path().join("projects.toml");
+        std::fs::write(
+            &projects_file,
+            "version = 2\n\n[targets.demo]\nname = \"Demo\"\nproject = \"DEMO\"\nrepository = \"example/demo\"\nbranch = \"main\"\ndeployment = \"Test target.\"\n",
+        )
+        .unwrap();
+        let mut cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": tmp.path().join("state"),
+            "runtime": "local",
+            "owner": "tee8z",
+            "projects_file": projects_file,
+        }))
+        .unwrap();
+        cfg.github_write_enabled = false;
+
+        let usage_entered = Arc::new(Notify::new());
+        let usage_release = Arc::new(Notify::new());
+        let mut deps = super::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        deps.paseo = Arc::new(order_up_adapters::paseo::PaseoCliClient::new(
+            Arc::new(GatedUsageVerifyRunner {
+                usage_entered: Arc::clone(&usage_entered),
+                usage_release: Arc::clone(&usage_release),
+                providers_stdout:
+                    br#"[{"provider":"gemini","status":"available","enabled":"Enabled"}]"#.to_vec(),
+                usage_stdout: b"[]".to_vec(),
+            }),
+            order_up_adapters::paseo::PaseoConfig::new(tmp.path().join("paseo")),
+        ));
+        let controller = Arc::new(super::Controller::new(deps));
+        let gemini =
+            order_up_core::provider_onboarding::ProviderInstanceId::parse("gemini").unwrap();
+
+        let disc = controller
+            .disconnect_provider(
+                "gemini",
+                crate::DisconnectProviderRequest {
+                    uses: vec![],
+                    force: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            disc.auth,
+            order_up_core::provider_onboarding::AuthState::Missing
+        );
+        let disconnected_row = db
+            .read_handle()
+            .get_provider_connection(gemini.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let disconnected_rev = disconnected_row.revision;
+
+        let ctrl_task = Arc::clone(&controller);
+        let verify_handle =
+            tokio::spawn(async move { ctrl_task.verify_provider("gemini", None).await });
+
+        tokio::time::timeout(Duration::from_secs(2), usage_entered.notified())
+            .await
+            .expect("usage ls should enter gated runner after provider ls succeeded");
+
+        // Concurrent cache invalidation during forced usage lookup MUST prevent the
+        // earlier-generation `live_available` provider listing from authorizing reconnect.
+        controller.invalidate_provider_caches();
+        usage_release.notify_one();
+
+        let err = verify_handle
+            .await
+            .unwrap()
+            .expect_err("generation change during forced usage fetch must fail closed");
+        assert!(
+            matches!(err, order_up_core::OrderUpError::Conflict(_)),
+            "expected Conflict on concurrent generation invalidation during usage lookup, got {err:?}"
+        );
+        let still_missing = db
+            .read_handle()
+            .get_provider_connection(gemini)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            still_missing.auth,
+            order_up_core::provider_onboarding::AuthState::Missing
+        );
+        assert_eq!(still_missing.revision, disconnected_rev);
+        assert!(
+            controller.live_usage_cache.borrow().is_none(),
+            "stale usage list must not repopulate live_usage_cache after invalidation"
+        );
 
         writer_cancel.cancel();
         let _ = writer_handle.await;

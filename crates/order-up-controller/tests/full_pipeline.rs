@@ -9931,9 +9931,11 @@ review_model = "openrouter/kimi-k3-fireworks-us"
             ),
             reviewer_provider: None,
         },
+        Some(6),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .expect("coding assignment commits at revision 6");
     h.db.record_round(order_up_db::RecordRoundRequest {
         run_id: run_id.clone(),
         attempt: 1,
@@ -37677,8 +37679,13 @@ mod unlaunched_over_limit_coder_cleanup_tests {
     async fn probe_occupied_providers(db: &OrderUpWriteDb) -> Vec<String> {
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
         let captured_c = Arc::clone(&captured);
+        let expected_rev = db
+            .strict_agents_preferences()
+            .await
+            .unwrap()
+            .map(|p| p.revision);
         let res = db
-            .begin_coding_assignment_selecting::<(), _>(move |busy| {
+            .begin_coding_assignment_selecting::<(), _>(expected_rev, move |busy| {
                 *captured_c.lock().unwrap() = busy.to_vec();
                 Err(order_up_core::OrderUpError::InvalidData(
                     "occupancy probe".to_owned(),
@@ -37850,9 +37857,11 @@ mod unlaunched_over_limit_coder_cleanup_tests {
                 ),
                 reviewer_provider: None,
             },
+            None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("synthetic coding assignment commits");
 
         h.db.append_attempt_events(
             run_id.clone(),

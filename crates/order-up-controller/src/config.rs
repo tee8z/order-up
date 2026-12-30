@@ -2354,6 +2354,59 @@ impl AgentPolicy {
         }
     }
 
+    /// Enforce current `settings.agents.disabled` on a historical preference
+    /// snapshot (such as `coding_sessions.preferences`) so providers disabled or
+    /// disconnected after coding cannot be dispatched for reviews, specialists,
+    /// or tie-breakers while preserving historical non-disabled metadata.
+    pub(crate) fn apply_current_disablement(
+        &self,
+        mut prefs: AgentPreferences,
+        current_stored: Option<&order_up_core::settings::StoredAgentPreferences>,
+    ) -> AgentPreferences {
+        let Some(current_raw) = current_stored else {
+            return prefs;
+        };
+        let current = self.effective_preferences_typed(Some(current_raw));
+        if current.disabled.is_empty() {
+            return prefs;
+        }
+        let mut disabled_set: BTreeSet<String> = prefs.disabled.iter().cloned().collect();
+        for provider in current.disabled {
+            if disabled_set.insert(provider.clone()) {
+                prefs.disabled.push(provider);
+            }
+        }
+        if prefs
+            .coder
+            .as_deref()
+            .is_some_and(|p| disabled_set.contains(p))
+        {
+            prefs.coder = None;
+        }
+        if prefs
+            .reviewer
+            .as_deref()
+            .is_some_and(|p| disabled_set.contains(p))
+        {
+            prefs.reviewer = None;
+        }
+        if prefs
+            .advisor
+            .as_deref()
+            .is_some_and(|p| disabled_set.contains(p))
+        {
+            prefs.advisor = None;
+        }
+        if prefs
+            .recon
+            .as_deref()
+            .is_some_and(|p| disabled_set.contains(p))
+        {
+            prefs.recon = None;
+        }
+        prefs
+    }
+
     pub fn adapter_name<'a>(&'a self, provider: &'a str) -> &'a str {
         self.providers
             .get(provider)
@@ -6171,5 +6224,117 @@ review_model = "maple/kimi-k3-1-pro"
         );
         assert_eq!(sp_review_models_pref.provider, "kitchen-gateway");
         assert_eq!(sp_review_models_pref.model, "gateway/kimi-k3-1-pro");
+    }
+
+    #[test]
+    fn apply_current_disablement_blocks_disconnected_reviewer_and_tie_breaker_despite_historical_prefs(
+    ) {
+        let policy: AgentPolicy = toml::from_str(
+            r#"
+default_order = ["kitchen-claude", "kitchen-codex", "kitchen-maple"]
+
+[providers.kitchen-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5-5"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "maple"
+models = ["maple/glm-5.0"]
+"#,
+        )
+        .unwrap();
+
+        let historical_json = serde_json::json!({
+            "coder": "kitchen-claude",
+            "reviewer": "kitchen-maple",
+            "order": ["kitchen-maple", "kitchen-codex", "kitchen-claude"],
+            "disabled": [],
+            "coder_bound_agent_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        });
+        let historical_prefs = policy.effective_preferences(Some(&historical_json));
+        assert_eq!(historical_prefs.reviewer.as_deref(), Some("kitchen-maple"));
+
+        // Operator disconnects kitchen-maple while a run is waiting in review_queued.
+        let current_stored: order_up_core::settings::StoredAgentPreferences =
+            serde_json::from_value(serde_json::json!({
+                "disabled": ["kitchen-maple"],
+                "revision": 2
+            }))
+            .unwrap();
+        let enforced = policy.apply_current_disablement(historical_prefs, Some(&current_stored));
+        assert!(enforced.disabled.contains(&"kitchen-maple".to_owned()));
+        assert_eq!(enforced.reviewer, None);
+        assert_eq!(
+            enforced
+                .extra
+                .get("coder_bound_agent_id")
+                .and_then(Value::as_str),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "historical author metadata must be preserved when enforcing current disablement"
+        );
+
+        let all_available: BTreeSet<String> = [
+            "kitchen-claude".to_owned(),
+            "kitchen-codex".to_owned(),
+            "kitchen-maple".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let none = BTreeSet::new();
+        let author = AgentActor {
+            provider: "kitchen-claude".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+        };
+
+        // 1. Primary review plan must skip disconnected kitchen-maple and pick kitchen-codex.
+        let ((reviewer, _), _) = policy
+            .review_plan(
+                "demo",
+                &enforced,
+                &all_available,
+                &none,
+                &author,
+                Some("anthropic"),
+            )
+            .unwrap();
+        assert_eq!(reviewer.provider, "kitchen-codex");
+
+        // 2. Specialist reviewer must also skip disconnected kitchen-maple even when preferred.
+        let specialist = policy.select_specialist_reviewer(
+            &["kitchen-maple".to_owned()],
+            &enforced,
+            &all_available,
+            &none,
+            &author,
+            Some("anthropic"),
+            &reviewer,
+            None,
+        );
+        assert_eq!(specialist.provider, "kitchen-codex");
+
+        // 3. Tie-breaker must fail closed (None) when the only third-party provider
+        //    (kitchen-maple) is currently disabled, even though Paseo still reports it available.
+        let author_p = RecordedParticipant::from_actor(&author, &policy);
+        let rev_p = RecordedParticipant::from_actor(&reviewer, &policy);
+        let tb = policy.select_tie_breaker(
+            &enforced,
+            &all_available,
+            &none,
+            &author_p,
+            Some("anthropic"),
+            &[],
+            &[rev_p],
+        );
+        assert!(
+            tb.is_none(),
+            "disconnected kitchen-maple must never be dispatched as tie-breaker, got {tb:?}"
+        );
     }
 }

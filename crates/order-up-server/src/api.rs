@@ -3349,7 +3349,10 @@ pub async fn providers(
 ) -> Response {
     let refresh = query.refresh.unwrap_or(false);
     if let Some(ref controller) = state.controller {
-        let mut payload = controller.providers_snapshot(refresh).await;
+        let mut payload = match controller.try_providers_snapshot(refresh).await {
+            Ok(p) => p,
+            Err(err) => return provider_api_error(&state, err),
+        };
         if let Some(obj) = payload.as_object_mut() {
             obj.insert(
                 "read_only".to_owned(),
@@ -3362,15 +3365,19 @@ pub async fn providers(
     // persisted connection rows from SQLite without invoking inference.
     let stored = match state.db.setting_json("agents").await {
         Ok(v) => v,
-        Err(err) => return api_error(&state, err),
+        Err(err) => return provider_api_error(&state, err),
     };
     let observed_at = format_utc_seconds(state.now());
-    let connections = readonly_stored_connections(&state, &observed_at).await;
+    let connections = match readonly_stored_connections(&state, &observed_at).await {
+        Ok(rows) => rows,
+        Err(err) => return provider_api_error(&state, err),
+    };
     json_ok(serde_json::json!({
         "observed_at": observed_at,
         "read_only": true,
         "host_mode": order_up_core::provider_onboarding::ProviderHostMode::LocalBuilder,
         "usage_stale": false,
+        "credential_writer_available": false,
         "health": {
             "worker_ready": false,
             "controller_live": false,
@@ -3385,14 +3392,10 @@ pub async fn providers(
 async fn readonly_stored_connections(
     state: &AppState,
     observed_at: &str,
-) -> Vec<order_up_core::provider_onboarding::ProviderConnectionSnapshot> {
-    let stored = state
-        .db
-        .list_provider_connections()
-        .await
-        .unwrap_or_default();
+) -> order_up_core::Result<Vec<order_up_core::provider_onboarding::ProviderConnectionSnapshot>> {
+    let stored = state.db.list_provider_connections().await?;
     let host_mode = order_up_core::provider_onboarding::ProviderHostMode::LocalBuilder;
-    stored
+    Ok(stored
         .into_iter()
         .map(|row| {
             let next_action = order_up_core::provider_onboarding::derive_next_action(
@@ -3434,9 +3437,53 @@ async fn readonly_stored_connections(
                 enrollment: row.enrollment,
                 last_observed_at: observed_at.to_owned(),
                 next_action,
+                replacement_behavior: None,
             }
         })
-        .collect()
+        .collect())
+}
+
+fn provider_error_category(err: &OrderUpError) -> &'static str {
+    match err {
+        OrderUpError::Database(_) => "database",
+        OrderUpError::InvalidData(_) => "invalid_data",
+        OrderUpError::Config(_) => "config",
+        OrderUpError::NotFound(_) => "not_found",
+        OrderUpError::InvalidInput(_) => "invalid_input",
+        OrderUpError::Conflict(_) => "conflict",
+        OrderUpError::Forbidden(_) => "forbidden",
+        OrderUpError::RouteMoved(_) => "route_moved",
+    }
+}
+
+/// Maps provider endpoint errors without exposing raw internal database or
+/// Serde decode diagnostics (which can include offending persisted values) in
+/// either HTTP responses or warning logs on 5xx.
+fn provider_api_error(state: &AppState, err: OrderUpError) -> Response {
+    match err {
+        OrderUpError::NotFound(_)
+        | OrderUpError::InvalidInput(_)
+        | OrderUpError::Conflict(_)
+        | OrderUpError::Forbidden(_) => api_error(state, err),
+        other => {
+            tracing::warn!(
+                error_category = provider_error_category(&other),
+                "provider API internal error"
+            );
+            state.metrics.inc_errors();
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Json(serde_json::json!({
+                    "error": "Failed to read or update provider connection state."
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 fn controller_unavailable_response() -> Response {
@@ -3462,33 +3509,279 @@ pub async fn provider_connections(
 ) -> Response {
     let refresh = query.refresh.unwrap_or(false);
     if let Some(ref controller) = state.controller {
-        return json_ok(controller.provider_connections_snapshot(refresh).await);
+        return match controller.provider_connections_snapshot(refresh).await {
+            Ok(snapshot) => json_ok(snapshot),
+            Err(err) => provider_api_error(&state, err),
+        };
     }
     let observed_at = format_utc_seconds(state.now());
-    let connections = readonly_stored_connections(&state, &observed_at).await;
+    let connections = match readonly_stored_connections(&state, &observed_at).await {
+        Ok(rows) => rows,
+        Err(err) => return provider_api_error(&state, err),
+    };
     json_ok(order_up_controller::ProviderConnectionsSnapshot {
         observed_at,
         host_mode: order_up_core::provider_onboarding::ProviderHostMode::LocalBuilder,
         usage_stale: false,
+        credential_writer_available: false,
         connections,
         usage_reports: Vec::new(),
     })
 }
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Validates that a raw `Content-Type` header value is a single complete RFC 9110
+/// JSON media type (`application/json` or `application/<subtype>+json`) with only
+/// syntactically valid parameters and no trailing or comma-combined media types.
+fn is_valid_json_media_type(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+
+    let type_start = i;
+    while i < len && is_http_tchar(bytes[i]) {
+        i += 1;
+    }
+    if i == type_start || i >= len || bytes[i] != b'/' {
+        return false;
+    }
+    let media_type = &bytes[type_start..i];
+    i += 1;
+
+    let subtype_start = i;
+    while i < len && is_http_tchar(bytes[i]) {
+        i += 1;
+    }
+    if i == subtype_start {
+        return false;
+    }
+    let subtype = &bytes[subtype_start..i];
+
+    if !media_type.eq_ignore_ascii_case(b"application") {
+        return false;
+    }
+    let is_json_subtype = subtype.eq_ignore_ascii_case(b"json")
+        || (subtype.len() > 5 && subtype[subtype.len() - 5..].eq_ignore_ascii_case(b"+json"));
+    if !is_json_subtype {
+        return false;
+    }
+
+    loop {
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i == len {
+            return true;
+        }
+        if bytes[i] != b';' {
+            return false;
+        }
+        i += 1;
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+
+        let name_start = i;
+        while i < len && is_http_tchar(bytes[i]) {
+            i += 1;
+        }
+        if i == name_start || i >= len || bytes[i] != b'=' {
+            return false;
+        }
+        i += 1;
+
+        if i >= len {
+            return false;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                match bytes[i] {
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    b'\\' => {
+                        i += 1;
+                        if i >= len || !matches!(bytes[i], b'\t' | b' ' | 0x21..=0x7E) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E => {
+                        i += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            let val_start = i;
+            while i < len && is_http_tchar(bytes[i]) {
+                i += 1;
+            }
+            if i == val_start {
+                return false;
+            }
+        }
+    }
+}
+
+fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let mut values = headers.get_all(axum::http::header::CONTENT_TYPE).iter();
+    let Some(raw) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(ct) = raw.to_str() else {
+        return false;
+    };
+    is_valid_json_media_type(ct)
+}
+
+fn unsupported_media_type_response() -> Response {
+    (
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        Json(serde_json::json!({
+            "error": "Content-Type must be application/json."
+        })),
+    )
+        .into_response()
+}
+
+fn decode_optional_json_object_bytes<T>(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    bytes: &[u8],
+) -> Result<T, Response>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    // Only strictly zero-length bodies receive the optional-body default;
+    // whitespace-only bodies still require a valid JSON Content-Type and object.
+    if bytes.is_empty() {
+        if headers.contains_key(axum::http::header::CONTENT_TYPE) && !is_json_content_type(headers)
+        {
+            return Err(unsupported_media_type_response());
+        }
+        return Ok(T::default());
+    }
+    decode_required_json_object_bytes(state, headers, bytes)
+}
+
+fn decode_required_json_object_bytes<T>(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    bytes: &[u8],
+) -> Result<T, Response>
+where
+    T: serde::de::DeserializeOwned,
+{
+    if !is_json_content_type(headers) {
+        return Err(unsupported_media_type_response());
+    }
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| {
+        api_error(
+            state,
+            order_up_core::OrderUpError::InvalidInput(
+                "Request body must be valid JSON.".to_owned(),
+            ),
+        )
+    })?;
+    if !val.is_object() {
+        return Err(api_error(
+            state,
+            order_up_core::OrderUpError::InvalidInput(
+                "Request body must be a JSON object.".to_owned(),
+            ),
+        ));
+    }
+    // Deserialize directly from the original bytes (not `val`) so serde's
+    // struct visitor enforces `deny_unknown_fields` and rejects duplicate keys.
+    serde_json::from_slice(bytes).map_err(|_| {
+        api_error(
+            state,
+            order_up_core::OrderUpError::InvalidInput("Invalid request body fields.".to_owned()),
+        )
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelOnboardingRequest {}
 
 /// `POST /api/v1/providers/{id}/verify` — explicit, targeted coding verification probe.
 pub async fn verify_provider(
     _actor: Actor,
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
-    body: Option<Json<order_up_controller::VerifyProviderRequest>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let Some(ref controller) = state.controller else {
         return controller_unavailable_response();
     };
-    let model = body.and_then(|Json(req)| req.model);
-    match controller.verify_provider(&provider_id, model).await {
+    let req: order_up_controller::VerifyProviderRequest =
+        match decode_optional_json_object_bytes(&state, &headers, &body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+    match controller.verify_provider(&provider_id, req.model).await {
         Ok(snapshot) => json_ok(snapshot),
-        Err(err) => api_error(&state, err),
+        Err(err) => provider_api_error(&state, err),
+    }
+}
+
+/// `POST /api/v1/providers/{id}/disconnect` — coordinates disconnect with active
+/// executing runs and discloses exact local vs upstream revocation boundaries.
+pub async fn disconnect_provider(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    let req: order_up_controller::DisconnectProviderRequest =
+        match decode_optional_json_object_bytes(&state, &headers, &body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+    match controller.disconnect_provider(&provider_id, req).await {
+        Ok(outcome) => json_ok(outcome),
+        Err(err) => provider_api_error(&state, err),
     }
 }
 
@@ -3497,17 +3790,23 @@ pub async fn verify_provider(
 pub async fn start_provider_onboarding(
     _actor: Actor,
     State(state): State<AppState>,
-    Json(body): Json<order_up_controller::StartOnboardingRequest>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let Some(ref controller) = state.controller else {
         return controller_unavailable_response();
     };
+    let req: order_up_controller::StartOnboardingRequest =
+        match decode_required_json_object_bytes(&state, &headers, &body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
     match controller
-        .start_provider_onboarding(controller.owner(), body)
+        .start_provider_onboarding(controller.owner(), req)
         .await
     {
         Ok(session) => json_ok(session),
-        Err(err) => api_error(&state, err),
+        Err(err) => provider_api_error(&state, err),
     }
 }
 
@@ -3526,7 +3825,7 @@ pub async fn get_provider_onboarding(
         .await
     {
         Ok(session) => json_ok(session),
-        Err(err) => api_error(&state, err),
+        Err(err) => provider_api_error(&state, err),
     }
 }
 
@@ -3536,17 +3835,23 @@ pub async fn submit_provider_onboarding(
     _actor: Actor,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-    Json(body): Json<order_up_controller::SubmitOnboardingRequest>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let Some(ref controller) = state.controller else {
         return controller_unavailable_response();
     };
+    let req: order_up_controller::SubmitOnboardingRequest =
+        match decode_required_json_object_bytes(&state, &headers, &body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
     match controller
-        .submit_provider_onboarding(controller.owner(), &session_id, body)
+        .submit_provider_onboarding(controller.owner(), &session_id, req)
         .await
     {
         Ok(session) => json_ok(session),
-        Err(err) => api_error(&state, err),
+        Err(err) => provider_api_error(&state, err),
     }
 }
 
@@ -3556,16 +3861,23 @@ pub async fn cancel_provider_onboarding(
     _actor: Actor,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let Some(ref controller) = state.controller else {
         return controller_unavailable_response();
     };
+    let _req: CancelOnboardingRequest =
+        match decode_optional_json_object_bytes(&state, &headers, &body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
     match controller
         .cancel_provider_onboarding(controller.owner(), &session_id)
         .await
     {
         Ok(session) => json_ok(session),
-        Err(err) => api_error(&state, err),
+        Err(err) => provider_api_error(&state, err),
     }
 }
 

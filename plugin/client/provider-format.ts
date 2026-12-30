@@ -387,7 +387,7 @@ export function connectionVerificationBadge(verification: {
           ? "Credential saved; verification failed"
           : "Verification failed",
         tone: suggestsReconnect ? "danger" : "warning",
-        detail: verification.message,
+        detail: safeVerificationFailureMessage(verification.category, saved),
         canRetry: saved && !suggestsReconnect,
         suggestsReconnect,
       };
@@ -663,4 +663,815 @@ export function providerOnboardingPlan(options: {
     secretLabel: `${providerDisplayName(slug)} API key`,
     allowVerifyAfterSave: wantsCoding,
   };
+}
+
+export type HostInteractiveProviderInput = {
+  provider: string;
+  label?: string | null;
+  status: string;
+  available: boolean;
+  isolated: boolean;
+  error_detail?: string | null;
+};
+
+export type PersistedOperatorConnectionInput = {
+  provider_id: string;
+  display_name: string;
+  owner: "operator" | "isolated_cook" | "hosted_runner";
+  auth: { state: string };
+};
+
+/**
+ * Merges live non-isolated catalog entries from `prefs.builder_providers` with
+ * persisted operator connections omitted from the live catalog (such as a
+ * disconnected OpenRouter usage-source connection) so operator reconnect and
+ * disconnect actions remain accessible in the UI.
+ */
+export function mergeHostInteractiveProviders(
+  builderProviders: readonly HostInteractiveProviderInput[] | null | undefined,
+  connections: readonly PersistedOperatorConnectionInput[] | null | undefined,
+): HostInteractiveProviderInput[] {
+  const catalog = (builderProviders ?? []).filter((entry) => !entry.isolated);
+  const seen = new Set(catalog.map((entry) => entry.provider));
+  const extra: HostInteractiveProviderInput[] = [];
+  for (const conn of connections ?? []) {
+    if (conn.owner !== "operator" || seen.has(conn.provider_id)) continue;
+    seen.add(conn.provider_id);
+    const connected = conn.auth.state === "connected";
+    extra.push({
+      provider: conn.provider_id,
+      label: conn.display_name,
+      available: connected,
+      isolated: false,
+      status: connected ? "available" : "unavailable",
+    });
+  }
+  return [...catalog, ...extra];
+}
+
+export type InlineSecretWorkflowGuidance =
+  | { kind: "allow_inline_secret" }
+  | {
+      kind: "local_workflow_required";
+      message: string;
+      command: string;
+      canReconnectFromPaseo: boolean;
+      targetProviderId: string;
+    };
+
+/**
+ * Checks whether the server advertises an authorized in-band credential writer
+ * (independently of `replacement_behavior`) before collecting any raw secret in
+ * the UI. Absent or unknown capability fails closed to the local host workflow.
+ */
+export function inlineSecretWorkflowGuidance(
+  plan: { targetProviderId: string },
+  credentialWriterAvailable: boolean | null | undefined,
+): InlineSecretWorkflowGuidance {
+  if (credentialWriterAvailable === true) {
+    return { kind: "allow_inline_secret" };
+  }
+  const target = plan.targetProviderId;
+  if (target.startsWith("kitchen-")) {
+    const slug = target.slice("kitchen-".length);
+    return {
+      kind: "local_workflow_required",
+      message:
+        "No authorized credential writer is configured on this host. Install or rotate this isolated cook credential on the builder host, then verify it.",
+      command: `order-up-cook-login ${slug} && order-up provider verify ${target}`,
+      canReconnectFromPaseo: false,
+      targetProviderId: target,
+    };
+  }
+  return {
+    kind: "local_workflow_required",
+    message:
+      "No authorized credential writer is configured on this host. Update your local operator key file or environment variable, then reconnect from live Paseo status.",
+    command: `order-up provider verify ${target}`,
+    canReconnectFromPaseo: true,
+    targetProviderId: target,
+  };
+}
+
+export interface InlineSecretCapabilitySnapshot {
+  reachable: boolean;
+  read_only?: boolean | null;
+  host_mode?: "local_builder" | "ghost_kitchen_remote" | null;
+  credential_writer_available?: boolean | null;
+  errorMessage?: string | null;
+  health?: { controller_live?: boolean | null } | null;
+}
+
+/**
+ * Maps trusted `VerificationFailureCategory` enum values to fixed, secret-free
+ * guidance so raw server failure strings can never echo an opaque credential
+ * into notices, provider cards, or the connect drawer.
+ */
+export function safeVerificationFailureMessage(
+  category: string | null | undefined,
+  credentialSaved = true,
+): string {
+  if (!credentialSaved) {
+    switch (category) {
+      case "auth_expired":
+        return "Coding verification failed: the provider rejected or expired the session. Reconnect or replace the credential.";
+      case "quota_exhausted":
+        return "Coding verification failed: the provider reported exhausted quota. Retry verification when quota resets.";
+      case "model_unavailable":
+        return "Coding verification failed: the selected verification model was unavailable. Retry verification with another configured model.";
+      case "proxy_outage":
+        return "Coding verification failed: the isolated cook proxy could not be reached. Retry verification once connectivity recovers.";
+      case "incompatible_client":
+        return "Coding verification failed: the provider CLI version on this host was incompatible.";
+      case "sandbox_config_error":
+        return "Coding verification failed: the isolated cook sandbox configuration failed.";
+      case "probe_timeout":
+        return "Coding verification failed: coding verification timed out before completing. Retry verification.";
+      default:
+        return "Coding verification failed. Check provider authentication and host configuration, then retry.";
+    }
+  }
+  switch (category) {
+    case "auth_expired":
+      return "Credential saved, but the provider rejected or expired the session during verification. Replace the credential or retry verification.";
+    case "quota_exhausted":
+      return "Credential saved, but the provider reported exhausted quota during verification. Retry verification when quota resets.";
+    case "model_unavailable":
+      return "Credential saved, but the selected verification model was unavailable. Retry verification with another configured model.";
+    case "proxy_outage":
+      return "Credential saved, but the isolated cook proxy could not be reached during verification. Retry verification once connectivity recovers.";
+    case "incompatible_client":
+      return "Credential saved, but the provider CLI version on this host was incompatible during verification.";
+    case "sandbox_config_error":
+      return "Credential saved, but the isolated cook sandbox configuration failed during verification.";
+    case "probe_timeout":
+      return "Credential saved, but coding verification timed out before completing. Retry verification without re-entering credentials.";
+    default:
+      return "Credential saved, but coding verification failed. Retry verification or replace the credential.";
+  }
+}
+
+export interface ConnectDrawerControlState {
+  toggleConnectDisabled: boolean;
+  closeVerifyingDisabled: boolean;
+  checkVerifyingDisabled: boolean;
+  selectorDisabled: boolean;
+  retryActionsDisabled: boolean;
+  secretInputEditable: boolean;
+  verifyToggleDisabled: boolean;
+  saveDisabled: boolean;
+  cancelInputDisabled: boolean;
+  desktopCloseDisabled: boolean;
+  cardConnectDisabled: boolean;
+}
+
+/**
+ * Computes control enablement for the provider connect toolbar and drawer.
+ *
+ * While bounded `verifying` status reconciliation is polling (`connectBusy`
+ * with `activeOnboardingState === "verifying"`), both the verifying drawer
+ * `Close` button and toolbar `Close connect` button stay enabled so users can
+ * cancel local polling immediately without waiting for all attempts to end.
+ */
+export function connectDrawerControlState(options: {
+  connectOpen: boolean;
+  connectBusy: boolean;
+  activeOnboardingState: string | null | undefined;
+}): ConnectDrawerControlState {
+  const canCancelVerifyingLocally =
+    options.connectOpen && options.activeOnboardingState === "verifying";
+  return {
+    toggleConnectDisabled: options.connectBusy && !canCancelVerifyingLocally,
+    closeVerifyingDisabled: false,
+    checkVerifyingDisabled: options.connectBusy,
+    selectorDisabled: options.connectBusy,
+    retryActionsDisabled: options.connectBusy,
+    secretInputEditable: !options.connectBusy,
+    verifyToggleDisabled: options.connectBusy,
+    saveDisabled: options.connectBusy,
+    cancelInputDisabled: options.connectBusy,
+    desktopCloseDisabled: options.connectBusy,
+    cardConnectDisabled: options.connectBusy,
+  };
+}
+
+/**
+ * Returns `true` ONLY while the current provider snapshot, query health, and
+ * drawer selection actively permit inline secret entry. Any transition to
+ * `false` (writer removal, read-only mode, unreachable server, background
+ * refresh error, host mode switch, verifying/retryable session, or drawer
+ * close) must immediately clear any typed secret from client state.
+ */
+export function canAcceptInlineSecretInput(options: {
+  connectOpen: boolean;
+  data: InlineSecretCapabilitySnapshot | null | undefined;
+  hasPrefs: boolean;
+  queryError: boolean;
+  planMode: "ghost_kitchen" | "inline_secret" | "desktop_cli";
+  activeOnboardingState?: string | null;
+}): boolean {
+  if (!options.connectOpen) return false;
+  if (options.queryError) return false;
+  if (!options.data || options.data.reachable !== true || !options.hasPrefs) return false;
+  if (options.data.read_only !== false || options.data.health?.controller_live !== true) {
+    return false;
+  }
+  if (options.data.host_mode === "ghost_kitchen_remote") return false;
+  if (options.data.credential_writer_available !== true) return false;
+  if (options.planMode !== "inline_secret") return false;
+  if (
+    options.activeOnboardingState === "credential_saved_failed_verify" ||
+    options.activeOnboardingState === "verifying"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface InlineSecretOnboardingSession {
+  session_id: string;
+  state: string;
+  provider_id?: string;
+  mechanism?: string;
+  uses?: readonly string[];
+  expires_at?: number;
+}
+
+export interface InlineSecretOnboardingRpcResult<
+  TSession extends InlineSecretOnboardingSession = InlineSecretOnboardingSession,
+> {
+  ok: boolean;
+  errorMessage?: string | null;
+  session: TSession | null;
+}
+
+export interface ExecuteInlineSecretOnboardingResult<
+  TSession extends InlineSecretOnboardingSession = InlineSecretOnboardingSession,
+> {
+  ok: boolean;
+  cancelled?: boolean;
+  notice: string | null;
+  session: TSession | null;
+  invalidateProviders: boolean;
+}
+
+function sameStringSet(
+  left: readonly string[] | undefined,
+  right: readonly string[],
+): boolean {
+  if (!left || left.length !== right.length) return false;
+  const sortedLeft = [...left].sort();
+  const sortedRight = [...right].sort();
+  return sortedLeft.every((val, idx) => val === sortedRight[idx]);
+}
+
+function isReusableAwaitingSession(
+  session: InlineSecretOnboardingSession | null,
+  plan: { targetProviderId: string; mechanism: string },
+  uses: readonly string[],
+  nowUnixSecs: number,
+): boolean {
+  if (!session || session.state !== "awaiting_user") return false;
+  if (session.provider_id !== plan.targetProviderId) return false;
+  if (session.mechanism !== plan.mechanism) return false;
+  if (!sameStringSet(session.uses, uses)) return false;
+  if (typeof session.expires_at === "number" && session.expires_at <= nowUnixSecs + 10) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Orchestrates inline secret onboarding and secret-free verification retries.
+ *
+ * - When `retryOnly` is `true`, submits only `retry_verification: true` without
+ *   revalidating writer capability or transmitting any secret, preserving
+ *   secret-free retries even if writer availability later changes or refresh fails.
+ * - When `retryOnly` is `false`, revalidates live provider capability BEFORE
+ *   calling `startOnboarding` or `submitOnboarding` (because `order-up-server`
+ *   permits starting onboarding sessions even without a credential writer). Any
+ *   refresh error, unreachable snapshot, read-only/remote host state, or
+ *   non-`true` `credential_writer_available` fails closed without starting a
+ *   session or transmitting the secret (and cleans up any dangling awaiting
+ *   session).
+ * - If an earlier submit failed on a matching unexpired `awaiting_user` session,
+ *   reuses that session instead of triggering a duplicate-session 409; expired
+ *   or mismatched awaiting sessions are cancelled before starting a new one.
+ * - Checks `isCancelled()` after async boundaries so closing the drawer or
+ *   switching provider/purpose mid-flight never submits a stale captured secret.
+ */
+export async function executeInlineSecretOnboarding<
+  TSession extends InlineSecretOnboardingSession,
+  TUse extends string,
+  TMechanism extends string,
+>(options: {
+  plan: {
+    targetProviderId: string;
+    mechanism: TMechanism;
+    title: string;
+    allowVerifyAfterSave: boolean;
+  };
+  retryOnly: boolean;
+  secret: string;
+  uses: TUse[];
+  verifyCoding: boolean;
+  activeSession: TSession | null;
+  revalidateProviders: () => Promise<InlineSecretCapabilitySnapshot>;
+  startOnboarding: (input: {
+    provider_id: string;
+    uses: TUse[];
+    mechanism: TMechanism;
+  }) => Promise<InlineSecretOnboardingRpcResult<TSession>>;
+  submitOnboarding: (input: {
+    session_id: string;
+    api_key?: string;
+    retry_verification?: boolean;
+    verify_coding: boolean;
+  }) => Promise<InlineSecretOnboardingRpcResult<TSession>>;
+  getOnboarding?: (sessionId: string) => Promise<InlineSecretOnboardingRpcResult<TSession>>;
+  cancelOnboarding?: (sessionId: string) => Promise<unknown>;
+  isCancelled?: () => boolean;
+  signal?: AbortSignal;
+  nowUnixSecs?: () => number;
+  maxVerifyingPolls?: number;
+  verifyingPollDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  onSessionStarted?: (session: TSession) => void;
+  onSessionChange?: (session: TSession | null) => void;
+  onSubmitStart?: (session: TSession) => void;
+}): Promise<ExecuteInlineSecretOnboardingResult<TSession>> {
+  const cancelledNow = (): boolean =>
+    Boolean(options.isCancelled?.() || options.signal?.aborted);
+
+  const cancelBestEffort = async (sessionId: string) => {
+    if (!options.cancelOnboarding) return;
+    try {
+      await options.cancelOnboarding(sessionId);
+    } catch {
+      // Session may already be terminal or unreachable.
+    }
+  };
+
+  const finish = (
+    result: ExecuteInlineSecretOnboardingResult<TSession>,
+  ): ExecuteInlineSecretOnboardingResult<TSession> => {
+    if (!cancelledNow()) {
+      options.onSessionChange?.(result.session);
+    }
+    return result;
+  };
+
+  const abortCancelled = async (
+    danglingSession: InlineSecretOnboardingSession | null,
+    invalidateProviders: boolean,
+  ): Promise<ExecuteInlineSecretOnboardingResult<TSession>> => {
+    if (danglingSession?.state === "awaiting_user") {
+      await cancelBestEffort(danglingSession.session_id);
+    }
+    return {
+      ok: false,
+      cancelled: true,
+      notice: null,
+      session: null,
+      invalidateProviders,
+    };
+  };
+
+  const capabilityAllowsSecretSubmit = (
+    latest: InlineSecretCapabilitySnapshot | null | undefined,
+  ): boolean =>
+    Boolean(
+      latest &&
+        latest.reachable === true &&
+        latest.read_only === false &&
+        latest.health?.controller_live === true &&
+        latest.host_mode !== "ghost_kitchen_remote" &&
+        latest.credential_writer_available === true,
+    );
+
+  const sessionFailureCategory = (s: TSession): string | null | undefined =>
+    (s as { failure?: { category?: string | null } }).failure?.category;
+
+  const fixedSubmitFailureNotice = options.retryOnly
+    ? "Verification retry failed. Check provider status or try again."
+    : "Could not save provider credential. Check the credential and try again.";
+
+  const awaitWithAbort = <T,>(
+    promise: Promise<T>,
+  ): Promise<{ aborted: true } | { aborted: false; value: T }> => {
+    if (cancelledNow()) {
+      void promise.catch(() => {});
+      return Promise.resolve({ aborted: true });
+    }
+    const signal = options.signal;
+    if (!signal) {
+      return promise.then((value) => ({ aborted: false as const, value }));
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ aborted: true });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve({ aborted: false, value });
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+
+  const pollVerifyingOutcome = async (
+    initialVerifying: TSession,
+  ): Promise<
+    | { kind: "cancelled" }
+    | { kind: "settled"; session: TSession }
+  > => {
+    let current = initialVerifying;
+    if (!cancelledNow()) {
+      options.onSessionChange?.(current);
+    }
+    if (!options.getOnboarding) {
+      return { kind: "settled", session: current };
+    }
+    const maxPolls = options.maxVerifyingPolls ?? 15;
+    const delayMs = options.verifyingPollDelayMs ?? 2000;
+    const sleepFn =
+      options.sleep ??
+      ((ms: number) =>
+        new Promise<void>((resolve) => {
+          if (cancelledNow()) {
+            resolve();
+            return;
+          }
+          const signal = options.signal;
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, ms);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        }));
+
+    for (let attempt = 0; attempt < maxPolls; attempt++) {
+      if (cancelledNow()) {
+        return { kind: "cancelled" };
+      }
+      if (delayMs > 0) {
+        await sleepFn(delayMs);
+      } else {
+        await sleepFn(0);
+      }
+      if (cancelledNow()) {
+        return { kind: "cancelled" };
+      }
+      try {
+        const fetchedRes = await awaitWithAbort(options.getOnboarding(current.session_id));
+        if (fetchedRes.aborted || cancelledNow()) {
+          return { kind: "cancelled" };
+        }
+        const fetched = fetchedRes.value;
+        if (fetched.ok && fetched.session) {
+          current = fetched.session;
+          if (current.state !== "verifying") {
+            return { kind: "settled", session: current };
+          }
+        }
+      } catch {
+        if (cancelledNow()) {
+          return { kind: "cancelled" };
+        }
+      }
+    }
+    return { kind: "settled", session: current };
+  };
+
+  const resolveReconciledSession = async (
+    reconciled: TSession | null,
+    originSession: TSession,
+    failureNotice: string,
+  ): Promise<ExecuteInlineSecretOnboardingResult<TSession>> => {
+    let settled = reconciled;
+    if (settled?.state === "verifying") {
+      const polled = await pollVerifyingOutcome(settled);
+      if (polled.kind === "cancelled") {
+        return abortCancelled(null, true);
+      }
+      settled = polled.session;
+    }
+
+    if (settled?.state === "ready") {
+      return finish({
+        ok: true,
+        notice: `${options.plan.title} connected.`,
+        session: settled,
+        invalidateProviders: true,
+      });
+    }
+    if (settled?.state === "credential_saved_failed_verify") {
+      return finish({
+        ok: true,
+        notice: safeVerificationFailureMessage(sessionFailureCategory(settled)),
+        session: settled,
+        invalidateProviders: true,
+      });
+    }
+    if (settled?.state === "verifying") {
+      return finish({
+        ok: false,
+        notice:
+          "Verification is still running on order-up-server. Check verification status again without re-entering credentials.",
+        session: settled,
+        invalidateProviders: true,
+      });
+    }
+
+    if (options.retryOnly) {
+      return finish({
+        ok: false,
+        notice: failureNotice,
+        session: settled ? null : originSession,
+        invalidateProviders: true,
+      });
+    }
+
+    if (settled?.state === "awaiting_user") {
+      let writerStillPermitted = false;
+      try {
+        const refreshed = await options.revalidateProviders();
+        if (cancelledNow()) {
+          return abortCancelled(settled, true);
+        }
+        writerStillPermitted = capabilityAllowsSecretSubmit(refreshed);
+      } catch {
+        if (cancelledNow()) {
+          return abortCancelled(settled, true);
+        }
+        writerStillPermitted = false;
+      }
+      if (!writerStillPermitted) {
+        await cancelBestEffort(settled.session_id);
+        const guidance = inlineSecretWorkflowGuidance(options.plan, false);
+        const blockedNotice =
+          guidance.kind === "local_workflow_required"
+            ? `${guidance.message} No secret was sent.`
+            : "No authorized credential writer is configured on this host; no secret was sent.";
+        return finish({
+          ok: false,
+          notice: blockedNotice,
+          session: null,
+          invalidateProviders: true,
+        });
+      }
+      return finish({
+        ok: false,
+        notice: failureNotice,
+        session: settled,
+        invalidateProviders: true,
+      });
+    }
+
+    if (!settled && originSession.state === "awaiting_user") {
+      await cancelBestEffort(originSession.session_id);
+    }
+    return finish({
+      ok: false,
+      notice: failureNotice,
+      session: null,
+      invalidateProviders: true,
+    });
+  };
+
+  let session = options.activeSession;
+  if (!options.retryOnly) {
+    let latest: InlineSecretCapabilitySnapshot;
+    try {
+      latest = await options.revalidateProviders();
+    } catch {
+      if (cancelledNow()) {
+        return abortCancelled(session, false);
+      }
+      if (session?.state === "awaiting_user") {
+        await cancelBestEffort(session.session_id);
+        session = null;
+      }
+      return finish({
+        ok: false,
+        notice:
+          "Could not confirm credential writer availability; no secret was sent. Refresh provider status and try again.",
+        session,
+        invalidateProviders: true,
+      });
+    }
+    if (cancelledNow()) {
+      return abortCancelled(session, false);
+    }
+    if (!latest || latest.reachable !== true) {
+      if (session?.state === "awaiting_user") {
+        await cancelBestEffort(session.session_id);
+        session = null;
+      }
+      return finish({
+        ok: false,
+        notice: latest?.errorMessage
+          ? `${latest.errorMessage} No secret was sent.`
+          : "Could not confirm credential writer availability; no secret was sent.",
+        session,
+        invalidateProviders: false,
+      });
+    }
+    if (latest.read_only !== false || latest.health?.controller_live !== true) {
+      if (session?.state === "awaiting_user") {
+        await cancelBestEffort(session.session_id);
+        session = null;
+      }
+      return finish({
+        ok: false,
+        notice: "Provider settings are currently read-only; no secret was sent.",
+        session,
+        invalidateProviders: false,
+      });
+    }
+    if (latest.host_mode === "ghost_kitchen_remote") {
+      if (session?.state === "awaiting_user") {
+        await cancelBestEffort(session.session_id);
+        session = null;
+      }
+      return finish({
+        ok: false,
+        notice:
+          "This host runs in Ghost Kitchen remote mode; connect hosted accounts through Ghost Kitchen Setup. No secret was sent.",
+        session,
+        invalidateProviders: false,
+      });
+    }
+    if (latest.credential_writer_available !== true) {
+      if (session?.state === "awaiting_user") {
+        await cancelBestEffort(session.session_id);
+        session = null;
+      }
+      const guidance = inlineSecretWorkflowGuidance(options.plan, false);
+      const message =
+        guidance.kind === "local_workflow_required"
+          ? `${guidance.message} No secret was sent.`
+          : "No authorized credential writer is configured on this host; no secret was sent.";
+      return finish({
+        ok: false,
+        notice: message,
+        session,
+        invalidateProviders: false,
+      });
+    }
+
+    const nowSecs = (options.nowUnixSecs ?? (() => Math.floor(Date.now() / 1000)))();
+    if (!isReusableAwaitingSession(session, options.plan, options.uses, nowSecs)) {
+      if (session?.state === "awaiting_user") {
+        await cancelBestEffort(session.session_id);
+        session = null;
+      }
+      if (cancelledNow()) {
+        return abortCancelled(session, false);
+      }
+      let started: InlineSecretOnboardingRpcResult<TSession>;
+      try {
+        started = await options.startOnboarding({
+          provider_id: options.plan.targetProviderId,
+          uses: options.uses,
+          mechanism: options.plan.mechanism,
+        });
+      } catch {
+        if (cancelledNow()) {
+          return abortCancelled(session, false);
+        }
+        return finish({
+          ok: false,
+          notice: "Could not reach order-up-server to start provider connection; no secret was sent.",
+          session: null,
+          invalidateProviders: true,
+        });
+      }
+      if (cancelledNow()) {
+        return abortCancelled(started.ok && started.session ? started.session : session, false);
+      }
+      if (!started.ok || !started.session) {
+        return finish({
+          ok: false,
+          notice: started.errorMessage ?? "Could not start provider connection.",
+          session: null,
+          invalidateProviders: true,
+        });
+      }
+      session = started.session;
+      options.onSessionStarted?.(session);
+      options.onSessionChange?.(session);
+    }
+  }
+
+  if (cancelledNow()) {
+    return abortCancelled(session, false);
+  }
+  if (!session) {
+    return finish({ ok: false, notice: null, session: null, invalidateProviders: false });
+  }
+
+  // Secret-free status check on an already-`verifying` session: poll bounded
+  // status without calling `submitOnboarding` or resubmitting any secret.
+  if (options.retryOnly && session.state === "verifying") {
+    return resolveReconciledSession(session, session, fixedSubmitFailureNotice);
+  }
+
+  let submitted: InlineSecretOnboardingRpcResult<TSession>;
+  let submitThrew = false;
+  options.onSubmitStart?.(session);
+  try {
+    const submittedRes = await awaitWithAbort(
+      options.submitOnboarding({
+        session_id: session.session_id,
+        ...(options.retryOnly ? { retry_verification: true } : { api_key: options.secret }),
+        verify_coding: !options.retryOnly && options.plan.allowVerifyAfterSave && options.verifyCoding,
+      }),
+    );
+    if (submittedRes.aborted || cancelledNow()) {
+      // Once submission has begun, server state is unknown (and may already be
+      // `verifying`), so cancel locally without awaiting or issuing `/cancel`.
+      return abortCancelled(null, true);
+    }
+    submitted = submittedRes.value;
+  } catch {
+    submitThrew = true;
+    submitted = {
+      ok: false,
+      errorMessage: null,
+      session: null,
+    };
+  }
+  if (cancelledNow()) {
+    return abortCancelled(null, true);
+  }
+  if (!submitted.ok || !submitted.session) {
+    const safeFailureNotice = submitThrew
+      ? options.retryOnly
+        ? "Could not reach order-up-server to retry provider verification."
+        : "Could not reach order-up-server to save provider credential."
+      : fixedSubmitFailureNotice;
+    // Reconcile server-side session state after an unsuccessful or rejected
+    // submit: the server may have transitioned to `verifying`, `ready`,
+    // `credential_saved_failed_verify`, `failed`, `expired`, or `cancelled`.
+    // Never surface arbitrary server error text (which could echo an opaque
+    // credential without a recognizable prefix) and never resubmit the secret.
+    let reconciled: TSession | null = null;
+    if (options.getOnboarding) {
+      try {
+        const fetchedRes = await awaitWithAbort(options.getOnboarding(session.session_id));
+        if (fetchedRes.aborted || cancelledNow()) {
+          // Return immediate local cancellation without awaiting `/cancel`:
+          // after an unsuccessful submit, server state is unknown (and may
+          // already be `verifying`), so calling `/cancel` could block completion
+          // or attempt to cancel a verifying session.
+          return abortCancelled(null, true);
+        }
+        const fetched = fetchedRes.value;
+        if (fetched.ok && fetched.session) {
+          reconciled = fetched.session;
+        }
+      } catch {
+        if (cancelledNow()) {
+          return abortCancelled(null, true);
+        }
+      }
+    }
+
+    return resolveReconciledSession(reconciled, session, safeFailureNotice);
+  }
+
+  if (submitted.session.state === "verifying") {
+    return resolveReconciledSession(submitted.session, session, fixedSubmitFailureNotice);
+  }
+
+  let notice: string | null = null;
+  if (submitted.session.state === "ready") {
+    notice = `${options.plan.title} connected.`;
+  } else if (submitted.session.state === "credential_saved_failed_verify") {
+    notice = safeVerificationFailureMessage(sessionFailureCategory(submitted.session));
+  }
+  return finish({
+    ok: true,
+    notice,
+    session: submitted.session,
+    invalidateProviders: true,
+  });
 }

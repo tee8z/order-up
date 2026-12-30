@@ -409,6 +409,12 @@ impl ValidatedSecretInput {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Exposes the validated secret strictly for passing into an isolated
+    /// credential broker; callers must never log or persist this value.
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for ValidatedSecretInput {
@@ -743,6 +749,8 @@ pub struct ProviderConnectionSnapshot {
     pub enrollment: EnrollmentState,
     pub last_observed_at: String,
     pub next_action: NextProviderAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_behavior: Option<ReplacementBehavior>,
 }
 
 /// Deterministically derives the primary next action from the five dimensions.
@@ -850,6 +858,7 @@ pub struct Ready {
 #[derive(Debug, PartialEq, Eq)]
 pub struct CredentialSavedFailedVerify {
     pub failure: VerificationFailure,
+    pub saved_connection_revision: Option<i64>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Expired;
@@ -1049,9 +1058,10 @@ impl OnboardingSession<Verifying> {
     /// Captures the persisted `verifying` snapshot before running an async probe
     /// while retaining sole linear ownership of the `Verifying` handle.
     pub fn snapshot(&self) -> PersistedOnboardingSession {
-        PersistedOnboardingSession::Verifying {
+        PersistedOnboardingSession::Verifying(PersistedVerifyingSession {
             meta: self.meta.clone(),
-        }
+            running_connection_revision: None,
+        })
     }
 
     pub fn mark_verified(
@@ -1074,13 +1084,17 @@ impl OnboardingSession<Verifying> {
     pub fn mark_verification_failed(
         mut self,
         mut failure: VerificationFailure,
+        saved_connection_revision: Option<i64>,
         now_unix: i64,
     ) -> OnboardingSession<CredentialSavedFailedVerify> {
         failure.credential_saved = true;
         self.meta.updated_at = now_unix.max(self.meta.updated_at);
         OnboardingSession {
             meta: self.meta,
-            state_data: CredentialSavedFailedVerify { failure },
+            state_data: CredentialSavedFailedVerify {
+                failure,
+                saved_connection_revision,
+            },
             _marker: PhantomData,
         }
     }
@@ -1093,9 +1107,22 @@ impl OnboardingSession<Verifying> {
             _marker: PhantomData,
         }
     }
+
+    pub fn expire(mut self, now_unix: i64) -> OnboardingSession<Expired> {
+        self.meta.updated_at = now_unix.max(self.meta.updated_at);
+        OnboardingSession {
+            meta: self.meta,
+            state_data: Expired,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl OnboardingSession<CredentialSavedFailedVerify> {
+    pub fn saved_connection_revision(&self) -> Option<i64> {
+        self.state_data.saved_connection_revision
+    }
+
     pub fn retry_verification(
         mut self,
         operator: &str,
@@ -1104,6 +1131,9 @@ impl OnboardingSession<CredentialSavedFailedVerify> {
         if self.meta.operator != operator {
             return Err(OnboardingTransitionError::OperatorMismatch);
         }
+        if now_unix >= self.meta.expires_at {
+            return Err(OnboardingTransitionError::Expired);
+        }
         self.meta.updated_at = now_unix.max(self.meta.updated_at);
         Ok(OnboardingSession {
             meta: self.meta,
@@ -1111,6 +1141,29 @@ impl OnboardingSession<CredentialSavedFailedVerify> {
             _marker: PhantomData,
         })
     }
+}
+
+/// Wrapped payload for [`PersistedOnboardingSession::Verifying`], binding the
+/// in-flight verification attempt to its owning `provider_connections` revision
+/// while preserving the flat tagged JSON wire representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedVerifyingSession {
+    #[serde(flatten)]
+    pub meta: OnboardingSessionMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_connection_revision: Option<i64>,
+}
+
+/// Wrapped payload for [`PersistedOnboardingSession::CredentialSavedFailedVerify`],
+/// preserving the failure category/message and saved-credential revision binding
+/// across secret-free retries while keeping the flat tagged JSON wire format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCredentialSavedFailedVerifySession {
+    #[serde(flatten)]
+    pub meta: OnboardingSessionMeta,
+    pub failure: VerificationFailure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_connection_revision: Option<i64>,
 }
 
 /// Persisted, secret-free representation of an onboarding session across
@@ -1126,10 +1179,7 @@ pub enum PersistedOnboardingSession {
         #[serde(flatten)]
         meta: OnboardingSessionMeta,
     },
-    Verifying {
-        #[serde(flatten)]
-        meta: OnboardingSessionMeta,
-    },
+    Verifying(PersistedVerifyingSession),
     Ready {
         #[serde(flatten)]
         meta: OnboardingSessionMeta,
@@ -1137,11 +1187,7 @@ pub enum PersistedOnboardingSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_label: Option<String>,
     },
-    CredentialSavedFailedVerify {
-        #[serde(flatten)]
-        meta: OnboardingSessionMeta,
-        failure: VerificationFailure,
-    },
+    CredentialSavedFailedVerify(PersistedCredentialSavedFailedVerifySession),
     Expired {
         #[serde(flatten)]
         meta: OnboardingSessionMeta,
@@ -1162,12 +1208,12 @@ impl PersistedOnboardingSession {
         match self {
             Self::Starting { meta }
             | Self::AwaitingUser { meta }
-            | Self::Verifying { meta }
             | Self::Ready { meta, .. }
-            | Self::CredentialSavedFailedVerify { meta, .. }
             | Self::Expired { meta }
             | Self::Cancelled { meta }
             | Self::Failed { meta, .. } => meta,
+            Self::Verifying(s) => &s.meta,
+            Self::CredentialSavedFailedVerify(s) => &s.meta,
         }
     }
 
@@ -1175,9 +1221,9 @@ impl PersistedOnboardingSession {
         match self {
             Self::Starting { .. } => "starting",
             Self::AwaitingUser { .. } => "awaiting_user",
-            Self::Verifying { .. } => "verifying",
+            Self::Verifying(_) => "verifying",
             Self::Ready { .. } => "ready",
-            Self::CredentialSavedFailedVerify { .. } => "credential_saved_failed_verify",
+            Self::CredentialSavedFailedVerify(_) => "credential_saved_failed_verify",
             Self::Expired { .. } => "expired",
             Self::Cancelled { .. } => "cancelled",
             Self::Failed { .. } => "failed",
@@ -1187,8 +1233,15 @@ impl PersistedOnboardingSession {
     pub fn is_active(&self) -> bool {
         matches!(
             self,
-            Self::Starting { .. } | Self::AwaitingUser { .. } | Self::Verifying { .. }
+            Self::Starting { .. } | Self::AwaitingUser { .. } | Self::Verifying(_)
         )
+    }
+
+    /// Returns `true` when this session enforces `expires_at` on reads and
+    /// transitions (both active in-flight attempts and retryable
+    /// `credential_saved_failed_verify` sessions).
+    pub fn is_expirable(&self) -> bool {
+        self.is_active() || matches!(self, Self::CredentialSavedFailedVerify(_))
     }
 
     /// Reconstructs the linear [`OnboardingSession<AwaitingUser>`] handle for
@@ -1246,16 +1299,24 @@ impl PersistedOnboardingSession {
         operator: &str,
     ) -> Result<OnboardingSession<CredentialSavedFailedVerify>, OnboardingTransitionError> {
         match self {
-            Self::CredentialSavedFailedVerify { meta, failure } => {
+            Self::CredentialSavedFailedVerify(PersistedCredentialSavedFailedVerifySession {
+                meta,
+                failure,
+                saved_connection_revision,
+            }) => {
                 if meta.operator != operator {
                     return Err(OnboardingTransitionError::OperatorMismatch);
                 }
                 Ok(OnboardingSession {
                     meta,
-                    state_data: CredentialSavedFailedVerify { failure },
+                    state_data: CredentialSavedFailedVerify {
+                        failure,
+                        saved_connection_revision,
+                    },
                     _marker: PhantomData,
                 })
             }
+            Self::Expired { .. } => Err(OnboardingTransitionError::Expired),
             _ => Err(OnboardingTransitionError::InvalidState),
         }
     }
@@ -1275,7 +1336,10 @@ impl From<OnboardingSession<AwaitingUser>> for PersistedOnboardingSession {
 
 impl From<OnboardingSession<Verifying>> for PersistedOnboardingSession {
     fn from(s: OnboardingSession<Verifying>) -> Self {
-        Self::Verifying { meta: s.meta }
+        Self::Verifying(PersistedVerifyingSession {
+            meta: s.meta,
+            running_connection_revision: None,
+        })
     }
 }
 
@@ -1291,10 +1355,11 @@ impl From<OnboardingSession<Ready>> for PersistedOnboardingSession {
 
 impl From<OnboardingSession<CredentialSavedFailedVerify>> for PersistedOnboardingSession {
     fn from(s: OnboardingSession<CredentialSavedFailedVerify>) -> Self {
-        Self::CredentialSavedFailedVerify {
+        Self::CredentialSavedFailedVerify(PersistedCredentialSavedFailedVerifySession {
             meta: s.meta,
             failure: s.state_data.failure,
-        }
+            saved_connection_revision: s.state_data.saved_connection_revision,
+        })
     }
 }
 
@@ -1315,6 +1380,110 @@ impl From<OnboardingSession<Failed>> for PersistedOnboardingSession {
         Self::Failed {
             meta: s.meta,
             reason: s.state_data.reason,
+        }
+    }
+}
+
+/// Details for upstream revocation that requires an explicit provider dashboard action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDashboardRevocation {
+    pub dashboard_hint: String,
+}
+
+/// How upstream credential revocation behaves after local disconnect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum UpstreamRevocationMode {
+    /// Local state was cleared, but revoking the credential upstream requires
+    /// an explicit action in the provider's web dashboard.
+    ProviderDashboardRequired(ProviderDashboardRevocation),
+    /// Only local session state existed; no separate upstream API token remains.
+    LocalSessionOnly,
+}
+
+/// Disclosed operational effects of disconnecting a provider connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisconnectEffect {
+    pub local_state_cleared: bool,
+    pub local_credentials_removed: bool,
+    pub disables_future_jobs: bool,
+    pub isolated_cook_unchanged: bool,
+    pub active_runs_in_flight: usize,
+    pub upstream_revocation: UpstreamRevocationMode,
+    pub disclosure: String,
+}
+
+/// Typed response returned by `POST /api/v1/providers/{id}/disconnect`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderDisconnectOutcome {
+    pub provider_id: ProviderInstanceId,
+    pub disconnected_at: String,
+    pub uses: Vec<ConnectionUse>,
+    pub auth: AuthState,
+    pub verification: VerificationState,
+    pub usage: UsageState,
+    pub effect: DisconnectEffect,
+}
+
+/// Capability descriptor for providers backed by an isolated pre-activation staging broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedReplacementCapability {
+    pub broker_name: String,
+}
+
+/// Disclosure shown before starting an in-place credential replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InPlaceReplacementDisclosure {
+    pub disclosure: String,
+}
+
+/// Whether replacing an existing credential can be verified in isolation before
+/// activation or must replace local/native credentials in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ReplacementBehavior {
+    /// Replacement credential can be verified in an isolated credential context
+    /// before activating over an existing working connection.
+    StagedVerifiedBeforeActivate(StagedReplacementCapability),
+    /// No isolated pre-activation staging broker is available; replacement
+    /// overwrites credentials in place and callers must disclose this first.
+    InPlaceReplacementRequired(InPlaceReplacementDisclosure),
+}
+
+/// Classifies credential replacement safety when no isolated staging broker is
+/// configured on the host.
+pub fn default_replacement_behavior_for(
+    owner: CredentialOwner,
+    mechanism: AuthMechanismKind,
+) -> ReplacementBehavior {
+    match (owner, mechanism) {
+        (CredentialOwner::HostedRunner, _) => {
+            ReplacementBehavior::InPlaceReplacementRequired(InPlaceReplacementDisclosure {
+                disclosure:
+                    "Hosted accounts are rotated in Ghost Kitchen Setup; local staging is not used."
+                        .to_owned(),
+            })
+        }
+        (
+            _,
+            AuthMechanismKind::BrowserCallback
+            | AuthMechanismKind::DeviceCode
+            | AuthMechanismKind::AuthorizeCodePaste,
+        ) => ReplacementBehavior::InPlaceReplacementRequired(InPlaceReplacementDisclosure {
+            disclosure: "Native sign-in replaces the client's local session in place; existing sessions cannot be staged side-by-side."
+                .to_owned(),
+        }),
+        (_, AuthMechanismKind::ApiKey | AuthMechanismKind::SetupToken) => {
+            ReplacementBehavior::InPlaceReplacementRequired(InPlaceReplacementDisclosure {
+                disclosure: "Isolated pre-activation credential staging is not configured on this host; replacing this credential updates the active store in place."
+                    .to_owned(),
+            })
+        }
+        (_, AuthMechanismKind::Unsupported) => {
+            ReplacementBehavior::InPlaceReplacementRequired(InPlaceReplacementDisclosure {
+                disclosure: "This provider mechanism does not support automated rotation."
+                    .to_owned(),
+            })
         }
     }
 }
@@ -1450,22 +1619,45 @@ mod tests {
                 category: VerificationFailureCategory::ProxyOutage,
                 message: "loopback proxy unreachable".into(),
             },
+            Some(3),
             1_025,
         );
         let persisted: PersistedOnboardingSession = failed.into();
-        let PersistedOnboardingSession::CredentialSavedFailedVerify { ref failure, .. } = persisted
+        let flat_json = serde_json::to_value(&persisted).unwrap();
+        assert_eq!(flat_json["state"], "credential_saved_failed_verify");
+        assert_eq!(flat_json["session_id"], "sess-1");
+        assert_eq!(flat_json["saved_connection_revision"], 3);
+        let roundtrip: PersistedOnboardingSession = serde_json::from_value(flat_json).unwrap();
+        assert_eq!(roundtrip, persisted);
+        let PersistedOnboardingSession::CredentialSavedFailedVerify(
+            PersistedCredentialSavedFailedVerifySession {
+                ref failure,
+                saved_connection_revision,
+                ..
+            },
+        ) = persisted
         else {
             panic!("expected CredentialSavedFailedVerify");
         };
         assert!(failure.credential_saved);
         assert!(!failure.category.suggests_reconnect());
+        assert_eq!(saved_connection_revision, Some(3));
+
+        // Past expiry cannot retry verification.
+        assert_eq!(
+            persisted
+                .clone()
+                .into_retryable_verification("alice")
+                .unwrap()
+                .retry_verification("alice", 1_900)
+                .unwrap_err(),
+            OnboardingTransitionError::Expired
+        );
 
         // Retry verification without re-entering credentials.
-        let retry = persisted
-            .into_retryable_verification("alice")
-            .unwrap()
-            .retry_verification("alice", 1_030)
-            .unwrap();
+        let retryable = persisted.into_retryable_verification("alice").unwrap();
+        assert_eq!(retryable.saved_connection_revision(), Some(3));
+        let retry = retryable.retry_verification("alice", 1_030).unwrap();
         let ready = retry.mark_verified(
             "2026-12-29T23:01:00Z".into(),
             Some("Personal".into()),
@@ -1604,5 +1796,30 @@ mod tests {
         assert!(a.shares_billing_account_with(&b));
         assert!(!a.shares_billing_account_with(&unknown));
         assert!(!unknown.shares_billing_account_with(&unknown));
+    }
+
+    #[test]
+    fn default_replacement_behavior_honestly_discloses_in_place_without_staging_broker() {
+        assert!(matches!(
+            default_replacement_behavior_for(
+                CredentialOwner::IsolatedCook,
+                AuthMechanismKind::ApiKey
+            ),
+            ReplacementBehavior::InPlaceReplacementRequired(_)
+        ));
+        assert!(matches!(
+            default_replacement_behavior_for(
+                CredentialOwner::Operator,
+                AuthMechanismKind::BrowserCallback
+            ),
+            ReplacementBehavior::InPlaceReplacementRequired(_)
+        ));
+        let staged =
+            ReplacementBehavior::StagedVerifiedBeforeActivate(StagedReplacementCapability {
+                broker_name: "test-broker".to_owned(),
+            });
+        let wire = serde_json::to_value(&staged).unwrap();
+        assert_eq!(wire["mode"], "staged_verified_before_activate");
+        assert_eq!(wire["broker_name"], "test-broker");
     }
 }

@@ -168,11 +168,21 @@ struct RejectedDraft {
     head: String,
 }
 
+struct CommittedCodingAssignment {
+    agent_policy: Arc<AgentPolicy>,
+    available: BTreeSet<String>,
+    cooldowns: BTreeSet<String>,
+    actor: AgentActor,
+    session_uuid: Uuid,
+    now: time::OffsetDateTime,
+}
+
 struct CarriedReviewPlan {
     carried_detail: String,
     prior_head: String,
     patch_id: String,
     target: Option<TargetProfile>,
+    agents_policy_revision: Option<u64>,
 }
 
 struct FreshReviewPlan {
@@ -191,6 +201,11 @@ struct FreshReviewPlan {
     target: Option<TargetProfile>,
     review_session: Uuid,
     started_stamp: String,
+    /// `settings.agents` revision observed when this review plan was computed
+    /// (`None` when the row was absent). Checked atomically in
+    /// `begin_review_if_agents_revision` so a concurrent provider disconnect
+    /// committed while the run was still `review_queued` triggers a clean replan.
+    agents_policy_revision: Option<u64>,
 }
 
 enum PreparedReviewPlan {
@@ -3114,12 +3129,9 @@ impl PipelineContext {
     async fn fail_over_subscription_busy(&self, run: &RunRow, provider: &str) -> bool {
         let policy = self.config.load_agent_policy();
         let now_unix = self.db.now().unix_timestamp() as f64;
-        let stored_prefs = self
-            .db
-            .setting_typed(&order_up_core::settings::AGENTS)
-            .await
-            .ok()
-            .flatten();
+        let Ok(stored_prefs) = self.db.strict_agents_preferences().await else {
+            return false;
+        };
         let prefs = policy.effective_preferences_typed(stored_prefs.as_ref());
         let Ok(available) = self.available_providers().await else {
             return false;
@@ -3831,255 +3843,24 @@ impl PipelineContext {
             .create_bundle_atomic(&repo, &self.inputs_dir, &bundle_name)
             .await?;
 
-        let agent_policy = self.config.load_agent_policy();
-        let stored_prefs = self
-            .db
-            .setting_typed(&order_up_core::settings::AGENTS)
+        let CommittedCodingAssignment {
+            agent_policy,
+            available,
+            cooldowns,
+            actor,
+            session_uuid,
+            now,
+        } = self
+            .select_and_commit_coding_assignment(
+                run,
+                &profile.repository,
+                &policy.hash,
+                &base,
+                &bundle_path,
+                kind.as_deref(),
+            )
             .await?;
-        let prefs = agent_policy.effective_preferences_typed(stored_prefs.as_ref());
-        let now = self.db.now();
-        let now_unix = now.unix_timestamp() as f64;
-        let available = self.available_providers().await?;
-        let cooldowns = self.active_cooldowns(&agent_policy, now_unix).await;
-        let actor = agent_policy.select_coder(&prefs, &available, &cooldowns)?;
-        // Concurrent checkouts can finish together. Keep the occupancy read and
-        // assignment write atomic inside one sole-writer transaction, leaving
-        // Paseo calls outside the DB transaction.
-        let hosted =
-            self.is_remote_runtime() && agent_policy.adapter_name(&actor.provider) == "paseo-buzz";
-        // Read external occupancy outside the transaction. This is only
-        // a preference and never authorizes a launch.
-        let claude_active = if hosted && self.config.job_events.is_some() && prefs.coder.is_none() {
-            match &self.sandbox_control {
-                Some(client) => client.claude_runner_active().await.unwrap_or(false),
-                None => false,
-            }
-        } else {
-            false
-        };
-
-        let session_uuid = Uuid::new_v4();
-        let deadline_unix = now_unix + order_up_db::harness::CODING_WINDOW_SECONDS as f64;
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
-        let preferences_value = serde_json::to_value(&prefs)?;
-        let encode_coding_prefs = move |policy: &AgentPolicy, provider: &str| -> Result<String> {
-            let mut val = preferences_value.clone();
-            if let Some(pk) = policy.bound_agent_id(provider) {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("coder_bound_agent_id".to_owned(), json!(pk));
-                }
-            }
-            Ok(serde_json::to_string(&val)?)
-        };
-        let bundle_str = bundle_path.to_string_lossy().into_owned();
-        let session_str = session_uuid.to_string();
-
-        // Both automatic and pinned assignments must bind remote usage to
-        // the same launch scope, even if the target is reconfigured later.
-        let mut detail = json!({
-            "assignment_version": 1,
-            "role": "implement",
-            "session": session_str,
-        });
-        if self.config.buzz.is_none()
-            && self.config.runtime == order_up_core::config::RuntimeMode::Remote
-            && self.config.job_events.is_some()
-        {
-            detail["job_usage"] = json!({
-                "repository": profile.repository,
-                "target_id": run.target_id,
-                "project": order_up_adapters::buzz::sanitize_scope_project(
-                    Some(run.target_id.as_str()), &profile.repository),
-            });
-        }
-        // Snapshot the same effective policy as selection. Only the hosted writer
-        // knows which workers are busy at the instant the assignment commits.
-        let pool: Vec<_> = agent_policy
-            .eligible_coders(&prefs, &available, &cooldowns)
-            .collect();
-        let pinned = prefs.coder.is_some();
-        let task_kind = match kind.as_deref() {
-            Some(
-                k @ (BOOTSTRAP_VERIFICATION_TASK
-                | FRICTION_UPKEEP_TASK
-                | REGRESSION_FIX_TASK
-                | SKILL_CONSOLIDATE_TASK
-                | order_up_core::lessons::PR_REVISE_TASK
-                | "dependency-update"
-                | "flaky-test"),
-            ) => k,
-            None => "implement",
-            _ => "other",
-        };
-        let (shadow, history) =
-            crate::coder_shadow::predict(&self.db, run, &policy.hash, &agent_policy, &pool).await;
-        let comparison = self.fleet.prepare(
-            crate::fleet_learning::Scope {
-                repository: &profile.repository,
-                target: &run.target_id,
-                profile_hash: &run.profile_hash,
-                stage_hash: &policy.hash,
-                task_kind,
-            },
-            &agent_policy,
-            &pool,
-            history.as_deref(),
-        );
-        let candidates: Vec<_> = pool
-            .into_iter()
-            .map(|candidate| {
-                let entry = json!({
-                    "adapter": agent_policy.adapter_name(&candidate.provider),
-                    "model": candidate.model,
-                    "family": agent_policy.model_family_for(&candidate.provider, &candidate.model),
-                });
-                (candidate.provider, entry)
-            })
-            .collect();
-        detail["routing"] = json!({
-            "version": 1,
-            "shadow": shadow,
-            "preferences_revision": prefs.revision,
-            "task_kind": task_kind,
-            "instruction_bytes": run.instructions.len(),
-            "feedback": run.feedback_parent.is_some(),
-            "stage_hash": policy.hash,
-        });
-        let agent_policy_desc = agent_policy.clone();
-        let describe_assignment = move |coder: &AgentActor,
-                                        family: Option<&str>,
-                                        busy: Option<&[String]>| {
-            let selected = candidates
-                .iter()
-                .position(|(provider, _)| provider == &coder.provider);
-            detail["routing"]["selected_index"] = json!(selected);
-            if let Some(scores) = comparison
-                .and_then(|input| input.scores(time::OffsetDateTime::now_utc().unix_timestamp()))
-            {
-                detail["routing"]["learning"] = scores;
-            }
-            detail["routing"]["reason"] = json!(if pinned {
-                "pinned"
-            } else if selected == Some(0) {
-                "priority"
-            } else {
-                "prefer_idle"
-            });
-            detail["routing"]["candidates"] = Value::Array(
-                candidates
-                    .into_iter()
-                    .map(|(provider, mut entry)| {
-                        if let Some(busy) = busy {
-                            entry["busy"] = json!(busy.contains(&provider));
-                        }
-                        entry
-                    })
-                    .collect(),
-            );
-            let coder_part = RecordedParticipant::from_actor(coder, &agent_policy_desc);
-            detail["coder"] = serde_json::to_value(&coder_part)
-                .unwrap_or_else(|_| json!({ "provider": coder.provider, "model": coder.model }));
-            detail["coder_family"] = json!(family);
-            detail
-        };
-
-        let actor = if hosted && prefs.coder.is_none() {
-            let agent_policy_c = agent_policy.clone();
-            let prefs_c = prefs.clone();
-            let available_c = available.clone();
-            let cooldowns_c = cooldowns.clone();
-            let base_c = base.clone();
-            let run_id_c = run.id.clone();
-            let attempt = run.attempt;
-            let (_, chosen) = self
-                .db
-                .begin_coding_assignment_selecting(move |busy| {
-                    let chosen = agent_policy_c.prefer_idle_coder(
-                        actor,
-                        &prefs_c,
-                        &available_c,
-                        &cooldowns_c,
-                        busy,
-                        claude_active,
-                    );
-                    let coder_family =
-                        agent_policy_c.model_family_for(&chosen.provider, &chosen.model);
-                    let preferences_json = encode_coding_prefs(&agent_policy_c, &chosen.provider)
-                        .map_err(|err| {
-                        order_up_core::OrderUpError::InvalidData(err.to_string())
-                    })?;
-                    let assignment_detail =
-                        describe_assignment(&chosen, coder_family.as_deref(), Some(busy));
-                    let detail = serde_json::to_string(&assignment_detail)
-                        .map_err(|err| order_up_core::OrderUpError::InvalidData(err.to_string()))?;
-                    Ok(order_up_db::write_db::CodingAssignmentSelection {
-                        model: (chosen.provider.clone(), chosen.model.clone()),
-                        session: RecordCodingSessionRequest {
-                            run_id: run_id_c.clone(),
-                            attempt,
-                            session: session_str,
-                            base: base_c,
-                            bundle: bundle_str,
-                            provider: chosen.provider.clone(),
-                            model: chosen.model.clone(),
-                            preferences_json,
-                            deadline_unix,
-                            agent_id: None,
-                            coder_family,
-                        },
-                        round: RecordRoundRequest {
-                            run_id: run_id_c,
-                            attempt,
-                            round: 1,
-                            kind: "coder_assignment".to_owned(),
-                            head: None,
-                            started: String::new(),
-                            finished: None,
-                            outcome: Some("assigned".to_owned()),
-                            detail: Some(detail),
-                            reviewer_provider: None,
-                        },
-                        output: chosen,
-                    })
-                })
-                .await?;
-            chosen
-        } else {
-            let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
-            let preferences_json = encode_coding_prefs(&agent_policy, &actor.provider)?;
-            let assignment_detail = describe_assignment(&actor, coder_family.as_deref(), None);
-            self.db
-                .begin_coding_assignment(
-                    (actor.provider.clone(), actor.model.clone()),
-                    RecordCodingSessionRequest {
-                        run_id: run.id.clone(),
-                        attempt: run.attempt,
-                        session: session_str,
-                        base: base.clone(),
-                        bundle: bundle_str,
-                        provider: actor.provider.clone(),
-                        model: actor.model.clone(),
-                        preferences_json,
-                        deadline_unix,
-                        agent_id: None,
-                        coder_family,
-                    },
-                    RecordRoundRequest {
-                        run_id: run.id.clone(),
-                        attempt: run.attempt,
-                        round: 1,
-                        kind: "coder_assignment".to_owned(),
-                        head: None,
-                        started: String::new(),
-                        finished: None,
-                        outcome: Some("assigned".to_owned()),
-                        detail: Some(serde_json::to_string(&assignment_detail)?),
-                        reviewer_provider: None,
-                    },
-                )
-                .await?;
-            actor
-        };
 
         if cancel.is_cancelled() {
             return Ok(());
@@ -7571,7 +7352,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 // Parallel CI verification + independent cross-family review on the
                 // exact same immutable `head` SHA when running remote CI verification.
                 let parallel_plan = if parallel_verify_review {
-                    match self.prepare_review_plan(run, base, head, &repo).await {
+                    match self
+                        .prepare_validated_parallel_review_plan(run, base, head, &repo)
+                        .await
+                    {
                         Ok(plan) => Some(plan),
                         Err(err) => {
                             tracing::warn!(
@@ -7684,12 +7468,6 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         PreparedReviewPlan::RunFresh(fresh_plan) => {
                             let run_uuid =
                                 Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
-                            self.db
-                                .remember_models(vec![(
-                                    fresh_plan.reviewer.provider.clone(),
-                                    fresh_plan.reviewer.model.clone(),
-                                )])
-                                .await?;
                             let verify_cancel = cancel.child_token();
                             let review_cancel = cancel.child_token();
                             let mut active_review_sessions = vec![ActiveReviewSession {
@@ -8655,29 +8433,26 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let has_owner_decisions = !owner_decisions.is_empty();
         let is_pr_review =
             run_task_kind(run.task_spec.as_deref()).as_deref() == Some(PR_REVIEW_TASK);
+        let current_stored_prefs = self.db.strict_agents_preferences().await?;
+        let agents_policy_revision = current_stored_prefs.as_ref().map(|p| p.revision);
         let coding = match self.db.coding_session(&run.id, run.attempt).await? {
             Some(row) => row,
-            None if is_pr_review => {
-                let stored_prefs = self
-                    .db
-                    .setting_typed(&order_up_core::settings::AGENTS)
-                    .await?;
-                order_up_db::CodingSessionRow {
-                    run_id: run.id.clone(),
-                    attempt: run.attempt,
-                    session: "pr-review".to_owned(),
-                    base: base.to_owned(),
-                    bundle: String::new(),
-                    provider: "external".to_owned(),
-                    model: "pr-author".to_owned(),
-                    preferences: stored_prefs
-                        .and_then(|v| serde_json::to_string(&v).ok())
-                        .unwrap_or_else(|| "{}".to_owned()),
-                    deadline: 0.0,
-                    agent_id: None,
-                    coder_family: None,
-                }
-            }
+            None if is_pr_review => order_up_db::CodingSessionRow {
+                run_id: run.id.clone(),
+                attempt: run.attempt,
+                session: "pr-review".to_owned(),
+                base: base.to_owned(),
+                bundle: String::new(),
+                provider: "external".to_owned(),
+                model: "pr-author".to_owned(),
+                preferences: current_stored_prefs
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_else(|| "{}".to_owned()),
+                deadline: 0.0,
+                agent_id: None,
+                coder_family: None,
+            },
             None => bail!("The signed candidate has no matching coding assignment."),
         };
         let author = AgentActor {
@@ -8700,7 +8475,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             family: coding.coder_family.clone(),
             bound_agent_id: author_bound_agent_id,
         };
-        let prefs = policy.effective_preferences(stored_coding_prefs.as_ref());
+        let historical_prefs = policy.effective_preferences(stored_coding_prefs.as_ref());
+        // Always enforce current `settings.agents.disabled` on top of the
+        // historical coding snapshot so a provider disconnected while a run was
+        // waiting in `review_queued` cannot still be dispatched for review.
+        let prefs =
+            policy.apply_current_disablement(historical_prefs, current_stored_prefs.as_ref());
 
         let now = self.db.now();
         let now_unix = now.unix_timestamp() as f64;
@@ -8795,6 +8575,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     prior_head: prior_rev.head,
                                     patch_id: current_id.patch_id.clone(),
                                     target,
+                                    agents_policy_revision,
                                 },
                             )));
                         }
@@ -8819,6 +8600,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             target,
             review_session: Uuid::new_v4(),
             started_stamp: format_utc_seconds(now),
+            agents_policy_revision,
         })))
     }
 
@@ -10457,12 +10239,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         };
 
         let stored_coding_prefs = serde_json::from_str::<Value>(&plan.coding.preferences).ok();
-        let prefs = plan
+        let historical_prefs = plan
             .policy
             .effective_preferences(stored_coding_prefs.as_ref());
-        let now_unix = self.db.now().unix_timestamp() as f64;
-        let available = self.available_providers().await?;
-        let cooldowns = self.active_cooldowns(&plan.policy, now_unix).await;
 
         // Preserve exact historical participant entries (including any missing
         // `bound_agent_id: None` from legacy receipts) separately from current-
@@ -10741,114 +10520,184 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
-        let Some((tb_actor, tb_independence)) = plan.policy.select_tie_breaker(
-            &prefs,
-            &available,
-            &cooldowns,
-            &plan.author_participant,
-            plan.coding.coder_family.as_deref(),
-            &prior_coders,
-            &prior_reviewers,
-        ) else {
-            return Ok(escalate_deadlock(
-                "unavailable",
-                "no independent tie-breaker model available".to_owned(),
-            ));
-        };
-        let tb_participant = RecordedParticipant::from_actor(&tb_actor, &plan.policy);
+        struct ReservedTieBreaker {
+            actor: AgentActor,
+            independence: order_up_core::review_disputes::TieBreakerIndependence,
+            participant: RecordedParticipant,
+            mode: String,
+            schema_path: PathBuf,
+            session: Uuid,
+            cwd: PathBuf,
+            workspace_id: Option<String>,
+        }
 
-        let tb_mode = match plan.policy.mode_for_role(&tb_actor.provider, "tie-breaker") {
-            Ok(mode) => mode.to_owned(),
-            Err(err) => {
-                let reason = order_up_core::review_disputes::sanitize_untrusted_text(
-                    &format!("tie-breaker mode unavailable: {err}"),
-                    300,
-                );
-                return Ok(DeadlockResolutionOutcome::EscalateToHuman(
-                    DeadlockHumanEscalation {
-                        record: json!({
-                            "status": "error",
-                            "reviewer": &tb_participant,
-                            "independence": tb_independence.as_str(),
-                            "error": reason,
-                        }),
-                        summary: crate::review_disputes::format_deadlock_escalation_summary(
-                            upheld_disputes,
-                            &reason,
-                        ),
-                    },
+        // Re-read current `settings.agents` (strictly decoded) on each attempt
+        // and validate its revision atomically with tie-breaker reservation so
+        // a forced disconnect during `available_providers()` or checkout never
+        // dispatches a disabled provider or spends the one-per-run budget.
+        const MAX_TIE_BREAKER_POLICY_RETRIES: usize = 4;
+        let mut reserved: Option<ReservedTieBreaker> = None;
+        for attempt in 0..MAX_TIE_BREAKER_POLICY_RETRIES {
+            let current_stored_prefs = self.db.strict_agents_preferences().await?;
+            let expected_agents_revision = current_stored_prefs.as_ref().map(|p| p.revision);
+            let prefs = plan
+                .policy
+                .apply_current_disablement(historical_prefs.clone(), current_stored_prefs.as_ref());
+            let now_unix = self.db.now().unix_timestamp() as f64;
+            let available = self.available_providers().await?;
+            let cooldowns = self.active_cooldowns(&plan.policy, now_unix).await;
+
+            let Some((tb_actor, tb_independence)) = plan.policy.select_tie_breaker(
+                &prefs,
+                &available,
+                &cooldowns,
+                &plan.author_participant,
+                plan.coding.coder_family.as_deref(),
+                &prior_coders,
+                &prior_reviewers,
+            ) else {
+                return Ok(escalate_deadlock(
+                    "unavailable",
+                    "no independent tie-breaker model available".to_owned(),
                 ));
-            }
-        };
+            };
+            let tb_participant = RecordedParticipant::from_actor(&tb_actor, &plan.policy);
 
-        let tb_schema_path = repo.join(".git").join("order-up-tie-breaker-schema.json");
-        tokio::fs::write(
-            &tb_schema_path,
-            serde_json::to_vec(&tie_breaker_schema(&upheld_id_strings))?,
-        )
-        .await?;
+            let tb_mode = match plan.policy.mode_for_role(&tb_actor.provider, "tie-breaker") {
+                Ok(mode) => mode.to_owned(),
+                Err(err) => {
+                    let reason = order_up_core::review_disputes::sanitize_untrusted_text(
+                        &format!("tie-breaker mode unavailable: {err}"),
+                        300,
+                    );
+                    return Ok(DeadlockResolutionOutcome::EscalateToHuman(
+                        DeadlockHumanEscalation {
+                            record: json!({
+                                "status": "error",
+                                "reviewer": &tb_participant,
+                                "independence": tb_independence.as_str(),
+                                "error": reason,
+                            }),
+                            summary: crate::review_disputes::format_deadlock_escalation_summary(
+                                upheld_disputes,
+                                &reason,
+                            ),
+                        },
+                    ));
+                }
+            };
 
-        let tb_session = Uuid::new_v4();
-        let tb_cwd = self
-            .review_checkout(
-                run,
-                repo,
-                head,
-                crate::cook::Role::SecondReview,
-                tb_session,
-                checkouts,
+            let tb_schema_path = repo.join(".git").join("order-up-tie-breaker-schema.json");
+            tokio::fs::write(
+                &tb_schema_path,
+                serde_json::to_vec(&tie_breaker_schema(&upheld_id_strings))?,
             )
             .await?;
-        let tb_workspace_id = if tb_cwd == repo {
-            review_workspace_id.map(str::to_owned)
-        } else {
-            None
-        };
-        let _ = self
-            .db
-            .remember_models(vec![(tb_actor.provider.clone(), tb_actor.model.clone())])
-            .await;
 
-        // Atomically check AND reserve the one-per-run tie-breaker budget in a
-        // single SQLite write transaction before launching the session so
-        // concurrent attempts, retries, or corrupt review history cannot bypass
-        // the budget.
-        match self
-            .db
-            .reserve_tie_breaker_session(order_up_db::RecordWorkerSessionRequest {
-                run_id: run.id.clone(),
-                attempt: run.attempt,
-                role: "tie-breaker".to_owned(),
-                session_uuid: tb_session.to_string(),
-                agent_id: None,
-                workspace_id: tb_workspace_id.clone(),
-                provider: tb_actor.provider.clone(),
-                model: tb_actor.model.clone(),
-                status: "running".to_owned(),
-                outcome: None,
-            })
-            .await
-        {
-            Ok(order_up_db::TieBreakerReservation::Reserved) => {}
-            Ok(order_up_db::TieBreakerReservation::BudgetExhausted) => {
-                return Ok(escalate_deadlock(
-                    "budget_exhausted",
-                    "independent tie-breaker budget (1 per run) already used".to_owned(),
-                ));
-            }
-            Ok(order_up_db::TieBreakerReservation::BudgetUncertain(uncertainty)) => {
-                return Ok(escalate_deadlock(
-                    "budget_uncertain",
-                    uncertainty.reason().to_owned(),
-                ));
-            }
-            Err(err) => {
-                return Ok(escalate_deadlock(
-                    "budget_uncertain",
-                    format!("failed to reserve tie-breaker budget durably: {err}"),
-                ));
+            let tb_session = Uuid::new_v4();
+            let checkouts_len_before = checkouts.len();
+            let tb_cwd = self
+                .review_checkout(
+                    run,
+                    repo,
+                    head,
+                    crate::cook::Role::SecondReview,
+                    tb_session,
+                    checkouts,
+                )
+                .await?;
+            let tb_workspace_id = if tb_cwd == repo {
+                review_workspace_id.map(str::to_owned)
+            } else {
+                None
+            };
+
+            // Atomically check strict `settings.agents` revision, reserve the
+            // one-per-run tie-breaker budget, and record model memory in a
+            // single SQLite write transaction before launching the session.
+            match self
+                .db
+                .reserve_tie_breaker_session_if_agents_revision(
+                    (tb_actor.provider.clone(), tb_actor.model.clone()),
+                    order_up_db::RecordWorkerSessionRequest {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        role: "tie-breaker".to_owned(),
+                        session_uuid: tb_session.to_string(),
+                        agent_id: None,
+                        workspace_id: tb_workspace_id.clone(),
+                        provider: tb_actor.provider.clone(),
+                        model: tb_actor.model.clone(),
+                        status: "running".to_owned(),
+                        outcome: None,
+                    },
+                    expected_agents_revision,
+                )
+                .await
+            {
+                Ok(Some(order_up_db::TieBreakerReservation::Reserved)) => {
+                    reserved = Some(ReservedTieBreaker {
+                        actor: tb_actor,
+                        independence: tb_independence,
+                        participant: tb_participant,
+                        mode: tb_mode,
+                        schema_path: tb_schema_path,
+                        session: tb_session,
+                        cwd: tb_cwd,
+                        workspace_id: tb_workspace_id,
+                    });
+                    break;
+                }
+                Ok(Some(order_up_db::TieBreakerReservation::BudgetExhausted)) => {
+                    checkouts.truncate(checkouts_len_before);
+                    return Ok(escalate_deadlock(
+                        "budget_exhausted",
+                        "independent tie-breaker budget (1 per run) already used".to_owned(),
+                    ));
+                }
+                Ok(Some(order_up_db::TieBreakerReservation::BudgetUncertain(uncertainty))) => {
+                    checkouts.truncate(checkouts_len_before);
+                    return Ok(escalate_deadlock(
+                        "budget_uncertain",
+                        uncertainty.reason().to_owned(),
+                    ));
+                }
+                Ok(None) => {
+                    checkouts.truncate(checkouts_len_before);
+                    tracing::info!(
+                        run_id = %run.id,
+                        attempt = run.attempt,
+                        replan_attempt = attempt + 1,
+                        stale_revision = ?expected_agents_revision,
+                        "settings.agents changed during tie-breaker planning; replanning without spending budget"
+                    );
+                }
+                Err(err) => {
+                    checkouts.truncate(checkouts_len_before);
+                    return Ok(escalate_deadlock(
+                        "budget_uncertain",
+                        format!("failed to reserve tie-breaker budget durably: {err}"),
+                    ));
+                }
             }
         }
+
+        let Some(ReservedTieBreaker {
+            actor: tb_actor,
+            independence: tb_independence,
+            participant: tb_participant,
+            mode: tb_mode,
+            schema_path: tb_schema_path,
+            session: tb_session,
+            cwd: tb_cwd,
+            workspace_id: tb_workspace_id,
+        }) = reserved
+        else {
+            return Ok(escalate_deadlock(
+                "policy_conflict",
+                "provider agent preferences changed repeatedly during tie-breaker planning; deferring tie-breaker dispatch".to_owned(),
+            ));
+        };
 
         tracked_review_sessions.push(tb_session);
         if let Some(sessions) = active_sessions {
@@ -11728,6 +11577,436 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
     }
 
+    /// Selects a coder and atomically commits its coding assignment guarded
+    /// against the strict `settings.agents` revision observed before awaiting
+    /// provider availability, cooldowns, occupancy, and shadow prediction.
+    ///
+    /// Replans in a bounded loop if a concurrent disconnect or policy update
+    /// bumps `settings.agents` during those awaits, leaving zero stale coding
+    /// sessions or remembered models on mismatch or sustained churn.
+    async fn select_and_commit_coding_assignment(
+        &self,
+        run: &RunRow,
+        repository: &str,
+        policy_hash: &str,
+        base: &str,
+        bundle_path: &Path,
+        kind: Option<&str>,
+    ) -> Result<CommittedCodingAssignment> {
+        const MAX_CODING_ASSIGNMENT_CONFLICT_RETRIES: usize = 4;
+        for attempt in 0..MAX_CODING_ASSIGNMENT_CONFLICT_RETRIES {
+            let agent_policy = self.config.load_agent_policy();
+            let stored_prefs = self.db.strict_agents_preferences().await?;
+            let expected_agents_revision = stored_prefs.as_ref().map(|p| p.revision);
+            let prefs = agent_policy.effective_preferences_typed(stored_prefs.as_ref());
+            let now = self.db.now();
+            let now_unix = now.unix_timestamp() as f64;
+            let available = self.available_providers().await?;
+            let cooldowns = self.active_cooldowns(&agent_policy, now_unix).await;
+            let actor = agent_policy.select_coder(&prefs, &available, &cooldowns)?;
+            // Concurrent checkouts can finish together. Keep the occupancy read and
+            // assignment write atomic inside one sole-writer transaction, leaving
+            // Paseo calls outside the DB transaction.
+            let hosted = self.is_remote_runtime()
+                && agent_policy.adapter_name(&actor.provider) == "paseo-buzz";
+            // Read external occupancy outside the transaction. This is only
+            // a preference and never authorizes a launch.
+            let claude_active =
+                if hosted && self.config.job_events.is_some() && prefs.coder.is_none() {
+                    match &self.sandbox_control {
+                        Some(client) => client.claude_runner_active().await.unwrap_or(false),
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+
+            let session_uuid = Uuid::new_v4();
+            let deadline_unix = now_unix + order_up_db::harness::CODING_WINDOW_SECONDS as f64;
+            let preferences_value = serde_json::to_value(&prefs)?;
+            let encode_coding_prefs =
+                move |policy: &AgentPolicy, provider: &str| -> Result<String> {
+                    let mut val = preferences_value.clone();
+                    if let Some(pk) = policy.bound_agent_id(provider) {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("coder_bound_agent_id".to_owned(), json!(pk));
+                        }
+                    }
+                    Ok(serde_json::to_string(&val)?)
+                };
+            let bundle_str = bundle_path.to_string_lossy().into_owned();
+            let session_str = session_uuid.to_string();
+
+            // Both automatic and pinned assignments must bind remote usage to
+            // the same launch scope, even if the target is reconfigured later.
+            let mut detail = json!({
+                "assignment_version": 1,
+                "role": "implement",
+                "session": session_str,
+            });
+            if self.config.buzz.is_none()
+                && self.config.runtime == order_up_core::config::RuntimeMode::Remote
+                && self.config.job_events.is_some()
+            {
+                detail["job_usage"] = json!({
+                    "repository": repository,
+                    "target_id": run.target_id,
+                    "project": order_up_adapters::buzz::sanitize_scope_project(
+                        Some(run.target_id.as_str()), repository),
+                });
+            }
+            // Snapshot the same effective policy as selection. Only the hosted writer
+            // knows which workers are busy at the instant the assignment commits.
+            let pool: Vec<_> = agent_policy
+                .eligible_coders(&prefs, &available, &cooldowns)
+                .collect();
+            let pinned = prefs.coder.is_some();
+            let task_kind = match kind {
+                Some(
+                    k @ (BOOTSTRAP_VERIFICATION_TASK
+                    | FRICTION_UPKEEP_TASK
+                    | REGRESSION_FIX_TASK
+                    | SKILL_CONSOLIDATE_TASK
+                    | order_up_core::lessons::PR_REVISE_TASK
+                    | "dependency-update"
+                    | "flaky-test"),
+                ) => k,
+                None => "implement",
+                _ => "other",
+            };
+            let (shadow, history) =
+                crate::coder_shadow::predict(&self.db, run, policy_hash, &agent_policy, &pool)
+                    .await;
+            let comparison = self.fleet.prepare(
+                crate::fleet_learning::Scope {
+                    repository,
+                    target: &run.target_id,
+                    profile_hash: &run.profile_hash,
+                    stage_hash: policy_hash,
+                    task_kind,
+                },
+                &agent_policy,
+                &pool,
+                history.as_deref(),
+            );
+            let candidates: Vec<_> = pool
+                .into_iter()
+                .map(|candidate| {
+                    let entry = json!({
+                        "adapter": agent_policy.adapter_name(&candidate.provider),
+                        "model": candidate.model,
+                        "family": agent_policy.model_family_for(&candidate.provider, &candidate.model),
+                    });
+                    (candidate.provider, entry)
+                })
+                .collect();
+            detail["routing"] = json!({
+                "version": 1,
+                "shadow": shadow,
+                "preferences_revision": prefs.revision,
+                "task_kind": task_kind,
+                "instruction_bytes": run.instructions.len(),
+                "feedback": run.feedback_parent.is_some(),
+                "stage_hash": policy_hash,
+            });
+            let agent_policy_desc = agent_policy.clone();
+            let describe_assignment =
+                move |coder: &AgentActor, family: Option<&str>, busy: Option<&[String]>| {
+                    let selected = candidates
+                        .iter()
+                        .position(|(provider, _)| provider == &coder.provider);
+                    detail["routing"]["selected_index"] = json!(selected);
+                    if let Some(scores) = comparison.and_then(|input| {
+                        input.scores(time::OffsetDateTime::now_utc().unix_timestamp())
+                    }) {
+                        detail["routing"]["learning"] = scores;
+                    }
+                    detail["routing"]["reason"] = json!(if pinned {
+                        "pinned"
+                    } else if selected == Some(0) {
+                        "priority"
+                    } else {
+                        "prefer_idle"
+                    });
+                    detail["routing"]["candidates"] = Value::Array(
+                        candidates
+                            .into_iter()
+                            .map(|(provider, mut entry)| {
+                                if let Some(busy) = busy {
+                                    entry["busy"] = json!(busy.contains(&provider));
+                                }
+                                entry
+                            })
+                            .collect(),
+                    );
+                    let coder_part = RecordedParticipant::from_actor(coder, &agent_policy_desc);
+                    detail["coder"] = serde_json::to_value(&coder_part).unwrap_or_else(
+                        |_| json!({ "provider": coder.provider, "model": coder.model }),
+                    );
+                    detail["coder_family"] = json!(family);
+                    detail
+                };
+
+            let committed_actor = if hosted && prefs.coder.is_none() {
+                let agent_policy_c = agent_policy.clone();
+                let prefs_c = prefs.clone();
+                let available_c = available.clone();
+                let cooldowns_c = cooldowns.clone();
+                let base_c = base.to_owned();
+                let run_id_c = run.id.clone();
+                let attempt_num = run.attempt;
+                self.db
+                    .begin_coding_assignment_selecting(expected_agents_revision, move |busy| {
+                        let chosen = agent_policy_c.prefer_idle_coder(
+                            actor,
+                            &prefs_c,
+                            &available_c,
+                            &cooldowns_c,
+                            busy,
+                            claude_active,
+                        );
+                        let coder_family =
+                            agent_policy_c.model_family_for(&chosen.provider, &chosen.model);
+                        let preferences_json =
+                            encode_coding_prefs(&agent_policy_c, &chosen.provider).map_err(
+                                |err| order_up_core::OrderUpError::InvalidData(err.to_string()),
+                            )?;
+                        let assignment_detail =
+                            describe_assignment(&chosen, coder_family.as_deref(), Some(busy));
+                        let detail = serde_json::to_string(&assignment_detail).map_err(|err| {
+                            order_up_core::OrderUpError::InvalidData(err.to_string())
+                        })?;
+                        Ok(order_up_db::write_db::CodingAssignmentSelection {
+                            model: (chosen.provider.clone(), chosen.model.clone()),
+                            session: RecordCodingSessionRequest {
+                                run_id: run_id_c.clone(),
+                                attempt: attempt_num,
+                                session: session_str,
+                                base: base_c,
+                                bundle: bundle_str,
+                                provider: chosen.provider.clone(),
+                                model: chosen.model.clone(),
+                                preferences_json,
+                                deadline_unix,
+                                agent_id: None,
+                                coder_family,
+                            },
+                            round: RecordRoundRequest {
+                                run_id: run_id_c,
+                                attempt: attempt_num,
+                                round: 1,
+                                kind: "coder_assignment".to_owned(),
+                                head: None,
+                                started: String::new(),
+                                finished: None,
+                                outcome: Some("assigned".to_owned()),
+                                detail: Some(detail),
+                                reviewer_provider: None,
+                            },
+                            output: chosen,
+                        })
+                    })
+                    .await?
+                    .map(|(_, chosen)| chosen)
+            } else {
+                let coder_family = agent_policy.model_family_for(&actor.provider, &actor.model);
+                let preferences_json = encode_coding_prefs(&agent_policy, &actor.provider)?;
+                let assignment_detail = describe_assignment(&actor, coder_family.as_deref(), None);
+                self.db
+                    .begin_coding_assignment(
+                        (actor.provider.clone(), actor.model.clone()),
+                        RecordCodingSessionRequest {
+                            run_id: run.id.clone(),
+                            attempt: run.attempt,
+                            session: session_str,
+                            base: base.to_owned(),
+                            bundle: bundle_str,
+                            provider: actor.provider.clone(),
+                            model: actor.model.clone(),
+                            preferences_json,
+                            deadline_unix,
+                            agent_id: None,
+                            coder_family,
+                        },
+                        RecordRoundRequest {
+                            run_id: run.id.clone(),
+                            attempt: run.attempt,
+                            round: 1,
+                            kind: "coder_assignment".to_owned(),
+                            head: None,
+                            started: String::new(),
+                            finished: None,
+                            outcome: Some("assigned".to_owned()),
+                            detail: Some(serde_json::to_string(&assignment_detail)?),
+                            reviewer_provider: None,
+                        },
+                        expected_agents_revision,
+                    )
+                    .await?
+                    .map(|_| actor)
+            };
+
+            if let Some(actor) = committed_actor {
+                return Ok(CommittedCodingAssignment {
+                    agent_policy,
+                    available,
+                    cooldowns,
+                    actor,
+                    session_uuid,
+                    now,
+                });
+            }
+
+            tracing::info!(
+                run_id = %run.id,
+                attempt = run.attempt,
+                replan_attempt = attempt + 1,
+                stale_revision = ?expected_agents_revision,
+                "settings.agents changed during coding assignment; replanning before committing session"
+            );
+        }
+
+        bail!(
+            "Provider agent preferences changed repeatedly during coding assignment; deferring coder dispatch."
+        )
+    }
+
+    /// Plans a parallel verification+review execution and atomically validates
+    /// against the duplicate-rejecting `settings.agents` boundary before launch.
+    ///
+    /// Loops up to `MAX_REVIEW_PLAN_CONFLICT_RETRIES` so concurrent forced
+    /// disconnects or repeated policy changes during replanning are caught,
+    /// handles both `CarryForward` and `RunFresh` replanning outcomes without
+    /// retaining a stale `RunFresh` plan, and fails safely on sustained policy
+    /// churn so `step_verify` falls back to serial verification without
+    /// launching a stale reviewer.
+    async fn prepare_validated_parallel_review_plan(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        repo: &Path,
+    ) -> Result<PreparedReviewPlan> {
+        const MAX_REVIEW_PLAN_CONFLICT_RETRIES: usize = 4;
+        for attempt in 0..MAX_REVIEW_PLAN_CONFLICT_RETRIES {
+            match self.prepare_review_plan(run, base, head, repo).await? {
+                PreparedReviewPlan::CarryForward(carried) => {
+                    let latest_rev = self
+                        .db
+                        .strict_agents_preferences()
+                        .await?
+                        .map(|p| p.revision);
+                    if latest_rev == carried.agents_policy_revision {
+                        return Ok(PreparedReviewPlan::CarryForward(carried));
+                    }
+                    tracing::info!(
+                        run_id = %run.id,
+                        attempt = run.attempt,
+                        replan_attempt = attempt + 1,
+                        stale_revision = ?carried.agents_policy_revision,
+                        latest_revision = ?latest_rev,
+                        "settings.agents changed during parallel carry-forward planning; replanning"
+                    );
+                }
+                PreparedReviewPlan::RunFresh(plan) => {
+                    let committed = self
+                        .db
+                        .remember_models_if_agents_revision(
+                            (plan.reviewer.provider.clone(), plan.reviewer.model.clone()),
+                            plan.agents_policy_revision,
+                        )
+                        .await?;
+                    if committed {
+                        return Ok(PreparedReviewPlan::RunFresh(plan));
+                    }
+                    tracing::info!(
+                        run_id = %run.id,
+                        attempt = run.attempt,
+                        replan_attempt = attempt + 1,
+                        stale_revision = ?plan.agents_policy_revision,
+                        "settings.agents changed during parallel review planning; replanning before launch"
+                    );
+                }
+            }
+        }
+        bail!(
+            "Provider agent preferences changed repeatedly during parallel review planning; falling back to serial verification."
+        )
+    }
+
+    /// Plans an independent review and atomically guards the `review_queued -> reviewing`
+    /// transition against the `settings.agents` revision observed at planning time.
+    ///
+    /// Because `review_queued` is excluded from `EXECUTING_STAGES`, an unforced
+    /// provider disconnect can commit while `available_providers()` or diff checks
+    /// are awaiting. When `begin_review_if_agents_revision` detects that
+    /// `settings.agents` changed, this helper replans under the updated policy so
+    /// a newly disconnected reviewer or specialist never receives work.
+    async fn prepare_and_begin_review(
+        &self,
+        run: &RunRow,
+        base: &str,
+        head: &str,
+        repo: &Path,
+    ) -> Result<PreparedReviewPlan> {
+        const MAX_REVIEW_PLAN_CONFLICT_RETRIES: usize = 4;
+        for attempt in 0..MAX_REVIEW_PLAN_CONFLICT_RETRIES {
+            match self.prepare_review_plan(run, base, head, repo).await? {
+                PreparedReviewPlan::CarryForward(carried) => {
+                    let latest_rev = self
+                        .db
+                        .strict_agents_preferences()
+                        .await?
+                        .map(|p| p.revision);
+                    if latest_rev == carried.agents_policy_revision {
+                        return Ok(PreparedReviewPlan::CarryForward(carried));
+                    }
+                    tracing::info!(
+                        run_id = %run.id,
+                        attempt = run.attempt,
+                        replan_attempt = attempt + 1,
+                        stale_revision = ?carried.agents_policy_revision,
+                        latest_revision = ?latest_rev,
+                        "settings.agents changed during carry-forward planning; replanning"
+                    );
+                }
+                PreparedReviewPlan::RunFresh(plan) => {
+                    let begun = self
+                        .db
+                        .begin_review_if_agents_revision(
+                            (plan.reviewer.provider.clone(), plan.reviewer.model.clone()),
+                            RecordRunEventRequest {
+                                run_id: run.id.clone(),
+                                stage: "reviewing".to_owned(),
+                                summary: format!(
+                                    "An independent session ({} / {}) is reviewing `{head}`.",
+                                    plan.reviewer.provider, plan.reviewer.model
+                                ),
+                                stamp: None,
+                                notice: None,
+                                emit_outbox: false,
+                            },
+                            plan.agents_policy_revision,
+                        )
+                        .await?;
+                    if begun.is_some() {
+                        return Ok(PreparedReviewPlan::RunFresh(plan));
+                    }
+                    tracing::info!(
+                        run_id = %run.id,
+                        attempt = run.attempt,
+                        replan_attempt = attempt + 1,
+                        stale_revision = ?plan.agents_policy_revision,
+                        "settings.agents changed during review planning; replanning before entering reviewing"
+                    );
+                }
+            }
+        }
+        bail!(
+            "Provider agent preferences changed repeatedly during review planning; deferring review dispatch."
+        )
+    }
+
     /// `review_queued -> reviewing -> publish_queued` (or `ready` when `auto_open_pr = false`,
     /// or `needs_you` on changes/escalate).
     async fn step_review(&self, run: &RunRow, cancel: CancellationToken) -> Result<()> {
@@ -11750,28 +12029,15 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await?;
         }
 
-        match self.prepare_review_plan(run, base, head, &repo).await? {
+        match self
+            .prepare_and_begin_review(run, base, head, &repo)
+            .await?
+        {
             PreparedReviewPlan::CarryForward(carried) => {
                 self.commit_carried_review(run, base, head, tree, &carried)
                     .await
             }
             PreparedReviewPlan::RunFresh(plan) => {
-                self.db
-                    .begin_review(
-                        (plan.reviewer.provider.clone(), plan.reviewer.model.clone()),
-                        RecordRunEventRequest {
-                            run_id: run.id.clone(),
-                            stage: "reviewing".to_owned(),
-                            summary: format!(
-                                "An independent session ({} / {}) is reviewing `{head}`.",
-                                plan.reviewer.provider, plan.reviewer.model
-                            ),
-                            stamp: None,
-                            notice: None,
-                            emit_outbox: false,
-                        },
-                    )
-                    .await?;
                 match self
                     .execute_fresh_review(run, base, head, &repo, &plan, None, None, None, cancel)
                     .instrument(
@@ -14515,5 +14781,1779 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn disconnected_provider_cannot_be_dispatched_for_review_or_tie_breaker_from_historical_coding_prefs(
+    ) {
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
+        use order_up_adapters::paseo::{PaseoCliClient, PaseoConfig};
+        use order_up_adapters::AdapterResult;
+        use order_up_core::provider_onboarding::{
+            ConnectionUse, ProviderHostMode, ProviderInstanceId,
+        };
+        use order_up_db::{
+            InsertRunRequest, OrderUpWriteDb, RecordCodingSessionRequest, RecordRoundRequest,
+        };
+
+        struct StaticPaseoProvidersRunner;
+
+        #[async_trait::async_trait]
+        impl CommandRunner for StaticPaseoProvidersRunner {
+            async fn run(&self, _spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let payload = serde_json::json!([
+                    { "provider": "kitchen-claude", "available": true },
+                    { "provider": "kitchen-codex", "available": true },
+                    { "provider": "kitchen-maple", "available": true }
+                ])
+                .to_string()
+                .into_bytes();
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: payload,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let agents_path = tmp.path().join("agents.toml");
+        std::fs::write(
+            &agents_path,
+            r#"
+default_order = ["kitchen-claude", "kitchen-codex", "kitchen-maple"]
+
+[providers.kitchen-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5-5"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "maple"
+models = ["maple/glm-5.0"]
+"#,
+        )
+        .unwrap();
+
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+
+        let cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": state_dir,
+            "agents_policy_file": agents_path,
+            "runtime": "remote",
+            "owner": "tee8z",
+            "remote_paseo_cwd": "/home/paseo/assistant",
+        }))
+        .unwrap();
+        let mut deps =
+            crate::controller::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        deps.paseo = Arc::new(PaseoCliClient::new(
+            Arc::new(StaticPaseoProvidersRunner),
+            PaseoConfig::new(tmp.path().join("paseo")),
+        ));
+        let controller = crate::controller::Controller::new(deps);
+        let ctx = controller.pipeline_context();
+
+        // Insert a run sitting in `review_queued` (passes executing-stage disconnect check)
+        // with historical `coding.preferences` pinning `kitchen-maple` as reviewer and
+        // recording a historical `coder_bound_agent_id`.
+        let run_uuid = Uuid::new_v4();
+        let run_id = run_uuid.to_string();
+        let _ = db
+            .insert_run(InsertRunRequest {
+                run_id: Some(run_id.clone()),
+                issue_id: 9001,
+                identifier: "TEST-9001".to_owned(),
+                title: "Verify disconnect enforcement on queued review".to_owned(),
+                instructions: "Test instructions".to_owned(),
+                fingerprint: "fp-9001".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: "ph-9001".to_owned(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "review_queued".to_owned(),
+                initial_summary: "waiting for review".to_owned(),
+            })
+            .await
+            .unwrap();
+        let historical_bound_id =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let historical_prefs_json = serde_json::json!({
+            "coder": "kitchen-claude",
+            "reviewer": "kitchen-maple",
+            "order": ["kitchen-maple", "kitchen-codex", "kitchen-claude"],
+            "disabled": [],
+            "coder_bound_agent_id": historical_bound_id
+        })
+        .to_string();
+        db.record_coding_session(RecordCodingSessionRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            session: Uuid::new_v4().to_string(),
+            base: "base111".to_owned(),
+            bundle: String::new(),
+            provider: "kitchen-claude".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            preferences_json: historical_prefs_json.clone(),
+            deadline_unix: 0.0,
+            agent_id: None,
+            coder_family: Some("anthropic".to_owned()),
+        })
+        .await
+        .unwrap();
+
+        // Unforced disconnect of `kitchen-maple` succeeds while the run is waiting in
+        // `review_queued` and records `kitchen-maple` in `settings.agents.disabled`,
+        // while Paseo still reports `kitchen-maple` available (retained cook credentials).
+        let maple_cook = ProviderInstanceId::parse("kitchen-maple").unwrap();
+        let disconnect_outcome = crate::provider_onboarding::disconnect_provider(
+            &db,
+            &StaticPaseoProvidersRunner,
+            ProviderHostMode::LocalBuilder,
+            &maple_cook,
+            crate::provider_onboarding::DisconnectProviderRequest {
+                uses: vec![ConnectionUse::AutonomousCoding],
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(disconnect_outcome.effect.disables_future_jobs);
+
+        let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+        let PreparedReviewPlan::RunFresh(plan) = ctx
+            .prepare_review_plan(&run, "base111", "head111", tmp.path())
+            .await
+            .unwrap()
+        else {
+            panic!("expected fresh review plan");
+        };
+        assert_eq!(
+            plan.reviewer.provider, "kitchen-codex",
+            "disconnected kitchen-maple must not be selected for review despite historical coding.preferences pin"
+        );
+        assert!(plan.prefs.disabled.contains(&"kitchen-maple".to_owned()));
+        assert_eq!(
+            plan.author_participant.bound_agent_id.as_deref(),
+            Some(historical_bound_id),
+            "historical coder_bound_agent_id evidence must remain intact"
+        );
+
+        // Now test tie-breaker dispatch on attempt 2 where author=kitchen-claude and
+        // prior reviewer=kitchen-codex: the ONLY third-party provider is disconnected
+        // `kitchen-maple`, so `resolve_review_deadlock` MUST escalate as unavailable
+        // instead of dispatching `kitchen-maple`.
+        let stamp = format_utc_seconds(db.now());
+        db.record_round(RecordRoundRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            round: 1,
+            kind: "review".to_owned(),
+            head: Some("head111".to_owned()),
+            started: stamp.clone(),
+            finished: Some(stamp),
+            outcome: Some("changes".to_owned()),
+            detail: Some(
+                serde_json::json!({
+                    "coder": {
+                        "provider": "kitchen-claude",
+                        "model": "claude-opus-5-5",
+                        "family": "anthropic"
+                    },
+                    "reviewer": {
+                        "provider": "kitchen-codex",
+                        "model": "gpt-6.3-astra",
+                        "family": "openai"
+                    }
+                })
+                .to_string(),
+            ),
+            reviewer_provider: Some("kitchen-codex".to_owned()),
+        })
+        .await
+        .unwrap();
+        let mut attempt2_run = run.clone();
+        attempt2_run.attempt = 2;
+        let prior_rev = ReviewRevisionContext {
+            revision: Some(1),
+            from_attempt: 1,
+            from_head: "head111".to_owned(),
+            from_base: "base111".to_owned(),
+            published_branch: None,
+            decisions_honored: None,
+            findings: vec![],
+            finding_fingerprints: vec![],
+            non_disputable_rule_refs: vec![],
+            non_disputable_indices: vec![],
+            reviewer_provider: Some("kitchen-codex".to_owned()),
+            reviewer_model: Some("gpt-6.3-astra".to_owned()),
+            participating_reviewers: vec![RecordedParticipant {
+                provider: "kitchen-codex".to_owned(),
+                model: "gpt-6.3-astra".to_owned(),
+                family: Some("openai".to_owned()),
+                bound_agent_id: None,
+            }],
+        };
+        let fid = order_up_core::review_disputes::FindingId::parse("F1").unwrap();
+        let finding = order_up_adapters::paseo::ReviewFinding {
+            severity: "major".to_owned(),
+            file: "src/lib.rs".to_owned(),
+            line: 10,
+            summary: "Example disputed finding".to_owned(),
+            rule_ref: None,
+            repeat_violation: false,
+            deterministic_check_candidate: false,
+            lens: None,
+        };
+        let response = order_up_core::review_disputes::DisputedFindingResponse::new(
+            fid,
+            order_up_core::review_disputes::DisputeReason::FalsePositive,
+            "src/lib.rs:10",
+            "Not a bug",
+        )
+        .unwrap();
+        let upheld = vec![crate::review_disputes::UpheldDisputeEntry {
+            dispute: crate::review_disputes::ActiveDispute {
+                finding_id: fid,
+                original_finding: finding,
+                original_fingerprint: None,
+                response,
+            },
+            reviewer_rationale: "Still looks wrong".to_owned(),
+        }];
+        let mut parsed = order_up_adapters::paseo::ReviewVerdict {
+            verdict: "changes".to_owned(),
+            findings: vec![],
+            test_integrity: order_up_adapters::paseo::TestIntegrity {
+                weakened: false,
+                hardcoded_or_special_cased: false,
+                notes: String::new(),
+            },
+            within_task_scope: true,
+            decisions_honored: None,
+            browser_criteria: None,
+            review_checks: None,
+            dispute_resolutions: None,
+            efficiency: None,
+            assumptions: Vec::new(),
+        };
+        let mut decision = "changes".to_owned();
+        let mut checkouts = Vec::new();
+        let mut tracked = Vec::new();
+        let teardown = std::sync::Mutex::new(ReviewTeardownProgress::default());
+        let cancel_tok = CancellationToken::new();
+        let current_participants = vec![RecordedParticipant {
+            provider: "kitchen-codex".to_owned(),
+            model: "gpt-6.3-astra".to_owned(),
+            family: Some("openai".to_owned()),
+            bound_agent_id: None,
+        }];
+        let outcome = ctx
+            .resolve_review_deadlock(
+                &attempt2_run,
+                run_uuid,
+                &plan,
+                &current_participants,
+                Some(&prior_rev),
+                "base111",
+                "head222",
+                tmp.path(),
+                "",
+                "",
+                None,
+                None,
+                &upheld,
+                crate::review_disputes::IndependentChangesContext::default(),
+                &mut parsed,
+                &mut decision,
+                &mut checkouts,
+                &mut tracked,
+                &teardown,
+                None,
+                &cancel_tok,
+            )
+            .await
+            .unwrap();
+        match outcome {
+            DeadlockResolutionOutcome::EscalateToHuman(esc) => {
+                assert_eq!(
+                    esc.record["status"], "unavailable",
+                    "disconnected kitchen-maple must not be dispatched as tie-breaker: {:?}",
+                    esc.record
+                );
+            }
+            DeadlockResolutionOutcome::Resolved(res) => {
+                panic!(
+                    "expected unavailable escalation instead of dispatching disconnected tie-breaker: {:?}",
+                    res.record
+                );
+            }
+            DeadlockResolutionOutcome::Cancelled => panic!("unexpected cancellation"),
+        }
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn review_begin_guards_agents_policy_revision_and_replans_on_concurrent_disconnect() {
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
+        use order_up_adapters::paseo::{PaseoCliClient, PaseoConfig};
+        use order_up_adapters::AdapterResult;
+        use order_up_core::provider_onboarding::{
+            ConnectionUse, ProviderHostMode, ProviderInstanceId,
+        };
+        use order_up_db::{InsertRunRequest, OrderUpWriteDb, RecordCodingSessionRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DisconnectMidPlanningRunner {
+            db: OrderUpWriteDb,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for DisconnectMidPlanningRunner {
+            async fn run(&self, _spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call_idx == 0 {
+                    // Simulate an unforced provider disconnect committing while the run
+                    // is still in `review_queued` and `prepare_review_plan` is awaiting
+                    // `available_providers()`.
+                    let maple_cook = ProviderInstanceId::parse("kitchen-maple").unwrap();
+                    let outcome = crate::provider_onboarding::disconnect_provider(
+                        &self.db,
+                        self,
+                        ProviderHostMode::LocalBuilder,
+                        &maple_cook,
+                        crate::provider_onboarding::DisconnectProviderRequest {
+                            uses: vec![ConnectionUse::AutonomousCoding],
+                            force: false,
+                        },
+                    )
+                    .await
+                    .expect("unforced disconnect must succeed while run is still review_queued");
+                    assert!(outcome.effect.disables_future_jobs);
+                }
+                let payload = serde_json::json!([
+                    { "provider": "kitchen-claude", "available": true },
+                    { "provider": "kitchen-codex", "available": true },
+                    { "provider": "kitchen-maple", "available": true }
+                ])
+                .to_string()
+                .into_bytes();
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: payload,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let agents_path = tmp.path().join("agents.toml");
+        std::fs::write(
+            &agents_path,
+            r#"
+default_order = ["kitchen-claude", "kitchen-codex", "kitchen-maple"]
+
+[providers.kitchen-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5-5"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "maple"
+models = ["maple/glm-5.0"]
+"#,
+        )
+        .unwrap();
+
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+
+        let cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": state_dir,
+            "agents_policy_file": agents_path,
+            "runtime": "remote",
+            "owner": "tee8z",
+            "remote_paseo_cwd": "/home/paseo/assistant",
+        }))
+        .unwrap();
+        let mut deps =
+            crate::controller::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        let race_runner = Arc::new(DisconnectMidPlanningRunner {
+            db: db.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        deps.paseo = Arc::new(PaseoCliClient::new(
+            Arc::clone(&race_runner) as Arc<dyn CommandRunner>,
+            PaseoConfig::new(tmp.path().join("paseo")),
+        ));
+        let controller = crate::controller::Controller::new(deps);
+        let ctx = controller.pipeline_context();
+
+        let run_id = Uuid::new_v4().to_string();
+        let _ = db
+            .insert_run(InsertRunRequest {
+                run_id: Some(run_id.clone()),
+                issue_id: 9002,
+                identifier: "TEST-9002".to_owned(),
+                title: "Guard review_queued -> reviewing against concurrent disconnect".to_owned(),
+                instructions: "Test instructions".to_owned(),
+                fingerprint: "fp-9002".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: "ph-9002".to_owned(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "review_queued".to_owned(),
+                initial_summary: "waiting for review".to_owned(),
+            })
+            .await
+            .unwrap();
+        db.record_coding_session(RecordCodingSessionRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            session: Uuid::new_v4().to_string(),
+            base: "base111".to_owned(),
+            bundle: String::new(),
+            provider: "kitchen-claude".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            preferences_json: serde_json::json!({
+                "coder": "kitchen-claude",
+                "reviewer": "kitchen-maple",
+                "order": ["kitchen-maple", "kitchen-codex", "kitchen-claude"],
+                "disabled": []
+            })
+            .to_string(),
+            deadline_unix: 0.0,
+            agent_id: None,
+            coder_family: Some("anthropic".to_owned()),
+        })
+        .await
+        .unwrap();
+
+        let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+        let PreparedReviewPlan::RunFresh(plan) = ctx
+            .prepare_and_begin_review(&run, "base111", "head111", tmp.path())
+            .await
+            .unwrap()
+        else {
+            panic!("expected fresh review plan after replan");
+        };
+        assert_eq!(
+            race_runner.calls.load(Ordering::SeqCst),
+            2,
+            "begin_review_if_agents_revision must reject the stale plan and trigger exactly one replan"
+        );
+        assert_eq!(
+            plan.reviewer.provider, "kitchen-codex",
+            "replanned review must not dispatch kitchen-maple disconnected mid-planning"
+        );
+        assert!(plan.prefs.disabled.contains(&"kitchen-maple".to_owned()));
+        assert_eq!(plan.agents_policy_revision, Some(1));
+
+        // Run is now atomically in `reviewing`, so subsequent unforced disconnect MUST block.
+        let run_after = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+        assert_eq!(run_after.stage, "reviewing");
+        let codex_cook = ProviderInstanceId::parse("kitchen-codex").unwrap();
+        let blocked = crate::provider_onboarding::disconnect_provider(
+            &db,
+            race_runner.as_ref(),
+            ProviderHostMode::LocalBuilder,
+            &codex_cook,
+            crate::provider_onboarding::DisconnectProviderRequest {
+                uses: vec![ConnectionUse::AutonomousCoding],
+                force: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(blocked, order_up_core::OrderUpError::Conflict(_)));
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn parallel_review_replan_handles_carry_forward_multiple_changes_and_bounded_churn() {
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
+        use order_up_adapters::paseo::{PaseoCliClient, PaseoConfig};
+        use order_up_adapters::AdapterResult;
+        use order_up_core::provider_onboarding::{
+            ConnectionUse, ProviderHostMode, ProviderInstanceId,
+        };
+        use order_up_db::{
+            InsertRunRequest, MarkChangeIdentityReviewedRequest, OrderUpWriteDb,
+            RecordChangeIdentityRequest, RecordCodingSessionRequest,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        enum MutateMode {
+            DisconnectOnce(&'static str),
+            DisconnectTwice(&'static str, &'static str),
+            AlwaysBumpRevision,
+        }
+
+        struct ScriptedPolicyRunner {
+            db: OrderUpWriteDb,
+            calls: AtomicUsize,
+            mode: MutateMode,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for ScriptedPolicyRunner {
+            async fn run(&self, _spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                match &self.mode {
+                    MutateMode::DisconnectOnce(p0) => {
+                        if idx == 0 {
+                            let id = ProviderInstanceId::parse(p0).unwrap();
+                            crate::provider_onboarding::disconnect_provider(
+                                &self.db,
+                                self,
+                                ProviderHostMode::LocalBuilder,
+                                &id,
+                                crate::provider_onboarding::DisconnectProviderRequest {
+                                    uses: vec![ConnectionUse::AutonomousCoding],
+                                    force: true,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    MutateMode::DisconnectTwice(p0, p1) => {
+                        if idx == 0 || idx == 1 {
+                            let p = if idx == 0 { *p0 } else { *p1 };
+                            let id = ProviderInstanceId::parse(p).unwrap();
+                            crate::provider_onboarding::disconnect_provider(
+                                &self.db,
+                                self,
+                                ProviderHostMode::LocalBuilder,
+                                &id,
+                                crate::provider_onboarding::DisconnectProviderRequest {
+                                    uses: vec![ConnectionUse::AutonomousCoding],
+                                    force: true,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    MutateMode::AlwaysBumpRevision => {
+                        self.db
+                            .set_setting(
+                                "agents".to_owned(),
+                                serde_json::json!({
+                                    "disabled": [],
+                                    "revision": (idx as u64) + 1
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                let payload = serde_json::json!([
+                    { "provider": "kitchen-claude", "available": true },
+                    { "provider": "kitchen-codex", "available": true },
+                    { "provider": "kitchen-maple", "available": true },
+                    { "provider": "kitchen-gemini", "available": true }
+                ])
+                .to_string()
+                .into_bytes();
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: payload,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        async fn build_harness(
+            mode: MutateMode,
+        ) -> (
+            tempfile::TempDir,
+            OrderUpWriteDb,
+            CancellationToken,
+            tokio::task::JoinHandle<()>,
+            Arc<ScriptedPolicyRunner>,
+            PipelineContext,
+            RunRow,
+        ) {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state_dir = tmp.path().join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let agents_path = tmp.path().join("agents.toml");
+            std::fs::write(
+                &agents_path,
+                r#"
+default_order = ["kitchen-claude", "kitchen-maple", "kitchen-codex", "kitchen-gemini"]
+
+[providers.kitchen-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5-5"]
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "maple"
+models = ["maple/glm-5.0"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+
+[providers.kitchen-gemini]
+adapter = "gemini"
+family = "google"
+models = ["gemini-3.5-pro"]
+"#,
+            )
+            .unwrap();
+            let db_path = tmp.path().join("runs.sqlite3");
+            let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+            let writer_cancel = CancellationToken::new();
+            let writer_handle = tokio::spawn({
+                let writer_cancel = writer_cancel.clone();
+                async move {
+                    let _ = writer.run(writer_cancel).await;
+                }
+            });
+            let cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+                "state": state_dir,
+                "agents_policy_file": agents_path,
+                "runtime": "remote",
+                "owner": "tee8z",
+                "remote_paseo_cwd": "/home/paseo/assistant",
+            }))
+            .unwrap();
+            let mut deps =
+                crate::controller::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+            let runner = Arc::new(ScriptedPolicyRunner {
+                db: db.clone(),
+                calls: AtomicUsize::new(0),
+                mode,
+            });
+            deps.paseo = Arc::new(PaseoCliClient::new(
+                Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                PaseoConfig::new(tmp.path().join("paseo")),
+            ));
+            let controller = crate::controller::Controller::new(deps);
+            let ctx = controller.pipeline_context();
+            let run_id = Uuid::new_v4().to_string();
+            let _ = db
+                .insert_run(InsertRunRequest {
+                    run_id: Some(run_id.clone()),
+                    issue_id: 9010,
+                    identifier: "TEST-9010".to_owned(),
+                    title: "Parallel review replanning guard".to_owned(),
+                    instructions: "Test instructions".to_owned(),
+                    fingerprint: "fp-9010".to_owned(),
+                    target_id: "demo".to_owned(),
+                    profile_hash: "ph-9010".to_owned(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: None,
+                    feedback_parent: None,
+                    attach_kind: None,
+                    initial_stage: "verifying".to_owned(),
+                    initial_summary: "verifying".to_owned(),
+                })
+                .await
+                .unwrap();
+            db.record_coding_session(RecordCodingSessionRequest {
+                run_id: run_id.clone(),
+                attempt: 1,
+                session: Uuid::new_v4().to_string(),
+                base: "base111".to_owned(),
+                bundle: String::new(),
+                provider: "kitchen-claude".to_owned(),
+                model: "claude-opus-5-5".to_owned(),
+                preferences_json: serde_json::json!({
+                    "coder": "kitchen-claude",
+                    "reviewer": "kitchen-maple",
+                    "order": ["kitchen-maple", "kitchen-codex", "kitchen-gemini", "kitchen-claude"],
+                    "disabled": []
+                })
+                .to_string(),
+                deadline_unix: 0.0,
+                agent_id: None,
+                coder_family: Some("anthropic".to_owned()),
+            })
+            .await
+            .unwrap();
+            let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+            (tmp, db, writer_cancel, writer_handle, runner, ctx, run)
+        }
+
+        // Case 1: Replanning transitions from RunFresh (kitchen-maple) to CarryForward
+        // (matching a prior passing kitchen-codex review) after kitchen-maple is
+        // disconnected mid-planning. Must return CarryForward instead of retaining
+        // the stale RunFresh plan, and must NOT remember kitchen-maple.
+        {
+            let (tmp, db, cancel, handle, runner, ctx, run) =
+                build_harness(MutateMode::DisconnectOnce("kitchen-maple")).await;
+            let carry_patch_id = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+            db.record_change_identity(RecordChangeIdentityRequest {
+                run_id: run.id.clone(),
+                attempt: 1,
+                head: "head_prior".to_owned(),
+                base: "base111".to_owned(),
+                patch_id: carry_patch_id.to_owned(),
+                changed_paths: vec!["src/lib.rs".to_owned()],
+                recorded_at: "2026-12-30T00:00:00Z".to_owned(),
+            })
+            .await
+            .unwrap();
+            let prior_review_detail = serde_json::json!({
+                "assignment_version": 1,
+                "role": "review",
+                "independence": "other-provider",
+                "coder": { "provider": "kitchen-claude", "model": "claude-opus-5-5" },
+                "reviewer": { "provider": "kitchen-codex", "model": "gpt-6.3-astra" },
+                "decision": "pass"
+            })
+            .to_string();
+            db.mark_change_identity_reviewed(MarkChangeIdentityReviewedRequest {
+                run_id: run.id.clone(),
+                attempt: 1,
+                head: "head_prior".to_owned(),
+                review_detail: prior_review_detail,
+            })
+            .await
+            .unwrap();
+            db.record_change_identity(RecordChangeIdentityRequest {
+                run_id: run.id.clone(),
+                attempt: 1,
+                head: "head_current".to_owned(),
+                base: "base111".to_owned(),
+                patch_id: carry_patch_id.to_owned(),
+                changed_paths: vec!["src/lib.rs".to_owned()],
+                recorded_at: "2026-12-30T00:01:00Z".to_owned(),
+            })
+            .await
+            .unwrap();
+
+            let plan = ctx
+                .prepare_validated_parallel_review_plan(&run, "base111", "head_current", tmp.path())
+                .await
+                .unwrap();
+            match plan {
+                PreparedReviewPlan::CarryForward(carried) => {
+                    assert_eq!(carried.prior_head, "head_prior");
+                    assert_eq!(carried.patch_id, carry_patch_id);
+                    assert_eq!(carried.agents_policy_revision, Some(1));
+                }
+                PreparedReviewPlan::RunFresh(stale) => {
+                    panic!(
+                        "expected CarryForward after replanning, got stale RunFresh({})",
+                        stale.reviewer.provider
+                    );
+                }
+            }
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+            assert!(
+                db.remembered_models_for_test().await.unwrap().is_empty(),
+                "stale RunFresh reviewer must not be remembered before CarryForward replan"
+            );
+            cancel.cancel();
+            let _ = handle.await;
+        }
+
+        // Case 2: Second policy change during replanning (kitchen-maple disconnected
+        // during attempt 0, kitchen-codex disconnected during attempt 1) MUST NOT
+        // launch kitchen-codex; must replan a third time and validate kitchen-gemini.
+        {
+            let (tmp, db, cancel, handle, runner, ctx, run) = build_harness(
+                MutateMode::DisconnectTwice("kitchen-maple", "kitchen-codex"),
+            )
+            .await;
+            let PreparedReviewPlan::RunFresh(plan) = ctx
+                .prepare_validated_parallel_review_plan(&run, "base111", "head_twice", tmp.path())
+                .await
+                .unwrap()
+            else {
+                panic!("expected validated RunFresh after two concurrent disconnects");
+            };
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(plan.reviewer.provider, "kitchen-gemini");
+            assert_eq!(plan.agents_policy_revision, Some(2));
+            assert_eq!(
+                db.remembered_models_for_test().await.unwrap(),
+                vec![("kitchen-gemini".to_owned(), "gemini-3.5-pro".to_owned())]
+            );
+            cancel.cancel();
+            let _ = handle.await;
+        }
+
+        // Case 3: Repeated policy churn across all retries MUST fail safely with
+        // bounded deferral (so step_verify falls back to serial verification) and
+        // remember zero stale reviewer models.
+        {
+            let (tmp, db, cancel, handle, runner, ctx, run) =
+                build_harness(MutateMode::AlwaysBumpRevision).await;
+            let err = ctx
+                .prepare_validated_parallel_review_plan(&run, "base111", "head_churn", tmp.path())
+                .await
+                .err()
+                .expect("repeated policy churn must return bounded error");
+            assert!(
+                err.to_string().contains("changed repeatedly"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 4);
+            assert!(
+                db.remembered_models_for_test().await.unwrap().is_empty(),
+                "bounded policy-churn deferral must not remember any stale model"
+            );
+            cancel.cancel();
+            let _ = handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_key_agents_policy_rejected_at_planning_and_authorization_boundaries() {
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
+        use order_up_adapters::paseo::{PaseoCliClient, PaseoConfig};
+        use order_up_adapters::AdapterResult;
+        use order_up_db::{InsertRunRequest, OrderUpWriteDb, RecordCodingSessionRequest};
+
+        struct AllAvailableRunner;
+
+        #[async_trait::async_trait]
+        impl CommandRunner for AllAvailableRunner {
+            async fn run(&self, _spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let payload = serde_json::json!([
+                    { "provider": "kitchen-claude", "available": true },
+                    { "provider": "kitchen-codex", "available": true },
+                    { "provider": "kitchen-maple", "available": true }
+                ])
+                .to_string()
+                .into_bytes();
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: payload,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let agents_path = tmp.path().join("agents.toml");
+        std::fs::write(
+            &agents_path,
+            r#"
+default_order = ["kitchen-claude", "kitchen-maple", "kitchen-codex"]
+
+[providers.kitchen-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5-5"]
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "maple"
+models = ["maple/glm-5.0"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+"#,
+        )
+        .unwrap();
+
+        let db_path = tmp.path().join("runs.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_handle = tokio::spawn({
+            let writer_cancel = writer_cancel.clone();
+            async move {
+                let _ = writer.run(writer_cancel).await;
+            }
+        });
+
+        let cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+            "state": state_dir,
+            "agents_policy_file": agents_path,
+            "runtime": "remote",
+            "owner": "tee8z",
+            "remote_paseo_cwd": "/home/paseo/assistant",
+        }))
+        .unwrap();
+        let mut deps =
+            crate::controller::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+        deps.paseo = Arc::new(PaseoCliClient::new(
+            Arc::new(AllAvailableRunner),
+            PaseoConfig::new(tmp.path().join("paseo")),
+        ));
+        let controller = crate::controller::Controller::new(deps);
+        let ctx = controller.pipeline_context();
+
+        let run_id = Uuid::new_v4().to_string();
+        let _ = db
+            .insert_run(InsertRunRequest {
+                run_id: Some(run_id.clone()),
+                issue_id: 9011,
+                identifier: "TEST-9011".to_owned(),
+                title: "Strict duplicate-key agents policy boundary".to_owned(),
+                instructions: "Test instructions".to_owned(),
+                fingerprint: "fp-9011".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: "ph-9011".to_owned(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "review_queued".to_owned(),
+                initial_summary: "waiting".to_owned(),
+            })
+            .await
+            .unwrap();
+        db.record_coding_session(RecordCodingSessionRequest {
+            run_id: run_id.clone(),
+            attempt: 1,
+            session: Uuid::new_v4().to_string(),
+            base: "base111".to_owned(),
+            bundle: String::new(),
+            provider: "kitchen-claude".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            preferences_json: serde_json::json!({
+                "coder": "kitchen-claude",
+                "reviewer": "kitchen-maple",
+                "disabled": []
+            })
+            .to_string(),
+            deadline_unix: 0.0,
+            agent_id: None,
+            coder_family: Some("anthropic".to_owned()),
+        })
+        .await
+        .unwrap();
+        let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+
+        for ambiguous_json in [
+            r#"{"disabled":["kitchen-maple"],"disabled":[],"revision":1}"#,
+            r#"{"revision":1,"revision":2,"disabled":[]}"#,
+        ] {
+            db.set_raw_setting_for_test("agents".to_owned(), ambiguous_json.to_owned())
+                .await
+                .unwrap();
+            assert!(
+                ctx.prepare_review_plan(&run, "base111", "head111", tmp.path())
+                    .await
+                    .is_err(),
+                "prepare_review_plan must reject duplicate-key settings.agents: {ambiguous_json}"
+            );
+            assert!(
+                ctx.prepare_validated_parallel_review_plan(&run, "base111", "head111", tmp.path())
+                    .await
+                    .is_err(),
+                "prepare_validated_parallel_review_plan must reject duplicate-key settings.agents: {ambiguous_json}"
+            );
+            assert!(
+                ctx.prepare_and_begin_review(&run, "base111", "head111", tmp.path())
+                    .await
+                    .is_err(),
+                "prepare_and_begin_review must reject duplicate-key settings.agents: {ambiguous_json}"
+            );
+            assert!(
+                db.begin_review_if_agents_revision(
+                    ("kitchen-maple".to_owned(), "maple/glm-5.0".to_owned()),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "reviewing".to_owned(),
+                        summary: "review".to_owned(),
+                        stamp: None,
+                        notice: None,
+                        emit_outbox: false,
+                    },
+                    Some(1),
+                )
+                .await
+                .is_err(),
+                "begin_review_if_agents_revision must reject duplicate-key settings.agents: {ambiguous_json}"
+            );
+            assert!(
+                db.remember_models_if_agents_revision(
+                    ("kitchen-maple".to_owned(), "maple/glm-5.0".to_owned()),
+                    Some(1),
+                )
+                .await
+                .is_err(),
+                "remember_models_if_agents_revision must reject duplicate-key settings.agents: {ambiguous_json}"
+            );
+            let run_still_queued = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+            assert_eq!(run_still_queued.stage, "review_queued");
+            assert!(db.remembered_models_for_test().await.unwrap().is_empty());
+        }
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn coding_assignment_guards_agents_policy_revision_across_both_paths_and_bounded_churn() {
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
+        use order_up_adapters::paseo::{PaseoCliClient, PaseoConfig};
+        use order_up_adapters::AdapterResult;
+        use order_up_core::provider_onboarding::{
+            ConnectionUse, ProviderHostMode, ProviderInstanceId,
+        };
+        use order_up_db::{InsertRunRequest, OrderUpWriteDb};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        enum CoderRaceMode {
+            DisconnectOnce(&'static str),
+            AlwaysBumpRevision,
+        }
+
+        struct CoderRaceRunner {
+            db: OrderUpWriteDb,
+            calls: AtomicUsize,
+            mode: CoderRaceMode,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for CoderRaceRunner {
+            async fn run(&self, _spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.mode {
+                    CoderRaceMode::DisconnectOnce(provider) => {
+                        if idx == 0 {
+                            let id = ProviderInstanceId::parse(provider).unwrap();
+                            crate::provider_onboarding::disconnect_provider(
+                                &self.db,
+                                self,
+                                ProviderHostMode::LocalBuilder,
+                                &id,
+                                crate::provider_onboarding::DisconnectProviderRequest {
+                                    uses: vec![ConnectionUse::AutonomousCoding],
+                                    force: true,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    CoderRaceMode::AlwaysBumpRevision => {
+                        self.db
+                            .set_setting(
+                                "agents".to_owned(),
+                                serde_json::json!({
+                                    "disabled": [],
+                                    "revision": (idx as u64) + 1
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                let payload = serde_json::json!([
+                    { "provider": "kitchen-maple", "available": true },
+                    { "provider": "kitchen-codex", "available": true }
+                ])
+                .to_string()
+                .into_bytes();
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: payload,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        async fn run_coder_case(
+            hosted: bool,
+            mode: CoderRaceMode,
+        ) -> (
+            tempfile::TempDir,
+            OrderUpWriteDb,
+            CancellationToken,
+            tokio::task::JoinHandle<()>,
+            Arc<CoderRaceRunner>,
+            RunRow,
+            Result<CommittedCodingAssignment>,
+        ) {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state_dir = tmp.path().join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let agents_path = tmp.path().join("agents.toml");
+            let adapter = if hosted { "paseo-buzz" } else { "codex" };
+            let runtime = if hosted { "remote" } else { "local" };
+            std::fs::write(
+                &agents_path,
+                format!(
+                    r#"
+default_order = ["kitchen-maple", "kitchen-codex"]
+
+[providers.kitchen-maple]
+adapter = "{adapter}"
+family = "maple"
+models = ["maple/glm-5.0"]
+
+[providers.kitchen-codex]
+adapter = "{adapter}"
+family = "openai"
+models = ["gpt-6.3-astra"]
+"#
+                ),
+            )
+            .unwrap();
+            let db_path = tmp.path().join("runs.sqlite3");
+            let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+            let cancel = CancellationToken::new();
+            let handle = tokio::spawn({
+                let cancel = cancel.clone();
+                async move {
+                    let _ = writer.run(cancel).await;
+                }
+            });
+            let cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+                "state": state_dir,
+                "agents_policy_file": agents_path,
+                "runtime": runtime,
+                "owner": "tee8z",
+                "remote_paseo_cwd": "/home/paseo/assistant",
+            }))
+            .unwrap();
+            let mut deps =
+                crate::controller::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+            let runner = Arc::new(CoderRaceRunner {
+                db: db.clone(),
+                calls: AtomicUsize::new(0),
+                mode,
+            });
+            deps.paseo = Arc::new(PaseoCliClient::new(
+                Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                PaseoConfig::new(tmp.path().join("paseo")),
+            ));
+            let controller = crate::controller::Controller::new(deps);
+            let ctx = controller.pipeline_context();
+            let run_id = Uuid::new_v4().to_string();
+            let _ = db
+                .insert_run(InsertRunRequest {
+                    run_id: Some(run_id.clone()),
+                    issue_id: 9020,
+                    identifier: "TEST-9020".to_owned(),
+                    title: "Guard coding assignment against policy drift".to_owned(),
+                    instructions: "Test instructions".to_owned(),
+                    fingerprint: "fp-9020".to_owned(),
+                    target_id: "demo".to_owned(),
+                    profile_hash: "ph-9020".to_owned(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: None,
+                    feedback_parent: None,
+                    attach_kind: None,
+                    initial_stage: "preparing".to_owned(),
+                    initial_summary: "preparing".to_owned(),
+                })
+                .await
+                .unwrap();
+            let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+            let bundle_path = tmp.path().join("base.bundle");
+            let res = ctx
+                .select_and_commit_coding_assignment(
+                    &run,
+                    "tee8z/demo",
+                    "policy-hash-1",
+                    "base111",
+                    &bundle_path,
+                    None,
+                )
+                .await;
+            (tmp, db, cancel, handle, runner, run, res)
+        }
+
+        // 1. Direct `begin_coding_assignment_if_agents_revision` path:
+        //    absent (`None`) -> forced disconnect of `kitchen-maple` (`revision: 1`)
+        //    during `available_providers()` triggers clean replan onto `kitchen-codex`.
+        {
+            let (_tmp, db, cancel, handle, runner, run, res) =
+                run_coder_case(false, CoderRaceMode::DisconnectOnce("kitchen-maple")).await;
+            let assigned = res.unwrap();
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(assigned.actor.provider, "kitchen-codex");
+            let saved = db
+                .coding_session(&run.id, run.attempt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.provider, "kitchen-codex");
+            assert_eq!(
+                db.remembered_models_for_test().await.unwrap(),
+                vec![("kitchen-codex".to_owned(), "gpt-6.3-astra".to_owned())]
+            );
+            cancel.cancel();
+            let _ = handle.await;
+        }
+
+        // 2. Hosted selecting `begin_coding_assignment_selecting_if_agents_revision` path:
+        //    absent (`None`) -> forced disconnect of `kitchen-maple` during
+        //    `available_providers()` rejects stale selection and replans onto `kitchen-codex`.
+        {
+            let (_tmp, db, cancel, handle, runner, run, res) =
+                run_coder_case(true, CoderRaceMode::DisconnectOnce("kitchen-maple")).await;
+            let assigned = res.unwrap();
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(assigned.actor.provider, "kitchen-codex");
+            let saved = db
+                .coding_session(&run.id, run.attempt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.provider, "kitchen-codex");
+            assert_eq!(
+                db.remembered_models_for_test().await.unwrap(),
+                vec![("kitchen-codex".to_owned(), "gpt-6.3-astra".to_owned())]
+            );
+            cancel.cancel();
+            let _ = handle.await;
+        }
+
+        // 3. Repeated policy churn across all 4 retries MUST fail safely without
+        //    writing any stale coding session or remembered model.
+        {
+            let (_tmp, db, cancel, handle, runner, run, res) =
+                run_coder_case(false, CoderRaceMode::AlwaysBumpRevision).await;
+            let err = res
+                .err()
+                .expect("sustained churn must defer coding dispatch");
+            assert!(err.to_string().contains("changed repeatedly"));
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 4);
+            assert!(
+                db.coding_session(&run.id, run.attempt)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "deferred coding assignment must not persist a stale coding session"
+            );
+            assert!(db.remembered_models_for_test().await.unwrap().is_empty());
+            cancel.cancel();
+            let _ = handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn tie_breaker_reservation_guards_agents_policy_revision_without_spending_budget() {
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
+        use order_up_adapters::paseo::{PaseoCliClient, PaseoConfig};
+        use order_up_adapters::AdapterResult;
+        use order_up_core::provider_onboarding::{
+            ConnectionUse, ProviderHostMode, ProviderInstanceId,
+        };
+        use order_up_db::{InsertRunRequest, OrderUpWriteDb, RecordRoundRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        enum TbRaceMode {
+            DisconnectMapleOnce,
+            AlwaysBumpRevision,
+        }
+
+        struct TbRaceRunner {
+            db: OrderUpWriteDb,
+            calls: AtomicUsize,
+            mode: TbRaceMode,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for TbRaceRunner {
+            async fn run(&self, _spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.mode {
+                    TbRaceMode::DisconnectMapleOnce => {
+                        if idx == 0 {
+                            let maple = ProviderInstanceId::parse("kitchen-maple").unwrap();
+                            crate::provider_onboarding::disconnect_provider(
+                                &self.db,
+                                self,
+                                ProviderHostMode::LocalBuilder,
+                                &maple,
+                                crate::provider_onboarding::DisconnectProviderRequest {
+                                    uses: vec![ConnectionUse::AutonomousCoding],
+                                    force: true,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    TbRaceMode::AlwaysBumpRevision => {
+                        self.db
+                            .set_setting(
+                                "agents".to_owned(),
+                                serde_json::json!({
+                                    "disabled": [],
+                                    "revision": (idx as u64) + 1
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                let payload = serde_json::json!([
+                    { "provider": "kitchen-claude", "available": true },
+                    { "provider": "kitchen-codex", "available": true },
+                    { "provider": "kitchen-maple", "available": true }
+                ])
+                .to_string()
+                .into_bytes();
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: payload,
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _tail_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        async fn run_tb_case(
+            mode: TbRaceMode,
+        ) -> (
+            tempfile::TempDir,
+            OrderUpWriteDb,
+            CancellationToken,
+            tokio::task::JoinHandle<()>,
+            Arc<TbRaceRunner>,
+            RunRow,
+            DeadlockResolutionOutcome,
+        ) {
+            let tmp = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+            let state_dir = tmp.path().join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let agents_path = tmp.path().join("agents.toml");
+            std::fs::write(
+                &agents_path,
+                r#"
+default_order = ["kitchen-claude", "kitchen-codex", "kitchen-maple"]
+
+[providers.kitchen-claude]
+adapter = "claude"
+family = "anthropic"
+models = ["claude-opus-5-5"]
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.3-astra"]
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "maple"
+models = ["maple/glm-5.0"]
+"#,
+            )
+            .unwrap();
+            let db_path = tmp.path().join("runs.sqlite3");
+            let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+            let cancel = CancellationToken::new();
+            let handle = tokio::spawn({
+                let cancel = cancel.clone();
+                async move {
+                    let _ = writer.run(cancel).await;
+                }
+            });
+            let cfg: crate::ControllerConfig = serde_json::from_value(serde_json::json!({
+                "state": state_dir,
+                "agents_policy_file": agents_path,
+                "runtime": "remote",
+                "owner": "tee8z",
+                "remote_paseo_cwd": "/home/paseo/assistant",
+            }))
+            .unwrap();
+            let mut deps =
+                crate::controller::ControllerDeps::production(cfg, Arc::new(db.clone())).unwrap();
+            let runner = Arc::new(TbRaceRunner {
+                db: db.clone(),
+                calls: AtomicUsize::new(0),
+                mode,
+            });
+            deps.paseo = Arc::new(PaseoCliClient::new(
+                Arc::clone(&runner) as Arc<dyn CommandRunner>,
+                PaseoConfig::new(tmp.path().join("paseo")),
+            ));
+            let controller = crate::controller::Controller::new(deps);
+            let ctx = controller.pipeline_context();
+            let policy = ctx.config.load_agent_policy();
+
+            let run_id = Uuid::new_v4().to_string();
+            let _ = db
+                .insert_run(InsertRunRequest {
+                    run_id: Some(run_id.clone()),
+                    issue_id: 9021,
+                    identifier: "TEST-9021".to_owned(),
+                    title: "Guard tie-breaker reservation against policy drift".to_owned(),
+                    instructions: "Test instructions".to_owned(),
+                    fingerprint: "fp-9021".to_owned(),
+                    target_id: "demo".to_owned(),
+                    profile_hash: "ph-9021".to_owned(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: None,
+                    feedback_parent: None,
+                    attach_kind: None,
+                    initial_stage: "reviewing".to_owned(),
+                    initial_summary: "reviewing".to_owned(),
+                })
+                .await
+                .unwrap();
+            let _ = db
+                .record_round(RecordRoundRequest {
+                    run_id: run_id.clone(),
+                    attempt: 1,
+                    round: 1,
+                    kind: "review".to_owned(),
+                    head: Some("head111".to_owned()),
+                    started: "2026-12-30T00:00:00Z".to_owned(),
+                    finished: Some("2026-12-30T00:01:00Z".to_owned()),
+                    outcome: Some("changes".to_owned()),
+                    detail: Some(
+                        serde_json::json!({
+                            "assignment_version": 1,
+                            "role": "review",
+                            "coder": { "provider": "kitchen-claude", "model": "claude-opus-5-5" },
+                            "reviewer": { "provider": "kitchen-codex", "model": "gpt-6.3-astra" },
+                            "decision": "changes"
+                        })
+                        .to_string(),
+                    ),
+                    reviewer_provider: Some("kitchen-codex".to_owned()),
+                })
+                .await
+                .unwrap();
+            let mut run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+            run.attempt = 2;
+
+            let plan = FreshReviewPlan {
+                owner_decisions: Vec::new(),
+                coding: order_up_db::CodingSessionRow {
+                    run_id: run.id.clone(),
+                    attempt: 2,
+                    session: Uuid::new_v4().to_string(),
+                    base: "base111".to_owned(),
+                    bundle: String::new(),
+                    provider: "kitchen-claude".to_owned(),
+                    model: "claude-opus-5-5".to_owned(),
+                    preferences: serde_json::json!({
+                        "coder": "kitchen-claude",
+                        "reviewer": "kitchen-codex",
+                        "disabled": []
+                    })
+                    .to_string(),
+                    deadline: 0.0,
+                    agent_id: None,
+                    coder_family: Some("anthropic".to_owned()),
+                },
+                author: AgentActor {
+                    provider: "kitchen-claude".to_owned(),
+                    model: "claude-opus-5-5".to_owned(),
+                },
+                author_participant: RecordedParticipant {
+                    provider: "kitchen-claude".to_owned(),
+                    model: "claude-opus-5-5".to_owned(),
+                    family: Some("anthropic".to_owned()),
+                    bound_agent_id: None,
+                },
+                policy: Arc::clone(&policy),
+                prefs: policy.effective_preferences(None),
+                available: BTreeSet::new(),
+                cooldowns: BTreeSet::new(),
+                reviewer: AgentActor {
+                    provider: "kitchen-codex".to_owned(),
+                    model: "gpt-6.3-astra".to_owned(),
+                },
+                independence: crate::config::ReviewIndependence::OtherProvider,
+                second: None,
+                identity: None,
+                target: None,
+                review_session: Uuid::new_v4(),
+                started_stamp: "2026-12-30T00:02:00Z".to_owned(),
+                agents_policy_revision: None,
+            };
+            let current_participants = vec![RecordedParticipant {
+                provider: "kitchen-codex".to_owned(),
+                model: "gpt-6.3-astra".to_owned(),
+                family: Some("openai".to_owned()),
+                bound_agent_id: None,
+            }];
+            let prior_rev = ReviewRevisionContext {
+                revision: Some(1),
+                from_attempt: 1,
+                from_head: "head111".to_owned(),
+                from_base: "base111".to_owned(),
+                published_branch: None,
+                decisions_honored: None,
+                findings: vec![],
+                finding_fingerprints: vec![],
+                non_disputable_rule_refs: vec![],
+                non_disputable_indices: vec![],
+                reviewer_provider: Some("kitchen-codex".to_owned()),
+                reviewer_model: Some("gpt-6.3-astra".to_owned()),
+                participating_reviewers: current_participants.clone(),
+            };
+            let fid = order_up_core::review_disputes::FindingId::parse("F1").unwrap();
+            let finding = order_up_adapters::paseo::ReviewFinding {
+                severity: "major".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 10,
+                summary: "Example disputed finding".to_owned(),
+                rule_ref: None,
+                repeat_violation: false,
+                deterministic_check_candidate: false,
+                lens: None,
+            };
+            let response = order_up_core::review_disputes::DisputedFindingResponse::new(
+                fid,
+                order_up_core::review_disputes::DisputeReason::FalsePositive,
+                "src/lib.rs:10",
+                "Not a bug",
+            )
+            .unwrap();
+            let upheld = vec![crate::review_disputes::UpheldDisputeEntry {
+                dispute: crate::review_disputes::ActiveDispute {
+                    finding_id: fid,
+                    original_finding: finding,
+                    original_fingerprint: None,
+                    response,
+                },
+                reviewer_rationale: "Still looks wrong".to_owned(),
+            }];
+            let mut parsed = order_up_adapters::paseo::ReviewVerdict {
+                verdict: "changes".to_owned(),
+                findings: vec![],
+                test_integrity: order_up_adapters::paseo::TestIntegrity {
+                    weakened: false,
+                    hardcoded_or_special_cased: false,
+                    notes: String::new(),
+                },
+                within_task_scope: true,
+                decisions_honored: None,
+                browser_criteria: None,
+                review_checks: None,
+                dispute_resolutions: None,
+                efficiency: None,
+                assumptions: Vec::new(),
+            };
+            let mut decision = "changes".to_owned();
+            let mut checkouts = Vec::new();
+            let mut tracked = Vec::new();
+            let teardown = std::sync::Mutex::new(ReviewTeardownProgress::default());
+            let cancel_tok = CancellationToken::new();
+
+            let outcome = ctx
+                .resolve_review_deadlock(
+                    &run,
+                    Uuid::parse_str(&run.id).unwrap(),
+                    &plan,
+                    &current_participants,
+                    Some(&prior_rev),
+                    "base111",
+                    "head222",
+                    tmp.path(),
+                    "",
+                    "",
+                    None,
+                    None,
+                    &upheld,
+                    crate::review_disputes::IndependentChangesContext::default(),
+                    &mut parsed,
+                    &mut decision,
+                    &mut checkouts,
+                    &mut tracked,
+                    &teardown,
+                    None,
+                    &cancel_tok,
+                )
+                .await
+                .unwrap();
+            (tmp, db, cancel, handle, runner, run, outcome)
+        }
+
+        // 1. Absent (`None`) -> forced disconnect of `kitchen-maple` (`revision: 1`)
+        //    during `available_providers()`: reservation rejects stale plan,
+        //    replan sees no eligible independent provider and escalates
+        //    `unavailable` WITHOUT spending the 1-per-run budget or remembering
+        //    `kitchen-maple`.
+        {
+            let (_tmp, db, cancel, handle, runner, run, outcome) =
+                run_tb_case(TbRaceMode::DisconnectMapleOnce).await;
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+            match outcome {
+                DeadlockResolutionOutcome::EscalateToHuman(esc) => {
+                    assert_eq!(esc.record["status"], "unavailable");
+                }
+                DeadlockResolutionOutcome::Resolved(res) => {
+                    panic!(
+                        "expected unavailable escalation after replan, got Resolved({:?})",
+                        res.record
+                    );
+                }
+                DeadlockResolutionOutcome::Cancelled => panic!("unexpected cancellation"),
+            }
+            assert!(
+                db.read_handle()
+                    .run_worker_sessions(&run.id)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "rejected tie-breaker reservation must NOT spend the one-per-run budget"
+            );
+            assert!(db.remembered_models_for_test().await.unwrap().is_empty());
+
+            // Prove the 1-per-run budget is still genuinely available for a valid
+            // reservation matching current revision `Some(1)`.
+            let reserved = db
+                .reserve_tie_breaker_session_if_agents_revision(
+                    ("kitchen-gemini".to_owned(), "gemini-3.5-pro".to_owned()),
+                    order_up_db::RecordWorkerSessionRequest {
+                        run_id: run.id.clone(),
+                        attempt: run.attempt,
+                        role: "tie-breaker".to_owned(),
+                        session_uuid: Uuid::new_v4().to_string(),
+                        agent_id: None,
+                        workspace_id: None,
+                        provider: "kitchen-gemini".to_owned(),
+                        model: "gemini-3.5-pro".to_owned(),
+                        status: "running".to_owned(),
+                        outcome: None,
+                    },
+                    Some(1),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                reserved,
+                Some(order_up_db::TieBreakerReservation::Reserved)
+            ));
+            cancel.cancel();
+            let _ = handle.await;
+        }
+
+        // 2. Repeated policy churn across all 4 retries escalates `policy_conflict`
+        //    with zero spent tie-breaker budget and zero stale models remembered.
+        {
+            let (_tmp, db, cancel, handle, runner, run, outcome) =
+                run_tb_case(TbRaceMode::AlwaysBumpRevision).await;
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 4);
+            match outcome {
+                DeadlockResolutionOutcome::EscalateToHuman(esc) => {
+                    assert_eq!(esc.record["status"], "policy_conflict");
+                }
+                DeadlockResolutionOutcome::Resolved(res) => {
+                    panic!(
+                        "expected policy_conflict escalation on churn, got Resolved({:?})",
+                        res.record
+                    );
+                }
+                DeadlockResolutionOutcome::Cancelled => panic!("unexpected cancellation"),
+            }
+            assert!(
+                db.read_handle()
+                    .run_worker_sessions(&run.id)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "policy-conflict deferral must NOT spend the one-per-run tie-breaker budget"
+            );
+            assert!(db.remembered_models_for_test().await.unwrap().is_empty());
+            cancel.cancel();
+            let _ = handle.await;
+        }
     }
 }

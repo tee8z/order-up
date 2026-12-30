@@ -249,6 +249,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/providers/{id}/verify", post(api::verify_provider))
         .route(
+            "/api/v1/providers/{id}/disconnect",
+            post(api::disconnect_provider),
+        )
+        .route(
             "/api/v1/providers/onboarding/start",
             post(api::start_provider_onboarding),
         )
