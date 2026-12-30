@@ -636,6 +636,8 @@ async fn update_branch_positive_confirms_fresh_head_preserves_draft_and_invalida
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "update_branch");
     assert_eq!(body["status"], "updated");
     assert_eq!(body["confirmed"], true);
     assert_eq!(body["previous_head"], head_old);
@@ -737,6 +739,8 @@ async fn update_branch_noop_when_already_up_to_date_does_not_write_or_invalidate
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "update_branch");
     assert_eq!(body["status"], "up_to_date");
     assert_eq!(body["changed"], false);
     assert_eq!(body["requires_fresh_ci"], false);
@@ -1106,6 +1110,8 @@ async fn update_branch_ambiguous_outcomes_unknown_preflight_and_pending_confirma
     )
     .await;
     assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "update_branch");
     assert_eq!(body["status"], "pending");
     assert_eq!(body["confirmed"], false);
     assert_eq!(body["new_head"], Value::Null);
@@ -1137,6 +1143,8 @@ async fn update_branch_ambiguous_outcomes_unknown_preflight_and_pending_confirma
     )
     .await;
     assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "update_branch");
     assert_eq!(body["status"], "pending");
     assert_eq!(body["confirmed"], false);
     assert_eq!(body["new_head"], Value::Null);

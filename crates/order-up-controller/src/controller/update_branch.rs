@@ -384,6 +384,8 @@ impl Controller {
 
         if behind_by == 0 {
             return Ok(json!({
+                "ok": true,
+                "action": "update_branch",
                 "status": "up_to_date",
                 "confirmed": true,
                 "run_id": run.id,
@@ -465,6 +467,8 @@ impl Controller {
                     })
                     .await?;
                 Ok(json!({
+                    "ok": true,
+                    "action": "update_branch",
                     "status": "updated",
                     "confirmed": true,
                     "run_id": run.id,
@@ -499,6 +503,8 @@ impl Controller {
                 })
                 .await?;
                 Ok(json!({
+                    "ok": true,
+                    "action": "update_branch",
                     "status": "pending",
                     "confirmed": false,
                     "run_id": run.id,
@@ -533,6 +539,8 @@ impl Controller {
                 })
                 .await?;
                 Ok(json!({
+                    "ok": true,
+                    "action": "update_branch",
                     "status": "pending",
                     "confirmed": false,
                     "run_id": run.id,
