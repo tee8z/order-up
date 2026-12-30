@@ -1404,6 +1404,9 @@ mod tests {
                 source_id: "maple".to_owned(),
                 source_label: "Maple".to_owned(),
                 provider_hint: Some("maple".to_owned()),
+                fetched_at: report_a.fetched_at.clone(),
+                cached_fetched_at: None,
+                reading_timestamp_invalid: false,
                 state: UsageState::Fresh(Box::new(report_a.clone())),
             },
             PaseoUsageObservation {
@@ -1411,6 +1414,9 @@ mod tests {
                 source_id: "maple".to_owned(),
                 source_label: "Maple".to_owned(),
                 provider_hint: Some("maple".to_owned()),
+                fetched_at: report_a.fetched_at.clone(),
+                cached_fetched_at: None,
+                reading_timestamp_invalid: false,
                 state: UsageState::Fresh(Box::new(report_a)),
             },
         ];
@@ -1422,7 +1428,7 @@ mod tests {
         let live = vec![
             ProviderInfo {
                 provider: "kitchen-maple".to_owned(),
-                available: true,
+                available: Some(true),
                 extra: serde_json::Map::from_iter([(
                     "label".to_owned(),
                     serde_json::Value::String("Kitchen Maple".to_owned()),
@@ -1430,7 +1436,7 @@ mod tests {
             },
             ProviderInfo {
                 provider: "maple".to_owned(),
-                available: true,
+                available: Some(true),
                 extra: serde_json::Map::from_iter([(
                     "label".to_owned(),
                     serde_json::Value::String("Maple".to_owned()),
@@ -1464,5 +1470,245 @@ mod tests {
         // Stale flag downgrades operator Fresh reading to Stale with RefreshUsage action.
         assert!(matches!(interactive.usage, UsageState::Stale { .. }));
         assert_eq!(interactive.next_action, NextProviderAction::RefreshUsage);
+    }
+
+    #[test]
+    fn infer_auth_preserves_locked_and_expired_without_spurious_auth_loss_on_generic_error() {
+        const SENTINEL: &str = "opaque-secret-sentinel-91c2";
+        let connected = AuthState::Connected {
+            account_label: Some("acct@example.com".to_owned()),
+            auth_method: Some("oauth".to_owned()),
+        };
+
+        for (label, raw) in [
+            (
+                "connection reset",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("connection reset {SENTINEL}")
+                }),
+            ),
+            (
+                "request blocked by proxy",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "unavailable", "detail": format!("request blocked by proxy ({SENTINEL})") }
+                }),
+            ),
+            (
+                "certificate signed by unknown authority",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "unavailable", "detail": format!("certificate signed by unknown authority ({SENTINEL})") }
+                }),
+            ),
+            (
+                "TLS certificate expired",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("x509: TLS certificate expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "sqlite database locked",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("sqlite database is locked ({SENTINEL})")
+                }),
+            ),
+            (
+                "credential store available with unrelated database locked",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("Credential store available. Database locked. ({SENTINEL})")
+                }),
+            ),
+            (
+                "proxy 407 authentication required",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("HTTP 407 Proxy Authentication Required ({SENTINEL})")
+                }),
+            ),
+            (
+                "proxy 407 authentication failed",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("HTTP 407 Proxy Authentication Failed ({SENTINEL})")
+                }),
+            ),
+            (
+                "socks5 authentication failed",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("SOCKS5 authentication failed ({SENTINEL})")
+                }),
+            ),
+            (
+                "ssh auth failed invalid credentials",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("SSH auth failed: invalid credentials ({SENTINEL})")
+                }),
+            ),
+            (
+                "tls client authentication failed invalid credentials",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS client authentication failed: invalid credentials ({SENTINEL})")
+                }),
+            ),
+            (
+                "mtls client auth expired",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("mTLS client auth expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "explicit null problem kind preserves connected",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": null, "detail": format!("keyring locked ({SENTINEL})") }
+                }),
+            ),
+            (
+                "negated expired credentials preserves connected",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("No expired credentials detected. Connection reset. ({SENTINEL})")
+                }),
+            ),
+            (
+                "negated keychain locked preserves connected",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("No keychain locked error; connection reset ({SENTINEL})")
+                }),
+            ),
+            (
+                "no need to unlock the keychain preserves connected",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("No need to unlock the keychain. Connection reset. ({SENTINEL})")
+                }),
+            ),
+            (
+                "no need to sign in again preserves connected",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "error": format!("No need to sign in again. Connection reset. ({SENTINEL})")
+                }),
+            ),
+        ] {
+            let info: ProviderInfo = serde_json::from_value(raw).expect(label);
+            assert!(!format!("{info:?}").contains(SENTINEL));
+            assert!(!serde_json::to_string(&info).unwrap().contains(SENTINEL));
+            let from_missing = infer_auth_from_paseo(Some(&info), true, None);
+            assert_eq!(
+                from_missing,
+                AuthState::Missing,
+                "generic failure {label} should preserve Missing"
+            );
+            let from_connected = infer_auth_from_paseo(Some(&info), true, Some(&connected));
+            assert_eq!(
+                from_connected, connected,
+                "generic failure {label} must preserve stored Connected"
+            );
+            assert!(!format!("{from_connected:?}").contains(SENTINEL));
+        }
+
+        let locked: ProviderInfo = serde_json::from_value(serde_json::json!({
+            "provider": "gemini",
+            "status": "error",
+            "enabled": "Enabled",
+            "error": format!("keyring locked {SENTINEL}")
+        }))
+        .unwrap();
+        let locked_from_connected = infer_auth_from_paseo(Some(&locked), true, Some(&connected));
+        assert!(matches!(locked_from_connected, AuthState::Locked { .. }));
+        assert!(!format!("{locked_from_connected:?}").contains(SENTINEL));
+
+        for (label, raw) in [
+            (
+                "problem rejected",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "rejected", "detail": format!("401 {SENTINEL}") }
+                }),
+            ),
+            (
+                "structured expired beats conflicting keyring locked detail",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "unavailable",
+                    "enabled": "Enabled",
+                    "problem": { "kind": "expired", "detail": format!("keyring locked ({SENTINEL})") }
+                }),
+            ),
+            (
+                "oauth token expired",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("OAuth token expired ({SENTINEL})")
+                }),
+            ),
+            (
+                "separate tls sentence before oauth token expired",
+                serde_json::json!({
+                    "provider": "gemini",
+                    "status": "error",
+                    "enabled": "Enabled",
+                    "error": format!("TLS connection established. OAuth token expired. ({SENTINEL})")
+                }),
+            ),
+        ] {
+            let expired: ProviderInfo = serde_json::from_value(raw).expect(label);
+            let expired_from_connected =
+                infer_auth_from_paseo(Some(&expired), true, Some(&connected));
+            assert!(
+                matches!(expired_from_connected, AuthState::Expired { .. }),
+                "expected Expired for {label}, got {expired_from_connected:?}"
+            );
+            assert!(!format!("{expired_from_connected:?}").contains(SENTINEL));
+        }
     }
 }

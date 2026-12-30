@@ -846,17 +846,17 @@ review_model = "maple/kimi-k3-1-pro"
     *h.paseo.custom_providers.lock().unwrap() = Some(vec![
         ProviderInfo {
             provider: "kitchen-codex".to_owned(),
-            available: true,
+            available: Some(true),
             extra: Map::new(),
         },
         ProviderInfo {
             provider: "kitchen-antigravity".to_owned(),
-            available: true,
+            available: Some(true),
             extra: Map::new(),
         },
         ProviderInfo {
             provider: "kitchen-maple".to_owned(),
-            available: true,
+            available: Some(true),
             extra: Map::new(),
         },
     ]);

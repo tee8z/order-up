@@ -172,7 +172,7 @@ targets = ["order-up"]
         .iter()
         .map(|p| ProviderInfo {
             provider: p.clone(),
-            available: true,
+            available: Some(true),
             extra: serde_json::Map::new(),
         })
         .collect();

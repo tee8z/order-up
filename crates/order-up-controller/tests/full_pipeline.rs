@@ -794,12 +794,12 @@ impl Paseo for MockPaseo {
         Ok(vec![
             ProviderInfo {
                 provider: "codex".to_owned(),
-                available: true,
+                available: Some(true),
                 extra: Map::new(),
             },
             ProviderInfo {
                 provider: "claude".to_owned(),
-                available: true,
+                available: Some(true),
                 extra: Map::new(),
             },
         ])
@@ -12315,7 +12315,7 @@ async fn subscription_busy_fails_over_to_alternate_provider_and_escalates_when_n
     .await;
     *solo.paseo.custom_providers.lock().unwrap() = Some(vec![ProviderInfo {
         provider: "claude".to_owned(),
-        available: true,
+        available: Some(true),
         extra: Map::new(),
     }]);
     *solo.paseo.coder_status_override.lock().unwrap() = Some("subscription_busy".to_owned());
@@ -36572,7 +36572,7 @@ mod coder_review_pushback_tests {
                 .into_iter()
                 .map(|p| ProviderInfo {
                     provider: p.to_owned(),
-                    available: true,
+                    available: Some(true),
                     extra: Map::new(),
                 })
                 .collect(),

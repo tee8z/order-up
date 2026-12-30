@@ -107,7 +107,7 @@ impl Paseo for RecordingPaseo {
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
         Ok(vec![ProviderInfo {
             provider: "codex".to_owned(),
-            available: true,
+            available: Some(true),
             extra: Map::new(),
         }])
     }

@@ -3651,7 +3651,7 @@ mod tests {
     fn live_provider(name: &str) -> ProviderInfo {
         ProviderInfo {
             provider: name.to_owned(),
-            available: true,
+            available: Some(true),
             extra: serde_json::Map::new(),
         }
     }
