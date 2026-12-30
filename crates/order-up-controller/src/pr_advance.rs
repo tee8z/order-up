@@ -418,6 +418,7 @@ impl QueuedAutoRevisePlan {
         let admit_req = AdmitAutoReviseRunRequest::try_new(AdmitAutoReviseRunInput {
             run_req,
             parent_run_id: self.parent_run_id,
+            expected_parent_attempt: None,
             target_id: self.target_id,
             pr_number: self.pr_number,
             normalized_pr_url: self.normalized_pr_url,
@@ -430,6 +431,7 @@ impl QueuedAutoRevisePlan {
             repository: self.repository,
             forge_authority: self.forge_authority,
             now_unix,
+            expediter_ci_guard: None,
         })?;
         let outcome = db.admit_auto_revise_run(admit_req).await?;
 
@@ -672,6 +674,7 @@ mod tests {
             mergeable: "MERGEABLE".into(),
             merge_state_status: "CLEAN".into(),
             review_decision: None,
+            review_decision_invalid: false,
             checks: LandingChecksSummary::default(),
             changed_files: None,
             additions: None,

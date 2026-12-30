@@ -2057,9 +2057,29 @@ struct ReadyPrEvidence {
     squash_commit_body: Option<String>,
 }
 
+#[derive(Debug)]
+struct IncompleteCheckEvidenceError(String);
+
+impl std::fmt::Display for IncompleteCheckEvidenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IncompleteCheckEvidenceError {}
+
+fn incomplete_check_evidence_error(entry: &LandQueueEntry, expected_head: &str) -> anyhow::Error {
+    anyhow::Error::new(IncompleteCheckEvidenceError(format!(
+        "Incomplete GitHub check status evidence for PR #{} at {}.",
+        entry.pr_number,
+        &expected_head[..expected_head.len().min(8)],
+    )))
+}
+
 enum WaitingPrStatus {
     Settled(AdvanceOutcome),
     PendingChecks,
+    IncompleteChecks,
     ReadyToMerge(ReadyPrEvidence),
 }
 
@@ -2210,6 +2230,11 @@ async fn validate_waiting_pr_info(
         )
         .await;
         return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if info.checks.incomplete
+        || (info.checks.rollup_absent && deps.config.required_actions_checks(profile).is_some())
+    {
+        return Ok(WaitingPrStatus::IncompleteChecks);
     }
     if info.checks.pending > 0 {
         return Ok(WaitingPrStatus::PendingChecks);
@@ -7930,6 +7955,20 @@ async fn resume_stack_child(
         .await?)
 }
 
+fn sanitize_failing_checks(failing_checks: Vec<String>) -> Vec<String> {
+    failing_checks
+        .into_iter()
+        .map(|name| {
+            let sanitized = order_up_core::expediter::sanitize_display_text(&name);
+            if sanitized.is_empty() {
+                "check".to_owned()
+            } else {
+                sanitized
+            }
+        })
+        .collect()
+}
+
 async fn dequeue_entry(
     deps: &LandQueueDeps,
     entry: &LandQueueEntry,
@@ -7938,6 +7977,7 @@ async fn dequeue_entry(
     failing_checks: Vec<String>,
     post_comment: bool,
 ) {
+    let failing_checks = sanitize_failing_checks(failing_checks);
     let mut card = FailureCard::new(kind, reason.clone(), requeue_command_for(entry));
     card.head = Some(
         entry
@@ -7998,6 +8038,7 @@ async fn dequeue_entry_with_card(
     post_comment: bool,
     card: FailureCard,
 ) {
+    let failing_checks = sanitize_failing_checks(failing_checks);
     let card = card.enforce_bound();
     let updated = deps
         .db
@@ -10512,6 +10553,7 @@ deployment = "None"
             mergeable: "MERGEABLE".to_owned(),
             merge_state_status: "CLEAN".to_owned(),
             review_decision: None,
+            review_decision_invalid: false,
             checks: LandingChecksSummary::default(),
             changed_files: None,
             additions: None,
@@ -10833,6 +10875,7 @@ deployment = "None"
             mergeable: "MERGEABLE".into(),
             merge_state_status: "CLEAN".into(),
             review_decision: None,
+            review_decision_invalid: false,
             checks: Default::default(),
             changed_files: None,
             additions: None,

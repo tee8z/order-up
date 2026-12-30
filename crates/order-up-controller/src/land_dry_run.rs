@@ -497,6 +497,7 @@ mod tests {
             mergeable: "MERGEABLE".into(),
             merge_state_status: "CLEAN".into(),
             review_decision: Some("APPROVED".into()),
+            review_decision_invalid: false,
             checks: LandingChecksSummary::default(),
             changed_files: Some(1),
             additions: Some(10),

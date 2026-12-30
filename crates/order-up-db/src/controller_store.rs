@@ -3988,27 +3988,91 @@ impl ControllerStore {
         conn: &mut SqliteConnection,
         req: &UpsertPrCiObservationRequest,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO pr_ci_observations (run_id, attempt, head, pr_url, observed, checks)
-             SELECT id, attempt, COALESCE(published_head, head), pr_url, ?, ?
+        let parsed_observed = crate::expediter::parse_strict_rfc3339_utc(&req.observed)
+            .ok_or_else(|| {
+                OrderUpError::InvalidData(
+                    "invalid pr_ci_observations observed timestamp".to_owned(),
+                )
+            })?;
+        // Preserve full subsecond precision in `pr_ci_observations.observed` so
+        // missing/null check `completed` fallback timestamps keep exact grace
+        // timing, while preserving CI's strict UTC-second newer-only write policy.
+        let canonical_observed = order_up_core::try_format_utc_rfc3339(parsed_observed)
+            .ok_or_else(|| {
+                OrderUpError::InvalidData(
+                    "invalid pr_ci_observations observed timestamp".to_owned(),
+                )
+            })?;
+        let incoming_unix = parsed_observed.unix_timestamp();
+
+        let run_row = sqlx::query(
+            "SELECT COALESCE(published_head, head) AS tracked_head, pr_url
              FROM runs
-             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'
-             ON CONFLICT(run_id, attempt) DO UPDATE SET
-                 head = excluded.head,
-                 pr_url = excluded.pr_url,
-                 observed = excluded.observed,
-                 checks = excluded.checks
-             WHERE excluded.observed > pr_ci_observations.observed",
+             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'",
         )
-        .bind(&req.observed)
-        .bind(&req.checks_json)
         .bind(&req.run_id)
         .bind(req.attempt)
         .bind(&req.head)
         .bind(&req.pr_url)
-        .execute(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
+        let Some(run_row) = run_row else {
+            return Ok(());
+        };
+        let tracked_head: String = run_row.try_get("tracked_head").map_err(db_err)?;
+        let run_pr_url: String = run_row.try_get("pr_url").map_err(db_err)?;
+
+        let existing =
+            sqlx::query("SELECT observed FROM pr_ci_observations WHERE run_id = ? AND attempt = ?")
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(db_err)?;
+
+        match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO pr_ci_observations (run_id, attempt, head, pr_url, observed, checks)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .bind(&tracked_head)
+                .bind(&run_pr_url)
+                .bind(&canonical_observed)
+                .bind(&req.checks_json)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            }
+            Some(row) => {
+                let existing_observed: Option<String> = row.try_get("observed").ok();
+                let existing_unix = existing_observed
+                    .as_deref()
+                    .and_then(crate::expediter::parse_rfc3339_unix);
+                // Preserve CI's strict newer-only policy using the exact same UTC-second
+                // parser for incoming and persisted timestamps, while allowing a valid
+                // refresh to recover a genuinely unparseable legacy stored timestamp.
+                if existing_unix.is_none_or(|prev| incoming_unix > prev) {
+                    sqlx::query(
+                        "UPDATE pr_ci_observations
+                         SET head = ?, pr_url = ?, observed = ?, checks = ?
+                         WHERE run_id = ? AND attempt = ?",
+                    )
+                    .bind(&tracked_head)
+                    .bind(&run_pr_url)
+                    .bind(&canonical_observed)
+                    .bind(&req.checks_json)
+                    .bind(&req.run_id)
+                    .bind(req.attempt)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4017,29 +4081,102 @@ impl ControllerStore {
         conn: &mut SqliteConnection,
         req: &UpsertPrOwnerFeedbackRequest,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO pr_owner_feedback (run_id, attempt, head, pr_url, owner, observed, reviews)
-             SELECT id, attempt, COALESCE(published_head, head), pr_url, ?, ?, ?
+        let parsed_observed = crate::expediter::parse_strict_rfc3339_utc(&req.observed)
+            .ok_or_else(|| {
+                OrderUpError::InvalidData("invalid pr_owner_feedback observed timestamp".to_owned())
+            })?;
+        let canonical_observed = order_up_core::format_utc_seconds(parsed_observed);
+        let incoming_unix = parsed_observed.unix_timestamp();
+
+        let run_row = sqlx::query(
+            "SELECT COALESCE(published_head, head) AS tracked_head, pr_url
              FROM runs
-             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'
-             ON CONFLICT(run_id, attempt) DO UPDATE SET
-                 head = excluded.head,
-                 pr_url = excluded.pr_url,
-                 owner = excluded.owner,
-                 observed = excluded.observed,
-                 reviews = excluded.reviews
-             WHERE excluded.observed > pr_owner_feedback.observed",
+             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'",
         )
-        .bind(&req.owner)
-        .bind(&req.observed)
-        .bind(&req.reviews_json)
         .bind(&req.run_id)
         .bind(req.attempt)
         .bind(&req.head)
         .bind(&req.pr_url)
-        .execute(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
+        let Some(run_row) = run_row else {
+            return Ok(());
+        };
+        let tracked_head: String = run_row.try_get("tracked_head").map_err(db_err)?;
+        let run_pr_url: String = run_row.try_get("pr_url").map_err(db_err)?;
+
+        let existing = sqlx::query(
+            "SELECT head, pr_url, owner, observed, reviews
+             FROM pr_owner_feedback
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(&req.run_id)
+        .bind(req.attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO pr_owner_feedback (run_id, attempt, head, pr_url, owner, observed, reviews)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .bind(&tracked_head)
+                .bind(&run_pr_url)
+                .bind(&req.owner)
+                .bind(&canonical_observed)
+                .bind(&req.reviews_json)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            }
+            Some(row) => {
+                let existing_head: Option<String> = row.try_get("head").ok();
+                let existing_pr_url: Option<String> = row.try_get("pr_url").ok();
+                let existing_owner: Option<String> = row.try_get("owner").ok();
+                let existing_observed: Option<String> = row.try_get("observed").ok();
+                let existing_reviews: Option<String> = row.try_get("reviews").ok();
+                let existing_unix = existing_observed
+                    .as_deref()
+                    .and_then(crate::expediter::parse_rfc3339_unix);
+
+                let next_reviews = match existing_unix {
+                    None => req.reviews_json.as_str(),
+                    Some(prev) if incoming_unix > prev => req.reviews_json.as_str(),
+                    Some(prev) if incoming_unix < prev => return Ok(()),
+                    Some(_) => {
+                        if existing_reviews.as_deref() == Some(req.reviews_json.as_str())
+                            && existing_head.as_deref() == Some(tracked_head.as_str())
+                            && existing_pr_url.as_deref() == Some(run_pr_url.as_str())
+                            && existing_owner.as_deref() == Some(req.owner.as_str())
+                        {
+                            req.reviews_json.as_str()
+                        } else {
+                            r#"[{"id":0,"state":"INVALID"}]"#
+                        }
+                    }
+                };
+                sqlx::query(
+                    "UPDATE pr_owner_feedback
+                     SET head = ?, pr_url = ?, owner = ?, observed = ?, reviews = ?
+                     WHERE run_id = ? AND attempt = ?",
+                )
+                .bind(&tracked_head)
+                .bind(&run_pr_url)
+                .bind(&req.owner)
+                .bind(&canonical_observed)
+                .bind(next_reviews)
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            }
+        }
         Ok(())
     }
 

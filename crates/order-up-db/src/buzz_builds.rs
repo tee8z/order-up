@@ -213,7 +213,7 @@ struct ReviewRow {
 }
 
 impl ReviewBinding {
-    async fn current(
+    pub(crate) async fn current(
         conn: &mut SqliteConnection,
         run: &str,
     ) -> Result<Option<Self>, OrderWriteError> {

@@ -1136,9 +1136,12 @@ impl OrderUpReadDb {
     pub async fn collect_expediter_inputs(
         &self,
         registry: &order_up_core::config::ProjectRegistry,
+        configured_owner: &str,
     ) -> Result<crate::expediter::ExpediterSweepInputs> {
         let mut snap = self.acquire_snapshot().await?;
-        let res = crate::expediter::collect_expediter_inputs(snap.conn(), registry).await;
+        let res =
+            crate::expediter::collect_expediter_inputs(snap.conn(), registry, configured_owner)
+                .await;
         snap.rollback().await;
         res
     }
@@ -1160,6 +1163,26 @@ impl OrderUpReadDb {
     ) -> Result<Option<order_up_core::expediter::ExpediterSummary>> {
         let mut snap = self.acquire_snapshot().await?;
         let res = crate::expediter::read_expediter_summary(snap.conn(), now_unix).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Returns `true` when `run_id` / `attempt` has an unanswered pending worker
+    /// question in `run_questions`.
+    pub async fn has_pending_question_for_run(&self, run_id: &str, attempt: i64) -> Result<bool> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::paseo_threads::pending_question_for_run(snap.conn(), run_id, attempt)
+            .await
+            .map(|q| q.is_some());
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the raw JSON text stored in `settings[key]` without decoding into
+    /// `serde_json::Value` so callers can reject duplicate JSON keys strictly.
+    pub async fn setting_raw_text(&self, key: &str) -> Result<Option<String>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::expediter::setting_raw_text(snap.conn(), key).await;
         snap.rollback().await;
         res
     }

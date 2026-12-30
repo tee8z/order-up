@@ -1302,6 +1302,45 @@ impl OrderUpWriteDb {
         self.controller.enqueue_land_pr(conn, &req, now).await
     }
 
+    /// Atomically verifies `execution_hold`, current source run authority
+    /// (uncancelled, `pr_open`, matching head/PR/branch, zero pending questions,
+    /// no named review), and absence of conflicting active revision runs inside
+    /// a single SQLite write transaction BEFORE persisting the land-authorization
+    /// receipt or enqueueing the PR into `land_queue`.
+    #[sole_writer::write(conn, now)]
+    pub async fn enqueue_land_pr_if_unheld(
+        &self,
+        receipt_key: String,
+        receipt_val: serde_json::Value,
+        expected_attempt: i64,
+        expected_updated: String,
+        expected_owner: String,
+        req: EnqueueLandRequest,
+    ) -> std::result::Result<crate::expediter::ExpediterLandAdmitOutcome, OrderWriteError> {
+        crate::expediter::enqueue_expediter_land_pr(
+            &self.controller,
+            conn,
+            &receipt_key,
+            &receipt_val,
+            expected_attempt,
+            &expected_updated,
+            &expected_owner,
+            &req,
+            now,
+        )
+        .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_expediter_human_merge_routing_if_unheld(
+        &self,
+        req: crate::expediter::RecordExpediterHumanMergeRoutingRequest,
+    ) -> std::result::Result<crate::expediter::ExpediterHumanMergeRoutingOutcome, OrderWriteError>
+    {
+        crate::expediter::record_expediter_human_merge_routing(&self.controller, conn, req, now)
+            .await
+    }
+
     #[sole_writer::write(conn, now)]
     #[tracing::instrument(skip_all, name = "db.land_state", fields(entry_id = req.id, state = ?req.state))]
     pub async fn update_land_queue_state(
@@ -1870,6 +1909,42 @@ impl OrderUpWriteDb {
 
     #[cfg(any(test, feature = "test-support"))]
     #[sole_writer::write(conn, _now)]
+    pub async fn set_pr_ci_observation_observed_for_test(
+        &self,
+        run_id: String,
+        attempt: i64,
+        observed: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query("UPDATE pr_ci_observations SET observed = ? WHERE run_id = ? AND attempt = ?")
+            .bind(&observed)
+            .bind(&run_id)
+            .bind(attempt)
+            .execute(&mut *conn)
+            .await
+            .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn, _now)]
+    pub async fn set_pr_owner_feedback_observed_for_test(
+        &self,
+        run_id: String,
+        attempt: i64,
+        observed: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query("UPDATE pr_owner_feedback SET observed = ? WHERE run_id = ? AND attempt = ?")
+            .bind(&observed)
+            .bind(&run_id)
+            .bind(attempt)
+            .execute(&mut *conn)
+            .await
+            .map_err(OrderWriteError::from)?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn, _now)]
     pub async fn set_run_pr_url_for_test(
         &self,
         run_id: String,
@@ -2058,6 +2133,20 @@ impl OrderUpWriteDb {
 
     pub async fn setting_value(&self, key: &str) -> order_up_core::Result<Option<Value>> {
         self.controller.setting_value(self.db.readers(), key).await
+    }
+
+    pub async fn has_auto_merge_routed_marker(
+        &self,
+        run_id: &str,
+        head: &str,
+    ) -> order_up_core::Result<bool> {
+        let mut conn = self
+            .db
+            .readers()
+            .acquire()
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        crate::expediter::auto_merge_routed_marker_exists_sql(&mut conn, run_id, head).await
     }
 
     pub async fn daily_quality_scorer_usage(
@@ -3048,6 +3137,16 @@ impl OrderUpWriteDb {
         req: crate::expediter::RecordExpediterThreadRequest,
     ) -> std::result::Result<order_up_core::expediter::ExpediterState, OrderWriteError> {
         crate::expediter::record_expediter_thread(&self.controller, conn, &req).await
+    }
+
+    /// Atomically appends active-mode Expediter action audit outcomes without
+    /// clobbering concurrent sweep or thread state.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_expediter_actions(
+        &self,
+        req: crate::expediter::RecordExpediterActionsRequest,
+    ) -> std::result::Result<order_up_core::expediter::ExpediterState, OrderWriteError> {
+        crate::expediter::record_expediter_actions(&self.controller, conn, &req).await
     }
 
     #[sole_writer::write(conn, now)]

@@ -27,7 +27,6 @@ use crate::paseo_threads::{
     binding_for_run, insert_run_with_paseo_binding, CreatePaseoBindingRequest,
 };
 use crate::scorers::record_run_repository_sql;
-use crate::store::OrderUpReadStore;
 use crate::write_db::OrderWriteError;
 
 fn db_err(err: sqlx::Error) -> OrderUpError {
@@ -153,16 +152,23 @@ fn provenance_matches_repo(persisted_repo: Option<&str>, expected_repo: &RepoPat
     }
 }
 
+async fn has_sqlite_table(
+    conn: &mut SqliteConnection,
+    name: &str,
+) -> std::result::Result<bool, OrderWriteError> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(name)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    Ok(count > 0)
+}
+
 async fn has_run_provenance_table(
     conn: &mut SqliteConnection,
 ) -> std::result::Result<bool, OrderWriteError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'run_provenance'",
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    Ok(count > 0)
+    has_sqlite_table(conn, "run_provenance").await
 }
 
 async fn existing_run_matches_auto_revise(
@@ -196,8 +202,8 @@ async fn existing_run_matches_auto_revise(
     let Some(row) = row else {
         return Ok(false);
     };
-    let existing_spec: Option<String> = row.get("task_spec");
-    let persisted_repo: Option<String> = row.get("repository");
+    let existing_spec: Option<String> = row.try_get("task_spec").map_err(db_err)?;
+    let persisted_repo: Option<String> = row.try_get("repository").map_err(db_err)?;
     Ok(existing_spec.is_some_and(|spec| {
         parse_strict_auto_revise_task(Some(&spec)).is_ok_and(|strict| {
             strict.batch_key == batch_key
@@ -207,11 +213,25 @@ async fn existing_run_matches_auto_revise(
     }))
 }
 
+/// Optional Expediter CI observation guard revalidated atomically inside
+/// [`admit_auto_revise_run`] before mutating the ledger or inserting a child
+/// `pr-revise` run. Ordinary owner-change review admission sets this to `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpediterCiAdmitGuard {
+    pub expected_owner: String,
+    pub expected_failed_identities: Vec<String>,
+    pub ci_grace_secs: u64,
+    /// Optional nanosecond-precision evaluation timestamp; when `None`, falls
+    /// back to `AdmitAutoReviseRunInput.now_unix` scaled to whole seconds.
+    pub now_nanos: Option<i128>,
+}
+
 /// Unvalidated fields used to build a validated [`AdmitAutoReviseRunRequest`].
 #[derive(Debug)]
 pub struct AdmitAutoReviseRunInput {
     pub run_req: InsertRunRequest,
     pub parent_run_id: String,
+    pub expected_parent_attempt: Option<i64>,
     pub target_id: String,
     pub pr_number: u64,
     pub normalized_pr_url: String,
@@ -224,6 +244,7 @@ pub struct AdmitAutoReviseRunInput {
     pub repository: String,
     pub forge_authority: Option<String>,
     pub now_unix: i64,
+    pub expediter_ci_guard: Option<ExpediterCiAdmitGuard>,
 }
 
 /// Validated, evidence-bound, non-`Clone` admission token consumed by
@@ -240,6 +261,7 @@ pub struct AdmitAutoReviseRunInput {
 ///     let _ = AdmitAutoReviseRunRequest {
 ///         run_req,
 ///         parent_run_id: String::new(),
+///         expected_parent_attempt: Some(1),
 ///         target_id: String::new(),
 ///         pr_number: 1,
 ///         normalized_pr_url: String::new(),
@@ -252,6 +274,7 @@ pub struct AdmitAutoReviseRunInput {
 ///         repository: String::new(),
 ///         forge_authority: None,
 ///         now_unix: 0,
+///         expediter_ci_guard: None,
 ///     };
 /// }
 /// ```
@@ -270,6 +293,7 @@ pub struct AdmitAutoReviseRunInput {
 pub struct AdmitAutoReviseRunRequest {
     run_req: InsertRunRequest,
     parent_run_id: String,
+    expected_parent_attempt: Option<i64>,
     target_id: String,
     pr_number: u64,
     normalized_pr_url: String,
@@ -282,6 +306,7 @@ pub struct AdmitAutoReviseRunRequest {
     repository: String,
     forge_authority: Option<String>,
     now_unix: i64,
+    expediter_ci_guard: Option<ExpediterCiAdmitGuard>,
 }
 
 impl AdmitAutoReviseRunRequest {
@@ -296,6 +321,11 @@ impl AdmitAutoReviseRunRequest {
         if input.parent_run_id.trim().is_empty() {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission requires non-empty parent_run_id".to_owned(),
+            ));
+        }
+        if input.expected_parent_attempt.is_some_and(|a| a < 1) {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission expected_parent_attempt must be >= 1".to_owned(),
             ));
         }
         if input.target_id.trim().is_empty() || input.run_req.target_id != input.target_id {
@@ -313,7 +343,13 @@ impl AdmitAutoReviseRunRequest {
                 "auto-revise admission run_req.initial_stage must be `queued`".to_owned(),
             ));
         }
-        if input.review_count == 0 {
+        if input.expediter_ci_guard.is_some() {
+            if input.review_count != 0 {
+                return Err(OrderUpError::InvalidData(
+                    "Expediter CI auto-revise admission must set review_count = 0".to_owned(),
+                ));
+            }
+        } else if input.review_count == 0 {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission requires at least one triggering owner review".to_owned(),
             ));
@@ -367,10 +403,36 @@ impl AdmitAutoReviseRunRequest {
                     .to_owned(),
             ));
         }
+        if let Some(ref ci_guard) = input.expediter_ci_guard {
+            if ci_guard.expected_owner.trim().is_empty() {
+                return Err(OrderUpError::InvalidData(
+                    "expediter CI admission requires non-empty expected_owner".to_owned(),
+                ));
+            }
+            if ci_guard.expected_failed_identities.is_empty()
+                || ci_guard
+                    .expected_failed_identities
+                    .iter()
+                    .any(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(OrderUpError::InvalidData(
+                    "expediter CI admission requires valid 64-hex expected_failed_identities"
+                        .to_owned(),
+                ));
+            }
+            if let Some(now_nanos) = ci_guard.now_nanos {
+                if now_nanos.div_euclid(1_000_000_000) != i128::from(input.now_unix) {
+                    return Err(OrderUpError::InvalidData(
+                        "expediter CI admission now_nanos must match now_unix".to_owned(),
+                    ));
+                }
+            }
+        }
 
         Ok(Self {
             run_req: input.run_req,
             parent_run_id: input.parent_run_id,
+            expected_parent_attempt: input.expected_parent_attempt,
             target_id: input.target_id,
             pr_number: input.pr_number,
             normalized_pr_url: input.normalized_pr_url,
@@ -383,6 +445,7 @@ impl AdmitAutoReviseRunRequest {
             repository: input.repository,
             forge_authority: input.forge_authority,
             now_unix: input.now_unix,
+            expediter_ci_guard: input.expediter_ci_guard,
         })
     }
 }
@@ -421,6 +484,7 @@ pub enum AutoReviseAdmitOutcome {
     LedgerUnreadable(String),
     ParentStale,
     ConflictingRun(AutoReviseConflict),
+    LandQueueActive(String),
     AlreadyHandled,
     CapReached(AutoReviseCapReached),
     Cooldown(AutoReviseCooldown),
@@ -432,33 +496,43 @@ pub async fn admit_auto_revise_run(
     req: &AdmitAutoReviseRunRequest,
     now: OffsetDateTime,
 ) -> std::result::Result<AutoReviseAdmitOutcome, OrderWriteError> {
-    let read = OrderUpReadStore;
-
-    // 1. Re-check execution_hold with typed decoding (fail-closed on active or malformed).
-    match read
-        .setting_typed(conn, &order_up_core::settings::EXECUTION_HOLD)
-        .await
-    {
-        Ok(Some(hold)) if hold.enabled => return Ok(AutoReviseAdmitOutcome::HoldActive),
-        Ok(_) => {}
+    // 1. Re-check execution_hold using the shared strict raw-text decoder
+    // (rejecting duplicate JSON keys recursively, including in flattened extra fields).
+    match crate::expediter::read_execution_hold_strict(conn).await {
+        Ok(crate::expediter::StrictExecutionHoldState::Clear) => {}
+        Ok(crate::expediter::StrictExecutionHoldState::Active) => {
+            return Ok(AutoReviseAdmitOutcome::HoldActive);
+        }
+        Ok(crate::expediter::StrictExecutionHoldState::Unreadable) => {
+            return Ok(AutoReviseAdmitOutcome::HoldUnreadable(
+                "invalid or duplicate-key execution_hold".to_owned(),
+            ));
+        }
         Err(err) => return Ok(AutoReviseAdmitOutcome::HoldUnreadable(err.to_string())),
     }
 
-    // 2. Strictly parse settings["pr_auto_revise_state"] (fail-closed on corrupt/unreadable).
-    let raw_ledger = match read.setting_json(conn, PR_AUTO_REVISE_SETTING_KEY).await {
-        Ok(val) => val,
-        Err(err) => return Ok(AutoReviseAdmitOutcome::LedgerUnreadable(err.to_string())),
-    };
-    let mut ledger = match AutoReviseLedger::try_parse(raw_ledger.as_ref()) {
+    // 2. Strictly parse settings["pr_auto_revise_state"] from raw JSON text
+    // (rejecting duplicate keys recursively; fail-closed on corrupt/unreadable).
+    let raw_ledger: Option<String> =
+        match sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+            .bind(PR_AUTO_REVISE_SETTING_KEY)
+            .fetch_optional(&mut *conn)
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => return Ok(AutoReviseAdmitOutcome::LedgerUnreadable(err.to_string())),
+        };
+    let mut ledger = match AutoReviseLedger::try_parse_str(raw_ledger.as_deref()) {
         Ok(parsed) => parsed,
         Err(err) => return Ok(AutoReviseAdmitOutcome::LedgerUnreadable(err.to_string())),
     };
 
-    // 2b. Verify the parent run still owns this exact open PR inside the write
-    // transaction so a settled, cancelled, or retargeted parent is never reopened
-    // by stale admission or cap notification.
+    // 2b. Verify the parent run still owns this exact open PR, tracked head,
+    // attempt, and has no pending owner question inside the write transaction
+    // so a settled, cancelled, retargeted, restarted, or owner-blocked parent
+    // is never reopened or billed by stale admission or cap notification.
     let parent_row = sqlx::query(
-        "SELECT stage, cancel, target_id, pr_url, published_branch
+        "SELECT stage, attempt, cancel, target_id, pr_url, published_branch, head, published_head
          FROM runs
          WHERE id = ?",
     )
@@ -466,22 +540,177 @@ pub async fn admit_auto_revise_run(
     .fetch_optional(&mut *conn)
     .await
     .map_err(db_err)?;
-    let parent_valid = parent_row.as_ref().is_some_and(|row| {
-        let stage: String = row.get("stage");
-        let cancel: i64 = row.get("cancel");
-        let target_id: String = row.get("target_id");
-        let pr_url: Option<String> = row.get("pr_url");
-        let published_branch: Option<String> = row.get("published_branch");
+    let Some(parent_row) = parent_row else {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    };
+    let (
+        Ok(parent_attempt),
+        Ok(stage),
+        Ok(cancel),
+        Ok(target_id),
+        Ok(pr_url),
+        Ok(published_branch),
+        Ok(head),
+        Ok(published_head),
+    ) = (
+        parent_row.try_get::<i64, _>("attempt"),
+        parent_row.try_get::<String, _>("stage"),
+        parent_row.try_get::<i64, _>("cancel"),
+        parent_row.try_get::<String, _>("target_id"),
+        parent_row.try_get::<Option<String>, _>("pr_url"),
+        parent_row.try_get::<Option<String>, _>("published_branch"),
+        parent_row.try_get::<Option<String>, _>("head"),
+        parent_row.try_get::<Option<String>, _>("published_head"),
+    )
+    else {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    };
+    let parent_valid = {
+        let parent_tracked_head = published_head
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| head.as_deref().map(str::trim).filter(|s| !s.is_empty()));
         cancel == 0
             && stage == "pr_open"
+            && req
+                .expected_parent_attempt
+                .is_none_or(|exp| parent_attempt == exp)
             && target_id == req.target_id
             && pr_url
                 .as_deref()
                 .is_some_and(|u| normalize_pr_url(u) == req.normalized_pr_url)
             && published_branch.as_deref() == Some(req.head_branch.as_str())
-    });
+            && parent_tracked_head.is_some_and(|h| h.eq_ignore_ascii_case(&req.tracked_head))
+    };
     if !parent_valid {
         return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
+    if has_sqlite_table(conn, "run_questions").await?
+        && crate::paseo_threads::pending_question_for_run(conn, &req.parent_run_id, parent_attempt)
+            .await?
+            .is_some()
+    {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
+
+    // 2c. For Expediter CI admissions, atomically revalidate the current
+    // persisted `pr_owner_feedback` (clean / no unhandled owner changes for
+    // `expected_owner`) and `pr_ci_observations` (exact matching grace-elapsed
+    // failing identity set) inside this same write transaction so a concurrent
+    // PR watcher update (owner CHANGES_REQUESTED or recovered CI) cannot race
+    // past GitHub inspection and enqueue a stale revision.
+    if let Some(ref ci_guard) = req.expediter_ci_guard {
+        if !has_sqlite_table(conn, "pr_owner_feedback").await?
+            || !has_sqlite_table(conn, "pr_ci_observations").await?
+        {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        }
+        let fb_row = sqlx::query(
+            "SELECT head, pr_url, owner, observed, reviews
+             FROM pr_owner_feedback
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(&req.parent_run_id)
+        .bind(parent_attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some(fb_row) = fb_row else {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        };
+        let (Ok(fb_head), Ok(fb_pr_url), Ok(fb_owner), Ok(fb_observed), Ok(fb_reviews_raw)) = (
+            fb_row.try_get::<String, _>("head"),
+            fb_row.try_get::<String, _>("pr_url"),
+            fb_row.try_get::<String, _>("owner"),
+            fb_row.try_get::<String, _>("observed"),
+            fb_row.try_get::<String, _>("reviews"),
+        ) else {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        };
+        if !fb_head.trim().eq_ignore_ascii_case(&req.tracked_head)
+            || normalize_pr_url(&fb_pr_url) != req.normalized_pr_url
+            || !fb_owner
+                .trim()
+                .eq_ignore_ascii_case(ci_guard.expected_owner.trim())
+            || crate::expediter::parse_rfc3339_unix(&fb_observed).is_none()
+        {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        }
+        let Some((has_cr, _cr_ids)) =
+            crate::expediter::decode_owner_feedback_reviews(&fb_reviews_raw)
+        else {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        };
+        // Any unsuperseded `CHANGES_REQUESTED` review on this head blocks Active
+        // CI-only revision independently of `auto_revise_ledger.handled_batches`.
+        if has_cr {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        }
+
+        let ci_row = sqlx::query(
+            "SELECT head, pr_url, observed, checks
+             FROM pr_ci_observations
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(&req.parent_run_id)
+        .bind(parent_attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some(ci_row) = ci_row else {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        };
+        let (Ok(ci_head), Ok(ci_pr_url), Ok(ci_observed), Ok(ci_checks_raw)) = (
+            ci_row.try_get::<String, _>("head"),
+            ci_row.try_get::<String, _>("pr_url"),
+            ci_row.try_get::<String, _>("observed"),
+            ci_row.try_get::<String, _>("checks"),
+        ) else {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        };
+        if !ci_head.trim().eq_ignore_ascii_case(&req.tracked_head)
+            || normalize_pr_url(&ci_pr_url) != req.normalized_pr_url
+        {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        }
+        let Some(ci_observed_dt) = crate::expediter::parse_strict_rfc3339_utc(&ci_observed) else {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        };
+        let Some(decoded_ci) =
+            crate::expediter::decode_ci_observation_checks(&ci_checks_raw, ci_observed_dt)
+        else {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        };
+        let expected_set: std::collections::BTreeSet<String> = ci_guard
+            .expected_failed_identities
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        let grace_nanos = i128::from(ci_guard.ci_grace_secs) * 1_000_000_000;
+        let eval_now_nanos = ci_guard
+            .now_nanos
+            .unwrap_or_else(|| i128::from(req.now_unix) * 1_000_000_000);
+        let mut all_active_hashes = std::collections::BTreeSet::new();
+        let mut elapsed_hashes = std::collections::BTreeSet::new();
+        for rec in &decoded_ci.check_records {
+            let Some(ref hash) = rec.identity_hash else {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            };
+            let normalized = hash.to_ascii_lowercase();
+            all_active_hashes.insert(normalized.clone());
+            if let Some(ts_nanos) = rec.effective_failed_since_nanos() {
+                if eval_now_nanos.saturating_sub(ts_nanos) >= grace_nanos {
+                    elapsed_hashes.insert(normalized);
+                }
+            }
+        }
+        if all_active_hashes.is_empty()
+            || all_active_hashes != expected_set
+            || elapsed_hashes != expected_set
+        {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        }
     }
 
     // 3. Re-check active-run conflicts inside this write transaction (no TOCTOU window).
@@ -494,19 +723,19 @@ pub async fn admit_auto_revise_run(
     .await
     .map_err(db_err)?;
     for row in &active_rows {
-        let stage: String = row.get("stage");
+        let stage: String = row.try_get("stage").map_err(db_err)?;
         if !ACTIVE_STAGES.contains(&stage.as_str()) {
             continue;
         }
-        let task_spec: Option<String> = row.get("task_spec");
+        let task_spec: Option<String> = row.try_get("task_spec").map_err(db_err)?;
         if pr_review_inputs(task_spec.as_deref()).is_some()
             || run_task_kind(task_spec.as_deref()).as_deref() == Some(PR_REVIEW_TASK)
         {
             continue;
         }
-        let run_pr_url: Option<String> = row.get("pr_url");
-        let run_target_id: String = row.get("target_id");
-        let run_branch: Option<String> = row.get("published_branch");
+        let run_pr_url: Option<String> = row.try_get("pr_url").map_err(db_err)?;
+        let run_target_id: String = row.try_get("target_id").map_err(db_err)?;
+        let run_branch: Option<String> = row.try_get("published_branch").map_err(db_err)?;
         let same_url = run_pr_url
             .as_deref()
             .is_some_and(|u| normalize_pr_url(u) == req.normalized_pr_url);
@@ -518,10 +747,41 @@ pub async fn admit_auto_revise_run(
         });
         if same_url || same_branch || queued_revise {
             return Ok(AutoReviseAdmitOutcome::ConflictingRun(AutoReviseConflict {
-                run_id: row.get("id"),
-                identifier: row.get("identifier"),
+                run_id: row.try_get("id").map_err(db_err)?,
+                identifier: row.try_get("identifier").map_err(db_err)?,
                 stage,
             }));
+        }
+    }
+
+    // 3b. Re-check active/blocked Land Queue ownership inside this same write
+    // transaction so a concurrent enrollment cannot leave the same PR both
+    // queued for landing and assigned a new automatic revision.
+    if has_sqlite_table(conn, "land_queue").await? {
+        let lq_rows = sqlx::query(
+            "SELECT pr_url, run_id, repository, pr_number, branch, state
+             FROM land_queue
+             WHERE state IN ('queued', 'blocked', 'rebasing', 'verifying', 'waiting_checks', 'merging')",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        for row in &lq_rows {
+            let lq_pr_url: String = row.try_get("pr_url").map_err(db_err)?;
+            let lq_run_id: Option<String> = row.try_get("run_id").map_err(db_err)?;
+            let lq_repo: String = row.try_get("repository").map_err(db_err)?;
+            let lq_pr_num: i64 = row.try_get("pr_number").map_err(db_err)?;
+            let lq_branch: String = row.try_get("branch").map_err(db_err)?;
+            let lq_state: String = row.try_get("state").map_err(db_err)?;
+            let same_url = normalize_pr_url(&lq_pr_url) == req.normalized_pr_url;
+            let same_parent = lq_run_id.as_deref() == Some(req.parent_run_id.as_str());
+            let same_repo_pr = lq_repo.eq_ignore_ascii_case(&req.repository)
+                && u64::try_from(lq_pr_num).ok() == Some(req.pr_number);
+            let same_repo_branch =
+                lq_repo.eq_ignore_ascii_case(&req.repository) && lq_branch == req.head_branch;
+            if same_url || same_parent || same_repo_pr || same_repo_branch {
+                return Ok(AutoReviseAdmitOutcome::LandQueueActive(lq_state));
+            }
         }
     }
 
@@ -574,19 +834,19 @@ pub async fn admit_auto_revise_run(
         .map_err(db_err)?
     };
     for row in hist_rows {
-        let raw_spec: String = row.get("task_spec");
+        let raw_spec: String = row.try_get("task_spec").map_err(db_err)?;
         let Ok(strict) = parse_strict_auto_revise_task(Some(&raw_spec)) else {
             continue;
         };
         if strict.normalized_pr_url != req.normalized_pr_url {
             continue;
         }
-        let persisted_repo: Option<String> = row.get("repository");
+        let persisted_repo: Option<String> = row.try_get("repository").map_err(db_err)?;
         if !provenance_matches_repo(persisted_repo.as_deref(), &strict.repository) {
             continue;
         }
         handled_batches.insert(strict.batch_key);
-        let created: String = row.get("created");
+        let created: String = row.try_get("created").map_err(db_err)?;
         if let Ok(dt) = OffsetDateTime::parse(created.trim(), &Rfc3339) {
             durable_last_queued_at = durable_last_queued_at.max(dt.unix_timestamp());
         }
@@ -756,18 +1016,26 @@ pub async fn admit_auto_revise_run(
 
     if newly_inserted {
         let short_run: String = inserted_run_id.chars().take(8).collect();
+        let short_head = &req.tracked_head[..req.tracked_head.len().min(12)];
+        let summary = match req.expediter_ci_guard.as_ref() {
+            Some(ci_guard) => format!(
+                "Auto-queued CI revision run {short_run} for PR #{} ({} failing required check(s) on `{short_head}`).",
+                req.pr_number,
+                ci_guard.expected_failed_identities.len(),
+            ),
+            None => format!(
+                "Auto-queued revision run {short_run} for PR #{} ({} owner review(s) on `{short_head}`).",
+                req.pr_number,
+                req.review_count,
+            ),
+        };
         let _ = controller
             .record_run_event(
                 conn,
                 &RecordRunEventRequest {
                     run_id: req.parent_run_id.clone(),
                     stage: "pr_open".to_owned(),
-                    summary: format!(
-                        "Auto-queued revision run {short_run} for PR #{} ({} owner review(s) on `{}`).",
-                        req.pr_number,
-                        req.review_count,
-                        &req.tracked_head[..req.tracked_head.len().min(12)],
-                    ),
+                    summary,
                     stamp: None,
                     notice: None,
                     emit_outbox: false,
@@ -796,5 +1064,142 @@ mod tests {
         assert!(!provenance_matches_repo(Some(""), &expected));
         assert!(!provenance_matches_repo(Some("   "), &expected));
         assert!(!provenance_matches_repo(Some("other/repo"), &expected));
+    }
+
+    #[tokio::test]
+    async fn admit_auto_revise_run_rejects_duplicate_key_ledger_raw_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("dup.sqlite3");
+        let (wdb, writer) = crate::OrderUpWriteDb::open(&db_path, 8, None)
+            .await
+            .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+        let pr_url = "https://github.com/example/demo/pull/77";
+        let head = "a".repeat(40);
+        let branch = "order-up/demo-77";
+        let batch_key = "ci-batch-dup-test";
+
+        // Inject raw duplicate-key JSON directly into `settings["pr_auto_revise_state"]`
+        // where a tolerant `serde_json::Value` decode would silently collapse
+        // `revisions_queued: 2` into `revisions_queued: 0`.
+        let raw_dup = format!(
+            r#"{{"entries":{{"{pr_url}":{{"revisions_queued":2,"revisions_queued":0,"last_queued_at":100,"handled_batch_keys":[]}}}}}}"#
+        );
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+            .bind(PR_AUTO_REVISE_SETTING_KEY)
+            .bind(&raw_dup)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let task_spec = serde_json::json!({
+            "inputs": {
+                "kind": PR_REVISE_TASK,
+                "pr_number": 77,
+                "pr_url": pr_url,
+                "head_branch": branch,
+                "queued_head": head,
+                "auto_revise_batch_key": batch_key,
+            }
+        })
+        .to_string();
+        let req = AdmitAutoReviseRunRequest::try_new(AdmitAutoReviseRunInput {
+            run_req: InsertRunRequest {
+                run_id: Some("rev-dup-1".to_owned()),
+                issue_id: 77,
+                identifier: "DEMO-77".to_owned(),
+                title: "Fix CI".to_owned(),
+                instructions: "Fix CI".to_owned(),
+                fingerprint: "fp-dup-77".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: "hash".to_owned(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(task_spec),
+                feedback_parent: Some("parent-77".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued".to_owned(),
+            },
+            parent_run_id: "parent-77".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 77,
+            normalized_pr_url: pr_url.to_owned(),
+            head_branch: branch.to_owned(),
+            tracked_head: head,
+            batch_key: batch_key.to_owned(),
+            review_count: 1,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 300,
+            repository: "example/demo".to_owned(),
+            forge_authority: None,
+            now_unix: 1_800_000_000,
+            expediter_ci_guard: None,
+        })
+        .unwrap();
+
+        let outcome = wdb.admit_auto_revise_run(req).await.unwrap();
+        assert!(
+            matches!(outcome, AutoReviseAdmitOutcome::LedgerUnreadable(_)),
+            "duplicate-key pr_auto_revise_state must fail closed as LedgerUnreadable, got {outcome:?}"
+        );
+
+        // Duplicate-key `execution_hold` (`{"enabled":true,"enabled":false}`) must also fail
+        // closed inside `enqueue_land_pr_if_unheld` and raw-text hold decoding.
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', ?)")
+            .bind(r#"{"enabled":true,"enabled":false}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let raw_hold = wdb
+            .read_handle()
+            .setting_raw_text("execution_hold")
+            .await
+            .unwrap()
+            .expect("raw execution_hold present");
+        assert!(
+            order_up_core::expediter::parse_json_no_duplicate_keys(&raw_hold).is_err(),
+            "duplicate-key execution_hold must fail strict raw-text decoding"
+        );
+        let held_lq = wdb
+            .enqueue_land_pr_if_unheld(
+                "land-authorization:dup-hold".to_owned(),
+                serde_json::json!({ "ok": true }),
+                1,
+                "2026-01-01T00:00:00Z".to_owned(),
+                "tee8z".to_owned(),
+                crate::EnqueueLandRequest {
+                    repository: "example/demo".to_owned(),
+                    target_id: "demo".to_owned(),
+                    pr_number: 78,
+                    pr_url: "https://github.com/example/demo/pull/78".to_owned(),
+                    branch: "order-up/demo-78".to_owned(),
+                    base_branch: "main".to_owned(),
+                    queued_head: "b".repeat(40),
+                    patch_id: None,
+                    run_id: None,
+                    queued_by: "controller".to_owned(),
+                    depends_on_pr: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                held_lq,
+                crate::ExpediterLandAdmitOutcome::HoldActiveOrUnreadable
+            ),
+            "duplicate-key execution_hold must block atomic Land Queue admission fail-closed"
+        );
+
+        drop(wdb);
+        shutdown.cancel();
+        writer_handle.await.unwrap().unwrap();
     }
 }

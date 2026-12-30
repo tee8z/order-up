@@ -6,9 +6,16 @@ use std::sync::Arc;
 
 use order_up_adapters::cluster::WorkerTaskRequest;
 use order_up_controller::{Controller, ControllerConfig, ControllerDeps, LaunchEvalRequest};
-use order_up_db::{InsertRunRequest, OrderUpWriteDb};
+use order_up_core::expediter::{
+    ci_check_identity, ExpediterActionOutcome, ExpediterMode, ExpediterState,
+    WORKSTREAM_EXPEDITER_SETTING_KEY,
+};
+use order_up_db::{
+    InsertRunRequest, OrderUpWriteDb, UpdateRunFieldsRequest, UpsertPrCiObservationRequest,
+};
 use serde_json::json;
 use tempfile::TempDir;
+use time::OffsetDateTime;
 
 #[tokio::test]
 async fn dedicated_lific_pilot_blocks_all_direct_run_insertion_rpcs_and_fails_closed_on_execution()
@@ -35,6 +42,9 @@ project = "DEMO"
 repository = "example/demo"
 branch = "main"
 deployment = "Remote test target."
+
+[targets.demo.pr_advance]
+auto_revise_on_owner_changes = true
 "#,
     )
     .unwrap();
@@ -45,6 +55,11 @@ deployment = "Remote test target."
         "owner": "tee8z",
         "projects_file": projects_file,
         "remote_paseo_cwd": "/home/paseo/assistant",
+        "expediter": {
+            "mode": "active",
+            "paseo_thread_enabled": false,
+            "pr_ci_grace_secs": 300
+        }
     }))
     .unwrap();
     cfg.github_write_enabled = false;
@@ -205,6 +220,103 @@ deployment = "Remote test target."
     assert!(
         !allowed,
         "buzz_execution_allowed must fail closed when ORDER_UP_LIFIC_PROJECT_ID is set and buzz_origin is None"
+    );
+
+    // Expediter Active CI revision MUST ALSO defer when direct queuing is disabled on a
+    // dedicated controller, without inserting any child `pr-revise` run.
+    let pr_run_id = "00000000-0000-4000-8000-000000000100".to_owned();
+    let pr_head = "a".repeat(40);
+    let pr_url = "https://github.com/example/demo/pull/77".to_owned();
+    let now = OffsetDateTime::from_unix_timestamp(1_765_500_000).unwrap();
+    let first_seen = now.unix_timestamp() - 900;
+    db.insert_run(InsertRunRequest {
+        run_id: Some(pr_run_id.clone()),
+        issue_id: 100,
+        identifier: "DEMO-100".to_owned(),
+        title: "Open PR with failing CI".to_owned(),
+        instructions: "Dedicated controller must defer Expediter Active CI revision.".to_owned(),
+        fingerprint: "fp-dedicated-ci".to_owned(),
+        target_id: "demo".to_owned(),
+        profile_hash: "0".repeat(64),
+        stage_id: String::new(),
+        stage_hash: None,
+        stage_spec: None,
+        task_spec: None,
+        feedback_parent: None,
+        attach_kind: None,
+        initial_stage: "pr_open".to_owned(),
+        initial_summary: "PR #77 open".to_owned(),
+    })
+    .await
+    .unwrap();
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: pr_run_id.clone(),
+        stage: None,
+        head: Some(pr_head.clone()),
+        tree: None,
+        base: None,
+        stage_hash: None,
+        agent_id: None,
+        summary: None,
+        pr_url: Some(pr_url.clone()),
+        published_head: Some(pr_head.clone()),
+        published_branch: Some("order-up/demo-100".to_owned()),
+    })
+    .await
+    .unwrap();
+    let check_name = "cargo test";
+    let first_seen_rfc3339 = OffsetDateTime::from_unix_timestamp(first_seen)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    db.upsert_pr_ci_observation(UpsertPrCiObservationRequest {
+        run_id: pr_run_id.clone(),
+        attempt: 1,
+        head: pr_head.clone(),
+        pr_url: pr_url.clone(),
+        observed: first_seen_rfc3339.clone(),
+        checks_json: serde_json::to_string(&json!({
+            "500": {
+                "name": check_name,
+                "name_hash": ci_check_identity(check_name),
+                "completed": first_seen_rfc3339,
+                "active_failure": true
+            }
+        }))
+        .unwrap(),
+    })
+    .await
+    .unwrap();
+
+    let sweep = controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(sweep.proposals_recorded, 1);
+    assert_eq!(sweep.actions_executed, 0);
+    assert_eq!(sweep.actions_deferred, 1);
+
+    let all_runs = db.read_handle().all_runs().await.unwrap();
+    assert_eq!(
+        all_runs.len(),
+        2,
+        "dedicated controller must not insert any child pr-revise run: {all_runs:?}"
+    );
+    let raw_state = db
+        .read_handle()
+        .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .await
+        .unwrap()
+        .expect("workstream_expediter persisted");
+    let exp_state = ExpediterState::try_parse_str(Some(&raw_state), None).unwrap();
+    assert_eq!(exp_state.config.mode, ExpediterMode::Active);
+    let action = exp_state
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == pr_run_id)
+        .expect("recorded CI revise deferral");
+    assert_eq!(action.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        action.detail.contains("dedicated controller"),
+        "expected dedicated-controller deferral detail, got: {}",
+        action.detail
     );
 
     drop(controller);

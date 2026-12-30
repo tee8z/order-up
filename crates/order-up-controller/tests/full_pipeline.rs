@@ -625,7 +625,12 @@ struct MockPaseo {
     on_expediter_launch_mutate_labels: Mutex<Option<(Uuid, BTreeMap<String, String>)>>,
     on_expediter_launch_inject_error: Mutex<Option<(Uuid, Option<u16>)>>,
     fail_bg_workspace_error: Mutex<Option<String>>,
+    on_providers_hook: Mutex<Option<AsyncUnitHook>>,
+    on_inspect_agent_hook: Mutex<Option<AsyncUnitHook>>,
 }
+
+type AsyncUnitHook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
 /// Runs inside `find_coder` before evaluating overrides; used to test write-time
 /// precondition rechecks during in-flight Paseo lookups.
@@ -742,6 +747,8 @@ git diff --cached --binary HEAD
             on_expediter_launch_mutate_labels: Mutex::new(None),
             on_expediter_launch_inject_error: Mutex::new(None),
             fail_bg_workspace_error: Mutex::new(None),
+            on_providers_hook: Mutex::new(None),
+            on_inspect_agent_hook: Mutex::new(None),
         }
     }
 
@@ -775,6 +782,10 @@ impl Paseo for MockPaseo {
     }
 
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+        let hook = self.on_providers_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         if let Some(custom) = self.custom_providers.lock().unwrap().clone() {
             return Ok(custom);
         }
@@ -813,6 +824,10 @@ impl Paseo for MockPaseo {
     }
 
     async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        let hook = self.on_inspect_agent_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         if let Some(code) = self
             .inspect_error_overrides
             .lock()
@@ -1927,9 +1942,12 @@ struct MockGitHub {
     statuses: Mutex<Vec<(String, String)>>,
     head_sha: Mutex<String>,
     ci_report: Mutex<RequiredCiReport>,
+    required_ci_by_pr: Mutex<BTreeMap<(u64, String), RequiredCiReport>>,
     commit_checks_report: Mutex<CommitChecksReport>,
     commit_checks_fail: AtomicBool,
     owner_review_summary: Mutex<OwnerReviewSummary>,
+    owner_reviews_malformed: AtomicBool,
+    owner_reviews_timeout: AtomicBool,
     flaky_matches: Mutex<Vec<FlakyTestMatch>>,
     bare_repo: Mutex<Option<PathBuf>>,
     bare_repos: Mutex<BTreeMap<String, PathBuf>>,
@@ -1973,9 +1991,12 @@ impl MockGitHub {
             statuses: Mutex::new(Vec::new()),
             head_sha: Mutex::new(String::new()),
             ci_report: Mutex::new(RequiredCiReport::default()),
+            required_ci_by_pr: Mutex::new(BTreeMap::new()),
             commit_checks_report: Mutex::new(CommitChecksReport::default()),
             commit_checks_fail: AtomicBool::new(false),
             owner_review_summary: Mutex::new(OwnerReviewSummary::default()),
+            owner_reviews_malformed: AtomicBool::new(false),
+            owner_reviews_timeout: AtomicBool::new(false),
             flaky_matches: Mutex::new(Vec::new()),
             bare_repo: Mutex::new(None),
             bare_repos: Mutex::new(BTreeMap::new()),
@@ -2175,10 +2196,13 @@ impl GitHub for MockGitHub {
                 mergeable: "MERGEABLE".to_owned(),
                 merge_state_status: "CLEAN".to_owned(),
                 review_decision: None,
+                review_decision_invalid: false,
                 checks: LandingChecksSummary {
                     passed: 1,
                     pending: 0,
                     failed: Vec::new(),
+                    incomplete: false,
+                    rollup_absent: false,
                 },
                 changed_files: None,
                 additions: None,
@@ -2229,9 +2253,18 @@ impl GitHub for MockGitHub {
     async fn required_ci_checks(
         &self,
         _repository: &str,
-        _number: u64,
-        _head: &str,
+        number: u64,
+        head: &str,
     ) -> AdapterResult<RequiredCiReport> {
+        if let Some(report) = self
+            .required_ci_by_pr
+            .lock()
+            .unwrap()
+            .get(&(number, head.to_owned()))
+            .cloned()
+        {
+            return Ok(report);
+        }
         Ok(self.ci_report.lock().unwrap().clone())
     }
 
@@ -2251,6 +2284,16 @@ impl GitHub for MockGitHub {
         _head: &str,
         _owner: &str,
     ) -> AdapterResult<OwnerReviewSummary> {
+        if self.owner_reviews_timeout.load(Ordering::SeqCst) {
+            return Err(AdapterError::unavailable(
+                "REST timeout fetching owner reviews",
+            ));
+        }
+        if self.owner_reviews_malformed.load(Ordering::SeqCst) {
+            return Err(AdapterError::malformed(
+                "Invalid owner review JSON from GitHub",
+            ));
+        }
         Ok(self.owner_review_summary.lock().unwrap().clone())
     }
 
@@ -4675,6 +4718,7 @@ fn register_open_pr(gh: &MockGitHub, number: u64, branch: &str, head_oid: &str) 
         mergeable: "MERGEABLE".to_owned(),
         merge_state_status: "CLEAN".to_owned(),
         review_decision: None,
+        review_decision_invalid: false,
         head_ref_name: branch.to_owned(),
         base_ref_name: "main".to_owned(),
         head_ref_oid: head_oid.to_owned(),
@@ -4682,6 +4726,8 @@ fn register_open_pr(gh: &MockGitHub, number: u64, branch: &str, head_oid: &str) 
             passed: 1,
             pending: 0,
             failed: Vec::new(),
+            incomplete: false,
+            rollup_absent: false,
         },
         changed_files: Some(1),
         additions: Some(10),
@@ -12459,6 +12505,7 @@ handlers = ["crates/demo/src/**"]
         }],
         approved_at: None,
         ignored_non_owner: 0,
+        invalid_review_states: false,
     };
     let reg = order_up_core::config::ProjectRegistry::from_toml_str(
         &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
@@ -26103,6 +26150,7 @@ async fn pr_advance_auto_queues_revise_on_owner_changes_and_inherits_paseo_bindi
         }],
         approved_at: None,
         ignored_non_owner: 0,
+        invalid_review_states: false,
     };
 
     let tick = h.controller.run_tick(cancel.clone(), true).await.unwrap();
@@ -26304,6 +26352,7 @@ async fn pr_advance_respects_execution_hold_fail_closed() {
         }],
         approved_at: None,
         ignored_non_owner: 0,
+        invalid_review_states: false,
     };
 
     let tick = h.controller.run_tick(cancel.clone(), true).await.unwrap();
@@ -26345,6 +26394,7 @@ async fn pr_advance_respects_execution_hold_fail_closed() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            expected_parent_attempt: None,
             target_id: "demo".to_owned(),
             pr_number: 78,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -26357,6 +26407,7 @@ async fn pr_advance_respects_execution_hold_fail_closed() {
             repository: profile.repository.clone(),
             forge_authority: profile.trusted_forge_authority(),
             now_unix: 20_000,
+            expediter_ci_guard: None,
         })
         .unwrap();
     let hold_outcome = h.db.admit_auto_revise_run(hold_req).await.unwrap();
@@ -26396,6 +26447,7 @@ async fn pr_advance_respects_execution_hold_fail_closed() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            expected_parent_attempt: None,
             target_id: "demo".to_owned(),
             pr_number: 78,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -26408,6 +26460,7 @@ async fn pr_advance_respects_execution_hold_fail_closed() {
             repository: profile.repository.clone(),
             forge_authority: profile.trusted_forge_authority(),
             now_unix: 20_000,
+            expediter_ci_guard: None,
         })
         .unwrap();
     let ledger_outcome = h.db.admit_auto_revise_run(ledger_req).await.unwrap();
@@ -26694,6 +26747,7 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            expected_parent_attempt: None,
             target_id: "demo".to_owned(),
             pr_number: 81,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -26706,6 +26760,7 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
             repository: profile.repository.clone(),
             forge_authority: profile.trusted_forge_authority(),
             now_unix: 2_000_000_000,
+            expediter_ci_guard: None,
         }
     };
     let valid_auto_spec = |batch: &str| {
@@ -27283,6 +27338,7 @@ async fn pr_advance_stale_parent_preserves_settled_stage_and_ledger() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            expected_parent_attempt: None,
             target_id: "demo".to_owned(),
             pr_number: 82,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -27295,6 +27351,7 @@ async fn pr_advance_stale_parent_preserves_settled_stage_and_ledger() {
             repository: profile.repository.clone(),
             forge_authority: profile.trusted_forge_authority(),
             now_unix: 2_000_000_000,
+            expediter_ci_guard: None,
         })
         .unwrap()
     };
@@ -27491,6 +27548,7 @@ async fn expediter_thread_auto_rotates_on_turn_limit_and_defers_while_busy() {
         drive_counts: order_up_core::expediter::DriveStateCounts::default(),
         tracked_runs: Vec::new(),
         recent_proposals: Vec::new(),
+        recent_actions: Vec::new(),
         cooldowns: BTreeMap::new(),
         thread: Some(order_up_core::expediter::ExpediterThreadState {
             agent_id: old_agent.to_string(),
@@ -27564,8 +27622,9 @@ async fn expediter_thread_auto_rotates_on_turn_limit_and_defers_while_busy() {
         .unwrap()
         .insert(old_agent, exp_labels);
 
-    // 4. Unknown status (`waiting_permission`), active (`running`), and transient inspect
-    // errors must all defer rotation fail-closed.
+    // 4. Busy (`running`), unknown/permission (`waiting_permission`), and transient inspect
+    // errors must all defer rotation fail-closed without launching, archiving, or advancing
+    // the stored thread pointer.
     for status in ["running", "waiting_permission"] {
         h.paseo
             .inspect_status_overrides
@@ -27589,34 +27648,22 @@ async fn expediter_thread_auto_rotates_on_turn_limit_and_defers_while_busy() {
         .lock()
         .unwrap()
         .remove(&old_agent);
+    let raw_deferred =
+        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let deferred_state =
+        order_up_core::expediter::ExpediterState::try_parse(Some(&raw_deferred), None).unwrap();
+    let deferred_th = deferred_state
+        .thread
+        .expect("deferred thread pointer preserved");
+    assert_eq!(deferred_th.agent_id, old_agent.to_string());
+    assert_eq!(deferred_th.rotations, 0);
 
-    // 5. If the old agent gains a worker label (`order-up.run`) while the replacement
-    // is launching, the pre-archive recheck must refuse to archive it.
-    h.paseo
-        .inspect_status_overrides
-        .lock()
-        .unwrap()
-        .insert(old_agent, "idle".to_owned());
-    let mut late_worker_labels = BTreeMap::new();
-    late_worker_labels.insert(
-        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
-        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
-    );
-    late_worker_labels.insert(
-        order_up_adapters::paseo::LABEL_RUN.to_owned(),
-        "late-worker-run".to_owned(),
-    );
-    *h.paseo.on_expediter_launch_mutate_labels.lock().unwrap() =
-        Some((old_agent, late_worker_labels));
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(
-        h.paseo.archived_agents.lock().unwrap().is_empty(),
-        "pre-archive recheck must reject mixed `order-up.run` label gained during launch"
-    );
-    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
-
-    // 5b. If the pre-archive recheck itself fails (e.g., malformed/missing `agent ls`
-    // evidence on the second snapshot), it must also refuse to archive `old_agent`.
+    // 5. Turn-limit rotation while confirmed idle launches one fresh SQLite-seeded thread,
+    // advances the ledger pointer once, and retains the prior dedicated thread with zero
+    // archive calls (until Paseo supports atomic server-side conditional idle archival).
     let mut clean_labels = BTreeMap::new();
     clean_labels.insert(
         order_up_adapters::paseo::LABEL_ROLE.to_owned(),
@@ -27627,44 +27674,18 @@ async fn expediter_thread_auto_rotates_on_turn_limit_and_defers_while_busy() {
         .lock()
         .unwrap()
         .insert(old_agent, clean_labels.clone());
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&seeded).unwrap(),
-    )
-    .await
-    .unwrap();
-    h.paseo.expediter_launches.lock().unwrap().clear();
-    *h.paseo.on_expediter_launch_inject_error.lock().unwrap() = Some((old_agent, Some(502)));
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(old_agent, "idle".to_owned());
+
     let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
     assert!(
         h.paseo.archived_agents.lock().unwrap().is_empty(),
-        "pre-archive recheck error must refuse to archive `old_agent`"
+        "rotation must retain the prior dedicated thread with zero archive calls"
     );
-    h.paseo
-        .inspect_error_overrides
-        .lock()
-        .unwrap()
-        .remove(&old_agent);
-
-    // 6. Re-seed `old_agent` with the clean Expediter role and no concurrent mutation:
-    // rotation archives the old thread and launches a fresh SQLite-seeded thread.
-    h.paseo
-        .inspect_labels_overrides
-        .lock()
-        .unwrap()
-        .insert(old_agent, clean_labels);
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&seeded).unwrap(),
-    )
-    .await
-    .unwrap();
-    h.paseo.expediter_launches.lock().unwrap().clear();
-
-    let _ = h.controller.run_tick(cancel, true).await.unwrap();
-
-    let archived = h.paseo.archived_agents.lock().unwrap().clone();
-    assert_eq!(archived, vec![old_agent]);
     let launches = h.paseo.expediter_launches.lock().unwrap().clone();
     assert_eq!(launches.len(), 1);
     assert_eq!(launches[0].1, "Order Up Expediter");
@@ -27678,11 +27699,56 @@ async fn expediter_thread_auto_rotates_on_turn_limit_and_defers_while_busy() {
             .unwrap()
             .unwrap();
     let updated = order_up_core::expediter::ExpediterState::try_parse(Some(&raw), None).unwrap();
-    let th = updated.thread.expect("rotated thread recorded");
+    let th = updated.thread.clone().expect("rotated thread recorded");
     assert_eq!(th.agent_id, launches[0].0.to_string());
     assert_eq!(th.turn_count, 1);
     assert_eq!(th.rotations, 1);
     assert!(th.last_rotated_at.is_some());
+
+    // 6. Age-limit rotation also launches one replacement, advances the ledger once, and
+    // makes zero archive calls.
+    let aged_agent = launches[0].0;
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(aged_agent, clean_labels);
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(aged_agent, "idle".to_owned());
+    let mut aged_state = updated;
+    aged_state.thread.as_mut().unwrap().created_at =
+        OffsetDateTime::now_utc().unix_timestamp() - (8 * 86_400);
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&aged_state).unwrap(),
+    )
+    .await
+    .unwrap();
+    h.paseo.expediter_launches.lock().unwrap().clear();
+
+    let _ = h.controller.run_tick(cancel, true).await.unwrap();
+    assert!(
+        h.paseo.archived_agents.lock().unwrap().is_empty(),
+        "age-limit rotation must also retain the prior dedicated thread with zero archive calls"
+    );
+    let age_launches = h.paseo.expediter_launches.lock().unwrap().clone();
+    assert_eq!(age_launches.len(), 1);
+    assert!(age_launches[0]
+        .2
+        .contains("automatically rotated (age limit reached)"));
+    let raw2 =
+        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let updated2 = order_up_core::expediter::ExpediterState::try_parse(Some(&raw2), None).unwrap();
+    let th2 = updated2.thread.expect("age-rotated thread recorded");
+    assert_eq!(th2.agent_id, age_launches[0].0.to_string());
+    assert_eq!(th2.turn_count, 1);
+    assert_eq!(th2.rotations, 2);
 
     close_writer(h.writer).await;
 }
@@ -27762,6 +27828,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
         drive_counts: order_up_core::expediter::DriveStateCounts::default(),
         tracked_runs: Vec::new(),
         recent_proposals: Vec::new(),
+        recent_actions: Vec::new(),
         cooldowns: BTreeMap::new(),
         thread: Some(order_up_core::expediter::ExpediterThreadState {
             agent_id: old_agent.to_string(),
@@ -28239,7 +28306,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
 
     let inputs =
         h.db.read_handle()
-            .collect_expediter_inputs(&registry)
+            .collect_expediter_inputs(&registry, "tee8z")
             .await
             .unwrap();
     let run_input = inputs
@@ -28249,12 +28316,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         .expect("pr-handled collected");
     assert!(!run_input.has_unhandled_owner_changes);
     assert!(run_input.auto_revise_enabled);
-    let plan = order_up_core::expediter::evaluate_expediter_sweep(
+    let plan = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
         &inputs.run_inputs,
         &BTreeMap::new(),
         &order_up_core::expediter::ExpediterConfig::default(),
         false,
-        now_unix,
+        i128::from(now_unix) * 1_000_000_000,
     );
     assert_eq!(plan.drive_counts.needs_owner, 0);
 
@@ -28293,7 +28360,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         .auto_revise_on_owner_changes = false;
     let inputs_opt_out =
         h.db.read_handle()
-            .collect_expediter_inputs(&opted_out_registry)
+            .collect_expediter_inputs(&opted_out_registry, "tee8z")
             .await
             .unwrap();
     let run_opt_out = inputs_opt_out
@@ -28303,12 +28370,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         .expect("pr-handled collected");
     assert!(run_opt_out.has_unhandled_owner_changes);
     assert!(!run_opt_out.auto_revise_enabled);
-    let plan_opt_out = order_up_core::expediter::evaluate_expediter_sweep(
+    let plan_opt_out = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
         &inputs_opt_out.run_inputs,
         &BTreeMap::new(),
         &order_up_core::expediter::ExpediterConfig::default(),
         false,
-        now_unix,
+        i128::from(now_unix) * 1_000_000_000,
     );
     assert_eq!(plan_opt_out.drive_counts.needs_owner, 1);
 
@@ -28354,7 +28421,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
     .unwrap();
     let inputs_coding =
         h.db.read_handle()
-            .collect_expediter_inputs(&opted_out_registry)
+            .collect_expediter_inputs(&opted_out_registry, "tee8z")
             .await
             .unwrap();
     let parent_during_coding = inputs_coding
@@ -28363,12 +28430,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         .find(|r| r.run_id == "pr-handled")
         .expect("pr-handled collected");
     assert!(parent_during_coding.has_active_revise_run);
-    let plan_coding = order_up_core::expediter::evaluate_expediter_sweep(
+    let plan_coding = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
         &inputs_coding.run_inputs,
         &BTreeMap::new(),
         &order_up_core::expediter::ExpediterConfig::default(),
         false,
-        now_unix,
+        i128::from(now_unix) * 1_000_000_000,
     );
     assert_eq!(plan_coding.drive_counts.needs_owner, 0);
 
@@ -28385,7 +28452,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
     .unwrap();
     let inputs_after_publish =
         h.db.read_handle()
-            .collect_expediter_inputs(&opted_out_registry)
+            .collect_expediter_inputs(&opted_out_registry, "tee8z")
             .await
             .unwrap();
     let parent_after_publish = inputs_after_publish
@@ -28397,12 +28464,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         !parent_after_publish.has_active_revise_run,
         "published pr_open revision run must not keep marking the PR as having an active revision"
     );
-    let plan_after_publish = order_up_core::expediter::evaluate_expediter_sweep(
+    let plan_after_publish = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
         &inputs_after_publish.run_inputs,
         &BTreeMap::new(),
         &order_up_core::expediter::ExpediterConfig::default(),
         false,
-        now_unix,
+        i128::from(now_unix) * 1_000_000_000,
     );
     assert_eq!(plan_after_publish.drive_counts.needs_owner, 1);
 
@@ -28489,7 +28556,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
 
     let inputs_blocked =
         h.db.read_handle()
-            .collect_expediter_inputs(&opted_out_registry)
+            .collect_expediter_inputs(&opted_out_registry, "tee8z")
             .await
             .unwrap();
     let child_input = inputs_blocked
@@ -28501,12 +28568,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         child_input.in_active_land_queue,
         "blocked stack child in Land Queue must count as in_active_land_queue"
     );
-    let plan_blocked = order_up_core::expediter::evaluate_expediter_sweep(
+    let plan_blocked = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
         std::slice::from_ref(child_input),
         &BTreeMap::new(),
         &order_up_core::expediter::ExpediterConfig::default(),
         false,
-        now_unix,
+        i128::from(now_unix) * 1_000_000_000,
     );
     assert_eq!(plan_blocked.drive_counts.driving, 1);
     assert!(
@@ -28573,7 +28640,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
     .unwrap();
     let inputs_rec =
         h.db.read_handle()
-            .collect_expediter_inputs(&opted_out_registry)
+            .collect_expediter_inputs(&opted_out_registry, "tee8z")
             .await
             .unwrap();
     let rec_input = inputs_rec
@@ -28585,12 +28652,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         rec_input.failing_ci_checks.is_empty(),
         "recovered CI rerun must not remain an actionable failing check"
     );
-    let plan_rec = order_up_core::expediter::evaluate_expediter_sweep(
+    let plan_rec = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
         std::slice::from_ref(rec_input),
         &BTreeMap::new(),
         &order_up_core::expediter::ExpediterConfig::default(),
         false,
-        now_unix,
+        i128::from(now_unix) * 1_000_000_000,
     );
     assert!(
         !plan_rec
@@ -28685,7 +28752,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         .unwrap();
         let inputs_case =
             h.db.read_handle()
-                .collect_expediter_inputs(&opted_out_registry)
+                .collect_expediter_inputs(&opted_out_registry, "tee8z")
                 .await
                 .unwrap();
         let case_input = inputs_case
@@ -28697,12 +28764,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
             case_input.ci_observation_invalid, expect_invalid,
             "CI observation case `{label}` invalid flag mismatch"
         );
-        let plan_case = order_up_core::expediter::evaluate_expediter_sweep(
+        let plan_case = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
             std::slice::from_ref(case_input),
             &BTreeMap::new(),
             &order_up_core::expediter::ExpediterConfig::default(),
             false,
-            stale_now_unix,
+            i128::from(stale_now_unix) * 1_000_000_000,
         );
         let has_ci_prop = plan_case
             .proposals
@@ -28789,7 +28856,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         .unwrap();
         let inputs_fb =
             h.db.read_handle()
-                .collect_expediter_inputs(&opted_out_registry)
+                .collect_expediter_inputs(&opted_out_registry, "tee8z")
                 .await
                 .unwrap();
         let fb_input = inputs_fb
@@ -28801,12 +28868,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
             fb_input.owner_feedback_invalid, expect_invalid,
             "owner feedback case `{label}` invalid flag mismatch"
         );
-        let plan_fb = order_up_core::expediter::evaluate_expediter_sweep(
+        let plan_fb = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
             std::slice::from_ref(fb_input),
             &BTreeMap::new(),
             &order_up_core::expediter::ExpediterConfig::default(),
             false,
-            stale_now_unix,
+            i128::from(stale_now_unix) * 1_000_000_000,
         );
         let has_nudge = plan_fb.proposals.iter().any(|p| {
             p.action == order_up_core::expediter::ExpediterActionKind::NudgeOwnerOrAutoLand
@@ -28858,7 +28925,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
     .unwrap();
     let inputs_combo =
         h.db.read_handle()
-            .collect_expediter_inputs(&opted_out_registry)
+            .collect_expediter_inputs(&opted_out_registry, "tee8z")
             .await
             .unwrap();
     let combo_input = inputs_combo
@@ -28869,12 +28936,12 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
     assert!(!combo_input.ci_observation_invalid);
     assert!(!combo_input.failing_ci_checks.is_empty());
     assert!(combo_input.owner_feedback_invalid);
-    let plan_combo = order_up_core::expediter::evaluate_expediter_sweep(
+    let plan_combo = order_up_core::expediter::evaluate_expediter_sweep_at_nanos(
         std::slice::from_ref(combo_input),
         &BTreeMap::new(),
         &order_up_core::expediter::ExpediterConfig::default(),
         false,
-        stale_now_unix,
+        i128::from(stale_now_unix) * 1_000_000_000,
     );
     assert!(
         plan_combo.proposals.is_empty(),
@@ -38667,5 +38734,13769 @@ mod unlaunched_over_limit_coder_cleanup_tests {
         drop(restarted);
         drop(reopened_db);
         close_writer(reopened_writer).await;
+    }
+}
+
+#[tokio::test]
+async fn expediter_active_mode_executes_allowlisted_actions_and_fails_closed_on_authority_guards() {
+    use order_up_core::expediter::{
+        ExpediterActionKind, ExpediterActionOutcome, ExpediterConfig, ExpediterMode,
+        ExpediterState, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+    use order_up_core::git_queue::VerificationIdentity;
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            // Enable MergeMode::Review on `demo` so eligible controller-owned PRs can
+            // auto-enroll into the protected Land Queue under ExpediterMode::Active.
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+
+    // Suppress unrelated tracker discovery so this test exercises the Expediter exclusively.
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let now_unix = now.unix_timestamp();
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let stale_pr_at = now - time::Duration::hours(6);
+    let stale_coding_at = now - time::Duration::minutes(45);
+    let stale_needs_at = now - time::Duration::minutes(20);
+    let old_ci_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(30));
+
+    // Helper to seed a `runs` row with exact backdated timestamp/head/branch/pr_url/agent_id.
+    let seed_run = |id: &str,
+                    issue_id: i64,
+                    ident: &str,
+                    stage: &str,
+                    updated_at: OffsetDateTime,
+                    head: Option<&str>,
+                    base: Option<&str>,
+                    tree: Option<&str>,
+                    branch: Option<&str>,
+                    pr_url: Option<&str>,
+                    agent_id: Option<&str>| {
+        let db = h.db.clone();
+        let profile = profile.clone();
+        let profile_hash = profile_hash.clone();
+        let id = id.to_owned();
+        let ident = ident.to_owned();
+        let stage = stage.to_owned();
+        let head = head.map(ToOwned::to_owned);
+        let base = base.map(ToOwned::to_owned);
+        let tree = tree.map(ToOwned::to_owned);
+        let branch = branch.map(ToOwned::to_owned);
+        let pr_url = pr_url.map(ToOwned::to_owned);
+        let agent_id = agent_id.map(ToOwned::to_owned);
+        async move {
+            db.mutations().clock().pin(Some(updated_at));
+            db.insert_run_with_repository(
+                order_up_db::InsertRunRequest {
+                    run_id: Some(id.clone()),
+                    issue_id,
+                    identifier: ident.clone(),
+                    title: format!("Title {ident}"),
+                    instructions: String::new(),
+                    fingerprint: format!("fp-{id}"),
+                    target_id: "demo".to_owned(),
+                    profile_hash,
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: None,
+                    feedback_parent: None,
+                    attach_kind: None,
+                    initial_stage: stage,
+                    initial_summary: String::new(),
+                },
+                profile.repository.clone(),
+                profile.trusted_forge_authority(),
+            )
+            .await
+            .unwrap();
+            db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                run_id: id,
+                head: head.clone(),
+                base,
+                tree,
+                pr_url,
+                published_head: head,
+                published_branch: branch,
+                agent_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            db.mutations().clock().pin(None);
+        }
+    };
+
+    // Helper to seed exact-head full verification + independent review PASS proof for a run.
+    let seed_exact_proof = |run_id: &str, head: &str, base: &str, tree: &str| {
+        let db = h.db.clone();
+        let profile_hash = profile_hash.clone();
+        let run_id = run_id.to_owned();
+        let head = head.to_owned();
+        let base = base.to_owned();
+        let tree = tree.to_owned();
+        async move {
+            let coder_sess = Uuid::new_v4().to_string();
+            let review_sess = Uuid::new_v4().to_string();
+            db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+                run_id: run_id.clone(),
+                attempt: 1,
+                session: coder_sess.clone(),
+                base: base.clone(),
+                bundle: String::new(),
+                provider: "codex".to_owned(),
+                model: "gpt-test".to_owned(),
+                preferences_json: "{}".to_owned(),
+                deadline_unix: 2_000_000_000.0,
+                agent_id: None,
+                coder_family: Some("codex".to_owned()),
+            })
+            .await
+            .unwrap();
+            let ver_identity = VerificationIdentity {
+                base: Some(base),
+                fingerprint: format!("fp-{run_id}"),
+                profile_hash,
+                stage_hash: None,
+                target_id: "demo".to_owned(),
+                tree: Some(tree),
+            };
+            db.record_round(order_up_db::RecordRoundRequest {
+                run_id: run_id.clone(),
+                attempt: 1,
+                round: 1,
+                kind: "full".to_owned(),
+                head: Some(head.clone()),
+                started: "2026-01-01T00:00:00Z".to_owned(),
+                finished: Some("2026-01-01T00:01:00Z".to_owned()),
+                outcome: Some("pass".to_owned()),
+                detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+                reviewer_provider: None,
+            })
+            .await
+            .unwrap();
+            let rev_detail = json!({
+                "role": "review",
+                "coder_session": coder_sess,
+                "review_session": review_sess,
+                "verdict": {
+                    "verdict": "pass",
+                    "findings": [],
+                    "within_task_scope": true,
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": ""
+                    }
+                }
+            });
+            db.record_round(order_up_db::RecordRoundRequest {
+                run_id,
+                attempt: 1,
+                round: 2,
+                kind: "review".to_owned(),
+                head: Some(head),
+                started: "2026-01-01T00:01:00Z".to_owned(),
+                finished: Some("2026-01-01T00:02:00Z".to_owned()),
+                outcome: Some("pass".to_owned()),
+                detail: Some(rev_detail.to_string()),
+                reviewer_provider: Some("codex".to_owned()),
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    let make_landing_pr =
+        |number: u64, branch: &str, head: &str| order_up_adapters::github::LandingPrInfo {
+            url: format!("https://github.com/example/demo/pull/{number}"),
+            number,
+            state: order_up_adapters::github::PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: branch.to_owned(),
+            base_ref_name: "main".to_owned(),
+            head_ref_oid: head.to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "CLEAN".to_owned(),
+            review_decision: Some("APPROVED".to_owned()),
+            review_decision_invalid: false,
+            checks: order_up_adapters::github::LandingChecksSummary {
+                passed: 3,
+                pending: 0,
+                failed: Vec::new(),
+                incomplete: false,
+                rollup_absent: false,
+            },
+            changed_files: Some(1),
+            additions: Some(10),
+            deletions: Some(2),
+            files: vec!["src/lib.rs".to_owned()],
+            files_truncated: false,
+            all_commits_signed: Some(true),
+            unresolved_review_threads: Some(0),
+            squash_commit_body: None,
+        };
+
+    // === 1. Positive + Negative NudgeOrInspect ===
+    let idle_worker = Uuid::new_v4();
+    let waiting_worker = Uuid::new_v4();
+    let perm_worker = Uuid::new_v4();
+    let wrong_owner_worker = Uuid::new_v4();
+    let conflict_label_worker = Uuid::new_v4();
+    let pending_q_worker = Uuid::new_v4();
+
+    seed_run(
+        "act-nudge-ok",
+        9001,
+        "ACT-NUDGE-OK",
+        "coding",
+        stale_coding_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&idle_worker.to_string()),
+    )
+    .await;
+    seed_run(
+        "act-nudge-waiting",
+        9002,
+        "ACT-NUDGE-WAIT",
+        "coding",
+        stale_coding_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&waiting_worker.to_string()),
+    )
+    .await;
+    seed_run(
+        "act-nudge-perm",
+        9003,
+        "ACT-NUDGE-PERM",
+        "coding",
+        stale_coding_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&perm_worker.to_string()),
+    )
+    .await;
+    seed_run(
+        "act-nudge-mismatch",
+        9004,
+        "ACT-NUDGE-MISMATCH",
+        "coding",
+        stale_coding_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&wrong_owner_worker.to_string()),
+    )
+    .await;
+    seed_run(
+        "act-nudge-conflict",
+        9015,
+        "ACT-NUDGE-CONFLICT",
+        "coding",
+        stale_coding_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&conflict_label_worker.to_string()),
+    )
+    .await;
+    seed_run(
+        "act-nudge-pending-q",
+        9016,
+        "ACT-NUDGE-PENDING-Q",
+        "coding",
+        stale_coding_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&pending_q_worker.to_string()),
+    )
+    .await;
+    h.db.mutations().clock().pin(Some(stale_coding_at));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-nudge-1".to_owned()),
+        run_id: "act-nudge-pending-q".to_owned(),
+        attempt: 1,
+        worker_agent_id: Some(pending_q_worker.to_string()),
+        prompt: "Need owner decision".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    for (agent, run_label, status) in [
+        (idle_worker, "act-nudge-ok", "idle"),
+        (waiting_worker, "act-nudge-waiting", "waiting_on"),
+        (perm_worker, "act-nudge-perm", "permission"),
+        (wrong_owner_worker, "some-other-run", "idle"),
+        (pending_q_worker, "act-nudge-pending-q", "idle"),
+    ] {
+        let mut labels = BTreeMap::new();
+        labels.insert(
+            order_up_adapters::paseo::LABEL_RUN.to_owned(),
+            run_label.to_owned(),
+        );
+        labels.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            "implement".to_owned(),
+        );
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(agent, labels);
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(agent, status.to_owned());
+    }
+    // Conflicting canonical + legacy run-id labels must fail closed.
+    {
+        let mut conflict_labels = BTreeMap::new();
+        conflict_labels.insert(
+            order_up_adapters::paseo::LABEL_RUN.to_owned(),
+            "act-nudge-conflict".to_owned(),
+        );
+        conflict_labels.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            "implement".to_owned(),
+        );
+        conflict_labels.insert("kitchen.run".to_owned(), "different-run".to_owned());
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(conflict_label_worker, conflict_labels);
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(conflict_label_worker, "idle".to_owned());
+    }
+
+    // === 2. Positive + Negative EnqueueReviseForCi ===
+    let ci_head = "a".repeat(40);
+    let ext_ci_head = "b".repeat(40);
+    let ci_pr_url = "https://github.com/example/demo/pull/401";
+    let ext_ci_pr_url = "https://github.com/example/demo/pull/402";
+    seed_run(
+        "act-ci-ok",
+        9005,
+        "ACT-CI-OK",
+        "pr_open",
+        stale_pr_at,
+        Some(&ci_head),
+        Some(&"1".repeat(40)),
+        Some(&"2".repeat(40)),
+        Some("order-up/act-ci-ok"),
+        Some(ci_pr_url),
+        None,
+    )
+    .await;
+    seed_run(
+        "act-ci-ext",
+        9006,
+        "ACT-CI-EXT",
+        "pr_open",
+        stale_pr_at,
+        Some(&ext_ci_head),
+        Some(&"1".repeat(40)),
+        Some(&"2".repeat(40)),
+        Some("feat/external-ci-branch"),
+        Some(ext_ci_pr_url),
+        None,
+    )
+    .await;
+    for (run_id, head, url) in [
+        ("act-ci-ok", &ci_head, ci_pr_url),
+        ("act-ci-ext", &ext_ci_head, ext_ci_pr_url),
+    ] {
+        h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+            run_id: run_id.to_owned(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: url.to_owned(),
+            observed: old_ci_ts.clone(),
+            checks_json: json!({
+                "check-1": {
+                    "name": "cargo test",
+                    "name_hash": order_up_core::expediter::ci_check_identity("cargo test"),
+                    "completed": old_ci_ts,
+                    "active_failure": true
+                }
+            })
+            .to_string(),
+        })
+        .await
+        .unwrap();
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: run_id.to_owned(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: url.to_owned(),
+            owner: h.controller.config().owner.clone(),
+            observed: old_ci_ts.clone(),
+            reviews_json: "[]".to_owned(),
+        })
+        .await
+        .unwrap();
+    }
+    // Build PR #401 through the real production GitHub GraphQL parser so the
+    // adapter's `cargo test (FAILURE)` display string and structured `failed_names`
+    // are verified end-to-end against `pr_ci_observations`.
+    let pr_401 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": ci_pr_url,
+                        "number": 401,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-ok",
+                        "baseRefName": "main",
+                        "headRefOid": ci_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "changedFiles": 1,
+                        "additions": 10,
+                        "deletions": 2,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": ci_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        401,
+    )
+    .unwrap();
+    assert_eq!(
+        pr_401.checks.failed,
+        vec!["cargo test (FAILURE)".to_owned()]
+    );
+    let mut pr_402 = make_landing_pr(402, "feat/external-ci-branch", &ext_ci_head);
+    pr_402.checks.failed = vec!["cargo test (FAILURE)".to_owned()];
+    pr_402.merge_state_status = "UNSTABLE".to_owned();
+    h.github.landing_prs.lock().unwrap().insert(401, pr_401);
+    h.github.landing_prs.lock().unwrap().insert(402, pr_402);
+    {
+        let make_req_fail = |name: &str, ts: &str| {
+            let check = order_up_adapters::github::CheckRunSummary {
+                database_id: 4011,
+                name: name.to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("FAILURE".to_owned()),
+                completed_at: Some(ts.to_owned()),
+                details_url: "https://github.com/example/demo/actions/runs/401".to_owned(),
+                workflow_run_id: Some(401),
+                run_attempt: Some(1),
+            };
+            let mut groups = BTreeMap::new();
+            groups.insert(name.to_owned(), vec![check.clone()]);
+            order_up_adapters::github::RequiredCiReport {
+                single_job_failures: vec![check],
+                groups,
+            }
+        };
+        let mut req_ci = h.github.required_ci_by_pr.lock().unwrap();
+        req_ci.insert(
+            (401, ci_head.clone()),
+            make_req_fail("cargo test", &old_ci_ts),
+        );
+        req_ci.insert(
+            (402, ext_ci_head.clone()),
+            make_req_fail("cargo test", &old_ci_ts),
+        );
+    }
+
+    // === 3. Positive + Negative NudgeOwnerOrAutoLand (Full Drive) ===
+    let land_ok_head = "c".repeat(40);
+    let land_ext_head = "d".repeat(40);
+    let land_behind_head = "e".repeat(40);
+    let land_moved_head = "f".repeat(40);
+    let land_unresolved_head = "1".repeat(40);
+    let land_draft_head = "2".repeat(40);
+    let base_sha = "9".repeat(40);
+    let tree_sha = "8".repeat(40);
+
+    // Positive: controller-owned `order-up/*`, non-draft, CLEAN + MERGEABLE, 0 unresolved threads,
+    // exact-head verification + independent review PASS.
+    seed_run(
+        "act-land-ok",
+        9007,
+        "ACT-LAND-OK",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_ok_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-land-ok"),
+        Some("https://github.com/example/demo/pull/501"),
+        None,
+    )
+    .await;
+    seed_exact_proof("act-land-ok", &land_ok_head, &base_sha, &tree_sha).await;
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-land-ok".to_owned(),
+        attempt: 1,
+        head: land_ok_head.clone(),
+        pr_url: "https://github.com/example/demo/pull/501".to_owned(),
+        observed: order_up_core::format_utc_seconds(stale_pr_at),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-land-ok".to_owned(),
+        attempt: 1,
+        head: land_ok_head.clone(),
+        pr_url: "https://github.com/example/demo/pull/501".to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: order_up_core::format_utc_seconds(stale_pr_at),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(
+        501,
+        make_landing_pr(501, "order-up/act-land-ok", &land_ok_head),
+    );
+
+    // Negative A: External / sole-operator non-draft green PR (`feat/sole-operator`).
+    seed_run(
+        "act-land-ext",
+        9008,
+        "ACT-LAND-EXT",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_ext_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("feat/sole-operator"),
+        Some("https://github.com/example/demo/pull/502"),
+        None,
+    )
+    .await;
+    seed_exact_proof("act-land-ext", &land_ext_head, &base_sha, &tree_sha).await;
+    h.github.landing_prs.lock().unwrap().insert(
+        502,
+        make_landing_pr(502, "feat/sole-operator", &land_ext_head),
+    );
+
+    // Negative B: Stale base (`merge_state_status = "BEHIND"`).
+    seed_run(
+        "act-land-behind",
+        9009,
+        "ACT-LAND-BEHIND",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_behind_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-land-behind"),
+        Some("https://github.com/example/demo/pull/503"),
+        None,
+    )
+    .await;
+    seed_exact_proof("act-land-behind", &land_behind_head, &base_sha, &tree_sha).await;
+    let mut pr_503 = make_landing_pr(503, "order-up/act-land-behind", &land_behind_head);
+    pr_503.merge_state_status = "BEHIND".to_owned();
+    h.github.landing_prs.lock().unwrap().insert(503, pr_503);
+
+    // Negative C: Head moved after review (`info.head_ref_oid != run.head`).
+    seed_run(
+        "act-land-moved",
+        9010,
+        "ACT-LAND-MOVED",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_moved_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-land-moved"),
+        Some("https://github.com/example/demo/pull/504"),
+        None,
+    )
+    .await;
+    seed_exact_proof("act-land-moved", &land_moved_head, &base_sha, &tree_sha).await;
+    h.github.landing_prs.lock().unwrap().insert(
+        504,
+        make_landing_pr(504, "order-up/act-land-moved", &"7".repeat(40)),
+    );
+
+    // Negative D: Unresolved review thread (`Some(1)`).
+    seed_run(
+        "act-land-threads",
+        9011,
+        "ACT-LAND-THREADS",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_unresolved_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-land-threads"),
+        Some("https://github.com/example/demo/pull/505"),
+        None,
+    )
+    .await;
+    seed_exact_proof(
+        "act-land-threads",
+        &land_unresolved_head,
+        &base_sha,
+        &tree_sha,
+    )
+    .await;
+    let mut pr_505 = make_landing_pr(505, "order-up/act-land-threads", &land_unresolved_head);
+    pr_505.unresolved_review_threads = Some(1);
+    h.github.landing_prs.lock().unwrap().insert(505, pr_505);
+
+    // Negative E: Draft PR (`is_draft = true`).
+    seed_run(
+        "act-land-draft",
+        9012,
+        "ACT-LAND-DRAFT",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_draft_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-land-draft"),
+        Some("https://github.com/example/demo/pull/506"),
+        None,
+    )
+    .await;
+    seed_exact_proof("act-land-draft", &land_draft_head, &base_sha, &tree_sha).await;
+    let mut pr_506 = make_landing_pr(506, "order-up/act-land-draft", &land_draft_head);
+    pr_506.is_draft = true;
+    h.github.landing_prs.lock().unwrap().insert(506, pr_506);
+
+    // Negative F: Missing exact-head independent review on an otherwise green controller PR.
+    let land_unreviewed_head = "3".repeat(40);
+    seed_run(
+        "act-land-no-review",
+        9017,
+        "ACT-LAND-NOREVIEW",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_unreviewed_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-land-no-review"),
+        Some("https://github.com/example/demo/pull/507"),
+        None,
+    )
+    .await;
+    h.github.landing_prs.lock().unwrap().insert(
+        507,
+        make_landing_pr(507, "order-up/act-land-no-review", &land_unreviewed_head),
+    );
+
+    // Negative G: Pending owner decision/question on an otherwise green reviewed PR.
+    let land_pending_q_head = "4".repeat(40);
+    seed_run(
+        "act-land-pending-q",
+        9018,
+        "ACT-LAND-PENDING-Q",
+        "pr_open",
+        stale_pr_at,
+        Some(&land_pending_q_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-land-pending-q"),
+        Some("https://github.com/example/demo/pull/508"),
+        None,
+    )
+    .await;
+    seed_exact_proof(
+        "act-land-pending-q",
+        &land_pending_q_head,
+        &base_sha,
+        &tree_sha,
+    )
+    .await;
+    h.db.mutations().clock().pin(Some(stale_pr_at));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-land-1".to_owned()),
+        run_id: "act-land-pending-q".to_owned(),
+        attempt: 1,
+        worker_agent_id: None,
+        prompt: "Hold merge?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+    h.github.landing_prs.lock().unwrap().insert(
+        508,
+        make_landing_pr(508, "order-up/act-land-pending-q", &land_pending_q_head),
+    );
+
+    // Negative H: Draft PR with failing CI must NOT be auto-revised.
+    let draft_ci_head = "5".repeat(40);
+    let draft_ci_url = "https://github.com/example/demo/pull/403";
+    seed_run(
+        "act-ci-draft",
+        9019,
+        "ACT-CI-DRAFT",
+        "pr_open",
+        stale_pr_at,
+        Some(&draft_ci_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-ci-draft"),
+        Some(draft_ci_url),
+        None,
+    )
+    .await;
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-draft".to_owned(),
+        attempt: 1,
+        head: draft_ci_head.clone(),
+        pr_url: draft_ci_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "check-1": {
+                "name": "cargo test",
+                "name_hash": order_up_core::expediter::ci_check_identity("cargo test"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-draft".to_owned(),
+        attempt: 1,
+        head: draft_ci_head.clone(),
+        pr_url: draft_ci_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: old_ci_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let mut pr_403 = make_landing_pr(403, "order-up/act-ci-draft", &draft_ci_head);
+    pr_403.is_draft = true;
+    pr_403.checks.failed = vec!["cargo test".to_owned()];
+    h.github.landing_prs.lock().unwrap().insert(403, pr_403);
+
+    // === 4. EmitActionBrief ===
+    seed_run(
+        "act-needs-owner",
+        9013,
+        "ACT-NEEDS-OWNER",
+        "needs_you",
+        stale_needs_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // Run Sweep 1 in Active mode.
+    let sweep1 = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert!(sweep1.actions_executed >= 4);
+    assert!(sweep1.actions_deferred >= 10);
+
+    // Verify aggregate-only summary in Active mode exposes fresh drive counts and 0 shadow proposals.
+    let active_summary =
+        h.db.read_handle()
+            .expediter_summary(now_unix)
+            .await
+            .unwrap()
+            .expect("active summary present");
+    assert_eq!(active_summary.mode, ExpediterMode::Active);
+    assert!(!active_summary.corrupt);
+    assert!(active_summary.drive_counts.is_some());
+    assert_eq!(active_summary.pending_proposals_count, 0);
+
+    // Verify NudgeOrInspect: ONLY `idle_worker` received a nudge (never waiting/perm/mismatch/conflict/pending-q),
+    // and ZERO agents were archived or stopped.
+    let replies = h.paseo.replies.lock().unwrap().clone();
+    let nudged_ids: Vec<Uuid> = replies
+        .iter()
+        .filter(|(_, msg)| msg.contains("[Order Up Expediter check-in]"))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(nudged_ids, vec![idle_worker]);
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+
+    // Verify EnqueueReviseForCi: ONLY PR #401 (`order-up/act-ci-ok`) got a queued `pr-revise`,
+    // NEVER PR #402 (`feat/external-ci-branch`) or PR #403 (draft).
+    let queued_runs = h.db.runs_in_stages(&["queued"]).await.unwrap();
+    let queued_revisions: Vec<String> = queued_runs
+        .iter()
+        .filter(|r| {
+            order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                == Some(order_up_core::lessons::PR_REVISE_TASK)
+        })
+        .filter_map(|r| r.feedback_parent.clone())
+        .collect();
+    assert_eq!(queued_revisions, vec!["act-ci-ok".to_owned()]);
+
+    // Verify NudgeOwnerOrAutoLand (Full Drive): ONLY PR #501 was enrolled into Land Queue;
+    // external (#502), stale base (#503), moved head (#504), unresolved thread (#505),
+    // draft (#506), missing review (#507), and pending question (#508) were ALL deferred.
+    let lq_entries =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), None, None, true, 20)
+            .await
+            .unwrap();
+    let lq_prs: Vec<u64> = lq_entries.iter().map(|e| e.pr_number).collect();
+    assert_eq!(lq_prs, vec![501]);
+
+    // Verify durable `recent_actions` audit trail persisted cleanly with Executed & Deferred outcomes.
+    let raw_state =
+        h.db.setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .expect("expediter state persisted");
+    let exp_state = ExpediterState::try_parse(Some(&raw_state), None).unwrap();
+    assert_eq!(exp_state.config.mode, ExpediterMode::Active);
+    let outcome_for = |run_id: &str| {
+        exp_state
+            .recent_actions
+            .iter()
+            .find(|a| a.run_id == run_id)
+            .map(|a| (a.action, a.outcome))
+    };
+    assert_eq!(
+        outcome_for("act-nudge-ok"),
+        Some((
+            ExpediterActionKind::NudgeOrInspect,
+            ExpediterActionOutcome::Executed
+        ))
+    );
+    for deferred_nudge in [
+        "act-nudge-waiting",
+        "act-nudge-perm",
+        "act-nudge-mismatch",
+        "act-nudge-conflict",
+    ] {
+        assert_eq!(
+            outcome_for(deferred_nudge),
+            Some((
+                ExpediterActionKind::NudgeOrInspect,
+                ExpediterActionOutcome::Deferred
+            )),
+            "expected {deferred_nudge} to defer fail-closed"
+        );
+    }
+    assert_eq!(
+        outcome_for("act-ci-ok"),
+        Some((
+            ExpediterActionKind::EnqueueReviseForCi,
+            ExpediterActionOutcome::Executed
+        ))
+    );
+    for deferred_ci in ["act-ci-ext", "act-ci-draft"] {
+        assert_eq!(
+            outcome_for(deferred_ci),
+            Some((
+                ExpediterActionKind::EnqueueReviseForCi,
+                ExpediterActionOutcome::Deferred
+            )),
+            "expected {deferred_ci} to defer fail-closed"
+        );
+    }
+    assert_eq!(
+        outcome_for("act-land-ok"),
+        Some((
+            ExpediterActionKind::NudgeOwnerOrAutoLand,
+            ExpediterActionOutcome::Executed
+        ))
+    );
+    for deferred_land in [
+        "act-land-ext",
+        "act-land-behind",
+        "act-land-moved",
+        "act-land-threads",
+        "act-land-draft",
+        "act-land-no-review",
+    ] {
+        assert_eq!(
+            outcome_for(deferred_land),
+            Some((
+                ExpediterActionKind::NudgeOwnerOrAutoLand,
+                ExpediterActionOutcome::Deferred
+            )),
+            "expected {deferred_land} to defer fail-closed"
+        );
+    }
+    assert_eq!(
+        outcome_for("act-needs-owner"),
+        Some((
+            ExpediterActionKind::EmitActionBrief,
+            ExpediterActionOutcome::Executed
+        ))
+    );
+
+    // === 5. Repeated sweep & simulated controller restart idempotence ===
+    // Running another sweep immediately must emit ZERO duplicate nudges, revise runs, or LQ entries.
+    let sweep2 = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(sweep2.actions_executed, 0);
+    let nudged_after_repeat: Vec<Uuid> = h
+        .paseo
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, msg)| msg.contains("[Order Up Expediter check-in]"))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(nudged_after_repeat.len(), 1);
+    let revisions_after_repeat =
+        h.db.runs_in_stages(&["queued"])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(order_up_core::lessons::PR_REVISE_TASK)
+            })
+            .count();
+    assert_eq!(revisions_after_repeat, 1);
+
+    // Simulated restart: construct a brand new Controller against the same DB and sweep once.
+    let restarted = Controller::new(ControllerDeps {
+        config: Arc::new(h.controller.config().clone()),
+        db: h.db.clone(),
+        tracker: h.tracker.clone(),
+        github: h.github.clone(),
+        paseo: h.paseo.clone(),
+        verifier: Arc::new(MockVerifier::new(true)),
+        git: GitOps::new(Arc::new(TokioCommandRunner::new())),
+        runner: Arc::new(TokioCommandRunner::new()),
+        channels: Vec::new(),
+        inputs_dir: Arc::from(h.state_dir.join("inputs")),
+        enforce_signing: false,
+        enforce_secret_scan: false,
+        rollout_owner_uid: None,
+        cluster_capacity: None,
+        sandbox_control: None,
+        remote_execution: None,
+    });
+    let sweep3 = restarted.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(sweep3.actions_executed, 0);
+    let nudged_after_restart: Vec<Uuid> = h
+        .paseo
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, msg)| msg.contains("[Order Up Expediter check-in]"))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(nudged_after_restart.len(), 1);
+    let revisions_after_restart =
+        h.db.runs_in_stages(&["queued"])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(order_up_core::lessons::PR_REVISE_TASK)
+            })
+            .count();
+    assert_eq!(revisions_after_restart, 1);
+    let lq_after_restart =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), None, None, true, 20)
+            .await
+            .unwrap();
+    assert_eq!(lq_after_restart.len(), 1);
+
+    // === 6. Corrupt `pr_auto_revise_state` ledger blocks CI auto-revise fail-closed ===
+    h.db.set_setting(
+        order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY.to_owned(),
+        json!({ "unexpected_corrupt_field": true }),
+    )
+    .await
+    .unwrap();
+    let corrupt_ci_head = "6".repeat(40);
+    let corrupt_ci_url = "https://github.com/example/demo/pull/404";
+    seed_run(
+        "act-ci-corrupt-ledger",
+        9020,
+        "ACT-CI-CORRUPT",
+        "pr_open",
+        stale_pr_at,
+        Some(&corrupt_ci_head),
+        Some(&base_sha),
+        Some(&tree_sha),
+        Some("order-up/act-ci-corrupt"),
+        Some(corrupt_ci_url),
+        None,
+    )
+    .await;
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-corrupt-ledger".to_owned(),
+        attempt: 1,
+        head: corrupt_ci_head.clone(),
+        pr_url: corrupt_ci_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "check-1": {
+                "name": "cargo test",
+                "name_hash": order_up_core::expediter::ci_check_identity("cargo test"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-corrupt-ledger".to_owned(),
+        attempt: 1,
+        head: corrupt_ci_head.clone(),
+        pr_url: corrupt_ci_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: old_ci_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let mut pr_404 = make_landing_pr(404, "order-up/act-ci-corrupt", &corrupt_ci_head);
+    pr_404.checks.failed = vec!["cargo test".to_owned()];
+    h.github.landing_prs.lock().unwrap().insert(404, pr_404);
+    let _ = restarted.run_expediter_sweep_now(now).await.unwrap();
+    let revisions_after_corrupt =
+        h.db.runs_in_stages(&["queued"])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(order_up_core::lessons::PR_REVISE_TASK)
+            })
+            .count();
+    assert_eq!(
+        revisions_after_corrupt, 1,
+        "corrupt pr_auto_revise_state ledger must block CI auto-revise fail-closed"
+    );
+
+    // === 7. Execution hold suppresses all new active dispatches fail-closed ===
+    h.db.set_setting(
+        "execution_hold".to_owned(),
+        json!({ "enabled": true, "reason": "maintenance" }),
+    )
+    .await
+    .unwrap();
+    let held_worker = Uuid::new_v4();
+    seed_run(
+        "act-held-nudge",
+        9014,
+        "ACT-HELD",
+        "coding",
+        stale_coding_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&held_worker.to_string()),
+    )
+    .await;
+    let mut held_labels = BTreeMap::new();
+    held_labels.insert(
+        order_up_adapters::paseo::LABEL_RUN.to_owned(),
+        "act-held-nudge".to_owned(),
+    );
+    held_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        "implement".to_owned(),
+    );
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(held_worker, held_labels);
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(held_worker, "idle".to_owned());
+    let _ = restarted.run_expediter_sweep_now(now).await.unwrap();
+    assert!(
+        !h.paseo
+            .replies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == held_worker),
+        "execution_hold must suppress active nudges"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_mode_enforces_brief_delivery_ci_binding_worker_roles_and_atomic_guards() {
+    use order_up_core::expediter::{
+        ExpediterActionKind, ExpediterActionOutcome, ExpediterConfig, ExpediterMode,
+        ExpediterState, ExpediterThreadState, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let now_unix = now.unix_timestamp();
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let stale_at = now - time::Duration::minutes(45);
+    let old_ci_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(30));
+
+    // 1. Seed a busy Expediter thread so EmitActionBrief delivery defers (never falsely Executed).
+    let exp_thread_id = Uuid::new_v4();
+    let mut exp_labels = BTreeMap::new();
+    exp_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+    );
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(exp_thread_id, exp_labels);
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(exp_thread_id, "running".to_owned());
+    let initial_state = ExpediterState {
+        config: ExpediterConfig {
+            mode: ExpediterMode::Active,
+            ..Default::default()
+        },
+        last_sweep_at: Some(now_unix - 600),
+        thread: Some(ExpediterThreadState {
+            agent_id: exp_thread_id.to_string(),
+            created_at: now_unix - 3_600,
+            turn_count: 1,
+            last_posted_at: now_unix - 600,
+            rotations: 0,
+            last_rotated_at: None,
+        }),
+        ..Default::default()
+    };
+    h.db.set_setting(
+        WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&initial_state).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Seed a `failed` run (NeedsOwner) — must classify as NeedsOwner, defer while thread busy,
+    // and succeed with actual owner-decision reason once thread is idle.
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-failed-brief".to_owned()),
+            issue_id: 9101,
+            identifier: "ACT-FAILED".to_owned(),
+            title: "Failed run needing owner".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-failed-brief".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "failed".to_owned(),
+            initial_summary: "Verification failed".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    // 3. Seed a `reviewing` run + a `coding` run with a reviewer-labeled agent: neither may be nudged.
+    let reviewing_agent = Uuid::new_v4();
+    let review_labeled_agent = Uuid::new_v4();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-reviewing-stage".to_owned()),
+            issue_id: 9102,
+            identifier: "ACT-REVIEWING".to_owned(),
+            title: "Reviewing run".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-reviewing-stage".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "reviewing".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-reviewing-stage".to_owned(),
+        agent_id: Some(reviewing_agent.to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-reviewer-label".to_owned()),
+            issue_id: 9103,
+            identifier: "ACT-REV-LABEL".to_owned(),
+            title: "Reviewer-labeled worker".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-reviewer-label".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "coding".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-reviewer-label".to_owned(),
+        agent_id: Some(review_labeled_agent.to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    {
+        let mut l1 = BTreeMap::new();
+        l1.insert(
+            order_up_adapters::paseo::LABEL_RUN.to_owned(),
+            "act-reviewing-stage".to_owned(),
+        );
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(reviewing_agent, l1);
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(reviewing_agent, "idle".to_owned());
+
+        let mut l2 = BTreeMap::new();
+        l2.insert(
+            order_up_adapters::paseo::LABEL_RUN.to_owned(),
+            "act-reviewer-label".to_owned(),
+        );
+        l2.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            "review".to_owned(),
+        );
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(review_labeled_agent, l2);
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(review_labeled_agent, "idle".to_owned());
+    }
+
+    // 4. Seed a PR whose cached failing check ("cargo test") recovered while a DIFFERENT
+    // check ("brand-new-lint") just failed on live GitHub -> MUST defer (respect grace period).
+    let ci_swap_head = "d".repeat(40);
+    let ci_swap_url = "https://github.com/example/demo/pull/601";
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ci-swapped-check".to_owned()),
+            issue_id: 9104,
+            identifier: "ACT-CI-SWAP".to_owned(),
+            title: "Swapped CI failure".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ci-swapped".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-swapped-check".to_owned(),
+        head: Some(ci_swap_head.clone()),
+        published_head: Some(ci_swap_head.clone()),
+        published_branch: Some("order-up/act-ci-swapped".to_owned()),
+        pr_url: Some(ci_swap_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-swapped-check".to_owned(),
+        attempt: 1,
+        head: ci_swap_head.clone(),
+        pr_url: ci_swap_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "check-1": {
+                "name": "cargo test",
+                "name_hash": order_up_core::expediter::ci_check_identity("cargo test"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-swapped-check".to_owned(),
+        attempt: 1,
+        head: ci_swap_head.clone(),
+        pr_url: ci_swap_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: old_ci_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(
+        601,
+        order_up_adapters::github::LandingPrInfo {
+            url: ci_swap_url.to_owned(),
+            number: 601,
+            state: order_up_adapters::github::PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: "order-up/act-ci-swapped".to_owned(),
+            base_ref_name: "main".to_owned(),
+            head_ref_oid: ci_swap_head.clone(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "UNSTABLE".to_owned(),
+            review_decision: None,
+            review_decision_invalid: false,
+            checks: order_up_adapters::github::LandingChecksSummary {
+                passed: 2,
+                pending: 0,
+                failed: vec!["brand-new-lint (FAILURE)".to_owned()],
+                incomplete: false,
+                rollup_absent: false,
+            },
+            changed_files: Some(1),
+            additions: Some(5),
+            deletions: Some(1),
+            files: vec!["src/lib.rs".to_owned()],
+            files_truncated: false,
+            all_commits_signed: Some(true),
+            unresolved_review_threads: Some(0),
+            squash_commit_body: None,
+        },
+    );
+
+    // Sweep 1 (Expediter thread is busy/running): ALL 4 actions must defer, ZERO false Executed!
+    let s1 = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(
+        s1.actions_executed, 0,
+        "busy thread and non-eligible runs must not record Executed"
+    );
+    assert!(!s1.thread_posted);
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    let queued_rev_1 =
+        h.db.runs_in_stages(&["queued"])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(order_up_core::lessons::PR_REVISE_TASK)
+            })
+            .count();
+    assert_eq!(
+        queued_rev_1, 0,
+        "swapped live failing check must not bypass grace period"
+    );
+
+    let raw_s1 =
+        h.db.setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let st1 = ExpediterState::try_parse(Some(&raw_s1), None).unwrap();
+    let failed_brief_rec = st1
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-failed-brief")
+        .expect("act-failed-brief audited");
+    assert_eq!(
+        failed_brief_rec.action,
+        ExpediterActionKind::EmitActionBrief
+    );
+    assert_eq!(failed_brief_rec.outcome, ExpediterActionOutcome::Deferred);
+    assert!(st1.recent_actions.iter().any(
+        |a| a.run_id == "act-reviewing-stage" && a.outcome == ExpediterActionOutcome::Deferred
+    ));
+    assert!(
+        st1.recent_actions
+            .iter()
+            .any(|a| a.run_id == "act-reviewer-label"
+                && a.outcome == ExpediterActionOutcome::Deferred)
+    );
+    assert!(st1.recent_actions.iter().any(
+        |a| a.run_id == "act-ci-swapped-check" && a.outcome == ExpediterActionOutcome::Deferred
+    ));
+
+    // 5. Now mark the Expediter thread idle and advance past cooldown: `act-failed-brief` MUST
+    // deliver and record Executed with the actual owner decision reason in the Paseo message!
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(exp_thread_id, "idle".to_owned());
+    let later = now + time::Duration::hours(2);
+    let s2 = h.controller.run_expediter_sweep_now(later).await.unwrap();
+    assert!(s2.thread_posted);
+    assert_eq!(s2.actions_executed, 1);
+    let exp_msgs: Vec<String> = h
+        .paseo
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| *id == exp_thread_id)
+        .map(|(_, m)| m.clone())
+        .collect();
+    assert_eq!(exp_msgs.len(), 1);
+    assert!(exp_msgs[0].contains("Owner Action Briefs (1):"));
+    assert!(exp_msgs[0].contains("ACT-FAILED"));
+    assert!(exp_msgs[0].contains("run in `failed` requires owner decision"));
+
+    // 6. Per-check grace enforcement, rebased `published_head != head` CI recovery,
+    // and strict canonical+legacy worker role rejection (`builder-watcher` / conflicting `kitchen.role`).
+    let watcher_role_agent = Uuid::new_v4();
+    let legacy_conflict_agent = Uuid::new_v4();
+    h.db.mutations()
+        .clock()
+        .pin(Some(later - time::Duration::minutes(45)));
+    for (rid, issue_id, ident, agent) in [
+        (
+            "act-watcher-role",
+            9105,
+            "ACT-WATCH-ROLE",
+            watcher_role_agent,
+        ),
+        (
+            "act-legacy-role",
+            9106,
+            "ACT-LEG-ROLE",
+            legacy_conflict_agent,
+        ),
+    ] {
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(rid.to_owned()),
+                issue_id,
+                identifier: ident.to_owned(),
+                title: ident.to_owned(),
+                instructions: String::new(),
+                fingerprint: format!("fp-{rid}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "coding".to_owned(),
+                initial_summary: String::new(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: rid.to_owned(),
+            agent_id: Some(agent.to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    {
+        // Matching run label + `order-up.role=builder-watcher` (no watcher_run label) must be rejected.
+        let mut wl = BTreeMap::new();
+        wl.insert(
+            order_up_adapters::paseo::LABEL_RUN.to_owned(),
+            "act-watcher-role".to_owned(),
+        );
+        wl.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            "builder-watcher".to_owned(),
+        );
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(watcher_role_agent, wl);
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(watcher_role_agent, "idle".to_owned());
+
+        // Conflicting canonical `order-up.role=implement` vs legacy `kitchen.role=review` must be rejected.
+        let mut cl = BTreeMap::new();
+        cl.insert(
+            order_up_adapters::paseo::LABEL_RUN.to_owned(),
+            "act-legacy-role".to_owned(),
+        );
+        cl.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            "implement".to_owned(),
+        );
+        cl.insert("kitchen.role".to_owned(), "review".to_owned());
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(legacy_conflict_agent, cl);
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(legacy_conflict_agent, "idle".to_owned());
+    }
+
+    // Per-check grace case: `old-check` (30m ago) recovered on live GitHub while `recent-check`
+    // (1m ago, < 10m grace) is still failing -> MUST defer!
+    let grace_head = "c".repeat(40);
+    let grace_url = "https://github.com/example/demo/pull/602";
+    let old_grace_ts = order_up_core::format_utc_seconds(later - time::Duration::minutes(30));
+    let recent_grace_ts = order_up_core::format_utc_seconds(later - time::Duration::minutes(1));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ci-per-check-grace".to_owned()),
+            issue_id: 9107,
+            identifier: "ACT-CI-GRACE".to_owned(),
+            title: "Per-check grace".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ci-grace".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-per-check-grace".to_owned(),
+        head: Some(grace_head.clone()),
+        published_head: Some(grace_head.clone()),
+        published_branch: Some("order-up/act-ci-grace".to_owned()),
+        pr_url: Some(grace_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Rebased PR case: `run.head` is original commit A while `run.published_head` is rebased
+    // commit B; failing CI observed and live on B MUST queue a revision for B!
+    let orig_head = "1".repeat(40);
+    let rebased_head = "2".repeat(40);
+    let rebased_url = "https://github.com/example/demo/pull/603";
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ci-rebased".to_owned()),
+            issue_id: 9108,
+            identifier: "ACT-CI-REBASED".to_owned(),
+            title: "Rebased PR CI".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ci-rebased".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-rebased".to_owned(),
+        head: Some(orig_head),
+        published_head: Some(rebased_head.clone()),
+        published_branch: Some("order-up/act-ci-rebased".to_owned()),
+        pr_url: Some(rebased_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-per-check-grace".to_owned(),
+        attempt: 1,
+        head: grace_head.clone(),
+        pr_url: grace_url.to_owned(),
+        observed: recent_grace_ts.clone(),
+        checks_json: json!({
+            "c1": {
+                "name": "old-check",
+                "name_hash": order_up_core::expediter::ci_check_identity("old-check"),
+                "completed": old_grace_ts,
+                "active_failure": true
+            },
+            "c2": {
+                "name": "recent-check",
+                "name_hash": order_up_core::expediter::ci_check_identity("recent-check"),
+                "completed": recent_grace_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-per-check-grace".to_owned(),
+        attempt: 1,
+        head: grace_head.clone(),
+        pr_url: grace_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: recent_grace_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(
+        602,
+        order_up_adapters::github::LandingPrInfo {
+            url: grace_url.to_owned(),
+            number: 602,
+            state: order_up_adapters::github::PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: "order-up/act-ci-grace".to_owned(),
+            base_ref_name: "main".to_owned(),
+            head_ref_oid: grace_head,
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "UNSTABLE".to_owned(),
+            review_decision: None,
+            review_decision_invalid: false,
+            checks: order_up_adapters::github::LandingChecksSummary {
+                passed: 1,
+                pending: 0,
+                failed: vec!["recent-check (FAILURE)".to_owned()],
+                incomplete: false,
+                rollup_absent: false,
+            },
+            changed_files: Some(1),
+            additions: Some(5),
+            deletions: Some(1),
+            files: vec!["src/lib.rs".to_owned()],
+            files_truncated: false,
+            all_commits_signed: Some(true),
+            unresolved_review_threads: Some(0),
+            squash_commit_body: None,
+        },
+    );
+
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-rebased".to_owned(),
+        attempt: 1,
+        head: rebased_head.clone(),
+        pr_url: rebased_url.to_owned(),
+        observed: old_grace_ts.clone(),
+        checks_json: json!({
+            "c1": {
+                "name": "cargo test",
+                "name_hash": order_up_core::expediter::ci_check_identity("cargo test"),
+                "completed": old_grace_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-rebased".to_owned(),
+        attempt: 1,
+        head: rebased_head.clone(),
+        pr_url: rebased_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: old_grace_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let pr_603 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": rebased_url,
+                        "number": 603,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-rebased",
+                        "baseRefName": "main",
+                        "headRefOid": rebased_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": rebased_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        603,
+    )
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(603, pr_603);
+    {
+        let make_req_fail = |id: u64, name: &str, ts: &str| {
+            let check = order_up_adapters::github::CheckRunSummary {
+                database_id: id,
+                name: name.to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("FAILURE".to_owned()),
+                completed_at: Some(ts.to_owned()),
+                details_url: format!("https://github.com/example/demo/actions/runs/{id}"),
+                workflow_run_id: Some(id),
+                run_attempt: Some(1),
+            };
+            let mut groups = BTreeMap::new();
+            groups.insert(name.to_owned(), vec![check.clone()]);
+            order_up_adapters::github::RequiredCiReport {
+                single_job_failures: vec![check],
+                groups,
+            }
+        };
+        let mut req_ci = h.github.required_ci_by_pr.lock().unwrap();
+        req_ci.insert(
+            (601, ci_swap_head.clone()),
+            make_req_fail(6011, "brand-new-lint", &old_ci_ts),
+        );
+        req_ci.insert(
+            (602, "c".repeat(40)),
+            make_req_fail(6021, "recent-check", &recent_grace_ts),
+        );
+        req_ci.insert(
+            (603, rebased_head.clone()),
+            make_req_fail(6031, "cargo test", &old_grace_ts),
+        );
+    }
+
+    let s3 = h.controller.run_expediter_sweep_now(later).await.unwrap();
+    assert_eq!(
+        s3.actions_executed, 1,
+        "only rebased PR #603 CI revise should execute; watcher/legacy roles and unelapsed recent-check must defer"
+    );
+    let nudged_bad_roles = h
+        .paseo
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(id, _)| *id == watcher_role_agent || *id == legacy_conflict_agent);
+    assert!(
+        !nudged_bad_roles,
+        "builder-watcher and conflicting legacy kitchen.role agents must never be nudged"
+    );
+    let queued_parents: Vec<String> =
+        h.db.runs_in_stages(&["queued"])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(order_up_core::lessons::PR_REVISE_TASK)
+            })
+            .filter_map(|r| r.feedback_parent)
+            .collect();
+    assert_eq!(
+        queued_parents,
+        vec!["act-ci-rebased".to_owned()],
+        "rebased PR #603 (published_head != head) must queue CI revise while #602 recent-check must defer"
+    );
+
+    // 7. Atomic Land Queue admission guards: `enqueue_land_pr_if_unheld` must fail closed
+    // (writing NEITHER the authorization receipt NOR any land_queue row) when:
+    //   (a) execution_hold is active,
+    //   (b) source run was cancelled / became stale, or
+    //   (c) a conflicting active revision run owns the PR/branch.
+    let tx_head = "e".repeat(40);
+    let tx_url = "https://github.com/example/demo/pull/699";
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-tx-source".to_owned()),
+            issue_id: 9199,
+            identifier: "ACT-TX-SRC".to_owned(),
+            title: "Atomic land tx source".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-tx-source".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-tx-source".to_owned(),
+        head: Some(tx_head.clone()),
+        published_head: Some(tx_head.clone()),
+        published_branch: Some("order-up/test-held".to_owned()),
+        pr_url: Some(tx_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let make_tx_req = || order_up_db::EnqueueLandRequest {
+        repository: "example/demo".to_owned(),
+        target_id: "demo".to_owned(),
+        pr_number: 699,
+        pr_url: tx_url.to_owned(),
+        branch: "order-up/test-held".to_owned(),
+        base_branch: "main".to_owned(),
+        queued_head: tx_head.clone(),
+        patch_id: None,
+        run_id: Some("act-tx-source".to_owned()),
+        queued_by: "controller".to_owned(),
+        depends_on_pr: None,
+    };
+
+    let tx_source_updated =
+        h.db.read_handle()
+            .run_by_id("act-tx-source")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_owner = h.controller.config().owner.clone();
+    // Seed clean exact-head CI and owner-feedback observations for `act-tx-source` so step 2b
+    // passes and step 3 (`ConflictingRun`) is exercised directly.
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-tx-source".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        observed: "2026-12-12T10:00:00Z".to_owned(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-tx-source".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        owner: tx_owner.clone(),
+        observed: "2026-12-12T10:00:00Z".to_owned(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // (a) Active execution_hold
+    h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": true }))
+        .await
+        .unwrap();
+    let held_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-held".to_owned(),
+            json!({ "ok": true }),
+            1,
+            tx_source_updated.clone(),
+            tx_owner.clone(),
+            make_tx_req(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            held_enroll,
+            order_up_db::ExpediterLandAdmitOutcome::HoldActiveOrUnreadable
+        ),
+        "enqueue_land_pr_if_unheld must fail closed inside the write transaction when execution_hold is enabled"
+    );
+    assert!(
+        h.db.setting_value("land-authorization:test-held")
+            .await
+            .unwrap()
+            .is_none(),
+        "held admission must not persist authorization receipt"
+    );
+    h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": false }))
+        .await
+        .unwrap();
+
+    // (b) Conflicting active revision owning the same PR/branch inside the tx
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-tx-conflict-rev".to_owned()),
+            issue_id: 9198,
+            identifier: "ACT-TX-REV".to_owned(),
+            title: "Conflicting revision".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-tx-conflict-rev".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(
+                json!({
+                    "inputs": {
+                        "kind": order_up_core::lessons::PR_REVISE_TASK,
+                        "pr_number": 699,
+                        "pr_url": tx_url,
+                        "head_branch": "order-up/test-held"
+                    }
+                })
+                .to_string(),
+            ),
+            feedback_parent: Some("act-tx-source".to_owned()),
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "coding".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    let conflict_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-conflict".to_owned(),
+            json!({ "ok": true }),
+            1,
+            tx_source_updated.clone(),
+            tx_owner.clone(),
+            make_tx_req(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            conflict_enroll,
+            order_up_db::ExpediterLandAdmitOutcome::ConflictingRun(_)
+        ),
+        "conflicting active revision must be rejected inside Land Queue tx, got: {conflict_enroll:?}"
+    );
+    assert!(
+        h.db.setting_value("land-authorization:test-conflict")
+            .await
+            .unwrap()
+            .is_none(),
+        "conflicting revision rejection must not persist authorization receipt"
+    );
+
+    // (c) Cancelled/settled source run inside the tx
+    h.db.request_cancel("act-tx-conflict-rev".to_owned())
+        .await
+        .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-tx-source".to_owned(),
+        stage: Some("cancelled".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let cancelled_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-cancelled".to_owned(),
+            json!({ "ok": true }),
+            1,
+            tx_source_updated.clone(),
+            tx_owner.clone(),
+            make_tx_req(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            cancelled_enroll,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "cancelled source run must fail closed inside Land Queue tx"
+    );
+    assert!(
+        h.db.setting_value("land-authorization:test-cancelled")
+            .await
+            .unwrap()
+            .is_none(),
+        "stale/cancelled source run rejection must not persist authorization receipt"
+    );
+
+    // (d) Source run with NULL `published_branch` inside the tx must fail closed
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-tx-null-branch".to_owned()),
+            issue_id: 9197,
+            identifier: "ACT-TX-NULLBR".to_owned(),
+            title: "Null published_branch source".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-tx-null-branch".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-tx-null-branch".to_owned(),
+        head: Some(tx_head.clone()),
+        published_head: Some(tx_head.clone()),
+        pr_url: Some(tx_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut null_branch_req = make_tx_req();
+    null_branch_req.run_id = Some("act-tx-null-branch".to_owned());
+    let null_branch_updated =
+        h.db.read_handle()
+            .run_by_id("act-tx-null-branch")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let null_branch_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-null-branch".to_owned(),
+            json!({ "ok": true }),
+            1,
+            null_branch_updated,
+            tx_owner.clone(),
+            null_branch_req,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            null_branch_enroll,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "NULL published_branch source run must fail closed inside Land Queue tx"
+    );
+    assert!(
+        h.db.setting_value("land-authorization:test-null-branch")
+            .await
+            .unwrap()
+            .is_none(),
+        "NULL published_branch rejection must not persist authorization receipt"
+    );
+
+    // (e) Source run whose `published_head` advanced to B while `head` stayed A ->
+    // MUST return `SourceRunStale` and write neither receipt nor `land_queue` entry!
+    let advanced_pub_head = "d".repeat(40);
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-tx-pub-head-moved".to_owned()),
+            issue_id: 9196,
+            identifier: "ACT-TX-PUBHEAD".to_owned(),
+            title: "Advanced published_head source".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-tx-pubhead".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-tx-pub-head-moved".to_owned(),
+        head: Some(tx_head.clone()),
+        published_head: Some(advanced_pub_head),
+        published_branch: Some("order-up/test-held".to_owned()),
+        pr_url: Some(tx_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut pub_moved_req = make_tx_req();
+    pub_moved_req.run_id = Some("act-tx-pub-head-moved".to_owned());
+    let pub_moved_updated =
+        h.db.read_handle()
+            .run_by_id("act-tx-pub-head-moved")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let pub_moved_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-pub-head-moved".to_owned(),
+            json!({ "ok": true }),
+            1,
+            pub_moved_updated,
+            tx_owner.clone(),
+            pub_moved_req,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            pub_moved_enroll,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "source run with advanced published_head must fail closed inside Land Queue tx"
+    );
+    assert!(
+        h.db.setting_value("land-authorization:test-pub-head-moved")
+            .await
+            .unwrap()
+            .is_none(),
+        "advanced published_head rejection must not persist authorization receipt"
+    );
+
+    assert!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(699), None, true, 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "rejected atomic land admissions must leave zero land_queue entries"
+    );
+
+    // (f) Concurrent enrollment winning before our admission tx -> `AlreadyQueued`
+    // MUST NOT create or overwrite `settings[receipt_key]`.
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-tx-concurrent-land".to_owned()),
+            issue_id: 9195,
+            identifier: "ACT-TX-CONCURRENT".to_owned(),
+            title: "Concurrent land source".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-tx-concurrent".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-tx-concurrent-land".to_owned(),
+        head: Some(tx_head.clone()),
+        published_head: Some(tx_head.clone()),
+        published_branch: Some("order-up/test-held".to_owned()),
+        pr_url: Some(tx_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let _ =
+        h.db.enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "example/demo".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_number: 699,
+            pr_url: tx_url.to_owned(),
+            branch: "order-up/test-held".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: tx_head.clone(),
+            patch_id: None,
+            run_id: Some("act-tx-concurrent-land".to_owned()),
+            queued_by: "owner".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap();
+    h.db.set_setting(
+        "land-authorization:test-concurrent-existing".to_owned(),
+        json!({ "owner": "preserved" }),
+    )
+    .await
+    .unwrap();
+    let concurrent_updated =
+        h.db.read_handle()
+            .run_by_id("act-tx-concurrent-land")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-tx-concurrent-land".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        observed: "2026-12-12T10:00:00Z".to_owned(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-tx-concurrent-land".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        owner: tx_owner.clone(),
+        observed: "2026-12-12T10:00:00Z".to_owned(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let mut concurrent_req = make_tx_req();
+    concurrent_req.run_id = Some("act-tx-concurrent-land".to_owned());
+    let concurrent_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-concurrent-existing".to_owned(),
+            json!({ "owner": "overwritten" }),
+            1,
+            concurrent_updated.clone(),
+            tx_owner.clone(),
+            concurrent_req.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            concurrent_enroll,
+            order_up_db::ExpediterLandAdmitOutcome::Enqueued(ref out)
+                if matches!(out.as_ref(), order_up_db::EnqueueLandOutcome::AlreadyQueued(_))
+        ),
+        "concurrent enrollment must return AlreadyQueued, got: {concurrent_enroll:?}"
+    );
+    assert_eq!(
+        h.db.setting_value("land-authorization:test-concurrent-existing")
+            .await
+            .unwrap(),
+        Some(json!({ "owner": "preserved" })),
+        "AlreadyQueued must never overwrite an existing authorization receipt"
+    );
+    let concurrent_fresh_key =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-concurrent-new".to_owned(),
+            json!({ "ok": true }),
+            1,
+            concurrent_updated.clone(),
+            tx_owner.clone(),
+            concurrent_req.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        concurrent_fresh_key,
+        order_up_db::ExpediterLandAdmitOutcome::Enqueued(ref out)
+            if matches!(out.as_ref(), order_up_db::EnqueueLandOutcome::AlreadyQueued(_))
+    ));
+    assert!(
+        h.db.setting_value("land-authorization:test-concurrent-new")
+            .await
+            .unwrap()
+            .is_none(),
+        "AlreadyQueued must never create a new authorization receipt"
+    );
+
+    // (g) Proof attempt mismatch inside Land Queue tx (run restarted to attempt 2 on same head) ->
+    // passing expected_attempt = 2 when current is 1 MUST return SourceRunStale with zero receipt.
+    let attempt_mismatch =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-attempt-mismatch".to_owned(),
+            json!({ "ok": true }),
+            2,
+            concurrent_updated.clone(),
+            tx_owner.clone(),
+            concurrent_req.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            attempt_mismatch,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "attempt mismatch between proof and current run must return SourceRunStale, got: {attempt_mismatch:?}"
+    );
+    assert!(
+        h.db.setting_value("land-authorization:test-attempt-mismatch")
+            .await
+            .unwrap()
+            .is_none(),
+        "attempt mismatch rejection must never persist an authorization receipt"
+    );
+
+    // (h) Same-attempt, same-head freshness drift (`runs.updated` changed during GitHub inspection
+    // or bounds evaluation) MUST return SourceRunStale without persisting a receipt.
+    let updated_mismatch =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-updated-drift".to_owned(),
+            json!({ "ok": true }),
+            1,
+            "2025-01-01T00:00:00Z".to_owned(),
+            tx_owner.clone(),
+            concurrent_req.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            updated_mismatch,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "runs.updated freshness drift inside Land Queue tx must return SourceRunStale, got: {updated_mismatch:?}"
+    );
+    assert!(
+        h.db.setting_value("land-authorization:test-updated-drift")
+            .await
+            .unwrap()
+            .is_none(),
+        "runs.updated freshness drift rejection must never persist an authorization receipt"
+    );
+
+    // (i) Atomic HumanMergeRequired routing (`record_expediter_human_merge_routing_if_unheld`):
+    // active `execution_hold`, same-attempt `runs.updated` drift, OR concurrent PR watcher
+    // `CHANGES_REQUESTED` / failing-CI observations without touching `runs.updated` MUST leave
+    // BOTH the routing setting AND `runs.summary` untouched, while an unheld unchanged run with
+    // clean observations records both atomically.
+    let initial_summary =
+        h.db.read_handle()
+            .run_by_id("act-tx-concurrent-land")
+            .await
+            .unwrap()
+            .unwrap()
+            .summary;
+    let route_key =
+        order_up_core::expediter::auto_merge_routed_setting_key("act-tx-concurrent-land", &tx_head);
+    // Validator rejects malformed routing inputs (e.g. non-40-hex head or blank bound/reason).
+    assert!(
+        order_up_db::RecordExpediterHumanMergeRoutingRequest::try_new(
+            order_up_db::RecordExpediterHumanMergeRoutingInput {
+                run_id: "act-tx-concurrent-land".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: tx_url.to_owned(),
+                branch: "order-up/test-held".to_owned(),
+                expected_head: "not-40-hex".to_owned(),
+                expected_attempt: 1,
+                expected_updated: concurrent_updated.clone(),
+                expected_owner: tx_owner.clone(),
+                bound: "pause_on_main_red".to_owned(),
+                reason: "main is red".to_owned(),
+            },
+        )
+        .is_err()
+    );
+    let make_routing_req = |expected_updated: String, reason: &str| {
+        order_up_db::RecordExpediterHumanMergeRoutingRequest::try_new(
+            order_up_db::RecordExpediterHumanMergeRoutingInput {
+                run_id: "act-tx-concurrent-land".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: tx_url.to_owned(),
+                branch: "order-up/test-held".to_owned(),
+                expected_head: tx_head.clone(),
+                expected_attempt: 1,
+                expected_updated,
+                expected_owner: tx_owner.clone(),
+                bound: "pause_on_main_red".to_owned(),
+                reason: reason.to_owned(),
+            },
+        )
+        .unwrap()
+    };
+    // Stale `runs.updated` -> SourceRunStale, zero writes.
+    let stale_route =
+        h.db.record_expediter_human_merge_routing_if_unheld(make_routing_req(
+            "2025-01-01T00:00:00Z".to_owned(),
+            "should not overwrite summary",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale_route,
+        order_up_db::ExpediterHumanMergeRoutingOutcome::SourceRunStale
+    ));
+    assert!(h.db.setting_value(&route_key).await.unwrap().is_none());
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id("act-tx-concurrent-land")
+            .await
+            .unwrap()
+            .unwrap()
+            .summary,
+        initial_summary
+    );
+
+    // Concurrent `CHANGES_REQUESTED` review persisted on same attempt & head without changing
+    // `runs.updated` -> BOTH `enqueue_land_pr_if_unheld` AND
+    // `record_expediter_human_merge_routing_if_unheld` MUST reject with `SourceRunStale` and
+    // perform zero writes.
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-tx-concurrent-land".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        owner: tx_owner.clone(),
+        observed: "2026-12-12T10:05:00Z".to_owned(),
+        reviews_json: json!([{ "id": 991, "state": "CHANGES_REQUESTED" }]).to_string(),
+    })
+    .await
+    .unwrap();
+    let cr_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-concurrent-cr".to_owned(),
+            json!({ "ok": true }),
+            1,
+            concurrent_updated.clone(),
+            tx_owner.clone(),
+            concurrent_req.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cr_enroll,
+        order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+    ));
+    assert!(h
+        .db
+        .setting_value("land-authorization:test-concurrent-cr")
+        .await
+        .unwrap()
+        .is_none());
+    let cr_route =
+        h.db.record_expediter_human_merge_routing_if_unheld(make_routing_req(
+            concurrent_updated.clone(),
+            "should not overwrite summary after CHANGES_REQUESTED",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        cr_route,
+        order_up_db::ExpediterHumanMergeRoutingOutcome::SourceRunStale
+    ));
+    assert!(h.db.setting_value(&route_key).await.unwrap().is_none());
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id("act-tx-concurrent-land")
+            .await
+            .unwrap()
+            .unwrap()
+            .summary,
+        initial_summary
+    );
+
+    // Restore clean owner feedback, then persist a concurrent failing CI observation on the same
+    // attempt & head without changing `runs.updated` -> BOTH writes MUST also reject with
+    // `SourceRunStale`.
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-tx-concurrent-land".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        owner: tx_owner.clone(),
+        observed: "2026-12-12T10:06:00Z".to_owned(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-tx-concurrent-land".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        observed: "2026-12-12T10:06:00Z".to_owned(),
+        checks_json: json!({
+            "701": {
+                "name": "cargo test",
+                "name_hash": order_up_core::expediter::ci_check_identity("cargo test"),
+                "completed": "2026-12-12T10:06:00Z",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let ci_fail_enroll =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:test-concurrent-ci-fail".to_owned(),
+            json!({ "ok": true }),
+            1,
+            concurrent_updated.clone(),
+            tx_owner.clone(),
+            concurrent_req,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ci_fail_enroll,
+        order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+    ));
+    let ci_fail_route =
+        h.db.record_expediter_human_merge_routing_if_unheld(make_routing_req(
+            concurrent_updated.clone(),
+            "should not overwrite summary after CI failure",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        ci_fail_route,
+        order_up_db::ExpediterHumanMergeRoutingOutcome::SourceRunStale
+    ));
+    assert!(h.db.setting_value(&route_key).await.unwrap().is_none());
+
+    // Restore clean CI observation before testing active hold and final happy path.
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-tx-concurrent-land".to_owned(),
+        attempt: 1,
+        head: tx_head.clone(),
+        pr_url: tx_url.to_owned(),
+        observed: "2026-12-12T10:07:00Z".to_owned(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // Active `execution_hold` -> HoldActiveOrUnreadable, zero writes.
+    h.db.set_setting(
+        "execution_hold".to_owned(),
+        json!({ "enabled": true, "reason": "hold during bounds eval" }),
+    )
+    .await
+    .unwrap();
+    let held_route =
+        h.db.record_expediter_human_merge_routing_if_unheld(make_routing_req(
+            concurrent_updated.clone(),
+            "should not overwrite summary under hold",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        held_route,
+        order_up_db::ExpediterHumanMergeRoutingOutcome::HoldActiveOrUnreadable
+    ));
+    assert!(h.db.setting_value(&route_key).await.unwrap().is_none());
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id("act-tx-concurrent-land")
+            .await
+            .unwrap()
+            .unwrap()
+            .summary,
+        initial_summary
+    );
+
+    // Clear hold -> unheld & exact match with clean observations -> Recorded atomically
+    // under the transaction-derived `auto-merge-routed:{run_id}:{head}` key with derived
+    // sanitized payload & summary.
+    h.db.set_setting(
+        "execution_hold".to_owned(),
+        json!({ "enabled": false, "reason": "" }),
+    )
+    .await
+    .unwrap();
+    let ok_route =
+        h.db.record_expediter_human_merge_routing_if_unheld(make_routing_req(
+            concurrent_updated,
+            "Auto-merge paused while main https://bob:secret_pw@ci.example/job is red.",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        ok_route,
+        order_up_db::ExpediterHumanMergeRoutingOutcome::Recorded
+    ));
+    let stored_route =
+        h.db.setting_value(&route_key)
+            .await
+            .unwrap()
+            .expect("transaction must write derived auto-merge-routed key");
+    assert_eq!(stored_route["run_id"], "act-tx-concurrent-land");
+    assert_eq!(stored_route["head"], tx_head);
+    assert_eq!(stored_route["bound"], "pause_on_main_red");
+    assert!(!stored_route["reason"]
+        .as_str()
+        .unwrap()
+        .contains("secret_pw"));
+    let updated_summary =
+        h.db.read_handle()
+            .run_by_id("act-tx-concurrent-land")
+            .await
+            .unwrap()
+            .unwrap()
+            .summary;
+    assert!(updated_summary.contains("PR remains open for human merge."));
+    assert!(!updated_summary.contains("secret_pw"));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_mode_matches_long_hashed_ci_separates_redacted_checks_and_bounds_status()
+{
+    use order_up_core::expediter::{
+        ci_check_identity, ExpediterActionOutcome, ExpediterConfig, ExpediterMode, ExpediterState,
+        ExpediterThreadState, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let now_unix = now.unix_timestamp();
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let stale_at = now - time::Duration::minutes(45);
+    let old_ci_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(30));
+    let recent_ci_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(1));
+
+    // Seed an idle dedicated Expediter thread so digests are captured via `h.paseo.replies`.
+    let exp_thread_id = Uuid::new_v4();
+    let mut exp_labels = BTreeMap::new();
+    exp_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+    );
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(exp_thread_id, exp_labels);
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(exp_thread_id, "idle".to_owned());
+    let initial_state = ExpediterState {
+        config: ExpediterConfig {
+            mode: ExpediterMode::Active,
+            ..Default::default()
+        },
+        last_sweep_at: Some(now_unix - 600),
+        thread: Some(ExpediterThreadState {
+            agent_id: exp_thread_id.to_string(),
+            created_at: now_unix - 3_600,
+            turn_count: 1,
+            last_posted_at: now_unix - 600,
+            rotations: 0,
+            last_rotated_at: None,
+        }),
+        ..Default::default()
+    };
+    h.db.set_setting(
+        WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(&initial_state).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Case 1: Long (>150-char) CI check name clipped by pr_watch (with lossless `name_hash`)
+    // MUST still match the live unclipped GraphQL CheckRun and queue a CI revision.
+    let long_head = "a".repeat(40);
+    let long_url = "https://github.com/example/demo/pull/610";
+    let long_raw_name = format!("ci-matrix-{}", "x".repeat(190));
+    let long_clipped_name: String = long_raw_name.chars().take(150).collect();
+    let long_hash = ci_check_identity(&long_raw_name);
+
+    // Case 2: Two distinct secret-bearing check names that scrub to the EXACT same display name
+    // (`ci [REDACTED]`): old check (30m ago) recovered while new check (1m ago, < 10m grace) is
+    // currently failing on live GitHub. Distinct `name_hash`es MUST prevent the recent check from
+    // inheriting the older check's elapsed grace period!
+    let redact_head = "b".repeat(40);
+    let redact_url = "https://github.com/example/demo/pull/611";
+    let old_secret_check = "ci ghp_old0123456789abcdef0123456789abcdef";
+    let new_secret_check = "ci ghp_new9876543210fedcba9876543210fedcba";
+    let old_secret_hash = ci_check_identity(old_secret_check);
+    let new_secret_hash = ci_check_identity(new_secret_check);
+    assert_ne!(old_secret_hash, new_secret_hash);
+
+    // Case 3: Stale coding worker returning an unexpected status with a private filesystem path
+    // MUST defer with bounded allowlisted `state=non_idle_or_unknown` and NEVER persist/render
+    // the private path in SQLite or the Paseo digest.
+    let strange_status_agent = Uuid::new_v4();
+    let private_status = "/home/alice/private/secret.sock: parse failed";
+
+    // Case 4: Legacy NO-HASH observation with a 150-char clipped name paired with a live failing
+    // check whose actual name is literally that 150-char prefix. Legacy row MUST stay readable for
+    // display/classification (`WaitingExternal`) while deferring Active CI revision until
+    // `pr_watch` refreshes the observation with an explicit `name_hash`.
+    let legacy_clipped_head = "c".repeat(40);
+    let legacy_clipped_url = "https://github.com/example/demo/pull/612";
+    let legacy_clipped_prefix = format!("ci-legacy-{}", "y".repeat(140));
+    assert_eq!(legacy_clipped_prefix.len(), 150);
+
+    // Case 5: Optional-only failing context with the SAME name (`cargo test`) in `landing_prs`,
+    // while live `required_ci_checks` shows `cargo test` RECOVERED (no active required failure) ->
+    // MUST defer (never authorize revision from an optional check or StatusContext).
+    let optional_head = "d".repeat(40);
+    let optional_url = "https://github.com/example/demo/pull/613";
+
+    // Case 6: Whitespace-distinct required checks (`"build"` at -30m recovered vs `"build "` at -1m
+    // failing) MUST hash raw bytes without trimming and therefore MUST defer.
+    let ws_head = "e".repeat(40);
+    let ws_url = "https://github.com/example/demo/pull/614";
+    assert_ne!(ci_check_identity("build"), ci_check_identity("build "));
+
+    // Case 7: Same-name rerun failure — observed `"cargo test"` failed 30m ago, while live
+    // `required_ci_checks` has a same-name rerun (`run_attempt: 2`) that failed 1m ago (<10m
+    // grace). MUST defer so the fresh rerun never inherits the old attempt's grace period!
+    let rerun_head = "f".repeat(40);
+    let rerun_url = "https://github.com/example/demo/pull/615";
+
+    // Case 8: Same-name rerun with missing `completed_at: None` alongside an older 30m-old
+    // failure MUST fail closed rather than letting the older timestamped failure win.
+    let missing_ts_head = "1".repeat(40);
+    let missing_ts_url = "https://github.com/example/demo/pull/616";
+
+    // Case 9: Partial check-set overlap — observed `{check-a, check-b}` both elapsed grace,
+    // while live required failures are `{check-a, check-c}`. Must require exact set equality
+    // and defer cleanly on mismatch!
+    let mismatch_head = "2".repeat(40);
+    let mismatch_url = "https://github.com/example/demo/pull/617";
+
+    // Case 10: Incomplete GitHub check evidence (`hasNextPage: true` on statusCheckRollup) on an
+    // otherwise `MERGEABLE` + `CLEAN` stale PR with exact-head proof -> `NudgeOwnerOrAutoLand`
+    // MUST defer without enrolling!
+    let incomplete_land_head = "3".repeat(40);
+    let incomplete_land_url = "https://github.com/example/demo/pull/618";
+    let stale_land_at = now - time::Duration::hours(6);
+
+    h.db.mutations().clock().pin(Some(stale_at));
+    for (rid, issue_id, ident, stage) in [
+        ("act-ci-long-name", 9201, "ACT-CI-LONG", "pr_open"),
+        ("act-ci-redact-collision", 9202, "ACT-CI-REDACT", "pr_open"),
+        ("act-strange-status", 9203, "ACT-STRANGE-STATUS", "coding"),
+        (
+            "act-ci-legacy-no-hash",
+            9204,
+            "ACT-CI-LEGACY-NOHASH",
+            "pr_open",
+        ),
+        ("act-ci-optional-only", 9205, "ACT-CI-OPTIONAL", "pr_open"),
+        ("act-ci-ws-collision", 9206, "ACT-CI-WS", "pr_open"),
+        ("act-ci-same-name-rerun", 9207, "ACT-CI-RERUN", "pr_open"),
+        ("act-ci-missing-rerun-ts", 9208, "ACT-CI-MISS-TS", "pr_open"),
+        ("act-ci-set-mismatch", 9209, "ACT-CI-MISMATCH", "pr_open"),
+    ] {
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(rid.to_owned()),
+                issue_id,
+                identifier: ident.to_owned(),
+                title: ident.to_owned(),
+                instructions: String::new(),
+                fingerprint: format!("fp-{rid}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: stage.to_owned(),
+                initial_summary: String::new(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+    }
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-long-name".to_owned(),
+        head: Some(long_head.clone()),
+        published_head: Some(long_head.clone()),
+        published_branch: Some("order-up/act-ci-long".to_owned()),
+        pr_url: Some(long_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-redact-collision".to_owned(),
+        head: Some(redact_head.clone()),
+        published_head: Some(redact_head.clone()),
+        published_branch: Some("order-up/act-ci-redact".to_owned()),
+        pr_url: Some(redact_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-strange-status".to_owned(),
+        agent_id: Some(strange_status_agent.to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-legacy-no-hash".to_owned(),
+        head: Some(legacy_clipped_head.clone()),
+        published_head: Some(legacy_clipped_head.clone()),
+        published_branch: Some("order-up/act-ci-legacy-no-hash".to_owned()),
+        pr_url: Some(legacy_clipped_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-optional-only".to_owned(),
+        head: Some(optional_head.clone()),
+        published_head: Some(optional_head.clone()),
+        published_branch: Some("order-up/act-ci-optional".to_owned()),
+        pr_url: Some(optional_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-ws-collision".to_owned(),
+        head: Some(ws_head.clone()),
+        published_head: Some(ws_head.clone()),
+        published_branch: Some("order-up/act-ci-ws".to_owned()),
+        pr_url: Some(ws_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-same-name-rerun".to_owned(),
+        head: Some(rerun_head.clone()),
+        published_head: Some(rerun_head.clone()),
+        published_branch: Some("order-up/act-ci-rerun".to_owned()),
+        pr_url: Some(rerun_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-missing-rerun-ts".to_owned(),
+        head: Some(missing_ts_head.clone()),
+        published_head: Some(missing_ts_head.clone()),
+        published_branch: Some("order-up/act-ci-missing-ts".to_owned()),
+        pr_url: Some(missing_ts_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-set-mismatch".to_owned(),
+        head: Some(mismatch_head.clone()),
+        published_head: Some(mismatch_head.clone()),
+        published_branch: Some("order-up/act-ci-mismatch".to_owned()),
+        pr_url: Some(mismatch_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // Seed Case 10 (stale 3h PR eligible for NudgeOwnerOrAutoLand with truncated checks).
+    h.db.mutations().clock().pin(Some(stale_land_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-land-incomplete-checks".to_owned()),
+            issue_id: 9210,
+            identifier: "ACT-LAND-INCOMPLETE".to_owned(),
+            title: "Incomplete checks PR".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-land-incomplete".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    let inc_base = "9".repeat(40);
+    let inc_tree = "8".repeat(40);
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-land-incomplete-checks".to_owned(),
+        head: Some(incomplete_land_head.clone()),
+        published_head: Some(incomplete_land_head.clone()),
+        base: Some(inc_base.clone()),
+        tree: Some(inc_tree.clone()),
+        published_branch: Some("order-up/act-land-incomplete".to_owned()),
+        pr_url: Some(incomplete_land_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let inc_coder_sess = Uuid::new_v4().to_string();
+    let inc_review_sess = Uuid::new_v4().to_string();
+    h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: "act-land-incomplete-checks".to_owned(),
+        attempt: 1,
+        session: inc_coder_sess.clone(),
+        base: inc_base.clone(),
+        bundle: String::new(),
+        provider: "codex".to_owned(),
+        model: "gpt-test".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: 2_000_000_000.0,
+        agent_id: None,
+        coder_family: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let inc_ver_identity = order_up_core::git_queue::VerificationIdentity {
+        base: Some(inc_base),
+        fingerprint: "fp-act-land-incomplete".to_owned(),
+        profile_hash: profile_hash.clone(),
+        stage_hash: None,
+        target_id: "demo".to_owned(),
+        tree: Some(inc_tree),
+    };
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-land-incomplete-checks".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "full".to_owned(),
+        head: Some(incomplete_land_head.clone()),
+        started: "2026-01-01T00:00:00Z".to_owned(),
+        finished: Some("2026-01-01T00:01:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(serde_json::to_string(&inc_ver_identity).unwrap()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-land-incomplete-checks".to_owned(),
+        attempt: 1,
+        round: 2,
+        kind: "review".to_owned(),
+        head: Some(incomplete_land_head.clone()),
+        started: "2026-01-01T00:01:00Z".to_owned(),
+        finished: Some("2026-01-01T00:02:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(
+            json!({
+                "role": "review",
+                "coder_session": inc_coder_sess,
+                "review_session": inc_review_sess,
+                "verdict": {
+                    "verdict": "pass",
+                    "findings": [],
+                    "within_task_scope": true,
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": ""
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-land-incomplete-checks".to_owned(),
+        attempt: 1,
+        head: incomplete_land_head.clone(),
+        pr_url: incomplete_land_url.to_owned(),
+        observed: order_up_core::format_utc_seconds(stale_land_at),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-land-incomplete-checks".to_owned(),
+        attempt: 1,
+        head: incomplete_land_head.clone(),
+        pr_url: incomplete_land_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: order_up_core::format_utc_seconds(stale_land_at),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // Register worker labels + unexpected private-path status for Case 3.
+    {
+        let mut wl = BTreeMap::new();
+        wl.insert(
+            order_up_adapters::paseo::LABEL_RUN.to_owned(),
+            "act-strange-status".to_owned(),
+        );
+        wl.insert(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            "implement".to_owned(),
+        );
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(strange_status_agent, wl);
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(strange_status_agent, private_status.to_owned());
+    }
+
+    // Seed PR observations for Cases 1 and 2.
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-long-name".to_owned(),
+        attempt: 1,
+        head: long_head.clone(),
+        pr_url: long_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "101": {
+                "name": long_clipped_name,
+                "name_hash": long_hash,
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-redact-collision".to_owned(),
+        attempt: 1,
+        head: redact_head.clone(),
+        pr_url: redact_url.to_owned(),
+        observed: recent_ci_ts.clone(),
+        checks_json: json!({
+            "201": {
+                "name": "ci [REDACTED]",
+                "name_hash": old_secret_hash,
+                "completed": old_ci_ts,
+                "active_failure": true
+            },
+            "202": {
+                "name": "ci [REDACTED]",
+                "name_hash": new_secret_hash,
+                "completed": recent_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-legacy-no-hash".to_owned(),
+        attempt: 1,
+        head: legacy_clipped_head.clone(),
+        pr_url: legacy_clipped_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "301": {
+                "name": legacy_clipped_prefix,
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-optional-only".to_owned(),
+        attempt: 1,
+        head: optional_head.clone(),
+        pr_url: optional_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "401": {
+                "name": "cargo test",
+                "name_hash": ci_check_identity("cargo test"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-ws-collision".to_owned(),
+        attempt: 1,
+        head: ws_head.clone(),
+        pr_url: ws_url.to_owned(),
+        observed: recent_ci_ts.clone(),
+        checks_json: json!({
+            "501": {
+                "name": "build",
+                "name_hash": ci_check_identity("build"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            },
+            "502": {
+                "name": "build ",
+                "name_hash": ci_check_identity("build "),
+                "completed": recent_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-same-name-rerun".to_owned(),
+        attempt: 1,
+        head: rerun_head.clone(),
+        pr_url: rerun_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "601": {
+                "name": "cargo test",
+                "name_hash": ci_check_identity("cargo test"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-missing-rerun-ts".to_owned(),
+        attempt: 1,
+        head: missing_ts_head.clone(),
+        pr_url: missing_ts_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "701": {
+                "name": "cargo test",
+                "name_hash": ci_check_identity("cargo test"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-set-mismatch".to_owned(),
+        attempt: 1,
+        head: mismatch_head.clone(),
+        pr_url: mismatch_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "801": {
+                "name": "check-a",
+                "name_hash": ci_check_identity("check-a"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            },
+            "802": {
+                "name": "check-b",
+                "name_hash": ci_check_identity("check-b"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let cfg_owner = h.controller.config().owner.clone();
+    for (rid, rhead, rurl) in [
+        ("act-ci-long-name", &long_head, long_url),
+        ("act-ci-redact-collision", &redact_head, redact_url),
+        (
+            "act-ci-legacy-no-hash",
+            &legacy_clipped_head,
+            legacy_clipped_url,
+        ),
+        ("act-ci-optional-only", &optional_head, optional_url),
+        ("act-ci-ws-collision", &ws_head, ws_url),
+        ("act-ci-same-name-rerun", &rerun_head, rerun_url),
+        ("act-ci-missing-rerun-ts", &missing_ts_head, missing_ts_url),
+        ("act-ci-set-mismatch", &mismatch_head, mismatch_url),
+    ] {
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: rid.to_owned(),
+            attempt: 1,
+            head: rhead.clone(),
+            pr_url: rurl.to_owned(),
+            owner: cfg_owner.clone(),
+            observed: old_ci_ts.clone(),
+            reviews_json: "[]".to_owned(),
+        })
+        .await
+        .unwrap();
+    }
+
+    // Seed live GitHub GraphQL responses for PR #610 (unclipped >150-char name) and
+    // PR #611 (only the recent secret check failing).
+    let pr_610 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": long_url,
+                        "number": 610,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-long",
+                        "baseRefName": "main",
+                        "headRefOid": long_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": long_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": long_raw_name,
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        610,
+    )
+    .unwrap();
+    let pr_611 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": redact_url,
+                        "number": 611,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-redact",
+                        "baseRefName": "main",
+                        "headRefOid": redact_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": redact_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": new_secret_check,
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        611,
+    )
+    .unwrap();
+    let pr_612 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": legacy_clipped_url,
+                        "number": 612,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-legacy-no-hash",
+                        "baseRefName": "main",
+                        "headRefOid": legacy_clipped_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": legacy_clipped_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": legacy_clipped_prefix,
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        612,
+    )
+    .unwrap();
+    let pr_613 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": optional_url,
+                        "number": 613,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-optional",
+                        "baseRefName": "main",
+                        "headRefOid": optional_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": optional_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "StatusContext",
+                                                "context": "cargo test",
+                                                "state": "FAILURE"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        613,
+    )
+    .unwrap();
+    let pr_614 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": ws_url,
+                        "number": 614,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-ws",
+                        "baseRefName": "main",
+                        "headRefOid": ws_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": ws_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "build ",
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        614,
+    )
+    .unwrap();
+    let pr_615 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": rerun_url,
+                        "number": 615,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-rerun",
+                        "baseRefName": "main",
+                        "headRefOid": rerun_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": rerun_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        615,
+    )
+    .unwrap();
+    let pr_616 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": missing_ts_url,
+                        "number": 616,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-missing-ts",
+                        "baseRefName": "main",
+                        "headRefOid": missing_ts_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": missing_ts_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "conclusion": "FAILURE",
+                                                "status": "COMPLETED"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        616,
+    )
+    .unwrap();
+    let pr_617 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": mismatch_url,
+                        "number": 617,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-mismatch",
+                        "baseRefName": "main",
+                        "headRefOid": mismatch_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": mismatch_head,
+                                    "signature": { "isValid": true },
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [
+                                                { "__typename": "CheckRun", "name": "check-a", "conclusion": "FAILURE", "status": "COMPLETED" },
+                                                { "__typename": "CheckRun", "name": "check-c", "conclusion": "FAILURE", "status": "COMPLETED" }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        617,
+    )
+    .unwrap();
+    // PR #618: `MERGEABLE` + `CLEAN` with passing first page, BUT `hasNextPage: true`
+    // (truncated check contexts -> `checks.incomplete == true`) -> MUST defer enrollment!
+    let pr_618 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": incomplete_land_url,
+                        "number": 618,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-land-incomplete",
+                        "baseRefName": "main",
+                        "headRefOid": incomplete_land_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": "APPROVED",
+                        "changedFiles": 1,
+                        "additions": 5,
+                        "deletions": 1,
+                        "files": { "nodes": [{ "path": "src/lib.rs" }], "pageInfo": { "hasNextPage": false } },
+                        "allCommits": { "totalCount": 1, "nodes": [{ "commit": { "signature": { "isValid": true } } }] },
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": incomplete_land_head,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": true },
+                                            "nodes": [{ "__typename": "CheckRun", "name": "cargo test", "conclusion": "SUCCESS", "status": "COMPLETED" }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        618,
+    )
+    .unwrap();
+    assert!(pr_618.checks.incomplete);
+    h.github.landing_prs.lock().unwrap().insert(610, pr_610);
+    h.github.landing_prs.lock().unwrap().insert(611, pr_611);
+    h.github.landing_prs.lock().unwrap().insert(612, pr_612);
+    h.github.landing_prs.lock().unwrap().insert(613, pr_613);
+    h.github.landing_prs.lock().unwrap().insert(614, pr_614);
+    h.github.landing_prs.lock().unwrap().insert(615, pr_615);
+    h.github.landing_prs.lock().unwrap().insert(616, pr_616);
+    h.github.landing_prs.lock().unwrap().insert(617, pr_617);
+    h.github.landing_prs.lock().unwrap().insert(618, pr_618);
+    {
+        let make_req_fail = |id: u64, name: &str, ts: &str| {
+            let check = order_up_adapters::github::CheckRunSummary {
+                database_id: id,
+                name: name.to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("FAILURE".to_owned()),
+                completed_at: Some(ts.to_owned()),
+                details_url: format!("https://github.com/example/demo/actions/runs/{id}"),
+                workflow_run_id: Some(id),
+                run_attempt: Some(1),
+            };
+            let mut groups = BTreeMap::new();
+            groups.insert(name.to_owned(), vec![check.clone()]);
+            order_up_adapters::github::RequiredCiReport {
+                single_job_failures: vec![check],
+                groups,
+            }
+        };
+        let mut req_ci = h.github.required_ci_by_pr.lock().unwrap();
+        req_ci.insert(
+            (610, long_head.clone()),
+            make_req_fail(6101, &long_raw_name, &old_ci_ts),
+        );
+        req_ci.insert(
+            (611, redact_head.clone()),
+            make_req_fail(6111, new_secret_check, &recent_ci_ts),
+        );
+        req_ci.insert(
+            (612, legacy_clipped_head.clone()),
+            make_req_fail(6121, &legacy_clipped_prefix, &old_ci_ts),
+        );
+        // PR #613: required `cargo test` recovered (empty active required failures), even though
+        // an optional `StatusContext` named `cargo test` is still failing in `landing_prs`!
+        req_ci.insert(
+            (613, optional_head.clone()),
+            order_up_adapters::github::RequiredCiReport::default(),
+        );
+        // PR #614: only trailing-space `"build "` (1m old) is failing; `"build"` recovered!
+        req_ci.insert(
+            (614, ws_head.clone()),
+            make_req_fail(6141, "build ", &recent_ci_ts),
+        );
+        // PR #615: same-name rerun (`run_attempt: 2`) failed 1m ago after attempt 1 failed 30m ago;
+        // latest live failure is within grace period (<10m) -> MUST defer!
+        let old_attempt = order_up_adapters::github::CheckRunSummary {
+            database_id: 6151,
+            name: "cargo test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(old_ci_ts.clone()),
+            details_url: "https://github.com/example/demo/actions/runs/615/1".to_owned(),
+            workflow_run_id: Some(615),
+            run_attempt: Some(1),
+        };
+        let fresh_rerun = order_up_adapters::github::CheckRunSummary {
+            database_id: 6152,
+            name: "cargo test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(recent_ci_ts.clone()),
+            details_url: "https://github.com/example/demo/actions/runs/615/2".to_owned(),
+            workflow_run_id: Some(615),
+            run_attempt: Some(2),
+        };
+        let mut rerun_groups = BTreeMap::new();
+        rerun_groups.insert("cargo test".to_owned(), vec![old_attempt, fresh_rerun]);
+        req_ci.insert(
+            (615, rerun_head.clone()),
+            order_up_adapters::github::RequiredCiReport {
+                single_job_failures: Vec::new(),
+                groups: rerun_groups,
+            },
+        );
+        // PR #616: same-name rerun (`run_attempt: 2`) completed with missing `completed_at: None`;
+        // ambiguous group MUST fail closed so attempt 1's old timestamp cannot authorize revision!
+        let old_attempt_616 = order_up_adapters::github::CheckRunSummary {
+            database_id: 6161,
+            name: "cargo test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(old_ci_ts.clone()),
+            details_url: "https://github.com/example/demo/actions/runs/616/1".to_owned(),
+            workflow_run_id: Some(616),
+            run_attempt: Some(1),
+        };
+        let missing_ts_rerun = order_up_adapters::github::CheckRunSummary {
+            database_id: 6162,
+            name: "cargo test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: None,
+            details_url: "https://github.com/example/demo/actions/runs/616/2".to_owned(),
+            workflow_run_id: Some(616),
+            run_attempt: Some(2),
+        };
+        let mut missing_ts_groups = BTreeMap::new();
+        missing_ts_groups.insert(
+            "cargo test".to_owned(),
+            vec![old_attempt_616, missing_ts_rerun],
+        );
+        req_ci.insert(
+            (616, missing_ts_head.clone()),
+            order_up_adapters::github::RequiredCiReport {
+                single_job_failures: Vec::new(),
+                groups: missing_ts_groups,
+            },
+        );
+        // PR #617: observed `{check-a, check-b}` vs live `{check-a, check-c}` -> mismatch MUST defer!
+        let check_a = order_up_adapters::github::CheckRunSummary {
+            database_id: 6171,
+            name: "check-a".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(old_ci_ts.clone()),
+            details_url: "https://github.com/example/demo/actions/runs/617/a".to_owned(),
+            workflow_run_id: Some(617),
+            run_attempt: Some(1),
+        };
+        let check_c = order_up_adapters::github::CheckRunSummary {
+            database_id: 6172,
+            name: "check-c".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(old_ci_ts.clone()),
+            details_url: "https://github.com/example/demo/actions/runs/617/c".to_owned(),
+            workflow_run_id: Some(617),
+            run_attempt: Some(1),
+        };
+        let mut mismatch_groups = BTreeMap::new();
+        mismatch_groups.insert("check-a".to_owned(), vec![check_a]);
+        mismatch_groups.insert("check-c".to_owned(), vec![check_c]);
+        req_ci.insert(
+            (617, mismatch_head.clone()),
+            order_up_adapters::github::RequiredCiReport {
+                single_job_failures: Vec::new(),
+                groups: mismatch_groups,
+            },
+        );
+    }
+
+    let report = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(
+        report.actions_executed, 1,
+        "only long-name hashed PR #610 should execute; all 9 negative cases must defer"
+    );
+    assert_eq!(report.actions_deferred, 9);
+    assert!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(618), None, true, 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "PR #618 with truncated/incomplete GitHub check evidence must never auto-enroll"
+    );
+
+    let queued_parents: Vec<String> =
+        h.db.runs_in_stages(&["queued"])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(order_up_core::lessons::PR_REVISE_TASK)
+            })
+            .filter_map(|r| r.feedback_parent)
+            .collect();
+    assert_eq!(
+        queued_parents,
+        vec!["act-ci-long-name".to_owned()],
+        "long clipped check with name_hash must queue CI revise while redacted-collision recent check must defer"
+    );
+
+    let raw_state =
+        h.db.setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let raw_state_str = raw_state.to_string();
+    assert!(
+        !raw_state_str.contains("/home/alice")
+            && !raw_state_str.contains("secret.sock")
+            && !raw_state_str.contains("ghp_old0123456789")
+            && !raw_state_str.contains("ghp_new9876543210"),
+        "persisted Expediter state must never leak raw private paths or secrets: {raw_state_str}"
+    );
+    let state = ExpediterState::try_parse(Some(&raw_state), None).unwrap();
+    let legacy_tracked = state
+        .tracked_runs
+        .iter()
+        .find(|t| t.run_id == "act-ci-legacy-no-hash")
+        .expect("legacy no-hash observation remains readable for display/classification");
+    assert_eq!(
+        legacy_tracked.drive_state,
+        order_up_core::expediter::ThreadDriveState::WaitingExternal
+    );
+    assert!(
+        legacy_tracked.reason.contains("failing required CI"),
+        "expected readable failing CI display reason, got: {}",
+        legacy_tracked.reason
+    );
+    let legacy_rec = state
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-ci-legacy-no-hash")
+        .expect("legacy no-hash action recorded");
+    assert_eq!(legacy_rec.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        legacy_rec.detail.contains("lack lossless identity hashes"),
+        "expected legacy no-hash deferral detail, got: {}",
+        legacy_rec.detail
+    );
+    let incomplete_rec = state
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-land-incomplete-checks")
+        .expect("incomplete-checks auto-land action recorded");
+    assert_eq!(incomplete_rec.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        incomplete_rec.detail.contains("incomplete=true"),
+        "expected incomplete check evidence deferral, got: {}",
+        incomplete_rec.detail
+    );
+    let status_rec = state
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-strange-status")
+        .expect("strange-status action recorded");
+    assert_eq!(status_rec.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        status_rec.detail.contains("state=non_idle_or_unknown"),
+        "expected allowlisted status classification, got: {}",
+        status_rec.detail
+    );
+    let exp_digest = h
+        .paseo
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| *id == exp_thread_id)
+        .map(|(_, m)| m.clone())
+        .expect("Expediter digest delivered");
+    assert!(exp_digest.contains("state=non_idle_or_unknown"));
+    assert!(
+        !exp_digest.contains("/home/alice")
+            && !exp_digest.contains("secret.sock")
+            && !exp_digest.contains("ghp_old0123456789")
+            && !exp_digest.contains("ghp_new9876543210"),
+        "Expediter Paseo digest must never leak raw private paths or secrets: {exp_digest}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_mode_defers_mixed_valid_and_ambiguous_ci_groups() {
+    use order_up_core::expediter::{
+        ci_check_identity, ExpediterActionOutcome, ExpediterConfig, ExpediterMode, ExpediterState,
+        WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let stale_at = now - time::Duration::minutes(45);
+    let old_ci_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(30));
+    let mixed_ambig_head = "4".repeat(40);
+    let mixed_ambig_url = "https://github.com/example/demo/pull/619";
+
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ci-mixed-ambiguous".to_owned()),
+            issue_id: 9211,
+            identifier: "ACT-CI-MIXED-AMBIG".to_owned(),
+            title: "ACT-CI-MIXED-AMBIG".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ci-mixed-ambiguous".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash,
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-mixed-ambiguous".to_owned(),
+        head: Some(mixed_ambig_head.clone()),
+        published_head: Some(mixed_ambig_head.clone()),
+        published_branch: Some("order-up/act-ci-mixed-ambig".to_owned()),
+        pr_url: Some(mixed_ambig_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // Observed `{check-a}` (30m old) matches live `{check-a}` (30m old), while live required
+    // group `check-b` completed as `FAILURE` with `completed_at: None`. Ambiguity must propagate
+    // to defer the ENTIRE CI revision rather than dropping `check-b` and seeing `{check-a} == {check-a}`.
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-mixed-ambiguous".to_owned(),
+        attempt: 1,
+        head: mixed_ambig_head.clone(),
+        pr_url: mixed_ambig_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "901": {
+                "name": "check-a",
+                "name_hash": ci_check_identity("check-a"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-mixed-ambiguous".to_owned(),
+        attempt: 1,
+        head: mixed_ambig_head.clone(),
+        pr_url: mixed_ambig_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: old_ci_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    let pr_619 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": mixed_ambig_url,
+                        "number": 619,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-mixed-ambig",
+                        "baseRefName": "main",
+                        "headRefOid": mixed_ambig_head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": mixed_ambig_head,
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [
+                                                { "__typename": "CheckRun", "name": "check-a", "conclusion": "FAILURE", "status": "COMPLETED" },
+                                                { "__typename": "CheckRun", "name": "check-b", "conclusion": "FAILURE", "status": "COMPLETED" }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        619,
+    )
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(619, pr_619);
+
+    let valid_a_619 = order_up_adapters::github::CheckRunSummary {
+        database_id: 6191,
+        name: "check-a".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: Some("FAILURE".to_owned()),
+        completed_at: Some(old_ci_ts),
+        details_url: "https://github.com/example/demo/actions/runs/619/a".to_owned(),
+        workflow_run_id: Some(619),
+        run_attempt: Some(1),
+    };
+    let ambig_b_619 = order_up_adapters::github::CheckRunSummary {
+        database_id: 6192,
+        name: "check-b".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: Some("FAILURE".to_owned()),
+        completed_at: None,
+        details_url: "https://github.com/example/demo/actions/runs/619/b".to_owned(),
+        workflow_run_id: Some(619),
+        run_attempt: Some(1),
+    };
+    let mut mixed_ambig_groups = BTreeMap::new();
+    mixed_ambig_groups.insert("check-a".to_owned(), vec![valid_a_619]);
+    mixed_ambig_groups.insert("check-b".to_owned(), vec![ambig_b_619]);
+    h.github.required_ci_by_pr.lock().unwrap().insert(
+        (619, mixed_ambig_head),
+        order_up_adapters::github::RequiredCiReport {
+            single_job_failures: Vec::new(),
+            groups: mixed_ambig_groups,
+        },
+    );
+
+    let report = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(report.actions_executed, 0);
+    assert_eq!(report.actions_deferred, 1);
+
+    let queued_revise: Vec<_> =
+        h.db.runs_in_stages(&["queued"])
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                order_up_core::lessons::run_task_kind(r.task_spec.as_deref()).as_deref()
+                    == Some(order_up_core::lessons::PR_REVISE_TASK)
+            })
+            .collect();
+    assert!(
+        queued_revise.is_empty(),
+        "mixed valid + ambiguous CI group must never queue a PR revise run"
+    );
+
+    let raw_state =
+        h.db.setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let state = ExpediterState::try_parse(Some(&raw_state), None).unwrap();
+    let rec = state
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-ci-mixed-ambiguous")
+        .expect("mixed ambiguous CI deferral recorded");
+    assert_eq!(rec.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        rec.detail.contains("timestamp-ambiguous check evidence"),
+        "expected ambiguity deferral detail, got: {}",
+        rec.detail
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_admit_auto_revise_revalidates_parent_tracked_head_for_cap_and_enqueue() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let pr_url = "https://github.com/example/demo/pull/620";
+    let branch = "order-up/demo-620";
+    let old_head = "a".repeat(40);
+    let new_head = "b".repeat(40);
+    let parent_run_id = "act-parent-head-advance".to_owned();
+
+    // Seed an open parent whose original `head` was `old_head` but whose rebased
+    // `published_head` has already advanced to `new_head` on the same branch.
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(parent_run_id.clone()),
+            issue_id: 9220,
+            identifier: "DEMO-620".to_owned(),
+            title: "Parent head advance".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-parent-620".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "Open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: parent_run_id.clone(),
+        head: Some(old_head.clone()),
+        published_head: Some(new_head.clone()),
+        published_branch: Some(branch.to_owned()),
+        pr_url: Some(pr_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Seed 1 completed prior auto-revise run on this PR so `cap = 1` exercises the
+    // cap-notification path and `cap = 2` exercises the enqueue path.
+    let prior_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 620,
+            "pr_url": pr_url,
+            "head_branch": branch,
+            "queued_head": old_head,
+            "auto_revise_batch_key": "batch-prior-620",
+        }
+    })
+    .to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("rev-prior-620".to_owned()),
+            issue_id: -62001,
+            identifier: "DEMO-620".to_owned(),
+            title: "Prior revise".to_owned(),
+            instructions: "Prior.".to_owned(),
+            fingerprint: "fp-prior-620".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(prior_spec),
+            feedback_parent: Some(parent_run_id.clone()),
+            attach_kind: Some("refit".to_owned()),
+            initial_stage: "done".to_owned(),
+            initial_summary: "Done.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    let make_req =
+        |tracked: &str, batch: &str, fp: &str, cap: u32, expected_attempt: Option<i64>| {
+            let spec = json!({
+                "inputs": {
+                    "kind": order_up_core::lessons::PR_REVISE_TASK,
+                    "pr_number": 620,
+                    "pr_url": pr_url,
+                    "head_branch": branch,
+                    "queued_head": tracked,
+                    "auto_revise_batch_key": batch,
+                }
+            })
+            .to_string();
+            order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+                run_req: order_up_db::InsertRunRequest {
+                    run_id: Some(Uuid::new_v4().to_string()),
+                    issue_id: -62002,
+                    identifier: "DEMO-620".to_owned(),
+                    title: "Auto revise".to_owned(),
+                    instructions: "Fix CI.".to_owned(),
+                    fingerprint: fp.to_owned(),
+                    target_id: "demo".to_owned(),
+                    profile_hash: profile_hash.clone(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: Some(spec),
+                    feedback_parent: Some(parent_run_id.clone()),
+                    attach_kind: Some("refit".to_owned()),
+                    initial_stage: "queued".to_owned(),
+                    initial_summary: "Queued.".to_owned(),
+                },
+                parent_run_id: parent_run_id.clone(),
+                expected_parent_attempt: expected_attempt,
+                target_id: "demo".to_owned(),
+                pr_number: 620,
+                normalized_pr_url: pr_url.to_ascii_lowercase(),
+                head_branch: branch.to_owned(),
+                tracked_head: tracked.to_owned(),
+                batch_key: batch.to_owned(),
+                review_count: 1,
+                max_auto_revisions_per_pr: cap,
+                auto_revise_cooldown_secs: 60,
+                repository: profile.repository.clone(),
+                forge_authority: profile.trusted_forge_authority(),
+                now_unix: 2_000_000_000,
+                expediter_ci_guard: None,
+            })
+            .unwrap()
+        };
+
+    let parent_before =
+        h.db.read_handle()
+            .run_by_id(&parent_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+    // Stale `old_head` MUST be rejected as ParentStale on BOTH cap=1 and cap=2 paths!
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req(
+            &old_head,
+            "batch-stale-cap",
+            "fp-stale-cap-620",
+            1,
+            Some(1),
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req(
+            &old_head,
+            "batch-stale-enq",
+            "fp-stale-enq-620",
+            2,
+            Some(1),
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+    // Same-head attempt mismatch (parent is attempt 1, request expects attempt 2) MUST also
+    // return ParentStale on BOTH cap=1 and cap=2 paths without touching ledger/parent/runs!
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req(
+            &new_head,
+            "batch-attempt-cap",
+            "fp-attempt-cap-620",
+            1,
+            Some(2),
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req(
+            &new_head,
+            "batch-attempt-enq",
+            "fp-attempt-enq-620",
+            2,
+            Some(2),
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+    // A pending owner question on the parent run MUST also reject admission as ParentStale
+    // inside the write transaction before touching ledger or inserting any child run.
+    let q =
+        h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+            question_id: Some("q-revise-tx-620".to_owned()),
+            run_id: parent_run_id.clone(),
+            attempt: 1,
+            worker_agent_id: None,
+            prompt: "Need owner decision".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req(
+            &new_head,
+            "batch-pending-q-cap",
+            "fp-pending-q-cap-620",
+            1,
+            Some(1),
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+    assert_eq!(
+        h.db.admit_auto_revise_run(make_req(
+            &new_head,
+            "batch-pending-q-enq",
+            "fp-pending-q-enq-620",
+            2,
+            Some(1),
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    );
+    assert!(
+        h.db.setting_value(order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY)
+            .await
+            .unwrap()
+            .is_none(),
+        "stale/attempt-mismatched/question-blocked admission must not write pr_auto_revise_state"
+    );
+    let parent_after =
+        h.db.read_handle()
+            .run_by_id(&parent_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        parent_after.summary, "Open.",
+        "stale/attempt-mismatched/question-blocked admission must not emit cap notification summary on parent"
+    );
+    assert_eq!(
+        parent_after.updated, parent_before.updated,
+        "stale/attempt-mismatched/question-blocked admission must leave parent run untouched"
+    );
+    assert!(
+        h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty(),
+        "stale/attempt-mismatched/question-blocked admission must not queue any child revision run"
+    );
+
+    // Once the pending question is answered, matching `published_head` (`new_head`) and
+    // attempt 1 STILL succeeds even though `head` remains `old_head`.
+    h.db.answer_run_question(order_up_db::AnswerRunQuestionRequest {
+        decision_issue_id: None,
+        run_id: parent_run_id.clone(),
+        attempt: 1,
+        question_id: q.question_id,
+        owner: h.controller.config().owner.clone(),
+        answer: "Proceed".to_owned(),
+        reply_id: None,
+    })
+    .await
+    .unwrap();
+    let fresh_outcome =
+        h.db.admit_auto_revise_run(make_req(
+            &new_head,
+            "batch-fresh-enq",
+            "fp-fresh-enq-620",
+            2,
+            Some(1),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            fresh_outcome,
+            order_up_db::AutoReviseAdmitOutcome::Queued(ref q) if q.newly_inserted
+        ),
+        "matching published_head after rebase must admit revision, got: {fresh_outcome:?}"
+    );
+
+    // Active Land Queue ownership on a sibling PR #621 MUST fail closed inside
+    // `admit_auto_revise_run` before touching the ledger or inserting a child run.
+    let lq_pr_url = "https://github.com/example/demo/pull/621";
+    let lq_branch = "order-up/demo-621";
+    let lq_head = "c".repeat(40);
+    let lq_parent_id = "act-parent-lq-owned".to_owned();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(lq_parent_id.clone()),
+            issue_id: 9221,
+            identifier: "DEMO-621".to_owned(),
+            title: "Land-queue owned PR".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-parent-621".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "Open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: lq_parent_id.clone(),
+        head: Some(lq_head.clone()),
+        published_head: Some(lq_head.clone()),
+        published_branch: Some(lq_branch.to_owned()),
+        pr_url: Some(lq_pr_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let _ =
+        h.db.enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: profile.repository.clone(),
+            target_id: "demo".to_owned(),
+            pr_number: 621,
+            pr_url: lq_pr_url.to_owned(),
+            branch: lq_branch.to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: lq_head.clone(),
+            patch_id: None,
+            run_id: Some(lq_parent_id.clone()),
+            queued_by: "controller".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap();
+    let lq_spec = json!({
+        "inputs": {
+            "kind": order_up_core::lessons::PR_REVISE_TASK,
+            "pr_number": 621,
+            "pr_url": lq_pr_url,
+            "head_branch": lq_branch,
+            "queued_head": lq_head,
+            "auto_revise_batch_key": "batch-lq-race-621",
+        }
+    })
+    .to_string();
+    let lq_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: -62101,
+                identifier: "DEMO-621".to_owned(),
+                title: "Auto revise blocked by land queue".to_owned(),
+                instructions: "Fix CI.".to_owned(),
+                fingerprint: "fp-lq-race-621".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(lq_spec),
+                feedback_parent: Some(lq_parent_id.clone()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: lq_parent_id,
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 621,
+            normalized_pr_url: lq_pr_url.to_ascii_lowercase(),
+            head_branch: lq_branch.to_owned(),
+            tracked_head: lq_head,
+            batch_key: "batch-lq-race-621".to_owned(),
+            review_count: 1,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: 2_000_000_000,
+            expediter_ci_guard: None,
+        })
+        .unwrap();
+    let queued_before_lq = h.db.runs_in_stages(&["queued"]).await.unwrap().len();
+    let lq_admit = h.db.admit_auto_revise_run(lq_req).await.unwrap();
+    assert!(
+        matches!(
+            lq_admit,
+            order_up_db::AutoReviseAdmitOutcome::LandQueueActive(ref st) if st == "queued"
+        ),
+        "concurrent Land Queue ownership must reject auto-revise inside tx, got: {lq_admit:?}"
+    );
+    assert_eq!(
+        h.db.runs_in_stages(&["queued"]).await.unwrap().len(),
+        queued_before_lq,
+        "LandQueueActive rejection must not insert any child revision run"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_mode_defers_unnamed_live_required_ci_failure() {
+    use order_up_core::expediter::{
+        ci_check_identity, ExpediterActionOutcome, ExpediterConfig, ExpediterMode, ExpediterState,
+        WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let stale_at = now - time::Duration::minutes(45);
+    let old_ci_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(30));
+    let head = "5".repeat(40);
+    let pr_url = "https://github.com/example/demo/pull/622";
+
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ci-unnamed-live".to_owned()),
+            issue_id: 9222,
+            identifier: "ACT-CI-UNNAMED".to_owned(),
+            title: "ACT-CI-UNNAMED".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ci-unnamed".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash,
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-unnamed-live".to_owned(),
+        head: Some(head.clone()),
+        published_head: Some(head.clone()),
+        published_branch: Some("order-up/act-ci-unnamed".to_owned()),
+        pr_url: Some(pr_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-unnamed-live".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: old_ci_ts.clone(),
+        checks_json: json!({
+            "921": {
+                "name": "check-a",
+                "name_hash": ci_check_identity("check-a"),
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-unnamed-live".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: old_ci_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    let pr_622 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": pr_url,
+                        "number": 622,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-ci-unnamed",
+                        "baseRefName": "main",
+                        "headRefOid": head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head,
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [
+                                                { "__typename": "CheckRun", "name": "check-a", "conclusion": "FAILURE", "status": "COMPLETED" }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        622,
+    )
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(622, pr_622);
+
+    let valid_a = order_up_adapters::github::CheckRunSummary {
+        database_id: 6221,
+        name: "check-a".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: Some("FAILURE".to_owned()),
+        completed_at: Some(old_ci_ts.clone()),
+        details_url: "https://github.com/example/demo/actions/runs/622/a".to_owned(),
+        workflow_run_id: Some(622),
+        run_attempt: Some(1),
+    };
+    let unnamed_fail = order_up_adapters::github::CheckRunSummary {
+        database_id: 6222,
+        name: "   ".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: Some("FAILURE".to_owned()),
+        completed_at: Some(old_ci_ts),
+        details_url: "https://github.com/example/demo/actions/runs/622/blank".to_owned(),
+        workflow_run_id: Some(622),
+        run_attempt: Some(1),
+    };
+    let mut groups = BTreeMap::new();
+    groups.insert("check-a".to_owned(), vec![valid_a]);
+    groups.insert("   ".to_owned(), vec![unnamed_fail]);
+    h.github.required_ci_by_pr.lock().unwrap().insert(
+        (622, head),
+        order_up_adapters::github::RequiredCiReport {
+            single_job_failures: Vec::new(),
+            groups,
+        },
+    );
+
+    let report = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(report.actions_executed, 0);
+    assert_eq!(report.actions_deferred, 1);
+    assert!(
+        h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty(),
+        "unnamed live required CI failure must defer the entire revision"
+    );
+
+    let raw_state =
+        h.db.setting_value(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let state = ExpediterState::try_parse(Some(&raw_state), None).unwrap();
+    let rec = state
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-ci-unnamed-live")
+        .expect("unnamed CI deferral recorded");
+    assert_eq!(rec.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        rec.detail.contains("lacks a usable check name"),
+        "expected unnamed-check deferral detail, got: {}",
+        rec.detail
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_auto_land_rejects_duplicate_key_review_detail() {
+    use order_up_core::expediter::{ExpediterConfig, ExpediterMode};
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!(
+                    "{existing}\n[targets.demo.merge]\nmode = \"review\"\n\n\
+                     [targets.demo.merge.auto_bounds]\nrequire_cross_family_review = true\n"
+                ),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_land_at = now - time::Duration::hours(6);
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let head = "7".repeat(40);
+    let base = "8".repeat(40);
+    let tree = "9".repeat(40);
+    let pr_url = "https://github.com/example/demo/pull/623";
+
+    h.db.mutations().clock().pin(Some(stale_land_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-land-dup-review".to_owned()),
+            issue_id: 9223,
+            identifier: "ACT-LAND-DUPREV".to_owned(),
+            title: "Duplicate-key review PR".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-land-duprev".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-land-dup-review".to_owned(),
+        head: Some(head.clone()),
+        published_head: Some(head.clone()),
+        base: Some(base.clone()),
+        tree: Some(tree.clone()),
+        published_branch: Some("order-up/act-land-duprev".to_owned()),
+        pr_url: Some(pr_url.to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let coder_sess = Uuid::new_v4().to_string();
+    let review_sess = Uuid::new_v4().to_string();
+    h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: "act-land-dup-review".to_owned(),
+        attempt: 1,
+        session: coder_sess.clone(),
+        base: base.clone(),
+        bundle: String::new(),
+        provider: "codex".to_owned(),
+        model: "gpt-5.4".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: 2_000_000_000.0,
+        agent_id: None,
+        coder_family: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let ver_identity = order_up_core::git_queue::VerificationIdentity {
+        base: Some(base),
+        fingerprint: "fp-act-land-duprev".to_owned(),
+        profile_hash,
+        stage_hash: None,
+        target_id: "demo".to_owned(),
+        tree: Some(tree),
+    };
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-land-dup-review".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "full".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:00:00Z".to_owned(),
+        finished: Some("2026-01-01T00:01:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    // Duplicate `reviewer` key: first same-family (`codex`), second cross-family (`claude`).
+    // Strict duplicate-key decoding MUST reject this before issuing any receipt or enrolling!
+    let dup_review_raw = format!(
+        r#"{{"role":"review","coder_session":"{coder_sess}","review_session":"{review_sess}","reviewer":{{"provider":"codex","model":"gpt-5.4"}},"reviewer":{{"provider":"claude","model":"claude-sonnet-4-6"}},"verdict":{{"verdict":"pass","findings":[],"within_task_scope":true,"test_integrity":{{"weakened":false,"hardcoded_or_special_cased":false,"notes":""}}}}}}"#
+    );
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-land-dup-review".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "review".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:02:00Z".to_owned(),
+        finished: Some("2026-01-01T00:03:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(dup_review_raw),
+        reviewer_provider: Some("claude".to_owned()),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-land-dup-review".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::format_utc_seconds(stale_land_at),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-land-dup-review".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        owner: h.controller.config().owner.clone(),
+        observed: order_up_core::format_utc_seconds(stale_land_at),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let pr_623 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": pr_url,
+                        "number": 623,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-land-duprev",
+                        "baseRefName": "main",
+                        "headRefOid": head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "changedFiles": 1,
+                        "additions": 5,
+                        "deletions": 1,
+                        "files": { "nodes": [{ "path": "src/lib.rs" }], "pageInfo": { "hasNextPage": false } },
+                        "allCommits": { "totalCount": 1, "nodes": [{ "commit": { "signature": { "isValid": true } } }] },
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{ "__typename": "CheckRun", "name": "cargo test", "status": "COMPLETED", "conclusion": "SUCCESS" }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        623,
+    )
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(623, pr_623);
+
+    let report = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(report.actions_executed, 0);
+    assert_eq!(report.actions_deferred, 1);
+    assert!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(623), None, true, 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "duplicate-key review detail must never auto-enroll in Land Queue"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_auto_land_defers_absent_or_mismatched_head_observations() {
+    use order_up_core::expediter::{ExpediterConfig, ExpediterMode};
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_land_at = now - time::Duration::hours(6);
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let base = "8".repeat(40);
+    let tree = "9".repeat(40);
+
+    // Seed three otherwise completely eligible PRs:
+    // - PR #624: NO `pr_ci_observations` or `pr_owner_feedback` rows at all (absent).
+    // - PR #625: `pr_ci_observations` + `pr_owner_feedback` rows exist ONLY for an OLDER head.
+    // - PR #626: exact-head `pr_ci_observations` + exact-head `pr_owner_feedback`, but the
+    //   feedback row belongs to a DIFFERENT owner (`previous-owner` != configured owner).
+    for (rid, issue_id, pr_num, head_char) in [
+        ("act-land-no-obs", 9224, 624u64, 'a'),
+        ("act-land-old-head-obs", 9225, 625u64, 'b'),
+        ("act-land-other-owner-obs", 9226, 626u64, 'c'),
+    ] {
+        let head = std::iter::repeat_n(head_char, 40).collect::<String>();
+        let pr_url = format!("https://github.com/example/demo/pull/{pr_num}");
+        let branch = format!("order-up/{rid}");
+        h.db.mutations().clock().pin(Some(stale_land_at));
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(rid.to_owned()),
+                issue_id,
+                identifier: rid.to_uppercase(),
+                title: rid.to_owned(),
+                instructions: String::new(),
+                fingerprint: format!("fp-{rid}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: String::new(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: rid.to_owned(),
+            head: Some(head.clone()),
+            published_head: Some(head.clone()),
+            base: Some(base.clone()),
+            tree: Some(tree.clone()),
+            published_branch: Some(branch.clone()),
+            pr_url: Some(pr_url.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let coder_sess = Uuid::new_v4().to_string();
+        let review_sess = Uuid::new_v4().to_string();
+        h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+            run_id: rid.to_owned(),
+            attempt: 1,
+            session: coder_sess.clone(),
+            base: base.clone(),
+            bundle: String::new(),
+            provider: "codex".to_owned(),
+            model: "gpt-5.4".to_owned(),
+            preferences_json: "{}".to_owned(),
+            deadline_unix: 2_000_000_000.0,
+            agent_id: None,
+            coder_family: Some("codex".to_owned()),
+        })
+        .await
+        .unwrap();
+        let ver_identity = order_up_core::git_queue::VerificationIdentity {
+            base: Some(base.clone()),
+            fingerprint: format!("fp-{rid}"),
+            profile_hash: profile_hash.clone(),
+            stage_hash: None,
+            target_id: "demo".to_owned(),
+            tree: Some(tree.clone()),
+        };
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: rid.to_owned(),
+            attempt: 1,
+            round: 1,
+            kind: "full".to_owned(),
+            head: Some(head.clone()),
+            started: "2026-01-01T00:00:00Z".to_owned(),
+            finished: Some("2026-01-01T00:01:00Z".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: rid.to_owned(),
+            attempt: 1,
+            round: 1,
+            kind: "review".to_owned(),
+            head: Some(head.clone()),
+            started: "2026-01-01T00:02:00Z".to_owned(),
+            finished: Some("2026-01-01T00:03:00Z".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(
+                json!({
+                    "role": "review",
+                    "coder_session": coder_sess,
+                    "review_session": review_sess,
+                    "reviewer": { "provider": "claude", "model": "claude-sonnet-4-6" },
+                    "verdict": {
+                        "verdict": "pass",
+                        "findings": [],
+                        "within_task_scope": true,
+                        "test_integrity": { "weakened": false, "hardcoded_or_special_cased": false, "notes": "" }
+                    }
+                })
+                .to_string(),
+            ),
+            reviewer_provider: Some("claude".to_owned()),
+        })
+        .await
+        .unwrap();
+        if pr_num == 625 {
+            let older_head = "0".repeat(40);
+            h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+                run_id: rid.to_owned(),
+                attempt: 1,
+                head: older_head.clone(),
+                pr_url: pr_url.clone(),
+                observed: order_up_core::format_utc_seconds(stale_land_at),
+                checks_json: "{}".to_owned(),
+            })
+            .await
+            .unwrap();
+            h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+                run_id: rid.to_owned(),
+                attempt: 1,
+                head: older_head,
+                pr_url: pr_url.clone(),
+                owner: h.controller.config().owner.clone(),
+                observed: order_up_core::format_utc_seconds(stale_land_at),
+                reviews_json: "[]".to_owned(),
+            })
+            .await
+            .unwrap();
+        } else if pr_num == 626 {
+            h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+                run_id: rid.to_owned(),
+                attempt: 1,
+                head: head.clone(),
+                pr_url: pr_url.clone(),
+                observed: order_up_core::format_utc_seconds(stale_land_at),
+                checks_json: "{}".to_owned(),
+            })
+            .await
+            .unwrap();
+            h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+                run_id: rid.to_owned(),
+                attempt: 1,
+                head: head.clone(),
+                pr_url: pr_url.clone(),
+                owner: "previous-owner".to_owned(),
+                observed: order_up_core::format_utc_seconds(stale_land_at),
+                reviews_json: "[]".to_owned(),
+            })
+            .await
+            .unwrap();
+        }
+        h.db.mutations().clock().pin(None);
+
+        let landing_pr = order_up_adapters::github::parse_landing_pr_graphql(
+            &json!({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "url": pr_url,
+                            "number": pr_num,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRefName": branch,
+                            "baseRefName": "main",
+                            "headRefOid": head,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "changedFiles": 1,
+                            "additions": 5,
+                            "deletions": 1,
+                            "files": { "nodes": [{ "path": "src/lib.rs" }], "pageInfo": { "hasNextPage": false } },
+                            "allCommits": { "totalCount": 1, "nodes": [{ "commit": { "signature": { "isValid": true } } }] },
+                            "reviewThreads": { "totalCount": 0, "nodes": [] },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": head,
+                                        "statusCheckRollup": {
+                                            "state": "SUCCESS",
+                                            "contexts": {
+                                                "pageInfo": { "hasNextPage": false },
+                                                "nodes": [{ "__typename": "CheckRun", "name": "cargo test", "status": "COMPLETED", "conclusion": "SUCCESS" }]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            }),
+            pr_num,
+        )
+        .unwrap();
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .insert(pr_num, landing_pr);
+    }
+
+    let report = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(report.actions_executed, 0);
+    assert_eq!(report.actions_deferred, 3);
+    assert!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), None, None, true, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "absent, mismatched-head, or wrong-owner observations must defer active auto-land"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_land_queue_rejects_blank_name_failed_check_and_incomplete_checks() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            cfg.github_write_enabled = true;
+        },
+    )
+    .await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // Case 1: Only a blank-name FAILED CheckRun on the PR head -> Land Queue MUST dequeue
+    // with CHECKS_FAILED and never treat the PR as ReadyToMerge.
+    let head_fail = push_file_commit(
+        &h.bare_repo,
+        "feat/blank-fail-check",
+        Some(&base),
+        "src/blank_fail.rs",
+        "pub fn blank_fail() {}\n",
+        "feat: blank name fail",
+    );
+    let pr_951 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/951",
+                        "number": 951,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/blank-fail-check",
+                        "baseRefName": "main",
+                        "headRefOid": head_fail,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_fail,
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "",
+                                                "status": "COMPLETED",
+                                                "conclusion": "FAILURE"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        951,
+    )
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(951, pr_951);
+    queue_pr(&h, 951).await;
+    let res1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(res1.land_merged, 0);
+    let entry1 = land_entry(&h, 951).await;
+    assert_eq!(entry1.state, LandQueueState::Dequeued, "{entry1:?}");
+    assert!(
+        entry1.reason.contains("CHECKS_FAILED"),
+        "expected CHECKS_FAILED dequeue for blank-name failed check, got: {}",
+        entry1.reason
+    );
+
+    // Case 2 (repeated-tick negative control): Persistent truncated/incomplete check evidence
+    // (`hasNextPage: true`, 0 failed, 0 pending) MUST NOT merge AND MUST NOT stall `WaitingChecks`
+    // forever by clearing the retry counter. With default `land_exec_error_retries = 2`, ticks 1
+    // and 2 stay in `WaitingChecks` with bounded retries, and tick 3 dequeues fail-closed with a
+    // `FailureCard`.
+    let head_inc = push_file_commit(
+        &h.bare_repo,
+        "feat/incomplete-check-page",
+        Some(&base),
+        "src/inc_page.rs",
+        "pub fn inc_page() {}\n",
+        "feat: incomplete check page",
+    );
+    let pr_952 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/952",
+                        "number": 952,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/incomplete-check-page",
+                        "baseRefName": "main",
+                        "headRefOid": head_inc,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_inc,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": true },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        952,
+    )
+    .unwrap();
+    assert!(pr_952.checks.incomplete);
+    h.github.landing_prs.lock().unwrap().insert(952, pr_952);
+    queue_pr(&h, 952).await;
+
+    // Tick 1: enters WaitingChecks and records transient poll retry 1/2.
+    let res2_t1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(res2_t1.land_merged, 0);
+    let entry2_t1 = land_entry(&h, 952).await;
+    assert_eq!(
+        entry2_t1.state,
+        LandQueueState::WaitingChecks,
+        "{entry2_t1:?}"
+    );
+    assert!(
+        entry2_t1.reason.contains("attempt 1/3")
+            && entry2_t1
+                .reason
+                .contains("Incomplete GitHub check status evidence"),
+        "expected attempt 1/3 incomplete-checks retry reason, got: {}",
+        entry2_t1.reason
+    );
+
+    // Tick 2: still incomplete -> records retry 2/3 and remains in WaitingChecks.
+    let res2_t2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(res2_t2.land_merged, 0);
+    let entry2_t2 = land_entry(&h, 952).await;
+    assert_eq!(
+        entry2_t2.state,
+        LandQueueState::WaitingChecks,
+        "{entry2_t2:?}"
+    );
+    assert!(
+        entry2_t2.reason.contains("attempt 2/3"),
+        "expected attempt 2/3 retry reason, got: {}",
+        entry2_t2.reason
+    );
+
+    // Tick 3: retries exhausted -> dequeued fail-closed with a FailureCard and zero merges.
+    let res2_t3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(res2_t3.land_merged, 0);
+    let entry2_t3 = land_entry(&h, 952).await;
+    assert_eq!(entry2_t3.state, LandQueueState::Dequeued, "{entry2_t3:?}");
+    assert!(
+        entry2_t3
+            .reason
+            .contains("Incomplete GitHub check status evidence"),
+        "expected fail-closed incomplete-checks dequeue reason, got: {}",
+        entry2_t3.reason
+    );
+    assert!(
+        entry2_t3.failure_card.is_some(),
+        "expected FailureCard on persistent incomplete-checks dequeue"
+    );
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+
+    // Case 2b (combined `pending > 0 && incomplete == true` malformed node): A malformed check
+    // context that sets BOTH `pending` and `incomplete` MUST NOT wait forever — it must still
+    // exhaust bounded retries and dequeue fail-closed.
+    let head_both = push_file_commit(
+        &h.bare_repo,
+        "feat/malformed-pending-and-incomplete",
+        Some(&base),
+        "src/both_flags.rs",
+        "pub fn both_flags() {}\n",
+        "feat: malformed pending and incomplete",
+    );
+    let pr_955 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/955",
+                        "number": 955,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/malformed-pending-and-incomplete",
+                        "baseRefName": "main",
+                        "headRefOid": head_both,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "PENDING",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_both,
+                                    "statusCheckRollup": {
+                                        "state": "PENDING",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "IN_PROGRESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        955,
+    )
+    .unwrap();
+    assert!(pr_955.checks.incomplete && pr_955.checks.pending > 0);
+    h.github.landing_prs.lock().unwrap().insert(955, pr_955);
+    queue_pr(&h, 955).await;
+    for _ in 0..3 {
+        let _ = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let entry_both = land_entry(&h, 955).await;
+    assert_eq!(entry_both.state, LandQueueState::Dequeued, "{entry_both:?}");
+    assert!(
+        entry_both
+            .reason
+            .contains("Incomplete GitHub check status evidence"),
+        "combined pending+incomplete must dequeue via bounded incomplete handling, got: {}",
+        entry_both.reason
+    );
+
+    // Case 2c (genuine `pending > 0 && !incomplete`): A genuinely in-progress check with complete
+    // evidence MUST wait cleanly without tripping incomplete retries, and merge once it passes.
+    let head_pend = push_file_commit(
+        &h.bare_repo,
+        "feat/genuine-pending-check",
+        Some(&base),
+        "src/genuine_pend.rs",
+        "pub fn genuine_pend() {}\n",
+        "feat: genuine pending check",
+    );
+    let pr_956_pending = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/956",
+                        "number": 956,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/genuine-pending-check",
+                        "baseRefName": "main",
+                        "headRefOid": head_pend,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "PENDING",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_pend,
+                                    "statusCheckRollup": {
+                                        "state": "PENDING",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "IN_PROGRESS",
+                                                "conclusion": null
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        956,
+    )
+    .unwrap();
+    assert!(!pr_956_pending.checks.incomplete && pr_956_pending.checks.pending == 1);
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(956, pr_956_pending);
+    queue_pr(&h, 956).await;
+    for _ in 0..4 {
+        let r = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r.land_merged, 0);
+        let e = land_entry(&h, 956).await;
+        assert_eq!(e.state, LandQueueState::WaitingChecks, "{e:?}");
+        assert!(
+            !e.reason.contains("Incomplete GitHub check status evidence"),
+            "genuine pending check must not trip incomplete-check error: {}",
+            e.reason
+        );
+    }
+    // Check finishes green -> merges cleanly on the next tick.
+    let pr_956_green = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/956",
+                        "number": 956,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/genuine-pending-check",
+                        "baseRefName": "main",
+                        "headRefOid": head_pend,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_pend,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        956,
+    )
+    .unwrap();
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(956, pr_956_green);
+    let r_green = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r_green.land_merged, 1);
+    assert_eq!(land_entry(&h, 956).await.state, LandQueueState::Merged);
+
+    // Case 3 (valid complete positive control): After persistent-incomplete PR #952 dequeues,
+    // a subsequent PR with complete green check evidence (`hasNextPage: false`, `SUCCESS`) MUST
+    // proceed and merge cleanly without being blocked.
+    let head_ok = push_file_commit(
+        &h.bare_repo,
+        "feat/complete-check-page",
+        Some(&base),
+        "src/ok_page.rs",
+        "pub fn ok_page() {}\n",
+        "feat: complete check page",
+    );
+    let pr_953 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/953",
+                        "number": 953,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/complete-check-page",
+                        "baseRefName": "main",
+                        "headRefOid": head_ok,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_ok,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        953,
+    )
+    .unwrap();
+    assert!(!pr_953.checks.incomplete);
+    h.github.landing_prs.lock().unwrap().insert(953, pr_953);
+    queue_pr(&h, 953).await;
+    let res3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(res3.land_merged, 1);
+    let entry3 = land_entry(&h, 953).await;
+    assert_eq!(entry3.state, LandQueueState::Merged, "{entry3:?}");
+
+    // Case 4 (duplicate-key diagnostic non-leak): A raw GraphQL error produced by the strict
+    // decoder on a duplicate key containing sensitive text MUST persist only the fixed malformed
+    // message in Land Queue retry reasons and failure cards (never the untrusted key text).
+    let head_dup = push_file_commit(
+        &h.bare_repo,
+        "feat/dup-key-check",
+        Some(&base),
+        "src/dup_key.rs",
+        "pub fn dup_key() {}\n",
+        "feat: dup key check",
+    );
+    let raw_dup = format!(
+        r#"{{"data":{{"repository":{{"pullRequest":{{"url":"https://github.com/example/demo/pull/954","number":954,"state":"OPEN","isDraft":false,"isCrossRepository":false,"headRefName":"feat/dup-key-check","baseRefName":"main","headRefOid":"{head_dup}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewThreads":{{"/srv/private/host_secret_path_xyz":1,"/srv/private/host_secret_path_xyz":2,"totalCount":0,"nodes":[]}},"commits":{{"nodes":[]}}}}}}}}}}"#
+    );
+    let strict_err = order_up_core::expediter::parse_json_no_duplicate_keys(&raw_dup)
+        .expect_err("duplicate key must fail strict JSON decoding");
+    assert!(
+        !strict_err.to_string().contains("host_secret_path_xyz")
+            && !strict_err.to_string().contains("/srv/private/"),
+        "strict decoder error must never contain untrusted key text: {strict_err}"
+    );
+    // Feed the adapter's fixed malformed message into Land Queue waiting-checks poll errors and
+    // verify the persisted retry reason and FailureCard contain no sensitive text.
+    let pr_954 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/954",
+                        "number": 954,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/dup-key-check",
+                        "baseRefName": "main",
+                        "headRefOid": head_dup,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_dup,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        954,
+    )
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(954, pr_954);
+    queue_pr(&h, 954).await;
+    let next_call = h.github.inspect_pr_calls.load(Ordering::SeqCst) + 1;
+    // Call `next_call` is start of `process_single_entry`, `next_call + 1`..`+ 3` are retries.
+    for offset in 0..4 {
+        h.github.inspect_pr_transient_calls.lock().unwrap().insert(
+            next_call + offset,
+            "Invalid GraphQL JSON from GitHub".to_owned(),
+        );
+    }
+    for _ in 0..3 {
+        let _ = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let entry4 = land_entry(&h, 954).await;
+    assert_eq!(entry4.state, LandQueueState::Dequeued, "{entry4:?}");
+    assert!(
+        entry4.reason.contains("Invalid GraphQL JSON from GitHub")
+            && !entry4.reason.contains("host_secret_path_xyz")
+            && !entry4.reason.contains("/srv/private/"),
+        "unexpected persisted error reason: {}",
+        entry4.reason
+    );
+    let card_json = serde_json::to_string(&entry4.failure_card).unwrap();
+    assert!(
+        card_json.contains("Invalid GraphQL JSON from GitHub")
+            && !card_json.contains("host_secret_path_xyz")
+            && !card_json.contains("/srv/private/"),
+        "unexpected persisted failure_card: {card_json}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_land_queue_fast_forward_pre_push_incomplete_checks_retries_boundedly() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::enforcing_integrity_policy(),
+        None,
+        1,
+        1,
+        0,
+        |config| {
+            let path = config.projects_file.as_ref().unwrap();
+            let mut text = std::fs::read_to_string(path).unwrap();
+            text.push_str("land = 'fast-forward'\n");
+            std::fs::write(path, text).unwrap();
+            std::fs::create_dir_all(&config.state).unwrap();
+            let key = config.state.join("ff-incomplete-sign-key");
+            assert!(Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key)
+                .status()
+                .unwrap()
+                .success());
+            config.signing_key = Some(key);
+        },
+    )
+    .await;
+
+    // Part 1: Fast-forward PR passes initial `advance_waiting_checks` read cleanly, but the final
+    // pre-push `inspect_pr_for_landing` inside `fast_forward::land` returns incomplete check
+    // evidence (`incomplete = true`, `pending = 1`). MUST NOT push `main`, MUST route only this
+    // pre-write incomplete error through bounded retries (`attempt 1/2`, `attempt 2/2`), and MUST
+    // dequeue fail-closed with a FailureCard once retries are exhausted.
+    let base0 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let branch1 = "order-up/ff-pre-push-incomplete";
+    let source_head1 = push_file_commit(
+        &h.bare_repo,
+        branch1,
+        Some(&base0),
+        "src/ff_inc.rs",
+        "pub fn ff_inc() {}\n",
+        "feat: ff pre-push incomplete",
+    );
+    let base_moved = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "FF_INC_MAIN.md",
+        "main moved before ff prepare\n",
+        "docs: advance main for ff incomplete test",
+    );
+    register_open_pr(&h.github, 961, branch1, &source_head1);
+    queue_pr(&h, 961).await;
+
+    // Tick 1: `fast_forward::prepare` builds and verifies the candidate and enters `WaitingChecks`.
+    let r1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r1.land_merged, 0);
+    assert_eq!(
+        land_entry(&h, 961).await.state,
+        LandQueueState::WaitingChecks
+    );
+
+    // Every subsequent tick makes 2 `inspect_pr_for_landing` calls:
+    // odd calls = `advance_waiting_checks` (clean green),
+    // even calls = `fast_forward::land` final pre-push read (incomplete + pending).
+    let inspect_seq = Arc::new(AtomicUsize::new(0));
+    let inspect_seq_c = Arc::clone(&inspect_seq);
+    *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_call, mut info| {
+        let inspect_seq_c = Arc::clone(&inspect_seq_c);
+        Box::pin(async move {
+            let n = inspect_seq_c.fetch_add(1, Ordering::SeqCst) + 1;
+            if n.is_multiple_of(2) {
+                info.checks.incomplete = true;
+                info.checks.pending = 1;
+            }
+            info
+        })
+    }));
+
+    // Tick 2 -> attempt 1/2 in WaitingChecks, `main` unchanged.
+    let r2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r2.land_merged, 0);
+    let e2 = land_entry(&h, 961).await;
+    assert_eq!(e2.state, LandQueueState::WaitingChecks, "{e2:?}");
+    assert!(
+        e2.reason.contains("attempt 1/3")
+            && e2
+                .reason
+                .contains("Incomplete GitHub check status evidence"),
+        "expected fast-forward pre-push incomplete retry 1/3, got: {}",
+        e2.reason
+    );
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+        base_moved
+    );
+
+    // Tick 3 -> attempt 2/3 in WaitingChecks, `main` unchanged.
+    let r3 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r3.land_merged, 0);
+    let e3 = land_entry(&h, 961).await;
+    assert_eq!(e3.state, LandQueueState::WaitingChecks, "{e3:?}");
+    assert!(
+        e3.reason.contains("attempt 2/3"),
+        "expected fast-forward pre-push incomplete retry 2/3, got: {}",
+        e3.reason
+    );
+
+    // Tick 4 -> retries exhausted -> dequeued fail-closed with FailureCard, `main` unchanged.
+    let r4 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(r4.land_merged, 0);
+    let e4 = land_entry(&h, 961).await;
+    assert_eq!(e4.state, LandQueueState::Dequeued, "{e4:?}");
+    assert!(
+        e4.reason
+            .contains("Incomplete GitHub check status evidence")
+            && e4.failure_card.is_some(),
+        "expected fail-closed dequeue after bounded retries, got: {e4:?}"
+    );
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+        base_moved
+    );
+
+    // Part 2: Unrelated error inside `fast_forward::land` (e.g., PR becomes cross-repository on
+    // the final pre-push read) MUST preserve immediate `fast_forward::stop` dequeue without
+    // retrying through the waiting-checks error counter.
+    *h.github.inspect_pr_async_hook.lock().unwrap() = None;
+    let branch2 = "order-up/ff-unrelated-error";
+    let source_head2 = push_file_commit(
+        &h.bare_repo,
+        branch2,
+        Some(&base_moved),
+        "src/ff_err.rs",
+        "pub fn ff_err() {}\n",
+        "feat: ff unrelated error",
+    );
+    let base_moved2 = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "FF_ERR_MAIN.md",
+        "main moved for part 2\n",
+        "docs: advance main for ff unrelated error test",
+    );
+    register_open_pr(&h.github, 962, branch2, &source_head2);
+    queue_pr(&h, 962).await;
+
+    let p2_t1 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(p2_t1.land_merged, 0);
+    assert_eq!(
+        land_entry(&h, 962).await.state,
+        LandQueueState::WaitingChecks
+    );
+
+    let seq2 = Arc::new(AtomicUsize::new(0));
+    let seq2_c = Arc::clone(&seq2);
+    *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_call, mut info| {
+        let seq2_c = Arc::clone(&seq2_c);
+        Box::pin(async move {
+            let n = seq2_c.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                info.is_cross_repository = Some(true);
+            }
+            info
+        })
+    }));
+    let p2_t2 = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(p2_t2.land_merged, 0);
+    let e_p2 = land_entry(&h, 962).await;
+    assert_eq!(e_p2.state, LandQueueState::Dequeued, "{e_p2:?}");
+    assert!(
+        e_p2.reason.contains("Fast-forward needs owner attention"),
+        "unrelated fast-forward error must still stop immediately via fast_forward::stop, got: {}",
+        e_p2.reason
+    );
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+        base_moved2
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_land_queue_sanitizes_named_gate_failing_check_names() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |config| {
+            config.runtime = order_up_core::config::RuntimeMode::Remote;
+            config.remote_verifier = order_up_controller::config::RemoteVerifier::ForgeCi;
+            let path = config.projects_file.as_ref().unwrap();
+            let mut text = std::fs::read_to_string(path).unwrap();
+            text.push_str("\n[targets.demo.required_actions_checks]\nchecks = [\"ci-gate\"]\n");
+            std::fs::write(path, text).unwrap();
+        },
+    )
+    .await;
+
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let head = push_file_commit(
+        &h.bare_repo,
+        "feat/named-gate-sanitize",
+        Some(&base),
+        "src/named_gate.rs",
+        "pub fn named_gate() {}\n",
+        "feat: named gate sanitize test",
+    );
+
+    // Clean GraphQL landing read (`checks.incomplete == false`, 1 passing check, 0 failed).
+    let pr_970 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": "https://github.com/example/demo/pull/970",
+                        "number": 970,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "feat/named-gate-sanitize",
+                        "baseRefName": "main",
+                        "headRefOid": head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "ci-gate",
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        970,
+    )
+    .unwrap();
+    assert!(!pr_970.checks.incomplete);
+    h.github.landing_prs.lock().unwrap().insert(970, pr_970);
+
+    // Failing REST `commit_checks` report containing a check name with URL userinfo credentials
+    // alongside the required Actions job failing.
+    {
+        let mut report = h.github.commit_checks_report.lock().unwrap();
+        report.failed = vec![order_up_adapters::github::FailedCheckDetail {
+            name: "deploy https://alice:named_gate_secret@ci.example/job/9".to_owned(),
+            conclusion: "failure".to_owned(),
+            details_url: None,
+            summary: None,
+        }];
+        report.actions_runs.insert(
+            "ci-gate".to_owned(),
+            observed_actions_run(76, "completed", Some("failure")),
+        );
+        report.actions_runs.insert(
+            "deploy //alice:proto_rel_secret@ci.example/job".to_owned(),
+            observed_actions_run(77, "completed", Some("success")),
+        );
+    }
+
+    queue_pr(&h, 970).await;
+    let res = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(res.land_merged, 0);
+
+    let entry = land_entry(&h, 970).await;
+    assert_eq!(entry.state, LandQueueState::Dequeued, "{entry:?}");
+    assert!(
+        entry.failing_checks.iter().any(|c| c == "ci-gate")
+            && entry.failing_checks.iter().any(|c| c.contains("deploy")),
+        "expected failing_checks to preserve sanitized check labels, got: {:?}",
+        entry.failing_checks
+    );
+    for chk in &entry.failing_checks {
+        assert!(
+            !chk.contains("named_gate_secret") && !chk.contains("alice:"),
+            "persisted failing_checks must sanitize URL credentials: {chk}"
+        );
+    }
+
+    let card = entry.failure_card.expect("FailureCard persisted");
+    let notes = card.notes.as_deref().unwrap_or_default();
+    assert!(
+        notes.contains("ci-gate")
+            && notes.contains("deploy")
+            && !notes.contains("named_gate_secret")
+            && !notes.contains("alice:"),
+        "failure_card.notes must sanitize URL credentials: {notes}"
+    );
+
+    let comments = h.github.comments.lock().unwrap().clone();
+    let dequeue_comment = comments
+        .iter()
+        .find(|(pr, body)| *pr == 970 && body.contains("Failing checks:"))
+        .map(|(_, body)| body.as_str())
+        .expect("dequeue PR comment posted");
+    assert!(
+        dequeue_comment.contains("ci-gate")
+            && dequeue_comment.contains("deploy")
+            && !dequeue_comment.contains("named_gate_secret")
+            && !dequeue_comment.contains("alice:"),
+        "PR comment must sanitize URL credentials: {dequeue_comment}"
+    );
+
+    // Durable `observed_ci` controller_events / intervals recorded from exact-head Actions jobs
+    // MUST also strip protocol-relative URL userinfo (`//alice:proto_rel_secret@...`) from `gate`
+    // and `stage` fields.
+    let intervals = observed_intervals(&h).await;
+    assert!(
+        !intervals.is_empty(),
+        "expected observed_ci intervals to be persisted"
+    );
+    let mut saw_deploy_event = false;
+    for row in &intervals {
+        let rendered = format!("{row:?}");
+        assert!(
+            !rendered.contains("proto_rel_secret") && !rendered.contains("alice:"),
+            "persisted observed_ci interval must sanitize protocol-relative userinfo: {rendered}"
+        );
+        if row
+            .stage
+            .as_deref()
+            .is_some_and(|s| s.contains("deploy") && s.contains("ci.example/job"))
+        {
+            saw_deploy_event = true;
+        }
+    }
+    assert!(
+        saw_deploy_event,
+        "expected sanitized deploy interval in persisted observed_ci events: {intervals:?}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_ci_revise_requires_verified_owner_feedback_and_revalidates_observations_atomically(
+) {
+    use order_up_core::expediter::{
+        ci_check_identity, ExpediterActionOutcome, ExpediterConfig, ExpediterMode, ExpediterState,
+        WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                pr_ci_grace_secs: 300,
+                paseo_thread_enabled: false,
+                ..ExpediterConfig::default()
+            });
+            let path = cfg.projects_file.as_ref().unwrap();
+            let mut text = std::fs::read_to_string(path).unwrap();
+            text.push_str("\n[targets.demo.pr_advance]\nauto_revise_on_owner_changes = true\n");
+            std::fs::write(path, text).unwrap();
+        },
+    )
+    .await;
+
+    let registry = h.controller.config().load_registry();
+    let profile = registry.targets.get("demo").unwrap().clone();
+    let profile_hash = profile.digest();
+    let owner = h.controller.config().owner.clone();
+    let now = OffsetDateTime::from_unix_timestamp(1_765_500_000).unwrap();
+    let old_ci_unix = now.unix_timestamp() - 900;
+    let old_ci_ts = order_up_core::format_utc_seconds(
+        OffsetDateTime::from_unix_timestamp(old_ci_unix).unwrap(),
+    );
+    let check_name = "cargo test";
+    let check_hash = ci_check_identity(check_name);
+
+    // Part 1: Active CI revision with missing OR wrong-owner `pr_owner_feedback` MUST defer
+    // without enqueueing any child `pr-revise` run.
+    let head_missing = "1".repeat(40);
+    let url_missing = "https://github.com/example/demo/pull/971";
+    let head_wrong_owner = "2".repeat(40);
+    let url_wrong_owner = "https://github.com/example/demo/pull/972";
+    for (run_id, issue_id, ident, branch, head, url, pr_num) in [
+        (
+            "act-ci-no-owner-fb",
+            9971,
+            "ACT-NO-FB",
+            "order-up/act-ci-no-fb",
+            &head_missing,
+            url_missing,
+            971u64,
+        ),
+        (
+            "act-ci-wrong-owner-fb",
+            9972,
+            "ACT-WRONG-OWNER",
+            "order-up/act-ci-wrong-owner",
+            &head_wrong_owner,
+            url_wrong_owner,
+            972u64,
+        ),
+    ] {
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(run_id.to_owned()),
+                issue_id,
+                identifier: ident.to_owned(),
+                title: "CI fail without verified owner feedback".to_owned(),
+                instructions: String::new(),
+                fingerprint: format!("fp-{run_id}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: String::new(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run_id.to_owned(),
+            head: Some(head.clone()),
+            published_head: Some(head.clone()),
+            published_branch: Some(branch.to_owned()),
+            pr_url: Some(url.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+            run_id: run_id.to_owned(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: url.to_owned(),
+            observed: old_ci_ts.clone(),
+            checks_json: json!({
+                "500": {
+                    "name": check_name,
+                    "name_hash": check_hash,
+                    "completed": old_ci_ts,
+                    "active_failure": true
+                }
+            })
+            .to_string(),
+        })
+        .await
+        .unwrap();
+        register_open_pr(&h.github, pr_num, branch, head);
+        h.github.required_ci_by_pr.lock().unwrap().insert(
+            (pr_num, head.clone()),
+            order_up_adapters::github::RequiredCiReport {
+                single_job_failures: vec![order_up_adapters::github::CheckRunSummary {
+                    database_id: 500,
+                    name: check_name.to_owned(),
+                    status: "COMPLETED".to_owned(),
+                    conclusion: Some("FAILURE".to_owned()),
+                    completed_at: Some(old_ci_ts.clone()),
+                    details_url: String::new(),
+                    workflow_run_id: None,
+                    run_attempt: None,
+                }],
+                groups: BTreeMap::new(),
+            },
+        );
+    }
+    // Seed a different owner for `act-ci-wrong-owner-fb` only.
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-wrong-owner-fb".to_owned(),
+        attempt: 1,
+        head: head_wrong_owner.clone(),
+        pr_url: url_wrong_owner.to_owned(),
+        owner: "some-previous-owner".to_owned(),
+        observed: old_ci_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    let sweep = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(sweep.actions_executed, 0);
+    assert!(sweep.actions_deferred >= 2);
+    let raw_state =
+        h.db.read_handle()
+            .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let exp_state = ExpediterState::try_parse_str(Some(&raw_state), None).unwrap();
+    for rid in ["act-ci-no-owner-fb", "act-ci-wrong-owner-fb"] {
+        let act = exp_state
+            .recent_actions
+            .iter()
+            .find(|a| a.run_id == rid)
+            .expect("expected deferred action record");
+        assert_eq!(act.outcome, ExpediterActionOutcome::Deferred, "{act:?}");
+    }
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // Part 2: Atomic `admit_auto_revise_run` with `expediter_ci_guard: Some(...)` MUST reject:
+    // (a) concurrent `CHANGES_REQUESTED` review persisted in `pr_owner_feedback`, and
+    // (b) concurrent CI recovery (`active_failure: false`) persisted in `pr_ci_observations`,
+    // without mutating the ledger or inserting a child run; then succeed once both observations
+    // match.
+    let make_ci_admit_req = |batch_key: &str, fp: &str| {
+        let spec = json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 971,
+                "pr_url": url_missing,
+                "head_branch": "order-up/act-ci-no-fb",
+                "queued_head": head_missing,
+                "auto_revise_batch_key": batch_key,
+            }
+        })
+        .to_string();
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: -97101,
+                identifier: "ACT-NO-FB".to_owned(),
+                title: "CI revise atomic guard".to_owned(),
+                instructions: "Fix failing CI.".to_owned(),
+                fingerprint: fp.to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(spec),
+                feedback_parent: Some("act-ci-no-owner-fb".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: "act-ci-no-owner-fb".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 971,
+            normalized_pr_url: url_missing.to_owned(),
+            head_branch: "order-up/act-ci-no-fb".to_owned(),
+            tracked_head: head_missing.clone(),
+            batch_key: batch_key.to_owned(),
+            review_count: 0,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: now.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner.clone(),
+                expected_failed_identities: vec![check_hash.clone()],
+                ci_grace_secs: 300,
+                now_nanos: None,
+            }),
+        })
+        .unwrap()
+    };
+
+    // (a) Concurrent owner `CHANGES_REQUESTED` -> ParentStale, zero queued runs / ledger writes.
+    // Note: `upsert_pr_owner_feedback` and `upsert_pr_ci_observation` enforce monotonic
+    // `excluded.observed > existing.observed`, so advance `observed` on each refresh.
+    let obs_ts_a = order_up_core::format_utc_seconds(
+        OffsetDateTime::from_unix_timestamp(old_ci_unix + 60).unwrap(),
+    );
+    let obs_ts_b = order_up_core::format_utc_seconds(
+        OffsetDateTime::from_unix_timestamp(old_ci_unix + 120).unwrap(),
+    );
+    let obs_ts_c = order_up_core::format_utc_seconds(
+        OffsetDateTime::from_unix_timestamp(old_ci_unix + 180).unwrap(),
+    );
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-no-owner-fb".to_owned(),
+        attempt: 1,
+        head: head_missing.clone(),
+        pr_url: url_missing.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_a.clone(),
+        reviews_json: json!([{ "id": 888, "state": "CHANGES_REQUESTED" }]).to_string(),
+    })
+    .await
+    .unwrap();
+    let cr_res =
+        h.db.admit_auto_revise_run(make_ci_admit_req("batch-ci-cr", "fp-ci-cr"))
+            .await
+            .unwrap();
+    assert!(matches!(
+        cr_res,
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // (b) Clean owner feedback + recovered CI (`active_failure: false`) -> ParentStale!
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-no-owner-fb".to_owned(),
+        attempt: 1,
+        head: head_missing.clone(),
+        pr_url: url_missing.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_b.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-no-owner-fb".to_owned(),
+        attempt: 1,
+        head: head_missing.clone(),
+        pr_url: url_missing.to_owned(),
+        observed: obs_ts_b.clone(),
+        checks_json: json!({
+            "500": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": old_ci_ts,
+                "active_failure": false
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let recovered_res =
+        h.db.admit_auto_revise_run(make_ci_admit_req("batch-ci-rec", "fp-ci-rec"))
+            .await
+            .unwrap();
+    assert!(matches!(
+        recovered_res,
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // (c) Restore exact matching grace-elapsed CI failure -> Queued cleanly!
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-no-owner-fb".to_owned(),
+        attempt: 1,
+        head: head_missing.clone(),
+        pr_url: url_missing.to_owned(),
+        observed: obs_ts_c,
+        checks_json: json!({
+            "500": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let ok_res =
+        h.db.admit_auto_revise_run(make_ci_admit_req("batch-ci-ok", "fp-ci-ok"))
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            ok_res,
+            order_up_db::AutoReviseAdmitOutcome::Queued(ref q) if q.newly_inserted
+        ),
+        "expected Queued with clean matching observations, got: {ok_res:?}"
+    );
+    assert_eq!(h.db.runs_in_stages(&["queued"]).await.unwrap().len(), 1);
+    // Finding 3: CI admission audit event must report failing required check(s),
+    // never owner review(s), and `try_new` must reject non-zero `review_count`
+    // alongside `expediter_ci_guard`.
+    let parent_after_ci =
+        h.db.read_handle()
+            .run_by_id("act-ci-no-owner-fb")
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        parent_after_ci
+            .summary
+            .contains("Auto-queued CI revision run")
+            && parent_after_ci
+                .summary
+                .contains("1 failing required check(s)")
+            && !parent_after_ci.summary.contains("owner review(s)"),
+        "expected CI trigger audit event without owner-review wording, got: {}",
+        parent_after_ci.summary
+    );
+    assert!(
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: -9719,
+                identifier: "ACT-CI-NOFB".to_owned(),
+                title: "Invalid review_count on CI revise".to_owned(),
+                instructions: "Fix failing CI.".to_owned(),
+                fingerprint: "fp-ci-bad-rc".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(
+                    json!({
+                        "inputs": {
+                            "kind": order_up_core::lessons::PR_REVISE_TASK,
+                            "pr_number": 971,
+                            "pr_url": url_missing,
+                            "head_branch": "order-up/act-ci-no-fb",
+                            "queued_head": head_missing,
+                            "auto_revise_batch_key": "batch-ci-bad-rc",
+                        }
+                    })
+                    .to_string(),
+                ),
+                feedback_parent: Some("act-ci-no-owner-fb".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: "act-ci-no-owner-fb".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 971,
+            normalized_pr_url: url_missing.to_owned(),
+            head_branch: "order-up/act-ci-no-fb".to_owned(),
+            tracked_head: head_missing.clone(),
+            batch_key: "batch-ci-bad-rc".to_owned(),
+            review_count: 1,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: now.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner.clone(),
+                expected_failed_identities: vec![check_hash.clone()],
+                ci_grace_secs: 300,
+                now_nanos: None,
+            }),
+        })
+        .is_err(),
+        "Expediter CI auto-revise request must reject non-zero review_count"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_auto_land_honors_prior_land_queue_exclusion_and_human_merge_routed_marker(
+) {
+    use order_up_core::expediter::{
+        ExpediterActionOutcome, ExpediterConfig, ExpediterMode, ExpediterState,
+        WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+    use order_up_core::git_queue::VerificationIdentity;
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_pr_at = now - time::Duration::hours(6);
+    let obs_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(20));
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let owner = h.controller.config().owner.clone();
+    let base_sha = "1".repeat(40);
+    let tree_sha = "2".repeat(40);
+
+    let seed_eligible_pr_run =
+        |run_id: &str, issue_id: i64, ident: &str, pr_num: u64, branch: &str, head: &str| {
+            let db = h.db.clone();
+            let github = h.github.clone();
+            let profile = profile.clone();
+            let profile_hash = profile_hash.clone();
+            let owner = owner.clone();
+            let base_sha = base_sha.clone();
+            let tree_sha = tree_sha.clone();
+            let obs_ts = obs_ts.clone();
+            let run_id = run_id.to_owned();
+            let ident = ident.to_owned();
+            let branch = branch.to_owned();
+            let head = head.to_owned();
+            let pr_url = format!("https://github.com/example/demo/pull/{pr_num}");
+            async move {
+                db.mutations().clock().pin(Some(stale_pr_at));
+                db.insert_run_with_repository(
+                    order_up_db::InsertRunRequest {
+                        run_id: Some(run_id.clone()),
+                        issue_id,
+                        identifier: ident.clone(),
+                        title: format!("Title {ident}"),
+                        instructions: String::new(),
+                        fingerprint: format!("fp-{run_id}"),
+                        target_id: "demo".to_owned(),
+                        profile_hash: profile_hash.clone(),
+                        stage_id: String::new(),
+                        stage_hash: None,
+                        stage_spec: None,
+                        task_spec: None,
+                        feedback_parent: None,
+                        attach_kind: None,
+                        initial_stage: "pr_open".to_owned(),
+                        initial_summary: String::new(),
+                    },
+                    profile.repository.clone(),
+                    profile.trusted_forge_authority(),
+                )
+                .await
+                .unwrap();
+                db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                    run_id: run_id.clone(),
+                    head: Some(head.clone()),
+                    base: Some(base_sha.clone()),
+                    tree: Some(tree_sha.clone()),
+                    pr_url: Some(pr_url.clone()),
+                    published_head: Some(head.clone()),
+                    published_branch: Some(branch.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                db.mutations().clock().pin(None);
+
+                let coder_sess = Uuid::new_v4().to_string();
+                let review_sess = Uuid::new_v4().to_string();
+                db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+                    run_id: run_id.clone(),
+                    attempt: 1,
+                    session: coder_sess.clone(),
+                    base: base_sha.clone(),
+                    bundle: String::new(),
+                    provider: "codex".to_owned(),
+                    model: "gpt-test".to_owned(),
+                    preferences_json: "{}".to_owned(),
+                    deadline_unix: 2_000_000_000.0,
+                    agent_id: None,
+                    coder_family: Some("codex".to_owned()),
+                })
+                .await
+                .unwrap();
+                let ver_identity = VerificationIdentity {
+                    base: Some(base_sha),
+                    fingerprint: format!("fp-{run_id}"),
+                    profile_hash,
+                    stage_hash: None,
+                    target_id: "demo".to_owned(),
+                    tree: Some(tree_sha),
+                };
+                db.record_round(order_up_db::RecordRoundRequest {
+                    run_id: run_id.clone(),
+                    attempt: 1,
+                    round: 1,
+                    kind: "full".to_owned(),
+                    head: Some(head.clone()),
+                    started: "2026-01-01T00:00:00Z".to_owned(),
+                    finished: Some("2026-01-01T00:01:00Z".to_owned()),
+                    outcome: Some("pass".to_owned()),
+                    detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+                    reviewer_provider: None,
+                })
+                .await
+                .unwrap();
+                let rev_detail = json!({
+                    "role": "review",
+                    "coder_session": coder_sess,
+                    "review_session": review_sess,
+                    "verdict": {
+                        "verdict": "pass",
+                        "findings": [],
+                        "within_task_scope": true,
+                        "test_integrity": {
+                            "weakened": false,
+                            "hardcoded_or_special_cased": false,
+                            "notes": ""
+                        }
+                    }
+                });
+                db.record_round(order_up_db::RecordRoundRequest {
+                    run_id: run_id.clone(),
+                    attempt: 1,
+                    round: 2,
+                    kind: "review".to_owned(),
+                    head: Some(head.clone()),
+                    started: "2026-01-01T00:01:00Z".to_owned(),
+                    finished: Some("2026-01-01T00:02:00Z".to_owned()),
+                    outcome: Some("pass".to_owned()),
+                    detail: Some(rev_detail.to_string()),
+                    reviewer_provider: Some("claude".to_owned()),
+                })
+                .await
+                .unwrap();
+                db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+                    run_id: run_id.clone(),
+                    attempt: 1,
+                    head: head.clone(),
+                    pr_url: pr_url.clone(),
+                    observed: obs_ts.clone(),
+                    checks_json: "{}".to_owned(),
+                })
+                .await
+                .unwrap();
+                db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+                    run_id: run_id.clone(),
+                    attempt: 1,
+                    head: head.clone(),
+                    pr_url: pr_url.clone(),
+                    owner,
+                    observed: obs_ts,
+                    reviews_json: "[]".to_owned(),
+                })
+                .await
+                .unwrap();
+                github.landing_prs.lock().unwrap().insert(
+                    pr_num,
+                    order_up_adapters::github::LandingPrInfo {
+                        url: pr_url,
+                        number: pr_num,
+                        state: order_up_adapters::github::PullRequestState::Open,
+                        is_draft: false,
+                        is_cross_repository: Some(false),
+                        head_ref_name: branch,
+                        base_ref_name: "main".to_owned(),
+                        head_ref_oid: head,
+                        mergeable: "MERGEABLE".to_owned(),
+                        merge_state_status: "CLEAN".to_owned(),
+                        review_decision: None,
+                        review_decision_invalid: false,
+                        checks: order_up_adapters::github::LandingChecksSummary {
+                            passed: 2,
+                            pending: 0,
+                            failed: Vec::new(),
+                            incomplete: false,
+                            rollup_absent: false,
+                        },
+                        changed_files: Some(1),
+                        additions: Some(5),
+                        deletions: Some(1),
+                        files: vec!["src/lib.rs".to_owned()],
+                        files_truncated: false,
+                        all_commits_signed: Some(true),
+                        unresolved_review_threads: Some(0),
+                        squash_commit_body: None,
+                    },
+                );
+            }
+        };
+
+    let head_cancel = "a1".repeat(20);
+    let head_deq = "b2".repeat(20);
+    let head_routed = "c3".repeat(20);
+    let head_fresh = "d4".repeat(20);
+
+    seed_eligible_pr_run(
+        "act-land-cancelled",
+        9801,
+        "ACT-LAND-CANCEL",
+        980,
+        "order-up/act-land-cancel",
+        &head_cancel,
+    )
+    .await;
+    seed_eligible_pr_run(
+        "act-land-dequeued",
+        9802,
+        "ACT-LAND-DEQ",
+        981,
+        "order-up/act-land-deq",
+        &head_deq,
+    )
+    .await;
+    seed_eligible_pr_run(
+        "act-land-routed",
+        9803,
+        "ACT-LAND-ROUTED",
+        982,
+        "order-up/act-land-routed",
+        &head_routed,
+    )
+    .await;
+    seed_eligible_pr_run(
+        "act-land-fresh",
+        9804,
+        "ACT-LAND-FRESH",
+        983,
+        "order-up/act-land-fresh",
+        &head_fresh,
+    )
+    .await;
+
+    // 1. Owner cancels PR #980 landing while run stays `pr_open`, AND a later
+    // unrelated terminal row (different head, `run_id: None`) is appended afterward
+    // so a `LIMIT 1` latest-row query would miss the earlier same-run/same-head
+    // cancellation! Both the sweep and atomic tx MUST still refuse re-enrollment.
+    let _ =
+        h.db.enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "example/demo".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_number: 980,
+            pr_url: "https://github.com/example/demo/pull/980".to_owned(),
+            branch: "order-up/act-land-cancel".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: head_cancel.clone(),
+            patch_id: None,
+            run_id: Some("act-land-cancelled".to_owned()),
+            queued_by: "controller".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap();
+    let cancelled =
+        h.db.cancel_land_pr(
+            "example/demo".to_owned(),
+            980,
+            "owner cancelled landing".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert!(cancelled.is_some());
+    let _ =
+        h.db.enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "example/demo".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_number: 980,
+            pr_url: "https://github.com/example/demo/pull/980".to_owned(),
+            branch: "order-up/act-land-cancel".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: "99".repeat(20),
+            patch_id: None,
+            run_id: None,
+            queued_by: "manual".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap();
+    let later_cancelled =
+        h.db.cancel_land_pr(
+            "example/demo".to_owned(),
+            980,
+            "later unrelated manual entry cancelled".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert!(later_cancelled.is_some());
+
+    // 2. PR #981 was previously dequeued (eligible only for guarded recovery, never re-enrollment).
+    let deq_entry = match h
+        .db
+        .enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "example/demo".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_number: 981,
+            pr_url: "https://github.com/example/demo/pull/981".to_owned(),
+            branch: "order-up/act-land-deq".to_owned(),
+            base_branch: "main".to_owned(),
+            queued_head: head_deq.clone(),
+            patch_id: None,
+            run_id: Some("act-land-dequeued".to_owned()),
+            queued_by: "controller".to_owned(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap()
+    {
+        order_up_db::EnqueueLandOutcome::Queued(e) => e,
+        other => panic!("expected Queued for PR #981, got: {other:?}"),
+    };
+    assert!(h
+        .db
+        .update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+            id: deq_entry.id,
+            state: order_up_core::land_queue::LandQueueState::Dequeued,
+            rebased_head: Some("e5".repeat(20)),
+            patch_id: None,
+            reason: Some("merge refused".to_owned()),
+            failing_checks: None,
+            batch_id: None,
+            failure_card: None,
+        })
+        .await
+        .unwrap());
+
+    // 3. PR #982 was previously routed to human merge (e.g. transient red main CI or hourly cap).
+    let routed_key =
+        order_up_core::expediter::auto_merge_routed_setting_key("act-land-routed", &head_routed);
+    h.db.set_setting(
+        routed_key,
+        json!({
+            "run_id": "act-land-routed",
+            "head": head_routed,
+            "pr_url": "https://github.com/example/demo/pull/982",
+            "bound": "pause_on_main_red",
+            "reason": "main branch was red",
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Run Active Expediter sweep.
+    let _sweep = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    let raw_state =
+        h.db.read_handle()
+            .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let state = ExpediterState::try_parse_str(Some(&raw_state), None).unwrap();
+    let action_for = |rid: &str| {
+        state
+            .recent_actions
+            .iter()
+            .find(|a| a.run_id == rid)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing expediter action for {rid}: {:?}",
+                    state.recent_actions
+                )
+            })
+    };
+
+    let cancel_action = action_for("act-land-cancelled");
+    assert_eq!(cancel_action.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        cancel_action.detail.contains("already queued or settled"),
+        "cancelled landing must defer, got: {}",
+        cancel_action.detail
+    );
+    let deq_action = action_for("act-land-dequeued");
+    assert_eq!(deq_action.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        deq_action.detail.contains("already queued or settled"),
+        "dequeued landing must defer, got: {}",
+        deq_action.detail
+    );
+    let routed_action = action_for("act-land-routed");
+    assert_eq!(routed_action.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        routed_action
+            .detail
+            .contains("already routed to human merge"),
+        "human-merge-routed PR must defer, got: {}",
+        routed_action.detail
+    );
+    let fresh_action = action_for("act-land-fresh");
+    assert_eq!(
+        fresh_action.outcome,
+        ExpediterActionOutcome::Executed,
+        "positive control PR #983 must auto-enroll, got: {}",
+        fresh_action.detail
+    );
+
+    // Verify Land Queue rows: #980 stays 2 cancelled rows (original + later unrelated
+    // terminal row), #981 stays 1 dequeued row, #982 has 0 rows, and #983 has 1 active
+    // queued row.
+    let q980 =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(980), None, false, 10)
+            .await
+            .unwrap();
+    assert_eq!(q980.len(), 2);
+    assert!(q980
+        .iter()
+        .all(|e| e.state == order_up_core::land_queue::LandQueueState::Cancelled));
+    let q981 =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(981), None, false, 10)
+            .await
+            .unwrap();
+    assert_eq!(q981.len(), 1);
+    assert_eq!(
+        q981[0].state,
+        order_up_core::land_queue::LandQueueState::Dequeued
+    );
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(982), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let q983 =
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(983), None, true, 10)
+            .await
+            .unwrap();
+    assert_eq!(q983.len(), 1);
+
+    // 4. Atomic write-transaction checks (concurrent cancel/dequeue/routing during live inspection):
+    let cancel_updated =
+        h.db.read_handle()
+            .run_by_id("act-land-cancelled")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_cancel =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:tx-cancel-requeue".to_owned(),
+            json!({ "ok": true }),
+            1,
+            cancel_updated,
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 980,
+                pr_url: "https://github.com/example/demo/pull/980".to_owned(),
+                branch: "order-up/act-land-cancel".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head_cancel.clone(),
+                patch_id: None,
+                run_id: Some("act-land-cancelled".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_cancel,
+            order_up_db::ExpediterLandAdmitOutcome::HeadPreviouslyQueued
+        ),
+        "atomic tx must reject re-enqueueing an owner-cancelled head, got: {tx_cancel:?}"
+    );
+    assert!(h
+        .db
+        .setting_value("land-authorization:tx-cancel-requeue")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(980), None, false, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let deq_updated =
+        h.db.read_handle()
+            .run_by_id("act-land-dequeued")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_deq =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:tx-deq-requeue".to_owned(),
+            json!({ "ok": true }),
+            1,
+            deq_updated,
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 981,
+                pr_url: "https://github.com/example/demo/pull/981".to_owned(),
+                branch: "order-up/act-land-deq".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head_deq.clone(),
+                patch_id: None,
+                run_id: Some("act-land-dequeued".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_deq,
+            order_up_db::ExpediterLandAdmitOutcome::HeadPreviouslyQueued
+        ),
+        "atomic tx must reject re-enqueueing a dequeued head, got: {tx_deq:?}"
+    );
+    assert!(h
+        .db
+        .setting_value("land-authorization:tx-deq-requeue")
+        .await
+        .unwrap()
+        .is_none());
+
+    let routed_updated =
+        h.db.read_handle()
+            .run_by_id("act-land-routed")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_routed =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:tx-routed-requeue".to_owned(),
+            json!({ "ok": true }),
+            1,
+            routed_updated,
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 982,
+                pr_url: "https://github.com/example/demo/pull/982".to_owned(),
+                branch: "order-up/act-land-routed".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head_routed.clone(),
+                patch_id: None,
+                run_id: Some("act-land-routed".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_routed,
+            order_up_db::ExpediterLandAdmitOutcome::AlreadyRoutedToHumanMerge
+        ),
+        "atomic tx must reject enqueueing a human-merge-routed head, got: {tx_routed:?}"
+    );
+    assert!(h
+        .db
+        .setting_value("land-authorization:tx-routed-requeue")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(982), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 5. Positive control: advancing the cancelled run to a brand-new reviewed head
+    // (different from `head_cancel`) MUST still be allowed to enroll cleanly.
+    let head_cancel_new = "f6".repeat(20);
+    let obs_ts_new = order_up_core::format_utc_seconds(now - time::Duration::minutes(5));
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-land-cancelled".to_owned(),
+        head: Some(head_cancel_new.clone()),
+        published_head: Some(head_cancel_new.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-land-cancelled".to_owned(),
+        attempt: 1,
+        head: head_cancel_new.clone(),
+        pr_url: "https://github.com/example/demo/pull/980".to_owned(),
+        observed: obs_ts_new.clone(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-land-cancelled".to_owned(),
+        attempt: 1,
+        head: head_cancel_new.clone(),
+        pr_url: "https://github.com/example/demo/pull/980".to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_new,
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let new_updated =
+        h.db.read_handle()
+            .run_by_id("act-land-cancelled")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_new_head =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:tx-cancel-new-head".to_owned(),
+            json!({ "ok": true }),
+            1,
+            new_updated,
+            owner,
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 980,
+                pr_url: "https://github.com/example/demo/pull/980".to_owned(),
+                branch: "order-up/act-land-cancel".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head_cancel_new,
+                patch_id: None,
+                run_id: Some("act-land-cancelled".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_new_head,
+            order_up_db::ExpediterLandAdmitOutcome::Enqueued(ref out)
+                if matches!(out.as_ref(), order_up_db::EnqueueLandOutcome::Queued(_))
+        ),
+        "new reviewed head on previously cancelled run must enroll cleanly, got: {tx_new_head:?}"
+    );
+    assert!(h
+        .db
+        .setting_value("land-authorization:tx-cancel-new-head")
+        .await
+        .unwrap()
+        .is_some());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_land_queue_handles_null_status_check_rollup_by_policy_and_defers_active_auto_land(
+) {
+    use order_up_core::expediter::{
+        ExpediterActionOutcome, ExpediterConfig, ExpediterMode, ExpediterState,
+        WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+    use order_up_core::git_queue::VerificationIdentity;
+    use order_up_core::land_queue::LandQueueState;
+
+    // Part 1: Shared Land Queue with Expediter disabled and NO `required_actions_checks`
+    // configured (a repository with no CI checks configured):
+    // - Explicit `"statusCheckRollup": null` (matching commit OID) merges cleanly on tick 1.
+    // - Omitted `statusCheckRollup` key still fails closed as `IncompleteChecks`.
+    {
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            1,
+            0,
+            0,
+            |cfg| {
+                cfg.expediter = None;
+            },
+        )
+        .await;
+        h.tracker.issues.lock().unwrap().clear();
+
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let head_null = push_file_commit(
+            &h.bare_repo,
+            "feat/no-ci-null-rollup",
+            Some(&base),
+            "no_ci.txt",
+            "hello\n",
+            "no ci null rollup",
+        );
+        let pr_985 = order_up_adapters::github::parse_landing_pr_graphql(
+            &json!({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "url": "https://github.com/example/demo/pull/985",
+                            "number": 985,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRefName": "feat/no-ci-null-rollup",
+                            "baseRefName": "main",
+                            "headRefOid": head_null,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "reviewThreads": { "totalCount": 0, "nodes": [] },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": head_null,
+                                        "statusCheckRollup": null
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            }),
+            985,
+        )
+        .unwrap();
+        assert!(!pr_985.checks.incomplete);
+        assert!(pr_985.checks.rollup_absent);
+        h.github.landing_prs.lock().unwrap().insert(985, pr_985);
+        queue_pr(&h, 985).await;
+
+        let res = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(res.land_merged, 1);
+        let e985 = land_entry(&h, 985).await;
+        assert_eq!(
+            e985.state,
+            LandQueueState::Merged,
+            "no-CI repo with explicit null statusCheckRollup must merge cleanly, got: {e985:?}"
+        );
+
+        let base2 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let head_omitted = push_file_commit(
+            &h.bare_repo,
+            "feat/omitted-rollup",
+            Some(&base2),
+            "omitted.txt",
+            "hello\n",
+            "omitted rollup",
+        );
+        let pr_986 = order_up_adapters::github::parse_landing_pr_graphql(
+            &json!({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "url": "https://github.com/example/demo/pull/986",
+                            "number": 986,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRefName": "feat/omitted-rollup",
+                            "baseRefName": "main",
+                            "headRefOid": head_omitted,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "reviewThreads": { "totalCount": 0, "nodes": [] },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": head_omitted
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            }),
+            986,
+        )
+        .unwrap();
+        assert!(pr_986.checks.incomplete);
+        assert!(!pr_986.checks.rollup_absent);
+        h.github.landing_prs.lock().unwrap().insert(986, pr_986);
+        queue_pr(&h, 986).await;
+
+        let res2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(res2.land_merged, 0);
+        let e986 = land_entry(&h, 986).await;
+        assert_eq!(e986.state, LandQueueState::WaitingChecks, "{e986:?}");
+        assert!(
+            e986.reason
+                .contains("Incomplete GitHub check status evidence"),
+            "omitted statusCheckRollup must fail closed as incomplete, got: {}",
+            e986.reason
+        );
+
+        // Partial GraphQL `errors` array alongside `data` + matching OID + `statusCheckRollup: null`
+        // MUST fail closed as `IncompleteChecks` even on a no-CI manual target (never mistaken for
+        // a clean repo with no checks configured).
+        let base3 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let head_partial_err = push_file_commit(
+            &h.bare_repo,
+            "feat/partial-err-null-rollup",
+            Some(&base3),
+            "partial_err.txt",
+            "hello\n",
+            "partial err null rollup",
+        );
+        let pr_989 = order_up_adapters::github::parse_landing_pr_graphql(
+            &json!({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "url": "https://github.com/example/demo/pull/989",
+                            "number": 989,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRefName": "feat/partial-err-null-rollup",
+                            "baseRefName": "main",
+                            "headRefOid": head_partial_err,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "reviewThreads": { "totalCount": 0, "nodes": [] },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": head_partial_err,
+                                        "statusCheckRollup": null
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                },
+                "errors": [{
+                    "message": "transient rollup field error",
+                    "path": ["repository", "pullRequest", "commits", "nodes", 0, "commit", "statusCheckRollup"]
+                }]
+            }),
+            989,
+        )
+        .unwrap();
+        assert!(pr_989.checks.incomplete);
+        assert!(!pr_989.checks.rollup_absent);
+        h.github.landing_prs.lock().unwrap().insert(989, pr_989);
+        // Cancel #986 first so #989 is at head of queue.
+        let _ =
+            h.db.cancel_land_pr("example/demo".to_owned(), 986, "advance to #989".to_owned())
+                .await
+                .unwrap();
+        queue_pr(&h, 989).await;
+
+        let res3 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(res3.land_merged, 0);
+        let e989 = land_entry(&h, 989).await;
+        assert_eq!(e989.state, LandQueueState::WaitingChecks, "{e989:?}");
+        assert!(
+            e989.reason
+                .contains("Incomplete GitHub check status evidence"),
+            "partial GraphQL errors with null statusCheckRollup must fail closed as incomplete, got: {}",
+            e989.reason
+        );
+
+        close_writer(h.writer).await;
+    }
+
+    // Part 2: Shared Land Queue WITH `required_actions_checks` configured + explicit
+    // `"statusCheckRollup": null` MUST still treat absent rollup as incomplete (no merge).
+    {
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            1,
+            0,
+            0,
+            |cfg| {
+                cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                cfg.remote_verifier = order_up_controller::config::RemoteVerifier::ForgeCi;
+                let pf = cfg.projects_file.clone().unwrap();
+                let existing = std::fs::read_to_string(&pf).unwrap();
+                std::fs::write(
+                    &pf,
+                    format!(
+                        "{existing}\n[targets.demo.required_actions_checks]\nchecks = [\"cargo test\"]\n"
+                    ),
+                )
+                .unwrap();
+                cfg.expediter = None;
+            },
+        )
+        .await;
+        h.tracker.issues.lock().unwrap().clear();
+
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let head_req = push_file_commit(
+            &h.bare_repo,
+            "feat/req-ci-null-rollup",
+            Some(&base),
+            "req_ci.txt",
+            "hello\n",
+            "req ci null rollup",
+        );
+        let pr_987 = order_up_adapters::github::parse_landing_pr_graphql(
+            &json!({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "url": "https://github.com/example/demo/pull/987",
+                            "number": 987,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRefName": "feat/req-ci-null-rollup",
+                            "baseRefName": "main",
+                            "headRefOid": head_req,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "reviewThreads": { "totalCount": 0, "nodes": [] },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": head_req,
+                                        "statusCheckRollup": null
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            }),
+            987,
+        )
+        .unwrap();
+        assert!(!pr_987.checks.incomplete);
+        assert!(pr_987.checks.rollup_absent);
+        h.github.landing_prs.lock().unwrap().insert(987, pr_987);
+        queue_pr(&h, 987).await;
+
+        let res = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(res.land_merged, 0);
+        let e987 = land_entry(&h, 987).await;
+        assert_eq!(e987.state, LandQueueState::WaitingChecks, "{e987:?}");
+        assert!(
+            e987.reason
+                .contains("Incomplete GitHub check status evidence"),
+            "required_actions_checks target with null rollup must stay fail-closed, got: {}",
+            e987.reason
+        );
+
+        close_writer(h.writer).await;
+    }
+
+    // Part 3: Autonomous Expediter Active auto-land MUST still defer fail-closed when
+    // `statusCheckRollup` is `null` (even when `required_actions_checks` is not set).
+    {
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            1,
+            0,
+            0,
+            |cfg| {
+                let pf = cfg.projects_file.clone().unwrap();
+                let existing = std::fs::read_to_string(&pf).unwrap();
+                std::fs::write(
+                    &pf,
+                    format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+                )
+                .unwrap();
+                cfg.expediter = Some(ExpediterConfig {
+                    mode: ExpediterMode::Active,
+                    paseo_thread_enabled: false,
+                    ..Default::default()
+                });
+            },
+        )
+        .await;
+        h.tracker.issues.lock().unwrap().clear();
+
+        let now = OffsetDateTime::now_utc();
+        let stale_at = now - time::Duration::hours(6);
+        let obs_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(20));
+        let profile = h.controller.config().load_registry().targets["demo"].clone();
+        let profile_hash = profile.digest();
+        let head = "e7".repeat(20);
+        let base_sha = "1".repeat(40);
+        let tree_sha = "2".repeat(40);
+        let pr_url = "https://github.com/example/demo/pull/988";
+
+        h.db.mutations().clock().pin(Some(stale_at));
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some("act-active-null-rollup".to_owned()),
+                issue_id: 9880,
+                identifier: "ACT-NULL-ROLLUP".to_owned(),
+                title: "Active null rollup".to_owned(),
+                instructions: String::new(),
+                fingerprint: "fp-act-active-null-rollup".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: String::new(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: "act-active-null-rollup".to_owned(),
+            head: Some(head.clone()),
+            base: Some(base_sha.clone()),
+            tree: Some(tree_sha.clone()),
+            pr_url: Some(pr_url.to_owned()),
+            published_head: Some(head.clone()),
+            published_branch: Some("order-up/act-null-rollup".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.db.mutations().clock().pin(None);
+
+        let coder_sess = Uuid::new_v4().to_string();
+        h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+            run_id: "act-active-null-rollup".to_owned(),
+            attempt: 1,
+            session: coder_sess.clone(),
+            base: base_sha.clone(),
+            bundle: String::new(),
+            provider: "codex".to_owned(),
+            model: "gpt-test".to_owned(),
+            preferences_json: "{}".to_owned(),
+            deadline_unix: 2_000_000_000.0,
+            agent_id: None,
+            coder_family: Some("codex".to_owned()),
+        })
+        .await
+        .unwrap();
+        let ver_identity = VerificationIdentity {
+            base: Some(base_sha),
+            fingerprint: "fp-act-active-null-rollup".to_owned(),
+            profile_hash,
+            stage_hash: None,
+            target_id: "demo".to_owned(),
+            tree: Some(tree_sha),
+        };
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: "act-active-null-rollup".to_owned(),
+            attempt: 1,
+            round: 1,
+            kind: "full".to_owned(),
+            head: Some(head.clone()),
+            started: "2026-01-01T00:00:00Z".to_owned(),
+            finished: Some("2026-01-01T00:01:00Z".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: "act-active-null-rollup".to_owned(),
+            attempt: 1,
+            round: 2,
+            kind: "review".to_owned(),
+            head: Some(head.clone()),
+            started: "2026-01-01T00:01:00Z".to_owned(),
+            finished: Some("2026-01-01T00:02:00Z".to_owned()),
+            outcome: Some("pass".to_owned()),
+            detail: Some(
+                json!({
+                    "role": "review",
+                    "coder_session": coder_sess,
+                    "review_session": Uuid::new_v4().to_string(),
+                    "verdict": {
+                        "verdict": "pass",
+                        "findings": [],
+                        "within_task_scope": true,
+                        "test_integrity": {
+                            "weakened": false,
+                            "hardcoded_or_special_cased": false,
+                            "notes": ""
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            reviewer_provider: Some("claude".to_owned()),
+        })
+        .await
+        .unwrap();
+        h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+            run_id: "act-active-null-rollup".to_owned(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: pr_url.to_owned(),
+            observed: obs_ts.clone(),
+            checks_json: "{}".to_owned(),
+        })
+        .await
+        .unwrap();
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: "act-active-null-rollup".to_owned(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: pr_url.to_owned(),
+            owner: h.controller.config().owner.clone(),
+            observed: obs_ts,
+            reviews_json: "[]".to_owned(),
+        })
+        .await
+        .unwrap();
+
+        let pr_988 = order_up_adapters::github::parse_landing_pr_graphql(
+            &json!({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "url": pr_url,
+                            "number": 988,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRefName": "order-up/act-null-rollup",
+                            "baseRefName": "main",
+                            "headRefOid": head,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "changedFiles": 1,
+                            "additions": 5,
+                            "deletions": 1,
+                            "files": { "nodes": [{ "path": "src/lib.rs" }], "pageInfo": { "hasNextPage": false } },
+                            "allCommits": { "totalCount": 1, "nodes": [{ "commit": { "signature": { "isValid": true } } }] },
+                            "reviewThreads": { "totalCount": 0, "nodes": [] },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": head,
+                                        "statusCheckRollup": null
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            }),
+            988,
+        )
+        .unwrap();
+        assert!(!pr_988.checks.incomplete);
+        assert!(pr_988.checks.rollup_absent);
+        h.github.landing_prs.lock().unwrap().insert(988, pr_988);
+
+        let sweep = h.controller.run_expediter_sweep_now(now).await.unwrap();
+        assert_eq!(sweep.actions_executed, 0);
+        let raw_state =
+            h.db.read_handle()
+                .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+                .await
+                .unwrap()
+                .unwrap();
+        let exp_state = ExpediterState::try_parse_str(Some(&raw_state), None).unwrap();
+        let act = exp_state
+            .recent_actions
+            .iter()
+            .find(|a| a.run_id == "act-active-null-rollup")
+            .expect("expected deferred action");
+        assert_eq!(act.outcome, ExpediterActionOutcome::Deferred);
+        assert!(
+            act.detail.contains("rollup_absent=true"),
+            "Active auto-land must still fail closed on null rollup, got: {}",
+            act.detail
+        );
+        assert!(h
+            .db
+            .read_handle()
+            .list_land_queue(Some("example/demo"), Some(988), None, false, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn expediter_rejects_unknown_owner_feedback_review_states_in_sweep_and_atomic_tx() {
+    use order_up_core::expediter::{
+        ExpediterActionOutcome, ExpediterConfig, ExpediterMode, ExpediterState,
+        WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+    use order_up_core::git_queue::VerificationIdentity;
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_at = now - time::Duration::hours(6);
+    let old_ci_ts = order_up_core::format_utc_seconds(now - time::Duration::minutes(30));
+    let obs_ts_1 = order_up_core::format_utc_seconds(now - time::Duration::minutes(20));
+    let obs_ts_2 = order_up_core::format_utc_seconds(now - time::Duration::minutes(10));
+    let obs_ts_3 = order_up_core::format_utc_seconds(now - time::Duration::minutes(5));
+    let profile = h.controller.config().load_registry().targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let owner = h.controller.config().owner.clone();
+    let base_sha = "1".repeat(40);
+    let tree_sha = "2".repeat(40);
+
+    let head_ci = "aa".repeat(20);
+    let url_ci = "https://github.com/example/demo/pull/990";
+    let head_land = "bb".repeat(20);
+    let url_land = "https://github.com/example/demo/pull/991";
+    let check_name = "cargo test";
+    let check_hash = order_up_core::expediter::ci_check_identity(check_name);
+
+    for (rid, issue_id, ident, branch, head, url) in [
+        (
+            "act-unk-state-ci",
+            9901,
+            "ACT-UNK-CI",
+            "order-up/act-unk-ci",
+            &head_ci,
+            url_ci,
+        ),
+        (
+            "act-unk-state-land",
+            9902,
+            "ACT-UNK-LAND",
+            "order-up/act-unk-land",
+            &head_land,
+            url_land,
+        ),
+    ] {
+        h.db.mutations().clock().pin(Some(stale_at));
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(rid.to_owned()),
+                issue_id,
+                identifier: ident.to_owned(),
+                title: format!("Title {ident}"),
+                instructions: String::new(),
+                fingerprint: format!("fp-{rid}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: String::new(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: rid.to_owned(),
+            head: Some(head.clone()),
+            base: Some(base_sha.clone()),
+            tree: Some(tree_sha.clone()),
+            pr_url: Some(url.to_owned()),
+            published_head: Some(head.clone()),
+            published_branch: Some(branch.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.db.mutations().clock().pin(None);
+    }
+
+    let coder_sess = Uuid::new_v4().to_string();
+    h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: "act-unk-state-land".to_owned(),
+        attempt: 1,
+        session: coder_sess.clone(),
+        base: base_sha.clone(),
+        bundle: String::new(),
+        provider: "codex".to_owned(),
+        model: "gpt-test".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: 2_000_000_000.0,
+        agent_id: None,
+        coder_family: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let ver_identity = VerificationIdentity {
+        base: Some(base_sha),
+        fingerprint: "fp-act-unk-state-land".to_owned(),
+        profile_hash: profile_hash.clone(),
+        stage_hash: None,
+        target_id: "demo".to_owned(),
+        tree: Some(tree_sha),
+    };
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-unk-state-land".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "full".to_owned(),
+        head: Some(head_land.clone()),
+        started: "2026-01-01T00:00:00Z".to_owned(),
+        finished: Some("2026-01-01T00:01:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-unk-state-land".to_owned(),
+        attempt: 1,
+        round: 2,
+        kind: "review".to_owned(),
+        head: Some(head_land.clone()),
+        started: "2026-01-01T00:01:00Z".to_owned(),
+        finished: Some("2026-01-01T00:02:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(
+            json!({
+                "role": "review",
+                "coder_session": coder_sess,
+                "review_session": Uuid::new_v4().to_string(),
+                "verdict": {
+                    "verdict": "pass",
+                    "findings": [],
+                    "within_task_scope": true,
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": ""
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("claude".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-unk-state-ci".to_owned(),
+        attempt: 1,
+        head: head_ci.clone(),
+        pr_url: url_ci.to_owned(),
+        observed: obs_ts_1.clone(),
+        checks_json: json!({
+            "990": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-unk-state-ci".to_owned(),
+        attempt: 1,
+        head: head_ci.clone(),
+        pr_url: url_ci.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_1.clone(),
+        reviews_json: json!([{ "id": 10, "state": "UNKNOWN" }]).to_string(),
+    })
+    .await
+    .unwrap();
+
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-unk-state-land".to_owned(),
+        attempt: 1,
+        head: head_land.clone(),
+        pr_url: url_land.to_owned(),
+        observed: obs_ts_1.clone(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-unk-state-land".to_owned(),
+        attempt: 1,
+        head: head_land.clone(),
+        pr_url: url_land.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_1,
+        reviews_json: json!([{ "id": 11, "state": "UNKNOWN" }]).to_string(),
+    })
+    .await
+    .unwrap();
+
+    h.github.landing_prs.lock().unwrap().insert(
+        990,
+        order_up_adapters::github::LandingPrInfo {
+            url: url_ci.to_owned(),
+            number: 990,
+            state: order_up_adapters::github::PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: "order-up/act-unk-ci".to_owned(),
+            base_ref_name: "main".to_owned(),
+            head_ref_oid: head_ci.clone(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "UNSTABLE".to_owned(),
+            review_decision: None,
+            review_decision_invalid: false,
+            checks: order_up_adapters::github::LandingChecksSummary {
+                passed: 0,
+                pending: 0,
+                failed: vec!["cargo test (FAILURE)".to_owned()],
+                incomplete: false,
+                rollup_absent: false,
+            },
+            changed_files: Some(1),
+            additions: Some(5),
+            deletions: Some(1),
+            files: vec!["src/lib.rs".to_owned()],
+            files_truncated: false,
+            all_commits_signed: Some(true),
+            unresolved_review_threads: Some(0),
+            squash_commit_body: None,
+        },
+    );
+    let fail_check = order_up_adapters::github::CheckRunSummary {
+        database_id: 990,
+        name: check_name.to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: Some("FAILURE".to_owned()),
+        completed_at: Some(old_ci_ts.clone()),
+        details_url: "https://github.com/example/demo/actions/runs/990".to_owned(),
+        workflow_run_id: Some(990),
+        run_attempt: Some(1),
+    };
+    let mut groups = BTreeMap::new();
+    groups.insert(check_name.to_owned(), vec![fail_check.clone()]);
+    h.github.required_ci_by_pr.lock().unwrap().insert(
+        (990, head_ci.clone()),
+        order_up_adapters::github::RequiredCiReport {
+            single_job_failures: vec![fail_check],
+            groups,
+        },
+    );
+    h.github.landing_prs.lock().unwrap().insert(
+        991,
+        order_up_adapters::github::LandingPrInfo {
+            url: url_land.to_owned(),
+            number: 991,
+            state: order_up_adapters::github::PullRequestState::Open,
+            is_draft: false,
+            is_cross_repository: Some(false),
+            head_ref_name: "order-up/act-unk-land".to_owned(),
+            base_ref_name: "main".to_owned(),
+            head_ref_oid: head_land.clone(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "CLEAN".to_owned(),
+            review_decision: None,
+            review_decision_invalid: false,
+            checks: order_up_adapters::github::LandingChecksSummary {
+                passed: 2,
+                pending: 0,
+                failed: Vec::new(),
+                incomplete: false,
+                rollup_absent: false,
+            },
+            changed_files: Some(1),
+            additions: Some(5),
+            deletions: Some(1),
+            files: vec!["src/lib.rs".to_owned()],
+            files_truncated: false,
+            all_commits_signed: Some(true),
+            unresolved_review_threads: Some(0),
+            squash_commit_body: None,
+        },
+    );
+
+    // 1. Active sweep MUST reject both `UNKNOWN` runs (zero executions, zero queued runs,
+    // zero land_queue entries).
+    let sweep = h.controller.run_expediter_sweep_now(now).await.unwrap();
+    assert_eq!(sweep.actions_executed, 0);
+    let raw_state =
+        h.db.read_handle()
+            .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let exp_state = ExpediterState::try_parse_str(Some(&raw_state), None).unwrap();
+    assert!(
+        exp_state
+            .recent_actions
+            .iter()
+            .all(|a| a.outcome != ExpediterActionOutcome::Executed),
+        "unknown review states must never execute actions: {:?}",
+        exp_state.recent_actions
+    );
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(991), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 2. Atomic write transactions MUST also reject `UNKNOWN` AND `PENDING` review states!
+    let make_ci_admit_req = |batch_key: &str, fp: &str| {
+        let spec = json!({
+            "inputs": {
+                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                "pr_number": 990,
+                "pr_url": url_ci,
+                "head_branch": "order-up/act-unk-ci",
+                "queued_head": head_ci,
+                "auto_revise_batch_key": batch_key,
+            }
+        })
+        .to_string();
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: -99001,
+                identifier: "ACT-UNK-CI".to_owned(),
+                title: "CI revise unknown state".to_owned(),
+                instructions: "Fix failing CI.".to_owned(),
+                fingerprint: fp.to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(spec),
+                feedback_parent: Some("act-unk-state-ci".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: "act-unk-state-ci".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 990,
+            normalized_pr_url: url_ci.to_owned(),
+            head_branch: "order-up/act-unk-ci".to_owned(),
+            tracked_head: head_ci.clone(),
+            batch_key: batch_key.to_owned(),
+            review_count: 0,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: now.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner.clone(),
+                expected_failed_identities: vec![check_hash.clone()],
+                ci_grace_secs: 600,
+                now_nanos: None,
+            }),
+        })
+        .unwrap()
+    };
+
+    let land_updated =
+        h.db.read_handle()
+            .run_by_id("act-unk-state-land")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let make_land_req = || order_up_db::EnqueueLandRequest {
+        repository: "example/demo".to_owned(),
+        target_id: "demo".to_owned(),
+        pr_number: 991,
+        pr_url: url_land.to_owned(),
+        branch: "order-up/act-unk-land".to_owned(),
+        base_branch: "main".to_owned(),
+        queued_head: head_land.clone(),
+        patch_id: None,
+        run_id: Some("act-unk-state-land".to_owned()),
+        queued_by: "controller".to_owned(),
+        depends_on_pr: None,
+    };
+
+    assert!(matches!(
+        h.db.admit_auto_revise_run(make_ci_admit_req("batch-unk-1", "fp-unk-1"))
+            .await
+            .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(matches!(
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:unk-state".to_owned(),
+            json!({ "ok": true }),
+            1,
+            land_updated.clone(),
+            owner.clone(),
+            make_land_req(),
+        )
+        .await
+        .unwrap(),
+        order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+    ));
+
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-unk-state-ci".to_owned(),
+        attempt: 1,
+        head: head_ci.clone(),
+        pr_url: url_ci.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_2.clone(),
+        reviews_json: json!([{ "id": 12, "state": "PENDING" }]).to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-unk-state-land".to_owned(),
+        attempt: 1,
+        head: head_land.clone(),
+        pr_url: url_land.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_2,
+        reviews_json: json!([{ "id": 13, "state": "PENDING" }]).to_string(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        h.db.admit_auto_revise_run(make_ci_admit_req("batch-pend-1", "fp-pend-1"))
+            .await
+            .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(matches!(
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:pend-state".to_owned(),
+            json!({ "ok": true }),
+            1,
+            land_updated.clone(),
+            owner.clone(),
+            make_land_req(),
+        )
+        .await
+        .unwrap(),
+        order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(991), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 2b. Malformed casing & padding (`" approved "` and `"commented"`) MUST ALSO fail
+    // closed through BOTH sweep collection AND both transactional admission paths!
+    for (idx, bad_state) in [" approved ", "commented"].iter().enumerate() {
+        let obs_ts_bad =
+            order_up_core::format_utc_seconds(now - time::Duration::minutes(9 - idx as i64));
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: "act-unk-state-ci".to_owned(),
+            attempt: 1,
+            head: head_ci.clone(),
+            pr_url: url_ci.to_owned(),
+            owner: owner.clone(),
+            observed: obs_ts_bad.clone(),
+            reviews_json: json!([{ "id": 14 + idx as u64, "state": bad_state }]).to_string(),
+        })
+        .await
+        .unwrap();
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: "act-unk-state-land".to_owned(),
+            attempt: 1,
+            head: head_land.clone(),
+            pr_url: url_land.to_owned(),
+            owner: owner.clone(),
+            observed: obs_ts_bad,
+            reviews_json: json!([{ "id": 16 + idx as u64, "state": bad_state }]).to_string(),
+        })
+        .await
+        .unwrap();
+
+        let sweep_bad = h
+            .controller
+            .run_expediter_sweep_now(now + time::Duration::hours((idx + 1) as i64))
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep_bad.actions_executed, 0,
+            "malformed review state {bad_state:?} must not execute any sweep action"
+        );
+        assert!(matches!(
+            h.db.admit_auto_revise_run(make_ci_admit_req(
+                &format!("batch-bad-{idx}"),
+                &format!("fp-bad-{idx}")
+            ))
+            .await
+            .unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::ParentStale
+        ));
+        assert!(matches!(
+            h.db.enqueue_land_pr_if_unheld(
+                format!("land-authorization:bad-state-{idx}"),
+                json!({ "ok": true }),
+                1,
+                land_updated.clone(),
+                owner.clone(),
+                make_land_req(),
+            )
+            .await
+            .unwrap(),
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ));
+        assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+        assert!(h
+            .db
+            .read_handle()
+            .list_land_queue(Some("example/demo"), Some(991), None, false, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    // 2c. Partial-error GraphQL landing inspection (`reviewDecision: null` + nonempty `errors`
+    // -> `checks.incomplete == true`) MUST defer Active CI revision even when persisted owner
+    // feedback is clean and live required CI failures match!
+    let head_partial_ci = "cc".repeat(20);
+    let url_partial_ci = "https://github.com/example/demo/pull/993";
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ci-partial-landing".to_owned()),
+            issue_id: 9903,
+            identifier: "ACT-PARTIAL-CI".to_owned(),
+            title: "Partial landing CI".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ci-partial-landing".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-partial-landing".to_owned(),
+        head: Some(head_partial_ci.clone()),
+        pr_url: Some(url_partial_ci.to_owned()),
+        published_head: Some(head_partial_ci.clone()),
+        published_branch: Some("order-up/act-partial-ci".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-partial-landing".to_owned(),
+        attempt: 1,
+        head: head_partial_ci.clone(),
+        pr_url: url_partial_ci.to_owned(),
+        observed: obs_ts_3.clone(),
+        checks_json: json!({
+            "993": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": old_ci_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ci-partial-landing".to_owned(),
+        attempt: 1,
+        head: head_partial_ci.clone(),
+        pr_url: url_partial_ci.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_3.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let pr_993 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": url_partial_ci,
+                        "number": 993,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-partial-ci",
+                        "baseRefName": "main",
+                        "headRefOid": head_partial_ci,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewDecision": null,
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_partial_ci,
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "FAILURE"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            },
+            "errors": [{
+                "message": "transient error resolving reviewDecision",
+                "path": ["repository", "pullRequest", "reviewDecision"]
+            }]
+        }),
+        993,
+    )
+    .unwrap();
+    assert!(pr_993.checks.incomplete);
+    h.github.landing_prs.lock().unwrap().insert(993, pr_993);
+    let fail_check_993 = order_up_adapters::github::CheckRunSummary {
+        database_id: 993,
+        name: check_name.to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: Some("FAILURE".to_owned()),
+        completed_at: Some(old_ci_ts),
+        details_url: "https://github.com/example/demo/actions/runs/993".to_owned(),
+        workflow_run_id: Some(993),
+        run_attempt: Some(1),
+    };
+    let mut groups_993 = BTreeMap::new();
+    groups_993.insert(check_name.to_owned(), vec![fail_check_993.clone()]);
+    h.github.required_ci_by_pr.lock().unwrap().insert(
+        (993, head_partial_ci.clone()),
+        order_up_adapters::github::RequiredCiReport {
+            single_job_failures: vec![fail_check_993],
+            groups: groups_993,
+        },
+    );
+    let sweep_partial = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(3))
+        .await
+        .unwrap();
+    assert_eq!(sweep_partial.actions_executed, 0);
+    let raw_partial_state =
+        h.db.read_handle()
+            .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let partial_exp = ExpediterState::try_parse_str(Some(&raw_partial_state), None).unwrap();
+    let partial_act = partial_exp
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-ci-partial-landing")
+        .expect("expected deferred action for partial-error landing inspection");
+    assert_eq!(partial_act.outcome, ExpediterActionOutcome::Deferred);
+    assert!(
+        partial_act
+            .detail
+            .contains("incomplete, malformed, or partial-error"),
+        "Active CI revision must defer on incomplete/partial-error landing evidence, got: {}",
+        partial_act.detail
+    );
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // 2d. Malformed/omitted/empty `reviewDecision` (collapsed to None in naive parsers)
+    // MUST defer BOTH Active CI revision AND Active auto-land with zero writes, while
+    // explicit error-free `"reviewDecision": null` succeeds!
+    for (idx, bad_rd_patch) in [
+        None,
+        Some(json!("")),
+        Some(json!(123)),
+        Some(json!("UNKNOWN")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut pr_993_bad_rd = json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": url_partial_ci,
+                        "number": 993,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-partial-ci",
+                        "baseRefName": "main",
+                        "headRefOid": head_partial_ci,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "UNSTABLE",
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_partial_ci,
+                                    "statusCheckRollup": {
+                                        "state": "FAILURE",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "FAILURE"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(val) = bad_rd_patch.clone() {
+            pr_993_bad_rd["data"]["repository"]["pullRequest"]["reviewDecision"] = val;
+        }
+        let parsed_ci_bad =
+            order_up_adapters::github::parse_landing_pr_graphql(&pr_993_bad_rd, 993).unwrap();
+        assert!(!parsed_ci_bad.checks.incomplete);
+        assert!(parsed_ci_bad.review_decision_invalid);
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .insert(993, parsed_ci_bad);
+
+        let sweep_bad_rd = h
+            .controller
+            .run_expediter_sweep_now(now + time::Duration::hours((4 + idx) as i64))
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep_bad_rd.actions_executed, 0,
+            "Active CI revision must defer on malformed/omitted reviewDecision ({bad_rd_patch:?})"
+        );
+        assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+    }
+
+    // Also test Active auto-land deferring on omitted/empty/wrong-type `reviewDecision`,
+    // then succeeding once `reviewDecision` is explicit error-free `null`.
+    let head_rd_land = "dd".repeat(20);
+    let url_rd_land = "https://github.com/example/demo/pull/994";
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-land-rd-check".to_owned()),
+            issue_id: 9904,
+            identifier: "ACT-LAND-RD".to_owned(),
+            title: "Auto-land reviewDecision check".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-land-rd-check".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-land-rd-check".to_owned(),
+        head: Some(head_rd_land.clone()),
+        base: Some("1".repeat(40)),
+        tree: Some("2".repeat(40)),
+        pr_url: Some(url_rd_land.to_owned()),
+        published_head: Some(head_rd_land.clone()),
+        published_branch: Some("order-up/act-land-rd".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+    let coder_sess_rd = Uuid::new_v4().to_string();
+    h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: "act-land-rd-check".to_owned(),
+        attempt: 1,
+        session: coder_sess_rd.clone(),
+        base: "1".repeat(40),
+        bundle: String::new(),
+        provider: "codex".to_owned(),
+        model: "gpt-test".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: 2_000_000_000.0,
+        agent_id: None,
+        coder_family: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let ver_id_rd = VerificationIdentity {
+        base: Some("1".repeat(40)),
+        fingerprint: "fp-act-land-rd-check".to_owned(),
+        profile_hash: profile_hash.clone(),
+        stage_hash: None,
+        target_id: "demo".to_owned(),
+        tree: Some("2".repeat(40)),
+    };
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-land-rd-check".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "full".to_owned(),
+        head: Some(head_rd_land.clone()),
+        started: "2026-01-01T00:00:00Z".to_owned(),
+        finished: Some("2026-01-01T00:01:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(serde_json::to_string(&ver_id_rd).unwrap()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-land-rd-check".to_owned(),
+        attempt: 1,
+        round: 2,
+        kind: "review".to_owned(),
+        head: Some(head_rd_land.clone()),
+        started: "2026-01-01T00:01:00Z".to_owned(),
+        finished: Some("2026-01-01T00:02:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(
+            json!({
+                "role": "review",
+                "coder_session": coder_sess_rd,
+                "review_session": Uuid::new_v4().to_string(),
+                "verdict": {
+                    "verdict": "pass",
+                    "findings": [],
+                    "within_task_scope": true,
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": ""
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("claude".to_owned()),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-land-rd-check".to_owned(),
+        attempt: 1,
+        head: head_rd_land.clone(),
+        pr_url: url_rd_land.to_owned(),
+        observed: obs_ts_3.clone(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-land-rd-check".to_owned(),
+        attempt: 1,
+        head: head_rd_land.clone(),
+        pr_url: url_rd_land.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_3.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let make_pr_994 = |rd: Option<serde_json::Value>| {
+        let mut raw = json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": url_rd_land,
+                        "number": 994,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-land-rd",
+                        "baseRefName": "main",
+                        "headRefOid": head_rd_land,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "changedFiles": 1,
+                        "additions": 5,
+                        "deletions": 1,
+                        "files": { "nodes": [{ "path": "src/lib.rs" }], "pageInfo": { "hasNextPage": false } },
+                        "allCommits": { "totalCount": 1, "nodes": [{ "commit": { "signature": { "isValid": true } } }] },
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head_rd_land,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(val) = rd {
+            raw["data"]["repository"]["pullRequest"]["reviewDecision"] = val;
+        }
+        order_up_adapters::github::parse_landing_pr_graphql(&raw, 994).unwrap()
+    };
+    for (idx, bad_rd) in [
+        None,
+        Some(json!("")),
+        Some(json!(123)),
+        Some(json!("UNKNOWN")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let parsed = make_pr_994(bad_rd.clone());
+        assert!(parsed.review_decision_invalid);
+        h.github.landing_prs.lock().unwrap().insert(994, parsed);
+        let sweep_land_bad = h
+            .controller
+            .run_expediter_sweep_now(now + time::Duration::hours((9 + idx) as i64))
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep_land_bad.actions_executed, 0,
+            "Active auto-land must defer on malformed/omitted reviewDecision ({bad_rd:?})"
+        );
+        assert!(h
+            .db
+            .read_handle()
+            .list_land_queue(Some("example/demo"), Some(994), None, false, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    // Positive control: explicit error-free `"reviewDecision": null` enrolls PR #994 cleanly!
+    let parsed_ok = make_pr_994(Some(json!(null)));
+    assert!(!parsed_ok.review_decision_invalid);
+    h.github.landing_prs.lock().unwrap().insert(994, parsed_ok);
+    let sweep_land_ok = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(14))
+        .await
+        .unwrap();
+    assert_eq!(sweep_land_ok.actions_executed, 1);
+    assert_eq!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(994), None, true, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Positive control: verbatim supported non-blocking review states (`APPROVED`,
+    // `COMMENTED`, `DISMISSED`) pass BOTH atomic CI revision admission and atomic Land Queue!
+    let valid_reviews = json!([
+        { "id": 21, "state": "APPROVED" },
+        { "id": 22, "state": "COMMENTED" },
+        { "id": 23, "state": "DISMISSED" }
+    ])
+    .to_string();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-unk-state-ci".to_owned(),
+        attempt: 1,
+        head: head_ci.clone(),
+        pr_url: url_ci.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_3.clone(),
+        reviews_json: valid_reviews.clone(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-unk-state-land".to_owned(),
+        attempt: 1,
+        head: head_land.clone(),
+        pr_url: url_land.to_owned(),
+        owner: owner.clone(),
+        observed: obs_ts_3,
+        reviews_json: valid_reviews,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        h.db.admit_auto_revise_run(make_ci_admit_req("batch-valid-1", "fp-valid-1"))
+            .await
+            .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::Queued(ref q) if q.newly_inserted
+    ));
+    assert!(matches!(
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:valid-states".to_owned(),
+            json!({ "ok": true }),
+            1,
+            land_updated,
+            owner,
+            make_land_req(),
+        )
+        .await
+        .unwrap(),
+        order_up_db::ExpediterLandAdmitOutcome::Enqueued(ref out)
+            if matches!(out.as_ref(), order_up_db::EnqueueLandOutcome::Queued(_))
+    ));
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_pr_watch_preserves_invalid_reduced_owner_review_states_end_to_end() {
+    use order_up_adapters::github::{reduce_owner_reviews, RawOwnerReview};
+    use order_up_core::expediter::{ExpediterConfig, ExpediterMode};
+    use order_up_core::git_queue::VerificationIdentity;
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_at = now - time::Duration::hours(6);
+    let obs_initial = order_up_core::format_utc_seconds(now - time::Duration::minutes(20));
+    let reg = h.controller.config().load_registry();
+    let profile = reg.targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let owner = h.controller.config().owner.clone();
+    let head = "ab".repeat(20);
+    let base_sha = "1".repeat(40);
+    let tree_sha = "2".repeat(40);
+    let pr_url = "https://github.com/example/demo/pull/995";
+
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-watch-invalid-review".to_owned()),
+            issue_id: 9950,
+            identifier: "ACT-WATCH-INV".to_owned(),
+            title: "Watch invalid review state".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-watch-invalid-review".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-watch-invalid-review".to_owned(),
+        head: Some(head.clone()),
+        base: Some(base_sha.clone()),
+        tree: Some(tree_sha.clone()),
+        pr_url: Some(pr_url.to_owned()),
+        published_head: Some(head.clone()),
+        published_branch: Some("order-up/act-watch-inv".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let coder_sess = Uuid::new_v4().to_string();
+    h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: "act-watch-invalid-review".to_owned(),
+        attempt: 1,
+        session: coder_sess.clone(),
+        base: base_sha.clone(),
+        bundle: String::new(),
+        provider: "codex".to_owned(),
+        model: "gpt-test".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: 2_000_000_000.0,
+        agent_id: None,
+        coder_family: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let ver_identity = VerificationIdentity {
+        base: Some(base_sha),
+        fingerprint: "fp-act-watch-invalid-review".to_owned(),
+        profile_hash,
+        stage_hash: None,
+        target_id: "demo".to_owned(),
+        tree: Some(tree_sha),
+    };
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-watch-invalid-review".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "full".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:00:00Z".to_owned(),
+        finished: Some("2026-01-01T00:01:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-watch-invalid-review".to_owned(),
+        attempt: 1,
+        round: 2,
+        kind: "review".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:01:00Z".to_owned(),
+        finished: Some("2026-01-01T00:02:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(
+            json!({
+                "role": "review",
+                "coder_session": coder_sess,
+                "review_session": Uuid::new_v4().to_string(),
+                "verdict": {
+                    "verdict": "pass",
+                    "findings": [],
+                    "within_task_scope": true,
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": ""
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("claude".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    // Seed clean initial CI + clean initial owner feedback (`[]`), simulating an earlier
+    // clean poll before a malformed owner review arrives.
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-watch-invalid-review".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: obs_initial.clone(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-watch-invalid-review".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        owner: owner.clone(),
+        observed: obs_initial,
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    *h.github.head_sha.lock().unwrap() = head.clone();
+    let pr_995 = order_up_adapters::github::parse_landing_pr_graphql(
+        &json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "url": pr_url,
+                        "number": 995,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "isCrossRepository": false,
+                        "headRefName": "order-up/act-watch-inv",
+                        "baseRefName": "main",
+                        "headRefOid": head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "changedFiles": 1,
+                        "additions": 5,
+                        "deletions": 1,
+                        "files": { "nodes": [{ "path": "src/lib.rs" }], "pageInfo": { "hasNextPage": false } },
+                        "allCommits": { "totalCount": 1, "nodes": [{ "commit": { "signature": { "isValid": true } } }] },
+                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": head,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": { "hasNextPage": false },
+                                            "nodes": [{
+                                                "__typename": "CheckRun",
+                                                "name": "cargo test",
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }),
+        995,
+    )
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(995, pr_995);
+
+    // Feed real `reduce_owner_reviews` outputs for `"changes_requested"` and `" approved "`
+    // (including mixed with a valid later `APPROVED` review!) through `watch_open_prs` ->
+    // `pr_owner_feedback` -> Expediter sweep + both atomic transactions (CI revise + land),
+    // verifying zero writes to runs/queue/receipts and zero invalid review bodies in lessons.
+    let profile_hash_ci = profile.digest();
+    for (idx, bad_state) in ["changes_requested", " approved "].iter().enumerate() {
+        let reduced = reduce_owner_reviews(
+            vec![
+                RawOwnerReview {
+                    id: 500 + idx as u64,
+                    body: Some(format!("malformed-review-body-marker-{idx}")),
+                    submitted_at: "2026-12-12T10:05:00Z".to_owned(),
+                    state: (*bad_state).to_owned(),
+                },
+                RawOwnerReview {
+                    id: 600 + idx as u64,
+                    body: Some("LGTM".to_owned()),
+                    submitted_at: "2026-12-12T11:00:00Z".to_owned(),
+                    state: "APPROVED".to_owned(),
+                },
+            ],
+            vec![],
+            0,
+        );
+        assert!(reduced.invalid_review_states);
+        assert!(reduced.approved_at.is_none());
+        *h.github.owner_review_summary.lock().unwrap() = reduced;
+
+        let watch_out = order_up_controller::pr_watch::watch_open_prs(
+            &h.db,
+            h.github.as_ref(),
+            h.tracker.as_ref(),
+            &reg,
+            &owner,
+            now + time::Duration::minutes(1 + idx as i64),
+        )
+        .await
+        .unwrap();
+        assert!(
+            watch_out.owner_changes.is_empty(),
+            "malformed review state {bad_state:?} must not trigger owner_changes"
+        );
+        let lessons =
+            h.db.list_work_lessons(Some("demo"), true, 50)
+                .await
+                .unwrap();
+        assert!(
+            lessons
+                .iter()
+                .all(|l| !l.summary.contains("malformed-review-body-marker")),
+            "invalid review body must never be recorded in work_lessons: {lessons:?}"
+        );
+
+        let sweep = h
+            .controller
+            .run_expediter_sweep_now(now + time::Duration::hours((1 + idx) as i64))
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep.actions_executed, 0,
+            "Active sweep must defer after watch_open_prs persists invalid reduced review state {bad_state:?}"
+        );
+        assert!(h
+            .db
+            .read_handle()
+            .list_land_queue(Some("example/demo"), Some(995), None, false, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+        let updated =
+            h.db.read_handle()
+                .run_by_id("act-watch-invalid-review")
+                .await
+                .unwrap()
+                .unwrap()
+                .updated;
+        let receipt_key = format!("land-authorization:watch-inv-{idx}");
+        let tx =
+            h.db.enqueue_land_pr_if_unheld(
+                receipt_key.clone(),
+                json!({ "ok": true }),
+                1,
+                updated,
+                owner.clone(),
+                order_up_db::EnqueueLandRequest {
+                    repository: "example/demo".to_owned(),
+                    target_id: "demo".to_owned(),
+                    pr_number: 995,
+                    pr_url: pr_url.to_owned(),
+                    branch: "order-up/act-watch-inv".to_owned(),
+                    base_branch: "main".to_owned(),
+                    queued_head: head.clone(),
+                    patch_id: None,
+                    run_id: Some("act-watch-invalid-review".to_owned()),
+                    queued_by: "controller".to_owned(),
+                    depends_on_pr: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(tx, order_up_db::ExpediterLandAdmitOutcome::SourceRunStale),
+            "atomic land tx must reject after watch_open_prs persists invalid review state {bad_state:?}, got: {tx:?}"
+        );
+        assert!(h.db.setting_value(&receipt_key).await.unwrap().is_none());
+
+        // Atomic CI revision admission must ALSO reject on the same persisted invalid row.
+        let ci_admit_req =
+            order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+                run_req: order_up_db::InsertRunRequest {
+                    run_id: Some(Uuid::new_v4().to_string()),
+                    issue_id: -(9951 + idx as i64),
+                    identifier: "ACT-WATCH-INV".to_owned(),
+                    title: "CI revise blocked by invalid review".to_owned(),
+                    instructions: "Fix failing CI.".to_owned(),
+                    fingerprint: format!("fp-watch-inv-ci-{idx}"),
+                    target_id: "demo".to_owned(),
+                    profile_hash: profile_hash_ci.clone(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: Some(
+                        json!({
+                            "inputs": {
+                                "kind": order_up_core::lessons::PR_REVISE_TASK,
+                                "pr_number": 995,
+                                "pr_url": pr_url,
+                                "head_branch": "order-up/act-watch-inv",
+                                "queued_head": head,
+                                "auto_revise_batch_key": format!("batch-watch-inv-{idx}"),
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    feedback_parent: Some("act-watch-invalid-review".to_owned()),
+                    attach_kind: Some("refit".to_owned()),
+                    initial_stage: "queued".to_owned(),
+                    initial_summary: "Queued.".to_owned(),
+                },
+                parent_run_id: "act-watch-invalid-review".to_owned(),
+                expected_parent_attempt: Some(1),
+                target_id: "demo".to_owned(),
+                pr_number: 995,
+                normalized_pr_url: pr_url.to_owned(),
+                head_branch: "order-up/act-watch-inv".to_owned(),
+                tracked_head: head.clone(),
+                batch_key: format!("batch-watch-inv-{idx}"),
+                review_count: 0,
+                max_auto_revisions_per_pr: 2,
+                auto_revise_cooldown_secs: 60,
+                repository: profile.repository.clone(),
+                forge_authority: profile.trusted_forge_authority(),
+                now_unix: now.unix_timestamp(),
+                expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                    expected_owner: owner.clone(),
+                    expected_failed_identities: vec![order_up_core::expediter::ci_check_identity(
+                        "cargo test",
+                    )],
+                    ci_grace_secs: 600,
+                    now_nanos: None,
+                }),
+            })
+            .unwrap();
+        assert!(matches!(
+            h.db.admit_auto_revise_run(ci_admit_req).await.unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::ParentStale
+        ));
+        assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+    }
+
+    // Recovery then malformed duplicate-key JSON error: first restore clean `APPROVED`
+    // feedback through `watch_open_prs`, then return `AdapterError::Malformed` (as both
+    // HTTP and CLI adapters do on duplicate conflicting `state` keys) and verify it
+    // overwrites the clean row, blocking sweep & atomic land tx until a clean poll arrives.
+    let clean_reduced = reduce_owner_reviews(
+        vec![RawOwnerReview {
+            id: 700,
+            body: Some("LGTM".to_owned()),
+            submitted_at: "2026-12-12T12:00:00Z".to_owned(),
+            state: "APPROVED".to_owned(),
+        }],
+        vec![],
+        0,
+    );
+    assert!(!clean_reduced.invalid_review_states);
+    *h.github.owner_review_summary.lock().unwrap() = clean_reduced.clone();
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(10),
+    )
+    .await
+    .unwrap();
+
+    h.github
+        .owner_reviews_malformed
+        .store(true, Ordering::SeqCst);
+    let watch_dup = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(12),
+    )
+    .await
+    .unwrap();
+    assert!(watch_dup.owner_changes.is_empty());
+    let sweep_dup = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(4))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_dup.actions_executed, 0,
+        "Malformed owner_reviews error (e.g. duplicate state keys) must invalidate prior clean feedback"
+    );
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(995), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let updated_dup =
+        h.db.read_handle()
+            .run_by_id("act-watch-invalid-review")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_dup =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:watch-dup-key".to_owned(),
+            json!({ "ok": true }),
+            1,
+            updated_dup,
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 995,
+                pr_url: pr_url.to_owned(),
+                branch: "order-up/act-watch-inv".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head.clone(),
+                patch_id: None,
+                run_id: Some("act-watch-invalid-review".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        tx_dup,
+        order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+    ));
+    assert!(h
+        .db
+        .setting_value("land-authorization:watch-dup-key")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Conflicting duplicate review IDs (same ID with CHANGES_REQUESTED + APPROVED),
+    // bodyless exact-head `CHANGES_REQUESTED` (`body: None`, zero inline comments,
+    // `reviewDecision: null`), AND handled-batch `CHANGES_REQUESTED` on an unchanged head:
+    // Seed a REAL matching grace-elapsed failing CI check (`cargo test`, completed 20m ago)
+    // so CI admission is genuinely eligible EXCEPT for the owner-feedback guard!
+    let ci_failed_at = order_up_core::format_utc_seconds(now - time::Duration::minutes(20));
+    let failing_job = order_up_adapters::github::CheckRunSummary {
+        database_id: 99501,
+        name: "cargo test".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: Some("FAILURE".to_owned()),
+        completed_at: Some(ci_failed_at.clone()),
+        details_url: "https://github.com/example/demo/actions/runs/995/job/99501".to_owned(),
+        workflow_run_id: Some(995),
+        run_attempt: Some(1),
+    };
+    let failing_ci_report = order_up_adapters::github::RequiredCiReport {
+        single_job_failures: vec![failing_job.clone()],
+        groups: BTreeMap::from([("cargo test".to_owned(), vec![failing_job])]),
+    };
+    h.github
+        .required_ci_by_pr
+        .lock()
+        .unwrap()
+        .insert((995, head.clone()), failing_ci_report);
+
+    // 1. Conflicting duplicate IDs set `invalid_review_states = true` and block BOTH Active
+    //    CI revision (sweep + atomic CI admission) and atomic land even with eligible failing CI.
+    let dup_id_reduced = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 705,
+                body: Some("fix".to_owned()),
+                submitted_at: "2026-12-12T12:00:00Z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            },
+            RawOwnerReview {
+                id: 705,
+                body: Some("LGTM".to_owned()),
+                submitted_at: "2026-12-12T12:01:00Z".to_owned(),
+                state: "APPROVED".to_owned(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(dup_id_reduced.invalid_review_states);
+    h.github
+        .owner_reviews_malformed
+        .store(false, Ordering::SeqCst);
+    *h.github.owner_review_summary.lock().unwrap() = dup_id_reduced;
+    let watch_dup_id = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(13),
+    )
+    .await
+    .unwrap();
+    assert!(watch_dup_id.owner_changes.is_empty());
+    let sweep_dup_id = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(4) + time::Duration::minutes(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_dup_id.actions_executed, 0,
+        "conflicting duplicate review ID must block Active CI revision despite grace-elapsed failure"
+    );
+    let make_ci_admit_req = |child_id: &str, batch: &str, issue_id: i64| {
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(child_id.to_owned()),
+                issue_id,
+                identifier: "ACT-WATCH-INV".to_owned(),
+                title: format!("CI revise {batch}"),
+                instructions: "fix ci".to_owned(),
+                fingerprint: format!("fp-{child_id}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(
+                    json!({
+                        "inputs": {
+                            "kind": order_up_core::lessons::PR_REVISE_TASK,
+                            "pr_number": 995,
+                            "pr_url": pr_url,
+                            "head_branch": "order-up/act-watch-inv",
+                            "queued_head": head,
+                            "auto_revise_batch_key": batch,
+                        }
+                    })
+                    .to_string(),
+                ),
+                feedback_parent: Some("act-watch-invalid-review".to_owned()),
+                attach_kind: Some("revise".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: String::new(),
+            },
+            parent_run_id: "act-watch-invalid-review".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 995,
+            normalized_pr_url: pr_url.to_owned(),
+            head_branch: "order-up/act-watch-inv".to_owned(),
+            tracked_head: head.clone(),
+            batch_key: batch.to_owned(),
+            review_count: 0,
+            max_auto_revisions_per_pr: 3,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: now.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner.clone(),
+                expected_failed_identities: vec![order_up_core::expediter::ci_check_identity(
+                    "cargo test",
+                )],
+                ci_grace_secs: 600,
+                now_nanos: None,
+            }),
+        })
+        .unwrap()
+    };
+    assert!(matches!(
+        h.db.admit_auto_revise_run(make_ci_admit_req(
+            "child-ci-dup-id",
+            "batch-watch-dup-id",
+            99501
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // 2. Bodyless exact-head `CHANGES_REQUESTED` (`body: None`, no inline comments,
+    // `reviewDecision: null`):
+    // - preserved by `reduce_owner_reviews` and persisted by `watch_open_prs` with zero
+    //   empty `pr_comment` work lessons,
+    // - blocks Active CI revision (sweep + atomic CI admission) despite grace-elapsed failing CI!
+    let bodyless_cr_reduced = reduce_owner_reviews(
+        vec![RawOwnerReview {
+            id: 707,
+            body: None,
+            submitted_at: "2026-12-12T12:02:00Z".to_owned(),
+            state: "CHANGES_REQUESTED".to_owned(),
+        }],
+        vec![],
+        0,
+    );
+    assert!(!bodyless_cr_reduced.invalid_review_states);
+    assert_eq!(bodyless_cr_reduced.reviews.len(), 1);
+    assert_eq!(bodyless_cr_reduced.reviews[0].id, 707);
+    assert_eq!(bodyless_cr_reduced.reviews[0].state, "CHANGES_REQUESTED");
+    *h.github.owner_review_summary.lock().unwrap() = bodyless_cr_reduced;
+    let watch_bodyless = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(14),
+    )
+    .await
+    .unwrap();
+    assert_eq!(watch_bodyless.owner_changes.len(), 1);
+    let lessons_after_bodyless =
+        h.db.list_work_lessons(Some("demo"), true, 50)
+            .await
+            .unwrap();
+    assert!(
+        lessons_after_bodyless
+            .iter()
+            .all(|l| l.source_kind != order_up_core::lessons::LessonSourceKind::PrComment),
+        "bodyless CHANGES_REQUESTED must not persist an empty pr_comment work lesson"
+    );
+    let sweep_bodyless_ci = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(4) + time::Duration::minutes(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_bodyless_ci.actions_executed, 0,
+        "bodyless exact-head CHANGES_REQUESTED must block Active CI revision despite grace-elapsed failure"
+    );
+    assert!(matches!(
+        h.db.admit_auto_revise_run(make_ci_admit_req(
+            "child-ci-bodyless-cr",
+            "batch-watch-bodyless-cr",
+            99502
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // 3. Handled-batch `CHANGES_REQUESTED` on an unchanged head (bodyless #707 alongside
+    // actionable #709 whose batch `[707, 709]` was already recorded in `AutoReviseLedger`
+    // before its child failed/cancelled without moving `head`):
+    // MUST STILL block Active CI revision, live owner check, and atomic CI/land guards!
+    let mixed_batch_cr = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 707,
+                body: None,
+                submitted_at: "2026-12-12T12:02:00Z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            },
+            RawOwnerReview {
+                id: 709,
+                body: Some("Please also handle timeout".to_owned()),
+                submitted_at: "2026-12-12T12:02:30Z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!mixed_batch_cr.invalid_review_states);
+    assert_eq!(mixed_batch_cr.reviews.len(), 2);
+    *h.github.owner_review_summary.lock().unwrap() = mixed_batch_cr;
+    let mixed_batch_key = order_up_core::pr_advance::review_batch_key(pr_url, &head, &[707, 709]);
+    let mut mixed_ledger = order_up_core::pr_advance::AutoReviseLedger::default();
+    let open_urls = std::collections::BTreeSet::from([pr_url.to_owned()]);
+    mixed_ledger.record_queued(
+        pr_url.to_owned(),
+        mixed_batch_key,
+        "failed-child-on-same-head".to_owned(),
+        now.unix_timestamp() - 600,
+        &open_urls,
+    );
+    h.db.set_setting(
+        order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY.to_owned(),
+        serde_json::to_value(&mixed_ledger).unwrap(),
+    )
+    .await
+    .unwrap();
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(15),
+    )
+    .await
+    .unwrap();
+    let sweep_handled_ci = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(4) + time::Duration::minutes(45))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_handled_ci.actions_executed, 0,
+        "handled_batches entry on unchanged head must NOT authorize Active CI revision"
+    );
+    assert!(matches!(
+        h.db.admit_auto_revise_run(make_ci_admit_req(
+            "child-ci-handled-batch-cr",
+            "batch-watch-handled-cr",
+            99503
+        ))
+        .await
+        .unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // 4. Positive CI-admission control: keeping the EXACT same grace-elapsed failing CI,
+    // a distinct-ID later `APPROVED` (`id: 710`) supersedes `[707, 709]` and restores
+    // atomic CI admission (`AutoReviseAdmitOutcome::Queued`)!
+    let superseded_clean = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 707,
+                body: None,
+                submitted_at: "2026-12-12T12:02:00Z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            },
+            RawOwnerReview {
+                id: 709,
+                body: Some("Please also handle timeout".to_owned()),
+                submitted_at: "2026-12-12T12:02:30Z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            },
+            RawOwnerReview {
+                id: 710,
+                body: Some("LGTM".to_owned()),
+                submitted_at: "2026-12-12T12:03:00Z".to_owned(),
+                state: "APPROVED".to_owned(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!superseded_clean.invalid_review_states);
+    assert!(superseded_clean.reviews.is_empty());
+    *h.github.owner_review_summary.lock().unwrap() = superseded_clean.clone();
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(16),
+    )
+    .await
+    .unwrap();
+    let ci_admit_ok =
+        h.db.admit_auto_revise_run(make_ci_admit_req(
+            "child-ci-approved-ok",
+            "batch-watch-approved-ok",
+            99504,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(ci_admit_ok, order_up_db::AutoReviseAdmitOutcome::Queued(_)),
+        "distinct-ID APPROVED must restore CI revision admission on grace-elapsed failing CI, got: {ci_admit_ok:?}"
+    );
+    // Mark the admitted CI child cancelled so we can test auto-land refusal + recovery cleanly.
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "child-ci-approved-ok".to_owned(),
+        stage: Some("cancelled".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 5. Restore green CI and verify handled-batch `[707, 709]` STILL blocks Active auto-land
+    //    (both sweep and atomic land tx) until distinct-ID `APPROVED` (`710`) returns!
+    h.github.required_ci_by_pr.lock().unwrap().clear();
+    *h.github.owner_review_summary.lock().unwrap() = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 707,
+                body: None,
+                submitted_at: "2026-12-12T12:02:00Z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            },
+            RawOwnerReview {
+                id: 709,
+                body: Some("Please also handle timeout".to_owned()),
+                submitted_at: "2026-12-12T12:02:30Z".to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(17),
+    )
+    .await
+    .unwrap();
+    let sweep_handled_land = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_handled_land.actions_executed, 0,
+        "handled_batches entry on unchanged head must block Active auto-land even with green CI and null reviewDecision"
+    );
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(995), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let updated_handled =
+        h.db.read_handle()
+            .run_by_id("act-watch-invalid-review")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_handled_land =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:watch-handled-cr".to_owned(),
+            json!({ "ok": true }),
+            1,
+            updated_handled,
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 995,
+                pr_url: pr_url.to_owned(),
+                branch: "order-up/act-watch-inv".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head.clone(),
+                patch_id: None,
+                run_id: Some("act-watch-invalid-review".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        tx_handled_land,
+        order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+    ));
+
+    // Final auto-land positive recovery control: distinct-ID `APPROVED` (`710`) with green CI
+    // enrolls PR #995 cleanly into the Land Queue!
+    *h.github.owner_review_summary.lock().unwrap() = superseded_clean;
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::minutes(18),
+    )
+    .await
+    .unwrap();
+    let sweep_ok = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(6))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_ok.actions_executed, 1,
+        "clean owner feedback poll must recover Active auto-land enrollment"
+    );
+    assert_eq!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(995), None, true, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    close_writer(h.writer).await;
+
+    // Companion full `run_tick` regression (with `auto_revise_on_owner_changes = true`
+    // and default `mode = "pr"`): bodyless exact-head `CHANGES_REQUESTED` must NOT
+    // create an instructionless auto-revise child run or an empty `pr_comment` lesson.
+    let h_adv = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!(
+                    "{existing}\n[targets.demo.pr_advance]\nauto_revise_on_owner_changes = true\n"
+                ),
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    h_adv.tracker.issues.lock().unwrap().clear();
+    let adv_profile = h_adv.controller.config().load_registry().targets["demo"].clone();
+    let (_adv_main, adv_head) = seed_order_up_pr(&h_adv, 996, "order-up/act-bodyless-adv");
+    let adv_pr_url = "https://github.com/example/demo/pull/996";
+    *h_adv.github.head_sha.lock().unwrap() = adv_head.clone();
+    h_adv
+        .db
+        .insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some("act-bodyless-adv".to_owned()),
+                issue_id: 9960,
+                identifier: "ACT-BODYLESS-ADV".to_owned(),
+                title: "Bodyless CR skips instructionless auto-revise".to_owned(),
+                instructions: String::new(),
+                fingerprint: "fp-act-bodyless-adv".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: adv_profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: String::new(),
+            },
+            adv_profile.repository.clone(),
+            adv_profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+    h_adv
+        .db
+        .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: "act-bodyless-adv".to_owned(),
+            pr_url: Some(adv_pr_url.to_owned()),
+            published_branch: Some("order-up/act-bodyless-adv".to_owned()),
+            published_head: Some(adv_head.clone()),
+            head: Some(adv_head.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    *h_adv.github.owner_review_summary.lock().unwrap() = reduce_owner_reviews(
+        vec![RawOwnerReview {
+            id: 707,
+            body: None,
+            submitted_at: "2026-12-12T12:02:00Z".to_owned(),
+            state: "CHANGES_REQUESTED".to_owned(),
+        }],
+        vec![],
+        0,
+    );
+    let tick_adv = h_adv
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        tick_adv.auto_revisions_queued, 0,
+        "bodyless CHANGES_REQUESTED must NOT queue an instructionless auto-revise child run"
+    );
+    assert!(h_adv
+        .db
+        .runs_in_stages(&["queued"])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(h_adv
+        .db
+        .list_work_lessons(Some("demo"), true, 50)
+        .await
+        .unwrap()
+        .iter()
+        .all(|l| l.source_kind != order_up_core::lessons::LessonSourceKind::PrComment));
+
+    close_writer(h_adv.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_human_merge_routing_canonicalizes_head_casing_and_honors_mixed_case_markers() {
+    use order_up_core::expediter::{ExpediterConfig, ExpediterMode};
+    use order_up_core::git_queue::VerificationIdentity;
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!(
+                    "{existing}\n[targets.demo.merge]\nmode = \"review\"\n\n[targets.demo.merge.auto_bounds]\nenabled = true\n"
+                ),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_at = now - time::Duration::hours(6);
+    let stale_ts = order_up_core::format_utc_seconds(stale_at);
+    let reg = h.controller.config().load_registry();
+    let profile = reg.targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let owner = h.controller.config().owner.clone();
+
+    let head_a_lower = "ab".repeat(20);
+    let head_a_upper = head_a_lower.to_ascii_uppercase();
+    let base_a = "1".repeat(40);
+    let tree_a = "2".repeat(40);
+    let pr_url_a = "https://github.com/example/demo/pull/996";
+
+    let head_b_lower = "cd".repeat(20);
+    let head_b_upper = head_b_lower.to_ascii_uppercase();
+    let base_b = "3".repeat(40);
+    let tree_b = "4".repeat(40);
+    let pr_url_b = "https://github.com/example/demo/pull/997";
+
+    let seed_pr = |run_id: &'static str,
+                   issue_id: i64,
+                   pr_number: u64,
+                   pr_url: &'static str,
+                   branch: &'static str,
+                   head_lower: String,
+                   base_sha: String,
+                   tree_sha: String| {
+        let db = h.db.clone();
+        let github = h.github.clone();
+        let profile = profile.clone();
+        let profile_hash = profile_hash.clone();
+        let owner = owner.clone();
+        let stale_ts = stale_ts.clone();
+        async move {
+            let fp = format!("fp-{run_id}");
+            db.mutations().clock().pin(Some(stale_at));
+            db.insert_run_with_repository(
+                order_up_db::InsertRunRequest {
+                    run_id: Some(run_id.to_owned()),
+                    issue_id,
+                    identifier: format!("ACT-CASE-{pr_number}"),
+                    title: format!("Mixed-case routing test PR #{pr_number}"),
+                    instructions: String::new(),
+                    fingerprint: fp.clone(),
+                    target_id: "demo".to_owned(),
+                    profile_hash: profile_hash.clone(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: None,
+                    feedback_parent: None,
+                    attach_kind: None,
+                    initial_stage: "pr_open".to_owned(),
+                    initial_summary: String::new(),
+                },
+                profile.repository.clone(),
+                profile.trusted_forge_authority(),
+            )
+            .await
+            .unwrap();
+            db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                run_id: run_id.to_owned(),
+                head: Some(head_lower.clone()),
+                base: Some(base_sha.clone()),
+                tree: Some(tree_sha.clone()),
+                pr_url: Some(pr_url.to_owned()),
+                published_head: Some(head_lower.clone()),
+                published_branch: Some(branch.to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            db.mutations().clock().pin(None);
+
+            let coder_sess = Uuid::new_v4().to_string();
+            db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+                run_id: run_id.to_owned(),
+                attempt: 1,
+                session: coder_sess.clone(),
+                base: base_sha.clone(),
+                bundle: String::new(),
+                provider: "codex".to_owned(),
+                model: "gpt-test".to_owned(),
+                preferences_json: "{}".to_owned(),
+                deadline_unix: 2_000_000_000.0,
+                agent_id: None,
+                coder_family: Some("codex".to_owned()),
+            })
+            .await
+            .unwrap();
+            let ver_identity = VerificationIdentity {
+                base: Some(base_sha),
+                fingerprint: fp,
+                profile_hash,
+                stage_hash: None,
+                target_id: "demo".to_owned(),
+                tree: Some(tree_sha),
+            };
+            db.record_round(order_up_db::RecordRoundRequest {
+                run_id: run_id.to_owned(),
+                attempt: 1,
+                round: 1,
+                kind: "full".to_owned(),
+                head: Some(head_lower.clone()),
+                started: "2026-01-01T00:00:00Z".to_owned(),
+                finished: Some("2026-01-01T00:01:00Z".to_owned()),
+                outcome: Some("pass".to_owned()),
+                detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+                reviewer_provider: None,
+            })
+            .await
+            .unwrap();
+            db.record_round(order_up_db::RecordRoundRequest {
+                run_id: run_id.to_owned(),
+                attempt: 1,
+                round: 2,
+                kind: "review".to_owned(),
+                head: Some(head_lower.clone()),
+                started: "2026-01-01T00:01:00Z".to_owned(),
+                finished: Some("2026-01-01T00:02:00Z".to_owned()),
+                outcome: Some("pass".to_owned()),
+                detail: Some(
+                    json!({
+                        "role": "review",
+                        "coder_session": coder_sess,
+                        "review_session": Uuid::new_v4().to_string(),
+                        "verdict": {
+                            "verdict": "pass",
+                            "findings": [],
+                            "within_task_scope": true,
+                            "test_integrity": {
+                                "weakened": false,
+                                "hardcoded_or_special_cased": false,
+                                "notes": ""
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                reviewer_provider: Some("codex".to_owned()),
+            })
+            .await
+            .unwrap();
+            db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+                run_id: run_id.to_owned(),
+                attempt: 1,
+                head: head_lower.clone(),
+                pr_url: pr_url.to_owned(),
+                observed: stale_ts.clone(),
+                checks_json: "{}".to_owned(),
+            })
+            .await
+            .unwrap();
+            db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+                run_id: run_id.to_owned(),
+                attempt: 1,
+                head: head_lower.clone(),
+                pr_url: pr_url.to_owned(),
+                owner,
+                observed: stale_ts,
+                reviews_json: "[]".to_owned(),
+            })
+            .await
+            .unwrap();
+            github.landing_prs.lock().unwrap().insert(
+                pr_number,
+                LandingPrInfo {
+                    number: pr_number,
+                    url: pr_url.to_owned(),
+                    state: PullRequestState::Open,
+                    is_draft: false,
+                    head_ref_name: branch.to_owned(),
+                    head_ref_oid: head_lower,
+                    base_ref_name: "main".to_owned(),
+                    mergeable: "MERGEABLE".to_owned(),
+                    merge_state_status: "CLEAN".to_owned(),
+                    checks: order_up_adapters::github::LandingChecksSummary::default(),
+                    unresolved_review_threads: Some(0),
+                    review_decision: Some("APPROVED".to_owned()),
+                    review_decision_invalid: false,
+                    all_commits_signed: Some(true),
+                    is_cross_repository: Some(false),
+                    changed_files: Some(1),
+                    additions: Some(1),
+                    deletions: Some(0),
+                    files: vec!["case.txt".to_owned()],
+                    files_truncated: false,
+                    squash_commit_body: None,
+                },
+            );
+        }
+    };
+
+    seed_pr(
+        "act-case-upper-writer",
+        9960,
+        996,
+        pr_url_a,
+        "order-up/act-case-a",
+        head_a_lower.clone(),
+        base_a,
+        tree_a,
+    )
+    .await;
+    seed_pr(
+        "act-case-legacy-mixed",
+        9970,
+        997,
+        pr_url_b,
+        "order-up/act-case-b",
+        head_b_lower.clone(),
+        base_b,
+        tree_b,
+    )
+    .await;
+
+    // (a) Write routing marker via `record_expediter_human_merge_routing` with UPPERCASE expected_head.
+    let updated_a =
+        h.db.read_handle()
+            .run_by_id("act-case-upper-writer")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let route_req = order_up_db::RecordExpediterHumanMergeRoutingRequest::try_new(
+        order_up_db::RecordExpediterHumanMergeRoutingInput {
+            run_id: "act-case-upper-writer".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: pr_url_a.to_owned(),
+            branch: "order-up/act-case-a".to_owned(),
+            expected_head: head_a_upper.clone(),
+            expected_attempt: 1,
+            expected_updated: updated_a,
+            expected_owner: owner.clone(),
+            bound: "main_ci".to_owned(),
+            reason: "Main branch CI red".to_owned(),
+        },
+    )
+    .unwrap();
+    let route_res =
+        h.db.record_expediter_human_merge_routing_if_unheld(route_req)
+            .await
+            .unwrap();
+    assert!(matches!(
+        route_res,
+        order_up_db::ExpediterHumanMergeRoutingOutcome::Recorded
+    ));
+    let canonical_key_a = format!("auto-merge-routed:act-case-upper-writer:{head_a_lower}");
+    let upper_key_a = format!("auto-merge-routed:act-case-upper-writer:{head_a_upper}");
+    let stored_a =
+        h.db.setting_value(&canonical_key_a)
+            .await
+            .unwrap()
+            .expect("canonical lowercase routing key must be written");
+    assert_eq!(stored_a["head"], head_a_lower);
+    assert!(
+        h.db.setting_value(&upper_key_a).await.unwrap().is_none(),
+        "uppercase routing key must not be persisted separately"
+    );
+
+    // (b) Seed a pre-existing legacy mixed-case marker directly for PR #997.
+    let legacy_mixed_key_b = format!("auto-merge-routed:act-case-legacy-mixed:{head_b_upper}");
+    h.db.set_setting(
+        legacy_mixed_key_b,
+        json!({
+            "run_id": "act-case-legacy-mixed",
+            "head": head_b_upper,
+            "pr_url": pr_url_b,
+            "bound": "hourly_cap",
+            "reason": "Hourly merge cap reached",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        h.db.has_auto_merge_routed_marker("act-case-legacy-mixed", &head_b_lower)
+            .await
+            .unwrap(),
+        "legacy mixed-case marker must be detected by lowercase lookup"
+    );
+    assert!(
+        h.db.has_auto_merge_routed_marker("act-case-upper-writer", &head_a_upper)
+            .await
+            .unwrap(),
+        "canonical lowercase marker must be detected by uppercase lookup"
+    );
+
+    // Both ordinary `run_tick` enrollment AND Expediter Active auto-land sweep MUST
+    // honor BOTH markers and enqueue ZERO Land Queue entries.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let sweep = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::minutes(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep.actions_executed, 0,
+        "neither canonicalized nor legacy mixed-case routed PRs may be enrolled"
+    );
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), None, None, false, 20)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Atomic Expediter Land Queue tx MUST also reject the legacy mixed-case marker.
+    let updated_b =
+        h.db.read_handle()
+            .run_by_id("act-case-legacy-mixed")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_b =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:case-b".to_owned(),
+            json!({ "ok": true }),
+            1,
+            updated_b,
+            owner,
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 997,
+                pr_url: pr_url_b.to_owned(),
+                branch: "order-up/act-case-b".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head_b_lower,
+                patch_id: None,
+                run_id: Some("act-case-legacy-mixed".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        tx_b,
+        order_up_db::ExpediterLandAdmitOutcome::AlreadyRoutedToHumanMerge
+    ));
+    assert!(h
+        .db
+        .setting_value("land-authorization:case-b")
+        .await
+        .unwrap()
+        .is_none());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_transient_owner_review_refresh_failure_invalidates_cached_clean_evidence() {
+    use order_up_adapters::github::{
+        reduce_owner_reviews, OwnerReview, OwnerReviewSummary, RawOwnerReview,
+    };
+    use order_up_core::expediter::{ExpediterConfig, ExpediterMode};
+    use order_up_core::git_queue::VerificationIdentity;
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                pr_ci_grace_secs: 300,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_at = now - time::Duration::hours(6);
+    let stale_ts = order_up_core::format_utc_seconds(stale_at);
+    let reg = h.controller.config().load_registry();
+    let profile = reg.targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let owner = h.controller.config().owner.clone();
+
+    let head = "ef".repeat(20);
+    let base_sha = "5".repeat(40);
+    let tree_sha = "6".repeat(40);
+    let pr_url = "https://github.com/example/demo/pull/998";
+    *h.github.head_sha.lock().unwrap() = head.clone();
+
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-owner-timeout".to_owned()),
+            issue_id: 9980,
+            identifier: "ACT-TMO".to_owned(),
+            title: "Transient owner-review refresh failure".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-owner-timeout".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-owner-timeout".to_owned(),
+        head: Some(head.clone()),
+        base: Some(base_sha.clone()),
+        tree: Some(tree_sha.clone()),
+        pr_url: Some(pr_url.to_owned()),
+        published_head: Some(head.clone()),
+        published_branch: Some("order-up/act-timeout".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let coder_sess = Uuid::new_v4().to_string();
+    h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: "act-owner-timeout".to_owned(),
+        attempt: 1,
+        session: coder_sess.clone(),
+        base: base_sha.clone(),
+        bundle: String::new(),
+        provider: "codex".to_owned(),
+        model: "gpt-test".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: 2_000_000_000.0,
+        agent_id: None,
+        coder_family: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let ver_identity = VerificationIdentity {
+        base: Some(base_sha),
+        fingerprint: "fp-act-owner-timeout".to_owned(),
+        profile_hash: profile_hash.clone(),
+        stage_hash: None,
+        target_id: "demo".to_owned(),
+        tree: Some(tree_sha),
+    };
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-owner-timeout".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "full".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:00:00Z".to_owned(),
+        finished: Some("2026-01-01T00:01:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-owner-timeout".to_owned(),
+        attempt: 1,
+        round: 2,
+        kind: "review".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:01:00Z".to_owned(),
+        finished: Some("2026-01-01T00:02:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(
+            json!({
+                "role": "review",
+                "coder_session": coder_sess,
+                "review_session": Uuid::new_v4().to_string(),
+                "verdict": {
+                    "verdict": "pass",
+                    "findings": [],
+                    "within_task_scope": true,
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": ""
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-owner-timeout".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: stale_ts.clone(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // Null aggregate reviewDecision is permitted when owner reviews are verified clean.
+    h.github.landing_prs.lock().unwrap().insert(
+        998,
+        LandingPrInfo {
+            number: 998,
+            url: pr_url.to_owned(),
+            state: PullRequestState::Open,
+            is_draft: false,
+            head_ref_name: "order-up/act-timeout".to_owned(),
+            head_ref_oid: head.clone(),
+            base_ref_name: "main".to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "CLEAN".to_owned(),
+            checks: order_up_adapters::github::LandingChecksSummary::default(),
+            unresolved_review_threads: Some(0),
+            review_decision: None,
+            review_decision_invalid: false,
+            all_commits_signed: Some(true),
+            is_cross_repository: Some(false),
+            changed_files: Some(1),
+            additions: Some(1),
+            deletions: Some(0),
+            files: vec!["timeout.txt".to_owned()],
+            files_truncated: false,
+            squash_commit_body: None,
+        },
+    );
+
+    // 1. Seed initial clean owner feedback via `watch_open_prs` at T, and verify an
+    //    identical same-second repeat at T preserves the clean row.
+    let clean_reduced = reduce_owner_reviews(
+        vec![RawOwnerReview {
+            id: 801,
+            body: Some("LGTM".to_owned()),
+            submitted_at: "2026-12-12T10:00:00Z".to_owned(),
+            state: "APPROVED".to_owned(),
+        }],
+        vec![],
+        0,
+    );
+    *h.github.owner_review_summary.lock().unwrap() = clean_reduced.clone();
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now,
+    )
+    .await
+    .unwrap();
+    // Identical equal-second repeat preserves clean row:
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now,
+    )
+    .await
+    .unwrap();
+
+    // 2. Live dispatch guard BEFORE `pr_watch` runs again:
+    //    (a) Live REST timeout on `owner_reviews` MUST defer Active auto-land even though
+    //        cached `pr_owner_feedback` is still clean and `reviewDecision` is null.
+    h.github.owner_reviews_timeout.store(true, Ordering::SeqCst);
+    let sweep_live_tmo = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(sweep_live_tmo.actions_executed, 0);
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(998), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    //    (b) Live newly submitted `CHANGES_REQUESTED` with `reviewDecision: null` MUST defer
+    //        Active auto-land BEFORE `pr_watch` persists it.
+    h.github
+        .owner_reviews_timeout
+        .store(false, Ordering::SeqCst);
+    let cr_summary = OwnerReviewSummary {
+        reviews: vec![OwnerReview {
+            id: 802,
+            state: "CHANGES_REQUESTED".to_owned(),
+            body: "Please adjust".to_owned(),
+            submitted_at: "2026-12-12T11:00:00Z".to_owned(),
+            comments: vec![],
+        }],
+        approved_at: None,
+        ignored_non_owner: 0,
+        invalid_review_states: false,
+    };
+    *h.github.owner_review_summary.lock().unwrap() = cr_summary;
+    let sweep_live_cr = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(2))
+        .await
+        .unwrap();
+    assert_eq!(sweep_live_cr.actions_executed, 0);
+    assert!(h
+        .db
+        .read_handle()
+        .list_land_queue(Some("example/demo"), Some(998), None, false, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 3. Same-second tie rules in `pr_owner_feedback`:
+    //    (a) Equal-second clean -> CHANGES_REQUESTED at T overwrites clean row;
+    //        then equal-second CHANGES_REQUESTED -> clean at T MUST NOT erase CHANGES_REQUESTED!
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now,
+    )
+    .await
+    .unwrap();
+    *h.github.owner_review_summary.lock().unwrap() = clean_reduced.clone();
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now,
+    )
+    .await
+    .unwrap();
+    let updated_cr =
+        h.db.read_handle()
+            .run_by_id("act-owner-timeout")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let tx_cr_preserved =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:cr-tie".to_owned(),
+            json!({ "ok": true }),
+            1,
+            updated_cr.clone(),
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 998,
+                pr_url: pr_url.to_owned(),
+                branch: "order-up/act-timeout".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head.clone(),
+                patch_id: None,
+                run_id: Some("act-owner-timeout".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_cr_preserved,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "equal-second clean write must NOT erase CHANGES_REQUESTED, got: {tx_cr_preserved:?}"
+    );
+
+    //    (b) Advance to T+2s clean, then equal-second non-Malformed REST timeout at T+2s
+    //        MUST overwrite clean -> INVALID; then equal-second failure -> clean at T+2s
+    //        AND older-write clean at T+1s MUST BOTH preserve INVALID!
+    let t_clean = now + time::Duration::seconds(2);
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        t_clean,
+    )
+    .await
+    .unwrap();
+    h.github.owner_reviews_timeout.store(true, Ordering::SeqCst);
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        t_clean,
+    )
+    .await
+    .unwrap();
+    h.github
+        .owner_reviews_timeout
+        .store(false, Ordering::SeqCst);
+    // Equal-second failure -> clean at T+2s must NOT erase INVALID:
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        t_clean,
+    )
+    .await
+    .unwrap();
+    // Older write at T+1s must NOT erase INVALID:
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+
+    // Sweep AND both atomic DB admission transactions MUST reject the invalidated row!
+    let sweep_after_tmo = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(4))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_after_tmo.actions_executed, 0,
+        "persisted INVALID row after non-Malformed REST timeout must block Active sweep"
+    );
+    let tx_land =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:owner-tmo".to_owned(),
+            json!({ "ok": true }),
+            1,
+            updated_cr.clone(),
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 998,
+                pr_url: pr_url.to_owned(),
+                branch: "order-up/act-timeout".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head.clone(),
+                patch_id: None,
+                run_id: Some("act-owner-timeout".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_land,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "atomic land tx must reject cached row invalidated by REST timeout, got: {tx_land:?}"
+    );
+    assert!(h
+        .db
+        .setting_value("land-authorization:owner-tmo")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Atomic CI revision tx MUST also reject the invalidated owner feedback row even when
+    // a matching grace-elapsed failing CI observation exists.
+    let ci_check_hash = order_up_core::expediter::ci_check_identity("cargo test");
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-owner-timeout".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::format_utc_seconds(now + time::Duration::seconds(3)),
+        checks_json: json!({
+            "9981": {
+                "name": "cargo test",
+                "name_hash": ci_check_hash,
+                "completed": stale_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let ci_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: 9981,
+                identifier: "ACT-TMO".to_owned(),
+                title: "CI revise blocked by timeout invalidation".to_owned(),
+                instructions: "Fix failing CI.".to_owned(),
+                fingerprint: "fp-owner-tmo-ci".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash,
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(
+                    json!({
+                        "inputs": {
+                            "kind": order_up_core::lessons::PR_REVISE_TASK,
+                            "pr_number": 998,
+                            "pr_url": pr_url,
+                            "head_branch": "order-up/act-timeout",
+                            "queued_head": head,
+                            "auto_revise_batch_key": "batch-owner-tmo-ci",
+                        }
+                    })
+                    .to_string(),
+                ),
+                feedback_parent: Some("act-owner-timeout".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: "act-owner-timeout".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 998,
+            normalized_pr_url: pr_url.to_owned(),
+            head_branch: "order-up/act-timeout".to_owned(),
+            tracked_head: head.clone(),
+            batch_key: "batch-owner-tmo-ci".to_owned(),
+            review_count: 0,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: now.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner.clone(),
+                expected_failed_identities: vec![ci_check_hash],
+                ci_grace_secs: 300,
+                now_nanos: None,
+            }),
+        })
+        .unwrap();
+    assert!(matches!(
+        h.db.admit_auto_revise_run(ci_req).await.unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    //    (c) Equal-second handled CR batch -> different unhandled CR batch at T+4s
+    //        MUST mark conflicting equal-second evidence INVALID rather than letting the
+    //        old handled batch hide the new unhandled batch!
+    let t_batch_tie = now + time::Duration::seconds(4);
+    let handled_batch_key = order_up_core::pr_advance::review_batch_key(pr_url, &head, &[802]);
+    let mut handled_ledger = order_up_core::pr_advance::AutoReviseLedger::default();
+    let open_set: std::collections::BTreeSet<String> = [pr_url.to_owned()].into_iter().collect();
+    handled_ledger.record_queued(
+        pr_url.to_owned(),
+        handled_batch_key,
+        "prior-handled-revise".to_owned(),
+        now.unix_timestamp(),
+        &open_set,
+    );
+    h.db.set_setting(
+        order_up_core::pr_advance::PR_AUTO_REVISE_SETTING_KEY.to_owned(),
+        serde_json::to_value(&handled_ledger).unwrap(),
+    )
+    .await
+    .unwrap();
+    *h.github.owner_review_summary.lock().unwrap() = OwnerReviewSummary {
+        reviews: vec![OwnerReview {
+            id: 802,
+            state: "CHANGES_REQUESTED".to_owned(),
+            body: "Old handled batch".to_owned(),
+            submitted_at: "2026-12-12T11:00:00Z".to_owned(),
+            comments: vec![],
+        }],
+        approved_at: None,
+        ignored_non_owner: 0,
+        invalid_review_states: false,
+    };
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        t_batch_tie,
+    )
+    .await
+    .unwrap();
+    *h.github.owner_review_summary.lock().unwrap() = OwnerReviewSummary {
+        reviews: vec![OwnerReview {
+            id: 803,
+            state: "CHANGES_REQUESTED".to_owned(),
+            body: "New unhandled batch at same second".to_owned(),
+            submitted_at: "2026-12-12T11:00:01Z".to_owned(),
+            comments: vec![],
+        }],
+        approved_at: None,
+        ignored_non_owner: 0,
+        invalid_review_states: false,
+    };
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        t_batch_tie,
+    )
+    .await
+    .unwrap();
+    let tx_batch_tie =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:batch-tie".to_owned(),
+            json!({ "ok": true }),
+            1,
+            updated_cr.clone(),
+            owner.clone(),
+            order_up_db::EnqueueLandRequest {
+                repository: "example/demo".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_number: 998,
+                pr_url: pr_url.to_owned(),
+                branch: "order-up/act-timeout".to_owned(),
+                base_branch: "main".to_owned(),
+                queued_head: head.clone(),
+                patch_id: None,
+                run_id: Some("act-owner-timeout".to_owned()),
+                queued_by: "controller".to_owned(),
+                depends_on_pr: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_batch_tie,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "conflicting equal-second handled->unhandled CR batch must become INVALID, got: {tx_batch_tie:?}"
+    );
+    *h.github.owner_review_summary.lock().unwrap() = clean_reduced;
+
+    // 4. Positive recovery control: strictly newer clean refresh at T+10s recovers cleanly!
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-owner-timeout".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::format_utc_seconds(now + time::Duration::seconds(10)),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    let _ = order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        now + time::Duration::seconds(10),
+    )
+    .await
+    .unwrap();
+    let sweep_ok = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(6))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_ok.actions_executed, 1,
+        "strictly newer clean owner feedback refresh must recover Active auto-land enrollment"
+    );
+    assert_eq!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(998), None, true, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_ci_observed_timestamp_and_owner_feedback_utc_normalization() {
+    use order_up_core::expediter::{ExpediterConfig, ExpediterMode};
+    use order_up_core::git_queue::VerificationIdentity;
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            let pf = cfg.projects_file.clone().unwrap();
+            let existing = std::fs::read_to_string(&pf).unwrap();
+            std::fs::write(
+                &pf,
+                format!("{existing}\n[targets.demo.merge]\nmode = \"review\"\n"),
+            )
+            .unwrap();
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                pr_ci_grace_secs: 300,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let stale_at = now - time::Duration::hours(6);
+    let stale_ts = order_up_core::format_utc_seconds(stale_at);
+    let reg = h.controller.config().load_registry();
+    let profile = reg.targets["demo"].clone();
+    let profile_hash = profile.digest();
+    let owner = h.controller.config().owner.clone();
+
+    let head = "bc".repeat(20);
+    let base_sha = "7".repeat(40);
+    let tree_sha = "8".repeat(40);
+    let pr_url = "https://github.com/example/demo/pull/999";
+
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ts-norm".to_owned()),
+            issue_id: 9990,
+            identifier: "ACT-TSNORM".to_owned(),
+            title: "CI observed timestamp & owner feedback UTC normalization".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ts-norm".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ts-norm".to_owned(),
+        head: Some(head.clone()),
+        base: Some(base_sha.clone()),
+        tree: Some(tree_sha.clone()),
+        pr_url: Some(pr_url.to_owned()),
+        published_head: Some(head.clone()),
+        published_branch: Some("order-up/act-ts-norm".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let coder_sess = Uuid::new_v4().to_string();
+    h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+        run_id: "act-ts-norm".to_owned(),
+        attempt: 1,
+        session: coder_sess.clone(),
+        base: base_sha.clone(),
+        bundle: String::new(),
+        provider: "codex".to_owned(),
+        model: "gpt-test".to_owned(),
+        preferences_json: "{}".to_owned(),
+        deadline_unix: 2_000_000_000.0,
+        agent_id: None,
+        coder_family: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+    let ver_identity = VerificationIdentity {
+        base: Some(base_sha),
+        fingerprint: "fp-act-ts-norm".to_owned(),
+        profile_hash: profile_hash.clone(),
+        stage_hash: None,
+        target_id: "demo".to_owned(),
+        tree: Some(tree_sha),
+    };
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-ts-norm".to_owned(),
+        attempt: 1,
+        round: 1,
+        kind: "full".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:00:00Z".to_owned(),
+        finished: Some("2026-01-01T00:01:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(serde_json::to_string(&ver_identity).unwrap()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: "act-ts-norm".to_owned(),
+        attempt: 1,
+        round: 2,
+        kind: "review".to_owned(),
+        head: Some(head.clone()),
+        started: "2026-01-01T00:01:00Z".to_owned(),
+        finished: Some("2026-01-01T00:02:00Z".to_owned()),
+        outcome: Some("pass".to_owned()),
+        detail: Some(
+            json!({
+                "role": "review",
+                "coder_session": coder_sess,
+                "review_session": Uuid::new_v4().to_string(),
+                "verdict": {
+                    "verdict": "pass",
+                    "findings": [],
+                    "within_task_scope": true,
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": ""
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    h.github.landing_prs.lock().unwrap().insert(
+        999,
+        LandingPrInfo {
+            number: 999,
+            url: pr_url.to_owned(),
+            state: PullRequestState::Open,
+            is_draft: false,
+            head_ref_name: "order-up/act-ts-norm".to_owned(),
+            head_ref_oid: head.clone(),
+            base_ref_name: "main".to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "CLEAN".to_owned(),
+            checks: order_up_adapters::github::LandingChecksSummary::default(),
+            unresolved_review_threads: Some(0),
+            review_decision: Some("APPROVED".to_owned()),
+            review_decision_invalid: false,
+            all_commits_signed: Some(true),
+            is_cross_repository: Some(false),
+            changed_files: Some(1),
+            additions: Some(1),
+            deletions: Some(0),
+            files: vec!["ts.txt".to_owned()],
+            files_truncated: false,
+            squash_commit_body: None,
+        },
+    );
+
+    // Seed clean owner feedback initially.
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ts-norm".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        owner: owner.clone(),
+        observed: stale_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    let updated =
+        h.db.read_handle()
+            .run_by_id("act-ts-norm")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let make_land_req = || order_up_db::EnqueueLandRequest {
+        repository: "example/demo".to_owned(),
+        target_id: "demo".to_owned(),
+        pr_number: 999,
+        pr_url: pr_url.to_owned(),
+        branch: "order-up/act-ts-norm".to_owned(),
+        base_branch: "main".to_owned(),
+        queued_head: head.clone(),
+        patch_id: None,
+        run_id: Some("act-ts-norm".to_owned()),
+        queued_by: "controller".to_owned(),
+        depends_on_pr: None,
+    };
+
+    // Part 1a: `upsert_pr_ci_observation` rejects malformed `observed` (including
+    // arbitrary separator bytes like `X`) at write time, AND a legacy malformed
+    // `pr_ci_observations.observed` row with `checks = "{}"` MUST fail closed in
+    // BOTH sweep collection AND the atomic Land Queue transaction.
+    for bad_obs in [
+        "not-a-timestamp",
+        "2026-12-30X11:00:00Z",
+        " 2026-12-30T11:00:00Z",
+        "2026-12-30T11:00:00Z\n",
+    ] {
+        assert!(
+            h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+                run_id: "act-ts-norm".to_owned(),
+                attempt: 1,
+                head: head.clone(),
+                pr_url: pr_url.to_owned(),
+                observed: bad_obs.to_owned(),
+                checks_json: "{}".to_owned(),
+            })
+            .await
+            .is_err(),
+            "upsert_pr_ci_observation must reject malformed timestamp {bad_obs:?}"
+        );
+    }
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ts-norm".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: stale_ts.clone(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    for bad_stored in [
+        "not-a-timestamp",
+        "2026-12-30X11:00:00Z",
+        " 2026-12-30T11:00:00Z",
+        "2026-12-30T11:00:00Z\n",
+    ] {
+        h.db.set_pr_ci_observation_observed_for_test(
+            "act-ts-norm".to_owned(),
+            1,
+            bad_stored.to_owned(),
+        )
+        .await
+        .unwrap();
+        let sweep_bad_ci_ts = h.controller.run_expediter_sweep_now(now).await.unwrap();
+        assert_eq!(
+            sweep_bad_ci_ts.actions_executed, 0,
+            "malformed pr_ci_observations.observed ({bad_stored:?}) with checks={{}} must block Active auto-land sweep"
+        );
+        let tx_bad_ci_land =
+            h.db.enqueue_land_pr_if_unheld(
+                "land-authorization:bad-ci-ts".to_owned(),
+                json!({ "ok": true }),
+                1,
+                updated.clone(),
+                owner.clone(),
+                make_land_req(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            tx_bad_ci_land,
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ));
+        assert!(h
+            .db
+            .setting_value("land-authorization:bad-ci-ts")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    // Part 1b: Malformed `pr_ci_observations.observed` with a failing check carrying a
+    // VALID grace-elapsed `completed` timestamp MUST fail closed in BOTH sweep AND the
+    // atomic CI revision transaction.
+    let ci_check_hash = order_up_core::expediter::ci_check_identity("cargo test");
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ts-norm".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: "2026-12-30T11:00:00Z".to_owned(),
+        checks_json: json!({
+            "9991": {
+                "name": "cargo test",
+                "name_hash": ci_check_hash,
+                "completed": stale_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.set_pr_ci_observation_observed_for_test(
+        "act-ts-norm".to_owned(),
+        1,
+        "2026-12-30T11:00:00Z\n".to_owned(),
+    )
+    .await
+    .unwrap();
+    let ci_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: 9991,
+                identifier: "ACT-TSNORM".to_owned(),
+                title: "CI revise blocked by malformed observed".to_owned(),
+                instructions: "Fix failing CI.".to_owned(),
+                fingerprint: "fp-bad-ci-observed".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(
+                    json!({
+                        "inputs": {
+                            "kind": order_up_core::lessons::PR_REVISE_TASK,
+                            "pr_number": 999,
+                            "pr_url": pr_url,
+                            "head_branch": "order-up/act-ts-norm",
+                            "queued_head": head,
+                            "auto_revise_batch_key": "batch-bad-ci-observed",
+                        }
+                    })
+                    .to_string(),
+                ),
+                feedback_parent: Some("act-ts-norm".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: "act-ts-norm".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 999,
+            normalized_pr_url: pr_url.to_owned(),
+            head_branch: "order-up/act-ts-norm".to_owned(),
+            tracked_head: head.clone(),
+            batch_key: "batch-bad-ci-observed".to_owned(),
+            review_count: 0,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: now.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner.clone(),
+                expected_failed_identities: vec![ci_check_hash],
+                ci_grace_secs: 300,
+                now_nanos: None,
+            }),
+        })
+        .unwrap();
+    let sweep_bad_ci_revise = h
+        .controller
+        .run_expediter_sweep_now(now + time::Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_bad_ci_revise.actions_executed, 0,
+        "malformed pr_ci_observations.observed with failing check must block Active CI revise sweep"
+    );
+    assert!(matches!(
+        h.db.admit_auto_revise_run(ci_req).await.unwrap(),
+        order_up_db::AutoReviseAdmitOutcome::ParentStale
+    ));
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // Part 1c: CI observation UTC offset AND lowercase `t` ordering — a stored failing
+    // observation at `2026-12-30t11:00:00Z` (lowercase `t`, which SQLite strftime returns
+    // NULL for!) or `2026-12-30T13:00:00+02:00` (`11:00:00Z`) MUST NOT be overwritten by
+    // an older clean write (`10:00:00Z` or `12:00:00+02:00`) or an equal-second clean
+    // write (`11:00:00Z`, preserving strict newer-only policy), while a strictly newer
+    // clean write (`07:00:01-04:00` == `11:00:01Z`) succeeds!
+    for stored_fail_ts in ["2026-12-30t11:00:00Z", "2026-12-30T13:00:00+02:00"] {
+        h.db.set_pr_ci_observation_observed_for_test(
+            "act-ts-norm".to_owned(),
+            1,
+            stored_fail_ts.to_owned(),
+        )
+        .await
+        .unwrap();
+        // Older clean writes (`10:00:00Z` and `12:00:00+02:00` == `10:00:00Z`) MUST be ignored:
+        for stale_clean in ["2026-12-30T10:00:00Z", "2026-12-30T12:00:00+02:00"] {
+            h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+                run_id: "act-ts-norm".to_owned(),
+                attempt: 1,
+                head: head.clone(),
+                pr_url: pr_url.to_owned(),
+                observed: stale_clean.to_owned(),
+                checks_json: "{}".to_owned(),
+            })
+            .await
+            .unwrap();
+        }
+        // Equal-second clean (`11:00:00Z`) MUST also be ignored (strict >):
+        h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+            run_id: "act-ts-norm".to_owned(),
+            attempt: 1,
+            head: head.clone(),
+            pr_url: pr_url.to_owned(),
+            observed: "2026-12-30T11:00:00Z".to_owned(),
+            checks_json: "{}".to_owned(),
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                h.db.enqueue_land_pr_if_unheld(
+                    "land-authorization:ci-stale-offset".to_owned(),
+                    json!({ "ok": true }),
+                    1,
+                    updated.clone(),
+                    owner.clone(),
+                    make_land_req(),
+                )
+                .await
+                .unwrap(),
+                order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+            ),
+            "stale/equal-second clean CI write must NOT overwrite stored failing CI at {stored_fail_ts:?}"
+        );
+    }
+    // Strictly newer clean (`07:00:01-04:00` == `11:00:01Z` > `11:00:00Z`) recovers cleanly:
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ts-norm".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: "2026-12-30T07:00:01-04:00".to_owned(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            h.db.enqueue_land_pr_if_unheld(
+                "land-authorization:ci-newer-offset".to_owned(),
+                json!({ "ok": true }),
+                1,
+                updated,
+                owner.clone(),
+                make_land_req(),
+            )
+            .await
+            .unwrap(),
+            order_up_db::ExpediterLandAdmitOutcome::Enqueued(ref out)
+                if matches!(out.as_ref(), order_up_db::EnqueueLandOutcome::Queued(_))
+        ),
+        "strictly newer clean CI observation with -04:00 offset must recover cleanly"
+    );
+
+    // Part 2 (UTC normalization tests) on a cleanly isolated run `act-ts-norm-utc`.
+    let head2 = "de".repeat(20);
+    let pr_url2 = "https://github.com/example/demo/pull/1000";
+    h.db.mutations().clock().pin(Some(stale_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ts-norm-utc".to_owned()),
+            issue_id: 9992,
+            identifier: "ACT-TSUTC".to_owned(),
+            title: "Owner feedback UTC second normalization".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ts-norm-utc".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash,
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ts-norm-utc".to_owned(),
+        head: Some(head2.clone()),
+        base: Some("7".repeat(40)),
+        tree: Some("8".repeat(40)),
+        pr_url: Some(pr_url2.to_owned()),
+        published_head: Some(head2.clone()),
+        published_branch: Some("order-up/act-ts-utc".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ts-norm-utc".to_owned(),
+        attempt: 1,
+        head: head2.clone(),
+        pr_url: pr_url2.to_owned(),
+        observed: stale_ts,
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+    let updated2 =
+        h.db.read_handle()
+            .run_by_id("act-ts-norm-utc")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated;
+    let make_land_req2 = || order_up_db::EnqueueLandRequest {
+        repository: "example/demo".to_owned(),
+        target_id: "demo".to_owned(),
+        pr_number: 1000,
+        pr_url: pr_url2.to_owned(),
+        branch: "order-up/act-ts-utc".to_owned(),
+        base_branch: "main".to_owned(),
+        queued_head: head2.clone(),
+        patch_id: None,
+        run_id: Some("act-ts-norm-utc".to_owned()),
+        queued_by: "controller".to_owned(),
+        depends_on_pr: None,
+    };
+
+    // Part 2a: Unparseable `req.observed` (including malformed `X` separator and
+    // leading/trailing whitespace) MUST be rejected by `upsert_pr_owner_feedback`.
+    for bad_fb_ts in [
+        "not-an-rfc3339-timestamp",
+        "2026-12-30X10:00:00Z",
+        " 2026-12-30T10:00:00Z",
+        "2026-12-30T10:00:00Z\n",
+    ] {
+        assert!(
+            h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+                run_id: "act-ts-norm-utc".to_owned(),
+                attempt: 1,
+                head: head2.clone(),
+                pr_url: pr_url2.to_owned(),
+                owner: owner.clone(),
+                observed: bad_fb_ts.to_owned(),
+                reviews_json: "[]".to_owned(),
+            })
+            .await
+            .is_err(),
+            "upsert_pr_owner_feedback must reject malformed timestamp {bad_fb_ts:?}"
+        );
+    }
+
+    // Part 2b: Equivalent UTC instants (`+00:00` and lowercase `t` vs `Z`):
+    // Seed `CHANGES_REQUESTED`, simulate legacy stored `+00:00` AND lowercase `t`
+    // (`2026-12-30t10:00:00Z`), verify older clean (`09:00:00Z`) does NOT overwrite,
+    // and equal-second clean (`2026-12-30T10:00:00Z`) triggers conflicting-tie INVALID!
+    for (seed_ts, legacy_stored_ts, older_clean_ts) in [
+        (
+            "2026-12-30T09:59:00Z",
+            "2026-12-30T09:59:00+00:00",
+            "2026-12-30T09:58:00Z",
+        ),
+        (
+            "2026-12-30T10:00:00Z",
+            "2026-12-30t10:00:00Z",
+            "2026-12-30T09:59:30Z",
+        ),
+    ] {
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: "act-ts-norm-utc".to_owned(),
+            attempt: 1,
+            head: head2.clone(),
+            pr_url: pr_url2.to_owned(),
+            owner: owner.clone(),
+            observed: seed_ts.to_owned(),
+            reviews_json: r#"[{"id":901,"state":"CHANGES_REQUESTED","body":"fix","submitted_at":"2026-12-30T09:59:00Z","comments":[]}]"#.to_owned(),
+        })
+        .await
+        .unwrap();
+        h.db.set_pr_owner_feedback_observed_for_test(
+            "act-ts-norm-utc".to_owned(),
+            1,
+            legacy_stored_ts.to_owned(),
+        )
+        .await
+        .unwrap();
+        // Older clean write MUST NOT overwrite stored lowercase `t` or `+00:00`:
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: "act-ts-norm-utc".to_owned(),
+            attempt: 1,
+            head: head2.clone(),
+            pr_url: pr_url2.to_owned(),
+            owner: owner.clone(),
+            observed: older_clean_ts.to_owned(),
+            reviews_json: "[]".to_owned(),
+        })
+        .await
+        .unwrap();
+        // Equal-second clean write MUST mark conflicting tie INVALID:
+        h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+            run_id: "act-ts-norm-utc".to_owned(),
+            attempt: 1,
+            head: head2.clone(),
+            pr_url: pr_url2.to_owned(),
+            owner: owner.clone(),
+            observed: seed_ts.to_owned(),
+            reviews_json: "[]".to_owned(),
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                h.db.enqueue_land_pr_if_unheld(
+                    "land-authorization:utc-eq".to_owned(),
+                    json!({ "ok": true }),
+                    1,
+                    updated2.clone(),
+                    owner.clone(),
+                    make_land_req2(),
+                )
+                .await
+                .unwrap(),
+                order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+            ),
+            "clean Z write must NOT overwrite conflicting feedback stored at {legacy_stored_ts:?}"
+        );
+    }
+
+    // Stored malformed `X` separator and whitespace-padded timestamps on
+    // `pr_owner_feedback` MUST also fail closed at read time, then safely recover
+    // when a valid refresh arrives!
+    for bad_stored_fb_ts in [
+        "2026-12-30X10:00:00Z",
+        " 2026-12-30T10:00:00Z",
+        "2026-12-30T10:00:00Z\n",
+    ] {
+        h.db.set_pr_owner_feedback_observed_for_test(
+            "act-ts-norm-utc".to_owned(),
+            1,
+            bad_stored_fb_ts.to_owned(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                h.db.enqueue_land_pr_if_unheld(
+                    "land-authorization:utc-bad-sep".to_owned(),
+                    json!({ "ok": true }),
+                    1,
+                    updated2.clone(),
+                    owner.clone(),
+                    make_land_req2(),
+                )
+                .await
+                .unwrap(),
+                order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+            ),
+            "stored malformed pr_owner_feedback.observed ({bad_stored_fb_ts:?}) must fail closed"
+        );
+    }
+    // Re-seed INVALID at 10:00:00Z so Part 2c tests older +02:00 write against valid 10:00:00Z:
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ts-norm-utc".to_owned(),
+        attempt: 1,
+        head: head2.clone(),
+        pr_url: pr_url2.to_owned(),
+        owner: owner.clone(),
+        observed: "2026-12-30T10:00:00Z".to_owned(),
+        reviews_json: r#"[{"id":0,"state":"INVALID"}]"#.to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // Part 2c: Older instant with a LARGER lexical string (`2026-12-30T11:30:00+02:00` ==
+    // `09:30:00Z` < `10:00:00Z`) MUST be rejected by older-write protection!
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ts-norm-utc".to_owned(),
+        attempt: 1,
+        head: head2.clone(),
+        pr_url: pr_url2.to_owned(),
+        owner: owner.clone(),
+        observed: "2026-12-30T11:30:00+02:00".to_owned(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            h.db.enqueue_land_pr_if_unheld(
+                "land-authorization:utc-older-offset".to_owned(),
+                json!({ "ok": true }),
+                1,
+                updated2.clone(),
+                owner.clone(),
+                make_land_req2(),
+            )
+            .await
+            .unwrap(),
+            order_up_db::ExpediterLandAdmitOutcome::SourceRunStale
+        ),
+        "older UTC instant encoded with +02:00 offset must NOT overwrite newer INVALID row"
+    );
+
+    // Part 2d: Strictly newer instant with a SMALLER lexical string (`2026-12-30T06:00:01-04:00`
+    // == `10:00:01Z` > `10:00:00Z`) MUST recover cleanly and allow atomic land enrollment!
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-ts-norm-utc".to_owned(),
+        attempt: 1,
+        head: head2.clone(),
+        pr_url: pr_url2.to_owned(),
+        owner: owner.clone(),
+        observed: "2026-12-30T06:00:01-04:00".to_owned(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    let tx_recovered =
+        h.db.enqueue_land_pr_if_unheld(
+            "land-authorization:utc-newer-offset".to_owned(),
+            json!({ "ok": true }),
+            1,
+            updated2,
+            owner,
+            make_land_req2(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            tx_recovered,
+            order_up_db::ExpediterLandAdmitOutcome::Enqueued(ref out)
+                if matches!(out.as_ref(), order_up_db::EnqueueLandOutcome::Queued(_))
+        ),
+        "strictly newer UTC instant encoded with -04:00 offset must recover cleanly, got: {tx_recovered:?}"
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_live_ci_completed_at_rejects_padded_and_x_separators_and_accepts_fractional() {
+    use order_up_adapters::github::{CheckRunSummary, RequiredCiReport};
+    use order_up_core::expediter::{ExpediterConfig, ExpediterMode};
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                pr_ci_grace_secs: 300,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let now = OffsetDateTime::now_utc();
+    let elapsed_at = now - time::Duration::seconds(900);
+    let elapsed_ts = order_up_core::format_utc_seconds(elapsed_at);
+    let elapsed_frac_ts = format!(
+        "{}.500Z",
+        elapsed_ts.trim_end_matches("+00:00").trim_end_matches('Z')
+    );
+    let elapsed_x_ts = elapsed_ts.replacen('T', "X", 1);
+    let elapsed_padded_ts = format!("{elapsed_ts}\n");
+    let elapsed_leading_ts = format!(" {elapsed_ts}");
+
+    let reg = h.controller.config().load_registry();
+    let profile = reg.targets["demo"].clone();
+    let owner = h.controller.config().owner.clone();
+    let head = "fa".repeat(20);
+    let pr_url = "https://github.com/example/demo/pull/1001";
+    let check_name = "cargo test";
+    let check_hash = order_up_core::expediter::ci_check_identity(check_name);
+
+    h.db.mutations().clock().pin(Some(elapsed_at));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-live-ci-ts".to_owned()),
+            issue_id: 10010,
+            identifier: "ACT-LIVECI".to_owned(),
+            title: "Live CI completed_at strict validation".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-live-ci-ts".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-live-ci-ts".to_owned(),
+        head: Some(head.clone()),
+        base: Some("1".repeat(40)),
+        tree: Some("2".repeat(40)),
+        pr_url: Some(pr_url.to_owned()),
+        published_head: Some(head.clone()),
+        published_branch: Some("order-up/act-live-ci-ts".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-live-ci-ts".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        owner,
+        observed: elapsed_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-live-ci-ts".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: elapsed_ts.clone(),
+        checks_json: json!({
+            "10011": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": elapsed_ts,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(
+        1001,
+        LandingPrInfo {
+            number: 1001,
+            url: pr_url.to_owned(),
+            state: PullRequestState::Open,
+            is_draft: false,
+            head_ref_name: "order-up/act-live-ci-ts".to_owned(),
+            head_ref_oid: head.clone(),
+            base_ref_name: "main".to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "UNSTABLE".to_owned(),
+            checks: order_up_adapters::github::LandingChecksSummary {
+                passed: 0,
+                pending: 0,
+                failed: vec!["cargo test (FAILURE)".to_owned()],
+                incomplete: false,
+                rollup_absent: false,
+            },
+            unresolved_review_threads: Some(0),
+            review_decision: None,
+            review_decision_invalid: false,
+            all_commits_signed: Some(true),
+            is_cross_repository: Some(false),
+            changed_files: Some(1),
+            additions: Some(1),
+            deletions: Some(0),
+            files: vec!["src/lib.rs".to_owned()],
+            files_truncated: false,
+            squash_commit_body: None,
+        },
+    );
+
+    let set_live_report = |completed_at: String| {
+        h.github.required_ci_by_pr.lock().unwrap().insert(
+            (1001, head.clone()),
+            RequiredCiReport {
+                single_job_failures: vec![CheckRunSummary {
+                    database_id: 10011,
+                    name: check_name.to_owned(),
+                    status: "COMPLETED".to_owned(),
+                    conclusion: Some("FAILURE".to_owned()),
+                    completed_at: Some(completed_at),
+                    details_url: "https://github.com/example/demo/actions/runs/1/job/10011"
+                        .to_owned(),
+                    workflow_run_id: Some(1),
+                    run_attempt: Some(1),
+                }],
+                groups: std::collections::BTreeMap::new(),
+            },
+        );
+    };
+
+    // Malformed `X`-separator, trailing-newline, leading-space, and out-of-range live
+    // `completed_at` values MUST all defer Active CI revision with ZERO queued runs!
+    for (idx, bad_live_ts) in [
+        elapsed_x_ts,
+        elapsed_padded_ts,
+        elapsed_leading_ts,
+        "9999-12-31T23:59:59-01:00".to_owned(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        set_live_report(bad_live_ts.clone());
+        let sweep = h
+            .controller
+            .run_expediter_sweep_now(now + time::Duration::hours((2 * idx) as i64))
+            .await
+            .unwrap();
+        assert_eq!(
+            sweep.actions_executed, 0,
+            "malformed live completed_at {bad_live_ts:?} must defer Active CI revision"
+        );
+        assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+    }
+
+    // Subsecond live `completed_at` grace boundary isolated from sweep suppression:
+    // Seed an ALREADY grace-elapsed SQLite observation (`T_old_fail = base_sec - 10m`)
+    // so sweep evaluation DOES emit `EnqueueReviseForCi` and reaches live dispatch,
+    // while GitHub returns a NEWER same-name live failure at `T_fail = ...:00.900Z`!
+    // - On Run A (`act-live-ci-ts`, PR #1001) at `T_early = T_fail + 299.2s`
+    //   (`...:05:00.100Z`), sweep emits the proposal and live dispatch MUST defer
+    //   specifically on the 299.2s fractional live `completed_at` (0 queued runs).
+    // - On independent Run B (`act-live-ci-ts-exact`, PR #1003, no cooldown
+    //   interference) at `T_exact = T_fail + 300.0s` (`...:05:00.900Z`), sweep emits
+    //   the proposal and live dispatch MUST admit cleanly (1 queued run).
+    let base_sec = (now + time::Duration::hours(12))
+        .replace_nanosecond(0)
+        .unwrap();
+    let t_old_fail = base_sec - time::Duration::minutes(10);
+    let t_old_fail_str = order_up_core::try_format_utc_rfc3339(t_old_fail).unwrap();
+    let t_fail = base_sec.replace_nanosecond(900_000_000).unwrap();
+    let t_early = (base_sec + time::Duration::seconds(300))
+        .replace_nanosecond(100_000_000)
+        .unwrap();
+    let t_exact = (base_sec + time::Duration::seconds(300))
+        .replace_nanosecond(900_000_000)
+        .unwrap();
+    let t_fail_str = order_up_core::try_format_utc_rfc3339(t_fail).unwrap();
+    let t_obs_str = order_up_core::format_utc_seconds(base_sec + time::Duration::seconds(60));
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-live-ci-ts".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: t_obs_str.clone(),
+        checks_json: json!({
+            "10011": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": t_old_fail_str,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    set_live_report(t_fail_str.clone());
+
+    // 299.2s elapsed (`12:05:00.100Z` vs live `12:00:00.900Z`) with already-elapsed DB
+    // observation -> sweep MUST emit 1 proposal and live check MUST defer it!
+    let sweep_early = h.controller.run_expediter_sweep_now(t_early).await.unwrap();
+    assert_eq!(
+        sweep_early.proposals_recorded, 1,
+        "already-elapsed DB observation must reach live dispatch so live 299.2s check is tested"
+    );
+    assert_eq!(sweep_early.actions_deferred, 1);
+    assert_eq!(
+        sweep_early.actions_executed, 0,
+        "299.2s live completed_at must NOT pass 300s CI grace due to second truncation"
+    );
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // Direct atomic DB CI revision tx with `t_fail_str` persisted in `pr_ci_observations`
+    // at 299.2s elapsed MUST ALSO return ParentStale!
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-live-ci-ts".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::format_utc_seconds(base_sec + time::Duration::seconds(90)),
+        checks_json: json!({
+            "10011": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": t_fail_str,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let owner_for_tx = h.controller.config().owner.clone();
+    let early_tx_req =
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: 10012,
+                identifier: "ACT-LIVECI".to_owned(),
+                title: "Premature fractional grace".to_owned(),
+                instructions: "Fix failing CI.".to_owned(),
+                fingerprint: "fp-act-live-ci-early".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(
+                    json!({
+                        "inputs": {
+                            "kind": order_up_core::lessons::PR_REVISE_TASK,
+                            "pr_number": 1001,
+                            "pr_url": pr_url,
+                            "head_branch": "order-up/act-live-ci-ts",
+                            "queued_head": head,
+                            "auto_revise_batch_key": "batch-live-ci-early",
+                        }
+                    })
+                    .to_string(),
+                ),
+                feedback_parent: Some("act-live-ci-ts".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: "act-live-ci-ts".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 1001,
+            normalized_pr_url: pr_url.to_owned(),
+            head_branch: "order-up/act-live-ci-ts".to_owned(),
+            tracked_head: head.clone(),
+            batch_key: "batch-live-ci-early".to_owned(),
+            review_count: 0,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: t_early.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner_for_tx.clone(),
+                expected_failed_identities: vec![check_hash.clone()],
+                ci_grace_secs: 300,
+                now_nanos: Some(t_early.unix_timestamp_nanos()),
+            }),
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            h.db.admit_auto_revise_run(early_tx_req).await.unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::ParentStale
+        ),
+        "atomic CI tx at 299.2s elapsed must reject premature fractional grace"
+    );
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // Independent Run B (`act-live-ci-ts-exact`, PR #1003) with already-elapsed DB
+    // observation + same newer live `t_fail` (`.900Z`) -> at exact `T_exact` (+300.0s),
+    // live dispatch MUST admit cleanly without cooldown interference from Run A!
+    let head_b = "fc".repeat(20);
+    let pr_url_b = "https://github.com/example/demo/pull/1003";
+    h.db.mutations().clock().pin(Some(t_old_fail));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-live-ci-ts-exact".to_owned()),
+            issue_id: 10013,
+            identifier: "ACT-LIVECI-B".to_owned(),
+            title: "Live CI completed_at exact 300.0s".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-live-ci-ts-exact".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-live-ci-ts-exact".to_owned(),
+        head: Some(head_b.clone()),
+        base: Some("1".repeat(40)),
+        tree: Some("2".repeat(40)),
+        pr_url: Some(pr_url_b.to_owned()),
+        published_head: Some(head_b.clone()),
+        published_branch: Some("order-up/act-live-ci-ts-exact".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+    h.db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+        run_id: "act-live-ci-ts-exact".to_owned(),
+        attempt: 1,
+        head: head_b.clone(),
+        pr_url: pr_url_b.to_owned(),
+        owner: owner_for_tx,
+        observed: elapsed_ts.clone(),
+        reviews_json: "[]".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-live-ci-ts-exact".to_owned(),
+        attempt: 1,
+        head: head_b.clone(),
+        pr_url: pr_url_b.to_owned(),
+        observed: t_obs_str,
+        checks_json: json!({
+            "10013": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": t_old_fail_str,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.github.landing_prs.lock().unwrap().insert(
+        1003,
+        LandingPrInfo {
+            number: 1003,
+            url: pr_url_b.to_owned(),
+            state: PullRequestState::Open,
+            is_draft: false,
+            head_ref_name: "order-up/act-live-ci-ts-exact".to_owned(),
+            head_ref_oid: head_b.clone(),
+            base_ref_name: "main".to_owned(),
+            mergeable: "MERGEABLE".to_owned(),
+            merge_state_status: "UNSTABLE".to_owned(),
+            checks: order_up_adapters::github::LandingChecksSummary {
+                passed: 0,
+                pending: 0,
+                failed: vec!["cargo test (FAILURE)".to_owned()],
+                incomplete: false,
+                rollup_absent: false,
+            },
+            unresolved_review_threads: Some(0),
+            review_decision: None,
+            review_decision_invalid: false,
+            all_commits_signed: Some(true),
+            is_cross_repository: Some(false),
+            changed_files: Some(1),
+            additions: Some(1),
+            deletions: Some(0),
+            files: vec!["src/lib.rs".to_owned()],
+            files_truncated: false,
+            squash_commit_body: None,
+        },
+    );
+    h.github.required_ci_by_pr.lock().unwrap().insert(
+        (1003, head_b),
+        RequiredCiReport {
+            single_job_failures: vec![CheckRunSummary {
+                database_id: 10013,
+                name: check_name.to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("FAILURE".to_owned()),
+                completed_at: Some(t_fail_str),
+                details_url: "https://github.com/example/demo/actions/runs/1/job/10013".to_owned(),
+                workflow_run_id: Some(1),
+                run_attempt: Some(1),
+            }],
+            groups: std::collections::BTreeMap::new(),
+        },
+    );
+
+    let _ = elapsed_frac_ts;
+    let sweep_ok = h.controller.run_expediter_sweep_now(t_exact).await.unwrap();
+    assert_eq!(
+        sweep_ok.actions_executed, 1,
+        "exact 300.0s fractional-second live completed_at on independent run must admit Active CI revision"
+    );
+    let queued = h.db.runs_in_stages(&["queued"]).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].feedback_parent.as_deref(),
+        Some("act-live-ci-ts-exact")
+    );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_ci_observation_writer_round_trip_preserves_subsecond_fallback_grace() {
+    use order_up_adapters::github::{CheckRunSummary, RequiredCiReport};
+    use order_up_core::expediter::{
+        evaluate_expediter_sweep_at_nanos, grace_elapsed_failing_check_records_at_nanos,
+        ExpediterActionKind, ExpediterConfig, ExpediterMode,
+    };
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                pr_ci_grace_secs: 300,
+                paseo_thread_enabled: false,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let reg = h.controller.config().load_registry();
+    let profile = reg.targets["demo"].clone();
+    let owner = h.controller.config().owner.clone();
+    let cfg = ExpediterConfig {
+        mode: ExpediterMode::Active,
+        pr_ci_grace_secs: 300,
+        paseo_thread_enabled: false,
+        ..Default::default()
+    };
+
+    let base_sec = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let t_obs = base_sec.replace_nanosecond(900_000_000).unwrap();
+    let t_early = (base_sec + time::Duration::seconds(300))
+        .replace_nanosecond(100_000_000)
+        .unwrap(); // +299.2s
+    let t_exact = (base_sec + time::Duration::seconds(300))
+        .replace_nanosecond(900_000_000)
+        .unwrap(); // +300.0s
+
+    let head = "fb".repeat(20);
+    let pr_url = "https://github.com/example/demo/pull/1002";
+    let check_name = "cargo clippy";
+    let check_hash = order_up_core::expediter::ci_check_identity(check_name);
+
+    h.db.mutations()
+        .clock()
+        .pin(Some(base_sec - time::Duration::seconds(600)));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-ci-obs-rt".to_owned()),
+            issue_id: 10020,
+            identifier: "ACT-CIOBSRT".to_owned(),
+            title: "CI observation subsecond fallback round trip".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-ci-obs-rt".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "act-ci-obs-rt".to_owned(),
+        head: Some(head.clone()),
+        base: Some("1".repeat(40)),
+        tree: Some("2".repeat(40)),
+        pr_url: Some(pr_url.to_owned()),
+        published_head: Some(head.clone()),
+        published_branch: Some("order-up/act-ci-obs-rt".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // Part 1: Production `watch_open_prs` writes `pr_ci_observations` with
+    // `observed = format_utc_rfc3339(t_obs)` (`.900Z`) and `completed: null`.
+    *h.github.head_sha.lock().unwrap() = head.clone();
+    h.github.required_ci_by_pr.lock().unwrap().insert(
+        (1002, head.clone()),
+        RequiredCiReport {
+            single_job_failures: vec![CheckRunSummary {
+                database_id: 10021,
+                name: check_name.to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("FAILURE".to_owned()),
+                completed_at: None,
+                details_url: "https://github.com/example/demo/actions/runs/2/job/10021".to_owned(),
+                workflow_run_id: Some(2),
+                run_attempt: Some(1),
+            }],
+            groups: BTreeMap::new(),
+        },
+    );
+    order_up_controller::pr_watch::watch_open_prs(
+        &h.db,
+        h.github.as_ref(),
+        h.tracker.as_ref(),
+        &reg,
+        &owner,
+        t_obs,
+    )
+    .await
+    .unwrap();
+
+    // Verify CI strict UTC-second newer-only write policy is preserved separately
+    // from elapsed-time math: a same-second refresh (`t_obs + 50ms`) MUST NOT
+    // overwrite the `.900Z` observation with clean `{}`.
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-obs-rt".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::try_format_utc_rfc3339(
+            base_sec.replace_nanosecond(950_000_000).unwrap(),
+        )
+        .unwrap(),
+        checks_json: "{}".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    let inputs =
+        h.db.read_handle()
+            .collect_expediter_inputs(&reg, &owner)
+            .await
+            .unwrap();
+    let run_input = inputs
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "act-ci-obs-rt")
+        .expect("act-ci-obs-rt collected");
+    assert!(!run_input.ci_observation_invalid);
+    assert!(
+        grace_elapsed_failing_check_records_at_nanos(
+            run_input,
+            &cfg,
+            t_early.unix_timestamp_nanos()
+        )
+        .is_empty(),
+        "+299.2s after .900Z observation with completed:null must NOT pass 300s grace"
+    );
+    let plan_early = evaluate_expediter_sweep_at_nanos(
+        std::slice::from_ref(run_input),
+        &BTreeMap::new(),
+        &cfg,
+        false,
+        t_early.unix_timestamp_nanos(),
+    );
+    assert!(
+        !plan_early
+            .proposals
+            .iter()
+            .any(|p| p.action == ExpediterActionKind::EnqueueReviseForCi),
+        "sweep at +299.2s must defer EnqueueReviseForCi for completed:null fallback"
+    );
+
+    let make_ci_tx_req = |eval_now: OffsetDateTime, batch_key: &str| {
+        order_up_db::AdmitAutoReviseRunRequest::try_new(order_up_db::AdmitAutoReviseRunInput {
+            run_req: order_up_db::InsertRunRequest {
+                run_id: Some(Uuid::new_v4().to_string()),
+                issue_id: 10022,
+                identifier: "ACT-CIOBSRT".to_owned(),
+                title: "CI obs fallback grace".to_owned(),
+                instructions: "Fix CI.".to_owned(),
+                fingerprint: format!("fp-{batch_key}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: Some(
+                    json!({
+                        "inputs": {
+                            "kind": order_up_core::lessons::PR_REVISE_TASK,
+                            "pr_number": 1002,
+                            "pr_url": pr_url,
+                            "head_branch": "order-up/act-ci-obs-rt",
+                            "queued_head": head,
+                            "auto_revise_batch_key": batch_key,
+                        }
+                    })
+                    .to_string(),
+                ),
+                feedback_parent: Some("act-ci-obs-rt".to_owned()),
+                attach_kind: Some("refit".to_owned()),
+                initial_stage: "queued".to_owned(),
+                initial_summary: "Queued.".to_owned(),
+            },
+            parent_run_id: "act-ci-obs-rt".to_owned(),
+            expected_parent_attempt: Some(1),
+            target_id: "demo".to_owned(),
+            pr_number: 1002,
+            normalized_pr_url: pr_url.to_owned(),
+            head_branch: "order-up/act-ci-obs-rt".to_owned(),
+            tracked_head: head.clone(),
+            batch_key: batch_key.to_owned(),
+            review_count: 0,
+            max_auto_revisions_per_pr: 2,
+            auto_revise_cooldown_secs: 60,
+            repository: profile.repository.clone(),
+            forge_authority: profile.trusted_forge_authority(),
+            now_unix: eval_now.unix_timestamp(),
+            expediter_ci_guard: Some(order_up_db::ExpediterCiAdmitGuard {
+                expected_owner: owner.clone(),
+                expected_failed_identities: vec![check_hash.clone()],
+                ci_grace_secs: 300,
+                now_nanos: Some(eval_now.unix_timestamp_nanos()),
+            }),
+        })
+        .unwrap()
+    };
+
+    // Atomic CI tx at +299.2s MUST refuse!
+    assert!(
+        matches!(
+            h.db.admit_auto_revise_run(make_ci_tx_req(t_early, "batch-null-early"))
+                .await
+                .unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::ParentStale
+        ),
+        "atomic CI tx at +299.2s must refuse completed:null fallback from .900Z observation"
+    );
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // At +300.0s (`t_exact`), both sweep evaluation and atomic CI tx MUST accept!
+    assert_eq!(
+        grace_elapsed_failing_check_records_at_nanos(
+            run_input,
+            &cfg,
+            t_exact.unix_timestamp_nanos()
+        )
+        .len(),
+        1
+    );
+    let plan_exact = evaluate_expediter_sweep_at_nanos(
+        std::slice::from_ref(run_input),
+        &BTreeMap::new(),
+        &cfg,
+        false,
+        t_exact.unix_timestamp_nanos(),
+    );
+    assert!(
+        plan_exact
+            .proposals
+            .iter()
+            .any(|p| p.action == ExpediterActionKind::EnqueueReviseForCi),
+        "sweep at +300.0s must emit EnqueueReviseForCi for completed:null fallback"
+    );
+
+    // Part 2: Direct `upsert_pr_ci_observation` round-trip with omitted `completed`
+    // key at a strictly newer `.900Z` second (`t_obs2 = t_obs + 10s`).
+    let t_obs2 = t_obs + time::Duration::seconds(10);
+    let t_obs2_early = t_early + time::Duration::seconds(10);
+    let t_obs2_exact = t_exact + time::Duration::seconds(10);
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-obs-rt".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::try_format_utc_rfc3339(t_obs2).unwrap(),
+        checks_json: json!({
+            "10021": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let inputs2 =
+        h.db.read_handle()
+            .collect_expediter_inputs(&reg, &owner)
+            .await
+            .unwrap();
+    let run_input2 = inputs2
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "act-ci-obs-rt")
+        .expect("act-ci-obs-rt collected");
+    assert!(!run_input2.ci_observation_invalid);
+    assert!(
+        grace_elapsed_failing_check_records_at_nanos(
+            run_input2,
+            &cfg,
+            t_obs2_early.unix_timestamp_nanos()
+        )
+        .is_empty(),
+        "omitted completed key at +299.2s must defer"
+    );
+    assert!(
+        matches!(
+            h.db.admit_auto_revise_run(make_ci_tx_req(t_obs2_early, "batch-missing-early"))
+                .await
+                .unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::ParentStale
+        ),
+        "atomic CI tx at +299.2s must refuse omitted completed fallback"
+    );
+    assert_eq!(
+        grace_elapsed_failing_check_records_at_nanos(
+            run_input2,
+            &cfg,
+            t_obs2_exact.unix_timestamp_nanos()
+        )
+        .len(),
+        1
+    );
+    let plan2_exact = evaluate_expediter_sweep_at_nanos(
+        std::slice::from_ref(run_input2),
+        &BTreeMap::new(),
+        &cfg,
+        false,
+        t_obs2_exact.unix_timestamp_nanos(),
+    );
+    assert!(
+        plan2_exact
+            .proposals
+            .iter()
+            .any(|p| p.action == ExpediterActionKind::EnqueueReviseForCi),
+        "sweep at +300.0s must emit EnqueueReviseForCi for omitted completed fallback"
+    );
+
+    // Part 3: Explicitly malformed `completed` string written at a strictly newer
+    // second (with ZERO prior queued runs so refusal comes strictly from invalid
+    // evidence) MUST fail closed in both sweep collection and atomic CI tx even
+    // well past the 300s grace window!
+    let t_obs3 = t_obs + time::Duration::seconds(20);
+    let t_obs3_late = t_obs3 + time::Duration::seconds(600);
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-obs-rt".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::try_format_utc_rfc3339(t_obs3).unwrap(),
+        checks_json: json!({
+            "10021": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "completed": "2026-12-30X11:00:00Z",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let inputs3 =
+        h.db.read_handle()
+            .collect_expediter_inputs(&reg, &owner)
+            .await
+            .unwrap();
+    let run_input3 = inputs3
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "act-ci-obs-rt")
+        .expect("act-ci-obs-rt collected");
+    assert!(
+        run_input3.ci_observation_invalid,
+        "explicitly malformed completed string must mark ci_observation_invalid"
+    );
+    let plan_bad = evaluate_expediter_sweep_at_nanos(
+        std::slice::from_ref(run_input3),
+        &BTreeMap::new(),
+        &cfg,
+        false,
+        t_obs3_late.unix_timestamp_nanos(),
+    );
+    assert!(
+        plan_bad.proposals.is_empty(),
+        "malformed completed string must suppress all proposals, got {:?}",
+        plan_bad.proposals
+    );
+    assert!(
+        matches!(
+            h.db.admit_auto_revise_run(make_ci_tx_req(t_obs3_late, "batch-malformed"))
+                .await
+                .unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::ParentStale
+        ),
+        "atomic CI tx must refuse explicitly malformed completed string"
+    );
+    assert!(h.db.runs_in_stages(&["queued"]).await.unwrap().is_empty());
+
+    // Part 4: Recover with a valid `.900Z` observation and omitted `completed`
+    // at a strictly newer second; verify `+299.2s` still refuses and `+300.0s`
+    // admits cleanly in the atomic DB CI transaction.
+    let t_obs4 = t_obs + time::Duration::seconds(30);
+    let t_obs4_early = t_early + time::Duration::seconds(30);
+    let t_obs4_exact = t_exact + time::Duration::seconds(30);
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "act-ci-obs-rt".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: order_up_core::try_format_utc_rfc3339(t_obs4).unwrap(),
+        checks_json: json!({
+            "10021": {
+                "name": check_name,
+                "name_hash": check_hash,
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            h.db.admit_auto_revise_run(make_ci_tx_req(t_obs4_early, "batch-recover-early"))
+                .await
+                .unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::ParentStale
+        ),
+        "recovered .900Z omitted completed fallback at +299.2s must refuse"
+    );
+    assert!(
+        matches!(
+            h.db.admit_auto_revise_run(make_ci_tx_req(t_obs4_exact, "batch-recover-exact"))
+                .await
+                .unwrap(),
+            order_up_db::AutoReviseAdmitOutcome::Queued(q) if q.newly_inserted
+        ),
+        "recovered .900Z omitted completed fallback at +300.0s must admit"
+    );
+    assert_eq!(h.db.runs_in_stages(&["queued"]).await.unwrap().len(), 1);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_active_action_brief_ages_from_pending_question_and_defers_on_replaced_question()
+{
+    use order_up_core::expediter::{
+        ExpediterActionKind, ExpediterActionOutcome, ExpediterConfig, ExpediterMode,
+        ExpediterState, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                needs_owner_brief_secs: 300,
+                paseo_thread_enabled: true,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h.tracker.issues.lock().unwrap().clear();
+
+    let reg = h.controller.config().load_registry();
+    let profile = reg.targets["demo"].clone();
+    let base_sec = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let old_upd = base_sec - time::Duration::minutes(20);
+    let fresh_q_at = base_sec - time::Duration::seconds(60);
+
+    // Seed Run 1 in `coding` with old `runs.updated` (`-20m`), then insert a fresh
+    // pending question Q1 (`-60s`) on the same attempt WITHOUT updating `runs.updated`!
+    h.db.mutations().clock().pin(Some(old_upd));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-brief-q".to_owned()),
+            issue_id: 10030,
+            identifier: "ACT-BRIEF-Q".to_owned(),
+            title: "Pending question brief aging".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-brief-q".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "coding".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    // Seed Run 2 as a genuine non-question `needs_you` stage blocker with old `runs.updated`.
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-brief-stage".to_owned()),
+            issue_id: 10031,
+            identifier: "ACT-BRIEF-STAGE".to_owned(),
+            title: "Stage-only needs_you blocker".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-brief-stage".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "needs_you".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(Some(fresh_q_at));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-fresh-1".to_owned()),
+        run_id: "act-brief-q".to_owned(),
+        attempt: 1,
+        worker_agent_id: None,
+        prompt: "Clarify scope?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // Sweep 1 at `base_sec`:
+    // - `act-brief-q` has 20m-old `runs.updated` but Q1 is only 60s old -> MUST NOT emit brief!
+    // - `act-brief-stage` has no pending question and 20m-old `runs.updated` -> MUST emit & deliver
+    //   a stage-only brief that does NOT claim a pending worker reply!
+    let sweep1 = h
+        .controller
+        .run_expediter_sweep_now(base_sec)
+        .await
+        .unwrap();
+    assert_eq!(sweep1.actions_executed, 1);
+    let raw1 =
+        h.db.read_handle()
+            .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let state1 = ExpediterState::try_parse_str(Some(&raw1), None).unwrap();
+    assert!(
+        !state1
+            .recent_actions
+            .iter()
+            .any(|a| a.run_id == "act-brief-q"),
+        "fresh pending question with unchanged old runs.updated must NOT emit brief early"
+    );
+    let stage_act = state1
+        .recent_actions
+        .iter()
+        .find(|a| a.run_id == "act-brief-stage")
+        .expect("stage-only needs_you brief recorded");
+    assert_eq!(stage_act.action, ExpediterActionKind::EmitActionBrief);
+    assert_eq!(stage_act.outcome, ExpediterActionOutcome::Executed);
+    assert!(
+        stage_act.detail.contains("requires owner decision")
+            && !stage_act.detail.contains("awaiting owner reply"),
+        "stage-only needs_you brief must not claim pending worker reply: {}",
+        stage_act.detail
+    );
+
+    // Replace Q1 with a brand-new pending question Q2 at a `.900Z` subsecond timestamp
+    // on the SAME attempt at `base_sec + 240s + 900ms` (still leaving `runs.updated` at `-20m`!):
+    let q2_at = (base_sec + time::Duration::seconds(240))
+        .replace_nanosecond(900_000_000)
+        .unwrap();
+    let q2_early = (base_sec + time::Duration::seconds(540))
+        .replace_nanosecond(100_000_000)
+        .unwrap(); // +299.2s after q2_at
+    let q2_exact = (base_sec + time::Duration::seconds(540))
+        .replace_nanosecond(900_000_000)
+        .unwrap(); // +300.0s after q2_at
+    h.db.mutations().clock().pin(Some(q2_at));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-fresh-2".to_owned()),
+        run_id: "act-brief-q".to_owned(),
+        attempt: 1,
+        worker_agent_id: None,
+        prompt: "Second clarification?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // At `q2_early` (+299.2s after `.900Z` question creation through real writer!) ->
+    // MUST NOT emit early due to whole-second truncation!
+    let sweep2 = h
+        .controller
+        .run_expediter_sweep_now(q2_early)
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep2.actions_executed, 0,
+        "replaced .900Z pending question Q2 aged 299.2s must NOT pass 300s brief threshold"
+    );
+
+    // Pre-delivery revalidation on `deliver_digest` (live Expediter thread already exists
+    // from sweep1):
+    // (a) All-stale: Q2 is superseded by Q3 AFTER `prepare_active_action_brief` and
+    // RIGHT BEFORE `deliver_digest` (during `inspect_expediter_agent`) -> ZERO Paseo
+    // digest sent, stale Q2 brief recorded `Deferred` ONCE (never `Executed`, never
+    // leaked via `new_proposals`).
+    let replies_before_all_stale = h.paseo.replies.lock().unwrap().len();
+    let db_for_digest_hook = h.db.clone();
+    let q3_at = q2_exact;
+    *h.paseo.on_inspect_agent_hook.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            db_for_digest_hook.mutations().clock().pin(Some(q3_at));
+            let _ = db_for_digest_hook
+                .create_run_question(order_up_db::CreateRunQuestionRequest {
+                    question_id: Some("q-fresh-3".to_owned()),
+                    run_id: "act-brief-q".to_owned(),
+                    attempt: 1,
+                    worker_agent_id: None,
+                    prompt: "Third clarification?".to_owned(),
+                })
+                .await;
+            db_for_digest_hook.mutations().clock().pin(None);
+        })
+    }));
+    let sweep_digest_race = h
+        .controller
+        .run_expediter_sweep_now(q2_exact)
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep_digest_race.actions_executed, 0,
+        "all-stale digest race must execute 0 briefs"
+    );
+    assert_eq!(sweep_digest_race.actions_deferred, 1);
+    assert_eq!(
+        h.paseo.replies.lock().unwrap().len(),
+        replies_before_all_stale,
+        "all-stale digest race must NOT send any Paseo digest message"
+    );
+
+    // (b) Mixed digest: seed an additional eligible pending-question run (`act-brief-q-ok`)
+    // alongside `act-brief-q` (which has Q3). Right before `deliver_digest`, answer Q3 on
+    // `act-brief-q` while leaving `act-brief-q-ok` untouched. Assert:
+    // - ONE digest is delivered containing `ACT-BRIEF-Q-OK` and NOT mentioning `ACT-BRIEF-Q`
+    //   (no stale brief, no `new_proposals` fallback leak),
+    // - `act-brief-q-ok` is `Executed` ONCE, and `act-brief-q` is `Deferred` ONCE for Q3!
+    h.db.mutations().clock().pin(Some(old_upd));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("act-brief-q-ok".to_owned()),
+            issue_id: 10035,
+            identifier: "ACT-BRIEF-Q-OK".to_owned(),
+            title: "Eligible mixed digest brief".to_owned(),
+            instructions: String::new(),
+            fingerprint: "fp-act-brief-q-ok".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "coding".to_owned(),
+            initial_summary: String::new(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(Some(q3_at));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-mixed-ok".to_owned()),
+        run_id: "act-brief-q-ok".to_owned(),
+        attempt: 1,
+        worker_agent_id: None,
+        prompt: "Eligible question?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let q3_exact = q3_at + time::Duration::seconds(300);
+    let replies_before_mixed = h.paseo.replies.lock().unwrap().len();
+    let db_for_mixed_digest = h.db.clone();
+    *h.paseo.on_inspect_agent_hook.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = db_for_mixed_digest
+                .answer_run_question(order_up_db::AnswerRunQuestionRequest {
+                    decision_issue_id: None,
+                    run_id: "act-brief-q".to_owned(),
+                    attempt: 1,
+                    question_id: "q-fresh-3".to_owned(),
+                    owner: "operator".to_owned(),
+                    answer: "Answered before delivery".to_owned(),
+                    reply_id: None,
+                })
+                .await;
+        })
+    }));
+    let sweep3 = h
+        .controller
+        .run_expediter_sweep_now(q3_exact)
+        .await
+        .unwrap();
+    assert_eq!(sweep3.actions_executed, 1);
+    assert_eq!(sweep3.actions_deferred, 1);
+    {
+        let replies = h.paseo.replies.lock().unwrap();
+        assert_eq!(replies.len(), replies_before_mixed + 1);
+        let digest_text = &replies.last().unwrap().1;
+        assert!(
+            digest_text.contains("ACT-BRIEF-Q-OK"),
+            "mixed digest must deliver eligible brief: {digest_text}"
+        );
+        assert!(
+            !digest_text.contains("ACT-BRIEF-Q (")
+                && !digest_text.contains("Owner action needed (ACT-BRIEF-Q)")
+                && !digest_text.contains("ACT-BRIEF-Q needs owner call"),
+            "mixed digest must NOT leak answered stale brief via Action Briefs or new_proposals: {digest_text}"
+        );
+    }
+    let raw3 =
+        h.db.read_handle()
+            .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    let state3 = ExpediterState::try_parse_str(Some(&raw3), None).unwrap();
+    assert_eq!(
+        state3
+            .recent_actions
+            .iter()
+            .filter(
+                |a| a.run_id == "act-brief-q-ok" && a.outcome == ExpediterActionOutcome::Executed
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        state3
+            .recent_actions
+            .iter()
+            .filter(|a| a.run_id == "act-brief-q" && a.outcome == ExpediterActionOutcome::Executed)
+            .count(),
+        0,
+        "stale replaced/answered briefs for act-brief-q must never be recorded Executed"
+    );
+    // 2 total Deferred entries for act-brief-q: 1 from sweep_digest_race (Q2) + 1 from sweep3 (Q3).
+    assert_eq!(
+        state3
+            .recent_actions
+            .iter()
+            .filter(|a| a.run_id == "act-brief-q" && a.outcome == ExpediterActionOutcome::Deferred)
+            .count(),
+        2
+    );
+
+    close_writer(h.writer).await;
+
+    // Pre-delivery revalidation on `deliver_handoff` (fresh harness with no existing
+    // Expediter thread):
+    // (a) All-stale: pending question replaced right before `deliver_handoff` (during
+    // `resolve_expediter_actor` -> `providers()`) -> ZERO handoff thread launched,
+    // `actions_executed == 0`, `actions_deferred == 1`!
+    let h2 = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        0,
+        0,
+        |cfg| {
+            cfg.expediter = Some(ExpediterConfig {
+                mode: ExpediterMode::Active,
+                needs_owner_brief_secs: 300,
+                paseo_thread_enabled: true,
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    h2.tracker.issues.lock().unwrap().clear();
+    let profile2 = h2.controller.config().load_registry().targets["demo"].clone();
+    h2.db.mutations().clock().pin(Some(old_upd));
+    h2.db
+        .insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some("act-brief-handoff".to_owned()),
+                issue_id: 10032,
+                identifier: "ACT-BRIEF-HO".to_owned(),
+                title: "Handoff pre-delivery revalidation".to_owned(),
+                instructions: String::new(),
+                fingerprint: "fp-act-brief-handoff".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile2.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "coding".to_owned(),
+                initial_summary: String::new(),
+            },
+            profile2.repository.clone(),
+            profile2.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+    h2.db
+        .create_run_question(order_up_db::CreateRunQuestionRequest {
+            question_id: Some("q-ho-1".to_owned()),
+            run_id: "act-brief-handoff".to_owned(),
+            attempt: 1,
+            worker_agent_id: None,
+            prompt: "Handoff Q1?".to_owned(),
+        })
+        .await
+        .unwrap();
+    h2.db.mutations().clock().pin(None);
+
+    let db_for_ho_hook = h2.db.clone();
+    let ho_now = base_sec;
+    *h2.paseo.on_providers_hook.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            db_for_ho_hook.mutations().clock().pin(Some(ho_now));
+            let _ = db_for_ho_hook
+                .create_run_question(order_up_db::CreateRunQuestionRequest {
+                    question_id: Some("q-ho-2".to_owned()),
+                    run_id: "act-brief-handoff".to_owned(),
+                    attempt: 1,
+                    worker_agent_id: None,
+                    prompt: "Handoff Q2 replacing Q1?".to_owned(),
+                })
+                .await;
+            db_for_ho_hook.mutations().clock().pin(None);
+        })
+    }));
+    let sweep_ho_race = h2.controller.run_expediter_sweep_now(ho_now).await.unwrap();
+    assert_eq!(
+        sweep_ho_race.actions_executed, 0,
+        "all-stale handoff race must execute 0 briefs"
+    );
+    assert_eq!(sweep_ho_race.actions_deferred, 1);
+    assert!(
+        h2.paseo.expediter_launches.lock().unwrap().is_empty(),
+        "all-stale handoff race with no rotation due must NOT launch a thread"
+    );
+
+    // (b) Mixed handoff (still no Expediter thread): seed 3 runs (1 answered before
+    // delivery, 1 replaced before delivery, 1 eligible). Assert the rendered handoff
+    // prompt delivers ONLY the eligible brief and does NOT leak stale `"pending worker
+    // question"` or Action Brief/proposal text via `new_proposals` OR `tracked_runs`!
+    let ho_mix_at = ho_now + time::Duration::seconds(300);
+    h2.db.mutations().clock().pin(Some(old_upd));
+    for (rid, iid, ident, qid) in [
+        ("act-brief-ho-ans", 10036, "ACT-HO-ANS", "q-ho-ans"),
+        ("act-brief-ho-ok", 10037, "ACT-HO-OK", "q-ho-ok"),
+    ] {
+        h2.db
+            .insert_run_with_repository(
+                order_up_db::InsertRunRequest {
+                    run_id: Some(rid.to_owned()),
+                    issue_id: iid,
+                    identifier: ident.to_owned(),
+                    title: format!("Mixed handoff {ident}"),
+                    instructions: String::new(),
+                    fingerprint: format!("fp-{rid}"),
+                    target_id: "demo".to_owned(),
+                    profile_hash: profile2.digest(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: None,
+                    feedback_parent: None,
+                    attach_kind: None,
+                    initial_stage: "coding".to_owned(),
+                    initial_summary: String::new(),
+                },
+                profile2.repository.clone(),
+                profile2.trusted_forge_authority(),
+            )
+            .await
+            .unwrap();
+        h2.db
+            .create_run_question(order_up_db::CreateRunQuestionRequest {
+                question_id: Some(qid.to_owned()),
+                run_id: rid.to_owned(),
+                attempt: 1,
+                worker_agent_id: None,
+                prompt: format!("Question for {ident}?"),
+            })
+            .await
+            .unwrap();
+    }
+    h2.db.mutations().clock().pin(None);
+
+    let db_for_ho_mix = h2.db.clone();
+    *h2.paseo.on_providers_hook.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = db_for_ho_mix
+                .answer_run_question(order_up_db::AnswerRunQuestionRequest {
+                    decision_issue_id: None,
+                    run_id: "act-brief-ho-ans".to_owned(),
+                    attempt: 1,
+                    question_id: "q-ho-ans".to_owned(),
+                    owner: "operator".to_owned(),
+                    answer: "Answered before handoff".to_owned(),
+                    reply_id: None,
+                })
+                .await;
+            db_for_ho_mix.mutations().clock().pin(Some(ho_mix_at));
+            let _ = db_for_ho_mix
+                .create_run_question(order_up_db::CreateRunQuestionRequest {
+                    question_id: Some("q-ho-3".to_owned()),
+                    run_id: "act-brief-handoff".to_owned(),
+                    attempt: 1,
+                    worker_agent_id: None,
+                    prompt: "Handoff Q3 replacing Q2?".to_owned(),
+                })
+                .await;
+            db_for_ho_mix.mutations().clock().pin(None);
+        })
+    }));
+    let sweep_ho_mix = h2
+        .controller
+        .run_expediter_sweep_now(ho_mix_at)
+        .await
+        .unwrap();
+    assert_eq!(sweep_ho_mix.actions_executed, 1);
+    assert_eq!(sweep_ho_mix.actions_deferred, 2);
+    {
+        let launches = h2.paseo.expediter_launches.lock().unwrap();
+        assert_eq!(launches.len(), 1);
+        let handoff_prompt = &launches[0].2;
+        assert!(
+            handoff_prompt.contains("Owner action needed (ACT-HO-OK)"),
+            "mixed handoff must deliver eligible brief: {handoff_prompt}"
+        );
+        for stale_ident in ["ACT-HO-ANS", "ACT-BRIEF-HO"] {
+            assert!(
+                !handoff_prompt.contains(&format!("Owner action needed ({stale_ident})"))
+                    && !handoff_prompt.contains(&format!("{stale_ident} needs owner call"))
+                    && !handoff_prompt.contains(&format!(
+                        "- {stale_ident} [needs_owner] (demo / coding): pending worker question"
+                    )),
+                "mixed handoff must NOT leak stale pending-question request for {stale_ident}: {handoff_prompt}"
+            );
+        }
+    }
+    let raw_ho = h2
+        .db
+        .read_handle()
+        .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    let state_ho = ExpediterState::try_parse_str(Some(&raw_ho), None).unwrap();
+    assert_eq!(
+        state_ho
+            .recent_actions
+            .iter()
+            .filter(
+                |a| a.run_id == "act-brief-ho-ok" && a.outcome == ExpediterActionOutcome::Executed
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        state_ho
+            .recent_actions
+            .iter()
+            .filter(
+                |a| a.run_id == "act-brief-ho-ans" && a.outcome == ExpediterActionOutcome::Deferred
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        state_ho
+            .recent_actions
+            .iter()
+            .filter(
+                |a| a.run_id == "act-brief-ho-ans" && a.outcome == ExpediterActionOutcome::Executed
+            )
+            .count(),
+        0
+    );
+    let ho_deferred_fps: std::collections::BTreeSet<&str> = state_ho
+        .recent_actions
+        .iter()
+        .filter(|a| {
+            a.run_id == "act-brief-handoff" && a.outcome == ExpediterActionOutcome::Deferred
+        })
+        .map(|a| a.fingerprint.as_str())
+        .collect();
+    assert_eq!(
+        ho_deferred_fps.len(),
+        2,
+        "act-brief-handoff must have 2 distinct Deferred fingerprints (sweep_ho_race q-ho-1 and sweep_ho_mix q-ho-2): {:?}",
+        state_ho.recent_actions
+    );
+    assert_eq!(
+        state_ho
+            .recent_actions
+            .iter()
+            .filter(|a| {
+                a.run_id == "act-brief-handoff" && a.outcome == ExpediterActionOutcome::Deferred
+            })
+            .count(),
+        2
+    );
+    assert_eq!(
+        state_ho
+            .recent_actions
+            .iter()
+            .filter(|a| {
+                a.run_id == "act-brief-handoff" && a.outcome == ExpediterActionOutcome::Executed
+            })
+            .count(),
+        0
+    );
+
+    close_writer(h2.writer).await;
+
+    // Pre-prepare revalidation matrix (question answered/replaced AFTER sweep collection
+    // and BEFORE `prepare_active_action_brief` runs, so it lands in `action_records` as
+    // Deferred and never enters `pending_briefs`):
+    // Test ALL FOUR combinations:
+    // - `existing_thread = false` (newly launched handoff) vs `existing_thread = true` (live digest on existing idle Expediter thread),
+    // - `mixed_eligible = false` (zero surviving briefs; delivered due to non-brief `act-00-hook`) vs `mixed_eligible = true` (1 surviving eligible brief `act-03-ok`).
+    for existing_thread in [false, true] {
+        for mixed_eligible in [false, true] {
+            let exp_cfg = ExpediterConfig {
+                mode: ExpediterMode::Active,
+                stall_threshold_secs: 600,
+                needs_owner_brief_secs: 300,
+                paseo_thread_enabled: true,
+                ..Default::default()
+            };
+            let cfg_clone = exp_cfg.clone();
+            let h3 = setup_harness_with_config(
+                CoderBehavior::AddFeatureAndTest,
+                MockVerifier::new(true),
+                None,
+                1,
+                0,
+                0,
+                move |cfg| {
+                    cfg.expediter = Some(cfg_clone.clone());
+                },
+            )
+            .await;
+            h3.tracker.issues.lock().unwrap().clear();
+            let profile3 = h3.controller.config().load_registry().targets["demo"].clone();
+            let pre_now = base_sec;
+            if existing_thread {
+                let existing_id = Uuid::new_v4();
+                let mut exp_labels = BTreeMap::new();
+                exp_labels.insert(
+                    order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+                    order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+                );
+                h3.paseo
+                    .inspect_labels_overrides
+                    .lock()
+                    .unwrap()
+                    .insert(existing_id, exp_labels);
+                h3.paseo
+                    .inspect_status_overrides
+                    .lock()
+                    .unwrap()
+                    .insert(existing_id, "idle".to_owned());
+                let thread_req = order_up_db::RecordExpediterThreadRequest::try_new(
+                    order_up_db::RecordExpediterThreadInput {
+                        config: exp_cfg.clone(),
+                        thread: order_up_core::expediter::ExpediterThreadState {
+                            agent_id: existing_id.to_string(),
+                            created_at: (pre_now - time::Duration::minutes(10)).unix_timestamp(),
+                            turn_count: 1,
+                            last_posted_at: (pre_now - time::Duration::minutes(5)).unix_timestamp(),
+                            rotations: 0,
+                            last_rotated_at: None,
+                        },
+                    },
+                )
+                .unwrap();
+                h3.db.record_expediter_thread(thread_req).await.unwrap();
+            }
+            let hook_worker = Uuid::new_v4();
+            let stalled_at = base_sec - time::Duration::minutes(30);
+            h3.db.mutations().clock().pin(Some(stalled_at));
+            h3.db
+                .insert_run_with_repository(
+                    order_up_db::InsertRunRequest {
+                        run_id: Some("act-00-hook".to_owned()),
+                        issue_id: 10040,
+                        identifier: "ACT-00-HOOK".to_owned(),
+                        title: "Earlier proposal triggering pre-prepare mutation".to_owned(),
+                        instructions: String::new(),
+                        fingerprint: "fp-act-00-hook".to_owned(),
+                        target_id: "demo".to_owned(),
+                        profile_hash: profile3.digest(),
+                        stage_id: String::new(),
+                        stage_hash: None,
+                        stage_spec: None,
+                        task_spec: None,
+                        feedback_parent: None,
+                        attach_kind: None,
+                        initial_stage: "coding".to_owned(),
+                        initial_summary: String::new(),
+                    },
+                    profile3.repository.clone(),
+                    profile3.trusted_forge_authority(),
+                )
+                .await
+                .unwrap();
+            h3.db
+                .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                    run_id: "act-00-hook".to_owned(),
+                    agent_id: Some(hook_worker.to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let mut hook_labels = BTreeMap::new();
+            hook_labels.insert(
+                order_up_adapters::paseo::LABEL_RUN.to_owned(),
+                "act-00-hook".to_owned(),
+            );
+            hook_labels.insert(
+                order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+                "implement".to_owned(),
+            );
+            h3.paseo
+                .inspect_labels_overrides
+                .lock()
+                .unwrap()
+                .insert(hook_worker, hook_labels);
+            h3.paseo
+                .inspect_status_overrides
+                .lock()
+                .unwrap()
+                .insert(hook_worker, "running".to_owned());
+
+            let mut runs_to_seed = vec![
+                ("act-01-ans", 10041, "ACT-01-ANS", "q-pre-ans"),
+                ("act-02-rep", 10042, "ACT-02-REP", "q-pre-rep-1"),
+            ];
+            if mixed_eligible {
+                runs_to_seed.push(("act-03-ok", 10043, "ACT-03-OK", "q-pre-ok"));
+            }
+            for (rid, iid, ident, qid) in runs_to_seed {
+                h3.db
+                    .insert_run_with_repository(
+                        order_up_db::InsertRunRequest {
+                            run_id: Some(rid.to_owned()),
+                            issue_id: iid,
+                            identifier: ident.to_owned(),
+                            title: format!("Pre-prepare {ident}"),
+                            instructions: String::new(),
+                            fingerprint: format!("fp-{rid}"),
+                            target_id: "demo".to_owned(),
+                            profile_hash: profile3.digest(),
+                            stage_id: String::new(),
+                            stage_hash: None,
+                            stage_spec: None,
+                            task_spec: None,
+                            feedback_parent: None,
+                            attach_kind: None,
+                            initial_stage: "coding".to_owned(),
+                            initial_summary: String::new(),
+                        },
+                        profile3.repository.clone(),
+                        profile3.trusted_forge_authority(),
+                    )
+                    .await
+                    .unwrap();
+                h3.db
+                    .create_run_question(order_up_db::CreateRunQuestionRequest {
+                        question_id: Some(qid.to_owned()),
+                        run_id: rid.to_owned(),
+                        attempt: 1,
+                        worker_agent_id: None,
+                        prompt: format!("Pre-prepare question {ident}?"),
+                    })
+                    .await
+                    .unwrap();
+            }
+            h3.db.mutations().clock().pin(None);
+
+            // When `act-00-hook`'s `NudgeOrInspect` inspects `hook_worker`, answer `act-01-ans`
+            // and replace `act-02-rep`'s question BEFORE `prepare_active_action_brief` runs!
+            let db_pre = h3.db.clone();
+            *h3.paseo.on_inspect_agent_hook.lock().unwrap() = Some(Box::new(move || {
+                Box::pin(async move {
+                    let _ = db_pre
+                        .answer_run_question(order_up_db::AnswerRunQuestionRequest {
+                            decision_issue_id: None,
+                            run_id: "act-01-ans".to_owned(),
+                            attempt: 1,
+                            question_id: "q-pre-ans".to_owned(),
+                            owner: "operator".to_owned(),
+                            answer: "Answered before prepare_active_action_brief".to_owned(),
+                            reply_id: None,
+                        })
+                        .await;
+                    db_pre.mutations().clock().pin(Some(pre_now));
+                    let _ = db_pre
+                        .create_run_question(order_up_db::CreateRunQuestionRequest {
+                            question_id: Some("q-pre-rep-2".to_owned()),
+                            run_id: "act-02-rep".to_owned(),
+                            attempt: 1,
+                            worker_agent_id: None,
+                            prompt: "Replacement before prepare_active_action_brief".to_owned(),
+                        })
+                        .await;
+                    db_pre.mutations().clock().pin(None);
+                })
+            }));
+
+            let sweep_pre = h3
+                .controller
+                .run_expediter_sweep_now(pre_now)
+                .await
+                .unwrap();
+            assert_eq!(
+                sweep_pre.actions_executed,
+                usize::from(mixed_eligible),
+                "pre-prepare race (existing_thread={existing_thread}, mixed={mixed_eligible}) executed count mismatch"
+            );
+            // 3 deferred: act-00-hook (running) + act-01-ans (answered) + act-02-rep (replaced).
+            assert_eq!(sweep_pre.actions_deferred, 3);
+            {
+                let launches = h3.paseo.expediter_launches.lock().unwrap();
+                let replies = h3.paseo.replies.lock().unwrap();
+                let rendered_text = if existing_thread {
+                    assert!(
+                        launches.is_empty(),
+                        "existing idle Expediter thread must post live digest rather than launching a handoff (mixed={mixed_eligible})"
+                    );
+                    assert_eq!(
+                        replies.len(),
+                        1,
+                        "live digest should be posted due to non-brief act-00-hook action (mixed={mixed_eligible})"
+                    );
+                    &replies[0].1
+                } else {
+                    assert!(
+                        replies.is_empty(),
+                        "fresh harness without Expediter thread must launch handoff rather than posting reply (mixed={mixed_eligible})"
+                    );
+                    assert_eq!(
+                        launches.len(),
+                        1,
+                        "handoff should launch due to non-brief act-00-hook action (mixed={mixed_eligible})"
+                    );
+                    &launches[0].2
+                };
+                if mixed_eligible {
+                    assert!(
+                        rendered_text.contains("Owner action needed (ACT-03-OK)"),
+                        "mixed pre-prepare delivery (existing_thread={existing_thread}) must deliver eligible ACT-03-OK: {rendered_text}"
+                    );
+                } else {
+                    assert!(
+                        !rendered_text.contains("Owner action needed ("),
+                        "no-survivor pre-prepare delivery (existing_thread={existing_thread}) must contain zero Action Briefs: {rendered_text}"
+                    );
+                }
+                for stale_ident in ["ACT-01-ANS", "ACT-02-REP"] {
+                    assert!(
+                        !rendered_text.contains(&format!("Owner action needed ({stale_ident})"))
+                            && !rendered_text.contains(&format!("{stale_ident} needs owner call"))
+                            && !rendered_text.contains(&format!(
+                                "- {stale_ident} [needs_owner] (demo / coding): pending worker question"
+                            ))
+                            && !rendered_text.contains(&format!("{stale_ident} (")),
+                        "pre-prepare delivery (existing_thread={existing_thread}, mixed={mixed_eligible}) must NOT leak stale pending question for {stale_ident}: {rendered_text}"
+                    );
+                }
+            }
+            let raw_pre = h3
+                .db
+                .read_handle()
+                .setting_raw_text(WORKSTREAM_EXPEDITER_SETTING_KEY)
+                .await
+                .unwrap()
+                .unwrap();
+            let state_pre = ExpediterState::try_parse_str(Some(&raw_pre), None).unwrap();
+            for stale_rid in ["act-01-ans", "act-02-rep"] {
+                assert_eq!(
+                    state_pre
+                        .recent_actions
+                        .iter()
+                        .filter(|a| {
+                            a.run_id == stale_rid && a.outcome == ExpediterActionOutcome::Deferred
+                        })
+                        .count(),
+                    1,
+                    "stale pre-prepare brief {stale_rid} (existing_thread={existing_thread}, mixed={mixed_eligible}) must be recorded Deferred exactly ONCE"
+                );
+                assert_eq!(
+                    state_pre
+                        .recent_actions
+                        .iter()
+                        .filter(|a| {
+                            a.run_id == stale_rid && a.outcome == ExpediterActionOutcome::Executed
+                        })
+                        .count(),
+                    0
+                );
+            }
+            assert_eq!(
+                state_pre
+                    .recent_actions
+                    .iter()
+                    .filter(|a| {
+                        a.run_id == "act-00-hook" && a.outcome == ExpediterActionOutcome::Deferred
+                    })
+                    .count(),
+                1
+            );
+            if mixed_eligible {
+                assert_eq!(
+                    state_pre
+                        .recent_actions
+                        .iter()
+                        .filter(|a| {
+                            a.run_id == "act-03-ok" && a.outcome == ExpediterActionOutcome::Executed
+                        })
+                        .count(),
+                    1
+                );
+            }
+
+            close_writer(h3.writer).await;
+        }
     }
 }

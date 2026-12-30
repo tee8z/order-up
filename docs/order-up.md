@@ -220,20 +220,36 @@ auto_revise_cooldown_secs = 300     # 60..=86400 seconds between automatic revis
 ### Workstream Expediter
 
 Order Up runs a deterministic Workstream Expediter in `shadow` mode by default to keep active work visible without burning LLM tokens when healthy.
-Each sweep classifies open runs into an explicit `ThreadDriveState` (`driving`, `waiting_external`, `needs_owner`, `done`, or `parked`) and records cooldown-bounded shadow proposals in `settings["workstream_expediter"]`.
+Each sweep classifies open runs into an explicit `ThreadDriveState` (`driving`, `waiting_external`, `needs_owner`, `done`, or `parked`) and records cooldown-bounded proposals in `settings["workstream_expediter"]`.
 Shadow mode never mutates runs, branches, or pull requests.
 
-When `paseo_thread_enabled` is `true`, the controller maintains one dedicated `"Order Up Expediter"` Paseo thread (`order-up.role=workstream-expediter`) for status overviews and follow-ups only.
-The controller posts to that thread only when new proposals fire and never interrupts an active turn.
-Once the thread reaches `thread_max_turns` (default `40`) or `thread_max_age_secs` (default 7 days) while idle, the controller archives it and opens a fresh thread seeded from SQLite.
+Opting into `"mode": "active"` enables allowlisted dispatch with fail-closed authority checks.
+The controller never mutates runs or pull requests when authority, ownership, hold state, check freshness, or worker state is missing, stale, or ambiguous:
 
-Configure or disable the expediter in the controller `config.json`:
+- `nudge_or_inspect`: sends one bounded check-in nudge to a confirmed-idle, run-owned coder worker in stage `coding` with no pending permissions or active callbacks.
+  It never nudges review, watcher, or expediter agents and never archives or stops workers.
+- `enqueue_revise_for_ci`: queues a bounded `pr-revise` run through the atomic auto-revise transaction on a non-draft `order-up/*` pull request.
+  Live required failing checks must match the grace-elapsed observed check set on the exact tracked head.
+- `nudge_owner_or_auto_land`: enrolls a non-draft `order-up/*` pull request into the protected Land Queue when target merge policy is `review` (non-git-queue, no named review).
+  It requires `MERGEABLE` and `CLEAN` state, zero failing or pending checks, zero unresolved threads, exact-head verification and review PASS, and passing `AutoMergeBounds`.
+  Otherwise, it defers without enrolling.
+- `emit_action_brief`: delivers actionable owner decision briefs to the dedicated Expediter Paseo thread and records `executed` only after confirmed delivery.
+
+Active dispatch is independent of the optional Paseo digest thread.
+When `paseo_thread_enabled` is `true`, the controller maintains one dedicated `"Order Up Expediter"` Paseo thread (`order-up.role=workstream-expediter`) for status overviews and follow-ups only.
+The controller posts to that thread only when new proposals, active outcomes, or owner briefs fire and never interrupts an active turn.
+When the thread reaches `thread_max_turns` (default `40`) or `thread_max_age_secs` (default 7 days) while idle, the controller opens a fresh thread seeded from SQLite.
+Rotation retains the prior dedicated thread without automatic archival until Paseo supports atomic conditional idle archival.
+
+Configure, pause, or disable the expediter in the controller `config.json`:
 
 ```json
 {
   "expediter": {
     "mode": "shadow",
     "sweep_interval_secs": 300,
+    "proposal_cooldown_secs": 3600,
+    "max_proposals_per_pass": 20,
     "paseo_thread_enabled": true,
     "thread_max_turns": 40,
     "thread_max_age_secs": 604800
@@ -241,8 +257,13 @@ Configure or disable the expediter in the controller `config.json`:
 }
 ```
 
-Set `"mode": "off"` to disable sweeps completely, or `"paseo_thread_enabled": false` to keep local shadow telemetry without managing a Paseo thread.
+Each sweep caps newly emitted proposals (and therefore active dispatches) at `max_proposals_per_pass` (default `20`, supported range `1..=100`).
+Before active dispatch runs, accepted proposal fingerprints persist with `proposal_cooldown_secs` (default `3600` seconds, range `60..=86400`).
+This suppresses duplicate nudges, revisions, enrollments, and briefs across repeated sweeps or restarts until the cooldown expires or the fingerprint changes.
+To stop active dispatch, set `"mode": "off"` (disables sweeps completely) or return to `"mode": "shadow"` (observe-only).
+Setting `"paseo_thread_enabled": false` only disables the digest thread and does not stop active dispatch.
 The expediter fails closed during an active or unreadable `execution_hold` or when its stored ledger is malformed.
+Hold checks run before Paseo mutations and inside Land Queue and auto-revise transactions.
 
 ## Agent approvals
 

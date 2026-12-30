@@ -26,6 +26,16 @@ use crate::{OrderUpError, Result};
 /// Settings key storing [`ExpediterState`] in `runs.sqlite3`.
 pub const WORKSTREAM_EXPEDITER_SETTING_KEY: &str = "workstream_expediter";
 
+/// Settings key recording that a run's reviewed head was explicitly routed to
+/// human merge by target auto-merge bounds (canonical lowercase SHA).
+pub fn auto_merge_routed_setting_key(run_id: &str, head: &str) -> String {
+    format!(
+        "auto-merge-routed:{}:{}",
+        run_id.trim(),
+        head.trim().to_ascii_lowercase()
+    )
+}
+
 /// Fixed, sanitized diagnostic returned by HTTP/API and Health UI surfaces when
 /// `settings["workstream_expediter"]` cannot be decoded strictly (never exposes
 /// raw parser keys or malformed input fragments).
@@ -74,8 +84,9 @@ const MIN_THREAD_MAX_AGE_SECS: u64 = 3_600;
 const MAX_THREAD_MAX_AGE_SECS: u64 = 30 * 86_400;
 
 const MAX_RECENT_PROPOSALS: usize = 100;
+const MAX_RECENT_ACTIONS: usize = 100;
 const MAX_COOLDOWN_ENTRIES: usize = 500;
-const MAX_TRACKED_RUNS: usize = 500;
+pub const MAX_TRACKED_RUNS: usize = 500;
 
 /// Minimum freshness window (seconds) for aggregate `/api/v1/summary` Expediter
 /// counts; the effective window is `max(2 * sweep_interval_secs, 600)`.
@@ -184,9 +195,7 @@ impl<'de> Deserialize<'de> for UniqueKeysValue {
                 let mut out = Map::new();
                 while let Some((key, val)) = map.next_entry::<String, UniqueKeysValue>()? {
                     if out.contains_key(&key) {
-                        return Err(de::Error::custom(format!(
-                            "duplicate JSON object key `{key}`"
-                        )));
+                        return Err(de::Error::custom("duplicate JSON object key"));
                     }
                     out.insert(key, val.0);
                 }
@@ -202,7 +211,7 @@ impl<'de> Deserialize<'de> for UniqueKeysValue {
 pub fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value> {
     serde_json::from_str::<UniqueKeysValue>(raw)
         .map(|u| u.0)
-        .map_err(|e| OrderUpError::InvalidData(format!("strict JSON decode: {e}")))
+        .map_err(|_| OrderUpError::InvalidData("invalid strict JSON".to_owned()))
 }
 
 /// Explicit lifecycle state of an Order Up workstream run.
@@ -330,7 +339,8 @@ impl ExpediterSummary {
     pub fn from_state(state: &ExpediterState, now_unix: i64) -> Self {
         match state.config.mode {
             ExpediterMode::Off => Self::off(),
-            ExpediterMode::Shadow => {
+            ExpediterMode::Shadow | ExpediterMode::Active => {
+                let mode = state.config.mode;
                 let freshness_window =
                     i64::try_from(state.config.sweep_interval_secs.saturating_mul(2))
                         .unwrap_or(i64::MAX)
@@ -343,20 +353,26 @@ impl ExpediterSummary {
                 });
                 if !is_fresh {
                     return Self {
-                        mode: ExpediterMode::Shadow,
+                        mode,
                         corrupt: false,
                         drive_counts: None,
                         pending_proposals_count: 0,
                     };
                 }
-                let recent_shadow_count = state
-                    .recent_proposals
-                    .iter()
-                    .filter(|prop| prop.proposed_at > 0 && prop.proposed_at <= now_unix)
-                    .count()
-                    .min(MAX_RECENT_PROPOSALS);
+                // `pendingProposalsCount` reports bounded shadow proposal history
+                // matching Health for Shadow mode only (never extrapolated to Active).
+                let recent_shadow_count = if mode == ExpediterMode::Shadow {
+                    state
+                        .recent_proposals
+                        .iter()
+                        .filter(|prop| prop.proposed_at > 0 && prop.proposed_at <= now_unix)
+                        .count()
+                        .min(MAX_RECENT_PROPOSALS)
+                } else {
+                    0
+                };
                 Self {
-                    mode: ExpediterMode::Shadow,
+                    mode,
                     corrupt: false,
                     drive_counts: Some(ExpediterSummaryDriveCounts::from(&state.drive_counts)),
                     pending_proposals_count: recent_shadow_count,
@@ -368,13 +384,19 @@ impl ExpediterSummary {
 
 /// Operating mode for the Workstream Expediter.
 ///
-/// Defaults to [`Self::Shadow`]: observes and logs proposed actions plus
-/// updates the dedicated Paseo Expediter thread without mutating runs or PRs.
+/// - [`Self::Shadow`] (default): observes and logs proposed actions plus
+///   updates the dedicated Paseo Expediter thread without mutating runs or PRs.
+/// - [`Self::Active`]: executes allowlisted actions (`EnqueueReviseForCi`,
+///   `NudgeOrInspect`, `EmitActionBrief`, and protected Land Queue enrollment on
+///   `NudgeOwnerOrAutoLand`) with strict dispatch-time authority and fail-closed
+///   guards.
+/// - [`Self::Off`]: disabled; performs no sweeps or mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpediterMode {
     #[default]
     Shadow,
+    Active,
     Off,
 }
 
@@ -382,6 +404,7 @@ impl ExpediterMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Shadow => "shadow",
+            Self::Active => "active",
             Self::Off => "off",
         }
     }
@@ -408,11 +431,16 @@ pub struct ExpediterConfig {
     #[serde(default = "default_max_proposals_per_pass")]
     pub max_proposals_per_pass: usize,
     /// Manage one dedicated, auto-rotating Paseo `"Order Up Expediter"` thread
-    /// that receives concise shadow digests and can be queried interactively.
+    /// that receives concise digests / Action Briefs and can be queried
+    /// interactively. Disabling this flag only disables the digest thread; it
+    /// does not stop `ExpediterMode::Active` dispatch (set `mode` to `"shadow"`
+    /// or `"off"` to stop active dispatch).
     #[serde(default = "default_true")]
     pub paseo_thread_enabled: bool,
-    /// Rotate (archive and recreate from durable SQLite state) the Expediter
-    /// Paseo thread once it reaches this many controller-posted turns while idle.
+    /// Rotate (open a fresh thread seeded from durable SQLite state and retain
+    /// the prior dedicated thread until Paseo supports atomic conditional idle
+    /// archival) once the Expediter Paseo thread reaches this many
+    /// controller-posted turns while idle.
     #[serde(default = "default_thread_max_turns")]
     pub thread_max_turns: u32,
     /// Rotate the Expediter Paseo thread once it reaches this age in seconds while idle.
@@ -522,6 +550,153 @@ impl ExpediterActionKind {
     }
 }
 
+/// Outcome of an active-mode Expediter action dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpediterActionOutcome {
+    Executed,
+    Deferred,
+    Failed,
+}
+
+impl ExpediterActionOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::Deferred => "deferred",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Read-only display view of an owner Action Brief passed to Paseo digest and
+/// handoff renderers without exposing constructible or cloneable execution
+/// records before confirmed delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionBriefDigestItem<'a> {
+    pub identifier: &'a str,
+    pub target_id: &'a str,
+    pub pr_url: Option<&'a str>,
+    pub detail: &'a str,
+}
+
+/// Lossless, collision-resistant identity digest for a CI check name derived
+/// from its exact original raw check name bytes
+/// (`sha256("order-up:ci-check-name:v1\0" || raw_name)`), without trimming
+/// whitespace so GitHub check names like `"build"` and `"build "` never collide.
+///
+/// Storing this one-way hash alongside the scrubbed/clipped display `name` in
+/// `pr_ci_observations.checks` lets active CI recovery match long (>150-char)
+/// check names and distinguish checks whose scrubbed display names collide
+/// without ever storing raw secret-bearing check names in SQLite.
+pub fn ci_check_identity(raw_name: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"order-up:ci-check-name:v1\0");
+    h.update(raw_name.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// One observed active failing CI check with its sanitized display name,
+/// optional lossless identity hash (`ci_check_identity(raw_name)`), and
+/// earliest completion/observation timestamp (both integer seconds and exact
+/// nanoseconds for subsecond-accurate grace evaluation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedFailingCiCheck {
+    pub display_name: String,
+    pub identity_hash: Option<String>,
+    pub failed_since_unix: Option<i64>,
+    pub failed_since_nanos: Option<i128>,
+}
+
+impl ObservedFailingCiCheck {
+    /// Returns exact nanoseconds when available, falling back to `failed_since_unix`
+    /// scaled to whole seconds for legacy callers.
+    pub fn effective_failed_since_nanos(&self) -> Option<i128> {
+        self.failed_since_nanos.or_else(|| {
+            self.failed_since_unix
+                .map(|s| i128::from(s) * 1_000_000_000)
+        })
+    }
+}
+
+/// Durable audit record of one active-mode Expediter action attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpediterActionRecord {
+    pub fingerprint: String,
+    pub run_id: String,
+    pub identifier: String,
+    pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    pub action: ExpediterActionKind,
+    pub outcome: ExpediterActionOutcome,
+    pub detail: String,
+    pub executed_at: i64,
+}
+
+impl ExpediterActionRecord {
+    /// Scrubs secrets and URL userinfo from all externally supplied display fields
+    /// before persistence or UI rendering.
+    pub fn sanitize_display_fields(&mut self) {
+        self.identifier = sanitize_display_text(&self.identifier);
+        self.target_id = sanitize_display_text(&self.target_id);
+        self.detail = sanitize_display_text(&self.detail);
+        if let Some(ref mut pr_url) = self.pr_url {
+            *pr_url = sanitize_pr_url(pr_url);
+        }
+    }
+
+    /// Shared post-sanitization validation enforced identically at both the
+    /// sole-writer boundary (`RecordExpediterActionsRequest::try_new`) and
+    /// persisted ledger restore (`ExpediterState::try_parse`).
+    pub fn validate(&self) -> Result<()> {
+        validate_safe_identity("action.fingerprint", &self.fingerprint)?;
+        validate_safe_identity("action.run_id", &self.run_id)?;
+        if self.identifier.trim().is_empty()
+            || self.target_id.trim().is_empty()
+            || self.detail.trim().is_empty()
+            || self.executed_at <= 0
+        {
+            return Err(OrderUpError::InvalidData(
+                "expediter action record contains empty or invalid required fields".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic SHA-256 batch key identifying one exact failing-CI check set on
+/// one exact PR head commit for `EnqueueReviseForCi` deduplication across
+/// concurrent sweeps and controller restarts.
+///
+/// Uses explicit length-prefixed framing so sets like `["build,test"]` and
+/// `["build", "test"]` never collide.
+pub fn ci_revise_batch_key(
+    normalized_pr_url: &str,
+    tracked_head: &str,
+    failed_checks: &[String],
+) -> String {
+    let unique: std::collections::BTreeSet<&str> = failed_checks
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut h = Sha256::new();
+    h.update(b"order-up:expediter-ci-revise:v2\0");
+    h.update((normalized_pr_url.len() as u64).to_be_bytes());
+    h.update(normalized_pr_url.as_bytes());
+    let lower_head = tracked_head.to_ascii_lowercase();
+    h.update((lower_head.len() as u64).to_be_bytes());
+    h.update(lower_head.as_bytes());
+    h.update((unique.len() as u64).to_be_bytes());
+    for name in unique {
+        h.update((name.len() as u64).to_be_bytes());
+        h.update(name.as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
 /// Validate an opaque identity or deduplication key (`run_id`, proposal
 /// `fingerprint`, `cooldowns` key) at read and write boundaries without mutating it.
 ///
@@ -553,7 +728,7 @@ pub fn validate_safe_identity(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// One deduplicated shadow proposal produced by [`evaluate_expediter_sweep`].
+/// One deduplicated shadow proposal produced by [`evaluate_expediter_sweep_at_nanos`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpediterProposal {
@@ -572,22 +747,21 @@ pub struct ExpediterProposal {
 /// Remove URL userinfo (`user[:pass]@`) from every `scheme://...`, leading `//...`,
 /// or embedded protocol-relative `//...` authority in `raw`, then scrub credential
 /// shapes with `scrub_secrets`.
-pub fn sanitize_pr_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let mut out = String::with_capacity(trimmed.len());
+pub fn sanitize_display_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
     let mut cursor = 0;
-    while let Some(rel) = trimmed[cursor..].find("//") {
+    while let Some(rel) = raw[cursor..].find("//") {
         let slash_pos = cursor + rel;
         let after_slashes = slash_pos + 2;
-        if trimmed[after_slashes..].starts_with('/') {
+        if raw[after_slashes..].starts_with('/') {
             // Preserve the first `/` and re-evaluate from the second `/` so runs like
             // `///user:pass@host` still strip userinfo after the final `//`.
-            out.push_str(&trimmed[cursor..slash_pos + 1]);
+            out.push_str(&raw[cursor..slash_pos + 1]);
             cursor = slash_pos + 1;
             continue;
         }
-        out.push_str(&trimmed[cursor..after_slashes]);
-        let rest = &trimmed[after_slashes..];
+        out.push_str(&raw[cursor..after_slashes]);
+        let rest = &raw[after_slashes..];
         // Terminate only on RFC 3986 authority delimiters (`/`, `?`, `#`), WHATWG
         // backslash (`\`), whitespace, and framing quotes/angle brackets so legal
         // RFC 3986 userinfo sub-delimiters (`,`, `;`, `&`, `'`, `(`, `)`, etc.)
@@ -603,17 +777,22 @@ pub fn sanitize_pr_url(raw: &str) -> String {
         }
         cursor = after_slashes + auth_end;
     }
-    out.push_str(&trimmed[cursor..]);
+    out.push_str(&raw[cursor..]);
     crate::land_queue::scrub_secrets(&out)
+}
+
+/// Remove URL userinfo (`user[:pass]@`) and scrub credential shapes from a PR URL.
+pub fn sanitize_pr_url(raw: &str) -> String {
+    sanitize_display_text(raw.trim())
 }
 
 impl ExpediterProposal {
     /// Scrub credential shapes and URL userinfo from all externally supplied display fields.
     pub fn sanitize_display_fields(&mut self) {
-        self.identifier = crate::land_queue::scrub_secrets(&self.identifier);
-        self.target_id = crate::land_queue::scrub_secrets(&self.target_id);
+        self.identifier = sanitize_display_text(&self.identifier);
+        self.target_id = sanitize_display_text(&self.target_id);
         self.pr_url = self.pr_url.as_deref().map(sanitize_pr_url);
-        self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        self.reason = sanitize_display_text(&self.reason);
     }
 }
 
@@ -635,11 +814,11 @@ pub struct TrackedRunDrive {
 impl TrackedRunDrive {
     /// Scrub credential shapes and URL userinfo from all externally supplied display fields.
     pub fn sanitize_display_fields(&mut self) {
-        self.identifier = crate::land_queue::scrub_secrets(&self.identifier);
-        self.target_id = crate::land_queue::scrub_secrets(&self.target_id);
-        self.stage = crate::land_queue::scrub_secrets(&self.stage);
+        self.identifier = sanitize_display_text(&self.identifier);
+        self.target_id = sanitize_display_text(&self.target_id);
+        self.stage = sanitize_display_text(&self.stage);
         self.pr_url = self.pr_url.as_deref().map(sanitize_pr_url);
-        self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        self.reason = sanitize_display_text(&self.reason);
     }
 }
 
@@ -713,6 +892,8 @@ pub struct ExpediterState {
     pub drive_counts: DriveStateCounts,
     pub tracked_runs: Vec<TrackedRunDrive>,
     pub recent_proposals: Vec<ExpediterProposal>,
+    #[serde(default)]
+    pub recent_actions: Vec<ExpediterActionRecord>,
     pub cooldowns: BTreeMap<String, i64>,
     pub thread: Option<ExpediterThreadState>,
 }
@@ -792,6 +973,18 @@ impl ExpediterState {
                 "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: every `recent_proposals` item must be an object"
             )));
         }
+        if let Some(actions_val) = root.get("recent_actions") {
+            let Some(actions) = actions_val.as_array() else {
+                return Err(OrderUpError::InvalidData(format!(
+                    "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected array `recent_actions`"
+                )));
+            };
+            if actions.iter().any(|item| !item.is_object()) {
+                return Err(OrderUpError::InvalidData(format!(
+                    "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: every `recent_actions` item must be an object"
+                )));
+            }
+        }
 
         let mut state: Self = serde_json::from_value(raw.clone()).map_err(|e| {
             OrderUpError::InvalidData(format!(
@@ -815,9 +1008,10 @@ impl ExpediterState {
             validate_safe_identity("recent_proposals.run_id", &prop.run_id)?;
         }
         // Sanitize all restored external display text before exposing via API/Health
-        // or re-persisting on later sweeps.
+        // or re-persisting on later sweeps, and enforce shared action validation
+        // identically across write and restore boundaries.
         if let Some(ref mut summary) = state.last_summary {
-            *summary = crate::land_queue::scrub_secrets(summary);
+            *summary = sanitize_display_text(summary);
         }
         for run in &mut state.tracked_runs {
             run.sanitize_display_fields();
@@ -825,7 +1019,25 @@ impl ExpediterState {
         for prop in &mut state.recent_proposals {
             prop.sanitize_display_fields();
         }
+        for act in &mut state.recent_actions {
+            act.sanitize_display_fields();
+            act.validate()?;
+        }
         Ok(state)
+    }
+
+    /// Prepends newly recorded active-mode action outcomes, scrubbing display
+    /// fields and capping history at `MAX_RECENT_ACTIONS`.
+    pub fn record_actions(&mut self, mut actions: Vec<ExpediterActionRecord>) {
+        if actions.is_empty() {
+            return;
+        }
+        for act in &mut actions {
+            act.sanitize_display_fields();
+        }
+        actions.append(&mut self.recent_actions);
+        actions.truncate(MAX_RECENT_ACTIONS);
+        self.recent_actions = actions;
     }
 
     /// Apply a completed sweep plan inside the sole-writer transaction,
@@ -838,12 +1050,21 @@ impl ExpediterState {
         now_unix: i64,
     ) -> Vec<ExpediterProposal> {
         let cooldown = self.config.proposal_cooldown_secs as i64;
+        // Prune expired cooldown entries first so active unexpired fingerprints
+        // are never evicted under heavy load.
+        self.cooldowns
+            .retain(|_, &mut prev_at| now_unix.saturating_sub(prev_at) < cooldown);
+
         let mut accepted = Vec::new();
         for proposal in &plan.proposals {
-            if let Some(&prev_at) = self.cooldowns.get(&proposal.fingerprint) {
-                if now_unix.saturating_sub(prev_at) < cooldown {
-                    continue;
-                }
+            if self.cooldowns.contains_key(&proposal.fingerprint) {
+                continue;
+            }
+            // Defer new dispatches once unexpired cooldown capacity is full
+            // rather than evicting an unexpired fingerprint and risking
+            // duplicate active nudges, revisions, or briefs.
+            if self.cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
+                break;
             }
             self.cooldowns
                 .insert(proposal.fingerprint.clone(), now_unix);
@@ -852,25 +1073,11 @@ impl ExpediterState {
             accepted.push(scrubbed);
         }
 
-        if !accepted.is_empty() {
+        if !accepted.is_empty() && self.config.mode == ExpediterMode::Shadow {
             let mut merged = accepted.clone();
             merged.append(&mut self.recent_proposals);
             merged.truncate(MAX_RECENT_PROPOSALS);
             self.recent_proposals = merged;
-        }
-
-        // Bound cooldown map by evicting oldest entries when exceeding cap.
-        if self.cooldowns.len() > MAX_COOLDOWN_ENTRIES {
-            let mut by_age: Vec<(i64, String)> = self
-                .cooldowns
-                .iter()
-                .map(|(k, &ts)| (ts, k.clone()))
-                .collect();
-            by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let drop_n = self.cooldowns.len() - MAX_COOLDOWN_ENTRIES;
-            for (_, key) in by_age.into_iter().take(drop_n) {
-                self.cooldowns.remove(&key);
-            }
         }
 
         self.drive_counts = plan.drive_counts.clone();
@@ -885,13 +1092,17 @@ impl ExpediterState {
             })
             .collect();
         self.last_sweep_at = Some(now_unix);
+        let summary_suffix = match self.config.mode {
+            ExpediterMode::Active => format!("{} active action(s)", accepted.len()),
+            ExpediterMode::Shadow => format!("{} new shadow proposal(s)", accepted.len()),
+            ExpediterMode::Off => "disabled".to_owned(),
+        };
         self.last_summary = Some(format!(
-            "{} driving · {} waiting · {} needs owner · {} parked ({} new shadow proposal(s))",
+            "{} driving · {} waiting · {} needs owner · {} parked ({summary_suffix})",
             self.drive_counts.driving,
             self.drive_counts.waiting_external,
             self.drive_counts.needs_owner,
             self.drive_counts.parked,
-            accepted.len()
         ));
         accepted
     }
@@ -905,14 +1116,38 @@ pub struct RunDriveInput {
     pub identifier: String,
     pub target_id: String,
     pub stage: String,
+    pub attempt: i64,
+    pub agent_id: Option<String>,
     pub cancel: bool,
     pub updated_unix: i64,
+    /// Full-precision nanosecond `updated` timestamp when parsed from RFC 3339,
+    /// avoiding subsecond truncation in stall/stale-review/needs-owner thresholds.
+    pub updated_nanos: Option<i128>,
+    /// True when `runs.updated` failed strict RFC 3339 parsing; suppresses
+    /// age-based Expediter proposals instead of falling back to `runs.created`.
+    pub updated_invalid: bool,
     pub pr_url: Option<String>,
     pub tracked_head: Option<String>,
     pub has_pending_question: bool,
+    /// Exact same-attempt pending question identifier when unambiguous.
+    pub pending_question_id: Option<String>,
+    /// Strict RFC 3339 nanosecond creation timestamp of `pending_question_id`.
+    pub pending_question_created_nanos: Option<i128>,
+    /// True when multiple pending questions or invalid question metadata exist
+    /// for `(run_id, attempt)` (keeps `NeedsOwner` state but suppresses automated
+    /// Action Brief dispatch fail-closed).
+    pub pending_question_ambiguous: bool,
     pub in_active_land_queue: bool,
     pub has_active_revise_run: bool,
     pub failing_ci_checks: Vec<String>,
+    /// Per-check completion (or observation fallback) unix timestamps keyed by
+    /// check name so each failing check's grace period is evaluated individually
+    /// rather than inheriting an earlier unrelated failure's timestamp.
+    pub failing_ci_check_times: BTreeMap<String, i64>,
+    /// Structured per-check failure records preserving lossless `identity_hash`
+    /// (`ci_check_identity(raw_name)`) and per-check completion timestamps so
+    /// clipped (>150-char) or redacted-colliding check names never collide.
+    pub failing_ci_check_records: Vec<ObservedFailingCiCheck>,
     /// Earliest completion (or fallback observation) unix timestamp of failing
     /// checks on `tracked_head`, so repeated 5-minute PR watcher polls do not
     /// reset CI failure grace.
@@ -921,12 +1156,23 @@ pub struct RunDriveInput {
     /// and PR URL but failed strict decoding (e.g. duplicate keys or malformed
     /// `active_failure`); suppresses both CI-revision and clean-CI recommendations.
     pub ci_observation_invalid: bool,
+    /// True ONLY when a matching `pr_ci_observations` row for the current
+    /// `(run_id, attempt, tracked_head, pr_url)` exists and decoded validly.
+    pub has_verified_ci_observation: bool,
     pub has_unhandled_owner_changes: bool,
+    /// True when a matching `pr_owner_feedback` row exists for the current head
+    /// with ANY unsuperseded owner `CHANGES_REQUESTED` review, independently of
+    /// `auto_revise_ledger.handled_batches` (Active auto-land and CI revision
+    /// never proceed on a head with an unsuperseded owner change request).
+    pub has_owner_changes_requested: bool,
     /// True when a matching `pr_owner_feedback` row exists for the current head
     /// and PR URL but failed strict decoding (e.g. duplicate keys, missing `state`,
     /// or missing `id` on a `CHANGES_REQUESTED` review); suppresses clean-evidence
     /// recommendations such as `NudgeOwnerOrAutoLand`.
     pub owner_feedback_invalid: bool,
+    /// True ONLY when a matching `pr_owner_feedback` row for the current
+    /// `(run_id, attempt, tracked_head, pr_url)` exists and decoded validly.
+    pub has_verified_owner_feedback: bool,
     /// True when `[targets.<id>.pr_advance].auto_revise_on_owner_changes` is enabled
     /// for the run's target profile (false when opted out or target missing).
     pub auto_revise_enabled: bool,
@@ -937,7 +1183,16 @@ pub struct RunDriveInput {
     pub auto_bounds_enabled: bool,
 }
 
-/// Pure output of [`evaluate_expediter_sweep`].
+impl RunDriveInput {
+    /// Full-precision nanosecond `updated` timestamp, falling back to whole-second
+    /// `updated_unix` when `updated_nanos` is unset.
+    pub fn effective_updated_nanos(&self) -> i128 {
+        self.updated_nanos
+            .unwrap_or_else(|| i128::from(self.updated_unix) * 1_000_000_000)
+    }
+}
+
+/// Pure output of [`evaluate_expediter_sweep_at_nanos`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpediterSweepPlan {
     pub drive_counts: DriveStateCounts,
@@ -978,7 +1233,7 @@ fn is_driving_stage(stage: &str) -> bool {
     )
 }
 
-fn classify_run_drive_state(
+pub fn classify_run_drive_state(
     input: &RunDriveInput,
     hold_active: bool,
 ) -> (ThreadDriveState, String) {
@@ -1094,22 +1349,118 @@ fn proposal_fingerprint(
     hex::encode(h.finalize())
 }
 
-/// Pure, deterministic classifier + Shadow Expediter tripwire evaluator.
-///
-/// Zero I/O, zero LLM calls. When `hold_active` is true, runs are still classified
-/// (with queued runs marked `Parked`) and no active-mutation proposals are emitted
-/// (fail-closed).
-pub fn evaluate_expediter_sweep(
+/// Returns the subset of observed failing CI checks whose OWN completion (or
+/// fallback observation/run update) timestamp has elapsed at least
+/// `cfg.pr_ci_grace_secs` relative to `now_nanos` (preserving full subsecond
+/// precision), keeping each check's lossless `identity_hash` when recorded.
+pub fn grace_elapsed_failing_check_records_at_nanos(
+    input: &RunDriveInput,
+    cfg: &ExpediterConfig,
+    now_nanos: i128,
+) -> Vec<ObservedFailingCiCheck> {
+    let grace_nanos = i128::from(cfg.pr_ci_grace_secs) * 1_000_000_000;
+    let fallback_since = input.ci_failed_since_unix.unwrap_or(input.updated_unix);
+    let fallback_since_nanos = input
+        .ci_failed_since_unix
+        .map(|s| i128::from(s) * 1_000_000_000)
+        .unwrap_or_else(|| input.effective_updated_nanos());
+    if !input.failing_ci_check_records.is_empty() {
+        let mut records: Vec<ObservedFailingCiCheck> = input
+            .failing_ci_check_records
+            .iter()
+            .filter(|rec| {
+                let since_nanos = rec
+                    .effective_failed_since_nanos()
+                    .unwrap_or(fallback_since_nanos);
+                now_nanos.saturating_sub(since_nanos) >= grace_nanos
+            })
+            .cloned()
+            .collect();
+        records.sort_by(|a, b| {
+            a.identity_hash
+                .cmp(&b.identity_hash)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        return records;
+    }
+    let mut names: Vec<&String> = input.failing_ci_checks.iter().collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let since = input
+                .failing_ci_check_times
+                .get(name.as_str())
+                .copied()
+                .unwrap_or(fallback_since);
+            let since_nanos = i128::from(since) * 1_000_000_000;
+            (now_nanos.saturating_sub(since_nanos) >= grace_nanos).then(|| ObservedFailingCiCheck {
+                display_name: name.clone(),
+                identity_hash: None,
+                failed_since_unix: Some(since),
+                failed_since_nanos: Some(since_nanos),
+            })
+        })
+        .collect()
+}
+
+/// Whole-second convenience wrapper around
+/// [`grace_elapsed_failing_check_records_at_nanos`] for unit tests.
+#[cfg(test)]
+fn grace_elapsed_failing_check_records(
+    input: &RunDriveInput,
+    cfg: &ExpediterConfig,
+    now_unix: i64,
+) -> Vec<ObservedFailingCiCheck> {
+    grace_elapsed_failing_check_records_at_nanos(input, cfg, i128::from(now_unix) * 1_000_000_000)
+}
+
+/// Whole-second convenience wrapper around [`evaluate_expediter_sweep_at_nanos`]
+/// for unit tests.
+#[cfg(test)]
+fn evaluate_expediter_sweep(
     inputs: &[RunDriveInput],
     prev_cooldowns: &BTreeMap<String, i64>,
     cfg: &ExpediterConfig,
     hold_active: bool,
     now_unix: i64,
 ) -> ExpediterSweepPlan {
+    evaluate_expediter_sweep_at_nanos(
+        inputs,
+        prev_cooldowns,
+        cfg,
+        hold_active,
+        i128::from(now_unix) * 1_000_000_000,
+    )
+}
+
+/// Pure, deterministic classifier + Shadow Expediter tripwire evaluator with
+/// nanosecond precision so fractional-second CI completion/observation
+/// timestamps never pass a grace period early due to second truncation.
+///
+/// Zero I/O, zero LLM calls. When `hold_active` is true, runs are still classified
+/// (with queued runs marked `Parked`) and no active-mutation proposals are emitted
+/// (fail-closed).
+pub fn evaluate_expediter_sweep_at_nanos(
+    inputs: &[RunDriveInput],
+    prev_cooldowns: &BTreeMap<String, i64>,
+    cfg: &ExpediterConfig,
+    hold_active: bool,
+    now_nanos: i128,
+) -> ExpediterSweepPlan {
+    let now_unix = now_nanos.div_euclid(1_000_000_000) as i64;
     let mut counts = DriveStateCounts::default();
     let mut tracked_runs = Vec::new();
     let mut proposals = Vec::new();
     let cooldown = cfg.proposal_cooldown_secs as i64;
+    let unexpired_cooldowns = prev_cooldowns
+        .values()
+        .filter(|&&prev_at| now_unix.saturating_sub(prev_at) < cooldown)
+        .count();
+    let max_new_proposals = cfg
+        .max_proposals_per_pass
+        .min(MAX_COOLDOWN_ENTRIES.saturating_sub(unexpired_cooldowns));
 
     let mut ordered: Vec<&RunDriveInput> = inputs.iter().collect();
     ordered.sort_by(|a, b| {
@@ -1136,17 +1487,20 @@ pub fn evaluate_expediter_sweep(
             tracked_runs.push(tracked);
         }
 
-        if cfg.mode == ExpediterMode::Off
-            || hold_active
-            || proposals.len() >= cfg.max_proposals_per_pass
-        {
+        if cfg.mode == ExpediterMode::Off || hold_active || proposals.len() >= max_new_proposals {
             continue;
         }
 
-        let age = now_unix.saturating_sub(input.updated_unix);
+        let age_nanos = now_nanos.saturating_sub(input.effective_updated_nanos());
+        let age = age_nanos.div_euclid(1_000_000_000) as i64;
+        let stall_threshold_nanos = i128::from(cfg.stall_threshold_secs) * 1_000_000_000;
+        let pr_review_stale_nanos = i128::from(cfg.pr_review_stale_secs) * 1_000_000_000;
+        let needs_owner_brief_nanos = i128::from(cfg.needs_owner_brief_secs) * 1_000_000_000;
         let candidate: Option<(ExpediterActionKind, String, String)> = match drive_state {
             ThreadDriveState::Driving
-                if !input.in_active_land_queue && age >= cfg.stall_threshold_secs as i64 =>
+                if !input.in_active_land_queue
+                    && !input.updated_invalid
+                    && age_nanos >= stall_threshold_nanos =>
             {
                 Some((
                     ExpediterActionKind::NudgeOrInspect,
@@ -1163,32 +1517,61 @@ pub fn evaluate_expediter_sweep(
                 if input.stage == "pr_open"
                     && !input.ci_observation_invalid
                     && !input.owner_feedback_invalid
+                    && !input.has_owner_changes_requested
+                    && !input.has_unhandled_owner_changes
                     && !input.failing_ci_checks.is_empty()
                     && !input.has_active_revise_run
                     && !input.in_active_land_queue =>
             {
-                let ci_age = input
-                    .ci_failed_since_unix
-                    .map(|ts| now_unix.saturating_sub(ts))
-                    .unwrap_or(age);
-                if ci_age >= cfg.pr_ci_grace_secs as i64 {
+                let eligible_records =
+                    grace_elapsed_failing_check_records_at_nanos(input, cfg, now_nanos);
+                if !eligible_records.is_empty() {
                     let head = input.tracked_head.as_deref().unwrap_or("unknown");
                     let short_head: String = head.chars().take(12).collect();
-                    let checks_list = input
-                        .failing_ci_checks
+                    let earliest_eligible = eligible_records
+                        .iter()
+                        .filter_map(|rec| {
+                            rec.failed_since_unix.or_else(|| {
+                                input
+                                    .failing_ci_check_times
+                                    .get(rec.display_name.as_str())
+                                    .copied()
+                            })
+                        })
+                        .min()
+                        .or(input.ci_failed_since_unix);
+                    let ci_age = earliest_eligible
+                        .map(|ts| now_unix.saturating_sub(ts))
+                        .unwrap_or(age);
+                    let mut display_names: Vec<String> = eligible_records
+                        .iter()
+                        .map(|r| sanitize_display_text(&r.display_name))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    display_names.sort();
+                    display_names.dedup();
+                    let checks_list = display_names
                         .iter()
                         .take(3)
-                        .map(|c| crate::land_queue::scrub_secrets(c))
+                        .cloned()
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let identity_keys: Vec<String> = eligible_records
+                        .iter()
+                        .map(|r| match &r.identity_hash {
+                            Some(h) => format!("hash:{h}"),
+                            None => format!("name:{}", r.display_name),
+                        })
+                        .collect();
+                    let anchor_digest = ci_revise_batch_key("proposal", head, &identity_keys);
                     Some((
                         ExpediterActionKind::EnqueueReviseForCi,
-                        crate::land_queue::scrub_secrets(&format!(
+                        sanitize_display_text(&format!(
                             "Open PR for {} has failing required CI ({checks_list}) on `{short_head}` for {}m with no active revision; propose `pr-revise`.",
                             input.identifier,
                             ci_age / 60
                         )),
-                        format!("ci:{head}:{checks_list}"),
+                        format!("ci:{head}:{anchor_digest}"),
                     ))
                 } else {
                     None
@@ -1199,10 +1582,12 @@ pub fn evaluate_expediter_sweep(
                     && !input.ci_observation_invalid
                     && !input.owner_feedback_invalid
                     && input.failing_ci_checks.is_empty()
+                    && !input.has_owner_changes_requested
                     && !input.has_unhandled_owner_changes
                     && !input.has_active_revise_run
                     && !input.in_active_land_queue
-                    && age >= cfg.pr_review_stale_secs as i64 =>
+                    && !input.updated_invalid
+                    && age_nanos >= pr_review_stale_nanos =>
             {
                 let head = input.tracked_head.as_deref().unwrap_or("unknown");
                 let hint = if input.auto_bounds_enabled {
@@ -1220,15 +1605,54 @@ pub fn evaluate_expediter_sweep(
                     format!("stale-pr:{head}"),
                 ))
             }
-            ThreadDriveState::NeedsOwner if age >= cfg.needs_owner_brief_secs as i64 => Some((
-                ExpediterActionKind::EmitActionBrief,
-                format!(
-                    "{} needs owner call ({reason}) for {}m; propose crisp Action Brief.",
-                    input.identifier,
-                    age / 60
-                ),
-                format!("needs-owner:{}:{}", input.updated_unix, reason),
-            )),
+            ThreadDriveState::NeedsOwner if !input.updated_invalid => {
+                if input.has_pending_question {
+                    if input.pending_question_ambiguous {
+                        None
+                    } else if let (Some(q_id), Some(q_created_nanos)) = (
+                        input.pending_question_id.as_deref(),
+                        input.pending_question_created_nanos,
+                    ) {
+                        let effective_since_nanos =
+                            input.effective_updated_nanos().max(q_created_nanos);
+                        let effective_age_nanos =
+                            now_nanos.saturating_sub(effective_since_nanos);
+                        if effective_age_nanos >= needs_owner_brief_nanos {
+                            let effective_age = effective_age_nanos.div_euclid(1_000_000_000) as i64;
+                            Some((
+                                ExpediterActionKind::EmitActionBrief,
+                                format!(
+                                    "{} needs owner call ({reason}) for {}m; propose crisp Action Brief.",
+                                    input.identifier,
+                                    effective_age / 60
+                                ),
+                                format!(
+                                    "needs-owner:{}:{}:q:{}",
+                                    effective_since_nanos.div_euclid(1_000_000_000),
+                                    reason,
+                                    q_id
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if age_nanos >= needs_owner_brief_nanos {
+                    Some((
+                        ExpediterActionKind::EmitActionBrief,
+                        format!(
+                            "{} needs owner call ({reason}) for {}m; propose crisp Action Brief.",
+                            input.identifier,
+                            age / 60
+                        ),
+                        format!("needs-owner:{}:{}", input.updated_unix, reason),
+                    ))
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
 
@@ -1264,10 +1688,13 @@ pub fn evaluate_expediter_sweep(
 }
 
 /// Build a concise digest posted to the dedicated Paseo `"Order Up Expediter"`
-/// thread when new shadow proposals fire.
-pub fn build_thread_digest(
+/// thread including active-mode action outcomes and read-only owner Action
+/// Brief views awaiting confirmed delivery.
+pub fn build_thread_digest_with_briefs(
     state: &ExpediterState,
     new_proposals: &[ExpediterProposal],
+    action_records: &[ExpediterActionRecord],
+    pending_briefs: &[ActionBriefDigestItem<'_>],
     now_unix: i64,
 ) -> String {
     let mut lines = vec![format!(
@@ -1281,8 +1708,72 @@ pub fn build_thread_digest(
         state.drive_counts.needs_owner,
         state.drive_counts.parked,
     ));
-    if !new_proposals.is_empty() {
-        lines.push(format!("New shadow proposals ({}):", new_proposals.len()));
+    if !action_records.is_empty() || !pending_briefs.is_empty() {
+        let mut rendered_briefs: Vec<(&str, &str, Option<&str>, &str)> = pending_briefs
+            .iter()
+            .map(|b| (b.identifier, b.target_id, b.pr_url, b.detail))
+            .collect();
+        for a in action_records {
+            if a.action == ExpediterActionKind::EmitActionBrief
+                && a.outcome == ExpediterActionOutcome::Executed
+            {
+                rendered_briefs.push((
+                    a.identifier.as_str(),
+                    a.target_id.as_str(),
+                    a.pr_url.as_deref(),
+                    a.detail.as_str(),
+                ));
+            }
+        }
+        let other_actions: Vec<&ExpediterActionRecord> = action_records
+            .iter()
+            .filter(|a| {
+                !(a.action == ExpediterActionKind::EmitActionBrief
+                    && a.outcome == ExpediterActionOutcome::Executed)
+            })
+            .collect();
+        if !rendered_briefs.is_empty() {
+            lines.push(format!("Owner Action Briefs ({}):", rendered_briefs.len()));
+            // Always include every delivered owner brief (never drop behind a 10-item cap).
+            for (ident, target_id, pr_url, detail) in rendered_briefs {
+                let pr_suffix = pr_url
+                    .map(|u| format!(" ({})", sanitize_pr_url(u)))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- [action_brief] {} ({}){}: {}",
+                    sanitize_display_text(ident),
+                    sanitize_display_text(target_id),
+                    pr_suffix,
+                    sanitize_display_text(detail),
+                ));
+            }
+        }
+        if !other_actions.is_empty() {
+            lines.push(format!("Active actions ({}):", other_actions.len()));
+            for act in other_actions.iter().take(10) {
+                let pr_suffix = act
+                    .pr_url
+                    .as_deref()
+                    .map(|u| format!(" ({})", sanitize_pr_url(u)))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- [{} · {}] {} ({}){}: {}",
+                    act.action.as_str(),
+                    act.outcome.as_str(),
+                    sanitize_display_text(&act.identifier),
+                    sanitize_display_text(&act.target_id),
+                    pr_suffix,
+                    sanitize_display_text(&act.detail),
+                ));
+            }
+        }
+    } else if !new_proposals.is_empty() {
+        let heading = if state.config.mode == ExpediterMode::Active {
+            format!("Active action candidates ({}):", new_proposals.len())
+        } else {
+            format!("New shadow proposals ({}):", new_proposals.len())
+        };
+        lines.push(heading);
         for prop in new_proposals.iter().take(10) {
             let pr_suffix = prop
                 .pr_url
@@ -1292,26 +1783,34 @@ pub fn build_thread_digest(
             lines.push(format!(
                 "- [{}] {} ({}){}: {}",
                 prop.action.as_str(),
-                prop.identifier,
-                prop.target_id,
+                sanitize_display_text(&prop.identifier),
+                sanitize_display_text(&prop.target_id),
                 pr_suffix,
-                prop.reason
+                sanitize_display_text(&prop.reason),
             ));
         }
     }
-    lines.push(
-        "No mutations were executed (shadow mode). Reply anytime for a status overview or to adjust expediter policy."
-            .to_owned(),
-    );
-    crate::land_queue::scrub_secrets(&lines.join("\n"))
+    let footer = match state.config.mode {
+        ExpediterMode::Active => {
+            "Active mode: allowlisted actions ran with fail-closed dispatch guards. Reply anytime for a status overview or to adjust expediter policy."
+        }
+        ExpediterMode::Shadow | ExpediterMode::Off => {
+            "No mutations were executed (shadow mode). Reply anytime for a status overview or to adjust expediter policy."
+        }
+    };
+    lines.push(footer.to_owned());
+    sanitize_display_text(&lines.join("\n"))
 }
 
-/// Build the initial seed prompt when creating or auto-rotating (compacting) the
-/// dedicated Paseo `"Order Up Expediter"` thread from durable SQLite state.
-pub fn build_thread_handoff(
+/// Build the initial seed prompt when creating or auto-rotating the dedicated
+/// Paseo `"Order Up Expediter"` thread, including active-mode action outcomes
+/// and unfinalized owner Action Briefs awaiting confirmed delivery.
+pub fn build_thread_handoff_with_briefs(
     state: &ExpediterState,
     rotation_reason: Option<ThreadRotationReason>,
     new_proposals: &[ExpediterProposal],
+    action_records: &[ExpediterActionRecord],
+    pending_briefs: &[ActionBriefDigestItem<'_>],
     now_unix: i64,
 ) -> String {
     let mut lines = vec![
@@ -1356,16 +1855,22 @@ pub fn build_thread_handoff(
             ));
         }
     }
-    if !new_proposals.is_empty() {
+    if !new_proposals.is_empty() || !action_records.is_empty() || !pending_briefs.is_empty() {
         lines.push(String::new());
-        lines.push(build_thread_digest(state, new_proposals, now_unix));
+        lines.push(build_thread_digest_with_briefs(
+            state,
+            new_proposals,
+            action_records,
+            pending_briefs,
+            now_unix,
+        ));
     } else {
         lines.push(
-            "Acknowledge this handoff briefly in 1–2 sentences and wait quietly until the owner asks for an overview or the controller posts new proposals."
+            "Acknowledge this handoff briefly in 1–2 sentences and wait quietly until the owner asks for an overview or the controller posts new updates."
                 .to_owned(),
         );
     }
-    crate::land_queue::scrub_secrets(&lines.join("\n"))
+    sanitize_display_text(&lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -1379,18 +1884,30 @@ mod tests {
             identifier: format!("DEMO-{run_id}"),
             target_id: "demo".to_owned(),
             stage: stage.to_owned(),
+            attempt: 1,
+            agent_id: None,
             cancel: false,
             updated_unix,
+            updated_nanos: None,
+            updated_invalid: false,
             pr_url: None,
             tracked_head: None,
             has_pending_question: false,
+            pending_question_id: None,
+            pending_question_created_nanos: None,
+            pending_question_ambiguous: false,
             in_active_land_queue: false,
             has_active_revise_run: false,
             failing_ci_checks: Vec::new(),
+            failing_ci_check_times: BTreeMap::new(),
+            failing_ci_check_records: Vec::new(),
             ci_failed_since_unix: None,
             ci_observation_invalid: false,
+            has_verified_ci_observation: true,
             has_unhandled_owner_changes: false,
+            has_owner_changes_requested: false,
             owner_feedback_invalid: false,
+            has_verified_owner_feedback: true,
             auto_revise_enabled: true,
             auto_revise_cap_reached: false,
             auto_revise_budget_unreadable: false,
@@ -1710,8 +2227,9 @@ mod tests {
         }
         let mut state = ExpediterState::default();
         let _ = state.apply_sweep(&secret_plan, now);
-        let digest = build_thread_digest(&state, &secret_plan.proposals, now);
-        let handoff = build_thread_handoff(&state, None, &secret_plan.proposals, now);
+        let digest = build_thread_digest_with_briefs(&state, &secret_plan.proposals, &[], &[], now);
+        let handoff =
+            build_thread_handoff_with_briefs(&state, None, &secret_plan.proposals, &[], &[], now);
         for surface in [serde_json::to_string(&state).unwrap(), digest, handoff] {
             for secret in forbidden {
                 assert!(!surface.contains(secret), "surface leaked {secret}");
@@ -1960,9 +2478,21 @@ mod tests {
             recent_proposals: vec![prop_with_url.clone()],
             ..Default::default()
         };
-        let digest = build_thread_digest(&raw_state, std::slice::from_ref(&prop_with_url), now);
-        let handoff =
-            build_thread_handoff(&raw_state, None, std::slice::from_ref(&prop_with_url), now);
+        let digest = build_thread_digest_with_briefs(
+            &raw_state,
+            std::slice::from_ref(&prop_with_url),
+            &[],
+            &[],
+            now,
+        );
+        let handoff = build_thread_handoff_with_briefs(
+            &raw_state,
+            None,
+            std::slice::from_ref(&prop_with_url),
+            &[],
+            &[],
+            now,
+        );
         for rendered in [&digest, &handoff] {
             assert!(!rendered.contains("opaque123"));
             assert!(!rendered.contains("alice:"));
@@ -2181,5 +2711,507 @@ mod tests {
                 pending_proposals_count: 0,
             }
         );
+
+        // 10. Active mode exposes fresh driveCounts while keeping pendingProposalsCount = 0
+        //     (never conflating shadow proposal history with active actions).
+        let mut active_state = state.clone();
+        active_state.config.mode = ExpediterMode::Active;
+        assert_eq!(
+            ExpediterSummary::from_state(&active_state, t2 + 10),
+            ExpediterSummary {
+                mode: ExpediterMode::Active,
+                corrupt: false,
+                drive_counts: Some(ExpediterSummaryDriveCounts {
+                    driving: 0,
+                    waiting_external: 0,
+                    needs_owner: 0,
+                    done: 6,
+                    parked: 1,
+                }),
+                pending_proposals_count: 0,
+            }
+        );
+        assert_eq!(
+            ExpediterSummary::from_state(
+                &active_state,
+                t2 + MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS + 1
+            ),
+            ExpediterSummary {
+                mode: ExpediterMode::Active,
+                corrupt: false,
+                drive_counts: None,
+                pending_proposals_count: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn expediter_active_actions_redaction_identity_and_ci_batch_key() {
+        let now = 1_800_000_000;
+        let k1 = ci_revise_batch_key(
+            "https://github.com/acme/demo/pull/7",
+            &"a".repeat(40),
+            &["clippy".to_owned(), "test".to_owned()],
+        );
+        let k2 = ci_revise_batch_key(
+            "https://github.com/acme/demo/pull/7",
+            &"A".repeat(40),
+            &["test".to_owned(), "clippy".to_owned(), "test".to_owned()],
+        );
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 64);
+
+        let mut state = ExpediterState {
+            config: ExpediterConfig {
+                mode: ExpediterMode::Active,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let act = ExpediterActionRecord {
+            fingerprint: "fp-act-1".to_owned(),
+            run_id: "run-act-1".to_owned(),
+            identifier: "DEMO-7 https://iduser:idpass@example.invalid/x".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: Some("https://alice:secret99@github.com/acme/demo/pull/7".to_owned()),
+            action: ExpediterActionKind::NudgeOwnerOrAutoLand,
+            outcome: ExpediterActionOutcome::Executed,
+            detail: "Enrolled PR via https://bob:opaque_pw@api.example.invalid/hook with ghp_0123456789abcdef0123456789abcdef0123".to_owned(),
+            executed_at: now,
+        };
+        state.record_actions(vec![act.clone()]);
+        assert_eq!(state.recent_actions.len(), 1);
+        assert_eq!(
+            state.recent_actions[0].pr_url.as_deref(),
+            Some("https://github.com/acme/demo/pull/7")
+        );
+        assert!(!state.recent_actions[0].identifier.contains("idpass"));
+        assert!(!state.recent_actions[0].detail.contains("opaque_pw"));
+        assert!(!state.recent_actions[0].detail.contains("ghp_"));
+
+        // Restoring a legacy ledger strips URL userinfo from every action display field.
+        let mut raw_userinfo_state = state.clone();
+        raw_userinfo_state.recent_actions[0].detail =
+            "Adapter error https://carol:legacy_pw@api.example.invalid/paseo".to_owned();
+        let restored = ExpediterState::try_parse_str(
+            Some(&serde_json::to_string(&raw_userinfo_state).unwrap()),
+            None,
+        )
+        .unwrap();
+        assert!(!restored.recent_actions[0].detail.contains("legacy_pw"));
+        assert!(restored.recent_actions[0]
+            .detail
+            .contains("https://api.example.invalid/paseo"));
+
+        // Digest includes ALL delivered Owner Action Briefs even when >10 non-brief actions exist.
+        let mut many_actions = Vec::new();
+        for idx in 0..12 {
+            many_actions.push(ExpediterActionRecord {
+                fingerprint: format!("fp-other-{idx}"),
+                run_id: format!("run-other-{idx}"),
+                identifier: format!("OTHER-{idx}"),
+                target_id: "demo".to_owned(),
+                pr_url: None,
+                action: ExpediterActionKind::NudgeOrInspect,
+                outcome: ExpediterActionOutcome::Deferred,
+                detail: format!("Deferred worker {idx}"),
+                executed_at: now,
+            });
+        }
+        many_actions.push(ExpediterActionRecord {
+            fingerprint: "fp-brief-tail".to_owned(),
+            run_id: "run-brief-tail".to_owned(),
+            identifier: "BRIEF-TAIL".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: None,
+            action: ExpediterActionKind::EmitActionBrief,
+            outcome: ExpediterActionOutcome::Executed,
+            detail: "Owner action needed: run in `failed` requires owner decision via https://u:pw99@example.invalid/r".to_owned(),
+            executed_at: now,
+        });
+        let digest = build_thread_digest_with_briefs(&state, &[], &many_actions, &[], now);
+        assert!(digest.contains("active mode"));
+        assert!(digest.contains("Owner Action Briefs (1):"));
+        assert!(digest.contains("BRIEF-TAIL"));
+        assert!(digest.contains("run in `failed` requires owner decision"));
+        assert!(!digest.contains("pw99"));
+        assert!(!digest.contains("secret99"));
+        assert!(!digest.contains("ghp_"));
+
+        // Unsafe identity or invalid/empty required fields in restored `recent_actions` fail closed.
+        let mut bad_state = state.clone();
+        bad_state.recent_actions[0].fingerprint =
+            "ghp_0123456789abcdef0123456789abcdef0123".to_owned();
+        assert!(ExpediterState::try_parse_str(
+            Some(&serde_json::to_string(&bad_state).unwrap()),
+            None
+        )
+        .is_err());
+
+        for mutator in [
+            Box::new(|a: &mut ExpediterActionRecord| a.identifier = "   ".to_owned())
+                as Box<dyn Fn(&mut ExpediterActionRecord)>,
+            Box::new(|a: &mut ExpediterActionRecord| a.target_id = String::new()),
+            Box::new(|a: &mut ExpediterActionRecord| a.detail = "  ".to_owned()),
+            Box::new(|a: &mut ExpediterActionRecord| a.executed_at = 0),
+        ] {
+            let mut malformed = state.clone();
+            mutator(&mut malformed.recent_actions[0]);
+            let encoded = serde_json::to_string(&malformed).unwrap();
+            assert!(
+                ExpediterState::try_parse_str(Some(&encoded), None).is_err(),
+                "malformed restored action must fail closed"
+            );
+        }
+
+        // Strict raw-text AutoReviseLedger parsing rejects duplicate keys (e.g. shadowed budget).
+        let dup_ledger = r#"{"entries":{"https://github.com/example/demo/pull/7":{"revisions_queued":2,"revisions_queued":0,"last_queued_at":100,"handled_batch_keys":[]}}}"#;
+        assert!(crate::pr_advance::AutoReviseLedger::try_parse_str(Some(dup_ledger)).is_err());
+
+        // Per-check grace filtering evaluates each failing check individually so a
+        // newly failed check cannot piggyback on an earlier recovered check's timestamp.
+        let mut per_check_input = sample_input("ci-grace", "pr_open", now - 3_600);
+        per_check_input.pr_url = Some("https://github.com/acme/demo/pull/7".to_owned());
+        per_check_input.tracked_head = Some("a".repeat(40));
+        per_check_input.failing_ci_checks = vec!["old-check".to_owned(), "recent-check".to_owned()];
+        per_check_input
+            .failing_ci_check_times
+            .insert("old-check".to_owned(), now - 1_800);
+        per_check_input
+            .failing_ci_check_times
+            .insert("recent-check".to_owned(), now - 60);
+        per_check_input.ci_failed_since_unix = Some(now - 1_800);
+        let cfg = ExpediterConfig {
+            mode: ExpediterMode::Active,
+            pr_ci_grace_secs: 600,
+            ..Default::default()
+        };
+        assert_eq!(
+            grace_elapsed_failing_check_records(&per_check_input, &cfg, now)
+                .into_iter()
+                .map(|r| r.display_name)
+                .collect::<Vec<_>>(),
+            vec!["old-check".to_owned()]
+        );
+
+        // Unambiguous length-prefixed framing prevents comma collisions in `ci_revise_batch_key`.
+        assert_ne!(
+            ci_revise_batch_key(
+                "https://github.com/acme/demo/pull/7",
+                &"a".repeat(40),
+                &["build,test".to_owned()],
+            ),
+            ci_revise_batch_key(
+                "https://github.com/acme/demo/pull/7",
+                &"a".repeat(40),
+                &["build".to_owned(), "test".to_owned()],
+            ),
+        );
+
+        // Lossless check identity distinguishes distinct secret-bearing names that
+        // redact identically and preserves identity for >150-char names.
+        assert_ne!(
+            ci_check_identity("ci ghp_0123456789abcdef0123456789abcdef0001"),
+            ci_check_identity("ci ghp_0123456789abcdef0123456789abcdef0002"),
+        );
+        let long_a = format!("{}_alpha", "x".repeat(170));
+        let long_b = format!("{}_beta", "x".repeat(170));
+        assert_ne!(ci_check_identity(&long_a), ci_check_identity(&long_b));
+        // Distinct whitespace-padded GitHub check names must never share a hash.
+        assert_ne!(ci_check_identity("build"), ci_check_identity("build "));
+        assert_ne!(ci_check_identity("build"), ci_check_identity(" build"));
+
+        // ActionBriefDigestItem renders read-only owner briefs cleanly without
+        // exposing a publicly constructible Executed brief record.
+        let brief_view = ActionBriefDigestItem {
+            identifier: "PEND-1",
+            target_id: "demo",
+            pr_url: None,
+            detail: "Owner action needed: run in `failed` requires owner decision",
+        };
+        let brief_digest = build_thread_digest_with_briefs(
+            &state,
+            &[],
+            &[],
+            std::slice::from_ref(&brief_view),
+            now,
+        );
+        assert!(brief_digest.contains("Owner Action Briefs (1):"));
+        assert!(brief_digest.contains("PEND-1"));
+    }
+
+    #[test]
+    fn cooldown_storage_preserves_unexpired_fingerprints_and_defers_when_full() {
+        let base = 1_750_000_000i64;
+        let cfg = ExpediterConfig {
+            mode: ExpediterMode::Active,
+            max_proposals_per_pass: 100,
+            proposal_cooldown_secs: 3_600,
+            ..Default::default()
+        };
+        let inputs: Vec<RunDriveInput> = (0..600)
+            .map(|i| sample_input(&format!("run-{i:04}"), "coding", base - 3_600))
+            .collect();
+        let mut state = ExpediterState {
+            config: cfg.clone(),
+            ..Default::default()
+        };
+        let mut dispatched_within_cooldown = std::collections::BTreeSet::new();
+
+        // 7 five-minute sweeps (30m total < 1h cooldown):
+        // Sweeps 0..=4 dispatch 100 each (filling the 500-entry cooldown table);
+        // Sweeps 5 and 6 MUST defer (0 accepted) rather than evicting unexpired
+        // fingerprints and repeating any of the first 100 runs.
+        for sweep_idx in 0..7i64 {
+            let now = base + sweep_idx * 300;
+            let plan = evaluate_expediter_sweep(&inputs, &state.cooldowns, &cfg, false, now);
+            let accepted = state.apply_sweep(&plan, now);
+            if sweep_idx < 5 {
+                assert_eq!(
+                    accepted.len(),
+                    100,
+                    "sweep {sweep_idx} should fill 100 slots"
+                );
+            } else {
+                assert_eq!(
+                    accepted.len(),
+                    0,
+                    "sweep {sweep_idx} must defer once unexpired cooldown capacity ({MAX_COOLDOWN_ENTRIES}) is full"
+                );
+            }
+            for prop in accepted {
+                assert!(
+                    dispatched_within_cooldown.insert(prop.fingerprint.clone()),
+                    "unexpired fingerprint {} must never be re-dispatched within cooldown",
+                    prop.fingerprint
+                );
+            }
+            assert!(state.cooldowns.len() <= MAX_COOLDOWN_ENTRIES);
+        }
+        assert_eq!(dispatched_within_cooldown.len(), MAX_COOLDOWN_ENTRIES);
+
+        // Once the first 100 fingerprints expire at base + 3600, expired entries
+        // are pruned and the next sweep smoothly dispatches 100 runs without
+        // evicting any still-unexpired entries from sweeps 1..=4.
+        let after_first_expiry = base + 3_600;
+        let plan_after =
+            evaluate_expediter_sweep(&inputs, &state.cooldowns, &cfg, false, after_first_expiry);
+        let accepted_after = state.apply_sweep(&plan_after, after_first_expiry);
+        assert_eq!(accepted_after.len(), 100);
+        assert_eq!(state.cooldowns.len(), MAX_COOLDOWN_ENTRIES);
+    }
+
+    #[test]
+    fn auto_merge_routed_setting_key_canonicalizes_sha_casing() {
+        let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        let lower = "abcdef0123456789abcdef0123456789abcdef01";
+        assert_eq!(
+            auto_merge_routed_setting_key(" run-MixCase ", &format!(" {upper} ")),
+            format!("auto-merge-routed:run-MixCase:{lower}")
+        );
+        assert_eq!(
+            auto_merge_routed_setting_key("run-MixCase", upper),
+            auto_merge_routed_setting_key("run-MixCase", lower)
+        );
+    }
+
+    #[test]
+    fn grace_elapsed_failing_check_records_preserves_subsecond_precision() {
+        let t_fail = crate::parse_strict_rfc3339_utc("2026-12-30T12:00:00.900Z").unwrap();
+        let t_early = crate::parse_strict_rfc3339_utc("2026-12-30T12:05:00.100Z").unwrap();
+        let t_exact = crate::parse_strict_rfc3339_utc("2026-12-30T12:05:00.900Z").unwrap();
+        let mut input = sample_input("run-frac-grace", "pr_open", t_fail.unix_timestamp());
+        input.failing_ci_checks = vec!["cargo test".to_owned()];
+        input.failing_ci_check_records = vec![ObservedFailingCiCheck {
+            display_name: "cargo test".to_owned(),
+            identity_hash: Some(ci_check_identity("cargo test")),
+            failed_since_unix: Some(t_fail.unix_timestamp()),
+            failed_since_nanos: Some(t_fail.unix_timestamp_nanos()),
+        }];
+        let cfg = ExpediterConfig {
+            pr_ci_grace_secs: 300,
+            ..Default::default()
+        };
+        assert!(
+            grace_elapsed_failing_check_records_at_nanos(
+                &input,
+                &cfg,
+                t_early.unix_timestamp_nanos()
+            )
+            .is_empty(),
+            "299.2s elapsed must NOT satisfy 300s grace period"
+        );
+        assert_eq!(
+            grace_elapsed_failing_check_records_at_nanos(
+                &input,
+                &cfg,
+                t_exact.unix_timestamp_nanos()
+            )
+            .len(),
+            1,
+            "300.0s elapsed must satisfy 300s grace period"
+        );
+
+        // Stall and stale-review proposals also preserve full subsecond precision.
+        let t_upd = crate::parse_strict_rfc3339_utc("2026-12-30T12:00:00.900Z").unwrap();
+        let t_stall_early = crate::parse_strict_rfc3339_utc("2026-12-30T12:30:00.100Z").unwrap();
+        let t_stall_exact = crate::parse_strict_rfc3339_utc("2026-12-30T12:30:00.900Z").unwrap();
+        let mut stall_in = sample_input("run-stall-frac", "coding", t_upd.unix_timestamp());
+        stall_in.updated_nanos = Some(t_upd.unix_timestamp_nanos());
+        let stall_cfg = ExpediterConfig {
+            stall_threshold_secs: 1800,
+            pr_review_stale_secs: 14_400,
+            ..Default::default()
+        };
+        assert!(
+            evaluate_expediter_sweep_at_nanos(
+                std::slice::from_ref(&stall_in),
+                &BTreeMap::new(),
+                &stall_cfg,
+                false,
+                t_stall_early.unix_timestamp_nanos(),
+            )
+            .proposals
+            .is_empty(),
+            "1799.2s must NOT trigger 1800s stall proposal"
+        );
+        assert_eq!(
+            evaluate_expediter_sweep_at_nanos(
+                std::slice::from_ref(&stall_in),
+                &BTreeMap::new(),
+                &stall_cfg,
+                false,
+                t_stall_exact.unix_timestamp_nanos(),
+            )
+            .proposals
+            .len(),
+            1,
+            "1800.0s must trigger 1800s stall proposal"
+        );
+
+        let t_stale_early = crate::parse_strict_rfc3339_utc("2026-12-30T16:00:00.100Z").unwrap();
+        let t_stale_exact = crate::parse_strict_rfc3339_utc("2026-12-30T16:00:00.900Z").unwrap();
+        let mut stale_in = sample_input("run-stale-frac", "pr_open", t_upd.unix_timestamp());
+        stale_in.updated_nanos = Some(t_upd.unix_timestamp_nanos());
+        stale_in.pr_url = Some("https://github.com/example/demo/pull/42".to_owned());
+        stale_in.tracked_head = Some("a".repeat(40));
+        assert!(
+            evaluate_expediter_sweep_at_nanos(
+                std::slice::from_ref(&stale_in),
+                &BTreeMap::new(),
+                &stall_cfg,
+                false,
+                t_stale_early.unix_timestamp_nanos(),
+            )
+            .proposals
+            .is_empty(),
+            "14399.2s must NOT trigger 14400s stale-review proposal"
+        );
+        assert_eq!(
+            evaluate_expediter_sweep_at_nanos(
+                std::slice::from_ref(&stale_in),
+                &BTreeMap::new(),
+                &stall_cfg,
+                false,
+                t_stale_exact.unix_timestamp_nanos(),
+            )
+            .proposals
+            .len(),
+            1,
+            "14400.0s must trigger 14400s stale-review proposal"
+        );
+
+        let t_brief_early = crate::parse_strict_rfc3339_utc("2026-12-30T12:05:00.100Z").unwrap();
+        let t_brief_exact = crate::parse_strict_rfc3339_utc("2026-12-30T12:05:00.900Z").unwrap();
+        let mut brief_in = sample_input("run-brief-frac", "needs_you", t_upd.unix_timestamp());
+        brief_in.updated_nanos = Some(t_upd.unix_timestamp_nanos());
+        let brief_cfg = ExpediterConfig {
+            needs_owner_brief_secs: 300,
+            ..Default::default()
+        };
+        assert!(
+            evaluate_expediter_sweep_at_nanos(
+                std::slice::from_ref(&brief_in),
+                &BTreeMap::new(),
+                &brief_cfg,
+                false,
+                t_brief_early.unix_timestamp_nanos(),
+            )
+            .proposals
+            .is_empty(),
+            "299.2s must NOT trigger 300s EmitActionBrief proposal"
+        );
+        let brief_plan = evaluate_expediter_sweep_at_nanos(
+            std::slice::from_ref(&brief_in),
+            &BTreeMap::new(),
+            &brief_cfg,
+            false,
+            t_brief_exact.unix_timestamp_nanos(),
+        );
+        assert_eq!(
+            brief_plan.proposals.len(),
+            1,
+            "300.0s must trigger 300s EmitActionBrief proposal"
+        );
+        assert_eq!(
+            brief_plan.proposals[0].action,
+            ExpediterActionKind::EmitActionBrief
+        );
+
+        // Pending worker question with old `runs.updated` MUST age from the later
+        // of `runs.updated` and `pending_question_created_nanos`, and defer when
+        // question metadata is ambiguous or `runs.updated` is invalid.
+        let t_old_upd = crate::parse_strict_rfc3339_utc("2026-12-30T11:40:00.000Z").unwrap();
+        let mut q_brief = sample_input("run-q-frac", "coding", t_old_upd.unix_timestamp());
+        q_brief.updated_nanos = Some(t_old_upd.unix_timestamp_nanos());
+        q_brief.has_pending_question = true;
+        q_brief.pending_question_id = Some("q-1".to_owned());
+        q_brief.pending_question_created_nanos = Some(t_upd.unix_timestamp_nanos());
+        assert!(
+            evaluate_expediter_sweep_at_nanos(
+                std::slice::from_ref(&q_brief),
+                &BTreeMap::new(),
+                &brief_cfg,
+                false,
+                t_brief_early.unix_timestamp_nanos(),
+            )
+            .proposals
+            .is_empty(),
+            "fresh pending question with old runs.updated must NOT pass before question age reaches 300s"
+        );
+        let q_exact_plan = evaluate_expediter_sweep_at_nanos(
+            std::slice::from_ref(&q_brief),
+            &BTreeMap::new(),
+            &brief_cfg,
+            false,
+            t_brief_exact.unix_timestamp_nanos(),
+        );
+        assert_eq!(q_exact_plan.proposals.len(), 1);
+        assert_eq!(
+            q_exact_plan.proposals[0].action,
+            ExpediterActionKind::EmitActionBrief
+        );
+        let mut q_ambig = q_brief.clone();
+        q_ambig.pending_question_ambiguous = true;
+        assert!(evaluate_expediter_sweep_at_nanos(
+            std::slice::from_ref(&q_ambig),
+            &BTreeMap::new(),
+            &brief_cfg,
+            false,
+            t_brief_exact.unix_timestamp_nanos(),
+        )
+        .proposals
+        .is_empty());
+        let mut invalid_upd = brief_in;
+        invalid_upd.updated_invalid = true;
+        assert!(evaluate_expediter_sweep_at_nanos(
+            std::slice::from_ref(&invalid_upd),
+            &BTreeMap::new(),
+            &brief_cfg,
+            false,
+            t_brief_exact.unix_timestamp_nanos(),
+        )
+        .proposals
+        .is_empty());
     }
 }

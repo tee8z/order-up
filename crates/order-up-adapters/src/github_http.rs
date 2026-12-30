@@ -19,15 +19,16 @@ use url::Url;
 
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::github::{
-    classify_ci_billing, classify_ci_runner_image, extract_step_test_names, install_step_regex,
-    parse_commit_checks, parse_landing_pr_graphql, parse_pr_ready_state, parse_pr_ref,
-    parse_rfc3339_utc, reduce_owner_reviews, test_step_regex, validate_expected_head_sha,
-    validate_pr_lifecycle, verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary,
-    CiFailureReason, CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub,
-    LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod,
-    PullRequestState, PullRequestView, RawInlineComment, RawOwnerReview, RequiredCiReport,
-    TestOutcome, ACTIONS_APP_ID, BRANCH_PREFIXES, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES,
-    MARK_PR_READY_GRAPHQL, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
+    classify_ci_billing, classify_ci_runner_image, extract_step_test_names,
+    finalize_landing_rollup_state, fold_landing_checks_page, install_step_regex,
+    parse_landing_pr_graphql_page1, parse_pr_ready_state, parse_pr_ref, parse_rfc3339_utc,
+    reduce_owner_reviews, test_step_regex, validate_expected_head_sha, validate_pr_lifecycle,
+    verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary, CiFailureReason,
+    CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr,
+    OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod, PullRequestState, PullRequestView,
+    RawInlineComment, RequiredCiReport, TestOutcome, BRANCH_PREFIXES,
+    LANDING_PR_CONTEXTS_PAGE_GRAPHQL, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES, MARK_PR_READY_GRAPHQL,
+    PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
 };
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -456,17 +457,45 @@ impl HttpGitHubClient {
             let resp = self
                 .send_request(Method::GET, &url, repository, None)
                 .await?;
-            let link_next = parse_next_link(
-                resp.headers()
-                    .get("link")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or(""),
-                &self.api_base_url,
-            )?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
             let page: Value = resp
                 .json()
                 .await
                 .map_err(|e| AdapterError::malformed(format!("invalid JSON from GitHub: {e}")))?;
+            let Value::Array(arr) = page else {
+                return Err(AdapterError::malformed(
+                    "GitHub paginated endpoint returned non-array",
+                ));
+            };
+            all.extend(arr);
+            next_url = link_next;
+        }
+        if next_url.is_some() {
+            return Err(AdapterError::malformed(
+                "GitHub pagination exceeded page cap",
+            ));
+        }
+        Ok(all)
+    }
+
+    async fn get_paginated_array_strict(&self, path: &str) -> AdapterResult<Vec<Value>> {
+        let repository = Self::path_repository(path);
+        let mut next_url = Some(self.endpoint_url(path));
+        let mut all = Vec::new();
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            let resp = self
+                .send_request(Method::GET, &url, repository, None)
+                .await?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
+            let raw = resp
+                .text()
+                .await
+                .map_err(|_| AdapterError::malformed("Invalid JSON response body from GitHub"))?;
+            let page = order_up_core::expediter::parse_json_no_duplicate_keys(&raw)
+                .map_err(|_| AdapterError::malformed("Invalid owner review JSON from GitHub"))?;
             let Value::Array(arr) = page else {
                 return Err(AdapterError::malformed(
                     "GitHub paginated endpoint returned non-array",
@@ -495,13 +524,7 @@ impl HttpGitHubClient {
             let resp = self
                 .send_request(Method::GET, &url, repository, None)
                 .await?;
-            let link_next = parse_next_link(
-                resp.headers()
-                    .get("link")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or(""),
-                &self.api_base_url,
-            )?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
             let mut page: Value = resp
                 .json()
                 .await
@@ -563,9 +586,12 @@ impl HttpGitHubClient {
                 is_write,
             )
             .await?;
-        let body: Value = resp.json().await.map_err(|e| {
-            AdapterError::malformed(format!("invalid GraphQL JSON from GitHub: {e}"))
-        })?;
+        let raw = resp
+            .text()
+            .await
+            .map_err(|_| AdapterError::malformed("Invalid GraphQL response body from GitHub"))?;
+        let body = order_up_core::expediter::parse_json_no_duplicate_keys(&raw)
+            .map_err(|_| AdapterError::malformed("Invalid GraphQL JSON from GitHub"))?;
         if let Some(errors) = body.get("errors").and_then(Value::as_array) {
             if !errors.is_empty() && body.get("data").map(Value::is_null).unwrap_or(true) {
                 let msg = errors
@@ -715,20 +741,47 @@ async fn check_response_status(mut resp: Response) -> AdapterResult<Response> {
 /// Extract RFC 5988 `rel="next"` URL from a GitHub `Link` header while ensuring
 /// the pagination target stays on the configured API origin without userinfo
 /// (prevents credential leaks and silent truncation on cross-origin links).
+fn parse_next_link_from_headers(
+    headers: &reqwest::header::HeaderMap,
+    expected_base: &str,
+) -> AdapterResult<Option<String>> {
+    let mut found: Option<String> = None;
+    for value in headers.get_all(reqwest::header::LINK) {
+        let raw = value
+            .to_str()
+            .map_err(|_| AdapterError::malformed("Unreadable GitHub Link pagination header"))?;
+        if let Some(candidate) = parse_next_link(raw, expected_base)? {
+            if let Some(prev) = &found {
+                if prev != &candidate {
+                    return Err(AdapterError::malformed(
+                        "Conflicting GitHub Link rel=next headers",
+                    ));
+                }
+            } else {
+                found = Some(candidate);
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn parse_next_link(header: &str, expected_base: &str) -> AdapterResult<Option<String>> {
     let base_url = Url::parse(expected_base)
         .map_err(|e| AdapterError::refused(None, format!("invalid GitHub API base URL: {e}")))?;
+    let mut found: Option<String> = None;
     for part in header.split(',') {
         let mut segments = part.split(';').map(str::trim);
         let Some(raw_url) = segments.next() else {
             continue;
         };
         let is_next = segments.any(|seg| {
-            seg.strip_prefix("rel=")
-                .map(|val| {
-                    val.trim_matches('"')
+            seg.split_once('=')
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("rel"))
+                .map(|(_, val)| {
+                    val.trim()
+                        .trim_matches('"')
                         .split_whitespace()
-                        .any(|t| t == "next")
+                        .any(|t| t.eq_ignore_ascii_case("next"))
                 })
                 .unwrap_or(false)
         });
@@ -753,9 +806,18 @@ fn parse_next_link(header: &str, expected_base: &str) -> AdapterResult<Option<St
                 "Refused cross-origin or credentialed GitHub pagination link",
             ));
         }
-        return Ok(Some(parsed.to_string()));
+        let next_str = parsed.to_string();
+        if let Some(prev) = &found {
+            if prev != &next_str {
+                return Err(AdapterError::malformed(
+                    "Conflicting GitHub Link rel=next headers",
+                ));
+            }
+        } else {
+            found = Some(next_str);
+        }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn rest_pr_state(pr: &Value) -> AdapterResult<PullRequestState> {
@@ -1032,6 +1094,7 @@ impl GitHub for HttpGitHubClient {
             .ok_or_else(|| AdapterError::refused(None, "Invalid repository slug"))?;
 
         let mut cursor: Option<String> = None;
+        let mut seen_by_id: BTreeMap<u64, crate::github::ObservedCheckRunNode> = BTreeMap::new();
         let mut by_name: BTreeMap<String, BTreeMap<u64, CheckRunSummary>> = BTreeMap::new();
 
         let mut hit_page_cap = true;
@@ -1045,12 +1108,18 @@ impl GitHub for HttpGitHubClient {
             let page = self
                 .graphql(repository, REQUIRED_CHECKS_GRAPHQL, vars)
                 .await?;
+            if crate::github::graphql_response_has_errors(&page) {
+                return Err(AdapterError::malformed(
+                    "Incomplete GraphQL required-check response from GitHub",
+                ));
+            }
             let pr = page
                 .pointer("/data/repository/pullRequest")
                 .filter(|v| v.is_object())
                 .ok_or_else(|| {
                     AdapterError::malformed("Missing pullRequest in GraphQL response")
                 })?;
+            crate::github::validate_required_checks_pr_identity(pr, repository, number)?;
             if pr.get("state").and_then(Value::as_str) != Some("OPEN")
                 || pr.get("headRefOid").and_then(Value::as_str) != Some(head)
             {
@@ -1084,59 +1153,20 @@ impl GitHub for HttpGitHubClient {
                 .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup nodes"))?;
 
             for node in nodes {
-                let is_required = node
-                    .get("isRequired")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let app_id = node
-                    .pointer("/checkSuite/app/databaseId")
-                    .and_then(Value::as_u64);
-                if !is_required || app_id != Some(ACTIONS_APP_ID) {
-                    continue;
-                }
-                let Some(database_id) = node.get("databaseId").and_then(Value::as_u64) else {
+                let Some(observed) = crate::github::parse_required_check_node(node)? else {
                     continue;
                 };
-                let Some(name) = node.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                by_name.entry(name.to_owned()).or_default().insert(
-                    database_id,
-                    CheckRunSummary {
-                        database_id,
-                        name: name.to_owned(),
-                        status: node
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        conclusion: node
-                            .get("conclusion")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        completed_at: node
-                            .get("completedAt")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        details_url: node
-                            .get("detailsUrl")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        workflow_run_id: node
-                            .pointer("/checkSuite/workflowRun/databaseId")
-                            .and_then(Value::as_u64),
-                        run_attempt: node
-                            .pointer("/checkSuite/workflowRun/runAttempt")
-                            .and_then(Value::as_u64),
-                    },
-                );
+                crate::github::insert_required_check_node(&mut seen_by_id, &mut by_name, observed)?;
             }
 
             let has_next = contexts
                 .pointer("/pageInfo/hasNextPage")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .ok_or_else(|| {
+                    AdapterError::malformed(
+                        "Missing or invalid GitHub check pagination hasNextPage",
+                    )
+                })?;
             if !has_next {
                 hit_page_cap = false;
                 break;
@@ -1292,60 +1322,30 @@ impl GitHub for HttpGitHubClient {
     ) -> AdapterResult<OwnerReviewSummary> {
         let base_endpoint = format!("repos/{repository}/pulls/{number}");
         let all_reviews = self
-            .get_paginated_array(&format!("{base_endpoint}/reviews?per_page=100"))
+            .get_paginated_array_strict(&format!("{base_endpoint}/reviews?per_page=100"))
             .await?;
 
-        let mut raw_reviews = Vec::new();
-        let mut ignored = 0usize;
-        for row in all_reviews {
-            let login = row
-                .pointer("/user/login")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !login.eq_ignore_ascii_case(owner) {
-                ignored += 1;
-                continue;
-            }
-            if row.get("commit_id").and_then(Value::as_str) != Some(head) {
-                continue;
-            }
-            let Some(submitted_at) = row
-                .get("submitted_at")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let id = row
-                .get("id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AdapterError::malformed("invalid owner review id"))?;
-            let state = row
-                .get("state")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AdapterError::malformed("invalid owner review state"))?
-                .to_owned();
-            raw_reviews.push(RawOwnerReview {
-                id,
-                body: row
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                submitted_at: submitted_at.to_owned(),
-                state,
-            });
+        let (raw_reviews, mut ignored) =
+            crate::github::parse_owner_review_rows(all_reviews, head, owner)?;
+
+        if raw_reviews
+            .iter()
+            .any(|r| !crate::github::is_valid_submitted_owner_review_state(&r.state))
+        {
+            return Ok(reduce_owner_reviews(raw_reviews, Vec::new(), ignored));
         }
 
         let has_candidate = {
             let approved = raw_reviews
                 .iter()
                 .filter(|r| r.state == "APPROVED")
-                .map(|r| (r.submitted_at.as_str(), r.id))
-                .max()
-                .unwrap_or(("", 0));
+                .filter_map(|r| Some((parse_rfc3339_utc(&r.submitted_at).ok()?, r.id)))
+                .max();
             raw_reviews.iter().any(|r| {
                 matches!(r.state.as_str(), "COMMENTED" | "CHANGES_REQUESTED")
-                    && (r.submitted_at.as_str(), r.id) > approved
+                    && parse_rfc3339_utc(&r.submitted_at)
+                        .ok()
+                        .is_some_and(|ts| approved.is_none_or(|a| (ts, r.id) > a))
             })
         };
 
@@ -1560,7 +1560,41 @@ impl GitHub for HttpGitHubClient {
                 json!({ "owner": owner, "name": name, "number": number }),
             )
             .await?;
-        parse_landing_pr_graphql(&parsed, number)
+        let (mut info, pagination) = parse_landing_pr_graphql_page1(&parsed, number)?;
+        let (returned_repo, returned_num) = crate::github::parse_pr_url(&info.url)
+            .map_err(|_| AdapterError::malformed("Invalid PR url in GraphQL reply"))?;
+        if !returned_repo.eq_ignore_ascii_case(repository) || returned_num != number {
+            return Err(AdapterError::malformed(
+                "Mismatched PR identity in GraphQL reply",
+            ));
+        }
+        if let Some(mut pag) = pagination {
+            for _ in 1..MAX_PAGINATION_PAGES {
+                let Some(cursor) = pag.next_cursor.as_deref() else {
+                    break;
+                };
+                let page = self
+                    .graphql(
+                        repository,
+                        LANDING_PR_CONTEXTS_PAGE_GRAPHQL,
+                        json!({
+                            "owner": owner,
+                            "name": name,
+                            "number": number,
+                            "endCursor": cursor,
+                        }),
+                    )
+                    .await?;
+                if !fold_landing_checks_page(&page, &mut info.checks, &mut pag) {
+                    break;
+                }
+            }
+            if pag.next_cursor.is_some() {
+                info.checks.incomplete = true;
+            }
+            finalize_landing_rollup_state(pag.rollup_state.as_deref(), &mut info.checks);
+        }
+        Ok(info)
     }
 
     async fn merge_pr(
@@ -1696,17 +1730,89 @@ impl GitHub for HttpGitHubClient {
         repository: &str,
         head: &str,
     ) -> AdapterResult<CommitChecksReport> {
-        let runs = self
-            .get_paginated_field(
-                &format!("repos/{repository}/commits/{head}/check-runs?per_page=100"),
-                "check_runs",
-            )
-            .await?;
-        let check_runs = json!({ "check_runs": runs });
-        let combined_status = self
-            .get_json(&format!("repos/{repository}/commits/{head}/status"))
-            .await?;
-        Ok(parse_commit_checks(&check_runs, Some(&combined_status)))
+        let runs_path = format!("repos/{repository}/commits/{head}/check-runs?per_page=100");
+        let repo_for_auth = Self::path_repository(&runs_path);
+        let mut next_runs_url = Some(self.endpoint_url(&runs_path));
+        let mut check_run_pages = Vec::new();
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let Some(url) = next_runs_url.take() else {
+                break;
+            };
+            let resp = self
+                .send_request(Method::GET, &url, repo_for_auth, None)
+                .await?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
+            let page: Value = resp
+                .json()
+                .await
+                .map_err(|e| AdapterError::malformed(format!("invalid JSON from GitHub: {e}")))?;
+            check_run_pages.push(page);
+            next_runs_url = link_next;
+        }
+        let check_runs_hit_cap = next_runs_url.is_some();
+
+        let status_path = format!("repos/{repository}/commits/{head}/status?per_page=100");
+        let mut next_status_url = Some(self.endpoint_url(&status_path));
+        let mut status_pages = Vec::new();
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let Some(url) = next_status_url.take() else {
+                break;
+            };
+            let resp = self
+                .send_request(Method::GET, &url, repo_for_auth, None)
+                .await?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
+            let page: Value = resp
+                .json()
+                .await
+                .map_err(|e| AdapterError::malformed(format!("invalid JSON from GitHub: {e}")))?;
+            status_pages.push(page);
+            next_status_url = link_next;
+        }
+        let status_hit_cap = next_status_url.is_some();
+
+        // When `head` is a moving ref (not a 40-hex commit SHA) and check-runs came back
+        // empty (carrying no `head_sha`), re-query check-runs pinned to the resolved
+        // commit SHA from `/status` so a ref move between endpoints cannot hide check runs
+        // on the resolved commit.
+        let mut effective_head = head.to_owned();
+        let mut check_runs_hit_cap = check_runs_hit_cap;
+        let pinned_sha = if !crate::github::is_commit_sha_40_hex(head)
+            && crate::github::check_run_pages_all_empty(&check_run_pages)
+        {
+            crate::github::single_resolved_status_sha(&status_pages)
+        } else {
+            None
+        };
+        if let Some(resolved_sha) = pinned_sha {
+            let pinned_path =
+                format!("repos/{repository}/commits/{resolved_sha}/check-runs?per_page=100");
+            let mut next_pinned = Some(self.endpoint_url(&pinned_path));
+            check_run_pages.clear();
+            for _ in 0..MAX_PAGINATION_PAGES {
+                let Some(url) = next_pinned.take() else {
+                    break;
+                };
+                let resp = self
+                    .send_request(Method::GET, &url, repo_for_auth, None)
+                    .await?;
+                let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
+                let page: Value = resp.json().await.map_err(|e| {
+                    AdapterError::malformed(format!("invalid JSON from GitHub: {e}"))
+                })?;
+                check_run_pages.push(page);
+                next_pinned = link_next;
+            }
+            check_runs_hit_cap = next_pinned.is_some();
+            effective_head = resolved_sha;
+        }
+
+        Ok(crate::github::assemble_commit_checks_from_pages(
+            &effective_head,
+            check_run_pages,
+            status_pages,
+            check_runs_hit_cap || status_hit_cap,
+        ))
     }
 }
 
@@ -1761,6 +1867,7 @@ async fn read_token(path: &Path, env_label: &str) -> AdapterResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github::parse_landing_pr_graphql;
     use axum::extract::{Path as AxumPath, Query};
     use axum::http::HeaderMap as AxumHeaderMap;
     use axum::response::IntoResponse;
@@ -2775,5 +2882,2642 @@ mod tests {
         assert_eq!(degraded_info.all_commits_signed, Some(false));
         assert_eq!(degraded_info.unresolved_review_threads, Some(2));
         assert!(degraded_info.files_truncated);
+        // Empty `commits.nodes` has no statusCheckRollup evidence -> incomplete.
+        assert!(degraded_info.checks.incomplete);
+
+        // Complete paginated check rollup (`hasNextPage: false`, `state: "SUCCESS"`) is complete;
+        // truncated rollup (`hasNextPage: true`) or missing `pageInfo` MUST mark `incomplete: true`.
+        let mut with_complete_checks = full.clone();
+        with_complete_checks["data"]["repository"]["pullRequest"]["commits"] = json!({
+            "nodes": [{
+                "commit": {
+                    "oid": head,
+                    "statusCheckRollup": {
+                        "state": "SUCCESS",
+                        "contexts": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{
+                                "__typename": "CheckRun",
+                                "name": "cargo test",
+                                "status": "COMPLETED",
+                                "conclusion": "SUCCESS"
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+        let complete_info = parse_landing_pr_graphql(&with_complete_checks, 5).unwrap();
+        assert!(!complete_info.checks.incomplete);
+        assert_eq!(complete_info.checks.passed, 1);
+
+        let mut with_truncated_checks = with_complete_checks.clone();
+        with_truncated_checks["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]
+            ["commit"]["statusCheckRollup"]["contexts"]["pageInfo"]["hasNextPage"] = json!(true);
+        let truncated_info = parse_landing_pr_graphql(&with_truncated_checks, 5).unwrap();
+        assert!(truncated_info.checks.incomplete);
+
+        let mut with_missing_pageinfo = with_complete_checks.clone();
+        with_missing_pageinfo["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pageInfo");
+        let missing_pi_info = parse_landing_pr_graphql(&with_missing_pageinfo, 5).unwrap();
+        assert!(missing_pi_info.checks.incomplete);
+
+        // Missing or non-string commit OID and missing rollup state MUST mark checks incomplete.
+        let mut with_missing_oid = with_complete_checks.clone();
+        with_missing_oid["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("oid");
+        assert!(
+            parse_landing_pr_graphql(&with_missing_oid, 5)
+                .unwrap()
+                .checks
+                .incomplete
+        );
+
+        let mut with_non_string_oid = with_complete_checks.clone();
+        with_non_string_oid["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["oid"] = json!(12345);
+        assert!(
+            parse_landing_pr_graphql(&with_non_string_oid, 5)
+                .unwrap()
+                .checks
+                .incomplete
+        );
+
+        let mut with_missing_state = with_complete_checks.clone();
+        with_missing_state["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]
+            .as_object_mut()
+            .unwrap()
+            .remove("state");
+        assert!(
+            parse_landing_pr_graphql(&with_missing_state, 5)
+                .unwrap()
+                .checks
+                .incomplete
+        );
+
+        // Explicit `"statusCheckRollup": null` with a matching commit OID means
+        // GitHub reports zero checks/statuses on the commit (`rollup_absent = true`,
+        // `incomplete = false`), while omitted or non-object/non-null values or a
+        // mismatched commit OID MUST mark `incomplete = true`.
+        let mut with_null_rollup = with_complete_checks.clone();
+        with_null_rollup["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"] = json!(null);
+        let null_rollup_info = parse_landing_pr_graphql(&with_null_rollup, 5).unwrap();
+        assert!(!null_rollup_info.checks.incomplete);
+        assert!(null_rollup_info.checks.rollup_absent);
+        assert_eq!(null_rollup_info.checks.passed, 0);
+
+        let mut with_null_rollup_wrong_oid = with_null_rollup.clone();
+        with_null_rollup_wrong_oid["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]
+            ["commit"]["oid"] = json!("b".repeat(40));
+        let null_wrong_oid = parse_landing_pr_graphql(&with_null_rollup_wrong_oid, 5).unwrap();
+        assert!(null_wrong_oid.checks.incomplete);
+        assert!(!null_wrong_oid.checks.rollup_absent);
+
+        let mut with_omitted_rollup = with_complete_checks.clone();
+        with_omitted_rollup["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("statusCheckRollup");
+        let omitted_rollup = parse_landing_pr_graphql(&with_omitted_rollup, 5).unwrap();
+        assert!(omitted_rollup.checks.incomplete);
+        assert!(!omitted_rollup.checks.rollup_absent);
+
+        let mut with_string_rollup = with_complete_checks.clone();
+        with_string_rollup["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"] = json!("SUCCESS");
+        let string_rollup = parse_landing_pr_graphql(&with_string_rollup, 5).unwrap();
+        assert!(string_rollup.checks.incomplete);
+        assert!(!string_rollup.checks.rollup_absent);
+
+        // Partial GraphQL error alongside `data` + `statusCheckRollup: null` (e.g., field
+        // resolver failure) MUST mark `incomplete = true` and `rollup_absent = false`, whereas
+        // an empty `errors: []` array remains a clean absent-rollup result.
+        let mut with_partial_err_null_rollup = with_null_rollup.clone();
+        with_partial_err_null_rollup["errors"] = json!([{
+            "message": "Could not resolve statusCheckRollup",
+            "path": ["repository", "pullRequest", "commits", "nodes", 0, "commit", "statusCheckRollup"]
+        }]);
+        let partial_err_rollup =
+            parse_landing_pr_graphql(&with_partial_err_null_rollup, 5).unwrap();
+        assert!(partial_err_rollup.checks.incomplete);
+        assert!(!partial_err_rollup.checks.rollup_absent);
+
+        let mut with_empty_err_null_rollup = with_null_rollup.clone();
+        with_empty_err_null_rollup["errors"] = json!([]);
+        let empty_err_rollup = parse_landing_pr_graphql(&with_empty_err_null_rollup, 5).unwrap();
+        assert!(!empty_err_rollup.checks.incomplete);
+        assert!(empty_err_rollup.checks.rollup_absent);
+
+        // `reviewDecision` adapter boundary: explicit error-free JSON `null` and exact
+        // GitHub enum literals (`APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`) are valid;
+        // omitted key, empty string, wrong type, padded/lowercase/unknown string, or partial
+        // GraphQL `errors` MUST set `review_decision_invalid = true`.
+        assert!(
+            complete_info.review_decision_invalid,
+            "omitted reviewDecision must set review_decision_invalid = true"
+        );
+        for valid_decision in [
+            json!(null),
+            json!("APPROVED"),
+            json!("CHANGES_REQUESTED"),
+            json!("REVIEW_REQUIRED"),
+        ] {
+            let mut valid = with_complete_checks.clone();
+            valid["data"]["repository"]["pullRequest"]["reviewDecision"] = valid_decision;
+            let parsed = parse_landing_pr_graphql(&valid, 5).unwrap();
+            assert!(!parsed.review_decision_invalid);
+        }
+        for invalid_decision in [
+            json!(""),
+            json!(" "),
+            json!("approved"),
+            json!(" APPROVED "),
+            json!("UNKNOWN"),
+            json!(123),
+            json!(true),
+        ] {
+            let mut invalid = with_complete_checks.clone();
+            invalid["data"]["repository"]["pullRequest"]["reviewDecision"] = invalid_decision;
+            let parsed = parse_landing_pr_graphql(&invalid, 5).unwrap();
+            assert!(parsed.review_decision_invalid);
+        }
+        let mut partial_err_decision = with_complete_checks.clone();
+        partial_err_decision["data"]["repository"]["pullRequest"]["reviewDecision"] = json!(null);
+        partial_err_decision["errors"] = json!([{
+            "message": "failed to resolve reviewDecision",
+            "path": ["repository", "pullRequest", "reviewDecision"]
+        }]);
+        let parsed_partial = parse_landing_pr_graphql(&partial_err_decision, 5).unwrap();
+        assert!(parsed_partial.review_decision_invalid);
+        assert!(parsed_partial.checks.incomplete);
+
+        // Empty or unrecognized rollup state MUST mark checks incomplete even when a failing
+        // context is present, while a recognized GitHub `StatusState` (`FAILURE`) is complete.
+        let mut with_failing_ctx = with_complete_checks.clone();
+        with_failing_ctx["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] = json!("FAILURE");
+        with_failing_ctx["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["state"] = json!("FAILURE");
+        let valid_fail_info = parse_landing_pr_graphql(&with_failing_ctx, 5).unwrap();
+        assert!(!valid_fail_info.checks.incomplete);
+        assert_eq!(valid_fail_info.checks.failed.len(), 1);
+
+        for bad_state in ["", "UNKNOWN_STATE", "SUCCESS"] {
+            let mut bad = with_failing_ctx.clone();
+            bad["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+                ["statusCheckRollup"]["state"] = json!(bad_state);
+            assert!(
+                parse_landing_pr_graphql(&bad, 5).unwrap().checks.incomplete,
+                "rollup state `{bad_state}` with failing context must mark checks incomplete"
+            );
+        }
+
+        // Contradictory `FAILURE` or `ERROR` rollup state with ONLY pending contexts (no failed
+        // context) MUST mark `checks.incomplete = true` so Land Queue cannot wait forever.
+        for fail_state in ["FAILURE", "ERROR"] {
+            let mut contradictory_fail = with_complete_checks.clone();
+            contradictory_fail["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]
+                ["commit"]["statusCheckRollup"]["state"] = json!(fail_state);
+            contradictory_fail["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]
+                ["commit"]["statusCheckRollup"]["contexts"]["nodes"] = json!([{
+                "__typename": "CheckRun",
+                "name": "still-running",
+                "status": "IN_PROGRESS",
+                "conclusion": null
+            }]);
+            let parsed = parse_landing_pr_graphql(&contradictory_fail, 5).unwrap();
+            assert!(
+                parsed.checks.incomplete,
+                "{fail_state} rollup with only pending contexts must mark checks incomplete"
+            );
+            assert!(parsed.checks.failed.is_empty());
+            assert_eq!(parsed.checks.pending, 1);
+        }
+
+        // Strict `files` parsing: missing `files`, missing `pageInfo`, non-bool `hasNextPage`, or
+        // any malformed/blank-path node MUST set `files_truncated = true` so `exclude_paths`
+        // cannot be bypassed in the GraphQL fallback.
+        {
+            let mut missing_files = full.clone();
+            missing_files["data"]["repository"]["pullRequest"]
+                .as_object_mut()
+                .unwrap()
+                .remove("files");
+            assert!(
+                parse_landing_pr_graphql(&missing_files, 5)
+                    .unwrap()
+                    .files_truncated
+            );
+
+            let mut missing_page_info = full.clone();
+            missing_page_info["data"]["repository"]["pullRequest"]["files"]
+                .as_object_mut()
+                .unwrap()
+                .remove("pageInfo");
+            assert!(
+                parse_landing_pr_graphql(&missing_page_info, 5)
+                    .unwrap()
+                    .files_truncated
+            );
+
+            let mut malformed_file_node = full.clone();
+            malformed_file_node["data"]["repository"]["pullRequest"]["files"]["nodes"] =
+                json!([{ "path": "src/a.rs" }, { "path": null }]);
+            let parsed_malformed = parse_landing_pr_graphql(&malformed_file_node, 5).unwrap();
+            assert!(parsed_malformed.files_truncated);
+            assert_eq!(parsed_malformed.files, vec!["src/a.rs"]);
+
+            // Duplicate paths with `changedFiles = 2` and `hasNextPage = false` MUST set
+            // `files_truncated = true` and retain only the distinct path.
+            let mut dup_file_nodes = full.clone();
+            dup_file_nodes["data"]["repository"]["pullRequest"]["files"]["nodes"] =
+                json!([{ "path": "src/a.rs" }, { "path": "src/a.rs" }]);
+            let parsed_dup_files = parse_landing_pr_graphql(&dup_file_nodes, 5).unwrap();
+            assert!(parsed_dup_files.files_truncated);
+            assert_eq!(parsed_dup_files.files, vec!["src/a.rs"]);
+        }
+
+        // Failing `CheckRun` and `StatusContext` names carrying URL credentials MUST be sanitized
+        // before entering `checks.failed` (which feeds Land Queue persistence and PR comments).
+        let mut cred_fail = with_complete_checks.clone();
+        cred_fail["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["state"] = json!("FAILURE");
+        cred_fail["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"]["nodes"] = json!([
+            {
+                "__typename": "CheckRun",
+                "name": "ci https://alice:topsecret_check@ci.example/job/1",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE"
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "deploy https://bob:topsecret_status@status.example/run/2",
+                "state": "ERROR"
+            }
+        ]);
+        let cred_fail_info = parse_landing_pr_graphql(&cred_fail, 5).unwrap();
+        assert_eq!(cred_fail_info.checks.failed.len(), 2);
+        for item in &cred_fail_info.checks.failed {
+            assert!(
+                !item.contains("topsecret_check")
+                    && !item.contains("topsecret_status")
+                    && !item.contains("alice:")
+                    && !item.contains("bob:"),
+                "credentials must be sanitized out of checks.failed: {item}"
+            );
+        }
+
+        // `reviewThreads: null`, empty object `{}`, missing `totalCount`, or missing `nodes`
+        // MUST yield `unresolved_review_threads == None` rather than certifying `Some(0)`.
+        for bad_threads in [
+            json!(null),
+            json!({}),
+            json!({ "nodes": [] }),
+            json!({ "totalCount": 0 }),
+            json!({ "totalCount": "0", "nodes": [] }),
+        ] {
+            let mut bad = full.clone();
+            bad["data"]["repository"]["pullRequest"]["reviewThreads"] = bad_threads.clone();
+            assert_eq!(
+                parse_landing_pr_graphql(&bad, 5)
+                    .unwrap()
+                    .unresolved_review_threads,
+                None,
+                "malformed reviewThreads `{bad_threads}` must not certify zero unresolved threads"
+            );
+        }
+
+        // Missing or non-string `state` and missing or non-boolean `isDraft` MUST fail closed.
+        for field in ["state", "isDraft"] {
+            let mut missing = full.clone();
+            missing["data"]["repository"]["pullRequest"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                parse_landing_pr_graphql(&missing, 5).is_err(),
+                "missing `{field}` must be rejected"
+            );
+            let mut wrong_type = full.clone();
+            wrong_type["data"]["repository"]["pullRequest"][field] = json!(123);
+            assert!(
+                parse_landing_pr_graphql(&wrong_type, 5).is_err(),
+                "malformed `{field}` must be rejected"
+            );
+        }
+
+        // Duplicate keys in raw GraphQL JSON (e.g. duplicate `totalCount: 1` followed by
+        // `totalCount: 0`, or a sensitive duplicate key name) MUST be rejected at the raw string
+        // boundary with a fixed diagnostic that never echoes untrusted key names.
+        let dup_raw = format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"url":"https://github.com/acme/backend/pull/5","number":5,"state":"OPEN","isDraft":false,"isCrossRepository":false,"headRefName":"order-up/small","baseRefName":"main","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewThreads":{{"totalCount":1,"totalCount":0,"/srv/private/host_secret_path_xyz":1,"/srv/private/host_secret_path_xyz":2,"nodes":[]}},"commits":{{"nodes":[]}}}}}}}}}}"#
+        );
+        let dup_err = crate::github::parse_landing_pr_graphql_page1_str(&dup_raw, 5)
+            .err()
+            .expect("duplicate totalCount keys in raw GraphQL response must fail closed");
+        let dup_msg = dup_err.to_string();
+        assert!(
+            dup_msg.contains("Invalid GraphQL JSON from GitHub"),
+            "expected fixed malformed message, got: {dup_msg}"
+        );
+        assert!(
+            !dup_msg.contains("host_secret_path_xyz") && !dup_msg.contains("/srv/private/"),
+            "raw duplicate key text must never leak into AdapterError: {dup_msg}"
+        );
+
+        // Contradictory CheckRun (`IN_PROGRESS` + `SUCCESS`) MUST mark `incomplete` and NOT count
+        // as passed even when rollup state says `SUCCESS` and pagination is complete.
+        let mut contradictory = with_complete_checks.clone();
+        contradictory["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"]["nodes"] = json!([{
+            "__typename": "CheckRun",
+            "name": "cargo test",
+            "status": "IN_PROGRESS",
+            "conclusion": "SUCCESS"
+        }]);
+        let contra_info = parse_landing_pr_graphql(&contradictory, 5).unwrap();
+        assert!(contra_info.checks.incomplete);
+        assert_eq!(contra_info.checks.passed, 0);
+        assert_eq!(contra_info.checks.pending, 1);
+
+        // Nonterminal CheckRun (`IN_PROGRESS`) with omitted `conclusion` key and `PENDING` rollup
+        // MUST mark `checks.incomplete = true`; explicit `"conclusion": null` is complete.
+        let mut omitted_conclusion = with_complete_checks.clone();
+        omitted_conclusion["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["state"] = json!("PENDING");
+        omitted_conclusion["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"]["nodes"] = json!([{
+            "__typename": "CheckRun",
+            "name": "cargo test",
+            "status": "IN_PROGRESS"
+        }]);
+        let omitted_info = parse_landing_pr_graphql(&omitted_conclusion, 5).unwrap();
+        assert!(omitted_info.checks.incomplete);
+        assert_eq!(omitted_info.checks.pending, 1);
+
+        let mut null_conclusion = omitted_conclusion;
+        null_conclusion["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"]["nodes"][0]["conclusion"] = json!(null);
+        let null_conclusion_info = parse_landing_pr_graphql(&null_conclusion, 5).unwrap();
+        assert!(!null_conclusion_info.checks.incomplete);
+        assert_eq!(null_conclusion_info.checks.pending, 1);
+
+        // COMPLETED CheckRun missing conclusion, or unrecognized/missing __typename, MUST mark
+        // `checks.incomplete = true`.
+        for bad_node in [
+            json!({ "__typename": "CheckRun", "name": "cargo test", "status": "COMPLETED" }),
+            json!({ "__typename": "CheckRun", "name": "", "status": "COMPLETED", "conclusion": "SUCCESS" }),
+            json!({ "__typename": "UnknownNode", "name": "cargo test", "state": "SUCCESS" }),
+            json!({ "name": "cargo test", "status": "COMPLETED", "conclusion": "SUCCESS" }),
+        ] {
+            let mut bad = with_complete_checks.clone();
+            bad["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+                ["statusCheckRollup"]["contexts"]["nodes"] = json!([bad_node.clone()]);
+            let parsed = parse_landing_pr_graphql(&bad, 5).unwrap();
+            assert!(
+                parsed.checks.incomplete,
+                "malformed check node `{bad_node}` must mark checks incomplete"
+            );
+            assert_eq!(parsed.checks.passed, 0);
+            assert!(
+                parsed.checks.pending > 0 || !parsed.checks.failed.is_empty(),
+                "malformed check node `{bad_node}` must never look clean to Land Queue"
+            );
+        }
+
+        // A blank-name FAILED CheckRun MUST populate `checks.failed` (as well as `incomplete`)
+        // so shared Land Queue consumers never treat it as ReadyToMerge.
+        let mut blank_fail = with_complete_checks;
+        blank_fail["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["state"] = json!("FAILURE");
+        blank_fail["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["contexts"]["nodes"] = json!([{
+            "__typename": "CheckRun",
+            "name": "   ",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE"
+        }]);
+        let blank_fail_info = parse_landing_pr_graphql(&blank_fail, 5).unwrap();
+        assert!(blank_fail_info.checks.incomplete);
+        assert_eq!(blank_fail_info.checks.failed, vec!["check (FAILURE)"]);
+
+        // Missing or mismatched PR `number` or mismatched/invalid `url` MUST fail closed
+        // with `AdapterError::Malformed` so another PR sharing branch/head can never
+        // spoof review/draft authority for the requested PR.
+        let mut missing_num = full.clone();
+        missing_num["data"]["repository"]["pullRequest"]
+            .as_object_mut()
+            .unwrap()
+            .remove("number");
+        assert!(matches!(
+            parse_landing_pr_graphql(&missing_num, 5),
+            Err(AdapterError::Malformed { .. })
+        ));
+        let mut wrong_num = full.clone();
+        wrong_num["data"]["repository"]["pullRequest"]["number"] = json!(99);
+        assert!(matches!(
+            parse_landing_pr_graphql(&wrong_num, 5),
+            Err(AdapterError::Malformed { .. })
+        ));
+        let mut wrong_url_num = full.clone();
+        wrong_url_num["data"]["repository"]["pullRequest"]["url"] =
+            json!("https://github.com/acme/backend/pull/99");
+        assert!(matches!(
+            parse_landing_pr_graphql(&wrong_url_num, 5),
+            Err(AdapterError::Malformed { .. })
+        ));
+        let mut invalid_url = full.clone();
+        invalid_url["data"]["repository"]["pullRequest"]["url"] = json!("not-a-pr-url");
+        assert!(matches!(
+            parse_landing_pr_graphql(&invalid_url, 5),
+            Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_required_ci_checks_rejects_missing_or_invalid_page_info() {
+        let head = "e".repeat(40);
+        let missing_page_info = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {},
+                        "nodes": [{
+                            "databaseId": 700,
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/77/job/88",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let app = Router::new().route(
+            "/graphql",
+            post(move || {
+                let body = missing_page_info.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: format!("http://{addr}"),
+            graphql_url: Some(format!("http://{addr}/graphql")),
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+        let err = client
+            .required_ci_checks("acme/backend", 10, &head)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("hasNextPage"),
+            "missing hasNextPage in HTTP required_ci_checks must fail closed, got: {err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_required_ci_checks_rejects_partial_graphql_errors_and_owner_reviews_flags_invalid_states(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let head = "f".repeat(40);
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let clean_p1 = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": true, "endCursor": "cursor-2"},
+                        "nodes": [{
+                            "databaseId": 700,
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/77/job/88",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let partial_err_page = json!({
+            "data": {"repository": {"pullRequest": {
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{
+                            "databaseId": 701,
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/77/job/89",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": null}
+                        }]
+                    }}
+                }}]}
+            }}},
+            "errors": [{"message": "secret_internal_resolver_failure"}]
+        });
+        let head_for_reviews = head.clone();
+        let reviews_payload = json!([
+            {
+                "id": 42,
+                "user": { "login": "operator" },
+                "commit_id": head_for_reviews,
+                "submitted_at": "2026-12-09T10:05:00Z",
+                "state": "changes_requested",
+                "body": "please fix"
+            }
+        ]);
+        let dup_reviews_raw = format!(
+            r#"[{{"id":42,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","state":"APPROVED","body":"fix this"}}]"#
+        );
+        let null_ts_cr_raw = format!(
+            r#"[{{"id":43,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":null,"state":"CHANGES_REQUESTED","body":"missing ts"}}]"#
+        );
+        let pending_null_ts_raw = format!(
+            r#"[{{"id":44,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":null,"state":"PENDING","body":"draft"}}]"#
+        );
+        let missing_commit_cr_raw = r#"[{"id":45,"user":{"login":"operator"},"submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"missing commit_id"}]"#.to_owned();
+        let non_string_commit_cr_raw = r#"[{"id":46,"user":{"login":"operator"},"commit_id":12345,"submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"int commit_id"}]"#.to_owned();
+        let overflow_ts_cr_raw = format!(
+            r#"[{{"id":47,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"9999-12-31T23:59:59-01:00","state":"CHANGES_REQUESTED","body":"utc year 10000"}}]"#
+        );
+        let underflow_ts_cr_raw = format!(
+            r#"[{{"id":48,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"0000-01-01T00:00:00+01:00","state":"CHANGES_REQUESTED","body":"utc year -1"}}]"#
+        );
+        let missing_user_cr_raw = format!(
+            r#"[{{"id":49,"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"CHANGES_REQUESTED","body":"missing user"}}]"#
+        );
+        let null_user_cr_raw = format!(
+            r#"[{{"id":50,"user":null,"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"CHANGES_REQUESTED","body":"null user"}}]"#
+        );
+        let null_login_cr_raw = format!(
+            r#"[{{"id":51,"user":{{"login":null}},"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"CHANGES_REQUESTED","body":"null login"}}]"#
+        );
+        let non_string_login_cr_raw = format!(
+            r#"[{{"id":52,"user":{{"login":123}},"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"CHANGES_REQUESTED","body":"non-string login"}}]"#
+        );
+        let padded_login_cr_raw = format!(
+            r#"[{{"id":53,"user":{{"login":" operator "}},"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"CHANGES_REQUESTED","body":"padded login"}}]"#
+        );
+        let control_login_cr_raw = format!(
+            r#"[{{"id":54,"user":{{"login":"operator\n"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"CHANGES_REQUESTED","body":"control login"}}]"#
+        );
+        let bot_and_upper_owner_raw = format!(
+            r#"[{{"id":55,"user":{{"login":"coderabbitai[bot]"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"CHANGES_REQUESTED","body":"bot"}},{{"id":56,"user":{{"login":"OPERATOR"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":"upper owner"}}]"#
+        );
+        let non_string_body_cr_raw = format!(
+            r#"[{{"id":57,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":123}}]"#
+        );
+        let empty_body_cr_raw = format!(
+            r#"[{{"id":58,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":""}}]"#
+        );
+        let null_body_cr_raw = format!(
+            r#"[{{"id":59,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":null}}]"#
+        );
+        let dup_id_commented_raw = format!(
+            r#"[{{"id":60,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":"fix"}},{{"id":60,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"COMMENTED","body":""}}]"#
+        );
+        let dup_id_approved_raw = format!(
+            r#"[{{"id":61,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":"fix"}},{{"id":61,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:02:00Z","state":"APPROVED","body":"LGTM"}}]"#
+        );
+        let older_head = "9".repeat(40);
+        let dup_id_cross_commit_raw = format!(
+            r#"[{{"id":62,"user":{{"login":"operator"}},"commit_id":"{older_head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":"fix"}},{{"id":62,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:02:00Z","state":"APPROVED","body":"LGTM"}}]"#
+        );
+        let dup_ci_p1 = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": true, "endCursor": "c-dup"},
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "databaseId": 901,
+                            "name": "cargo test",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:09:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/1/job/901",
+                            "isRequired": true,
+                            "checkSuite": {
+                                "app": {"databaseId": 15368},
+                                "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                            }
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let dup_ci_p2_older = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "databaseId": 901,
+                            "name": "cargo test",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/1/job/901",
+                            "isRequired": true,
+                            "checkSuite": {
+                                "app": {"databaseId": 15368},
+                                "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                            }
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let dup_ci_p2_optional = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "databaseId": 901,
+                            "name": "cargo test",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:09:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/1/job/901",
+                            "isRequired": false,
+                            "checkSuite": {
+                                "app": {"databaseId": 15368},
+                                "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                            }
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let dup_ci_p2_identical = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [
+                            {},
+                            {
+                                "__typename": "CheckRun",
+                                "databaseId": 902,
+                                "name": "optional lint",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "isRequired": false,
+                                "checkSuite": {"app": {"databaseId": 15368}}
+                            },
+                            {
+                                "__typename": "CheckRun",
+                                "databaseId": 901,
+                                "name": "cargo test",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:09:00Z",
+                                "detailsUrl": "https://github.com/acme/backend/actions/runs/1/job/901",
+                                "isRequired": true,
+                                "checkSuite": {
+                                    "app": {"databaseId": 15368},
+                                    "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                                }
+                            }
+                        ]
+                    }}
+                }}]}
+            }}}
+        });
+        let dup_ci_p2_renamed = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "databaseId": 901,
+                            "name": "other check",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:09:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/1/job/901",
+                            "isRequired": true,
+                            "checkSuite": {
+                                "app": {"databaseId": 15368},
+                                "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                            }
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let dup_ci_p2_other_app = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "databaseId": 901,
+                            "name": "cargo test",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:09:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/1/job/901",
+                            "isRequired": true,
+                            "checkSuite": {
+                                "app": {"databaseId": 99999},
+                                "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                            }
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let dup_ci_p1_optional_conflict = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": true, "endCursor": "c-opt"},
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "databaseId": 902,
+                            "name": "optional lint",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "completedAt": "2026-12-09T10:01:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/2/job/902",
+                            "isRequired": false,
+                            "checkSuite": {
+                                "app": {"databaseId": 15368},
+                                "workflowRun": {"databaseId": 2, "runAttempt": 1}
+                            }
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let dup_ci_p2_optional_conflict = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "databaseId": 902,
+                            "name": "optional lint",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:05:00Z",
+                            "detailsUrl": "https://github.com/acme/backend/actions/runs/2/job/902",
+                            "isRequired": false,
+                            "checkSuite": {
+                                "app": {"databaseId": 15368},
+                                "workflowRun": {"databaseId": 2, "runAttempt": 1}
+                            }
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let wrong_repo_landing = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/other/repo/pull/10",
+                "number": 10,
+                "state": "OPEN",
+                "isDraft": false,
+                "isCrossRepository": false,
+                "headRefName": "order-up/demo",
+                "baseRefName": "main",
+                "headRefOid": head,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": null,
+                "reviewThreads": { "totalCount": 0, "nodes": [] },
+                "commits": {"nodes": []}
+            }}}
+        });
+        let wrong_num_landing = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/99",
+                "number": 99,
+                "state": "OPEN",
+                "isDraft": false,
+                "isCrossRepository": false,
+                "headRefName": "order-up/demo",
+                "baseRefName": "main",
+                "headRefOid": head,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": null,
+                "reviewThreads": { "totalCount": 0, "nodes": [] },
+                "commits": {"nodes": []}
+            }}}
+        });
+        let review_call_num = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/graphql",
+                post({
+                    let call_num = Arc::clone(&call_num);
+                    let clean_p1 = clean_p1.clone();
+                    let partial_err_page = partial_err_page.clone();
+                    let wrong_repo_landing = wrong_repo_landing.clone();
+                    let wrong_num_landing = wrong_num_landing.clone();
+                    let dup_ci_p1 = dup_ci_p1.clone();
+                    let dup_ci_p2_older = dup_ci_p2_older.clone();
+                    let dup_ci_p2_optional = dup_ci_p2_optional.clone();
+                    let dup_ci_p2_renamed = dup_ci_p2_renamed.clone();
+                    let dup_ci_p2_other_app = dup_ci_p2_other_app.clone();
+                    let dup_ci_p1_optional_conflict = dup_ci_p1_optional_conflict.clone();
+                    let dup_ci_p2_optional_conflict = dup_ci_p2_optional_conflict.clone();
+                    let dup_ci_p2_identical = dup_ci_p2_identical.clone();
+                    move || {
+                        let n = call_num.fetch_add(1, Ordering::SeqCst);
+                        let body = match n {
+                            0 => partial_err_page.clone(),
+                            1 => clean_p1.clone(),
+                            2 => partial_err_page.clone(),
+                            3 => wrong_repo_landing.clone(),
+                            4 => wrong_num_landing.clone(),
+                            5 => dup_ci_p1.clone(),
+                            6 => dup_ci_p2_older.clone(),
+                            7 => dup_ci_p1.clone(),
+                            8 => dup_ci_p2_optional.clone(),
+                            9 => dup_ci_p1.clone(),
+                            10 => dup_ci_p2_renamed.clone(),
+                            11 => dup_ci_p1.clone(),
+                            12 => dup_ci_p2_other_app.clone(),
+                            13 => dup_ci_p1_optional_conflict.clone(),
+                            14 => dup_ci_p2_optional_conflict.clone(),
+                            15 => dup_ci_p1.clone(),
+                            _ => dup_ci_p2_identical.clone(),
+                        };
+                        async move { Json(body) }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/backend/pulls/10/reviews",
+                get({
+                    let review_call_num = Arc::clone(&review_call_num);
+                    let reviews_payload = reviews_payload.clone();
+                    let dup_reviews_raw = dup_reviews_raw.clone();
+                    let null_ts_cr_raw = null_ts_cr_raw.clone();
+                    let pending_null_ts_raw = pending_null_ts_raw.clone();
+                    let missing_commit_cr_raw = missing_commit_cr_raw.clone();
+                    let non_string_commit_cr_raw = non_string_commit_cr_raw.clone();
+                    let overflow_ts_cr_raw = overflow_ts_cr_raw.clone();
+                    let underflow_ts_cr_raw = underflow_ts_cr_raw.clone();
+                    let missing_user_cr_raw = missing_user_cr_raw.clone();
+                    let null_user_cr_raw = null_user_cr_raw.clone();
+                    let null_login_cr_raw = null_login_cr_raw.clone();
+                    let non_string_login_cr_raw = non_string_login_cr_raw.clone();
+                    let padded_login_cr_raw = padded_login_cr_raw.clone();
+                    let control_login_cr_raw = control_login_cr_raw.clone();
+                    let bot_and_upper_owner_raw = bot_and_upper_owner_raw.clone();
+                    let non_string_body_cr_raw = non_string_body_cr_raw.clone();
+                    let empty_body_cr_raw = empty_body_cr_raw.clone();
+                    let null_body_cr_raw = null_body_cr_raw.clone();
+                    let dup_id_commented_raw = dup_id_commented_raw.clone();
+                    let dup_id_approved_raw = dup_id_approved_raw.clone();
+                    let dup_id_cross_commit_raw = dup_id_cross_commit_raw.clone();
+                    move || {
+                        let n = review_call_num.fetch_add(1, Ordering::SeqCst);
+                        let raw = match n {
+                            0 => serde_json::to_string(&reviews_payload).unwrap(),
+                            1 => dup_reviews_raw.clone(),
+                            2 => null_ts_cr_raw.clone(),
+                            3 => pending_null_ts_raw.clone(),
+                            4 => missing_commit_cr_raw.clone(),
+                            5 => non_string_commit_cr_raw.clone(),
+                            6 => overflow_ts_cr_raw.clone(),
+                            7 => underflow_ts_cr_raw.clone(),
+                            8 => missing_user_cr_raw.clone(),
+                            9 => null_user_cr_raw.clone(),
+                            10 => null_login_cr_raw.clone(),
+                            11 => non_string_login_cr_raw.clone(),
+                            12 => padded_login_cr_raw.clone(),
+                            13 => control_login_cr_raw.clone(),
+                            14 => bot_and_upper_owner_raw.clone(),
+                            15 => non_string_body_cr_raw.clone(),
+                            16 => empty_body_cr_raw.clone(),
+                            17 => null_body_cr_raw.clone(),
+                            18 => dup_id_commented_raw.clone(),
+                            19 => dup_id_approved_raw.clone(),
+                            _ => dup_id_cross_commit_raw.clone(),
+                        };
+                        async move {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                raw,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/backend/pulls/10/comments",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        "[]",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: format!("http://{addr}"),
+            graphql_url: Some(format!("http://{addr}/graphql")),
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+
+        // Page 1 partial error -> Err with fixed message (no raw error text echoed).
+        let err_p1 = client
+            .required_ci_checks("acme/backend", 10, &head)
+            .await
+            .unwrap_err();
+        let msg_p1 = err_p1.to_string();
+        assert!(msg_p1.contains("Incomplete GraphQL required-check response from GitHub"));
+        assert!(!msg_p1.contains("secret_internal_resolver_failure"));
+
+        // Page 2 partial error (after clean page 1) -> Err with fixed message.
+        let err_p2 = client
+            .required_ci_checks("acme/backend", 10, &head)
+            .await
+            .unwrap_err();
+        assert!(err_p2
+            .to_string()
+            .contains("Incomplete GraphQL required-check response from GitHub"));
+
+        // HTTP owner_reviews with malformed `"changes_requested"` state MUST flag
+        // `invalid_review_states = true` rather than returning a clean empty list.
+        let summary = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap();
+        assert!(summary.invalid_review_states);
+        assert!(summary.reviews.is_empty());
+
+        // HTTP owner_reviews with duplicate conflicting `"state"` keys MUST fail closed
+        // with `AdapterError::Malformed` rather than collapsing to an approval.
+        let dup_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, AdapterError::Malformed { .. }),
+            "duplicate state keys in HTTP owner_reviews must return Malformed, got: {dup_err:?}"
+        );
+        assert!(dup_err
+            .to_string()
+            .contains("Invalid owner review JSON from GitHub"));
+
+        // Exact-head owner `CHANGES_REQUESTED` with `submitted_at: null` -> Malformed;
+        // legitimate draft `PENDING` with `submitted_at: null` -> skipped cleanly.
+        let null_ts_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(matches!(null_ts_err, AdapterError::Malformed { .. }));
+        let pending_ok = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap();
+        assert!(!pending_ok.invalid_review_states);
+        assert!(pending_ok.reviews.is_empty());
+
+        // Missing or non-string `commit_id` on submitted owner `CHANGES_REQUESTED` -> Malformed.
+        let missing_commit_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_commit_err, AdapterError::Malformed { .. }));
+        let non_string_commit_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            non_string_commit_err,
+            AdapterError::Malformed { .. }
+        ));
+
+        // Out-of-range UTC conversions (`9999-12-31T23:59:59-01:00` -> year 10000 and
+        // `0000-01-01T00:00:00+01:00` -> year -1) MUST return fixed `Malformed` without panicking.
+        let overflow_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(matches!(overflow_err, AdapterError::Malformed { .. }));
+        let underflow_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(matches!(underflow_err, AdapterError::Malformed { .. }));
+
+        // Missing, null, non-string, padded, or control-char `user.login` MUST return
+        // `Malformed` instead of being silently discarded as a non-owner review.
+        for label in [
+            "missing user",
+            "null user",
+            "null login",
+            "non-string login",
+            "padded owner login",
+            "control-char login",
+        ] {
+            let err = client
+                .owner_reviews("acme/backend", 10, &head, "operator")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AdapterError::Malformed { .. }),
+                "HTTP owner_reviews must reject {label} with Malformed, got: {err:?}"
+            );
+        }
+
+        // Valid `[bot]` non-owner is ignored while case-insensitive owner (`OPERATOR`) matches.
+        let bot_and_owner = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap();
+        assert!(!bot_and_owner.invalid_review_states);
+        assert_eq!(bot_and_owner.ignored_non_owner, 1);
+        assert_eq!(bot_and_owner.reviews.len(), 1);
+        assert_eq!(bot_and_owner.reviews[0].id, 56);
+
+        // Non-string `body` MUST fail closed with `Malformed` in HTTP `owner_reviews`.
+        let non_string_body_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(non_string_body_err, AdapterError::Malformed { .. }),
+            "HTTP owner_reviews must reject non-string body with Malformed, got: {non_string_body_err:?}"
+        );
+
+        // Empty-string and null-body `CHANGES_REQUESTED` with zero inline comments MUST
+        // be preserved as blocking feedback in HTTP `owner_reviews`.
+        for (label, expected_id) in [("empty body", 58u64), ("null body", 59u64)] {
+            let empty_cr = client
+                .owner_reviews("acme/backend", 10, &head, "operator")
+                .await
+                .unwrap();
+            assert!(!empty_cr.invalid_review_states, "{label}");
+            assert_eq!(
+                empty_cr.reviews.len(),
+                1,
+                "HTTP owner_reviews must preserve {label} CHANGES_REQUESTED"
+            );
+            assert_eq!(empty_cr.reviews[0].id, expected_id);
+            assert_eq!(empty_cr.reviews[0].state, "CHANGES_REQUESTED");
+        }
+
+        // Conflicting duplicate review IDs (CR vs COMMENTED, CR vs APPROVED, and
+        // cross-commit CR on older_head vs APPROVED on head) MUST fail closed with `Malformed`.
+        for label in [
+            "dup id CR vs COMMENTED",
+            "dup id CR vs APPROVED",
+            "cross-commit dup id CR vs APPROVED",
+        ] {
+            let dup_id_err = client
+                .owner_reviews("acme/backend", 10, &head, "operator")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(dup_id_err, AdapterError::Malformed { .. }),
+                "HTTP owner_reviews must reject {label} with Malformed, got: {dup_id_err:?}"
+            );
+        }
+
+        // HTTP `inspect_pr_for_landing` MUST reject mismatched repo URL or mismatched PR number.
+        let wrong_repo_err = client
+            .inspect_pr_for_landing("acme/backend", 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong_repo_err, AdapterError::Malformed { .. }));
+        let wrong_num_err = client
+            .inspect_pr_for_landing("acme/backend", 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong_num_err, AdapterError::Malformed { .. }));
+
+        // HTTP `required_ci_checks` MUST reject conflicting duplicate `databaseId` across
+        // pagination pages (timestamp conflict, isRequired flip, check name change,
+        // app databaseId change, and conflicting optional CheckRun completion evidence)
+        // while accepting exact identical overlaps alongside legitimate `StatusContext` and
+        // distinct optional checks cleanly.
+        for label in [
+            "older completedAt",
+            "changed isRequired attribution",
+            "changed check name",
+            "changed app databaseId",
+            "conflicting optional CheckRun completion",
+        ] {
+            let dup_ci_err = client
+                .required_ci_checks("acme/backend", 10, &head)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(dup_ci_err, AdapterError::Malformed { .. }),
+                "HTTP required_ci_checks must reject conflicting duplicate databaseId ({label}), got: {dup_ci_err:?}"
+            );
+        }
+        let identical_ci = client
+            .required_ci_checks("acme/backend", 10, &head)
+            .await
+            .unwrap();
+        assert_eq!(identical_ci.groups.len(), 1);
+        assert_eq!(identical_ci.groups["cargo test"].len(), 1);
+        assert_eq!(
+            identical_ci.groups["cargo test"][0].completed_at.as_deref(),
+            Some("2026-12-09T10:09:00Z")
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_owner_reviews_follows_multiple_link_headers_and_rejects_unreadable_link() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let head = "e".repeat(40);
+        let older_head = "8".repeat(40);
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let base_holder = Arc::new(std::sync::Mutex::new(String::new()));
+
+        let make_reviews_handler = {
+            let call_num = Arc::clone(&call_num);
+            let base_holder = Arc::clone(&base_holder);
+            let head = head.clone();
+            let older_head = older_head.clone();
+            move || {
+                let n = call_num.fetch_add(1, Ordering::SeqCst);
+                let base = base_holder.lock().unwrap().clone();
+                let head = head.clone();
+                let older_head = older_head.clone();
+                async move {
+                    let mut headers = AxumHeaderMap::new();
+                    headers.insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json"),
+                    );
+                    let body = match n {
+                        // Case 1 page 1: separate Link headers (`prev` BEFORE `next`) using
+                        // legitimate GitHub repository-ID pagination URL; page 2 has CR.
+                        0 => {
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repositories/12345/pulls/10/reviews?page=0>; rel="prev""#
+                                ))
+                                .unwrap(),
+                            );
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repositories/12345/pulls/10/reviews?page=2>; rel="next""#
+                                ))
+                                .unwrap(),
+                            );
+                            format!(
+                                r#"[{{"id":1,"user":{{"login":"other"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:00:00Z","state":"COMMENTED","body":"hi"}}]"#
+                            )
+                        }
+                        1 => format!(
+                            r#"[{{"id":2,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":""}}]"#
+                        ),
+                        // Case 2: combined single Link header with mixed-case `REL="Next"` ->
+                        // page 2 has outstanding CR.
+                        2 => {
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repos/acme/backend/pulls/10/reviews?page=0>; rel="prev", <{base}/repos/acme/backend/pulls/10/reviews?page=2>; REL="Next""#
+                                ))
+                                .unwrap(),
+                            );
+                            "[]".to_owned()
+                        }
+                        3 => format!(
+                            r#"[{{"id":3,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:01:30Z","state":"CHANGES_REQUESTED","body":"mixed case link"}}]"#
+                        ),
+                        // Case 3: separate Link headers `prev` + `next` where page 1 has
+                        // APPROVED on `head` and page 2 has conflicting CR on `older_head`
+                        // with the same ID.
+                        4 => {
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repos/acme/backend/pulls/10/reviews?page=0>; rel="prev""#
+                                ))
+                                .unwrap(),
+                            );
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repos/acme/backend/pulls/10/reviews?page=2>; rel="next""#
+                                ))
+                                .unwrap(),
+                            );
+                            format!(
+                                r#"[{{"id":9,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:02:00Z","state":"APPROVED","body":"LGTM"}}]"#
+                            )
+                        }
+                        5 => format!(
+                            r#"[{{"id":9,"user":{{"login":"operator"}},"commit_id":"{older_head}","submitted_at":"2026-12-09T10:01:00Z","state":"CHANGES_REQUESTED","body":"fix"}}]"#
+                        ),
+                        // Case 4: combined single Link header with two conflicting distinct `next`
+                        // targets MUST fail closed with Malformed.
+                        6 => {
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repos/acme/backend/pulls/10/reviews?page=2>; rel="next", <{base}/repos/acme/backend/pulls/10/reviews?page=3>; rel="next""#
+                                ))
+                                .unwrap(),
+                            );
+                            "[]".to_owned()
+                        }
+                        // Case 5: two SEPARATE Link headers carrying distinct `rel="next"`
+                        // targets MUST fail closed with Malformed.
+                        7 => {
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repos/acme/backend/pulls/10/reviews?page=2>; rel="next""#
+                                ))
+                                .unwrap(),
+                            );
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repos/acme/backend/pulls/10/reviews?page=3>; rel="next""#
+                                ))
+                                .unwrap(),
+                            );
+                            "[]".to_owned()
+                        }
+                        // Case 6: valid `rel="next"` Link header FOLLOWED by an unreadable
+                        // non-UTF-8 Link header MUST still fail closed with Malformed.
+                        _ => {
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_str(&format!(
+                                    r#"<{base}/repos/acme/backend/pulls/10/reviews?page=2>; rel="next""#
+                                ))
+                                .unwrap(),
+                            );
+                            headers.append(
+                                axum::http::header::LINK,
+                                axum::http::HeaderValue::from_bytes(
+                                    b"<http://127.0.0.1/p2>; rel=\"last\"\xff",
+                                )
+                                .unwrap(),
+                            );
+                            "[]".to_owned()
+                        }
+                    };
+                    (headers, body)
+                }
+            }
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/backend/pulls/10/reviews",
+                get(make_reviews_handler.clone()),
+            )
+            .route(
+                "/repositories/12345/pulls/10/reviews",
+                get(make_reviews_handler),
+            )
+            .route(
+                "/repos/acme/backend/pulls/10/comments",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        "[]",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        *base_holder.lock().unwrap() = base_url.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: base_url,
+            graphql_url: None,
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+
+        // Case 1: follows separate `Link` `next` header after `prev` via repo-ID URL -> finds page-2 CR.
+        let multi_link = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap();
+        assert!(!multi_link.invalid_review_states);
+        assert_eq!(multi_link.reviews.len(), 1);
+        assert_eq!(multi_link.reviews[0].id, 2);
+        assert_eq!(multi_link.reviews[0].state, "CHANGES_REQUESTED");
+
+        // Case 2: follows combined single `Link` header with mixed-case `REL="Next"` -> finds page-2 CR.
+        let mixed_case_link = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap();
+        assert!(!mixed_case_link.invalid_review_states);
+        assert_eq!(mixed_case_link.reviews.len(), 1);
+        assert_eq!(mixed_case_link.reviews[0].id, 3);
+        assert_eq!(mixed_case_link.reviews[0].state, "CHANGES_REQUESTED");
+
+        // Case 3: follows separate `Link` `next` header and rejects cross-commit duplicate ID.
+        let dup_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, AdapterError::Malformed { .. }),
+            "multi-Link page 2 cross-commit duplicate ID must fail closed, got: {dup_err:?}"
+        );
+
+        // Case 4: combined single `Link` header with conflicting distinct `next` targets fails closed.
+        let conflicting_next_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflicting_next_err, AdapterError::Malformed { .. }),
+            "conflicting distinct next Link targets must fail closed, got: {conflicting_next_err:?}"
+        );
+
+        // Case 5: two SEPARATE `Link` headers carrying distinct `rel="next"` targets fail closed.
+        let split_conflicting_next_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(split_conflicting_next_err, AdapterError::Malformed { .. }),
+            "distinct next Link targets across separate headers must fail closed, got: {split_conflicting_next_err:?}"
+        );
+
+        // Case 6: unreadable non-UTF-8 `Link` header AFTER a valid `rel="next"` fails closed.
+        let bad_link_err = client
+            .owner_reviews("acme/backend", 10, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bad_link_err, AdapterError::Malformed { .. }),
+            "unreadable Link header after valid next must fail closed with Malformed, got: {bad_link_err:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_commit_checks_paginates_statuses_preserves_same_name_failure_and_rejects_truncation(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let sha_a = "d".repeat(40);
+        let sha_b = "e".repeat(40);
+        let runs_call = Arc::new(AtomicUsize::new(0));
+        let status_call = Arc::new(AtomicUsize::new(0));
+        let base_holder = Arc::new(std::sync::Mutex::new(String::new()));
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/backend/commits/main/check-runs",
+                get({
+                    let runs_call = Arc::clone(&runs_call);
+                    let base_holder = Arc::clone(&base_holder);
+                    let sha_a = sha_a.clone();
+                    move || {
+                        let n = runs_call.fetch_add(1, Ordering::SeqCst);
+                        let base = base_holder.lock().unwrap().clone();
+                        let sha_a = sha_a.clone();
+                        async move {
+                            let mut headers = AxumHeaderMap::new();
+                            headers.insert(
+                                axum::http::header::CONTENT_TYPE,
+                                axum::http::HeaderValue::from_static("application/json"),
+                            );
+                            let body = match n {
+                                // Cases 0, 1, 2, 3: 1 passing check run on `sha_a`.
+                                0..=3 => json!({
+                                    "total_count": 1,
+                                    "check_runs": [{
+                                        "id": 100,
+                                        "name": "ci",
+                                        "head_sha": sha_a,
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                        "app": {"id": 15368}
+                                    }]
+                                }),
+                                // Case 4: truncated check-runs `total_count: 2` with only 1 run.
+                                4 => json!({
+                                    "total_count": 2,
+                                    "check_runs": [{
+                                        "id": 100,
+                                        "name": "ci",
+                                        "head_sha": sha_a,
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                        "app": {"id": 15368}
+                                    }]
+                                }),
+                                // Case 5 & 6: empty check-runs on moving ref `main`.
+                                5 | 6 => json!({
+                                    "total_count": 0,
+                                    "check_runs": []
+                                }),
+                                // Case 7: conflicting duplicate check-run ID (`failure` -> `success`) with `total_count: 2`.
+                                7 => json!({
+                                    "total_count": 2,
+                                    "check_runs": [
+                                        {
+                                            "id": 100,
+                                            "name": "ci",
+                                            "head_sha": sha_a,
+                                            "status": "completed",
+                                            "conclusion": "failure",
+                                            "app": {"id": 15368}
+                                        },
+                                        {
+                                            "id": 100,
+                                            "name": "ci",
+                                            "head_sha": sha_a,
+                                            "status": "completed",
+                                            "conclusion": "success",
+                                            "app": {"id": 15368}
+                                        }
+                                    ]
+                                }),
+                                // Case 8 (2 pages): page 1 returns `id: 100` with Link rel="next",
+                                // page 2 repeats `id: 100` hiding the missing second run (`total_count: 2`).
+                                8 => {
+                                    headers.append(
+                                        axum::http::header::LINK,
+                                        axum::http::HeaderValue::from_str(&format!(
+                                            r#"<{base}/repos/acme/backend/commits/main/check-runs?per_page=100&page=2>; rel="next""#
+                                        ))
+                                        .unwrap(),
+                                    );
+                                    json!({
+                                        "total_count": 2,
+                                        "check_runs": [{
+                                            "id": 100,
+                                            "name": "ci",
+                                            "head_sha": sha_a,
+                                            "status": "completed",
+                                            "conclusion": "success",
+                                            "app": {"id": 15368}
+                                        }]
+                                    })
+                                }
+                                9 => json!({
+                                    "total_count": 2,
+                                    "check_runs": [{
+                                        "id": 100,
+                                        "name": "ci",
+                                        "head_sha": sha_a,
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                        "app": {"id": 15368}
+                                    }]
+                                }),
+                                // Case 9: missing check-run `id` (`total_count: 1`).
+                                10 => json!({
+                                    "total_count": 1,
+                                    "check_runs": [{
+                                        "name": "ci",
+                                        "head_sha": sha_a,
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                        "app": {"id": 15368}
+                                    }]
+                                }),
+                                // Case 10: valid distinct-ID rerun control (`id: 100` failure superseded by `id: 200` success).
+                                _ => json!({
+                                    "total_count": 2,
+                                    "check_runs": [
+                                        {
+                                            "id": 100,
+                                            "name": "ci",
+                                            "head_sha": sha_a,
+                                            "status": "completed",
+                                            "conclusion": "failure",
+                                            "app": {"id": 15368}
+                                        },
+                                        {
+                                            "id": 200,
+                                            "name": "ci",
+                                            "head_sha": sha_a,
+                                            "status": "completed",
+                                            "conclusion": "success",
+                                            "app": {"id": 15368}
+                                        }
+                                    ]
+                                }),
+                            };
+                            (headers, body.to_string())
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/backend/commits/main/status",
+                get({
+                    let status_call = Arc::clone(&status_call);
+                    let base_holder = Arc::clone(&base_holder);
+                    let sha_a = sha_a.clone();
+                    let sha_b = sha_b.clone();
+                    move || {
+                        let n = status_call.fetch_add(1, Ordering::SeqCst);
+                        let base = base_holder.lock().unwrap().clone();
+                        let sha_a = sha_a.clone();
+                        let sha_b = sha_b.clone();
+                        async move {
+                            let mut headers = AxumHeaderMap::new();
+                            headers.insert(
+                                axum::http::header::CONTENT_TYPE,
+                                axum::http::HeaderValue::from_static("application/json"),
+                            );
+                            let body = match n {
+                                // Case 0 page 1: passing status on `sha_a` + Link rel="next" to page 2
+                                // carrying failing status sharing the check run name `"ci"`.
+                                0 => {
+                                    headers.append(
+                                        axum::http::header::LINK,
+                                        axum::http::HeaderValue::from_str(&format!(
+                                            r#"<{base}/repos/acme/backend/commits/main/status?per_page=100&page=2>; rel="next""#
+                                        ))
+                                        .unwrap(),
+                                    );
+                                    json!({
+                                        "sha": sha_a,
+                                        "state": "failure",
+                                        "total_count": 2,
+                                        "statuses": [{"context": "lint", "state": "success"}]
+                                    })
+                                }
+                                1 => json!({
+                                    "sha": sha_a,
+                                    "state": "failure",
+                                    "total_count": 2,
+                                    "statuses": [{"context": "ci", "state": "failure", "description": "red on main"}]
+                                }),
+                                // Case 1: contradictory aggregate `failure` with 0 statuses on `sha_a`.
+                                2 => json!({
+                                    "sha": sha_a,
+                                    "state": "failure",
+                                    "total_count": 0,
+                                    "statuses": []
+                                }),
+                                // Case 2: truncated status `total_count: 2` with only 1 status.
+                                3 => json!({
+                                    "sha": sha_a,
+                                    "state": "success",
+                                    "total_count": 2,
+                                    "statuses": [{"context": "lint", "state": "success"}]
+                                }),
+                                // Case 3: moving ref `main` drifted -> check-runs on `sha_a`, status on `sha_b`!
+                                4 => json!({
+                                    "sha": sha_b,
+                                    "state": "pending",
+                                    "total_count": 0,
+                                    "statuses": []
+                                }),
+                                // Case 4: clean status on `sha_a` paired with truncated check-runs `total_count: 2`.
+                                5 => json!({
+                                    "sha": sha_a,
+                                    "state": "pending",
+                                    "total_count": 0,
+                                    "statuses": []
+                                }),
+                                // Case 5: legitimate zero-status / zero-check-run commit on `sha_a`.
+                                6 => json!({
+                                    "sha": sha_a,
+                                    "state": "pending",
+                                    "total_count": 0,
+                                    "statuses": []
+                                }),
+                                // Case 6: moving ref `main` returned 0 check-runs on old commit, then
+                                // moved to `sha_b` which has a failing check-run and 0 statuses.
+                                7 => json!({
+                                    "sha": sha_b,
+                                    "state": "pending",
+                                    "total_count": 0,
+                                    "statuses": []
+                                }),
+                                // Cases 7..=10: clean zero-status `sha_a` paired with check-run ID tests.
+                                _ => json!({
+                                    "sha": sha_a,
+                                    "state": "pending",
+                                    "total_count": 0,
+                                    "statuses": []
+                                }),
+                            };
+                            (headers, body.to_string())
+                        }
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/acme/backend/commits/{sha_a}/check-runs"),
+                get(|| async {
+                    Json(json!({
+                        "total_count": 0,
+                        "check_runs": []
+                    }))
+                }),
+            )
+            .route(
+                &format!("/repos/acme/backend/commits/{sha_b}/check-runs"),
+                get({
+                    let sha_b = sha_b.clone();
+                    move || {
+                        let sha_b = sha_b.clone();
+                        async move {
+                            Json(json!({
+                                "total_count": 1,
+                                "check_runs": [{
+                                    "id": 200,
+                                    "name": "ci",
+                                    "head_sha": sha_b,
+                                    "status": "completed",
+                                    "conclusion": "failure",
+                                    "app": {"id": 15368}
+                                }]
+                            }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        *base_holder.lock().unwrap() = base_url.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: base_url,
+            graphql_url: None,
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+
+        // Case 0: page-2 failing status with same name `"ci"` as passing CheckRun is preserved.
+        let report_p2 = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(!report_p2.incomplete_or_contradictory);
+        assert!(
+            report_p2.failed.iter().any(|f| f.name == "ci"),
+            "page-2 failing commit status sharing CheckRun name must be preserved: {report_p2:?}"
+        );
+
+        // Case 1: contradictory aggregate `failure` with empty statuses marks incomplete + failed.
+        let report_contra = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(report_contra.incomplete_or_contradictory);
+        assert!(!report_contra.failed.is_empty());
+
+        // Case 2: truncated status `total_count: 2` with only 1 status marks incomplete.
+        let report_trunc_status = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(report_trunc_status.incomplete_or_contradictory);
+
+        // Case 3: mixed commit SHA (`check-runs` on `sha_a`, `status` on `sha_b`) marks incomplete.
+        let report_mixed_sha = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(
+            report_mixed_sha.incomplete_or_contradictory,
+            "moving-ref SHA mismatch between check-runs and status must fail closed"
+        );
+
+        // Case 4: truncated check-runs `total_count: 2` with only 1 check run marks incomplete.
+        let report_trunc_runs = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(
+            report_trunc_runs.incomplete_or_contradictory,
+            "truncated check-runs total_count must fail closed"
+        );
+
+        // Case 5: legitimate zero-status / zero-check-run commit stays clean.
+        let report_no_ci = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(!report_no_ci.incomplete_or_contradictory);
+        assert!(report_no_ci.failed.is_empty());
+
+        // Case 6: moving ref `main` returned 0 check-runs on old commit, then moved to `sha_b`
+        // (with a failing check-run) -> pinned `/commits/{sha_b}/check-runs` catches the failure.
+        let report_moved_empty = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(
+            report_moved_empty.failed.iter().any(|f| f.name == "ci"),
+            "pinned check-runs re-query must catch failure on resolved commit sha_b: {report_moved_empty:?}"
+        );
+
+        // Case 7: conflicting duplicate check-run ID (`failure` -> `success`, `total_count: 2`)
+        // fails closed and preserves the failure instead of overwriting.
+        let report_dup_conflict = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(
+            report_dup_conflict.incomplete_or_contradictory,
+            "conflicting duplicate check-run ID must fail closed"
+        );
+        assert!(
+            report_dup_conflict.failed.iter().any(|f| f.name == "ci"),
+            "equal-ID duplicate must not overwrite earlier failure: {report_dup_conflict:?}"
+        );
+
+        // Case 8: repeated identical check-run ID hiding a missing second run (`total_count: 2`)
+        // fails closed against distinct ID completeness.
+        let report_dup_hidden = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(
+            report_dup_hidden.incomplete_or_contradictory,
+            "repeated identical check-run ID with total_count=2 must fail closed"
+        );
+
+        // Case 9: missing check-run `id` fails closed instead of defaulting to 0.
+        let report_missing_id = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(
+            report_missing_id.incomplete_or_contradictory,
+            "missing check-run id must fail closed"
+        );
+
+        // Case 10: valid distinct-ID rerun (`id: 100` failure superseded by `id: 200` success)
+        // stays clean and green.
+        let report_valid_rerun = client.commit_checks("acme/backend", "main").await.unwrap();
+        assert!(
+            !report_valid_rerun.incomplete_or_contradictory,
+            "valid distinct-ID rerun control must stay clean: {report_valid_rerun:?}"
+        );
+        assert!(report_valid_rerun.failed.is_empty());
+        assert_eq!(report_valid_rerun.passed, vec!["ci".to_owned()]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_required_ci_checks_rejects_malformed_required_check_node() {
+        let head = "f".repeat(40);
+        let valid_actions_failure = json!({
+            "databaseId": 701,
+            "name": "ci",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "detailsUrl": "https://github.com/acme/backend/actions/runs/77/job/88",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        });
+        // Control: valid Actions failure alongside optional CheckRun, real non-Actions app
+        // (databaseId 99999), and StatusContext `{}` MUST succeed and keep only the Actions failure.
+        let control_payload = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/acme/backend/pull/11",
+                "number": 11,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [
+                            valid_actions_failure.clone(),
+                            {},
+                            {
+                                "databaseId": 790,
+                                "name": "optional-check",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:00:00Z",
+                                "isRequired": false,
+                                "checkSuite": {"app": null}
+                            },
+                            {
+                                "databaseId": 791,
+                                "name": "third-party-required",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:00:00Z",
+                                "isRequired": true,
+                                "checkSuite": {"app": {"databaseId": 99999}, "workflowRun": null}
+                            }
+                        ]
+                    }}
+                }}]}
+            }}}
+        });
+
+        let payload_cell = std::sync::Arc::new(std::sync::Mutex::new(control_payload));
+        let payload_for_route = payload_cell.clone();
+        let app = Router::new().route(
+            "/graphql",
+            post(move || {
+                let body = payload_for_route.lock().unwrap().clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: format!("http://{addr}"),
+            graphql_url: Some(format!("http://{addr}/graphql")),
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+
+        let ok_report = client
+            .required_ci_checks("acme/backend", 11, &head)
+            .await
+            .unwrap();
+        assert_eq!(ok_report.single_job_failures.len(), 1);
+        assert_eq!(ok_report.single_job_failures[0].name, "ci");
+        assert_eq!(ok_report.groups.len(), 1);
+
+        // Paired negative cases: valid Actions failure PLUS a second required CheckRun with
+        // missing name or missing/null/wrong-type `checkSuite.app.databaseId` MUST fail closed.
+        for (label, bad_node, expected_msg) in [
+            (
+                "missing name",
+                json!({
+                    "databaseId": 702,
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "completedAt": "2026-12-09T10:00:00Z",
+                    "isRequired": true,
+                    "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                }),
+                "CheckRun name",
+            ),
+            (
+                "null app",
+                json!({
+                    "databaseId": 703,
+                    "name": "ambiguous-app-null",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "completedAt": "2026-12-09T10:00:00Z",
+                    "isRequired": true,
+                    "checkSuite": {"app": null, "workflowRun": null}
+                }),
+                "checkSuite.app.databaseId",
+            ),
+            (
+                "wrong-type app id",
+                json!({
+                    "databaseId": 704,
+                    "name": "ambiguous-app-str",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "completedAt": "2026-12-09T10:00:00Z",
+                    "isRequired": true,
+                    "checkSuite": {"app": {"databaseId": "15368"}, "workflowRun": null}
+                }),
+                "checkSuite.app.databaseId",
+            ),
+            (
+                "missing checkSuite",
+                json!({
+                    "databaseId": 705,
+                    "name": "ambiguous-no-suite",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "completedAt": "2026-12-09T10:00:00Z",
+                    "isRequired": true
+                }),
+                "checkSuite.app.databaseId",
+            ),
+        ] {
+            *payload_cell.lock().unwrap() = json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/acme/backend/pull/11",
+                    "number": 11,
+                    "state": "OPEN",
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {"contexts": {
+                            "pageInfo": {"hasNextPage": false, "endCursor": null},
+                            "nodes": [valid_actions_failure.clone(), bad_node]
+                        }}
+                    }}]}
+                }}}
+            });
+            let err = client
+                .required_ci_checks("acme/backend", 11, &head)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_msg),
+                "{label} on required CheckRun must fail closed in HTTP transport, got: {err}"
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_required_ci_checks_rejects_missing_or_mismatched_pr_identity_across_pages() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        let head = "e".repeat(40);
+        let responses: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let app = Router::new().route(
+            "/graphql",
+            post({
+                let responses = Arc::clone(&responses);
+                move || {
+                    let body = responses.lock().unwrap().pop_front().unwrap();
+                    async move { Json(body) }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: format!("http://{addr}"),
+            graphql_url: Some(format!("http://{addr}/graphql")),
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+
+        let make_page = |url: Option<&str>, number: Option<u64>, has_next: bool, job_id: u64| {
+            let mut pr_obj = serde_json::Map::new();
+            if let Some(u) = url {
+                pr_obj.insert("url".to_owned(), json!(u));
+            }
+            if let Some(n) = number {
+                pr_obj.insert("number".to_owned(), json!(n));
+            }
+            pr_obj.insert("state".to_owned(), json!("OPEN"));
+            pr_obj.insert("headRefOid".to_owned(), json!(head));
+            pr_obj.insert(
+                "commits".to_owned(),
+                json!({"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": has_next, "endCursor": if has_next { json!("cur-1") } else { json!(null) }},
+                        "nodes": [{
+                            "databaseId": job_id,
+                            "name": format!("ci-{job_id}"),
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": format!("https://github.com/acme/backend/actions/runs/77/job/{job_id}"),
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                        }]
+                    }}
+                }}]}),
+            );
+            json!({ "data": { "repository": { "pullRequest": pr_obj } } })
+        };
+
+        let valid_p1 = make_page(
+            Some("https://github.com/acme/backend/pull/12"),
+            Some(12),
+            true,
+            701,
+        );
+        let valid_p2 = make_page(
+            Some("https://github.com/acme/backend/pull/12"),
+            Some(12),
+            false,
+            702,
+        );
+        {
+            let mut q = responses.lock().unwrap();
+            q.push_back(valid_p1.clone());
+            q.push_back(valid_p2);
+        }
+        let ok = client
+            .required_ci_checks("acme/backend", 12, &head)
+            .await
+            .unwrap();
+        assert_eq!(ok.single_job_failures.len(), 2);
+
+        for (label, bad_page) in [
+            ("missing url/number", make_page(None, None, false, 703)),
+            (
+                "wrong PR number",
+                make_page(
+                    Some("https://github.com/acme/backend/pull/12"),
+                    Some(99),
+                    false,
+                    703,
+                ),
+            ),
+            (
+                "wrong URL PR number",
+                make_page(
+                    Some("https://github.com/acme/backend/pull/99"),
+                    Some(12),
+                    false,
+                    703,
+                ),
+            ),
+            (
+                "wrong URL repository",
+                make_page(
+                    Some("https://github.com/other/repo/pull/12"),
+                    Some(12),
+                    false,
+                    703,
+                ),
+            ),
+        ] {
+            // Page 1 mismatch -> Malformed.
+            responses.lock().unwrap().push_back(bad_page.clone());
+            let err_p1 = client
+                .required_ci_checks("acme/backend", 12, &head)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err_p1, AdapterError::Malformed { .. }),
+                "HTTP required_ci_checks page 1 with {label} must return Malformed, got: {err_p1:?}"
+            );
+            // Page 2 mismatch -> Malformed.
+            {
+                let mut q = responses.lock().unwrap();
+                q.push_back(valid_p1.clone());
+                q.push_back(bad_page);
+            }
+            let err_p2 = client
+                .required_ci_checks("acme/backend", 12, &head)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err_p2, AdapterError::Malformed { .. }),
+                "HTTP required_ci_checks page 2 with {label} must return Malformed, got: {err_p2:?}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_inspect_pr_for_landing_rejects_duplicate_json_keys() {
+        let head = "d".repeat(40);
+        let dup_raw = format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"url":"https://github.com/acme/backend/pull/9","number":9,"state":"OPEN","isDraft":false,"isCrossRepository":false,"headRefName":"order-up/dup","baseRefName":"main","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewThreads":{{"/srv/private/host_secret_path_xyz":1,"/srv/private/host_secret_path_xyz":2,"totalCount":1,"totalCount":0,"nodes":[]}},"commits":{{"nodes":[]}}}}}}}}}}"#
+        );
+        let app = Router::new().route(
+            "/graphql",
+            post(move || {
+                let body = dup_raw.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: format!("http://{addr}"),
+            graphql_url: Some(format!("http://{addr}/graphql")),
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+        let err = client
+            .inspect_pr_for_landing("acme/backend", 9)
+            .await
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("Invalid GraphQL JSON from GitHub"),
+            "expected fixed malformed-response rejection over HTTP transport, got: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("host_secret_path_xyz") && !err_msg.contains("/srv/private/"),
+            "sensitive duplicate key must never leak into HTTP AdapterError: {err_msg}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_inspect_pr_for_landing_paginates_contexts_and_fails_closed_on_drift() {
+        let head = "e".repeat(40);
+        let drifted = "f".repeat(40);
+        let responses: std::sync::Arc<std::sync::Mutex<VecDeque<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let resp_handle = responses.clone();
+        let app = Router::new().route(
+            "/graphql",
+            post(move || {
+                let resp_handle = resp_handle.clone();
+                async move {
+                    let next = resp_handle
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("expected queued GraphQL response");
+                    Json(next)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: format!("http://{addr}"),
+            graphql_url: Some(format!("http://{addr}/graphql")),
+            token: Some("test-read-token".to_owned()),
+            read_token_file: None,
+            owner_read_token_files: BTreeMap::new(),
+            repository_write_token_files: BTreeMap::new(),
+            write_token_file: None,
+            timeout: Duration::from_secs(5),
+            read_only: true,
+        })
+        .unwrap();
+
+        let make_page1 = |rollup_state: &str| {
+            json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/acme/backend/pull/15",
+                    "number": 15,
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "isCrossRepository": false,
+                    "headRefName": "order-up/multi-page",
+                    "baseRefName": "main",
+                    "headRefOid": head,
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN",
+                    "reviewDecision": null,
+                    "reviewThreads": { "totalCount": 0, "nodes": [] },
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": rollup_state,
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": true, "endCursor": "cur-1" },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "page1-pass",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            })
+        };
+
+        // 1. Complete 2-page SUCCESS -> incomplete=false, passed=2.
+        {
+            let mut q = responses.lock().unwrap();
+            q.push_back(make_page1("SUCCESS"));
+            q.push_back(json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/acme/backend/pull/15",
+                    "number": 15,
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "page2-pass",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            }));
+        }
+        let info_ok = client
+            .inspect_pr_for_landing("acme/backend", 15)
+            .await
+            .unwrap();
+        assert!(!info_ok.checks.incomplete);
+        assert_eq!(info_ok.checks.passed, 2);
+        assert_eq!(info_ok.checks.pending, 0);
+        assert!(info_ok.checks.failed.is_empty());
+
+        // 2. Complete 2-page FAILURE where failing check is on page 2 -> incomplete=false, failed populated.
+        {
+            let mut q = responses.lock().unwrap();
+            q.push_back(make_page1("FAILURE"));
+            q.push_back(json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/acme/backend/pull/15",
+                    "number": 15,
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": "FAILURE",
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "page2-fail https://u:pw_http_p2@ci.example/run/9",
+                                    "status": "COMPLETED",
+                                    "conclusion": "FAILURE"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            }));
+        }
+        let info_fail = client
+            .inspect_pr_for_landing("acme/backend", 15)
+            .await
+            .unwrap();
+        assert!(!info_fail.checks.incomplete);
+        assert_eq!(info_fail.checks.passed, 1);
+        assert_eq!(info_fail.checks.failed.len(), 1);
+        assert!(
+            info_fail.checks.failed[0].contains("page2-fail")
+                && !info_fail.checks.failed[0].contains("pw_http_p2")
+                && !info_fail.checks.failed[0].contains("u:"),
+            "paginated HTTP check failure must sanitize URL credentials: {:?}",
+            info_fail.checks.failed
+        );
+
+        // 3. Page 2 commit OID drifts mid-pagination -> incomplete=true.
+        {
+            let mut q = responses.lock().unwrap();
+            q.push_back(make_page1("SUCCESS"));
+            q.push_back(json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/acme/backend/pull/15",
+                    "number": 15,
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": drifted,
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "page2-pass",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            }));
+        }
+        let info_drift = client
+            .inspect_pr_for_landing("acme/backend", 15)
+            .await
+            .unwrap();
+        assert!(info_drift.checks.incomplete);
+
+        // 4. Paginated `FAILURE`/`ERROR` rollup with ONLY pending contexts across 2 pages (zero
+        // failed contexts) -> incomplete=true!
+        for fail_state in ["FAILURE", "ERROR"] {
+            {
+                let mut q = responses.lock().unwrap();
+                q.push_back(make_page1(fail_state));
+                q.push_back(json!({
+                    "data": {"repository": {"pullRequest": {
+                        "url": "https://github.com/acme/backend/pull/15",
+                        "number": 15,
+                        "headRefOid": head,
+                        "commits": {"nodes": [{"commit": {
+                            "oid": head,
+                            "statusCheckRollup": {
+                                "state": fail_state,
+                                "contexts": {
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                    "nodes": [{
+                                        "__typename": "CheckRun",
+                                        "name": "page2-pending",
+                                        "status": "IN_PROGRESS",
+                                        "conclusion": null
+                                    }]
+                                }
+                            }
+                        }}]}
+                    }}}
+                }));
+            }
+            let info_contradictory = client
+                .inspect_pr_for_landing("acme/backend", 15)
+                .await
+                .unwrap();
+            assert!(
+                info_contradictory.checks.incomplete,
+                "paginated {fail_state} rollup with only pending contexts must mark checks incomplete"
+            );
+            assert!(info_contradictory.checks.failed.is_empty());
+            assert_eq!(info_contradictory.checks.pending, 1);
+        }
+
+        // 5. Page 2 missing or mismatched PR identity (same OID & rollup state, wrong PR/repo
+        // or missing url/number) -> fail closed (`incomplete=true`, page-2 check NOT folded).
+        for (label, bad_page2) in [
+            (
+                "missing url and number",
+                json!({
+                    "data": {"repository": {"pullRequest": {
+                        "headRefOid": head,
+                        "commits": {"nodes": [{"commit": {
+                            "oid": head,
+                            "statusCheckRollup": {
+                                "state": "SUCCESS",
+                                "contexts": {
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                    "nodes": [{
+                                        "__typename": "CheckRun",
+                                        "name": "page2-pass",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS"
+                                    }]
+                                }
+                            }
+                        }}]}
+                    }}}
+                }),
+            ),
+            (
+                "wrong PR number",
+                json!({
+                    "data": {"repository": {"pullRequest": {
+                        "url": "https://github.com/acme/backend/pull/15",
+                        "number": 99,
+                        "headRefOid": head,
+                        "commits": {"nodes": [{"commit": {
+                            "oid": head,
+                            "statusCheckRollup": {
+                                "state": "SUCCESS",
+                                "contexts": {
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                    "nodes": [{
+                                        "__typename": "CheckRun",
+                                        "name": "page2-pass",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS"
+                                    }]
+                                }
+                            }
+                        }}]}
+                    }}}
+                }),
+            ),
+            (
+                "wrong URL PR number",
+                json!({
+                    "data": {"repository": {"pullRequest": {
+                        "url": "https://github.com/acme/backend/pull/99",
+                        "number": 15,
+                        "headRefOid": head,
+                        "commits": {"nodes": [{"commit": {
+                            "oid": head,
+                            "statusCheckRollup": {
+                                "state": "SUCCESS",
+                                "contexts": {
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                    "nodes": [{
+                                        "__typename": "CheckRun",
+                                        "name": "page2-pass",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS"
+                                    }]
+                                }
+                            }
+                        }}]}
+                    }}}
+                }),
+            ),
+            (
+                "wrong URL repository",
+                json!({
+                    "data": {"repository": {"pullRequest": {
+                        "url": "https://github.com/other/repo/pull/15",
+                        "number": 15,
+                        "headRefOid": head,
+                        "commits": {"nodes": [{"commit": {
+                            "oid": head,
+                            "statusCheckRollup": {
+                                "state": "SUCCESS",
+                                "contexts": {
+                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                    "nodes": [{
+                                        "__typename": "CheckRun",
+                                        "name": "page2-pass",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS"
+                                    }]
+                                }
+                            }
+                        }}]}
+                    }}}
+                }),
+            ),
+        ] {
+            {
+                let mut q = responses.lock().unwrap();
+                q.push_back(make_page1("SUCCESS"));
+                q.push_back(bad_page2);
+            }
+            let info_bad = client
+                .inspect_pr_for_landing("acme/backend", 15)
+                .await
+                .unwrap();
+            assert!(
+                info_bad.checks.incomplete,
+                "HTTP page 2 with {label} must mark checks incomplete"
+            );
+            assert_eq!(
+                info_bad.checks.passed, 1,
+                "HTTP page 2 with {label} must not fold foreign contexts"
+            );
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn parse_commit_checks_preserves_raw_names_and_does_not_collapse_padded_actions_jobs() {
+        let head = "a".repeat(40);
+        let payload = json!({
+            "check_runs": [
+                {
+                    "id": 10,
+                    "name": "build",
+                    "head_sha": head,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": { "id": 15368 }
+                },
+                {
+                    "id": 20,
+                    "name": "build ",
+                    "head_sha": head,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": { "id": 15368 }
+                }
+            ]
+        });
+        let report = crate::github::parse_commit_checks(&payload, None);
+        assert!(
+            report.actions_runs.contains_key("build"),
+            "exact `build` Actions job must not be overwritten by newer padded `build ` job: {:?}",
+            report.actions_runs.keys().collect::<Vec<_>>()
+        );
+        assert!(report.actions_runs.contains_key("build "));
+        let required = order_up_core::config::RequiredActionsChecks {
+            checks: vec!["build".to_owned()],
+            allow_skipped: Vec::new(),
+        };
+        let gate = report.required_actions_gate(&head, &required);
+        assert!(gate.missing.is_empty(), "gate.missing={:?}", gate.missing);
+        assert!(gate.failed.is_empty(), "gate.failed={:?}", gate.failed);
+        assert!(gate.pending.is_empty(), "gate.pending={:?}", gate.pending);
     }
 }

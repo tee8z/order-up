@@ -106,7 +106,8 @@ mod git_enrollment;
 pub mod repair_events;
 mod reply_delivery;
 pub(crate) use git_enrollment::{
-    auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
+    auto_enroll_expediter_pr, auto_enroll_open_pr, verify_land_policy,
+    verify_land_policy_for_merge, ExpediterAutoEnrollOutcome,
 };
 
 /// Injectable dependencies for constructing a [`Controller`] (production or test doubles).
@@ -351,6 +352,8 @@ pub struct TickReport {
     pub prs_settled: usize,
     pub auto_revisions_queued: usize,
     pub expediter_proposals_recorded: usize,
+    pub expediter_actions_executed: usize,
+    pub expediter_actions_deferred: usize,
     pub stations_visited: usize,
     pub offers_created: usize,
     pub land_merged: usize,
@@ -3375,6 +3378,8 @@ impl Controller {
                 match crate::expediter::run_expediter_sweep(
                     &self.deps.db,
                     self.deps.paseo.as_ref(),
+                    self.deps.github.as_ref(),
+                    &self.deps.git,
                     &self.deps.config,
                     now,
                 )
@@ -3382,6 +3387,8 @@ impl Controller {
                 {
                     Ok(exp_out) => {
                         report.expediter_proposals_recorded = exp_out.proposals_recorded;
+                        report.expediter_actions_executed = exp_out.actions_executed;
+                        report.expediter_actions_deferred = exp_out.actions_deferred;
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -3818,6 +3825,22 @@ impl Controller {
         // 11. Dispatch waiting runs.
         report.dispatched_runs = self.dispatch_next(now, cancel, inline_steps).await?;
         Ok(report)
+    }
+
+    /// Execute one deterministic Workstream Expediter sweep directly.
+    pub async fn run_expediter_sweep_now(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<crate::expediter::ExpediterPassReport> {
+        crate::expediter::run_expediter_sweep(
+            &self.deps.db,
+            self.deps.paseo.as_ref(),
+            self.deps.github.as_ref(),
+            &self.deps.git,
+            &self.deps.config,
+            now,
+        )
+        .await
     }
 
     /// Execute one non-blocking post-run quality scorer sweep directly (`LAB-114`).

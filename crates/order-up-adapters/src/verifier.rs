@@ -4418,12 +4418,14 @@ mod remote_ci_tests {
                 passed: vec!["fmt".into()],
                 pending: vec!["cargo test".into()],
                 failed: vec![],
+                incomplete_or_contradictory: false,
             }),
             Ok(CommitChecksReport {
                 actions_runs: Default::default(),
                 passed: vec!["fmt".into(), "cargo test".into()],
                 pending: vec![],
                 failed: vec![],
+                incomplete_or_contradictory: false,
             }),
         ]));
         let verifier = RemoteCiVerifier::with_github(
@@ -4472,6 +4474,7 @@ mod remote_ci_tests {
                 details_url: Some("https://github.com/example/buzz/actions/runs/1/job/2".into()),
                 summary: Some("test auth::rejects_expired FAILED".into()),
             }],
+            incomplete_or_contradictory: false,
         })]));
         let verifier = RemoteCiVerifier::with_github(
             gh,
@@ -4559,6 +4562,7 @@ mod remote_ci_tests {
             passed: vec![],
             pending: vec!["build".into()],
             failed: vec![],
+            incomplete_or_contradictory: false,
         })]));
         let cancel_verifier = RemoteCiVerifier::with_github(
             gh_pending,
@@ -4636,18 +4640,21 @@ mod remote_ci_tests {
                 passed: vec![],
                 pending: vec!["ci".into()],
                 failed: vec![],
+                incomplete_or_contradictory: false,
             }),
             Ok(CommitChecksReport {
                 actions_runs: Default::default(),
                 passed: vec![],
                 pending: vec!["ci".into()],
                 failed: vec![],
+                incomplete_or_contradictory: false,
             }),
             Ok(CommitChecksReport {
                 actions_runs: Default::default(),
                 passed: vec!["ci".into()],
                 pending: vec![],
                 failed: vec![],
+                incomplete_or_contradictory: false,
             }),
         ]));
         let verifier = RemoteCiVerifier::with_github(
