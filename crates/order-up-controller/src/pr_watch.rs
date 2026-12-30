@@ -967,7 +967,7 @@ mod tests {
     #[tokio::test]
     async fn owner_review_lowercase_t_z_canonicalizes_for_sqlite_review_escapes() {
         use order_up_adapters::github::{reduce_owner_reviews, RawOwnerReview};
-        use order_up_db::{InsertRunRequest, RecordRoundRequest};
+        use order_up_db::{InsertRunRequest, RecordRoundRequest, UpdateRunFieldsRequest};
 
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("runs.sqlite3");
