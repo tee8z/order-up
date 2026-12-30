@@ -62,6 +62,7 @@ import {
   verifiedAutonomyHandler,
 } from "./server/ops-api";
 import { registerPaseoThreads } from "./server/paseo-threads";
+import { registerBundledUsageSources } from "./server/usage/index";
 import {
   orderUpCatchupCheck,
   orderUpCatchupState,
@@ -110,6 +111,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpCatchupState, catchupStateHandler);
   server.handle(orderUpCatchupCheck, catchupCheckHandler);
   server.handle(orderUpCatchupUncheck, catchupUncheckHandler);
+  registerBundledUsageSources(server);
   const stopDecisionInstructions = server.addHook("agent.open.before", addDecisionInstructions);
   const stopRecordingDecisionTurns = server.addHook("agent.turn.after", decisionTurnEnded);
   const stopCatchupReceipts = server.addHook("agent.turn.after", catchupTurnEnded);
