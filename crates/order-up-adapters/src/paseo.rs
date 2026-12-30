@@ -4374,6 +4374,13 @@ impl Paseo for PaseoCliClient {
         };
         let mode = self.cook_mode(&req.provider, &req.mode, effective_cwd, &req.role);
         let mut args = self.run_args(prompt, &req.provider, &req.model, mode);
+        // Keep evaluation baselines, hosted agents and other providers on their own defaults.
+        if !self.config.remote_mode
+            && req.provider == "kitchen-codex"
+            && review_label == "structured"
+        {
+            args.extend(["--thinking".into(), "high".into()]);
+        }
         for (k, v) in &req.extra_env {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
