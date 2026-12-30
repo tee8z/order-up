@@ -251,6 +251,8 @@ export type QuestionPendingCheckResult = boolean | "pending" | "resolved" | "tra
 
 export type AckResult = void | { ok?: boolean; status?: number };
 
+export type TimelineConfirmResult = "confirmed" | "absent" | "unknown";
+
 export interface ReconcileAdapter {
   inspectParent(agentId: string): Promise<ParentInspectResult>;
   appendTimeline(
@@ -269,15 +271,18 @@ export interface ReconcileAdapter {
     options: { messageId: string },
   ): Promise<void>;
   /**
-   * Optional positive-evidence check for a deterministic plugin timeline item
-   * after an uncertain append outcome.
+   * Optional canonical timeline scan for a deterministic plugin timeline item
+   * after an uncertain append outcome:
+   * - `"confirmed"`: exact deterministic item was positively observed.
+   * - `"absent"`: complete paginated scan proved the item was never written.
+   * - `"unknown"`: scan failed or was incomplete; cannot prove absence.
    */
-  confirmTimelineItem?(agentId: string, itemId: string, kind: string): Promise<boolean>;
+  confirmTimelineItem?(agentId: string, itemId: string, kind: string): Promise<TimelineConfirmResult>;
   /**
-   * Optional positive-evidence check for a deterministic wake message after an
-   * uncertain send outcome.
+   * Optional canonical timeline scan for an accepted deterministic wake message
+   * after an uncertain send outcome.
    */
-  confirmWakeMessage?(agentId: string, messageId: string, prompt: string): Promise<boolean>;
+  confirmWakeMessage?(agentId: string, messageId: string, prompt: string): Promise<TimelineConfirmResult>;
   /**
    * Optional live verification called before delayed delivery of a `question`
    * notice to confirm the question is still pending on the server.
@@ -302,8 +307,8 @@ export const PARENT_DEFER_BASE_MS = 1_000;
 export const PARENT_DEFER_MAX_MS = 60_000;
 export const CONFIRMED_MISS_THRESHOLD = 2;
 export const MAX_ACK_EVENT_IDS = 100;
-
-const TERMINAL_RUN_STAGES = new Set(["merged", "closed", "done", "failed", "cancelled"]);
+export const TIMELINE_SCAN_PAGE_LIMIT = 60;
+export const TIMELINE_SCAN_MAX_PAGES = 20;
 
 export function computeDeferBackoffMs(
   attempt: number,
@@ -334,6 +339,8 @@ export interface RunReconcileState {
   cardConflict?: boolean;
   deferredEvents?: Set<string>;
   eventDelivery?: Map<string, EventDeliveryState>;
+  resumedDelivery?: Map<string, "sent" | "uncertain" | "conflict">;
+  resumedAcked?: Set<string>;
 }
 
 export interface ReconcileOptions {
@@ -446,9 +453,11 @@ export function isQuestionStillPending(
   snapshot: RunThreadSnapshot,
   attempt: number,
   questionId: string | null,
-  eventRunId?: string,
+  eventRunId: string,
 ): boolean {
-  if (eventRunId !== undefined && eventRunId !== snapshot.run_id) return false;
+  if (typeof eventRunId !== "string" || !eventRunId.trim() || eventRunId !== snapshot.run_id) {
+    return false;
+  }
   if (attempt !== snapshot.attempt) return false;
   const normalizedId = typeof questionId === "string" ? questionId.trim() : "";
   if (!normalizedId) return false;
@@ -530,43 +539,72 @@ export function formatAssistantWakePrompt(
 async function reconcileResumedPr(
   snapshot: RunThreadSnapshot,
   adapter: ReconcileAdapter,
-  seen: Set<string>,
-) {
+  state: RunReconcileState,
+): Promise<boolean> {
   const { run_id: runId, attempt, events, binding } = snapshot;
   const markerId = `run:${runId}:att:${attempt}:pr_resume`;
   const marker = events.find((ev) => ev.event_id === markerId && ev.kind === "pr_resume");
-  if (!marker || marker.run_id !== runId || marker.attempt !== attempt) return;
+  if (!marker || marker.run_id !== runId || marker.attempt !== attempt) return false;
   const pending = events.filter((ev) =>
     ev.run_id === runId && ev.attempt === attempt && !ev.delivered_to_chat &&
     (ev === marker || (ev.kind === "pr_resume_notice" && ev.event_id.startsWith(markerId + ":notice:") &&
       ev.seq > marker.seq && ev.stage === snapshot.stage)),
   );
-  if (!pending.length) return;
+  if (!pending.length) return false;
   const observer = z.object({ observer_agent_id: z.string().uuid() }).safeParse(JSON.parse(marker.payload_json));
-  if (!observer.success) return;
+  if (!observer.success) return false;
   const agentId = observer.data.observer_agent_id;
-  if (agentId === binding.conversation_agent_id) return;
+  if (agentId === binding.conversation_agent_id) return false;
   let rawChat: ParentInspectResult;
   try {
     rawChat = await adapter.inspectParent(agentId);
   } catch {
-    return;
+    return true;
   }
   const chat = normalizeParentInspection(agentId, rawChat);
-  if (chat.status !== "ok" || chat.archived || chat.turnActive) return;
+  if (chat.status === "transient_error" || chat.status === "id_mismatch") return true;
+  if (chat.status !== "ok" || chat.archived || chat.turnActive) return false;
 
+  state.resumedDelivery ??= new Map();
+  state.resumedAcked ??= new Set();
   const pr = snapshot.pr_url?.match(/\/pull\/(\d+)$/)?.[1];
   const title = pr ? `PR #${pr} · ${snapshot.identifier}` : snapshot.identifier;
   const common = { runId, title, targetId: snapshot.target_id };
   const confirmedIds: string[] = [];
+  let needsRetry = false;
   for (const ev of pending) {
     const id = `order-up-follow:${ev.event_id}`;
-    if (!seen.has(id)) {
-      const card = ev === marker;
+    const card = ev === marker;
+    const itemKind = card ? RUN_CARD_KIND : RUN_NOTICE_KIND;
+    let status = state.resumedDelivery.get(id);
+    if (!status && state.ids.has(id)) {
+      status = "sent";
+      state.resumedDelivery.set(id, "sent");
+    }
+    if (status === "conflict") {
+      continue;
+    }
+    if (status === "uncertain") {
+      const probe: TimelineConfirmResult =
+        typeof adapter.confirmTimelineItem === "function"
+          ? await adapter.confirmTimelineItem(agentId, id, itemKind).catch(() => "unknown" as const)
+          : "unknown";
+      if (probe === "confirmed") {
+        status = "sent";
+        state.resumedDelivery.set(id, "sent");
+        state.ids.add(id);
+      } else if (probe === "absent") {
+        status = undefined;
+      } else {
+        needsRetry = true;
+        continue;
+      }
+    }
+    if (!status) {
       try {
         await adapter.appendTimeline(agentId, {
           type: "plugin", id,
-          kind: card ? RUN_CARD_KIND : RUN_NOTICE_KIND,
+          kind: itemKind,
           version: card ? RUN_CARD_VERSION : RUN_NOTICE_VERSION,
           data: card ? { ...common, identifier: snapshot.identifier, readOnly: true } : {
             ...common, eventId: ev.event_id, seq: ev.seq, attempt, stage: ev.stage,
@@ -576,18 +614,23 @@ async function reconcileResumedPr(
             checksStatus: snapshot.checks_status, reviewStatus: snapshot.review_status,
           },
         });
-      } catch {
-        const confirmed =
-          typeof adapter.confirmTimelineItem === "function"
-            ? await adapter.confirmTimelineItem(agentId, id, card ? RUN_CARD_KIND : RUN_NOTICE_KIND).catch(() => false)
-            : false;
-        if (!confirmed) return;
+        status = "sent";
+        state.resumedDelivery.set(id, "sent");
+        state.ids.add(id);
+      } catch (err) {
+        state.resumedDelivery.set(id, isKeyConflictError(err) ? "conflict" : "uncertain");
+        needsRetry = true;
+        continue;
       }
-      seen.add(id);
     }
-    confirmedIds.push(ev.event_id);
+    if (status === "sent" && !state.resumedAcked.has(ev.event_id)) {
+      confirmedIds.push(ev.event_id);
+    }
   }
-  await ackInBatches(adapter, runId, undefined, confirmedIds, () => {});
+  await ackInBatches(adapter, runId, undefined, confirmedIds, (_ackedCard, ackedIds) => {
+    for (const ackedId of ackedIds) state.resumedAcked!.add(ackedId);
+  });
+  return needsRetry;
 }
 
 function parseEventPayload(raw: string): Record<string, unknown> {
@@ -642,14 +685,19 @@ export async function reconcileBoundRunSnapshot(
   state.eventDelivery ??= new Map<string, EventDeliveryState>();
   state.deferredEvents ??= new Set<string>();
 
+  let resumedNeedsRetry = false;
   if (localServerId) {
     try {
-      await reconcileResumedPr(snapshot, adapter, state.ids);
+      resumedNeedsRetry = await reconcileResumedPr(snapshot, adapter, state);
     } catch {
       // A failed receipt stays pending and must not block delivery to the original chat.
+      resumedNeedsRetry = true;
     }
   }
-  if (binding.parent_unavailable) return;
+  if (binding.parent_unavailable) {
+    if (resumedNeedsRetry) recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+    return;
+  }
 
   if (binding.card_message_id) {
     state.cardPlaced = true;
@@ -665,6 +713,10 @@ export async function reconcileBoundRunSnapshot(
   }> = [];
   const retryReceipts: string[] = [];
   for (const ev of snapshot.events) {
+    // Reject missing, blank, or foreign event run_id before any state change, send, or ack.
+    if (typeof ev.run_id !== "string" || !ev.run_id.trim() || ev.run_id !== snapshot.run_id) {
+      continue;
+    }
     if (!ev.record_in_history || ev.delivered_to_chat) {
       if (ev.delivered_to_chat) {
         state.eventDelivery.set(ev.event_id, {
@@ -694,12 +746,14 @@ export async function reconcileBoundRunSnapshot(
       }
       if (existing.timelineStatus === "uncertain") {
         if (typeof adapter.confirmTimelineItem === "function") {
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
           pendingNotices.push({ ev, payload, questionId });
         }
         continue;
       }
       if (existing.wakeStatus === "uncertain") {
         if (typeof adapter.confirmWakeMessage === "function") {
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
           pendingNotices.push({ ev, payload, questionId });
         }
         continue;
@@ -712,11 +766,12 @@ export async function reconcileBoundRunSnapshot(
         continue;
       }
       // Timeline was already sent, only wake is still pending: re-check question pending state.
-      if (
-        ev.kind === "question" &&
-        !isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)
-      ) {
-        continue;
+      if (ev.kind === "question") {
+        state.deferredEvents.add(ev.event_id);
+        if (!isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)) {
+          existing.wakeStatus = "not_needed";
+          continue;
+        }
       }
       pendingNotices.push({ ev, payload, questionId });
       continue;
@@ -759,7 +814,10 @@ export async function reconcileBoundRunSnapshot(
       !state.cardConflict &&
       typeof adapter.confirmTimelineItem === "function",
   );
-  if (!needsCardSend && !needsCardConfirm && pendingNotices.length === 0) return;
+  if (!needsCardSend && !needsCardConfirm && pendingNotices.length === 0) {
+    if (resumedNeedsRetry) recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+    return;
+  }
 
   if (state.nextAttemptAt !== undefined && now() < state.nextAttemptAt) return;
 
@@ -828,23 +886,27 @@ export async function reconcileBoundRunSnapshot(
     return;
   }
 
+  let needsBackoff = resumedNeedsRetry;
   let cardMessageId: string | undefined;
   const cardId = `order-up-run-card:${snapshot.run_id}`;
+  let shouldSendCard = needsCardSend;
   if (needsCardConfirm && typeof adapter.confirmTimelineItem === "function") {
-    const confirmed = await adapter
+    const probe = await adapter
       .confirmTimelineItem(binding.conversation_agent_id, cardId, RUN_CARD_KIND)
-      .catch(() => false);
-    if (confirmed) {
+      .catch(() => "unknown" as const);
+    if (probe === "confirmed") {
       state.cardUncertain = false;
       state.cardPlaced = true;
       state.cardAckPending = true;
       cardMessageId = cardId;
+    } else if (probe === "absent") {
+      state.cardUncertain = false;
+      shouldSendCard = true;
     } else {
-      markQuestionsDeferred();
-      recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
-      return;
+      needsBackoff = true;
     }
-  } else if (needsCardSend) {
+  }
+  if (shouldSendCard) {
     try {
       await adapter.appendTimeline(binding.conversation_agent_id, {
         type: "plugin",
@@ -868,12 +930,30 @@ export async function reconcileBoundRunSnapshot(
         state.cardConflict = true;
       } else {
         state.cardUncertain = true;
+        needsBackoff = true;
       }
+      // Do not block unrelated notices because card placement failed.
       markQuestionsDeferred();
-      recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
-      return;
     }
   }
+
+  const checkLiveQuestionPending = async (
+    ev: RunThreadEvent,
+    questionId: string | null,
+  ): Promise<"pending" | "resolved" | "transient_error"> => {
+    if (!questionId || !isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)) {
+      return "resolved";
+    }
+    if (typeof adapter.verifyQuestionPending !== "function") return "pending";
+    try {
+      const res = await adapter.verifyQuestionPending(snapshot.run_id, ev.attempt, questionId);
+      if (res === true || res === "pending") return "pending";
+      if (res === false || res === "resolved") return "resolved";
+      return "transient_error";
+    } catch {
+      return "transient_error";
+    }
+  };
 
   const deliveredIds: string[] = [];
   for (const { ev, payload, questionId } of pendingNotices) {
@@ -888,17 +968,22 @@ export async function reconcileBoundRunSnapshot(
 
     const noticeId = `order-up-notice:${ev.event_id}`;
     if (entry.timelineStatus === "uncertain") {
-      const confirmed =
+      if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+      const probe: TimelineConfirmResult =
         typeof adapter.confirmTimelineItem === "function"
           ? await adapter
               .confirmTimelineItem(binding.conversation_agent_id, noticeId, RUN_NOTICE_KIND)
-              .catch(() => false)
-          : false;
-      if (!confirmed) {
-        recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
-        break;
+              .catch(() => "unknown" as const)
+          : "unknown";
+      if (probe === "confirmed") {
+        entry.timelineStatus = "sent";
+      } else if (probe === "absent") {
+        // Complete canonical scan proved notice was never written: recover with same deterministic ID.
+        entry.timelineStatus = "pending";
+      } else {
+        needsBackoff = true;
+        continue;
       }
-      entry.timelineStatus = "sent";
     }
 
     if (entry.timelineStatus === "pending") {
@@ -907,20 +992,15 @@ export async function reconcileBoundRunSnapshot(
           state.deferredEvents.delete(ev.event_id);
           continue;
         }
-        if (state.deferredEvents.has(ev.event_id) && typeof adapter.verifyQuestionPending === "function") {
-          let check: QuestionPendingCheckResult;
-          try {
-            check = await adapter.verifyQuestionPending(snapshot.run_id, ev.attempt, questionId);
-          } catch {
-            check = "transient_error";
-          }
-          if (check === false || check === "resolved") {
+        if (state.deferredEvents.has(ev.event_id)) {
+          const check = await checkLiveQuestionPending(ev, questionId);
+          if (check === "resolved") {
             state.deferredEvents.delete(ev.event_id);
             continue;
           }
           if (check === "transient_error") {
-            recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
-            break;
+            needsBackoff = true;
+            continue;
           }
         }
       }
@@ -950,25 +1030,36 @@ export async function reconcileBoundRunSnapshot(
         });
         entry.timelineStatus = "sent";
       } catch (err) {
-        entry.timelineStatus = isKeyConflictError(err) ? "conflict" : "uncertain";
-        recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
-        break;
+        if (isKeyConflictError(err)) {
+          entry.timelineStatus = "conflict";
+        } else {
+          entry.timelineStatus = "uncertain";
+          needsBackoff = true;
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+        }
+        // Do not let an unresolved item suppress unrelated later notices.
+        continue;
       }
     }
 
     const wakeMessageId = `order-up-wake:${ev.event_id}`;
     if (entry.timelineStatus === "sent" && entry.wakeStatus === "uncertain") {
-      const confirmed =
+      if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+      const probe: TimelineConfirmResult =
         wakePrompt && typeof adapter.confirmWakeMessage === "function"
           ? await adapter
               .confirmWakeMessage(binding.conversation_agent_id, wakeMessageId, wakePrompt)
-              .catch(() => false)
-          : false;
-      if (!confirmed) {
-        recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
-        break;
+              .catch(() => "unknown" as const)
+          : "unknown";
+      if (probe === "confirmed") {
+        entry.wakeStatus = "sent";
+      } else if (probe === "absent") {
+        // Complete canonical scan proved wake was never accepted: recover with same deterministic messageId.
+        entry.wakeStatus = "pending";
+      } else {
+        needsBackoff = true;
+        continue;
       }
-      entry.wakeStatus = "sent";
     }
 
     if (
@@ -977,15 +1068,41 @@ export async function reconcileBoundRunSnapshot(
       wakePrompt &&
       typeof adapter.wakeParent === "function"
     ) {
+      if (ev.kind === "question") {
+        // Recheck delayed questions immediately before wake (including confirmed uncertain appends & pending wakes).
+        if (!questionId || !isQuestionStillPending(snapshot, ev.attempt, questionId, ev.run_id)) {
+          entry.wakeStatus = "not_needed";
+          state.deferredEvents.delete(ev.event_id);
+          continue;
+        }
+        if (state.deferredEvents.has(ev.event_id)) {
+          const check = await checkLiveQuestionPending(ev, questionId);
+          if (check === "resolved") {
+            entry.wakeStatus = "not_needed";
+            state.deferredEvents.delete(ev.event_id);
+            continue;
+          }
+          if (check === "transient_error") {
+            needsBackoff = true;
+            continue;
+          }
+        }
+      }
+
       try {
         await adapter.wakeParent(binding.conversation_agent_id, wakePrompt, {
           messageId: wakeMessageId,
         });
         entry.wakeStatus = "sent";
       } catch (err) {
-        entry.wakeStatus = isKeyConflictError(err) ? "conflict" : "uncertain";
-        recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
-        break;
+        if (isKeyConflictError(err)) {
+          entry.wakeStatus = "conflict";
+        } else {
+          entry.wakeStatus = "uncertain";
+          needsBackoff = true;
+          if (ev.kind === "question") state.deferredEvents.add(ev.event_id);
+        }
+        continue;
       }
     }
 
@@ -1000,6 +1117,10 @@ export async function reconcileBoundRunSnapshot(
     }
   }
 
+  if (needsBackoff) {
+    recordDeferral(state, now, backoffBaseMs, backoffMaxMs);
+  }
+
   await ackInBatches(adapter, snapshot.run_id, cardMessageId, deliveredIds, (ackedCard, ackedIds) => {
     if (ackedCard) state.cardAckPending = false;
     for (const id of ackedIds) {
@@ -1009,69 +1130,48 @@ export async function reconcileBoundRunSnapshot(
   });
 }
 
-export interface UnavailableRecoveryResult {
-  recovered: boolean;
-  reason:
-    | "recovered"
-    | "binding_mismatch"
-    | "not_unavailable"
-    | "historical_run"
-    | "archived_reason"
-    | "requires_server_reset_without_card"
-    | "transient_error"
-    | "id_mismatch"
-    | "parent_not_found"
-    | "parent_archived";
-}
-
-/**
- * Narrow, opt-in recovery helper for a single active run binding erroneously
- * marked `parent_unavailable`.
- *
- * Not invoked automatically by background reconciliation. Applying recovery to
- * real persisted records (or resetting card-less unavailable bindings on the
- * server) requires a separate rollout decision.
- */
-export async function recoverErroneouslyUnavailableRun(
-  snapshot: RunThreadSnapshot,
-  localServerId: string | null,
-  adapter: ReconcileAdapter,
-  options?: { localOwner?: string | null },
-): Promise<UnavailableRecoveryResult> {
-  if (!validateBindingKey(snapshot, localServerId, options)) {
-    return { recovered: false, reason: "binding_mismatch" };
-  }
-  const { binding } = snapshot;
-  if (!binding.parent_unavailable) {
-    return { recovered: false, reason: "not_unavailable" };
-  }
-  if (snapshot.superseded_by || TERMINAL_RUN_STAGES.has(snapshot.stage)) {
-    return { recovered: false, reason: "historical_run" };
-  }
-  if (binding.parent_unavailable_reason && /\barchived\b/i.test(binding.parent_unavailable_reason)) {
-    return { recovered: false, reason: "archived_reason" };
-  }
-  if (!binding.card_message_id?.trim()) {
-    return { recovered: false, reason: "requires_server_reset_without_card" };
-  }
-
-  let rawParent: ParentInspectResult;
+async function scanAgentTimeline(
+  ref: ReturnType<PaseoApi["agents"]["ref"]>,
+  matcher: (entry: { item?: unknown; turnId?: string | null }) => boolean,
+): Promise<TimelineConfirmResult> {
+  if (typeof ref.timeline?.refetch !== "function") return "unknown";
   try {
-    rawParent = await adapter.inspectParent(binding.conversation_agent_id);
+    let page = await ref.timeline.refetch({
+      direction: "tail",
+      limit: TIMELINE_SCAN_PAGE_LIMIT,
+      wholeTurns: true,
+    });
+    let pages = 0;
+    for (;;) {
+      if (!page || typeof page !== "object" || page.error || !Array.isArray(page.entries)) {
+        return "unknown";
+      }
+      for (const entry of page.entries) {
+        if (matcher(entry as { item?: unknown; turnId?: string | null })) return "confirmed";
+      }
+      if (!page.hasOlder) return "absent";
+      pages++;
+      if (pages >= TIMELINE_SCAN_MAX_PAGES) return "unknown";
+      const cursor = page.startCursor;
+      if (!cursor || typeof cursor.seq !== "number" || typeof cursor.epoch !== "string") {
+        return "unknown";
+      }
+      const nextPage = await ref.timeline.refetch({
+        direction: "before",
+        cursor,
+        limit: TIMELINE_SCAN_PAGE_LIMIT,
+        wholeTurns: true,
+      });
+      if (!nextPage || typeof nextPage !== "object" || nextPage.error || !Array.isArray(nextPage.entries)) {
+        return "unknown";
+      }
+      if (nextPage.epoch !== cursor.epoch) return "unknown";
+      if (nextPage.startCursor && nextPage.startCursor.seq >= cursor.seq) return "unknown";
+      page = nextPage;
+    }
   } catch {
-    rawParent = { status: "transient_error", exists: false, archived: false };
+    return "unknown";
   }
-  const parent = normalizeParentInspection(binding.conversation_agent_id, rawParent);
-  if (parent.status === "transient_error") return { recovered: false, reason: "transient_error" };
-  if (parent.status === "id_mismatch") return { recovered: false, reason: "id_mismatch" };
-  if (parent.status === "not_found") return { recovered: false, reason: "parent_not_found" };
-  if (parent.archived) return { recovered: false, reason: "parent_archived" };
-
-  // Re-enable binding via existing card receipt without replaying notices or waking the chat.
-  await invokeAck(adapter, snapshot.run_id, {
-    card_message_id: binding.card_message_id,
-  });
-  return { recovered: true, reason: "recovered" };
 }
 
 export function makePaseoReconcileAdapter(
@@ -1146,39 +1246,31 @@ export function makePaseoReconcileAdapter(
     },
     async confirmTimelineItem(agentId, itemId, kind) {
       const ref = paseo.agents.ref(agentId);
-      if (typeof ref.timeline?.refetch !== "function") return false;
-      try {
-        const page = await ref.timeline.refetch({ direction: "tail", limit: 50 });
-        return Array.isArray(page?.entries) && page.entries.some((entry) => {
-          const item = entry?.item as { type?: unknown; id?: unknown; kind?: unknown } | undefined;
-          return item?.type === "plugin" && item.id === itemId && item.kind === kind;
-        });
-      } catch {
-        return false;
-      }
+      return scanAgentTimeline(ref, (entry) => {
+        const item = entry?.item as { type?: unknown; id?: unknown; kind?: unknown } | undefined;
+        return item?.type === "plugin" && item.id === itemId && item.kind === kind;
+      });
     },
     async confirmWakeMessage(agentId, messageId, prompt) {
       const ref = paseo.agents.ref(agentId);
-      if (typeof ref.timeline?.refetch !== "function") return false;
-      try {
-        const page = await ref.timeline.refetch({ direction: "tail", limit: 50 });
-        return Array.isArray(page?.entries) && page.entries.some((entry) => {
-          const item = entry?.item as {
-            type?: unknown;
-            text?: unknown;
-            clientMessageId?: unknown;
-            messageId?: unknown;
-          } | undefined;
-          return (
-            Boolean(entry?.turnId) &&
-            item?.type === "user_message" &&
-            item.text === prompt &&
-            (item.clientMessageId === messageId || item.messageId === messageId)
-          );
-        });
-      } catch {
-        return false;
-      }
+      // Paseo retains rejected prompts as user_message items without a provider turnId.
+      // Only a user_message with a non-empty turnId, matching prompt, and exact deterministic
+      // clientMessageId/messageId counts as accepted delivery.
+      return scanAgentTimeline(ref, (entry) => {
+        const item = entry?.item as {
+          type?: unknown;
+          text?: unknown;
+          clientMessageId?: unknown;
+          messageId?: unknown;
+        } | undefined;
+        return (
+          typeof entry?.turnId === "string" &&
+          entry.turnId.trim().length > 0 &&
+          item?.type === "user_message" &&
+          item.text === prompt &&
+          (item.clientMessageId === messageId || item.messageId === messageId)
+        );
+      });
     },
     async verifyQuestionPending(runId, attempt, questionId) {
       const live = await fetchRunSnapshot(runId, env, true);
@@ -1215,10 +1307,12 @@ export function makePaseoReconcileAdapter(
       if (receipt.run_id !== runId) {
         throw new Error("Order Up ack returned mismatched run_id receipt.");
       }
+      const expectedMax = Array.isArray(body.delivered_event_ids) ? body.delivered_event_ids.length : 0;
       if (
         typeof receipt.delivered_count !== "number" ||
-        !Number.isInteger(receipt.delivered_count) ||
-        receipt.delivered_count < 0
+        !Number.isSafeInteger(receipt.delivered_count) ||
+        receipt.delivered_count < 0 ||
+        receipt.delivered_count > expectedMax
       ) {
         throw new Error("Order Up ack returned invalid delivered_count receipt.");
       }
@@ -1268,44 +1362,154 @@ function parseSseBlock(block: string): { event: string | null; data: string | nu
   return { event, data: dataLines.length > 0 ? dataLines.join("\n") : null };
 }
 
+async function readFreshDeliveryIdentity(
+  paseo: PaseoApi,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ ok: true; owner: string; serverId: string } | { ok: false }> {
+  try {
+    const [reply, localServerId] = await Promise.all([
+      orderUpGet("/api/v1/kitchen", { timeoutMs: 3_000, maxBytes: 16_384, env }),
+      readLocalServerId(paseo, env),
+    ]);
+    if (reply.status !== 200 || !localServerId) return { ok: false };
+    const parsed = JSON.parse(reply.body) as { owner?: unknown; paseo_server_id?: unknown };
+    const owner = typeof parsed.owner === "string" && parsed.owner.trim() ? parsed.owner.trim() : null;
+    const kitchenServerId =
+      typeof parsed.paseo_server_id === "string" && parsed.paseo_server_id.trim()
+        ? parsed.paseo_server_id.trim()
+        : null;
+    if (!owner) return { ok: false };
+    if (kitchenServerId && kitchenServerId !== localServerId) return { ok: false };
+    return { ok: true, owner, serverId: localServerId };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * Background reconciler linking `order-up-server`'s `/api/v1/paseo/threads/events`
  * SSE stream to originating Paseo conversations. Reconnects cleanly after
- * controller or daemon restarts without duplicating cards or notices.
+ * controller or daemon restarts without duplicating cards or notices, and schedules
+ * coalesced bounded retries for deferred work and failed acks even on an idle stream.
  */
-function createThreadReconciler(
+export function createThreadReconciler(
   env: NodeJS.ProcessEnv = process.env,
-  options?: { hostedChatReplies?: boolean },
+  options?: {
+    hostedChatReplies?: boolean;
+    now?: () => number;
+    backoffBaseMs?: number;
+    backoffMaxMs?: number;
+  },
 ) {
   const stop = new AbortController();
   const seenEvents = new Map<string, RunReconcileState>();
   const hostedChatReplies = options?.hostedChatReplies ?? isHostedChatRepliesEnabled(env);
+  const now = options?.now ?? Date.now;
+  const backoffBaseMs = options?.backoffBaseMs ?? PARENT_DEFER_BASE_MS;
+  const backoffMaxMs = options?.backoffMaxMs ?? PARENT_DEFER_MAX_MS;
   let paseo: PaseoApi | null = null;
   let running = false;
   let inFlight: Promise<void> = Promise.resolve();
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryScheduledAt: number | null = null;
+  let batchFailureAttempts = 0;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      retryScheduledAt = null;
+    }
+  };
+
+  const scheduleRetry = (delayMs: number) => {
+    if (stop.signal.aborted) return;
+    const clamped = Math.max(0, Math.min(Math.ceil(delayMs), backoffMaxMs));
+    const targetAt = now() + clamped;
+    // Coalesce: keep an existing timer if it will fire at or before targetAt.
+    if (retryTimer !== null && retryScheduledAt !== null && retryScheduledAt <= targetAt) {
+      return;
+    }
+    clearRetryTimer();
+    retryScheduledAt = targetAt;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      retryScheduledAt = null;
+      if (stop.signal.aborted) return;
+      void pollOnce();
+    }, clamped);
+  };
+
+  const schedulePendingWorkRetry = (hadBatchFailure: boolean) => {
+    if (stop.signal.aborted) return;
+    let earliestNextAttemptAt: number | null = null;
+    let hasUnackedWork = false;
+    for (const state of seenEvents.values()) {
+      if (state.nextAttemptAt !== undefined) {
+        if (earliestNextAttemptAt === null || state.nextAttemptAt < earliestNextAttemptAt) {
+          earliestNextAttemptAt = state.nextAttemptAt;
+        }
+      }
+      if (state.cardAckPending) hasUnackedWork = true;
+      if (state.eventDelivery) {
+        for (const entry of state.eventDelivery.values()) {
+          if (
+            !entry.acked &&
+            entry.timelineStatus === "sent" &&
+            (entry.wakeStatus === "sent" || entry.wakeStatus === "not_needed")
+          ) {
+            hasUnackedWork = true;
+            break;
+          }
+        }
+      }
+    }
+    if (hadBatchFailure || hasUnackedWork) {
+      batchFailureAttempts++;
+      const failureDelay = computeDeferBackoffMs(batchFailureAttempts, backoffBaseMs, backoffMaxMs);
+      const deferDelay =
+        earliestNextAttemptAt !== null ? Math.max(0, earliestNextAttemptAt - now()) : failureDelay;
+      scheduleRetry(Math.min(failureDelay, deferDelay));
+      return;
+    }
+    batchFailureAttempts = 0;
+    if (earliestNextAttemptAt !== null) {
+      scheduleRetry(Math.max(0, earliestNextAttemptAt - now()));
+    }
+  };
 
   const processBatch = (runs: RunThreadSnapshot[]) => {
     inFlight = inFlight
       .then(async () => {
         if (!paseo || stop.signal.aborted) return;
-        const [localServerId, identity] = await Promise.all([
-          readLocalServerId(paseo, env),
-          readKitchenIdentity(env),
-        ]);
+        const identity = await readFreshDeliveryIdentity(paseo, env);
+        if (!identity.ok) {
+          if (runs.length > 0 || seenEvents.size > 0) {
+            schedulePendingWorkRetry(true);
+          }
+          return;
+        }
         const adapter = makePaseoReconcileAdapter(paseo, env);
+        let hadFailure = false;
         for (const snap of runs) {
           if (stop.signal.aborted) break;
           try {
-            await reconcileBoundRunSnapshot(snap, localServerId, adapter, seenEvents, {
+            await reconcileBoundRunSnapshot(snap, identity.serverId, adapter, seenEvents, {
               hostedChatReplies,
               localOwner: identity.owner,
+              now,
+              backoffBaseMs,
+              backoffMaxMs,
             });
           } catch {
-            // retry on next SSE event or poll
+            hadFailure = true;
           }
         }
+        schedulePendingWorkRetry(hadFailure);
       })
-      .catch(() => {});
+      .catch(() => {
+        schedulePendingWorkRetry(true);
+      });
     return inFlight;
   };
 
@@ -1319,7 +1523,10 @@ function createThreadReconciler(
         maxBytes: 2 * 1024 * 1024,
         env,
       });
-      if (reply.status !== 200) return;
+      if (reply.status !== 200) {
+        schedulePendingWorkRetry(true);
+        return;
+      }
       const parsed = JSON.parse(reply.body) as { runs?: unknown };
       if (!Array.isArray(parsed.runs)) return;
       const valid: RunThreadSnapshot[] = [];
@@ -1329,7 +1536,7 @@ function createThreadReconciler(
       }
       await processBatch(valid);
     } catch {
-      // retry on next reconnect tick
+      schedulePendingWorkRetry(true);
     }
   };
 
@@ -1410,6 +1617,7 @@ function createThreadReconciler(
     },
     close() {
       stop.abort();
+      clearRetryTimer();
     },
   };
 }
