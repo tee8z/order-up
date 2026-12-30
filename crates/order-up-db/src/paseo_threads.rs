@@ -1292,7 +1292,8 @@ pub async fn create_run_question(
             "Question prompt must be between 1 and 8,000 characters.".to_owned(),
         ));
     }
-    let stamp = format_utc_seconds(now);
+    let stamp = order_up_core::try_format_utc_rfc3339(now)
+        .ok_or_else(|| OrderUpError::InvalidInput("invalid run_questions timestamp".to_owned()))?;
     // Avoid duplicating an identical pending question on the exact same attempt.
     if let Some(existing) = sqlx::query(
         "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status,
@@ -1392,7 +1393,8 @@ pub async fn supersede_pending_questions(
     } else {
         "superseded"
     };
-    let stamp = format_utc_seconds(now);
+    let stamp = order_up_core::try_format_utc_rfc3339(now)
+        .ok_or_else(|| OrderUpError::InvalidInput("invalid run_questions timestamp".to_owned()))?;
     let res = sqlx::query(
         "UPDATE run_questions
          SET status = ?, updated = ?
@@ -1503,7 +1505,8 @@ pub async fn answer_run_question(
         }
     }
 
-    let stamp = format_utc_seconds(now);
+    let stamp = order_up_core::try_format_utc_rfc3339(now)
+        .ok_or_else(|| OrderUpError::InvalidInput("invalid run_questions timestamp".to_owned()))?;
     let updated = sqlx::query(
         "UPDATE run_questions
          SET status = 'answered',
@@ -2214,5 +2217,121 @@ mod tests {
             pr,
         );
         assert!(!retries(&older, None, AttemptCeiling::Unbounded));
+    }
+
+    #[tokio::test]
+    async fn run_questions_preserve_subsecond_monotonic_timestamps_on_answer_and_supersede() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("subsec_questions.sqlite3");
+        let (write_db, writer) = crate::OrderUpWriteDb::open(&db_path, 16, None)
+            .await
+            .unwrap();
+        drop(write_db);
+        drop(writer);
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO runs (
+                id, issue_id, identifier, title, instructions, fingerprint, target_id,
+                profile_hash, stage_id, stage, attempt, cancel, summary, created, updated
+            ) VALUES (
+                'run-subsec-q', 1, 'DEMO-1', 't', '', 'fp-1', 'demo',
+                'ph', '', 'needs_you', 1, 0, '',
+                '2026-12-30T10:00:00Z', '2026-12-30T10:00:00Z'
+            )",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+        let t_create = order_up_core::parse_strict_rfc3339_utc("2026-12-30T10:00:00.900Z").unwrap();
+        let t_resolve =
+            order_up_core::parse_strict_rfc3339_utc("2026-12-30T10:00:00.950Z").unwrap();
+
+        let q1 = create_run_question(
+            &mut conn,
+            &CreateRunQuestionRequest {
+                question_id: Some("q-subsec-ans".to_owned()),
+                run_id: "run-subsec-q".to_owned(),
+                attempt: 1,
+                worker_agent_id: None,
+                prompt: "Answer within same second?".to_owned(),
+            },
+            t_create,
+        )
+        .await
+        .unwrap();
+        assert_eq!(q1.created, "2026-12-30T10:00:00.9Z");
+
+        let ans_outcome = answer_run_question(
+            &mut conn,
+            &AnswerRunQuestionRequest {
+                decision_issue_id: None,
+                run_id: "run-subsec-q".to_owned(),
+                attempt: 1,
+                question_id: "q-subsec-ans".to_owned(),
+                owner: "operator".to_owned(),
+                answer: "Yes".to_owned(),
+                reply_id: None,
+            },
+            t_resolve,
+        )
+        .await
+        .unwrap();
+        let answered_at = ans_outcome
+            .question
+            .answered_at
+            .as_deref()
+            .expect("answered_at populated");
+        assert!(
+            order_up_core::parse_strict_rfc3339_utc(answered_at).unwrap()
+                > order_up_core::parse_strict_rfc3339_utc(&q1.created).unwrap(),
+            "answered_at ({answered_at}) must be strictly after created ({})",
+            q1.created
+        );
+        assert!(
+            order_up_core::parse_strict_rfc3339_utc(&ans_outcome.question.updated).unwrap()
+                > order_up_core::parse_strict_rfc3339_utc(&q1.created).unwrap(),
+            "updated ({}) must be strictly after created ({})",
+            ans_outcome.question.updated,
+            q1.created
+        );
+
+        let q2 = create_run_question(
+            &mut conn,
+            &CreateRunQuestionRequest {
+                question_id: Some("q-subsec-sup".to_owned()),
+                run_id: "run-subsec-q".to_owned(),
+                attempt: 1,
+                worker_agent_id: None,
+                prompt: "Supersede within same second?".to_owned(),
+            },
+            t_create,
+        )
+        .await
+        .unwrap();
+        let superseded =
+            supersede_pending_questions(&mut conn, "run-subsec-q", "superseded", t_resolve)
+                .await
+                .unwrap();
+        assert_eq!(superseded, 1);
+        let sup_updated: String = sqlx::query_scalar(
+            "SELECT updated FROM run_questions WHERE question_id = 'q-subsec-sup'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert!(
+            order_up_core::parse_strict_rfc3339_utc(&sup_updated).unwrap()
+                > order_up_core::parse_strict_rfc3339_utc(&q2.created).unwrap(),
+            "superseded updated ({sup_updated}) must be strictly after created ({})",
+            q2.created
+        );
     }
 }

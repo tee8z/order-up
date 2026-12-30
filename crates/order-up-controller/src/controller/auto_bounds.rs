@@ -70,7 +70,16 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
 
     // 2. Independent cross-family review bound (`infer_model_family(reviewer) != infer_model_family(coder)`).
     if bounds.require_cross_family_review {
-        let effective_review = effective_review_json(input.review_detail);
+        let effective_review =
+            match effective_review_json(input.review_detail, bounds.allow_carried_review) {
+                Ok(review) => review,
+                Err(reason) => {
+                    return AutoMergeDecision::routed(
+                        "require_cross_family_review",
+                        format!("Auto-merge skipped [require_cross_family_review]: {reason}."),
+                    );
+                }
+            };
         let rev_provider = effective_review
             .pointer("/reviewer/provider")
             .and_then(Value::as_str)
@@ -119,20 +128,30 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
         (stats.len(), loc, paths, true)
     } else {
         let paths: Vec<&str> = input.info.files.iter().map(String::as_str).collect();
+        let distinct_paths = paths
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         match (
             input.info.changed_files,
             input.info.additions,
             input.info.deletions,
         ) {
             (Some(files_count), Some(adds), Some(dels)) => {
-                let complete =
-                    !input.info.files_truncated && (files_count == 0 || !paths.is_empty());
+                let complete = !input.info.files_truncated
+                    && paths.len() == files_count
+                    && distinct_paths == files_count;
                 (files_count, adds.saturating_add(dels), paths, complete)
             }
-            // Size counts only matter when a size cap is configured; the path list
-            // (and its completeness) still guards `exclude_paths` below.
+            // Size counts only matter when a size cap is configured; when `exclude_paths` is
+            // configured without local diff stats, require explicit `changed_files` matching the
+            // exact validated distinct path count to certify completeness.
             _ if bounds.files_changed_cap().is_none() && bounds.loc_changed_cap().is_none() => {
-                let complete = !input.info.files_truncated && !paths.is_empty();
+                let complete = !input.info.files_truncated
+                    && input.info.changed_files.is_some_and(|files_count| {
+                        paths.len() == files_count && distinct_paths == files_count
+                    });
                 (0, 0, paths, complete)
             }
             _ => {
@@ -241,6 +260,15 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
     if bounds.pause_on_main_red {
         match input.main_checks {
             Some(Ok(report)) => {
+                if report.incomplete_or_contradictory {
+                    return AutoMergeDecision::routed(
+                        "pause_on_main_red",
+                        format!(
+                            "Auto-merge skipped [pause_on_main_red]: base branch `{}` CI status is incomplete or contradictory.",
+                            input.profile.branch
+                        ),
+                    );
+                }
                 let mut red: Vec<&str> = report.failed.iter().map(|f| f.name.as_str()).collect();
                 for (name, run) in &report.actions_runs {
                     if run.status == "completed"
@@ -260,21 +288,25 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
                     }
                 }
                 if !red.is_empty() {
+                    let sanitized_red: Vec<String> = red
+                        .iter()
+                        .map(|name| order_up_core::expediter::sanitize_display_text(name))
+                        .collect();
                     return AutoMergeDecision::routed(
                         "pause_on_main_red",
                         format!(
                             "Auto-merge skipped [pause_on_main_red]: base branch `{}` CI is red ({}).",
                             input.profile.branch,
-                            red.join(", ")
+                            sanitized_red.join(", ")
                         ),
                     );
                 }
             }
-            Some(Err(err)) => {
+            Some(Err(_)) => {
                 return AutoMergeDecision::routed(
                     "pause_on_main_red",
                     format!(
-                        "Auto-merge skipped [pause_on_main_red]: failed to verify base branch `{}` CI status ({err}).",
+                        "Auto-merge skipped [pause_on_main_red]: failed to verify base branch `{}` CI status.",
                         input.profile.branch
                     ),
                 );
@@ -326,20 +358,43 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
     AutoMergeDecision::Allowed
 }
 
-fn effective_review_json(review_detail: &Value) -> Cow<'_, Value> {
-    if let Some(raw_prior) = review_detail
-        .get("prior_review_detail")
-        .and_then(Value::as_str)
-    {
-        if let Ok(parsed) = serde_json::from_str::<Value>(raw_prior) {
-            return Cow::Owned(parsed);
-        }
+fn effective_review_json(
+    review_detail: &Value,
+    allow_carried: bool,
+) -> Result<Cow<'_, Value>, String> {
+    if !review_detail.is_object() {
+        return Err("review detail is not a JSON object".to_owned());
     }
-    Cow::Borrowed(review_detail)
+    if review_detail.get("carried_review_from_head").is_some() {
+        if !allow_carried {
+            return Err("carried review is not permitted by auto-merge bounds".to_owned());
+        }
+        let raw_prior = review_detail
+            .get("prior_review_detail")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "carried review is missing string prior_review_detail".to_owned())?;
+        let parsed =
+            order_up_core::expediter::parse_json_no_duplicate_keys(raw_prior).map_err(|_| {
+                "carried prior_review_detail is malformed or contains duplicate keys".to_owned()
+            })?;
+        if !parsed.is_object() {
+            return Err("carried prior_review_detail is not a JSON object".to_owned());
+        }
+        if parsed.get("carried_review_from_head").is_some()
+            || parsed.get("prior_review_detail").is_some()
+        {
+            return Err("nested carried review details are not permitted".to_owned());
+        }
+        return Ok(Cow::Owned(parsed));
+    }
+    if review_detail.get("prior_review_detail").is_some() {
+        return Err("fresh review detail unexpectedly contains prior_review_detail".to_owned());
+    }
+    Ok(Cow::Borrowed(review_detail))
 }
 
 pub(crate) fn routed_setting_key(run_id: &str, head: &str) -> String {
-    format!("auto-merge-routed:{run_id}:{head}")
+    order_up_core::expediter::auto_merge_routed_setting_key(run_id, head)
 }
 
 /// Record that a PR was intentionally left Open (Ready for review) for human merge
@@ -352,14 +407,16 @@ pub(crate) async fn record_human_merge_routing(
     bound: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
+    let head_lower = head.trim().to_ascii_lowercase();
+    let safe_reason = order_up_core::expediter::sanitize_display_text(reason);
     db.set_setting(
-        routed_setting_key(&run.id, head),
+        routed_setting_key(&run.id, &head_lower),
         json!({
             "run_id": run.id,
-            "head": head,
+            "head": head_lower,
             "pr_url": pr_url,
             "bound": bound,
-            "reason": reason,
+            "reason": safe_reason,
         }),
     )
     .await?;
@@ -369,7 +426,7 @@ pub(crate) async fn record_human_merge_routing(
             run.attempt,
             "pr_open".to_owned(),
             format!(
-                "Pull request open (ready for review): {pr_url}\n\n{reason} PR remains open for human merge."
+                "Pull request open (ready for review): {pr_url}\n\n{safe_reason} PR remains open for human merge."
             ),
         )
         .await;
@@ -511,10 +568,13 @@ mod tests {
             mergeable: "MERGEABLE".into(),
             merge_state_status: "CLEAN".into(),
             review_decision: None,
+            review_decision_invalid: false,
             checks: LandingChecksSummary {
                 passed: 1,
                 pending: 0,
                 failed: Vec::new(),
+                incomplete: false,
+                rollup_absent: false,
             },
             changed_files: Some(2),
             additions: Some(20),
@@ -665,6 +725,24 @@ mod tests {
         });
         let mut inp = base_input();
         inp.review_detail = &same_family_review;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_cross_family_review",
+                ..
+            }
+        ));
+
+        // 4b. Fresh same-family review smuggling a stray cross-family `prior_review_detail`
+        // (without `carried_review_from_head`) MUST fail closed under `require_cross_family_review`.
+        let smuggled_prior = json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "openai", "model": "gpt-5.4" },
+            "prior_review_detail": serde_json::to_string(&review).unwrap(),
+        });
+        let mut inp = base_input();
+        inp.review_detail = &smuggled_prior;
         assert!(matches!(
             evaluate_auto_merge_bounds(&inp),
             AutoMergeDecision::HumanMergeRequired {
@@ -1183,5 +1261,246 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn graphql_files_fallback_requires_exact_validated_count_and_sanitizes_main_red_reasons() {
+        let profile = sample_profile();
+        let review = sample_review();
+        let green = CommitChecksReport {
+            passed: vec!["test".into()],
+            ..Default::default()
+        };
+
+        // 1. GraphQL fallback with `changed_files = Some(2)` but only 1 path (e.g., second node
+        // was malformed) MUST fail closed for `exclude_paths` even when `files_truncated` is false.
+        let mut partial_files = sample_info();
+        partial_files.changed_files = Some(2);
+        partial_files.files = vec!["src/lib.rs".into()];
+        partial_files.files_truncated = false;
+        let exclude_bounds = AutoMergeBounds {
+            enabled: true,
+            exclude_paths: vec!["infra/**".into()],
+            ..AutoMergeBounds::default()
+        };
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &exclude_bounds,
+                profile: &profile,
+                info: &partial_files,
+                review_detail: &review,
+                coder_provider: "codex",
+                coder_model: "gpt-5.3-codex",
+                coder_family: Some("openai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "exclude_paths",
+                ..
+            }
+        ));
+
+        // 1b. Duplicate paths matching `changed_files = 2` (only 1 distinct path) MUST also fail
+        // closed for `exclude_paths`.
+        let mut dup_files = sample_info();
+        dup_files.changed_files = Some(2);
+        dup_files.files = vec!["src/lib.rs".into(), "src/lib.rs".into()];
+        dup_files.files_truncated = false;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &exclude_bounds,
+                profile: &profile,
+                info: &dup_files,
+                review_detail: &review,
+                coder_provider: "codex",
+                coder_model: "gpt-5.3-codex",
+                coder_family: Some("openai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "exclude_paths",
+                ..
+            }
+        ));
+
+        // 2. Missing `changed_files` with `exclude_paths` and no size cap MUST also fail closed.
+        let mut no_count_info = sample_info();
+        no_count_info.changed_files = None;
+        no_count_info.additions = None;
+        no_count_info.deletions = None;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds: &exclude_bounds,
+                profile: &profile,
+                info: &no_count_info,
+                review_detail: &review,
+                coder_provider: "codex",
+                coder_model: "gpt-5.3-codex",
+                coder_family: Some("openai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+            }),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "exclude_paths",
+                ..
+            }
+        ));
+
+        // 3. `pause_on_main_red` MUST strip URL credentials from failing check names and MUST NOT
+        // interpolate raw adapter errors into the persisted routing reason.
+        let main_red_bounds = AutoMergeBounds {
+            enabled: true,
+            pause_on_main_red: true,
+            exclude_paths: Vec::new(),
+            ..AutoMergeBounds::default()
+        };
+        let cred_red = CommitChecksReport {
+            failed: vec![FailedCheckDetail {
+                name: "ci https://alice:topsecret_pw@ci.example.com/job/42".into(),
+                conclusion: "failure".into(),
+                details_url: None,
+                summary: None,
+            }],
+            ..Default::default()
+        };
+        let info = sample_info();
+        let dec_red = evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+            bounds: &main_red_bounds,
+            profile: &profile,
+            info: &info,
+            review_detail: &review,
+            coder_provider: "codex",
+            coder_model: "gpt-5.3-codex",
+            coder_family: Some("openai"),
+            diff_stats: None,
+            had_human_intervention: false,
+            recent_merges_in_hour: 0,
+            main_checks: Some(Ok(&cred_red)),
+        });
+        match dec_red {
+            AutoMergeDecision::HumanMergeRequired { bound, reason } => {
+                assert_eq!(bound, "pause_on_main_red");
+                assert!(
+                    !reason.contains("topsecret_pw") && !reason.contains("alice:"),
+                    "URL credentials must be sanitized out of pause_on_main_red reason: {reason}"
+                );
+            }
+            other => panic!("expected HumanMergeRequired, got {other:?}"),
+        }
+
+        let dec_err = evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+            bounds: &main_red_bounds,
+            profile: &profile,
+            info: &info,
+            review_detail: &review,
+            coder_provider: "codex",
+            coder_model: "gpt-5.3-codex",
+            coder_family: Some("openai"),
+            diff_stats: None,
+            had_human_intervention: false,
+            recent_merges_in_hour: 0,
+            main_checks: Some(Err(
+                "raw adapter diagnostic https://bob:secret_tok@internal.host/srv/private/path",
+            )),
+        });
+        match dec_err {
+            AutoMergeDecision::HumanMergeRequired { bound, reason } => {
+                assert_eq!(bound, "pause_on_main_red");
+                assert!(
+                    !reason.contains("secret_tok")
+                        && !reason.contains("/srv/private/path")
+                        && !reason.contains("internal.host"),
+                    "raw adapter error must never leak into pause_on_main_red reason: {reason}"
+                );
+            }
+            other => panic!("expected HumanMergeRequired, got {other:?}"),
+        }
+
+        // 4. `pause_on_main_red` MUST catch a failing commit status sharing the same name as a
+        // passing check run AND reject incomplete/contradictory base-branch commit reports.
+        let same_name_status_red = order_up_adapters::github::parse_commit_checks(
+            &json!({
+                "check_runs": [{
+                    "id": 10,
+                    "name": "ci",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"id": 15368}
+                }]
+            }),
+            Some(&json!({
+                "state": "failure",
+                "total_count": 1,
+                "statuses": [{
+                    "context": "ci",
+                    "state": "failure",
+                    "description": "legacy status failed"
+                }]
+            })),
+        );
+        let dec_same_name = evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+            bounds: &main_red_bounds,
+            profile: &profile,
+            info: &info,
+            review_detail: &review,
+            coder_provider: "codex",
+            coder_model: "gpt-5.3-codex",
+            coder_family: Some("openai"),
+            diff_stats: None,
+            had_human_intervention: false,
+            recent_merges_in_hour: 0,
+            main_checks: Some(Ok(&same_name_status_red)),
+        });
+        assert!(
+            matches!(
+                dec_same_name,
+                AutoMergeDecision::HumanMergeRequired {
+                    bound: "pause_on_main_red",
+                    ..
+                }
+            ),
+            "failing commit status sharing check run name must pause auto-merge, got: {dec_same_name:?}"
+        );
+
+        let contradictory_agg = order_up_adapters::github::parse_commit_checks(
+            &json!({"check_runs": []}),
+            Some(&json!({
+                "state": "failure",
+                "total_count": 0,
+                "statuses": []
+            })),
+        );
+        assert!(contradictory_agg.incomplete_or_contradictory);
+        let dec_contradictory = evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+            bounds: &main_red_bounds,
+            profile: &profile,
+            info: &info,
+            review_detail: &review,
+            coder_provider: "codex",
+            coder_model: "gpt-5.3-codex",
+            coder_family: Some("openai"),
+            diff_stats: None,
+            had_human_intervention: false,
+            recent_merges_in_hour: 0,
+            main_checks: Some(Ok(&contradictory_agg)),
+        });
+        assert!(
+            matches!(
+                dec_contradictory,
+                AutoMergeDecision::HumanMergeRequired {
+                    bound: "pause_on_main_red",
+                    ..
+                }
+            ),
+            "contradictory base-branch commit status aggregate must pause auto-merge, got: {dec_contradictory:?}"
+        );
     }
 }

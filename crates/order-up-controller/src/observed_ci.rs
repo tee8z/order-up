@@ -50,16 +50,23 @@ fn parse_ns(raw: Option<&str>) -> Option<i64> {
 }
 
 fn job(name: &str, run: &ActionsCheckRun, required: &[String]) -> Option<ObservedGateJob> {
+    let is_required = required.iter().any(|r| r == name);
+    let sanitized = order_up_core::expediter::sanitize_display_text(name);
+    let display_name = if sanitized.is_empty() {
+        "check".to_owned()
+    } else {
+        sanitized
+    };
     Some(ObservedGateJob {
         check_run_id: run.check_run_id?,
         workflow_run_id: run.workflow_run_id,
         run_attempt: run.run_attempt,
-        name: name.to_owned(),
+        name: display_name,
         status: run.status.clone(),
         conclusion: run.conclusion.clone(),
         started_at_ns: parse_ns(run.started_at.as_deref()),
         completed_at_ns: parse_ns(run.completed_at.as_deref()),
-        required: required.iter().any(|r| r == name),
+        required: is_required,
     })
 }
 
@@ -278,6 +285,33 @@ mod tests {
         assert_eq!(
             marked,
             vec![("extra".to_owned(), false), ("gate".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn observed_ci_sanitizes_protocol_relative_userinfo_after_matching_required_raw_name() {
+        let head = "a".repeat(40);
+        let raw_name = "deploy //alice:example@ci.example/job";
+        let (batch, stats) = batch_from_report(
+            "o/r",
+            1,
+            &head,
+            &report(vec![(raw_name, run(&head, Some(77)))]),
+            &[raw_name.to_owned()],
+        );
+        assert_eq!(stats.jobs, 1);
+        assert_eq!(batch.jobs.len(), 1);
+        assert!(
+            batch.jobs[0].required,
+            "required-job membership must match exact raw name before display sanitization"
+        );
+        assert!(
+            batch.jobs[0].name.contains("deploy")
+                && batch.jobs[0].name.contains("ci.example/job")
+                && !batch.jobs[0].name.contains("alice:")
+                && !batch.jobs[0].name.contains("example@"),
+            "protocol-relative userinfo must be sanitized in observed_ci job name: {}",
+            batch.jobs[0].name
         );
     }
 }

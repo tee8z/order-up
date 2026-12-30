@@ -781,10 +781,32 @@ fn github_ci_classifiers_owner_reviews_and_flakes() {
     );
     assert_eq!(summary.approved_at.as_deref(), Some("2026-12-09T11:00:00Z"));
     assert_eq!(summary.ignored_non_owner, 5);
+    assert!(!summary.invalid_review_states);
     assert_eq!(summary.reviews.len(), 1);
     assert_eq!(summary.reviews[0].id, 3);
     assert_eq!(summary.reviews[0].comments.len(), 1);
     assert_eq!(summary.reviews[0].comments[0].body, "nit: rename variable");
+
+    // Malformed / non-canonical submitted owner review states must NOT silently collapse
+    // into an apparently clean empty feedback list.
+    for bad_state in ["changes_requested", " approved ", "UNKNOWN", "PENDING"] {
+        let invalid = reduce_owner_reviews(
+            vec![RawOwnerReview {
+                id: 99,
+                body: Some("please fix".into()),
+                submitted_at: "2026-12-09T13:00:00Z".into(),
+                state: bad_state.into(),
+            }],
+            vec![],
+            0,
+        );
+        assert!(
+            invalid.invalid_review_states,
+            "reduce_owner_reviews must flag invalid state {bad_state:?}"
+        );
+        assert!(invalid.reviews.is_empty());
+        assert!(invalid.approved_at.is_none());
+    }
 
     // Flaky rerun detection & step test name extraction.
     let jobs = vec![
@@ -823,6 +845,8 @@ async fn gh_cli_client_graphql_pagination_and_billing_diagnosis() {
     let head = "a".repeat(40);
     let page1 = json!({
         "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
             "state": "OPEN",
             "headRefOid": head,
             "commits": {"nodes": [{"commit": {
@@ -849,7 +873,18 @@ async fn gh_cli_client_graphql_pagination_and_billing_diagnosis() {
                             "detailsUrl": "https://example.com/1",
                             "isRequired": true,
                             "checkSuite": {"app": {"databaseId": 99999}, "workflowRun": null}
-                        }
+                        },
+                        {
+                            "databaseId": 502,
+                            "name": "optional-no-app",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://example.com/2",
+                            "isRequired": false,
+                            "checkSuite": {"app": null, "workflowRun": null}
+                        },
+                        {}
                     ]
                 }}
             }}]}
@@ -857,6 +892,8 @@ async fn gh_cli_client_graphql_pagination_and_billing_diagnosis() {
     });
     let page2 = json!({
         "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
             "state": "OPEN",
             "headRefOid": head,
             "commits": {"nodes": [{"commit": {
@@ -900,6 +937,1703 @@ async fn gh_cli_client_graphql_pagination_and_billing_diagnosis() {
         .await
         .unwrap();
     assert_eq!(reason, Some(CiFailureReason::Billing));
+}
+
+#[tokio::test]
+async fn gh_cli_client_required_ci_checks_rejects_duplicate_keys_and_missing_page_info() {
+    let head = "b".repeat(40);
+    // Duplicate keys (including sensitive text) in raw GraphQL JSON must fail closed
+    // with a fixed diagnostic that never echoes untrusted key names.
+    let dup_page = format!(
+        r#"{{"data":{{"repository":{{"pullRequest":{{"state":"OPEN","headRefOid":"{head}","commits":{{"nodes":[{{"commit":{{"oid":"{head}","statusCheckRollup":{{"contexts":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"/srv/private/host_secret_path_xyz":1,"/srv/private/host_secret_path_xyz":2,"databaseId":500,"name":"ci","status":"COMPLETED","conclusion":"SUCCESS","conclusion":"FAILURE","completedAt":"2026-12-09T10:00:00Z","detailsUrl":"https://github.com/example/order-up/actions/runs/77/job/88","isRequired":false,"isRequired":true,"checkSuite":{{"app":{{"databaseId":15368}},"workflowRun":{{"databaseId":77,"runAttempt":1}}}}}}]}}}}}}}}]}}}}}}}}}}"#
+    );
+    let runner_dup =
+        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(dup_page.into_bytes())]);
+    let err_dup = GhCliClient::new(runner_dup)
+        .required_ci_checks("example/order-up", 134, &head)
+        .await
+        .unwrap_err();
+    let err_dup_msg = err_dup.to_string();
+    assert!(
+        err_dup_msg.contains("Invalid GraphQL JSON from gh"),
+        "expected fixed duplicate-key rejection in CLI required_ci_checks, got: {err_dup_msg}"
+    );
+    assert!(
+        !err_dup_msg.contains("host_secret_path_xyz") && !err_dup_msg.contains("/srv/private/"),
+        "sensitive duplicate key must never leak into CLI AdapterError: {err_dup_msg}"
+    );
+
+    // Missing or non-boolean `pageInfo.hasNextPage` must fail closed instead of defaulting false.
+    for bad_pi in [json!({}), json!({ "hasNextPage": "false" })] {
+        let bad_page = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/example/order-up/pull/134",
+                "number": 134,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": bad_pi,
+                        "nodes": [{
+                            "databaseId": 500,
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                        }]
+                    }}
+                }}]}
+            }}}
+        });
+        let runner_pi = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&bad_page).unwrap(),
+        )]);
+        let err_pi = GhCliClient::new(runner_pi)
+            .required_ci_checks("example/order-up", 134, &head)
+            .await
+            .unwrap_err();
+        assert!(
+            err_pi.to_string().contains("hasNextPage"),
+            "missing/invalid hasNextPage must fail closed in CLI required_ci_checks, got: {err_pi}"
+        );
+    }
+
+    // Partial GraphQL errors alongside non-null `data` (on page 1 or any subsequent page,
+    // e.g., leaving a newer successful rerun without `workflowRun`) MUST fail closed in CLI.
+    let partial_err_p1 = json!({
+        "data": {"repository": {"pullRequest": {
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "databaseId": 500,
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                        },
+                        {
+                            "databaseId": 501,
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "completedAt": "2026-12-09T10:00:00Z",
+                            "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/89",
+                            "isRequired": true,
+                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": null}
+                        }
+                    ]
+                }}
+            }}]}
+        }}},
+        "errors": [{"message": "Could not resolve workflowRun"}]
+    });
+    let err_partial_p1 =
+        GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&partial_err_p1).unwrap(),
+        )]))
+        .required_ci_checks("example/order-up", 134, &head)
+        .await
+        .unwrap_err();
+    assert!(
+        err_partial_p1
+            .to_string()
+            .contains("Incomplete GraphQL required-check response from GitHub"),
+        "CLI page 1 partial GraphQL error must fail closed, got: {err_partial_p1}"
+    );
+    let clean_p1 = json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": true, "endCursor": "cur-1"},
+                    "nodes": [{
+                        "databaseId": 500,
+                        "name": "ci",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:00:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                        "isRequired": true,
+                        "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let err_partial_p2 = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_p1).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&partial_err_p1).unwrap()),
+    ]))
+    .required_ci_checks("example/order-up", 134, &head)
+    .await
+    .unwrap_err();
+    assert!(
+        err_partial_p2
+            .to_string()
+            .contains("Incomplete GraphQL required-check response from GitHub"),
+        "CLI page 2 partial GraphQL error must fail closed, got: {err_partial_p2}"
+    );
+
+    // Nonzero `gh api graphql` exit (with partial data on stdout and untrusted error
+    // text on stderr) MUST map to the fixed safe malformed error on BOTH page 1 and page 2,
+    // without leaking stderr text.
+    let nonzero_output = || {
+        Ok(CommandOutput {
+            status_code: Some(1),
+            stdout: serde_json::to_vec(&partial_err_p1).unwrap(),
+            stderr: b"gh: secret_graphql_stderr_leak_xyz".to_vec(),
+        })
+    };
+    let err_nz_p1 = GhCliClient::new(MockCommandRunner::new(vec![nonzero_output()]))
+        .required_ci_checks("example/order-up", 134, &head)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_nz_p1, AdapterError::Malformed { .. }));
+    assert!(err_nz_p1
+        .to_string()
+        .contains("Incomplete GraphQL required-check response from GitHub"));
+    assert!(!err_nz_p1
+        .to_string()
+        .contains("secret_graphql_stderr_leak_xyz"));
+
+    let err_nz_p2 = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_p1).unwrap()),
+        nonzero_output(),
+    ]))
+    .required_ci_checks("example/order-up", 134, &head)
+    .await
+    .unwrap_err();
+    assert!(matches!(err_nz_p2, AdapterError::Malformed { .. }));
+    assert!(err_nz_p2
+        .to_string()
+        .contains("Incomplete GraphQL required-check response from GitHub"));
+    assert!(!err_nz_p2
+        .to_string()
+        .contains("secret_graphql_stderr_leak_xyz"));
+
+    // Conflicting duplicate `databaseId` across required-check pagination pages (e.g. page 1
+    // has a fresh failure, page 2 replaces the same `databaseId` with an older failure that
+    // would satisfy the grace period early, or reuses the same `databaseId` under a different
+    // check name) MUST fail closed with `Malformed`, while exact identical overlaps succeed.
+    let dup_check_p1 = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": true, "endCursor": "c1"},
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "databaseId": 901,
+                        "name": "cargo test",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:09:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/1/job/901",
+                        "isRequired": true,
+                        "checkSuite": {
+                            "app": {"databaseId": 15368},
+                            "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                        }
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let dup_check_p2_older = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "databaseId": 901,
+                        "name": "cargo test",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:00:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/1/job/901",
+                        "isRequired": true,
+                        "checkSuite": {
+                            "app": {"databaseId": 15368},
+                            "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                        }
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let dup_check_p2_renamed = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "databaseId": 901,
+                        "name": "other check",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:09:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/1/job/901",
+                        "isRequired": true,
+                        "checkSuite": {
+                            "app": {"databaseId": 15368},
+                            "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                        }
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let dup_check_p2_optional = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "databaseId": 901,
+                        "name": "cargo test",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:09:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/1/job/901",
+                        "isRequired": false,
+                        "checkSuite": {
+                            "app": {"databaseId": 15368},
+                            "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                        }
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let dup_check_p2_other_app = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "databaseId": 901,
+                        "name": "cargo test",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:09:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/1/job/901",
+                        "isRequired": true,
+                        "checkSuite": {
+                            "app": {"databaseId": 99999},
+                            "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                        }
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let dup_check_p2_identical = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {},
+                        {
+                            "__typename": "CheckRun",
+                            "databaseId": 902,
+                            "name": "optional lint",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "isRequired": false,
+                            "checkSuite": {"app": {"databaseId": 15368}}
+                        },
+                        {
+                            "__typename": "CheckRun",
+                            "databaseId": 901,
+                            "name": "cargo test",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "completedAt": "2026-12-09T10:09:00Z",
+                            "detailsUrl": "https://github.com/example/order-up/actions/runs/1/job/901",
+                            "isRequired": true,
+                            "checkSuite": {
+                                "app": {"databaseId": 15368},
+                                "workflowRun": {"databaseId": 1, "runAttempt": 1}
+                            }
+                        }
+                    ]
+                }}
+            }}]}
+        }}}
+    });
+    for (label, p2) in [
+        ("conflicting older completedAt", &dup_check_p2_older),
+        ("conflicting check name", &dup_check_p2_renamed),
+        ("conflicting isRequired attribution", &dup_check_p2_optional),
+        (
+            "conflicting app databaseId attribution",
+            &dup_check_p2_other_app,
+        ),
+    ] {
+        let err = GhCliClient::new(MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&dup_check_p1).unwrap()),
+            MockCommandRunner::ok_stdout(serde_json::to_vec(p2).unwrap()),
+        ]))
+        .required_ci_checks("example/order-up", 134, &head)
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "CLI required_ci_checks must reject {label} with Malformed, got: {err:?}"
+        );
+    }
+    let dup_check_p1_optional_conflict = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": true, "endCursor": "c-opt"},
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "databaseId": 902,
+                        "name": "optional lint",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                        "completedAt": "2026-12-09T10:01:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/2/job/902",
+                        "isRequired": false,
+                        "checkSuite": {
+                            "app": {"databaseId": 15368},
+                            "workflowRun": {"databaseId": 2, "runAttempt": 1}
+                        }
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let dup_check_p2_optional_conflict = serde_json::json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/134",
+            "number": 134,
+            "state": "OPEN",
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "databaseId": 902,
+                        "name": "optional lint",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:05:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/2/job/902",
+                        "isRequired": false,
+                        "checkSuite": {
+                            "app": {"databaseId": 15368},
+                            "workflowRun": {"databaseId": 2, "runAttempt": 1}
+                        }
+                    }]
+                }}
+            }}]}
+        }}}
+    });
+    let opt_conflict_err = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&dup_check_p1_optional_conflict).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&dup_check_p2_optional_conflict).unwrap()),
+    ]))
+    .required_ci_checks("example/order-up", 134, &head)
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(opt_conflict_err, AdapterError::Malformed { .. }),
+        "CLI required_ci_checks must reject conflicting optional CheckRun completion evidence, got: {opt_conflict_err:?}"
+    );
+    let identical_ci = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&dup_check_p1).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&dup_check_p2_identical).unwrap()),
+    ]))
+    .required_ci_checks("example/order-up", 134, &head)
+    .await
+    .unwrap();
+    assert_eq!(identical_ci.groups["cargo test"].len(), 1);
+    assert_eq!(
+        identical_ci.groups["cargo test"][0].completed_at.as_deref(),
+        Some("2026-12-09T10:09:00Z")
+    );
+
+    // CLI `owner_reviews` MUST strictly reject duplicate JSON keys (e.g. conflicting
+    // `"state":"CHANGES_REQUESTED"` followed by `"state":"APPROVED"`) before filtering
+    // or reduction, returning `AdapterError::Malformed` rather than a clean empty approval.
+    let dup_reviews_raw = format!(
+        r#"[{{"id":42,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","state":"APPROVED","body":"fix this"}}]"#
+    );
+    let err_dup_rev = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+        dup_reviews_raw.into_bytes(),
+    )]))
+    .owner_reviews("example/order-up", 134, &head, "operator")
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_dup_rev, AdapterError::Malformed { .. }),
+        "duplicate state keys in CLI owner_reviews must return Malformed, got: {err_dup_rev:?}"
+    );
+    assert!(err_dup_rev
+        .to_string()
+        .contains("Invalid owner review JSON from gh"));
+
+    // Exact-head owner `CHANGES_REQUESTED` with missing, null, non-string, or invalid
+    // `submitted_at` MUST return `AdapterError::Malformed` (never silently discarded),
+    // while legitimate draft `PENDING` reviews with `submitted_at: null` are skipped cleanly.
+    for bad_ts_json in [
+        format!(
+            r#"[{{"id":43,"user":{{"login":"operator"}},"commit_id":"{head}","state":"CHANGES_REQUESTED","body":"missing ts"}}]"#
+        ),
+        format!(
+            r#"[{{"id":44,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":null,"state":"CHANGES_REQUESTED","body":"null ts"}}]"#
+        ),
+        format!(
+            r#"[{{"id":45,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":12345,"state":"CHANGES_REQUESTED","body":"int ts"}}]"#
+        ),
+        format!(
+            r#"[{{"id":46,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"zzzz-not-a-timestamp","state":"CHANGES_REQUESTED","body":"bad ts"}}]"#
+        ),
+        format!(
+            r#"[{{"id":461,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"9999-12-31T23:59:59-01:00","state":"CHANGES_REQUESTED","body":"utc year 10000 overflow"}}]"#
+        ),
+        format!(
+            r#"[{{"id":462,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"0000-01-01T00:00:00+01:00","state":"CHANGES_REQUESTED","body":"utc year -1 underflow"}}]"#
+        ),
+        format!(
+            r#"[{{"id":463,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z\n","state":"CHANGES_REQUESTED","body":"trailing newline"}}]"#
+        ),
+    ] {
+        let err_ts = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            bad_ts_json.into_bytes(),
+        )]))
+        .owner_reviews("example/order-up", 134, &head, "operator")
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_ts, AdapterError::Malformed { .. }),
+            "invalid/missing submitted_at on submitted owner review must return Malformed, got: {err_ts:?}"
+        );
+    }
+    let pending_draft_json = format!(
+        r#"[{{"id":47,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":null,"state":"PENDING","body":"draft"}}]"#
+    );
+    let pending_summary =
+        GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            pending_draft_json.into_bytes(),
+        )]))
+        .owner_reviews("example/order-up", 134, &head, "operator")
+        .await
+        .unwrap();
+    assert!(!pending_summary.invalid_review_states);
+    assert!(pending_summary.reviews.is_empty());
+
+    // Owner reviews with missing, null, non-string, or invalid `commit_id` MUST fail
+    // closed with `AdapterError::Malformed` before head filtering (never silently dropped
+    // as an unrelated commit), while valid older-head 40-hex SHAs and draft `PENDING`
+    // reviews with `commit_id: null, submitted_at: null` are skipped cleanly.
+    for bad_commit_json in [
+        r#"[{"id":48,"user":{"login":"operator"},"submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"missing commit_id"}]"#.to_owned(),
+        r#"[{"id":49,"user":{"login":"operator"},"commit_id":null,"submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"null commit_id"}]"#.to_owned(),
+        r#"[{"id":50,"user":{"login":"operator"},"commit_id":12345,"submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"int commit_id"}]"#.to_owned(),
+        r#"[{"id":51,"user":{"login":"operator"},"commit_id":"not-a-40-hex-sha","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"short commit_id"}]"#.to_owned(),
+    ] {
+        let err_commit =
+            GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+                bad_commit_json.into_bytes(),
+            )]))
+            .owner_reviews("example/order-up", 134, &head, "operator")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_commit, AdapterError::Malformed { .. }),
+            "malformed owner commit_id must return Malformed, got: {err_commit:?}"
+        );
+    }
+    let older_head = "9".repeat(40);
+    let older_and_pending_null_commit = format!(
+        r#"[{{"id":52,"user":{{"login":"operator"}},"commit_id":"{older_head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"older commit"}},{{"id":53,"user":{{"login":"operator"}},"commit_id":null,"submitted_at":null,"state":"PENDING","body":"draft"}}]"#
+    );
+    let skipped_ok = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+        older_and_pending_null_commit.into_bytes(),
+    )]))
+    .owner_reviews("example/order-up", 134, &head, "operator")
+    .await
+    .unwrap();
+    assert!(!skipped_ok.invalid_review_states);
+    assert!(skipped_ok.reviews.is_empty());
+
+    // Mixed/uppercase ASCII hex for the SAME head SHA MUST match case-insensitively and
+    // preserve the owner's `CHANGES_REQUESTED` review (never silently discarded).
+    let upper_head = head.to_ascii_uppercase();
+    let mixed_case_same_head = format!(
+        r#"[{{"id":54,"user":{{"login":"operator"}},"commit_id":"{upper_head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"mixed-case sha"}}]"#
+    );
+    let mixed_ok = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(mixed_case_same_head.into_bytes()),
+        MockCommandRunner::ok_stdout(Vec::new()),
+    ]))
+    .owner_reviews("example/order-up", 134, &head, "operator")
+    .await
+    .unwrap();
+    assert!(!mixed_ok.invalid_review_states);
+    assert_eq!(mixed_ok.reviews.len(), 1);
+    assert_eq!(mixed_ok.reviews[0].id, 54);
+    assert_eq!(mixed_ok.reviews[0].state, "CHANGES_REQUESTED");
+
+    // Missing, null, non-string, or blank `user.login` MUST fail closed with `Malformed`
+    // rather than being silently ignored as a non-owner review.
+    for (label, bad_user_raw) in [
+        (
+            "missing user",
+            format!(
+                r#"[{{"id":55,"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"missing user"}}]"#
+            ),
+        ),
+        (
+            "null user",
+            format!(
+                r#"[{{"id":56,"user":null,"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"null user"}}]"#
+            ),
+        ),
+        (
+            "null login",
+            format!(
+                r#"[{{"id":57,"user":{{"login":null}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"null login"}}]"#
+            ),
+        ),
+        (
+            "non-string login",
+            format!(
+                r#"[{{"id":58,"user":{{"login":123}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"non-string login"}}]"#
+            ),
+        ),
+        (
+            "blank login",
+            format!(
+                r#"[{{"id":59,"user":{{"login":"   "}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"blank login"}}]"#
+            ),
+        ),
+        (
+            "padded owner login",
+            format!(
+                r#"[{{"id":60,"user":{{"login":" operator "}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"padded owner"}}]"#
+            ),
+        ),
+        (
+            "control-char login",
+            format!(
+                r#"[{{"id":61,"user":{{"login":"operator\n"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"control char"}}]"#
+            ),
+        ),
+    ] {
+        let err = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            bad_user_raw.into_bytes(),
+        )]))
+        .owner_reviews("example/order-up", 134, &head, "operator")
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "CLI owner_reviews must reject {label} with Malformed, got: {err:?}"
+        );
+    }
+
+    // Valid `[bot]` non-owner is ignored while case-insensitive owner (`OPERATOR`) still matches.
+    let bot_and_owner_raw = format!(
+        r#"[{{"id":62,"user":{{"login":"coderabbitai[bot]"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:04:00Z","state":"CHANGES_REQUESTED","body":"bot"}},{{"id":63,"user":{{"login":"OPERATOR"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"upper owner"}}]"#
+    );
+    let bot_and_owner = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(bot_and_owner_raw.into_bytes()),
+        MockCommandRunner::ok_stdout(Vec::new()),
+    ]))
+    .owner_reviews("example/order-up", 134, &head, "operator")
+    .await
+    .unwrap();
+    assert!(!bot_and_owner.invalid_review_states);
+    assert_eq!(bot_and_owner.ignored_non_owner, 1);
+    assert_eq!(bot_and_owner.reviews.len(), 1);
+    assert_eq!(bot_and_owner.reviews[0].id, 63);
+
+    // Non-string `body` MUST fail closed with `Malformed` in CLI `owner_reviews`.
+    for (label, bad_body_raw) in [
+        (
+            "numeric body",
+            format!(
+                r#"[{{"id":64,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":123}}]"#
+            ),
+        ),
+        (
+            "object body",
+            format!(
+                r#"[{{"id":65,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":{{"text":"fix"}}}}]"#
+            ),
+        ),
+    ] {
+        let err = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            bad_body_raw.into_bytes(),
+        )]))
+        .owner_reviews("example/order-up", 134, &head, "operator")
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "CLI owner_reviews must reject {label} with Malformed, got: {err:?}"
+        );
+    }
+
+    // Exact-head owner `CHANGES_REQUESTED` with empty, null, or missing `body` and zero
+    // inline comments MUST be preserved as blocking feedback (never collapsed to clean).
+    for (label, empty_cr_raw, expected_id) in [
+        (
+            "empty string body",
+            format!(
+                r#"[{{"id":66,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":""}}]"#
+            ),
+            66u64,
+        ),
+        (
+            "null body",
+            format!(
+                r#"[{{"id":67,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":null}}]"#
+            ),
+            67u64,
+        ),
+        (
+            "missing body",
+            format!(
+                r#"[{{"id":68,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED"}}]"#
+            ),
+            68u64,
+        ),
+    ] {
+        let empty_cr = GhCliClient::new(MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(empty_cr_raw.into_bytes()),
+            MockCommandRunner::ok_stdout(Vec::new()),
+        ]))
+        .owner_reviews("example/order-up", 134, &head, "operator")
+        .await
+        .unwrap();
+        assert!(!empty_cr.invalid_review_states, "{label}");
+        assert_eq!(
+            empty_cr.reviews.len(),
+            1,
+            "CLI owner_reviews must preserve empty-body CHANGES_REQUESTED ({label})"
+        );
+        assert_eq!(empty_cr.reviews[0].id, expected_id);
+        assert_eq!(empty_cr.reviews[0].state, "CHANGES_REQUESTED");
+        assert!(empty_cr.reviews[0].comments.is_empty());
+    }
+
+    // Direct `reduce_owner_reviews` preserves empty/null/whitespace `CHANGES_REQUESTED`
+    // while still dropping empty `COMMENTED` reviews with no inline comments.
+    let direct_empty_cr = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 69,
+                body: None,
+                submitted_at: "2026-12-09T10:05:00Z".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+            RawOwnerReview {
+                id: 70,
+                body: Some("   ".into()),
+                submitted_at: "2026-12-09T10:06:00Z".into(),
+                state: "COMMENTED".into(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!direct_empty_cr.invalid_review_states);
+    assert_eq!(direct_empty_cr.reviews.len(), 1);
+    assert_eq!(direct_empty_cr.reviews[0].id, 69);
+    assert_eq!(direct_empty_cr.reviews[0].state, "CHANGES_REQUESTED");
+
+    // Conflicting duplicate submitted owner review IDs MUST fail closed before approval
+    // reduction (same ID with CHANGES_REQUESTED + COMMENTED or CHANGES_REQUESTED + APPROVED),
+    // while identical pagination overlap deduplicates cleanly and distinct-ID later APPROVED
+    // still supersedes bodyless CHANGES_REQUESTED.
+    for (label, second_state, second_ts) in [
+        (
+            "CHANGES_REQUESTED vs COMMENTED",
+            "COMMENTED",
+            "2026-12-09T10:05:00Z",
+        ),
+        (
+            "CHANGES_REQUESTED vs APPROVED",
+            "APPROVED",
+            "2026-12-09T10:06:00Z",
+        ),
+    ] {
+        let dup_conflict = reduce_owner_reviews(
+            vec![
+                RawOwnerReview {
+                    id: 71,
+                    body: Some("fix bug".into()),
+                    submitted_at: "2026-12-09T10:05:00Z".into(),
+                    state: "CHANGES_REQUESTED".into(),
+                },
+                RawOwnerReview {
+                    id: 71,
+                    body: Some("".into()),
+                    submitted_at: second_ts.into(),
+                    state: second_state.into(),
+                },
+            ],
+            vec![],
+            0,
+        );
+        assert!(
+            dup_conflict.invalid_review_states,
+            "direct reduce_owner_reviews must reject conflicting duplicate ID ({label})"
+        );
+        assert!(dup_conflict.reviews.is_empty());
+        assert!(dup_conflict.approved_at.is_none());
+    }
+    let identical_dup = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 72,
+                body: None,
+                submitted_at: "2026-12-09T10:05:00Z".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+            RawOwnerReview {
+                id: 72,
+                body: Some("".into()),
+                submitted_at: "2026-12-09T10:05:00+00:00".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!identical_dup.invalid_review_states);
+    assert_eq!(identical_dup.reviews.len(), 1);
+    assert_eq!(identical_dup.reviews[0].id, 72);
+
+    let distinct_approved = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 73,
+                body: None,
+                submitted_at: "2026-12-09T10:05:00Z".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+            RawOwnerReview {
+                id: 74,
+                body: Some("LGTM".into()),
+                submitted_at: "2026-12-09T10:06:00Z".into(),
+                state: "APPROVED".into(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!distinct_approved.invalid_review_states);
+    assert!(distinct_approved.reviews.is_empty());
+    assert_eq!(
+        distinct_approved.approved_at.as_deref(),
+        Some("2026-12-09T10:06:00Z")
+    );
+
+    // Paginated CLI `owner_reviews` (page 1 has 100 items, page 2 carries conflicting
+    // duplicate review ID 80 as COMMENTED or APPROVED) MUST reject with Malformed.
+    let mut page1_items = Vec::with_capacity(100);
+    page1_items.push(serde_json::json!({
+        "id": 80,
+        "user": { "login": "operator" },
+        "commit_id": head,
+        "submitted_at": "2026-12-09T10:05:00Z",
+        "state": "CHANGES_REQUESTED",
+        "body": "must fix"
+    }));
+    for filler_idx in 1..100u64 {
+        page1_items.push(serde_json::json!({
+            "id": 1000 + filler_idx,
+            "user": { "login": "other-reviewer" },
+            "commit_id": head,
+            "submitted_at": "2026-12-09T10:00:00Z",
+            "state": "COMMENTED",
+            "body": "nit"
+        }));
+    }
+    let page1_bytes = serde_json::to_vec(&page1_items).unwrap();
+    for (label, page2_state) in [
+        ("cross-page CR vs COMMENTED", "COMMENTED"),
+        ("cross-page CR vs APPROVED", "APPROVED"),
+    ] {
+        let page2_bytes = serde_json::to_vec(&serde_json::json!([{
+            "id": 80,
+            "user": { "login": "operator" },
+            "commit_id": head,
+            "submitted_at": "2026-12-09T10:06:00Z",
+            "state": page2_state,
+            "body": ""
+        }]))
+        .unwrap();
+        let err = GhCliClient::new(MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(page1_bytes.clone()),
+            MockCommandRunner::ok_stdout(page2_bytes),
+        ]))
+        .owner_reviews("example/order-up", 134, &head, "operator")
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "CLI owner_reviews must reject {label} with Malformed, got: {err:?}"
+        );
+    }
+
+    // Cross-commit conflicting duplicate submitted owner review IDs (same ID as
+    // CHANGES_REQUESTED on `older_head` and APPROVED on `head`, in either order)
+    // MUST fail closed BEFORE head filtering.
+    for (label, raw_cross_commit) in [
+        (
+            "older-commit CR then head APPROVED",
+            format!(
+                r#"[{{"id":81,"user":{{"login":"operator"}},"commit_id":"{older_head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"fix"}},{{"id":81,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:06:00Z","state":"APPROVED","body":"LGTM"}}]"#
+            ),
+        ),
+        (
+            "head APPROVED then older-commit CR",
+            format!(
+                r#"[{{"id":81,"user":{{"login":"operator"}},"commit_id":"{head}","submitted_at":"2026-12-09T10:06:00Z","state":"APPROVED","body":"LGTM"}},{{"id":81,"user":{{"login":"operator"}},"commit_id":"{older_head}","submitted_at":"2026-12-09T10:05:00Z","state":"CHANGES_REQUESTED","body":"fix"}}]"#
+            ),
+        ),
+    ] {
+        let err = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            raw_cross_commit.into_bytes(),
+        )]))
+        .owner_reviews("example/order-up", 134, &head, "operator")
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "CLI owner_reviews must reject cross-commit duplicate ID ({label}), got: {err:?}"
+        );
+    }
+
+    // Direct `reduce_owner_reviews` also rejects unparseable/out-of-range `submitted_at`
+    // without panicking and compares timezone-offset RFC3339 timestamps by UTC instant.
+    for bad_direct_ts in [
+        "zzzz-not-rfc3339",
+        "9999-12-31T23:59:59-01:00",
+        "0000-01-01T00:00:00+01:00",
+    ] {
+        let bad_ts_reduced = reduce_owner_reviews(
+            vec![RawOwnerReview {
+                id: 48,
+                body: Some("fix".into()),
+                submitted_at: bad_direct_ts.into(),
+                state: "CHANGES_REQUESTED".into(),
+            }],
+            vec![],
+            0,
+        );
+        assert!(
+            bad_ts_reduced.invalid_review_states,
+            "direct reduce_owner_reviews must reject {bad_direct_ts:?}"
+        );
+    }
+    let tz_reduced = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 49,
+                body: Some("earlier UTC instant despite higher lexical clock".into()),
+                submitted_at: "2026-12-09T12:00:00+02:00".into(), // 10:00:00Z
+                state: "CHANGES_REQUESTED".into(),
+            },
+            RawOwnerReview {
+                id: 50,
+                body: Some("later approval".into()),
+                submitted_at: "2026-12-09T10:30:00Z".into(),
+                state: "APPROVED".into(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!tz_reduced.invalid_review_states);
+    assert!(tz_reduced.reviews.is_empty());
+
+    // Fractional-second inversion: `10:00:00.500Z` is AFTER `10:00:00Z` even though `.` < `Z`
+    // lexically, so the later `CHANGES_REQUESTED` MUST survive!
+    let frac_reduced = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 51,
+                body: Some("LGTM".into()),
+                submitted_at: "2026-12-09T10:00:00Z".into(),
+                state: "APPROVED".into(),
+            },
+            RawOwnerReview {
+                id: 50,
+                body: Some("wait, fix this".into()),
+                submitted_at: "2026-12-09T10:00:00.500Z".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!frac_reduced.invalid_review_states);
+    assert_eq!(frac_reduced.reviews.len(), 1);
+    assert_eq!(frac_reduced.reviews[0].id, 50);
+
+    // Equal UTC instant tie-breaker: review ID breaks ties cleanly (`id 53 > id 52` survives,
+    // `id 51 <= id 52` is superseded).
+    let tie_reduced = reduce_owner_reviews(
+        vec![
+            RawOwnerReview {
+                id: 51,
+                body: Some("older id at same instant".into()),
+                submitted_at: "2026-12-09T10:00:00+00:00".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+            RawOwnerReview {
+                id: 52,
+                body: Some("approval".into()),
+                submitted_at: "2026-12-09T10:00:00Z".into(),
+                state: "APPROVED".into(),
+            },
+            RawOwnerReview {
+                id: 53,
+                body: Some("newer id at same instant".into()),
+                submitted_at: "2026-12-09T12:00:00+02:00".into(),
+                state: "CHANGES_REQUESTED".into(),
+            },
+        ],
+        vec![],
+        0,
+    );
+    assert!(!tie_reduced.invalid_review_states);
+    assert_eq!(tie_reduced.reviews.len(), 1);
+    assert_eq!(tie_reduced.reviews[0].id, 53);
+
+    // CLI `inspect_pr_for_landing` nonzero exit MUST map to fixed safe `AdapterError::Malformed`
+    // on BOTH page 1 and paginated page 2 without leaking raw stderr / private paths.
+    let landing_nonzero = || {
+        Ok(CommandOutput {
+            status_code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"gh: /srv/private/host_secret_landing_stderr".to_vec(),
+        })
+    };
+    let err_land_p1 = GhCliClient::new(MockCommandRunner::new(vec![landing_nonzero()]))
+        .inspect_pr_for_landing("example/order-up", 134)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_land_p1, AdapterError::Malformed { .. }));
+    assert!(err_land_p1
+        .to_string()
+        .contains("Incomplete GraphQL landing PR response from GitHub"));
+    assert!(!err_land_p1
+        .to_string()
+        .contains("host_secret_landing_stderr"));
+    assert!(!err_land_p1.to_string().contains("/srv/private/"));
+
+    let landing_p1_has_next = json!({
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "url": "https://github.com/example/order-up/pull/134",
+                    "number": 134,
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "isCrossRepository": false,
+                    "headRefName": "order-up/test",
+                    "baseRefName": "main",
+                    "headRefOid": head,
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN",
+                    "reviewDecision": null,
+                    "reviewThreads": { "totalCount": 0, "nodes": [] },
+                    "commits": {
+                        "nodes": [{
+                            "commit": {
+                                "oid": head,
+                                "statusCheckRollup": {
+                                    "state": "SUCCESS",
+                                    "contexts": {
+                                        "pageInfo": { "hasNextPage": true, "endCursor": "cur-land-2" },
+                                        "nodes": [{
+                                            "__typename": "CheckRun",
+                                            "name": "cargo test",
+                                            "status": "COMPLETED",
+                                            "conclusion": "SUCCESS"
+                                        }]
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    });
+    let err_land_p2 = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&landing_p1_has_next).unwrap()),
+        landing_nonzero(),
+    ]))
+    .inspect_pr_for_landing("example/order-up", 134)
+    .await
+    .unwrap_err();
+    assert!(matches!(err_land_p2, AdapterError::Malformed { .. }));
+    assert!(err_land_p2
+        .to_string()
+        .contains("Incomplete GraphQL landing PR response from GitHub"));
+    assert!(!err_land_p2
+        .to_string()
+        .contains("host_secret_landing_stderr"));
+    assert!(!err_land_p2.to_string().contains("/srv/private/"));
+
+    // Valid observed failure plus a second required Actions failure missing `name` (or
+    // `databaseId`) MUST return Err rather than silently filtering out the malformed row.
+    for bad_required_node in [
+        json!({
+            "databaseId": 502,
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        }),
+        json!({
+            "name": "other-required",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        }),
+        json!({
+            "databaseId": 503,
+            "name": "missing-conclusion",
+            "status": "COMPLETED",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        }),
+        json!({
+            "databaseId": 504,
+            "name": "bad-conclusion",
+            "status": "COMPLETED",
+            "conclusion": "BOGUS",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        }),
+        json!({
+            "databaseId": 505,
+            "name": "bad-timestamp",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "completedAt": "not-rfc3339",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        }),
+        json!({
+            "databaseId": 506,
+            "name": "in-progress-omitted-null",
+            "status": "IN_PROGRESS",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        }),
+        json!({
+            "databaseId": 507,
+            "name": "bad-status",
+            "status": "BOGUS_STATUS",
+            "conclusion": "FAILURE",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+        }),
+        json!({
+            "databaseId": 508,
+            "name": "missing-app-id",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true,
+            "checkSuite": {"app": null, "workflowRun": null}
+        }),
+        json!({
+            "databaseId": 509,
+            "name": "wrong-type-app-id",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true,
+            "checkSuite": {"app": {"databaseId": "15368"}, "workflowRun": null}
+        }),
+        json!({
+            "databaseId": 510,
+            "name": "missing-check-suite",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "completedAt": "2026-12-09T10:00:00Z",
+            "isRequired": true
+        }),
+    ] {
+        let bad_node_page = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/example/order-up/pull/134",
+                "number": 134,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [
+                            {
+                                "databaseId": 500,
+                                "name": "ci",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:00:00Z",
+                                "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                                "isRequired": true,
+                                "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                            },
+                            bad_required_node
+                        ]
+                    }}
+                }}]}
+            }}}
+        });
+        let runner_bad_node = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&bad_node_page).unwrap(),
+        )]);
+        let err_bad = GhCliClient::new(runner_bad_node)
+            .required_ci_checks("example/order-up", 134, &head)
+            .await
+            .unwrap_err();
+        assert!(
+            err_bad.to_string().contains("CheckRun"),
+            "malformed required Actions node must fail closed in CLI transport, got: {err_bad}"
+        );
+    }
+
+    // Missing or mismatched PR `number` / `url` (repo or PR number) on page 1 OR page 2
+    // MUST fail closed in CLI `required_ci_checks` even when `state`, `headRefOid`, and
+    // commit `oid` all match.
+    let make_ci_page = |url: Option<&str>, number: Option<u64>, has_next: bool| {
+        let mut pr_obj = serde_json::Map::new();
+        if let Some(u) = url {
+            pr_obj.insert("url".to_owned(), json!(u));
+        }
+        if let Some(n) = number {
+            pr_obj.insert("number".to_owned(), json!(n));
+        }
+        pr_obj.insert("state".to_owned(), json!("OPEN"));
+        pr_obj.insert("headRefOid".to_owned(), json!(head));
+        pr_obj.insert(
+            "commits".to_owned(),
+            json!({"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": has_next, "endCursor": if has_next { json!("cur-1") } else { json!(null) }},
+                    "nodes": [{
+                        "databaseId": 500,
+                        "name": "ci",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "completedAt": "2026-12-09T10:00:00Z",
+                        "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                        "isRequired": true,
+                        "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                    }]
+                }}
+            }}]}),
+        );
+        json!({ "data": { "repository": { "pullRequest": pr_obj } } })
+    };
+    let valid_p1 = make_ci_page(
+        Some("https://github.com/example/order-up/pull/134"),
+        Some(134),
+        true,
+    );
+    for (label, bad_page) in [
+        ("missing url/number", make_ci_page(None, None, false)),
+        (
+            "wrong PR number",
+            make_ci_page(
+                Some("https://github.com/example/order-up/pull/134"),
+                Some(999),
+                false,
+            ),
+        ),
+        (
+            "wrong URL PR number",
+            make_ci_page(
+                Some("https://github.com/example/order-up/pull/999"),
+                Some(134),
+                false,
+            ),
+        ),
+        (
+            "wrong URL repo",
+            make_ci_page(
+                Some("https://github.com/other/repo/pull/134"),
+                Some(134),
+                false,
+            ),
+        ),
+    ] {
+        // Page 1 mismatch -> Malformed.
+        let err_p1 = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&bad_page).unwrap(),
+        )]))
+        .required_ci_checks("example/order-up", 134, &head)
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_p1, AdapterError::Malformed { .. }),
+            "CLI required_ci_checks page 1 with {label} must return Malformed, got: {err_p1:?}"
+        );
+        // Page 2 mismatch -> Malformed.
+        let err_p2 = GhCliClient::new(MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&valid_p1).unwrap()),
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&bad_page).unwrap()),
+        ]))
+        .required_ci_checks("example/order-up", 134, &head)
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_p2, AdapterError::Malformed { .. }),
+            "CLI required_ci_checks page 2 with {label} must return Malformed, got: {err_p2:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gh_cli_client_inspect_pr_for_landing_paginates_contexts_and_hides_duplicate_keys() {
+    let head = "c".repeat(40);
+    let drifted = "d".repeat(40);
+    let page1_ok = json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/135",
+            "number": 135,
+            "state": "OPEN",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "headRefName": "order-up/cli-multi-page",
+            "baseRefName": "main",
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": null,
+            "reviewThreads": { "totalCount": 0, "nodes": [] },
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {
+                    "state": "SUCCESS",
+                    "contexts": {
+                        "pageInfo": { "hasNextPage": true, "endCursor": "cli-cur-1" },
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "name": "cli-page1-pass",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS"
+                        }]
+                    }
+                }
+            }}]}
+        }}}
+    });
+    let page2_ok = json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/135",
+            "number": 135,
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": head,
+                "statusCheckRollup": {
+                    "state": "SUCCESS",
+                    "contexts": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "name": "cli-page2-pass",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS"
+                        }]
+                    }
+                }
+            }}]}
+        }}}
+    });
+    let runner_ok = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&page1_ok).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&page2_ok).unwrap()),
+    ]);
+    let info_ok = GhCliClient::new(runner_ok)
+        .inspect_pr_for_landing("example/order-up", 135)
+        .await
+        .unwrap();
+    assert!(!info_ok.checks.incomplete);
+    assert_eq!(info_ok.checks.passed, 2);
+    assert!(info_ok.checks.failed.is_empty());
+
+    // Page 2 missing or mismatched PR identity (same OID & rollup state, wrong PR/repo
+    // or missing url/number) MUST fail closed without folding page-2 contexts.
+    for (label, bad_page2) in [
+        (
+            "missing url and number",
+            json!({
+                "data": {"repository": {"pullRequest": {
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "cli-page2-pass",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            }),
+        ),
+        (
+            "wrong PR number",
+            json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/example/order-up/pull/135",
+                    "number": 999,
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "cli-page2-pass",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            }),
+        ),
+        (
+            "wrong URL PR number",
+            json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/example/order-up/pull/999",
+                    "number": 135,
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "cli-page2-pass",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            }),
+        ),
+        (
+            "wrong URL repository",
+            json!({
+                "data": {"repository": {"pullRequest": {
+                    "url": "https://github.com/other/repo/pull/135",
+                    "number": 135,
+                    "headRefOid": head,
+                    "commits": {"nodes": [{"commit": {
+                        "oid": head,
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "cli-page2-pass",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS"
+                                }]
+                            }
+                        }
+                    }}]}
+                }}}
+            }),
+        ),
+    ] {
+        let runner_bad = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&page1_ok).unwrap()),
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&bad_page2).unwrap()),
+        ]);
+        let info_bad = GhCliClient::new(runner_bad)
+            .inspect_pr_for_landing("example/order-up", 135)
+            .await
+            .unwrap();
+        assert!(
+            info_bad.checks.incomplete,
+            "CLI page 2 with {label} must mark checks incomplete"
+        );
+        assert_eq!(
+            info_bad.checks.passed, 1,
+            "CLI page 2 with {label} must not fold foreign contexts"
+        );
+    }
+
+    // Page 2 commit OID drift -> incomplete=true.
+    let page2_drift = json!({
+        "data": {"repository": {"pullRequest": {
+            "url": "https://github.com/example/order-up/pull/135",
+            "number": 135,
+            "headRefOid": head,
+            "commits": {"nodes": [{"commit": {
+                "oid": drifted,
+                "statusCheckRollup": {
+                    "state": "SUCCESS",
+                    "contexts": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "name": "cli-page2-pass",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS"
+                        }]
+                    }
+                }
+            }}]}
+        }}}
+    });
+    let runner_drift = MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&page1_ok).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&page2_drift).unwrap()),
+    ]);
+    let info_drift = GhCliClient::new(runner_drift)
+        .inspect_pr_for_landing("example/order-up", 135)
+        .await
+        .unwrap();
+    assert!(info_drift.checks.incomplete);
+
+    // Paginated `FAILURE`/`ERROR` rollup with only pending contexts across 2 pages -> incomplete=true.
+    for fail_state in ["FAILURE", "ERROR"] {
+        let mut p1 = page1_ok.clone();
+        p1["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["state"] = json!(fail_state);
+        let p2 = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/example/order-up/pull/135",
+                "number": 135,
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {
+                        "state": fail_state,
+                        "contexts": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [{
+                                "__typename": "CheckRun",
+                                "name": "cli-page2-pending",
+                                "status": "IN_PROGRESS",
+                                "conclusion": null
+                            }]
+                        }
+                    }
+                }}]}
+            }}}
+        });
+        let runner_contra = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&p1).unwrap()),
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&p2).unwrap()),
+        ]);
+        let info_contra = GhCliClient::new(runner_contra)
+            .inspect_pr_for_landing("example/order-up", 135)
+            .await
+            .unwrap();
+        assert!(
+            info_contra.checks.incomplete,
+            "CLI paginated {fail_state} rollup with only pending contexts must mark checks incomplete"
+        );
+    }
+
+    // Paginated CLI failing CheckRun + StatusContext carrying URL credentials must be sanitized.
+    {
+        let mut p1 = page1_ok.clone();
+        p1["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+            ["statusCheckRollup"]["state"] = json!("FAILURE");
+        let p2 = json!({
+            "data": {"repository": {"pullRequest": {
+                "url": "https://github.com/example/order-up/pull/135",
+                "number": 135,
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {
+                        "state": "FAILURE",
+                        "contexts": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                {
+                                    "__typename": "CheckRun",
+                                    "name": "cli-fail https://cliuser:clipass@ci.example/j/1",
+                                    "status": "COMPLETED",
+                                    "conclusion": "FAILURE"
+                                },
+                                {
+                                    "__typename": "StatusContext",
+                                    "context": "cli-status https://stuser:stpass@ci.example/s/2",
+                                    "state": "FAILURE"
+                                }
+                            ]
+                        }
+                    }
+                }}]}
+            }}}
+        });
+        let runner_fail = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&p1).unwrap()),
+            MockCommandRunner::ok_stdout(serde_json::to_vec(&p2).unwrap()),
+        ]);
+        let info_fail = GhCliClient::new(runner_fail)
+            .inspect_pr_for_landing("example/order-up", 135)
+            .await
+            .unwrap();
+        assert!(!info_fail.checks.incomplete);
+        assert_eq!(info_fail.checks.failed.len(), 2);
+        for item in &info_fail.checks.failed {
+            assert!(
+                !item.contains("clipass")
+                    && !item.contains("stpass")
+                    && !item.contains("cliuser:")
+                    && !item.contains("stuser:"),
+                "CLI paginated checks.failed must sanitize URL credentials: {item}"
+            );
+        }
+    }
+
+    // Duplicate sensitive key in CLI inspect_pr_for_landing must return fixed malformed message.
+    let dup_raw = format!(
+        r#"{{"data":{{"repository":{{"pullRequest":{{"url":"https://github.com/example/order-up/pull/135","number":135,"state":"OPEN","isDraft":false,"isCrossRepository":false,"headRefName":"order-up/cli-dup","baseRefName":"main","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewThreads":{{"/srv/private/host_secret_path_xyz":1,"/srv/private/host_secret_path_xyz":2,"totalCount":0,"nodes":[]}},"commits":{{"nodes":[]}}}}}}}}}}"#
+    );
+    let runner_dup =
+        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(dup_raw.into_bytes())]);
+    let dup_err = GhCliClient::new(runner_dup)
+        .inspect_pr_for_landing("example/order-up", 135)
+        .await
+        .unwrap_err();
+    let dup_msg = dup_err.to_string();
+    assert!(
+        dup_msg.contains("Invalid GraphQL JSON from GitHub"),
+        "expected fixed malformed message from CLI inspect_pr_for_landing, got: {dup_msg}"
+    );
+    assert!(
+        !dup_msg.contains("host_secret_path_xyz") && !dup_msg.contains("/srv/private/"),
+        "sensitive duplicate key must never leak into CLI inspect_pr_for_landing error: {dup_msg}"
+    );
+
+    // Mismatched PR number, mismatched URL number, or mismatched repository in CLI
+    // `inspect_pr_for_landing` MUST fail closed with `AdapterError::Malformed`.
+    for (label, bad_url, bad_num) in [
+        (
+            "mismatched number",
+            "https://github.com/example/order-up/pull/135",
+            999u64,
+        ),
+        (
+            "mismatched url number",
+            "https://github.com/example/order-up/pull/999",
+            135u64,
+        ),
+        (
+            "mismatched repo",
+            "https://github.com/other/repo/pull/135",
+            135u64,
+        ),
+    ] {
+        let mut mismatch_page = page1_ok.clone();
+        mismatch_page["data"]["repository"]["pullRequest"]["url"] = json!(bad_url);
+        mismatch_page["data"]["repository"]["pullRequest"]["number"] = json!(bad_num);
+        let err = GhCliClient::new(MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+            serde_json::to_vec(&mismatch_page).unwrap(),
+        )]))
+        .inspect_pr_for_landing("example/order-up", 135)
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AdapterError::Malformed { .. }),
+            "CLI inspect_pr_for_landing must reject {label} with Malformed, got: {err:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2932,6 +4666,270 @@ fn commit_checks_keep_actions_job_identity_and_timing_for_observation() {
         (lint.started_at.as_deref(), lint.completed_at.as_deref()),
         (None, None)
     );
+}
+
+#[tokio::test]
+async fn cli_commit_checks_paginates_statuses_preserves_same_name_failure_and_rejects_truncation() {
+    let sha_a = "c".repeat(40);
+    let sha_b = "d".repeat(40);
+    let check_runs_p1 = serde_json::json!({
+        "total_count": 1,
+        "check_runs": [{
+            "id": 100,
+            "name": "ci",
+            "head_sha": sha_a,
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"id": 15368}
+        }]
+    });
+
+    // Case 1: 100 passing statuses on page 1 + 1 failing status on page 2 sharing CheckRun
+    // name `"ci"` on the same resolved SHA -> CLI paginates page 2 and preserves failure.
+    let page1_statuses: Vec<serde_json::Value> = (0..100)
+        .map(|i| serde_json::json!({"context": format!("ctx-{i}"), "state": "success"}))
+        .collect();
+    let status_p1 = serde_json::json!({
+        "sha": sha_a,
+        "state": "failure",
+        "total_count": 101,
+        "statuses": page1_statuses,
+    });
+    let status_p2 = serde_json::json!({
+        "sha": sha_a,
+        "state": "failure",
+        "total_count": 101,
+        "statuses": [{"context": "ci", "state": "failure", "description": "red on main"}],
+    });
+    let report = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&check_runs_p1).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&status_p1).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&status_p2).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(!report.incomplete_or_contradictory);
+    assert!(
+        report.failed.iter().any(|f| f.name == "ci"),
+        "CLI page-2 failing status sharing CheckRun name must be preserved: {report:?}"
+    );
+
+    // Case 2: moving-ref SHA mismatch (`check-runs` on `sha_a`, `status` on `sha_b`) fails closed.
+    let status_sha_b = serde_json::json!({
+        "sha": sha_b,
+        "state": "pending",
+        "total_count": 0,
+        "statuses": [],
+    });
+    let mixed_sha = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&check_runs_p1).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&status_sha_b).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(
+        mixed_sha.incomplete_or_contradictory,
+        "CLI commit_checks must flag mixed commit SHA between check-runs and status"
+    );
+
+    // Case 3: truncated check-runs `total_count: 2` with only 1 run fails closed.
+    let truncated_runs = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [{
+            "id": 100,
+            "name": "ci",
+            "head_sha": sha_a,
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"id": 15368}
+        }]
+    });
+    let clean_status_a = serde_json::json!({
+        "sha": sha_a,
+        "state": "pending",
+        "total_count": 0,
+        "statuses": [],
+    });
+    let trunc_runs = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&truncated_runs).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_status_a).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(
+        trunc_runs.incomplete_or_contradictory,
+        "CLI commit_checks must flag truncated check-runs total_count"
+    );
+
+    // Case 4: legitimate zero-status / zero-check-run commit stays clean (including pinned check-runs re-query on resolved `sha_a`).
+    let empty_runs = serde_json::json!({
+        "total_count": 0,
+        "check_runs": [],
+    });
+    let no_ci = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&empty_runs).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_status_a).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&empty_runs).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(!no_ci.incomplete_or_contradictory);
+    assert!(no_ci.failed.is_empty());
+
+    // Case 5: moving ref `main` returned 0 check-runs on old commit, then moved to `sha_b`
+    // which has a failing check-run -> pinned `/commits/{sha_b}/check-runs` catches the failure.
+    let failing_runs_b = serde_json::json!({
+        "total_count": 1,
+        "check_runs": [{
+            "id": 200,
+            "name": "ci",
+            "head_sha": sha_b,
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"id": 15368}
+        }]
+    });
+    let moved_empty = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&empty_runs).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&status_sha_b).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&failing_runs_b).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(
+        moved_empty.failed.iter().any(|f| f.name == "ci"),
+        "CLI pinned check-runs re-query must catch failure on resolved commit sha_b: {moved_empty:?}"
+    );
+
+    // Case 6: conflicting duplicate check-run ID (`failure` -> `success`, `total_count: 2`)
+    // fails closed and preserves failure.
+    let dup_conflict_runs = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {
+                "id": 100,
+                "name": "ci",
+                "head_sha": sha_a,
+                "status": "completed",
+                "conclusion": "failure",
+                "app": {"id": 15368}
+            },
+            {
+                "id": 100,
+                "name": "ci",
+                "head_sha": sha_a,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"id": 15368}
+            }
+        ]
+    });
+    let dup_conflict = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&dup_conflict_runs).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_status_a).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(dup_conflict.incomplete_or_contradictory);
+    assert!(dup_conflict.failed.iter().any(|f| f.name == "ci"));
+
+    // Case 7: repeated identical check-run ID across 2 CLI pages (100 runs on page 1 +
+    // repeated `id: 1` on page 2 with `total_count: 101`) hiding a missing run fails closed.
+    let runs_page1_items: Vec<serde_json::Value> = (1..=100u64)
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "name": format!("job-{id}"),
+                "head_sha": sha_a,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"id": 15368}
+            })
+        })
+        .collect();
+    let runs_p1 = serde_json::json!({
+        "total_count": 101,
+        "check_runs": runs_page1_items,
+    });
+    let runs_p2_dup = serde_json::json!({
+        "total_count": 101,
+        "check_runs": [{
+            "id": 1,
+            "name": "job-1",
+            "head_sha": sha_a,
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"id": 15368}
+        }],
+    });
+    let dup_hidden = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&runs_p1).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&runs_p2_dup).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_status_a).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(dup_hidden.incomplete_or_contradictory);
+
+    // Case 8: missing check-run `id` fails closed.
+    let missing_id_runs = serde_json::json!({
+        "total_count": 1,
+        "check_runs": [{
+            "name": "ci",
+            "head_sha": sha_a,
+            "status": "completed",
+            "conclusion": "success",
+            "app": {"id": 15368}
+        }]
+    });
+    let missing_id = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&missing_id_runs).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_status_a).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(missing_id.incomplete_or_contradictory);
+
+    // Case 9: valid distinct-ID rerun (`id: 100` failure superseded by `id: 200` success) stays clean.
+    let valid_rerun_runs = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {
+                "id": 100,
+                "name": "ci",
+                "head_sha": sha_a,
+                "status": "completed",
+                "conclusion": "failure",
+                "app": {"id": 15368}
+            },
+            {
+                "id": 200,
+                "name": "ci",
+                "head_sha": sha_a,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"id": 15368}
+            }
+        ]
+    });
+    let valid_rerun = GhCliClient::new(MockCommandRunner::new(vec![
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&valid_rerun_runs).unwrap()),
+        MockCommandRunner::ok_stdout(serde_json::to_vec(&clean_status_a).unwrap()),
+    ]))
+    .commit_checks("example/order-up", "main")
+    .await
+    .unwrap();
+    assert!(!valid_rerun.incomplete_or_contradictory);
+    assert!(valid_rerun.failed.is_empty());
+    assert_eq!(valid_rerun.passed, vec!["ci".to_owned()]);
 }
 
 /// Observe one hosted coder whose session reports `status`, with these log replies.

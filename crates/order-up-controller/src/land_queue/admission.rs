@@ -167,6 +167,9 @@ pub(super) async fn advance_waiting_checks(
     let mut ready_evidence =
         match validate_waiting_pr_info(deps, profile, entry, expected_head, &live_info).await? {
             WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+            WaitingPrStatus::IncompleteChecks => {
+                return Err(incomplete_check_evidence_error(entry, expected_head));
+            }
             WaitingPrStatus::PendingChecks => {
                 clear_exec_error_count(deps, entry.id).await;
                 // Revalidate batch receipt even while required checks are pending so a stale
@@ -214,6 +217,9 @@ pub(super) async fn advance_waiting_checks(
                     .await?
                 {
                     WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+                    WaitingPrStatus::IncompleteChecks => {
+                        return Err(incomplete_check_evidence_error(entry, expected_head));
+                    }
                     WaitingPrStatus::PendingChecks => {
                         clear_exec_error_count(deps, entry.id).await;
                         return Ok(AdvanceOutcome::Waiting);
@@ -275,7 +281,12 @@ pub(super) async fn advance_waiting_checks(
             }
         }
         if !failed.is_empty() {
-            let expected = required.checks.join(", ");
+            let expected = required
+                .checks
+                .iter()
+                .map(|c| order_up_core::expediter::sanitize_display_text(c))
+                .collect::<Vec<_>>()
+                .join(", ");
             dequeue_entry(
                 deps,
                 entry,
@@ -340,6 +351,13 @@ pub(super) async fn advance_waiting_checks(
         };
         return match fast_forward::land(deps, checks).await {
             Ok(outcome) => Ok(outcome),
+            Err(error)
+                if error
+                    .downcast_ref::<IncompleteCheckEvidenceError>()
+                    .is_some() =>
+            {
+                Err(error)
+            }
             Err(error) => Ok(fast_forward::stop(deps, entry, error).await),
         };
     }

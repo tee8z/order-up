@@ -2,8 +2,7 @@
 //! Session identities, decisions, refs and remotes always come from controller data.
 
 use super::auto_bounds::{
-    evaluate_auto_merge_bounds_live, record_human_merge_routing, routed_setting_key,
-    AutoMergeDecision,
+    evaluate_auto_merge_bounds_live, record_human_merge_routing, AutoMergeDecision,
 };
 use super::Controller;
 use crate::{config::ControllerConfig, git_queue, pipeline::PipelineContext};
@@ -78,6 +77,7 @@ struct FreshReviewDetail {
 }
 
 fn valid_review(detail: &Value, coder: &str, allow_carried: bool) -> Result<()> {
+    ensure!(detail.is_object(), "Review detail must be a JSON object");
     if detail.get("carried_review_from_head").is_some() {
         let carried: CarriedReviewDetail =
             CarriedReviewDetail::deserialize(detail).context("Invalid carried review detail")?;
@@ -90,9 +90,16 @@ fn valid_review(detail: &Value, coder: &str, allow_carried: bool) -> Result<()> 
             .prior_review_detail
             .as_deref()
             .context("Carried review is missing prior_review_detail")?;
-        let prior: Value = serde_json::from_str(prior_raw)?;
+        let prior: Value = order_up_core::expediter::parse_json_no_duplicate_keys(prior_raw)
+            .context(
+                "Carried review prior_review_detail is malformed or contains duplicate keys",
+            )?;
         return valid_review(&prior, coder, false);
     }
+    ensure!(
+        detail.get("prior_review_detail").is_none(),
+        "Fresh review must not carry prior_review_detail"
+    );
     let fresh: FreshReviewDetail =
         FreshReviewDetail::deserialize(detail).context("Missing review_session")?;
     let session = Uuid::parse_str(&fresh.review_session)?;
@@ -394,6 +401,259 @@ pub(crate) async fn verify_land_policy_for_merge(
     }
 }
 
+/// Wrapped variant payload when [`auto_enroll_expediter_pr`] enrolled the PR
+/// into the protected Land Queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpediterAutoEnrolled {
+    pub entry_id: i64,
+}
+
+/// Wrapped variant payload when [`auto_enroll_expediter_pr`] deferred enrollment
+/// without modifying the Land Queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpediterAutoEnrollDeferred {
+    pub reason: String,
+}
+
+/// Outcome of [`auto_enroll_expediter_pr`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExpediterAutoEnrollOutcome {
+    Enrolled(ExpediterAutoEnrolled),
+    Deferred(ExpediterAutoEnrollDeferred),
+}
+
+/// Autonomous Expediter Land Queue enrollment is strictly limited to forge
+/// targets with `MergeMode::Review` (never `Manual`, `Approval` — including
+/// person-only approval forge targets — or git-queue targets).
+fn expediter_auto_enroll_policy_allowed(profile: &TargetProfile) -> bool {
+    !profile.uses_git_queue() && profile.merge.mode == MergeMode::Review
+}
+
+/// Expediter-specific automatic Land Queue enrollment that performs ONE live
+/// GitHub PR inspection, applies `validate_live_pr` to that exact `LandingPrInfo`
+/// (eliminating TOCTOU drift between two inspections), verifies exact-head proof
+/// and `AutoMergeBounds`, and enforces `execution_hold` atomically inside the
+/// SQLite Land Queue admission transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn auto_enroll_expediter_pr<F>(
+    config: &ControllerConfig,
+    db: &OrderUpWriteDb,
+    github: &dyn GitHub,
+    git: &GitOps,
+    run: &RunRow,
+    profile: &TargetProfile,
+    head: &str,
+    validate_live_pr: F,
+) -> Result<ExpediterAutoEnrollOutcome>
+where
+    F: FnOnce(&LandingPrInfo) -> std::result::Result<(), String>,
+{
+    if !expediter_auto_enroll_policy_allowed(profile) {
+        return Ok(ExpediterAutoEnrollOutcome::Deferred(
+            ExpediterAutoEnrollDeferred {
+                reason: "Deferred (nudge only): target merge policy does not authorize automatic Land Queue enrollment."
+                    .to_owned(),
+            },
+        ));
+    }
+    let review_receipt =
+        serde_json::to_string(&Controller::exact_proof(db, run, profile, head).await?)?;
+    let branch = run
+        .published_branch
+        .clone()
+        .unwrap_or_else(|| PipelineContext::run_branch_name(run));
+    let request = GitEnqueue {
+        target: run.target_id.clone(),
+        target_ref: profile.branch.clone(),
+        source_ref: branch,
+        source_head: head.to_owned(),
+        enqueued_by: "controller".to_owned(),
+        review_receipt,
+        approval: None,
+    };
+    ensure!(request.permits(profile), "Auto-enrollment policy changed");
+
+    let url = run.pr_url.as_deref().context("Missing PR")?;
+    let pr = pr_for_repository(url, &profile.repository)?;
+    let info = github
+        .inspect_pr_for_landing(pr.repo().path().as_str(), pr.number())
+        .await?;
+    if let Err(reason) = validate_live_pr(&info) {
+        return Ok(ExpediterAutoEnrollOutcome::Deferred(
+            ExpediterAutoEnrollDeferred { reason },
+        ));
+    }
+    ensure!(
+        info.url == url
+            && info.state == PullRequestState::Open
+            && !info.is_draft
+            && info.base_ref_name == request.target_ref
+            && info.head_ref_name == request.source_ref
+            && info.head_ref_oid == request.source_head
+            && !info.checks.incomplete
+            && !info.checks.rollup_absent
+            && !info.review_decision_invalid,
+        "PR must be open, ready and match the reviewed head and target with complete checks"
+    );
+    if profile.merge.active_auto_bounds().is_some() {
+        let review_raw = db
+            .passing_review_detail(&run.id, run.attempt, &request.source_head)
+            .await?
+            .context("Missing exact-head independent review")?;
+        let review_detail: Value =
+            order_up_core::expediter::parse_json_no_duplicate_keys(&review_raw)
+                .context("Exact-head review detail is malformed or contains duplicate keys")?;
+        ensure!(
+            review_detail.is_object(),
+            "Exact-head review detail must be a JSON object"
+        );
+        let coding = db
+            .coding_session(&run.id, run.attempt)
+            .await?
+            .context("Missing author session")?;
+        match evaluate_auto_merge_bounds_live(
+            config,
+            db,
+            github,
+            git,
+            profile,
+            run,
+            &request.source_head,
+            &info,
+            &review_detail,
+            &coding,
+        )
+        .await?
+        {
+            AutoMergeDecision::Allowed => {}
+            AutoMergeDecision::HumanMergeRequired { bound, reason } => {
+                let routing_req = order_up_db::RecordExpediterHumanMergeRoutingRequest::try_new(
+                    order_up_db::RecordExpediterHumanMergeRoutingInput {
+                        run_id: run.id.clone(),
+                        target_id: run.target_id.clone(),
+                        pr_url: info.url.clone(),
+                        branch: info.head_ref_name.clone(),
+                        expected_head: request.source_head.clone(),
+                        expected_attempt: run.attempt,
+                        expected_updated: run.updated.clone(),
+                        expected_owner: config.owner.clone(),
+                        bound: bound.to_owned(),
+                        reason,
+                    },
+                )?;
+                let deferred_reason = match db
+                    .record_expediter_human_merge_routing_if_unheld(routing_req)
+                    .await?
+                {
+                    order_up_db::ExpediterHumanMergeRoutingOutcome::Recorded => format!(
+                        "Deferred (nudge only): PR #{} routed to human merge by target auto-merge bounds.",
+                        pr.number()
+                    ),
+                    order_up_db::ExpediterHumanMergeRoutingOutcome::HoldActiveOrUnreadable => {
+                        "Deferred: execution_hold became active or unreadable before recording human-merge routing."
+                            .to_owned()
+                    }
+                    order_up_db::ExpediterHumanMergeRoutingOutcome::SourceRunStale => {
+                        "Deferred: source run changed or drifted before recording human-merge routing."
+                            .to_owned()
+                    }
+                    order_up_db::ExpediterHumanMergeRoutingOutcome::ConflictingRun(conflict) => {
+                        format!(
+                            "Deferred: conflicting active revision {} in `{}` owns this PR/branch before recording human-merge routing.",
+                            conflict.run_id, conflict.stage
+                        )
+                    }
+                };
+                return Ok(ExpediterAutoEnrollOutcome::Deferred(
+                    ExpediterAutoEnrollDeferred {
+                        reason: deferred_reason,
+                    },
+                ));
+            }
+        }
+    }
+    let receipt_key = pr_receipt_key(run, &request.source_head, &request.enqueued_by);
+    let receipt_val = serde_json::to_value(&request)?;
+    let req = EnqueueLandRequest {
+        repository: profile.repository.clone(),
+        target_id: run.target_id.clone(),
+        pr_number: pr.number(),
+        pr_url: info.url,
+        branch: info.head_ref_name,
+        base_branch: info.base_ref_name,
+        queued_head: info.head_ref_oid,
+        patch_id: None,
+        run_id: Some(run.id.clone()),
+        queued_by: request.enqueued_by,
+        depends_on_pr: None,
+    };
+    match db
+        .enqueue_land_pr_if_unheld(
+            receipt_key,
+            receipt_val,
+            run.attempt,
+            run.updated.clone(),
+            config.owner.clone(),
+            req,
+        )
+        .await?
+    {
+        order_up_db::ExpediterLandAdmitOutcome::HoldActiveOrUnreadable => {
+            Ok(ExpediterAutoEnrollOutcome::Deferred(
+                ExpediterAutoEnrollDeferred {
+                    reason: "Deferred: execution_hold became active or unreadable inside Land Queue admission transaction."
+                        .to_owned(),
+                },
+            ))
+        }
+        order_up_db::ExpediterLandAdmitOutcome::SourceRunStale => {
+            Ok(ExpediterAutoEnrollOutcome::Deferred(
+                ExpediterAutoEnrollDeferred {
+                    reason: "Deferred: source run was cancelled, changed stage/head, or gained a pending question/review inside Land Queue admission transaction."
+                        .to_owned(),
+                },
+            ))
+        }
+        order_up_db::ExpediterLandAdmitOutcome::AlreadyRoutedToHumanMerge => {
+            Ok(ExpediterAutoEnrollOutcome::Deferred(
+                ExpediterAutoEnrollDeferred {
+                    reason: "Deferred (nudge only): reviewed head was already routed to human merge."
+                        .to_owned(),
+                },
+            ))
+        }
+        order_up_db::ExpediterLandAdmitOutcome::HeadPreviouslyQueued => {
+            Ok(ExpediterAutoEnrollOutcome::Deferred(
+                ExpediterAutoEnrollDeferred {
+                    reason: "Deferred (nudge only): reviewed head was already queued or settled in the Land Queue."
+                        .to_owned(),
+                },
+            ))
+        }
+        order_up_db::ExpediterLandAdmitOutcome::ConflictingRun(conflict) => {
+            Ok(ExpediterAutoEnrollOutcome::Deferred(
+                ExpediterAutoEnrollDeferred {
+                    reason: format!(
+                        "Deferred: conflicting active revision {} in `{}` owns this PR/branch inside Land Queue admission transaction.",
+                        conflict.run_id, conflict.stage
+                    ),
+                },
+            ))
+        }
+        order_up_db::ExpediterLandAdmitOutcome::Enqueued(outcome) => match *outcome {
+            EnqueueLandOutcome::Queued(entry) => Ok(ExpediterAutoEnrollOutcome::Enrolled(
+                ExpediterAutoEnrolled { entry_id: entry.id },
+            )),
+            EnqueueLandOutcome::AlreadyQueued(_) => Ok(ExpediterAutoEnrollOutcome::Deferred(
+                ExpediterAutoEnrollDeferred {
+                    reason: "Deferred: PR is already active or blocked in the Land Queue."
+                        .to_owned(),
+                },
+            )),
+        },
+    }
+}
+
 /// Immediately auto-enroll a newly opened PR into `LandQueue` right after `step_publish`
 /// promotes it from Draft -> Open when `profile.merge.mode != MergeMode::Manual`.
 ///
@@ -460,7 +720,13 @@ async fn enroll_pr_with_bounds(
             .passing_review_detail(&run.id, run.attempt, &request.source_head)
             .await?
             .context("Missing exact-head independent review")?;
-        let review_detail: Value = serde_json::from_str(&review_raw)?;
+        let review_detail: Value =
+            order_up_core::expediter::parse_json_no_duplicate_keys(&review_raw)
+                .context("Exact-head review detail is malformed or contains duplicate keys")?;
+        ensure!(
+            review_detail.is_object(),
+            "Exact-head review detail must be a JSON object"
+        );
         let coding = db
             .coding_session(&run.id, run.attempt)
             .await?
@@ -554,7 +820,13 @@ impl Controller {
             .full_verification_pass_detail(&run.id, run.attempt, head)
             .await?
             .context("Missing exact-head verification")?;
-        let identity: VerificationIdentity = serde_json::from_str(&verified)?;
+        let verified_val = order_up_core::expediter::parse_json_no_duplicate_keys(&verified)
+            .context("Verification detail is malformed or contains duplicate keys")?;
+        ensure!(
+            verified_val.is_object(),
+            "Verification detail must be a JSON object"
+        );
+        let identity: VerificationIdentity = serde_json::from_value(verified_val)?;
         let expected_identity = VerificationIdentity {
             base: run.base.clone(),
             fingerprint: run.fingerprint.clone(),
@@ -571,7 +843,9 @@ impl Controller {
             .passing_review_detail(&run.id, run.attempt, head)
             .await?
             .context("Missing exact-head independent review")?;
-        let detail: Value = serde_json::from_str(&review)?;
+        let detail: Value = order_up_core::expediter::parse_json_no_duplicate_keys(&review)
+            .context("Exact-head review detail is malformed or contains duplicate keys")?;
+        ensure!(detail.is_object(), "Review detail must be a JSON object");
         let coding = db
             .coding_session(&run.id, run.attempt)
             .await?
@@ -839,9 +1113,8 @@ impl Controller {
         if self
             .deps
             .db
-            .setting_value(&routed_setting_key(&run.id, head))
+            .has_auto_merge_routed_marker(&run.id, head)
             .await?
-            .is_some()
         {
             return Ok(true);
         }
@@ -854,7 +1127,8 @@ impl Controller {
             .list_land_queue(Some(repo), Some(pr.number()), None, false, 1)
             .await?;
         Ok(entries.iter().any(|e| {
-            e.state.is_active() || (e.run_id.as_ref() == Some(&run.id) && e.queued_head == head)
+            e.state.is_active()
+                || (e.run_id.as_ref() == Some(&run.id) && e.queued_head.eq_ignore_ascii_case(head))
         }))
     }
 
@@ -1665,5 +1939,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn expediter_auto_enroll_rejects_person_only_approval_manual_and_git_queue_targets() {
+        use order_up_core::config::ProjectRegistry;
+
+        let load = |extra: &str| {
+            let raw = format!(
+                "version = 2\n[targets.demo]\nname = 'Demo'\nproject = 'DEMO'\n\
+                 repository = 'example/demo'\nbranch = 'main'\ndeployment = 'test'\n{extra}\n"
+            );
+            ProjectRegistry::from_toml_str(&raw)
+                .unwrap()
+                .targets
+                .remove("demo")
+                .unwrap()
+        };
+
+        assert!(expediter_auto_enroll_policy_allowed(&load(
+            "merge = 'review'"
+        )));
+        // Person-only approval forge targets (even with auto_open_pr = true) must NEVER
+        // inherit autonomous Expediter Land Queue enrollment.
+        assert!(!expediter_auto_enroll_policy_allowed(&load(
+            "merge = 'approval'\napprovers = ['person:operator', 'person:alice']\nauto_open_pr = true"
+        )));
+        assert!(!expediter_auto_enroll_policy_allowed(&load(
+            "merge = 'approval'\napprovers = ['agent:second']"
+        )));
+        assert!(!expediter_auto_enroll_policy_allowed(&load(
+            "merge = 'manual'"
+        )));
+        assert!(!expediter_auto_enroll_policy_allowed(&load(
+            "land = 'fast-forward'\nremote = '/tmp/demo.git'\nmerge = 'review'"
+        )));
+    }
+
+    #[test]
+    fn valid_review_rejects_duplicate_keys_in_carried_prior_review_detail() {
+        let coder = Uuid::new_v4().to_string();
+        let review_sess = Uuid::new_v4().to_string();
+        let dup_prior = format!(
+            r#"{{"role":"review","coder_session":"{coder}","review_session":"{review_sess}","reviewer":{{"provider":"codex","model":"gpt-5.4"}},"reviewer":{{"provider":"claude","model":"claude-sonnet-4-6"}},"verdict":{{"verdict":"pass","findings":[],"within_task_scope":true,"test_integrity":{{"weakened":false,"hardcoded_or_special_cased":false,"notes":""}}}}}}"#
+        );
+        let carried = serde_json::json!({
+            "carried_review_from_head": "a".repeat(40),
+            "prior_review_detail": dup_prior,
+        });
+        assert!(
+            valid_review(&carried, &coder, true).is_err(),
+            "carried prior_review_detail with duplicate reviewer keys must be rejected"
+        );
+
+        // Positional JSON array for FreshReviewDetail (4 elements) MUST be rejected.
+        let array_review = serde_json::json!([
+            "review",
+            coder,
+            review_sess,
+            {
+                "verdict": "pass",
+                "findings": [],
+                "within_task_scope": true,
+                "test_integrity": { "weakened": false, "hardcoded_or_special_cased": false, "notes": "" }
+            }
+        ]);
+        assert!(
+            valid_review(&array_review, &coder, false).is_err(),
+            "positional JSON array must never satisfy valid_review"
+        );
+
+        // Fresh review carrying a stray `prior_review_detail` MUST be rejected.
+        let stray_prior = serde_json::json!({
+            "role": "review",
+            "coder_session": coder,
+            "review_session": review_sess,
+            "prior_review_detail": "{}",
+            "verdict": {
+                "verdict": "pass",
+                "findings": [],
+                "within_task_scope": true,
+                "test_integrity": { "weakened": false, "hardcoded_or_special_cased": false, "notes": "" }
+            }
+        });
+        assert!(
+            valid_review(&stray_prior, &coder, true).is_err(),
+            "fresh review with stray prior_review_detail must be rejected"
+        );
     }
 }

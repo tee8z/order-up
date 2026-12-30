@@ -1090,7 +1090,20 @@ fn render_self_correction_and_schedule(
                                     @if th.rotations > 0 { " · auto-rotated " (th.rotations) "×" }
                                 }
                             }
-                            @if exp_proposals > 0 {
+                            @if exp.config.mode == order_up_core::expediter::ExpediterMode::Active
+                                && !exp.recent_actions.is_empty()
+                            {
+                                ul class="small" {
+                                    @for act in exp.recent_actions.iter().take(5) {
+                                        li {
+                                            strong { (act.identifier) }
+                                            " [" (act.action.as_str()) " · " (act.outcome.as_str()) "] — " (act.detail)
+                                        }
+                                    }
+                                }
+                            } @else if exp.config.mode == order_up_core::expediter::ExpediterMode::Shadow
+                                && exp_proposals > 0
+                            {
                                 ul class="small" {
                                     @for prop in exp.recent_proposals.iter().take(3) {
                                         li {
@@ -1461,6 +1474,7 @@ mod tests {
                 reason: "Failing <script> check".to_owned(),
                 proposed_at: 1_800_000_000,
             }],
+            recent_actions: Vec::new(),
             cooldowns: std::collections::BTreeMap::new(),
             thread: Some(ExpediterThreadState {
                 agent_id: "12345678-1234-1234-1234-1234567890ab".to_owned(),
@@ -1564,6 +1578,66 @@ mod tests {
         assert!(raw_bad_html.contains(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE));
         assert!(!raw_bad_html.contains("unexpected_secret_key_888"));
         assert!(!raw_bad_html.contains("ghp_raw_secret_777"));
+
+        // Active mode renders recent_actions with HTML escaping, secret scrubbing, and URL userinfo stripping.
+        let mut act_exp = exp.clone();
+        act_exp.config.mode = order_up_core::expediter::ExpediterMode::Active;
+        act_exp.recent_actions = vec![order_up_core::expediter::ExpediterActionRecord {
+            fingerprint: "fp-act-1".to_owned(),
+            run_id: "r-act-1".to_owned(),
+            identifier: "ACT-99".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: None,
+            action: ExpediterActionKind::NudgeOwnerOrAutoLand,
+            outcome: order_up_core::expediter::ExpediterActionOutcome::Executed,
+            detail: "Enrolled <img src=x> with ghp_secret1234567890abcd via https://alice:opaque_pass@example.invalid/pr/1".to_owned(),
+            executed_at: 1_800_000_010,
+        }];
+        let mut act_sched = sched.clone();
+        act_sched.expediter = Some(serde_json::to_value(&act_exp).unwrap());
+        let act_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&act_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(act_html.contains("active"));
+        assert!(act_html.contains("ACT-99"));
+        assert!(act_html.contains("nudge_owner_or_auto_land · executed"));
+        assert!(act_html.contains("&lt;img src=x&gt;"));
+        assert!(!act_html.contains("<img src=x>"));
+        assert!(!act_html.contains("ghp_secret1234567890abcd"));
+        assert!(!act_html.contains("opaque_pass"));
+        assert!(act_html.contains("[REDACTED]"));
+
+        // Active mode with retained shadow proposals and empty recent_actions must NOT
+        // fall through to rendering the retained shadow proposal list.
+        let mut act_empty_exp = exp.clone();
+        act_empty_exp.config.mode = order_up_core::expediter::ExpediterMode::Active;
+        act_empty_exp.recent_actions.clear();
+        let mut act_empty_sched = sched.clone();
+        act_empty_sched.expediter = Some(serde_json::to_value(&act_empty_exp).unwrap());
+        let act_empty_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&act_empty_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(act_empty_html.contains("active"));
+        assert!(
+            !act_empty_html.contains("DEMO-42"),
+            "active mode must not fall through to retained shadow proposals"
+        );
 
         // Disabled controller mode must render `off` even if older shadow state existed.
         let mut off_sched = sched;

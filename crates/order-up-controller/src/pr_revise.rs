@@ -181,6 +181,7 @@ mod tests {
             mergeable: "MERGEABLE".to_owned(),
             merge_state_status: "CLEAN".to_owned(),
             review_decision: None,
+            review_decision_invalid: false,
             checks: LandingChecksSummary::default(),
             changed_files: None,
             additions: None,

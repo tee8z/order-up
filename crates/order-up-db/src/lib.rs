@@ -83,7 +83,10 @@ pub use durable_splits::{
 };
 pub use evals::{persist_eval_run_to_sqlite_path, DbModelPerformance};
 pub use expediter::{
-    ExpediterSweepInputs, ExpediterSweepOutcome, ExpediterSweepRecorded, RecordExpediterSweepInput,
+    ExpediterHumanMergeRoutingOutcome, ExpediterLandAdmitOutcome, ExpediterSweepInputs,
+    ExpediterSweepOutcome, ExpediterSweepRecorded, RecordExpediterActionsInput,
+    RecordExpediterActionsRequest, RecordExpediterHumanMergeRoutingInput,
+    RecordExpediterHumanMergeRoutingRequest, RecordExpediterSweepInput,
     RecordExpediterSweepRequest, RecordExpediterThreadInput, RecordExpediterThreadRequest,
 };
 pub use forecasts::ForecastReadDb;
@@ -110,6 +113,7 @@ pub use paseo_threads::{
 pub use pr_advance::{
     AdmitAutoReviseRunInput, AdmitAutoReviseRunRequest, AutoReviseAdmitOutcome,
     AutoReviseCapReached, AutoReviseConflict, AutoReviseCooldown, AutoReviseQueued,
+    ExpediterCiAdmitGuard,
 };
 pub use provider_onboarding::{
     CreateOnboardingSessionOutcome, OnboardingSessionLookup, StoredProviderConnection,

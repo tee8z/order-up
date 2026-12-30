@@ -393,6 +393,9 @@ pub(super) async fn land(
         let ready_evidence =
             match validate_waiting_pr_info(deps, profile, entry, head, &fresh).await? {
                 WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+                WaitingPrStatus::IncompleteChecks => {
+                    return Err(super::incomplete_check_evidence_error(entry, head));
+                }
                 WaitingPrStatus::PendingChecks => return Ok(AdvanceOutcome::Waiting),
                 WaitingPrStatus::ReadyToMerge(_) if !ready => return Ok(AdvanceOutcome::Waiting),
                 WaitingPrStatus::ReadyToMerge(evidence) => evidence,
