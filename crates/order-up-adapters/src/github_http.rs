@@ -4,36 +4,35 @@
 //! such as Voltage Buzz's `paseo-daemon` image where the `gh` CLI is intentionally
 //! absent. A mounted `GITHUB_READ_TOKEN_FILE` supports rotating credentials.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, RANGE, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, LINK, RANGE, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 use tokio::io::AsyncReadExt;
-use url::Url;
 
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::github::{
-    classify_ci_billing, classify_ci_runner_image, extract_step_test_names, install_step_regex,
+    canonical_pagination_url, classify_ci_billing, classify_ci_runner_image,
+    decode_link_header_bytes, extract_step_test_names, install_step_regex,
     parse_branch_update_pr_graphql, parse_commit_checks, parse_compare_behind_by,
-    parse_landing_pr_graphql, parse_pr_ready_state, parse_pr_ref, parse_rfc3339_utc,
-    reduce_owner_reviews, test_step_regex, validate_expected_head_sha, validate_pr_lifecycle,
-    verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary, CiFailureReason,
-    CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr,
-    OwnerReviewSummary, PrBranchUpdateAccepted, PrBranchUpdateInfo, PrLifecycleReceipt,
-    PrMergeMethod, PullRequestState, PullRequestView, RawInlineComment, RawOwnerReview,
-    RequiredCiReport, TestOutcome, ACTIONS_APP_ID, BRANCH_PREFIXES, BRANCH_UPDATE_PR_GRAPHQL,
-    LANDING_PR_GRAPHQL, LOG_TAIL_BYTES, MARK_PR_READY_GRAPHQL, PR_READY_STATE_GRAPHQL,
-    REQUIRED_CHECKS_GRAPHQL,
+    parse_landing_pr_graphql, parse_next_link_values, parse_pr_ready_state, parse_pr_ref,
+    parse_rfc3339_utc, parse_strict_json_array_bytes, test_step_regex, validate_expected_head_sha,
+    validate_pr_lifecycle, verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary,
+    CiFailureReason, CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub,
+    LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, OwnerReviewsAccumulator,
+    PrBranchUpdateAccepted, PrBranchUpdateInfo, PrLifecycleReceipt, PrMergeMethod,
+    PullRequestState, PullRequestView, RequiredCiReport, TestOutcome, ACTIONS_APP_ID,
+    BRANCH_PREFIXES, BRANCH_UPDATE_PR_GRAPHQL, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES,
+    MARK_PR_READY_GRAPHQL, MAX_PAGINATION_PAGES, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
 };
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
-const MAX_PAGINATION_PAGES: usize = 20;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 const MAX_TOKEN_FILE_BYTES: usize = 16 * 1024;
 
@@ -458,13 +457,7 @@ impl HttpGitHubClient {
             let resp = self
                 .send_request(Method::GET, &url, repository, None)
                 .await?;
-            let link_next = parse_next_link(
-                resp.headers()
-                    .get("link")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or(""),
-                &self.api_base_url,
-            )?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
             let page: Value = resp
                 .json()
                 .await
@@ -485,6 +478,42 @@ impl HttpGitHubClient {
         Ok(all)
     }
 
+    async fn paginate_array_strict<F>(&self, path: &str, mut on_page: F) -> AdapterResult<()>
+    where
+        F: FnMut(Vec<Value>) -> AdapterResult<()>,
+    {
+        // GitHub's next links name the repository by ID, so keep the first page's repository.
+        let repository = Self::path_repository(path);
+        let mut next_url = Some(self.endpoint_url(path));
+        let mut seen_urls: BTreeSet<String> = BTreeSet::new();
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            let canonical_key = canonical_pagination_url(&url)?;
+            if !seen_urls.insert(canonical_key) {
+                return Err(AdapterError::malformed("GitHub pagination loop detected"));
+            }
+            let resp = self
+                .send_request(Method::GET, &url, repository, None)
+                .await?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|_| AdapterError::malformed("Invalid JSON response body from GitHub"))?;
+            let arr = parse_strict_json_array_bytes(&bytes)?;
+            on_page(arr)?;
+            next_url = link_next;
+        }
+        if next_url.is_some() {
+            return Err(AdapterError::malformed(
+                "GitHub pagination exceeded page cap",
+            ));
+        }
+        Ok(())
+    }
+
     async fn get_paginated_field(&self, path: &str, field: &str) -> AdapterResult<Vec<Value>> {
         // GitHub's next links name the repository by ID, so keep the first page's repository.
         let repository = Self::path_repository(path);
@@ -497,13 +526,7 @@ impl HttpGitHubClient {
             let resp = self
                 .send_request(Method::GET, &url, repository, None)
                 .await?;
-            let link_next = parse_next_link(
-                resp.headers()
-                    .get("link")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or(""),
-                &self.api_base_url,
-            )?;
+            let link_next = parse_next_link_from_headers(resp.headers(), &self.api_base_url)?;
             let mut page: Value = resp
                 .json()
                 .await
@@ -714,50 +737,18 @@ async fn check_response_status(mut resp: Response) -> AdapterResult<Response> {
     }
 }
 
-/// Extract RFC 5988 `rel="next"` URL from a GitHub `Link` header while ensuring
-/// the pagination target stays on the configured API origin without userinfo
-/// (prevents credential leaks and silent truncation on cross-origin links).
-fn parse_next_link(header: &str, expected_base: &str) -> AdapterResult<Option<String>> {
-    let base_url = Url::parse(expected_base)
-        .map_err(|e| AdapterError::refused(None, format!("invalid GitHub API base URL: {e}")))?;
-    for part in header.split(',') {
-        let mut segments = part.split(';').map(str::trim);
-        let Some(raw_url) = segments.next() else {
-            continue;
-        };
-        let is_next = segments.any(|seg| {
-            seg.strip_prefix("rel=")
-                .map(|val| {
-                    val.trim_matches('"')
-                        .split_whitespace()
-                        .any(|t| t == "next")
-                })
-                .unwrap_or(false)
-        });
-        if !is_next {
-            continue;
-        }
-        let Some(candidate) = raw_url.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
-            return Err(AdapterError::malformed(
-                "Malformed GitHub Link rel=next header",
-            ));
-        };
-        let parsed = Url::parse(candidate)
-            .map_err(|_| AdapterError::malformed("Invalid URL in GitHub Link rel=next header"))?;
-        if parsed.scheme() != base_url.scheme()
-            || parsed.host_str() != base_url.host_str()
-            || parsed.port_or_known_default() != base_url.port_or_known_default()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
-            return Err(AdapterError::refused(
-                None,
-                "Refused cross-origin or credentialed GitHub pagination link",
-            ));
-        }
-        return Ok(Some(parsed.to_string()));
+/// Extract RFC 8288 `rel="next"` URL across all `Link` header fields while ensuring
+/// every header is readable UTF-8 and every pagination target stays on the configured API
+/// origin without userinfo or ambiguous distinct targets.
+fn parse_next_link_from_headers(
+    headers: &HeaderMap,
+    expected_base: &str,
+) -> AdapterResult<Option<String>> {
+    let mut raw_links = Vec::new();
+    for value in headers.get_all(LINK) {
+        raw_links.push(decode_link_header_bytes(value.as_bytes())?);
     }
-    Ok(None)
+    parse_next_link_values(&raw_links, expected_base)
 }
 
 fn rest_pr_state(pr: &Value) -> AdapterResult<PullRequestState> {
@@ -1292,105 +1283,20 @@ impl GitHub for HttpGitHubClient {
         head: &str,
         owner: &str,
     ) -> AdapterResult<OwnerReviewSummary> {
+        let mut reviews = OwnerReviewsAccumulator::new(head, owner)?;
         let base_endpoint = format!("repos/{repository}/pulls/{number}");
-        let all_reviews = self
-            .get_paginated_array(&format!("{base_endpoint}/reviews?per_page=100"))
-            .await?;
-
-        let mut raw_reviews = Vec::new();
-        let mut ignored = 0usize;
-        for row in all_reviews {
-            let login = row
-                .pointer("/user/login")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !login.eq_ignore_ascii_case(owner) {
-                ignored += 1;
-                continue;
-            }
-            if row.get("commit_id").and_then(Value::as_str) != Some(head) {
-                continue;
-            }
-            let Some(submitted_at) = row
-                .get("submitted_at")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let id = row
-                .get("id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AdapterError::malformed("invalid owner review id"))?;
-            let state = row
-                .get("state")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AdapterError::malformed("invalid owner review state"))?
-                .to_owned();
-            raw_reviews.push(RawOwnerReview {
-                id,
-                body: row
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                submitted_at: submitted_at.to_owned(),
-                state,
-            });
-        }
-
-        let has_candidate = {
-            let approved = raw_reviews
-                .iter()
-                .filter(|r| r.state == "APPROVED")
-                .map(|r| (r.submitted_at.as_str(), r.id))
-                .max()
-                .unwrap_or(("", 0));
-            raw_reviews.iter().any(|r| {
-                matches!(r.state.as_str(), "COMMENTED" | "CHANGES_REQUESTED")
-                    && (r.submitted_at.as_str(), r.id) > approved
+        self.paginate_array_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
+            reviews.ingest_page(page)
+        })
+        .await?;
+        let mut parsed = reviews.finish_reviews();
+        if parsed.needs_inline_comments() {
+            self.paginate_array_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
+                parsed.ingest_comment_page(page)
             })
-        };
-
-        let mut raw_comments = Vec::new();
-        if has_candidate {
-            let all_comments = self
-                .get_paginated_array(&format!("{base_endpoint}/comments?per_page=100"))
-                .await?;
-            for row in all_comments {
-                let login = row
-                    .pointer("/user/login")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if !login.eq_ignore_ascii_case(owner) {
-                    ignored += 1;
-                    continue;
-                }
-                let id = row
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AdapterError::malformed("invalid owner inline comment id"))?;
-                raw_comments.push(RawInlineComment {
-                    id,
-                    review: row.get("pull_request_review_id").and_then(Value::as_u64),
-                    body: row
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    path: row
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    line: row.get("line").and_then(Value::as_i64),
-                    side: row
-                        .get("side")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    original_line: row.get("original_line").and_then(Value::as_i64),
-                });
-            }
+            .await?;
         }
-
-        Ok(reduce_owner_reviews(raw_reviews, raw_comments, ignored))
+        Ok(parsed.finish())
     }
 
     async fn investigate_flaky_rerun(
@@ -2339,8 +2245,8 @@ mod tests {
 
     #[test]
     fn parse_next_link_rejects_cross_origin_targets_and_redacts_token_debug() {
-        let same = parse_next_link(
-            r#"<https://api.github.com/repos/a/b/pulls?page=2>; rel="next", <https://api.github.com/repos/a/b/pulls?page=5>; rel="last""#,
+        let same = parse_next_link_values(
+            &[r#"<https://api.github.com/repos/a/b/pulls?page=2>; rel="next", <https://api.github.com/repos/a/b/pulls?page=5>; rel="last""#],
             "https://api.github.com",
         )
         .unwrap();
@@ -2349,8 +2255,8 @@ mod tests {
             Some("https://api.github.com/repos/a/b/pulls?page=2")
         );
 
-        let evil = parse_next_link(
-            r#"<https://evil.example/steal?page=2>; rel="next""#,
+        let evil = parse_next_link_values(
+            &[r#"<https://evil.example/steal?page=2>; rel="next""#],
             "https://api.github.com",
         )
         .unwrap_err();
