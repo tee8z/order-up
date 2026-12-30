@@ -624,6 +624,7 @@ struct MockPaseo {
     inspect_error_overrides: Mutex<BTreeMap<Uuid, Option<u16>>>,
     on_expediter_launch_mutate_labels: Mutex<Option<(Uuid, BTreeMap<String, String>)>>,
     on_expediter_launch_inject_error: Mutex<Option<(Uuid, Option<u16>)>>,
+    fail_bg_workspace_error: Mutex<Option<String>>,
 }
 
 /// Runs inside `find_coder` before evaluating overrides; used to test write-time
@@ -740,6 +741,7 @@ git diff --cached --binary HEAD
             inspect_error_overrides: Mutex::new(BTreeMap::new()),
             on_expediter_launch_mutate_labels: Mutex::new(None),
             on_expediter_launch_inject_error: Mutex::new(None),
+            fail_bg_workspace_error: Mutex::new(None),
         }
     }
 
@@ -1322,6 +1324,9 @@ fn mul_test() {{
         cwd: &Path,
         saved_workspace_id: Option<&str>,
     ) -> AdapterResult<(String, PathBuf)> {
+        if let Some(msg) = self.fail_bg_workspace_error.lock().unwrap().clone() {
+            return Err(AdapterError::refused(None, msg));
+        }
         let ws_id = saved_workspace_id
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("bg-{}-{}", run_id, Uuid::new_v4()));
@@ -34082,6 +34087,169 @@ async fn local_cook_coder_error_captures_checkpoint_before_archiving_paseo_resou
         !cook_paths[0].exists(),
         "cook directory must be removed after Paseo cleanup"
     );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn unbound_local_coding_background_workspace_failure_uses_safe_message() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    let secret_token = "sk-coder-secret-99999";
+    let secret_path = "/home/priv/.paseo-secret";
+    *h.paseo.fail_bg_workspace_error.lock().unwrap() = Some(format!(
+        "background_workspace_failed: stderr=Authorization: Bearer {secret_token} {secret_path}"
+    ));
+
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    // Flush outbox to tracker comments as well.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "needs_you");
+    assert!(
+        h.paseo.launched.lock().unwrap().is_empty(),
+        "coder must never launch in a foreground workspace when background workspace setup fails"
+    );
+    assert!(
+        run.summary
+            .contains("Could not prepare a controller-owned background workspace."),
+        "unexpected summary: {}",
+        run.summary
+    );
+    assert!(
+        !run.summary.contains(secret_token) && !run.summary.contains(secret_path),
+        "run summary leaked sensitive stderr: {}",
+        run.summary
+    );
+    for item in h.db.list_unsent_outbox(50).await.unwrap() {
+        let serialized = format!("{item:?}");
+        assert!(
+            !serialized.contains(secret_token) && !serialized.contains(secret_path),
+            "outbox item leaked sensitive stderr: {serialized}"
+        );
+    }
+    let comments = h.tracker.comments(92, 20).await.unwrap();
+    assert!(
+        !comments.is_empty(),
+        "expected needs_you notice to be flushed to tracker comments"
+    );
+    for comment in &comments {
+        let body = comment.to_string();
+        assert!(
+            !body.contains(secret_token) && !body.contains(secret_path),
+            "tracker comment leaked sensitive stderr: {body}"
+        );
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn unbound_local_review_background_workspace_failure_uses_safe_message() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let cancel = CancellationToken::new();
+
+    // Tick 1: coding; Tick 2: packaging -> verification_queued; Tick 3: checking -> review_queued.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "review_queued");
+
+    let secret_token = "sk-review-secret-88888";
+    let secret_path = "/home/priv/.review-token";
+    *h.paseo.fail_bg_workspace_error.lock().unwrap() = Some(format!(
+        "background_workspace_failed: stderr=Authorization: Bearer {secret_token} {secret_path}"
+    ));
+
+    // Tick 4: review fails closed on background workspace error; Tick 5: flush outbox.
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    h.controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(run.stage, "needs_you");
+    assert!(
+        h.paseo.review_providers.lock().unwrap().is_empty(),
+        "reviewer must never launch in a foreground workspace when background workspace setup fails"
+    );
+    assert!(
+        run.summary
+            .contains("Could not prepare a controller-owned background workspace for review."),
+        "unexpected summary: {}",
+        run.summary
+    );
+    assert!(
+        !run.summary.contains(secret_token) && !run.summary.contains(secret_path),
+        "run summary leaked sensitive stderr: {}",
+        run.summary
+    );
+    for item in h.db.list_unsent_outbox(50).await.unwrap() {
+        let serialized = format!("{item:?}");
+        assert!(
+            !serialized.contains(secret_token) && !serialized.contains(secret_path),
+            "outbox item leaked sensitive stderr: {serialized}"
+        );
+    }
+    let comments = h.tracker.comments(92, 20).await.unwrap();
+    assert!(
+        comments.iter().any(|c| c
+            .to_string()
+            .contains("Could not prepare a controller-owned background workspace for review.")),
+        "expected safe review background workspace notice in tracker comments: {comments:?}"
+    );
+    for comment in &comments {
+        let body = comment.to_string();
+        assert!(
+            !body.contains(secret_token) && !body.contains(secret_path),
+            "tracker comment leaked sensitive stderr: {body}"
+        );
+    }
     close_writer(h.writer).await;
 }
 

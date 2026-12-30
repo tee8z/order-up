@@ -711,6 +711,31 @@ case "$cmd" in
     printf '%s\n' "$2" >> "{archive_log}"
     printf '{{}}\n'
     ;;
+  workspace)
+    case "$sub" in
+      create)
+        shift 2
+        ws_path=""
+        ws_title=""
+        ws_bg="false"
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --path) ws_path="$2"; shift 2 ;;
+            --title) ws_title="$2"; shift 2 ;;
+            --background) ws_bg="true"; shift ;;
+            *) shift ;;
+          esac
+        done
+        printf '{{"workspaceId":"wks_eval_bg","cwd":"%s","name":"%s","background":%s}}\n' "$ws_path" "$ws_title" "$ws_bg"
+        ;;
+      archive)
+        printf '{{}}\n'
+        ;;
+      *)
+        printf '[]\n'
+        ;;
+    esac
+    ;;
   ls)
     printf '[]\n'
     ;;

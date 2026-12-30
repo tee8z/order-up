@@ -2696,11 +2696,13 @@ impl PipelineContext {
         run: &RunRow,
         run_uuid: Uuid,
         cwd: &std::path::Path,
+        policy: crate::advisor::BackgroundWorkspacePolicy,
     ) -> Result<Option<String>> {
         crate::advisor::ensure_run_background_workspace_for_binding(
             &self.db,
             self.paseo.as_ref(),
             self.is_remote_runtime(),
+            policy,
             run,
             run_uuid,
             cwd,
@@ -3263,7 +3265,12 @@ impl PipelineContext {
 
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
         let background_workspace_id = match self
-            .resolve_run_background_workspace(run, run_uuid, repo)
+            .resolve_run_background_workspace(
+                run,
+                run_uuid,
+                repo,
+                crate::advisor::BackgroundWorkspacePolicy::BindingOrRemote,
+            )
             .await
         {
             Ok(ws) => ws,
@@ -4414,15 +4421,24 @@ impl PipelineContext {
         let mut background_workspace_id: Option<String> = None;
         let launch_outcome: Result<Option<(Uuid, Option<String>, bool)>> = async {
             background_workspace_id = match self
-                .resolve_run_background_workspace(run, run_uuid, coder_cwd)
+                .resolve_run_background_workspace(
+                    run,
+                    run_uuid,
+                    coder_cwd,
+                    crate::advisor::BackgroundWorkspacePolicy::Always,
+                )
                 .await
             {
                 Ok(ws) => ws,
-                Err(err) => {
-                    let err_msg = format!(
-                        "Could not prepare a controller-owned background workspace ({err}). \
-                         Refusing to launch in a visible foreground workspace; retry once Paseo recovers."
+                Err(_err) => {
+                    tracing::warn!(
+                        run_id = %run.id,
+                        attempt = run.attempt,
+                        "refusing to launch coder without a controller-owned background workspace"
                     );
+                    let err_msg = "Could not prepare a controller-owned background workspace. \
+                         Refusing to launch in a visible foreground workspace; retry once Paseo recovers."
+                        .to_owned();
                     self.db
                         .record_run_event(RecordRunEventRequest {
                             run_id: run.id.clone(),
@@ -9182,15 +9198,24 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             )
             .await?;
         let review_workspace_id = match self
-            .resolve_run_background_workspace(run, run_uuid, &review_cwd)
+            .resolve_run_background_workspace(
+                run,
+                run_uuid,
+                &review_cwd,
+                crate::advisor::BackgroundWorkspacePolicy::Always,
+            )
             .await
         {
             Ok(ws) => ws,
-            Err(err) => {
-                let err_msg = format!(
-                    "Could not prepare a controller-owned background workspace for review ({err}). \
-                     Refusing to launch reviewer in a visible foreground workspace; retry once Paseo recovers."
+            Err(_err) => {
+                tracing::warn!(
+                    run_id = %run.id,
+                    attempt = run.attempt,
+                    "refusing to launch reviewer without a controller-owned background workspace"
                 );
+                let err_msg = "Could not prepare a controller-owned background workspace for review. \
+                     Refusing to launch reviewer in a visible foreground workspace; retry once Paseo recovers."
+                    .to_owned();
                 return Ok(FreshReviewOutcome::BackgroundWorkspaceError(err_msg));
             }
         };

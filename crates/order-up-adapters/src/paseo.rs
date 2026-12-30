@@ -4270,15 +4270,14 @@ impl Paseo for PaseoCliClient {
                         "background_workspace_failed: invalid Paseo workspace ID",
                     ));
                 }
-                Some(ws.to_owned())
+                ws.to_owned()
             }
-            None if self.config.remote_mode => {
+            None => {
                 let (ws_id, _) = self
                     .ensure_run_background_workspace(req.run_id, effective_cwd, None)
                     .await?;
-                Some(ws_id)
+                ws_id
             }
-            None => None,
         };
         let mode = self.cook_mode(&req.provider, &req.mode, effective_cwd, "implement");
         let mut args = self.run_args(prompt, &req.provider, &req.model, mode);
@@ -4286,9 +4285,7 @@ impl Paseo for PaseoCliClient {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
         }
-        if let Some(ref ws_id) = resolved_workspace_id {
-            args.extend(["--workspace".into(), ws_id.clone()]);
-        }
+        args.extend(["--workspace".into(), resolved_workspace_id]);
         args.extend([
             "--cwd".into(),
             effective_cwd.to_string_lossy().into_owned(),
@@ -4341,76 +4338,6 @@ impl Paseo for PaseoCliClient {
             .ok_or_else(|| AdapterError::malformed("paseo run response missing agentId"))?;
         let agent_id = Uuid::parse_str(id_str)
             .map_err(|err| AdapterError::malformed(format!("invalid agentId UUID: {err}")))?;
-
-        // Best-effort cosmetic workspace/project renaming for foreground local runs only;
-        // never rename or touch workspaces when running in a background workspace.
-        if resolved_workspace_id.is_none() {
-            if let Some(ref ident) = req.identifier {
-                let project = req
-                    .project_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| ident.rsplit_once('-').map_or(ident.as_str(), |(p, _)| p));
-                let cwd_str = req.cwd.to_string_lossy();
-                let dir_name = req
-                    .cwd
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if let Ok(Value::Array(ws)) = self
-                    .invoke(vec!["workspace".into(), "ls".into()], self.config.timeout)
-                    .await
-                {
-                    let matching: Vec<&str> = ws
-                        .iter()
-                        .filter(|w| {
-                            w.get("cwd").and_then(Value::as_str) == Some(cwd_str.as_ref())
-                                && w.get("name").and_then(Value::as_str) == Some(dir_name)
-                        })
-                        .filter_map(|w| w.get("workspaceId").and_then(Value::as_str))
-                        .collect();
-                    if matching.len() == 1 {
-                        let _ = self
-                            .invoke(
-                                vec![
-                                    "workspace".into(),
-                                    "rename".into(),
-                                    matching[0].to_string(),
-                                    req.title.clone(),
-                                ],
-                                self.config.timeout,
-                            )
-                            .await;
-                    }
-                }
-                if let Ok(Value::Array(ps)) = self
-                    .invoke(vec!["project".into(), "ls".into()], self.config.timeout)
-                    .await
-                {
-                    let matching: Vec<&str> = ps
-                        .iter()
-                        .filter(|p| {
-                            p.get("path").and_then(Value::as_str) == Some(cwd_str.as_ref())
-                                && p.get("name").and_then(Value::as_str) == Some(dir_name)
-                        })
-                        .filter_map(|p| p.get("projectId").and_then(Value::as_str))
-                        .collect();
-                    if matching.len() == 1 {
-                        let _ = self
-                            .invoke(
-                                vec![
-                                    "project".into(),
-                                    "rename".into(),
-                                    matching[0].to_string(),
-                                    format!("{project} · order up checkout"),
-                                ],
-                                self.config.timeout,
-                            )
-                            .await;
-                    }
-                }
-            }
-        }
 
         Ok(agent_id)
     }
