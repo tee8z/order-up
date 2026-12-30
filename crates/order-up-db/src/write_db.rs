@@ -606,6 +606,86 @@ impl OrderUpWriteDb {
             .await
     }
 
+    pub async fn is_run_superseded(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> order_up_core::Result<bool> {
+        self.controller
+            .is_run_superseded(self.db.readers(), run_id, attempt)
+            .await
+    }
+
+    pub async fn pending_pr_branch_update(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> order_up_core::Result<Option<crate::controller_store::PendingPrBranchUpdate>> {
+        self.controller
+            .pending_pr_branch_update(self.db.readers(), run_id, attempt)
+            .await
+    }
+
+    pub async fn list_pending_pr_branch_updates(
+        &self,
+    ) -> order_up_core::Result<Vec<crate::controller_store::PendingPrBranchUpdate>> {
+        self.controller
+            .list_pending_pr_branch_updates(self.db.readers())
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn create_pending_pr_branch_update(
+        &self,
+        intent: crate::controller_store::PendingPrBranchUpdate,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .create_pending_pr_branch_update(conn, &intent, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn clear_pending_pr_branch_update(
+        &self,
+        run_id: String,
+        attempt: i64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .clear_pending_pr_branch_update(conn, &run_id, attempt)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn mark_pr_branch_update_unresolved(
+        &self,
+        req: crate::controller_store::MarkPrBranchUpdateUnresolvedRequest,
+    ) -> std::result::Result<u64, OrderWriteError> {
+        self.controller
+            .mark_pr_branch_update_unresolved(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_pr_branch_updated(
+        &self,
+        req: crate::controller_store::RecordPrBranchUpdatedRequest,
+    ) -> std::result::Result<crate::controller_store::PrBranchUpdatedDbOutcome, OrderWriteError>
+    {
+        self.controller
+            .record_pr_branch_updated(conn, &req, now)
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn record_pr_branch_update_pending(
+        &self,
+        req: crate::controller_store::RecordPrBranchUpdatePendingRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .record_pr_branch_update_pending(conn, &req, now)
+            .await
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn queue_publish(
         &self,

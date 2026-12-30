@@ -16,8 +16,9 @@ use async_trait::async_trait;
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::github::{
     BranchPrMatch, CheckRunSummary, CiFailureReason, CommitChecksReport, CreateDraftPrRequest,
-    FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt,
-    PrMergeMethod, PullRequestState, PullRequestView, RequiredCiReport,
+    FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary,
+    PrBranchUpdateAccepted, PrBranchUpdateInfo, PrLifecycleReceipt, PrMergeMethod,
+    PullRequestState, PullRequestView, RequiredCiReport,
 };
 use time::OffsetDateTime;
 
@@ -428,6 +429,32 @@ impl GitHub for DryRunGitHub {
         Err(AdapterError::refused(
             None,
             format!("{DRY_RUN_SIMULATED}: marking PR ready is not allowed in dry-run"),
+        ))
+    }
+
+    async fn inspect_pr_for_branch_update(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        self.inner
+            .inspect_pr_for_branch_update(repository, number)
+            .await
+    }
+
+    async fn update_pr_branch(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        self.suppress(
+            "update_pr_branch",
+            format!("{repository}#{number}@{expected_head_sha}"),
+        );
+        Err(AdapterError::refused(
+            None,
+            format!("{DRY_RUN_SIMULATED}: updating PR branch is not allowed in dry-run"),
         ))
     }
 

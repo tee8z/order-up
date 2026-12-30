@@ -105,6 +105,7 @@ mod draft_actions;
 mod git_enrollment;
 pub mod repair_events;
 mod reply_delivery;
+mod update_branch;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
 };
@@ -2969,6 +2970,15 @@ impl Controller {
             }
         }
 
+        // 6b. Reconcile any persisted pending PR branch updates via read-only GitHub inspection
+        // (covers pr_open and stopped draft runs across ticks and restarts).
+        if let Err(err) = self.reconcile_pending_branch_updates().await {
+            tracing::warn!(
+                error = %err,
+                "order-up-controller: pending PR branch update reconciliation failed"
+            );
+        }
+
         // 7. Open PR watch & abandoned-publication watch.
         let should_watch_prs = {
             let mut st = self.lock_tick_state();
@@ -4955,6 +4965,9 @@ impl Controller {
             ControllerRpcRequest::ResumePr(req) => {
                 self.rpc_paseo_pr("resume_pr", &req, origin.verified_paseo_origin)
                     .await
+            }
+            ControllerRpcRequest::UpdateBranch(req) => {
+                Box::pin(self.rpc_update_branch(&req, origin.verified_paseo_origin)).await
             }
             ControllerRpcRequest::DraftDescription(req) => {
                 Box::pin(self.rpc_draft_action(

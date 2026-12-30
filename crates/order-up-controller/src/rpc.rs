@@ -246,6 +246,40 @@ pub struct PaseoPrRpcRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct UpdateBranchRpcRequest {
+    pub run_id: String,
+    pub head: String,
+}
+
+impl UpdateBranchRpcRequest {
+    /// Validate that `run_id` is a canonical non-nil UUID and `head` is a full
+    /// lowercase 40-hex commit SHA.
+    pub fn validate(&self) -> Result<(uuid::Uuid, &str)> {
+        if self.run_id.is_empty() {
+            bail!("Missing required field `run_id`");
+        }
+        let run_uuid = uuid::Uuid::parse_str(&self.run_id)
+            .map_err(|_| anyhow!("`run_id` must be a valid original run UUID"))?;
+        if run_uuid.is_nil() || self.run_id != run_uuid.to_string() {
+            bail!("`run_id` must be a canonical lowercase non-nil UUID");
+        }
+        if self.head.is_empty() {
+            bail!("Missing required field `head`");
+        }
+        if self.head.len() != 40
+            || !self
+                .head
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            bail!("`head` must be a full lowercase 40-hex commit SHA");
+        }
+        Ok((run_uuid, self.head.as_str()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DraftDescriptionRpcRequest {
     pub run_id: String,
     pub head: String,
@@ -457,6 +491,7 @@ pub enum ControllerRpcRequest {
     PublishPr(PaseoPrRpcRequest),
     MergePr(PaseoPrRpcRequest),
     ResumePr(PaseoPrRpcRequest),
+    UpdateBranch(UpdateBranchRpcRequest),
     DraftDescription(DraftDescriptionRpcRequest),
     EditDraftDescription(Box<EditDraftDescriptionRpcRequest>),
     LinkReplacement(LinkReplacementRpcRequest),
@@ -541,6 +576,7 @@ impl ControllerRpcRequest {
                 | "publish_pr"
                 | "merge_pr"
                 | "resume_pr"
+                | "update_branch"
                 | "draft_description"
                 | "edit_draft_description"
                 | "link_replacement"
@@ -608,6 +644,7 @@ mod tests {
             "publish_pr",
             "merge_pr",
             "resume_pr",
+            "update_branch",
             "draft_description",
             "enqueue",
         ] {
@@ -692,5 +729,53 @@ mod tests {
             parsed,
             ControllerRpcRequest::ResolveDecisionChat(_)
         ));
+    }
+
+    #[test]
+    fn update_branch_rpc_enforces_strict_uuid_lowercase_sha_and_no_extra_fields() {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let head = "a1b2c3d4e5".repeat(4);
+        let parsed = ControllerRpcRequest::from_value(json!({
+            "action": "update_branch",
+            "run_id": run_id,
+            "head": head,
+        }))
+        .unwrap();
+        assert!(!parsed.wakes_controller());
+        let ControllerRpcRequest::UpdateBranch(req) = parsed else {
+            panic!("expected UpdateBranch");
+        };
+        assert!(req.validate().is_ok());
+
+        // Reject uppercase hex, short SHA, non-UUID run_id, nil UUID.
+        let bad_cases = [
+            (run_id.clone(), "A1B2C3D4E5".repeat(4)),
+            (run_id.clone(), "a".repeat(39)),
+            ("not-a-uuid".to_owned(), head.clone()),
+            (uuid::Uuid::nil().to_string(), head.clone()),
+            (run_id.to_ascii_uppercase(), head.clone()),
+        ];
+        for (bad_run, bad_head) in bad_cases {
+            let req = UpdateBranchRpcRequest {
+                run_id: bad_run,
+                head: bad_head,
+            };
+            assert!(req.validate().is_err());
+        }
+
+        // Reject any arbitrary/extra argument (text, repository, branch, owner, url).
+        for extra_key in ["text", "repository", "branch", "owner", "url"] {
+            let err = ControllerRpcRequest::from_value(json!({
+                "action": "update_branch",
+                "run_id": run_id,
+                "head": head,
+                extra_key: "forbidden"
+            }))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unknown field"),
+                "extra_key={extra_key} err={err}"
+            );
+        }
     }
 }
