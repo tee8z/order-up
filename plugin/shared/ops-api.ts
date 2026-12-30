@@ -440,11 +440,294 @@ export const fastRunsResult = z.object({
 });
 export type FastRunsResult = z.infer<typeof fastRunsResult>;
 
+export const providerHostMode = z.enum(["local_builder", "ghost_kitchen_remote"]);
+export type ProviderHostMode = z.infer<typeof providerHostMode>;
+
+export const credentialOwner = z.enum(["operator", "isolated_cook", "hosted_runner"]);
+export type CredentialOwner = z.infer<typeof credentialOwner>;
+
+export const connectionUse = z.enum([
+  "autonomous_coding",
+  "interactive_sessions",
+  "usage_reporting",
+]);
+export type ConnectionUse = z.infer<typeof connectionUse>;
+
+export const authMechanismKind = z.enum([
+  "device_code",
+  "browser_callback",
+  "authorize_code_paste",
+  "api_key",
+  "setup_token",
+  "unsupported",
+]);
+export type AuthMechanismKind = z.infer<typeof authMechanismKind>;
+
+export const installState = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("missing"), hint: z.string() }),
+  z.object({
+    state: z.literal("ready"),
+    adapter_version: z.string().nullish(),
+    native_version: z.string().nullish(),
+  }),
+  z.object({
+    state: z.literal("incompatible_version"),
+    detected: z.string(),
+    required: z.string(),
+    action: z.string(),
+  }),
+]);
+export type InstallState = z.infer<typeof installState>;
+
+export const authState = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("missing") }),
+  z.object({
+    state: z.literal("awaiting_user"),
+    session_id: z.string(),
+    mechanism: authMechanismKind,
+  }),
+  z.object({
+    state: z.literal("connected"),
+    account_label: z.string().nullish(),
+    auth_method: z.string().nullish(),
+  }),
+  z.object({ state: z.literal("locked"), unlock_hint: z.string() }),
+  z.object({ state: z.literal("expired"), reason: z.string() }),
+]);
+export type AuthState = z.infer<typeof authState>;
+
+export const verificationFailureCategory = z.enum([
+  "auth_expired",
+  "quota_exhausted",
+  "model_unavailable",
+  "proxy_outage",
+  "incompatible_client",
+  "sandbox_config_error",
+  "probe_timeout",
+  "other",
+]);
+export type VerificationFailureCategory = z.infer<typeof verificationFailureCategory>;
+
+export const verificationFailure = z.object({
+  failed_at: z.string(),
+  credential_saved: z.boolean(),
+  category: verificationFailureCategory,
+  message: z.string(),
+});
+export type VerificationFailure = z.infer<typeof verificationFailure>;
+
+export const verificationState = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("never_checked") }),
+  z.object({ state: z.literal("running"), started_at: z.string() }),
+  z.object({
+    state: z.literal("passed"),
+    verified_at: z.string(),
+    model: z.string().nullish(),
+  }),
+  verificationFailure.extend({ state: z.literal("failed") }),
+]);
+export type VerificationState = z.infer<typeof verificationState>;
+
+export const billingScope = z.enum([
+  "subscription",
+  "api_key_limit",
+  "prepaid_credits",
+  "rate_limit",
+  "estimated_spend",
+  "unknown",
+]);
+export type BillingScope = z.infer<typeof billingScope>;
+
+export const billingEvidence = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("verified_provider_identity"), provider_account_id: z.string() }),
+  z.object({ kind: z.literal("key_scoped") }),
+  z.object({ kind: z.literal("estimated_local") }),
+  z.object({ kind: z.literal("unknown") }),
+]);
+export type BillingEvidence = z.infer<typeof billingEvidence>;
+
+export const usageTone = z.enum(["default", "ok", "warning", "danger"]);
+export type UsageTone = z.infer<typeof usageTone>;
+
+export const usageWindow = z.object({
+  id: z.string(),
+  label: z.string(),
+  short_label: z.string().nullish(),
+  used_pct: z.number().nullish(),
+  remaining_pct: z.number().nullish(),
+  resets_at: z.string().nullish(),
+  duration_seconds: z.number().int().nonnegative().nullish(),
+  summary: z.boolean().default(false),
+  tone: usageTone.default("default"),
+});
+export type UsageWindow = z.infer<typeof usageWindow>;
+
+export const usageBalance = z.object({
+  id: z.string(),
+  label: z.string(),
+  unit: z.string(),
+  used: z.number().nullish(),
+  remaining: z.number().nullish(),
+  limit: z.number().nullish(),
+  resets_at: z.string().nullish(),
+  tone: usageTone.default("default"),
+});
+export type UsageBalance = z.infer<typeof usageBalance>;
+
+export const usageDetail = z.object({
+  id: z.string(),
+  label: z.string(),
+  value: z.string(),
+});
+export type UsageDetail = z.infer<typeof usageDetail>;
+
+export const accountUsageReport = z.object({
+  report_id: z.string(),
+  source_id: z.string(),
+  source_label: z.string(),
+  provider: z.string().nullish(),
+  account_label: z.string().nullish(),
+  plan_label: z.string().nullish(),
+  billing_scope: billingScope,
+  billing_evidence: billingEvidence,
+  observed_at: z.string().nullish(),
+  fetched_at: z.string().nullish(),
+  successful_at: z.string().nullish(),
+  windows: z.array(usageWindow).default([]),
+  balances: z.array(usageBalance).default([]),
+  details: z.array(usageDetail).default([]),
+  is_stale: z.boolean().default(false),
+});
+export type AccountUsageReport = z.infer<typeof accountUsageReport>;
+
+export const usageState = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("unsupported"), reason: z.string().nullish() }),
+  z.object({ state: z.literal("needs_authorization"), reason: z.string() }),
+  z.object({ state: z.literal("insufficient_scope"), detail: z.string() }),
+  z.object({
+    state: z.literal("rate_limited"),
+    retry_at: z.string().nullish(),
+    cached: accountUsageReport.nullish(),
+  }),
+  accountUsageReport.extend({ state: z.literal("fresh") }),
+  z.object({
+    state: z.literal("stale"),
+    report: accountUsageReport,
+    reason: z.string(),
+  }),
+  z.object({ state: z.literal("unavailable"), reason: z.string() }),
+]);
+export type UsageState = z.infer<typeof usageState>;
+
+export const enrollmentState = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("disabled") }),
+  z.object({ state: z.literal("awaiting_deployment"), pending_change: z.string().nullish() }),
+  z.object({ state: z.literal("enabled"), roles: z.array(z.string()).default([]) }),
+]);
+export type EnrollmentState = z.infer<typeof enrollmentState>;
+
+export const nextProviderAction = z.enum([
+  "none",
+  "connect",
+  "connect_usage",
+  "verify_coding",
+  "retry_verification",
+  "reconnect",
+  "unlock",
+  "refresh_usage",
+  "enable_for_jobs",
+  "manage_in_ghost_kitchen",
+  "upgrade_client",
+]);
+export type NextProviderAction = z.infer<typeof nextProviderAction>;
+
+export const providerConnectionSnapshot = z.object({
+  provider_id: z.string(),
+  display_name: z.string(),
+  adapter: z.string().nullish(),
+  family: z.string().nullish(),
+  owner: credentialOwner,
+  host_mode: providerHostMode,
+  supported_uses: z.array(connectionUse).default([]),
+  install: installState,
+  auth: authState,
+  verification: verificationState,
+  usage: usageState,
+  enrollment: enrollmentState,
+  last_observed_at: z.string(),
+  next_action: nextProviderAction,
+});
+export type ProviderConnectionSnapshot = z.infer<typeof providerConnectionSnapshot>;
+
+const onboardingSessionMetaFields = {
+  session_id: z.string(),
+  operator: z.string(),
+  provider_id: z.string(),
+  owner: credentialOwner,
+  uses: z.array(connectionUse),
+  mechanism: authMechanismKind,
+  created_at: z.number().int(),
+  expires_at: z.number().int(),
+  updated_at: z.number().int(),
+};
+
+export const persistedOnboardingSession = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("starting"), ...onboardingSessionMetaFields }),
+  z.object({ state: z.literal("awaiting_user"), ...onboardingSessionMetaFields }),
+  z.object({ state: z.literal("verifying"), ...onboardingSessionMetaFields }),
+  z.object({
+    state: z.literal("ready"),
+    ...onboardingSessionMetaFields,
+    verified_at: z.string(),
+    account_label: z.string().nullish(),
+  }),
+  z.object({
+    state: z.literal("credential_saved_failed_verify"),
+    ...onboardingSessionMetaFields,
+    failure: verificationFailure,
+  }),
+  z.object({ state: z.literal("expired"), ...onboardingSessionMetaFields }),
+  z.object({ state: z.literal("cancelled"), ...onboardingSessionMetaFields }),
+  z.object({
+    state: z.literal("failed"),
+    ...onboardingSessionMetaFields,
+    reason: z.string(),
+  }),
+]);
+export type PersistedOnboardingSession = z.infer<typeof persistedOnboardingSession>;
+
+export const providerConnectionsResult = z.object({
+  reachable: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  observed_at: z.string().nullable().default(null),
+  host_mode: providerHostMode.default("local_builder"),
+  usage_stale: z.boolean().default(false),
+  connections: z.array(providerConnectionSnapshot).default([]),
+  usage_reports: z.array(accountUsageReport).default([]),
+});
+export type ProviderConnectionsResult = z.infer<typeof providerConnectionsResult>;
+
+export const verifyProviderResult = z.object({
+  ok: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  connection: providerConnectionSnapshot.nullable().default(null),
+});
+export type VerifyProviderResult = z.infer<typeof verifyProviderResult>;
+
+export const onboardingSessionResult = z.object({
+  ok: z.boolean(),
+  errorMessage: z.string().nullable().default(null),
+  session: persistedOnboardingSession.nullable().default(null),
+});
+export type OnboardingSessionResult = z.infer<typeof onboardingSessionResult>;
+
 export const providersSnapshotResult = z.object({
   reachable: z.boolean(),
   errorMessage: z.string().nullable().default(null),
   observed_at: z.string().nullable().default(null),
   read_only: z.boolean().default(true),
+  host_mode: providerHostMode.default("local_builder"),
+  usage_stale: z.boolean().default(false),
   health: z
     .object({
       worker_ready: z.boolean().default(false),
@@ -454,6 +737,8 @@ export const providersSnapshotResult = z.object({
     .nullable()
     .default(null),
   agents: agentPreferences.nullable().default(null),
+  connections: z.array(providerConnectionSnapshot).default([]),
+  usage_reports: z.array(accountUsageReport).default([]),
 });
 export type ProvidersSnapshotResult = z.infer<typeof providersSnapshotResult>;
 
@@ -633,6 +918,63 @@ export const orderUpProviders = defineRpc({
     refresh: z.boolean().optional(),
   }),
   output: providersSnapshotResult,
+});
+
+export const orderUpProviderConnections = defineRpc({
+  name: "order-up.providers.connections",
+  input: z.object({
+    refresh: z.boolean().optional(),
+  }),
+  output: providerConnectionsResult,
+});
+
+export const orderUpProviderVerify = defineRpc({
+  name: "order-up.providers.verify",
+  input: z.object({
+    provider_id: z.string().min(1).max(128),
+    model: z.string().max(128).optional(),
+  }),
+  output: verifyProviderResult,
+});
+
+export const orderUpProviderOnboardingStart = defineRpc({
+  name: "order-up.providers.onboarding.start",
+  input: z.object({
+    provider_id: z.string().min(1).max(128),
+    uses: z.array(connectionUse).min(1).max(3),
+    mechanism: authMechanismKind,
+    ttl_secs: z.number().int().min(60).max(3600).optional(),
+  }),
+  output: onboardingSessionResult,
+});
+
+export const orderUpProviderOnboardingGet = defineRpc({
+  name: "order-up.providers.onboarding.get",
+  input: z.object({
+    session_id: z.string().min(1).max(128),
+  }),
+  output: onboardingSessionResult,
+});
+
+export const orderUpProviderOnboardingSubmit = defineRpc({
+  name: "order-up.providers.onboarding.submit",
+  input: z.object({
+    session_id: z.string().min(1).max(128),
+    api_key: z.string().max(4096).optional(),
+    account_label: z.string().max(128).optional(),
+    verify_coding: z.boolean().optional(),
+    retry_verification: z.boolean().optional(),
+    model: z.string().max(128).optional(),
+  }),
+  output: onboardingSessionResult,
+});
+
+export const orderUpProviderOnboardingCancel = defineRpc({
+  name: "order-up.providers.onboarding.cancel",
+  input: z.object({
+    session_id: z.string().min(1).max(128),
+  }),
+  output: onboardingSessionResult,
 });
 
 export const orderUpLessons = defineRpc({

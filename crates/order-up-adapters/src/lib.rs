@@ -22,6 +22,7 @@ pub mod github_http;
 pub mod linear;
 pub mod notify;
 pub mod paseo;
+pub mod paseo_usage;
 pub mod tracker;
 pub mod verifier;
 

@@ -9,8 +9,15 @@ import {
   launchEvalResult,
   lessonsResult,
   modelsPerformanceResult,
+  onboardingSessionResult,
+  persistedOnboardingSession,
+  providerConnectionSnapshot,
+  providerConnectionsResult,
   providersSnapshotResult,
   scheduleSnapshotResult,
+  verifyProviderResult,
+  type AuthMechanismKind,
+  type ConnectionUse,
   type ConsolidationBriefResult,
   type EvalCatalogResult,
   type EvalKind,
@@ -20,8 +27,11 @@ import {
   type LaunchEvalResult,
   type LessonsResult,
   type ModelsPerformanceResult,
+  type OnboardingSessionResult,
+  type ProviderConnectionsResult,
   type ProvidersSnapshotResult,
   type ScheduleSnapshotResult,
+  type VerifyProviderResult,
 } from "../shared/ops-api";
 import {
   verifiedAutonomyResultSchema,
@@ -408,8 +418,12 @@ export async function readProvidersSnapshot(
       errorMessage: res.error,
       observed_at: null,
       read_only: true,
+      host_mode: "local_builder",
+      usage_stale: false,
       health: null,
       agents: null,
+      connections: [],
+      usage_reports: [],
     };
   }
   const raw = typeof res.data === "object" && res.data !== null ? (res.data as Record<string, unknown>) : {};
@@ -420,8 +434,12 @@ export async function readProvidersSnapshot(
     errorMessage: null,
     observed_at: raw.observed_at ?? null,
     read_only: raw.read_only ?? true,
+    host_mode: raw.host_mode ?? "local_builder",
+    usage_stale: raw.usage_stale ?? false,
     health: raw.health ?? null,
     agents: agentsRaw,
+    connections: Array.isArray(raw.connections) ? raw.connections : [],
+    usage_reports: Array.isArray(raw.usage_reports) ? raw.usage_reports : [],
   });
   if (!parsed.success) {
     return {
@@ -429,11 +447,217 @@ export async function readProvidersSnapshot(
       errorMessage: "Unexpected providers payload from order-up-server.",
       observed_at: null,
       read_only: true,
+      host_mode: "local_builder",
+      usage_stale: false,
       health: null,
       agents: null,
+      connections: [],
+      usage_reports: [],
     };
   }
   return parsed.data;
+}
+
+export async function readProviderConnections(
+  input: { refresh?: boolean } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ProviderConnectionsResult> {
+  const path = input.refresh
+    ? "/api/v1/providers/connections?refresh=true"
+    : "/api/v1/providers/connections";
+  const res = await getJson(path, input.refresh ? 15_000 : 6_000, env);
+  if (!res.ok) {
+    return {
+      reachable: false,
+      errorMessage: res.error,
+      observed_at: null,
+      host_mode: "local_builder",
+      usage_stale: false,
+      connections: [],
+      usage_reports: [],
+    };
+  }
+  const parsed = providerConnectionsResult.safeParse({
+    reachable: true,
+    errorMessage: null,
+    ...(typeof res.data === "object" && res.data !== null ? res.data : {}),
+  });
+  if (!parsed.success) {
+    return {
+      reachable: false,
+      errorMessage: "Unexpected provider connections payload from order-up-server.",
+      observed_at: null,
+      host_mode: "local_builder",
+      usage_stale: false,
+      connections: [],
+      usage_reports: [],
+    };
+  }
+  return parsed.data;
+}
+
+export async function verifyProviderConnection(
+  input: { provider_id: string; model?: string },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<VerifyProviderResult> {
+  try {
+    const encoded = encodeURIComponent(input.provider_id.trim());
+    const reply = await orderUpPost(
+      `/api/v1/providers/${encoded}/verify`,
+      input.model ? { model: input.model } : {},
+      { timeoutMs: 190_000, env },
+    );
+    if (reply.status < 200 || reply.status >= 300) {
+      return {
+        ok: false,
+        errorMessage: extractErrorMessage(
+          reply.body,
+          `order-up-server rejected provider verification (HTTP ${reply.status})`,
+        ),
+        connection: null,
+      };
+    }
+    const parsed = providerConnectionSnapshot.safeParse(JSON.parse(reply.body));
+    if (!parsed.success) {
+      return {
+        ok: false,
+        errorMessage: "Unexpected verification response from order-up-server.",
+        connection: null,
+      };
+    }
+    return verifyProviderResult.parse({ ok: true, errorMessage: null, connection: parsed.data });
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : String(err),
+      connection: null,
+    };
+  }
+}
+
+function parseOnboardingResponse(
+  status: number,
+  body: string,
+  fallbackAction: string,
+): OnboardingSessionResult {
+  if (status < 200 || status >= 300) {
+    return {
+      ok: false,
+      errorMessage: extractErrorMessage(body, `order-up-server rejected ${fallbackAction} (HTTP ${status})`),
+      session: null,
+    };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(body);
+  } catch {
+    return {
+      ok: false,
+      errorMessage: `order-up-server returned invalid JSON for ${fallbackAction}.`,
+      session: null,
+    };
+  }
+  const parsed = persistedOnboardingSession.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      errorMessage: `Unexpected onboarding session response for ${fallbackAction}.`,
+      session: null,
+    };
+  }
+  return onboardingSessionResult.parse({ ok: true, errorMessage: null, session: parsed.data });
+}
+
+export async function startProviderOnboarding(
+  input: {
+    provider_id: string;
+    uses: ConnectionUse[];
+    mechanism: AuthMechanismKind;
+    ttl_secs?: number;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<OnboardingSessionResult> {
+  try {
+    const reply = await orderUpPost("/api/v1/providers/onboarding/start", input, {
+      timeoutMs: 10_000,
+      env,
+    });
+    return parseOnboardingResponse(reply.status, reply.body, "onboarding start");
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : String(err),
+      session: null,
+    };
+  }
+}
+
+export async function getProviderOnboarding(
+  input: { session_id: string },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<OnboardingSessionResult> {
+  const encoded = encodeURIComponent(input.session_id.trim());
+  const res = await getJson(`/api/v1/providers/onboarding/${encoded}`, 8_000, env);
+  if (!res.ok) {
+    return { ok: false, errorMessage: res.error, session: null };
+  }
+  const parsed = persistedOnboardingSession.safeParse(res.data);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      errorMessage: "Unexpected onboarding session payload from order-up-server.",
+      session: null,
+    };
+  }
+  return { ok: true, errorMessage: null, session: parsed.data };
+}
+
+export async function submitProviderOnboarding(
+  input: {
+    session_id: string;
+    api_key?: string;
+    account_label?: string;
+    verify_coding?: boolean;
+    retry_verification?: boolean;
+    model?: string;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<OnboardingSessionResult> {
+  try {
+    const { session_id, ...payload } = input;
+    const encoded = encodeURIComponent(session_id.trim());
+    const reply = await orderUpPost(`/api/v1/providers/onboarding/${encoded}/submit`, payload, {
+      timeoutMs: 190_000,
+      env,
+    });
+    return parseOnboardingResponse(reply.status, reply.body, "onboarding submit");
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : String(err),
+      session: null,
+    };
+  }
+}
+
+export async function cancelProviderOnboarding(
+  input: { session_id: string },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<OnboardingSessionResult> {
+  try {
+    const encoded = encodeURIComponent(input.session_id.trim());
+    const reply = await orderUpPost(`/api/v1/providers/onboarding/${encoded}/cancel`, {}, {
+      timeoutMs: 10_000,
+      env,
+    });
+    return parseOnboardingResponse(reply.status, reply.body, "onboarding cancel");
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: err instanceof Error ? err.message : String(err),
+      session: null,
+    };
+  }
 }
 
 export async function readLessons(
@@ -607,6 +831,28 @@ export const scheduleSnapshotHandler = () => readScheduleSnapshot();
 export const fastRunsHandler = (input: { limit?: number; stage?: string } = {}) => readFastRuns(input);
 export const providersSnapshotHandler = (input: { refresh?: boolean } = {}) =>
   readProvidersSnapshot(input);
+export const providerConnectionsHandler = (input: { refresh?: boolean } = {}) =>
+  readProviderConnections(input);
+export const providerVerifyHandler = (input: { provider_id: string; model?: string }) =>
+  verifyProviderConnection(input);
+export const providerOnboardingStartHandler = (input: {
+  provider_id: string;
+  uses: ConnectionUse[];
+  mechanism: AuthMechanismKind;
+  ttl_secs?: number;
+}) => startProviderOnboarding(input);
+export const providerOnboardingGetHandler = (input: { session_id: string }) =>
+  getProviderOnboarding(input);
+export const providerOnboardingSubmitHandler = (input: {
+  session_id: string;
+  api_key?: string;
+  account_label?: string;
+  verify_coding?: boolean;
+  retry_verification?: boolean;
+  model?: string;
+}) => submitProviderOnboarding(input);
+export const providerOnboardingCancelHandler = (input: { session_id: string }) =>
+  cancelProviderOnboarding(input);
 export const lessonsHandler = (
   input: { target?: string; unconsolidated?: boolean; limit?: number } = {},
 ) => readLessons(input);

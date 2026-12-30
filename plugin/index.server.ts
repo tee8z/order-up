@@ -43,6 +43,12 @@ import {
   orderUpLaunchEval,
   orderUpLessons,
   orderUpModelsPerformance,
+  orderUpProviderConnections,
+  orderUpProviderOnboardingCancel,
+  orderUpProviderOnboardingGet,
+  orderUpProviderOnboardingStart,
+  orderUpProviderOnboardingSubmit,
+  orderUpProviderVerify,
   orderUpProviders,
   orderUpRuns,
   orderUpSchedule,
@@ -57,6 +63,12 @@ import {
   launchEvalHandler,
   lessonsHandler,
   modelsPerformanceHandler,
+  providerConnectionsHandler,
+  providerOnboardingCancelHandler,
+  providerOnboardingGetHandler,
+  providerOnboardingStartHandler,
+  providerOnboardingSubmitHandler,
+  providerVerifyHandler,
   providersSnapshotHandler,
   scheduleSnapshotHandler,
   verifiedAutonomyHandler,
@@ -106,6 +118,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(orderUpSchedule, scheduleSnapshotHandler);
   server.handle(orderUpRuns, fastRunsHandler);
   server.handle(orderUpProviders, providersSnapshotHandler);
+  server.handle(orderUpProviderConnections, providerConnectionsHandler);
+  server.handle(orderUpProviderVerify, providerVerifyHandler);
+  server.handle(orderUpProviderOnboardingStart, providerOnboardingStartHandler);
+  server.handle(orderUpProviderOnboardingGet, providerOnboardingGetHandler);
+  server.handle(orderUpProviderOnboardingSubmit, providerOnboardingSubmitHandler);
+  server.handle(orderUpProviderOnboardingCancel, providerOnboardingCancelHandler);
   server.handle(orderUpLessons, lessonsHandler);
   server.handle(orderUpConsolidationBrief, consolidationBriefHandler);
   server.handle(orderUpCatchupState, catchupStateHandler);

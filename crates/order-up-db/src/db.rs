@@ -1741,6 +1741,44 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn list_provider_connections(
+        &self,
+    ) -> Result<Vec<crate::provider_onboarding::StoredProviderConnection>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::provider_onboarding::list_provider_connections(snap.conn()).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn get_provider_connection(
+        &self,
+        provider_id: order_up_core::provider_onboarding::ProviderInstanceId,
+    ) -> Result<Option<crate::provider_onboarding::StoredProviderConnection>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::provider_onboarding::get_provider_connection(snap.conn(), &provider_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn get_onboarding_session_for_operator(
+        &self,
+        session_id: String,
+        operator: String,
+        now_unix: i64,
+    ) -> Result<crate::provider_onboarding::OnboardingSessionLookup> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::provider_onboarding::get_onboarding_session_for_operator(
+            snap.conn(),
+            &session_id,
+            &operator,
+            now_unix,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
     pub async fn paseo_binding_by_submission(
         &self,
         owner: &str,

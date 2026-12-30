@@ -243,6 +243,27 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/models/performance", get(api::models_performance))
         .route("/api/v1/schedule", get(api::schedule_snapshot))
         .route("/api/v1/providers", get(api::providers))
+        .route(
+            "/api/v1/providers/connections",
+            get(api::provider_connections),
+        )
+        .route("/api/v1/providers/{id}/verify", post(api::verify_provider))
+        .route(
+            "/api/v1/providers/onboarding/start",
+            post(api::start_provider_onboarding),
+        )
+        .route(
+            "/api/v1/providers/onboarding/{session_id}",
+            get(api::get_provider_onboarding),
+        )
+        .route(
+            "/api/v1/providers/onboarding/{session_id}/submit",
+            post(api::submit_provider_onboarding),
+        )
+        .route(
+            "/api/v1/providers/onboarding/{session_id}/cancel",
+            post(api::cancel_provider_onboarding),
+        )
         .route("/api/v1/operations/{id}", get(api::operation_status))
         // Outer middleware order: count -> Host allow-list (421) -> write/CSRF guard (405/403)
         .layer(middleware::from_fn_with_state(
