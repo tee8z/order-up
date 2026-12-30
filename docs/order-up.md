@@ -225,7 +225,8 @@ Shadow mode never mutates runs, branches, or pull requests.
 
 When `paseo_thread_enabled` is `true`, the controller maintains one dedicated `"Order Up Expediter"` Paseo thread (`order-up.role=workstream-expediter`) for status overviews and follow-ups only.
 The controller posts to that thread only when new proposals fire and never interrupts an active turn.
-Once the thread reaches `thread_max_turns` (default `40`) or `thread_max_age_secs` (default 7 days) while idle, the controller archives it and opens a fresh thread seeded from SQLite.
+Once the thread reaches `thread_max_turns` (default `40`) or `thread_max_age_secs` (default 7 days) while idle, the controller opens a fresh thread seeded from SQLite.
+It advances the durable thread pointer once and retains the previous thread without calling unconditional archive.
 
 Configure or disable the expediter in the controller `config.json`:
 

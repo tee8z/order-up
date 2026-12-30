@@ -85,8 +85,9 @@ pub use durable_splits::{
 };
 pub use evals::{persist_eval_run_to_sqlite_path, DbModelPerformance};
 pub use expediter::{
-    ExpediterSweepInputs, ExpediterSweepOutcome, ExpediterSweepRecorded, RecordExpediterSweepInput,
-    RecordExpediterSweepRequest, RecordExpediterThreadInput, RecordExpediterThreadRequest,
+    ExpectedExpediterLedger, ExpediterSweepInputs, ExpediterSweepOutcome, ExpediterSweepRecorded,
+    RecordExpediterSweepInput, RecordExpediterSweepRequest, RecordExpediterThreadInput,
+    RecordExpediterThreadRequest,
 };
 pub use forecasts::ForecastReadDb;
 pub use harness::{
