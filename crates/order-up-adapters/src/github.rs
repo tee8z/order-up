@@ -310,6 +310,14 @@ pub struct LandingPrInfo {
     pub squash_commit_body: Option<String>,
 }
 
+/// Result returned by GitHub's `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrBranchUpdateAccepted {
+    /// True when GitHub accepted the asynchronous branch update (`202 Accepted`).
+    pub accepted: bool,
+    pub message: Option<String>,
+}
+
 /// Outcome matched inside Rust cargo test step logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestOutcome {
@@ -622,6 +630,20 @@ pub trait GitHub: Send + Sync {
         number: u64,
         expected_head_sha: &str,
     ) -> AdapterResult<()>;
+
+    /// Invoke GitHub's `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch`
+    /// guarded by `expected_head_sha`.
+    async fn update_pr_branch(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        Err(AdapterError::refused(
+            None,
+            "PR branch update is not supported by this GitHub client",
+        ))
+    }
 
     /// Read the current draft description only if the assigned PR still matches.
     async fn draft_body(
@@ -2621,6 +2643,38 @@ impl GitHub for GhCliClient {
             )
             .await?;
         verify_mark_pr_ready_response(&mutated)
+    }
+
+    async fn update_pr_branch(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        validate_expected_head_sha(expected_head_sha, "update PR branch")?;
+        let path = format!("repos/{repository}/pulls/{number}/update-branch");
+        let resp = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    "--method".into(),
+                    "PUT".into(),
+                    path,
+                    "-f".into(),
+                    format!("expected_head_sha={expected_head_sha}"),
+                ],
+                Duration::from_secs(60),
+                None,
+            )
+            .await?;
+        let message = resp
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        Ok(PrBranchUpdateAccepted {
+            accepted: true,
+            message,
+        })
     }
 
     async fn draft_body(

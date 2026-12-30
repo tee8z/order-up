@@ -85,6 +85,226 @@ fn to_pr_merge_method(method: MergeMethod) -> PrMergeMethod {
     }
 }
 
+/// True when the Land Queue should prefer GitHub's server-side `update-branch`
+/// (which produces a GitHub-signed merge commit) over an unsigned local rebase.
+fn should_use_github_update_branch(
+    enforce_signing: bool,
+    signing_key: Option<&Path>,
+    profile: &TargetProfile,
+) -> bool {
+    let require_signed_commits = profile
+        .merge
+        .active_auto_bounds()
+        .is_some_and(|b| b.require_signed_commits);
+    !enforce_signing
+        && signing_key.is_none()
+        && require_signed_commits
+        && profile.effective_merge_method() != MergeMethod::Rebase
+}
+
+enum GithubBranchUpdateOutcome {
+    Updated {
+        new_head: String,
+        effective_patch_id: String,
+    },
+    FallbackToLocalRebase,
+    Stopped(AdvanceOutcome),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_github_update_branch(
+    deps: &LandQueueDeps,
+    entry: &LandQueueEntry,
+    work_dir: &Path,
+    remote_url: &str,
+    latest_base: &str,
+    pr_head: &str,
+    recorded_patch_id: Option<&str>,
+    enforced_patch_id: Option<&str>,
+    mut effective_patch_id: String,
+    cancel: &CancellationToken,
+) -> Result<GithubBranchUpdateOutcome> {
+    // Re-verify active state and expected effective head before requesting a
+    // server-side GitHub branch update so cancelled or drifted entries are never mutated.
+    match deps
+        .db
+        .update_land_queue_state_if_effective_head(
+            UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Rebasing,
+                rebased_head: None,
+                patch_id: None,
+                reason: Some(format!(
+                    "Updating `{}` on GitHub onto `{}` to preserve signed commits.",
+                    entry.branch,
+                    short(latest_base),
+                )),
+                failing_checks: Some(Vec::new()),
+                batch_id: None,
+                failure_card: None,
+            },
+            pr_head.to_owned(),
+        )
+        .await?
+    {
+        LandQueueHeadGuardOutcome::Updated => {}
+        LandQueueHeadGuardOutcome::NotActive => {
+            return Ok(GithubBranchUpdateOutcome::Stopped(
+                AdvanceOutcome::Cancelled,
+            ));
+        }
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => {
+            return Err(effective_head_drift_refusal(
+                "before GitHub update-branch",
+                &actual_effective_head,
+                pr_head,
+            ));
+        }
+    }
+
+    match deps
+        .github
+        .update_pr_branch(&entry.repository, entry.pr_number, pr_head)
+        .await
+    {
+        Ok(resp) if resp.accepted => {}
+        Ok(resp) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                repo = %entry.repository,
+                pr = entry.pr_number,
+                message = ?resp.message,
+                "order-up land queue: GitHub update-branch was not accepted; falling back to local rebase"
+            );
+            return Ok(GithubBranchUpdateOutcome::FallbackToLocalRebase);
+        }
+        Err(err) => {
+            tracing::warn!(
+                entry_id = entry.id,
+                repo = %entry.repository,
+                pr = entry.pr_number,
+                error = %err,
+                "order-up land queue: GitHub update-branch unavailable or failed; falling back to local rebase"
+            );
+            return Ok(GithubBranchUpdateOutcome::FallbackToLocalRebase);
+        }
+    }
+
+    // GitHub's update-branch returns 202 Accepted asynchronously; fetch until the remote
+    // branch advances past `pr_head` within a bounded backoff window.
+    let mut new_head = None;
+    for attempt in 0..=SKILL_POST_PUSH_REINSPECT_DELAYS.len() {
+        if cancel.is_cancelled() {
+            return Ok(GithubBranchUpdateOutcome::Stopped(
+                AdvanceOutcome::Cancelled,
+            ));
+        }
+        if attempt > 0 {
+            if let Some(delay) = SKILL_POST_PUSH_REINSPECT_DELAYS.get(attempt - 1) {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Ok(GithubBranchUpdateOutcome::Stopped(AdvanceOutcome::Cancelled));
+                    }
+                    _ = tokio::time::sleep(*delay) => {}
+                }
+            }
+        }
+        if let Ok(fetched) = deps
+            .git
+            .fetch_branch(work_dir, remote_url, &entry.branch)
+            .await
+        {
+            if fetched != pr_head {
+                new_head = Some(fetched);
+                break;
+            }
+        }
+    }
+
+    let Some(new_head) = new_head else {
+        tracing::warn!(
+            entry_id = entry.id,
+            repo = %entry.repository,
+            pr = entry.pr_number,
+            head = %short(pr_head),
+            "order-up land queue: GitHub update-branch did not advance remote head in time; falling back to local rebase"
+        );
+        return Ok(GithubBranchUpdateOutcome::FallbackToLocalRebase);
+    };
+
+    // Durably record the controller-triggered head before advancing state so an
+    // interrupted tick recognizes `new_head` as our own update.
+    store_pending_push_head(deps, entry.id, &new_head).await?;
+    record_controller_head(deps, entry.id, pr_head).await?;
+
+    let post_patch_id = deps.git.patch_id(work_dir, latest_base, &new_head).await?;
+    if let Some(expected) = enforced_patch_id {
+        if post_patch_id != expected {
+            clear_pending_push_head(deps, entry.id).await;
+            let reason = format!(
+                "PATCH_CHANGED: GitHub update-branch on `{}` onto `{}` changed the reviewed patch ({} != {}); fresh verification and independent review required.",
+                short(pr_head),
+                short(latest_base),
+                short(&post_patch_id),
+                short(expected),
+            );
+            fail_merge(
+                deps,
+                entry,
+                &new_head,
+                FailureKind::Other,
+                reason,
+                0,
+                Some("Request a fresh independent review on the current PR head (kind=\"review\") or inspect the diff before re-queuing.".to_owned()),
+            )
+            .await;
+            return Ok(GithubBranchUpdateOutcome::Stopped(AdvanceOutcome::Dequeued));
+        }
+    } else if !post_patch_id.is_empty() {
+        effective_patch_id = post_patch_id;
+    }
+
+    let persisted = deps
+        .db
+        .update_land_queue_state_if_effective_head(
+            UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::Rebasing,
+                rebased_head: Some(new_head.clone()),
+                patch_id: if recorded_patch_id.is_some() {
+                    None
+                } else {
+                    (!effective_patch_id.is_empty()).then_some(effective_patch_id.clone())
+                },
+                reason: None,
+                failing_checks: None,
+                batch_id: None,
+                failure_card: None,
+            },
+            pr_head.to_owned(),
+        )
+        .await?;
+    clear_pending_push_head(deps, entry.id).await;
+    match persisted {
+        LandQueueHeadGuardOutcome::Updated => Ok(GithubBranchUpdateOutcome::Updated {
+            new_head,
+            effective_patch_id,
+        }),
+        LandQueueHeadGuardOutcome::NotActive => Ok(GithubBranchUpdateOutcome::Stopped(
+            AdvanceOutcome::Cancelled,
+        )),
+        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+            actual_effective_head,
+        } => Err(effective_head_drift_refusal(
+            "after GitHub update-branch",
+            &actual_effective_head,
+            pr_head,
+        )),
+    }
+}
+
 /// Dependencies required by the Land Queue processor.
 #[derive(Clone)]
 pub struct LandQueueDeps {
@@ -3388,44 +3608,80 @@ async fn process_single_entry(
         deps.git.checkout_detach(&work_dir, &pr_head).await?;
         (pr_head.clone(), None)
     } else {
-        match deps
-            .git
-            .rebase_onto(
+        let github_updated = if should_use_github_update_branch(
+            deps.enforce_signing,
+            deps.config.signing_key.as_deref(),
+            profile,
+        ) {
+            match try_github_update_branch(
+                deps,
+                entry,
                 &work_dir,
-                RebaseRequest {
-                    onto: &latest_base,
-                    upstream_base: &old_base,
-                    head: &pr_head,
-                    sign: deps.enforce_signing,
-                    signing_key: deps.config.signing_key.as_deref(),
-                    signoff: profile.signoff,
-                },
+                &remote_url,
+                &latest_base,
+                &pr_head,
+                recorded_patch_id,
+                enforced_patch_id,
+                effective_patch_id.clone(),
+                &cancel,
             )
             .await?
-        {
-            RebaseOutcome::Clean { new_head } => {
-                let mut replaced_head = None;
-                if new_head != pr_head {
-                    // Verify the rebased diff still matches the originally reviewed/verified
-                    // patch before force-pushing or advancing. A silent 3-way merge change
-                    // on a reviewed run PR or across successive base advances must stop for
-                    // fresh independent review. For a manually queued PR undergoing its first
-                    // land-queue rebase before initial verification, record the post-rebase
-                    // patch so subsequent recovery rebases enforce that verified patch.
-                    let post_patch_id = deps
-                        .git
-                        .patch_id(&work_dir, &latest_base, &new_head)
-                        .await?;
-                    if let Some(expected) = enforced_patch_id {
-                        if post_patch_id != expected {
-                            let reason = format!(
+            {
+                GithubBranchUpdateOutcome::Updated {
+                    new_head,
+                    effective_patch_id: updated_patch,
+                } => {
+                    effective_patch_id = updated_patch;
+                    Some((new_head, Some(pr_head.clone())))
+                }
+                GithubBranchUpdateOutcome::FallbackToLocalRebase => None,
+                GithubBranchUpdateOutcome::Stopped(outcome) => return Ok(outcome),
+            }
+        } else {
+            None
+        };
+
+        if let Some(result) = github_updated {
+            result
+        } else {
+            match deps
+                .git
+                .rebase_onto(
+                    &work_dir,
+                    RebaseRequest {
+                        onto: &latest_base,
+                        upstream_base: &old_base,
+                        head: &pr_head,
+                        sign: deps.enforce_signing,
+                        signing_key: deps.config.signing_key.as_deref(),
+                        signoff: profile.signoff,
+                    },
+                )
+                .await?
+            {
+                RebaseOutcome::Clean { new_head } => {
+                    let mut replaced_head = None;
+                    if new_head != pr_head {
+                        // Verify the rebased diff still matches the originally reviewed/verified
+                        // patch before force-pushing or advancing. A silent 3-way merge change
+                        // on a reviewed run PR or across successive base advances must stop for
+                        // fresh independent review. For a manually queued PR undergoing its first
+                        // land-queue rebase before initial verification, record the post-rebase
+                        // patch so subsequent recovery rebases enforce that verified patch.
+                        let post_patch_id = deps
+                            .git
+                            .patch_id(&work_dir, &latest_base, &new_head)
+                            .await?;
+                        if let Some(expected) = enforced_patch_id {
+                            if post_patch_id != expected {
+                                let reason = format!(
                                 "PATCH_CHANGED: rebasing `{}` onto `{}` changed the reviewed patch ({} != {}); fresh verification and independent review required.",
                                 short(&pr_head),
                                 short(&latest_base),
                                 short(&post_patch_id),
                                 short(expected),
                             );
-                            fail_merge(
+                                fail_merge(
                                 deps,
                                 entry,
                                 &pr_head,
@@ -3435,119 +3691,120 @@ async fn process_single_entry(
                                 Some("Request a fresh independent review on the current PR head (kind=\"review\") or inspect the diff before re-queuing.".to_owned()),
                             )
                             .await;
-                            return Ok(AdvanceOutcome::Dequeued);
+                                return Ok(AdvanceOutcome::Dequeued);
+                            }
+                        } else if !post_patch_id.is_empty() {
+                            effective_patch_id = post_patch_id;
                         }
-                    } else if !post_patch_id.is_empty() {
-                        effective_patch_id = post_patch_id;
-                    }
-                    // Re-verify active state and expected effective head immediately before
-                    // pushing so a cancelled or drifted PR branch is never force-pushed on GitHub.
-                    match deps
-                        .db
-                        .update_land_queue_state_if_effective_head(
-                            UpdateLandQueueStateRequest {
-                                id: entry.id,
-                                state: LandQueueState::Rebasing,
-                                rebased_head: None,
-                                patch_id: None,
-                                reason: Some(format!(
-                                    "Pushing rebased commit `{}` to `{}`.",
-                                    &new_head[..new_head.len().min(8)],
-                                    entry.branch
-                                )),
-                                failing_checks: Some(Vec::new()),
-                                batch_id: None,
-                                failure_card: None,
-                            },
-                            pr_head.clone(),
-                        )
-                        .await?
-                    {
-                        LandQueueHeadGuardOutcome::Updated => {}
-                        LandQueueHeadGuardOutcome::NotActive => {
-                            return Ok(AdvanceOutcome::Cancelled);
-                        }
-                        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
-                            actual_effective_head,
-                        } => {
-                            return Err(effective_head_drift_refusal(
-                                "before force-push",
-                                &actual_effective_head,
-                                &pr_head,
-                            ));
-                        }
-                    }
-                    // Record the intended push SHA and the immediately preceding controller-owned
-                    // head durably BEFORE pushing so an ambiguous `force_push_lease` failure or a
-                    // successive rebase after `pr_watch` updates `published_head` stays recognized.
-                    store_pending_push_head(deps, entry.id, &new_head).await?;
-                    record_controller_head(deps, entry.id, &pr_head).await?;
-                    deps.git
-                        .force_push_lease(&work_dir, &new_head, &entry.branch, &pr_head)
-                        .await?;
-                    replaced_head = Some(pr_head.clone());
-                    // Atomically advance `rebased_head` from `pr_head` -> `new_head` immediately
-                    // after push, preserving the originally reviewed `patch_id` across rebases.
-                    let persisted = deps
-                        .db
-                        .update_land_queue_state_if_effective_head(
-                            UpdateLandQueueStateRequest {
-                                id: entry.id,
-                                state: LandQueueState::Rebasing,
-                                rebased_head: Some(new_head.clone()),
-                                patch_id: if recorded_patch_id.is_some() {
-                                    None
-                                } else {
-                                    (!effective_patch_id.is_empty())
-                                        .then_some(effective_patch_id.clone())
+                        // Re-verify active state and expected effective head immediately before
+                        // pushing so a cancelled or drifted PR branch is never force-pushed on GitHub.
+                        match deps
+                            .db
+                            .update_land_queue_state_if_effective_head(
+                                UpdateLandQueueStateRequest {
+                                    id: entry.id,
+                                    state: LandQueueState::Rebasing,
+                                    rebased_head: None,
+                                    patch_id: None,
+                                    reason: Some(format!(
+                                        "Pushing rebased commit `{}` to `{}`.",
+                                        &new_head[..new_head.len().min(8)],
+                                        entry.branch
+                                    )),
+                                    failing_checks: Some(Vec::new()),
+                                    batch_id: None,
+                                    failure_card: None,
                                 },
-                                reason: None,
-                                failing_checks: None,
-                                batch_id: None,
-                                failure_card: None,
-                            },
-                            pr_head.clone(),
-                        )
-                        .await?;
-                    clear_pending_push_head(deps, entry.id).await;
-                    match persisted {
-                        LandQueueHeadGuardOutcome::Updated => {}
-                        LandQueueHeadGuardOutcome::NotActive => {
-                            return Ok(AdvanceOutcome::Cancelled);
+                                pr_head.clone(),
+                            )
+                            .await?
+                        {
+                            LandQueueHeadGuardOutcome::Updated => {}
+                            LandQueueHeadGuardOutcome::NotActive => {
+                                return Ok(AdvanceOutcome::Cancelled);
+                            }
+                            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                                actual_effective_head,
+                            } => {
+                                return Err(effective_head_drift_refusal(
+                                    "before force-push",
+                                    &actual_effective_head,
+                                    &pr_head,
+                                ));
+                            }
                         }
-                        LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
-                            actual_effective_head,
-                        } => {
-                            return Err(effective_head_drift_refusal(
-                                "after force-push",
-                                &actual_effective_head,
-                                &pr_head,
-                            ));
+                        // Record the intended push SHA and the immediately preceding controller-owned
+                        // head durably BEFORE pushing so an ambiguous `force_push_lease` failure or a
+                        // successive rebase after `pr_watch` updates `published_head` stays recognized.
+                        store_pending_push_head(deps, entry.id, &new_head).await?;
+                        record_controller_head(deps, entry.id, &pr_head).await?;
+                        deps.git
+                            .force_push_lease(&work_dir, &new_head, &entry.branch, &pr_head)
+                            .await?;
+                        replaced_head = Some(pr_head.clone());
+                        // Atomically advance `rebased_head` from `pr_head` -> `new_head` immediately
+                        // after push, preserving the originally reviewed `patch_id` across rebases.
+                        let persisted = deps
+                            .db
+                            .update_land_queue_state_if_effective_head(
+                                UpdateLandQueueStateRequest {
+                                    id: entry.id,
+                                    state: LandQueueState::Rebasing,
+                                    rebased_head: Some(new_head.clone()),
+                                    patch_id: if recorded_patch_id.is_some() {
+                                        None
+                                    } else {
+                                        (!effective_patch_id.is_empty())
+                                            .then_some(effective_patch_id.clone())
+                                    },
+                                    reason: None,
+                                    failing_checks: None,
+                                    batch_id: None,
+                                    failure_card: None,
+                                },
+                                pr_head.clone(),
+                            )
+                            .await?;
+                        clear_pending_push_head(deps, entry.id).await;
+                        match persisted {
+                            LandQueueHeadGuardOutcome::Updated => {}
+                            LandQueueHeadGuardOutcome::NotActive => {
+                                return Ok(AdvanceOutcome::Cancelled);
+                            }
+                            LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                                actual_effective_head,
+                            } => {
+                                return Err(effective_head_drift_refusal(
+                                    "after force-push",
+                                    &actual_effective_head,
+                                    &pr_head,
+                                ));
+                            }
                         }
                     }
+                    (new_head, replaced_head)
                 }
-                (new_head, replaced_head)
-            }
-            RebaseOutcome::Conflict {
-                detail,
-                conflicting_files,
-                conflict_diff,
-            } => {
-                handle_direct_rebase_conflict(
-                    deps,
-                    profile,
-                    entry,
-                    &work_dir,
-                    &old_base,
-                    &latest_base,
-                    &pr_head,
-                    &detail,
+                RebaseOutcome::Conflict {
+                    detail,
                     conflicting_files,
                     conflict_diff,
-                    false,
-                )
-                .await;
-                return Ok(AdvanceOutcome::Dequeued);
+                } => {
+                    handle_direct_rebase_conflict(
+                        deps,
+                        profile,
+                        entry,
+                        &work_dir,
+                        &old_base,
+                        &latest_base,
+                        &pr_head,
+                        &detail,
+                        conflicting_files,
+                        conflict_diff,
+                        false,
+                    )
+                    .await;
+                    return Ok(AdvanceOutcome::Dequeued);
+                }
             }
         }
     };
@@ -10980,5 +11237,86 @@ deployment = "None"
             check_skill_published_head(Some(&h1), &h0, &h0, &[&h1, &h0]),
             SkillPublishedHeadCheck::Valid
         );
+    }
+
+    #[test]
+    fn should_use_github_update_branch_checks_signing_bounds_and_merge_method() {
+        let profile_with =
+            |bounds_enabled: bool, require_signed: bool, merge_method: Option<MergeMethod>| {
+                TargetProfile {
+                    name: "Demo".into(),
+                    project: "DEMO".into(),
+                    repository: "acme/demo".into(),
+                    branch: "main".into(),
+                    status_context: None,
+                    deployment: "Manual".into(),
+                    manifest: None,
+                    signoff: false,
+                    merge_method,
+                    merge: order_up_core::git_queue::MergePolicy {
+                        auto_bounds: Some(order_up_core::git_queue::AutoMergeBounds {
+                            enabled: bounds_enabled,
+                            require_signed_commits: require_signed,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    post_review_comment: false,
+                    allow_root_agents_md_edits: false,
+                    auto_open_pr: true,
+                    policy_review: None,
+                    required_actions_checks: None,
+                    dreams: Default::default(),
+                    areas: Default::default(),
+                    nightly: Default::default(),
+                    pr_advance: Default::default(),
+                    scorers: Default::default(),
+                }
+            };
+
+        // Unsigned controller + require_signed_commits + Squash/Merge => true.
+        assert!(should_use_github_update_branch(
+            false,
+            None,
+            &profile_with(true, true, None)
+        ));
+        assert!(should_use_github_update_branch(
+            false,
+            None,
+            &profile_with(true, true, Some(MergeMethod::Squash))
+        ));
+        assert!(should_use_github_update_branch(
+            false,
+            None,
+            &profile_with(true, true, Some(MergeMethod::Merge))
+        ));
+        // Rebase merge method => false.
+        assert!(!should_use_github_update_branch(
+            false,
+            None,
+            &profile_with(true, true, Some(MergeMethod::Rebase))
+        ));
+        // require_signed_commits disabled or auto_bounds disabled => false.
+        assert!(!should_use_github_update_branch(
+            false,
+            None,
+            &profile_with(true, false, Some(MergeMethod::Squash))
+        ));
+        assert!(!should_use_github_update_branch(
+            false,
+            None,
+            &profile_with(false, true, Some(MergeMethod::Squash))
+        ));
+        // Controller has local signing configured => false.
+        assert!(!should_use_github_update_branch(
+            true,
+            None,
+            &profile_with(true, true, Some(MergeMethod::Squash))
+        ));
+        assert!(!should_use_github_update_branch(
+            false,
+            Some(Path::new("/etc/order-up/signing.key")),
+            &profile_with(true, true, Some(MergeMethod::Squash))
+        ));
     }
 }

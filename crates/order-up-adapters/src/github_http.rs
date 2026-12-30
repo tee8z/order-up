@@ -24,10 +24,10 @@ use crate::github::{
     parse_rfc3339_utc, reduce_owner_reviews, test_step_regex, validate_expected_head_sha,
     validate_pr_lifecycle, verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary,
     CiFailureReason, CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub,
-    LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod,
-    PullRequestState, PullRequestView, RawInlineComment, RawOwnerReview, RequiredCiReport,
-    TestOutcome, ACTIONS_APP_ID, BRANCH_PREFIXES, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES,
-    MARK_PR_READY_GRAPHQL, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
+    LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrBranchUpdateAccepted, PrLifecycleReceipt,
+    PrMergeMethod, PullRequestState, PullRequestView, RawInlineComment, RawOwnerReview,
+    RequiredCiReport, TestOutcome, ACTIONS_APP_ID, BRANCH_PREFIXES, LANDING_PR_GRAPHQL,
+    LOG_TAIL_BYTES, MARK_PR_READY_GRAPHQL, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
 };
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -1654,6 +1654,30 @@ impl GitHub for HttpGitHubClient {
             .graphql_write(repository, MARK_PR_READY_GRAPHQL, json!({ "id": pr_id }))
             .await?;
         verify_mark_pr_ready_response(&mutated)
+    }
+
+    async fn update_pr_branch(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        self.require_write(repository, "update pull request branch")?;
+        validate_expected_head_sha(expected_head_sha, "update PR branch")?;
+        let resp = self
+            .send_write_request(
+                Method::PUT,
+                &format!("repos/{repository}/pulls/{number}/update-branch"),
+                Some(json!({ "expected_head_sha": expected_head_sha })),
+            )
+            .await?;
+        let accepted = resp.status() == StatusCode::ACCEPTED || resp.status() == StatusCode::OK;
+        let message = resp.json::<Value>().await.ok().and_then(|v| {
+            v.get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+        Ok(PrBranchUpdateAccepted { accepted, message })
     }
 
     async fn draft_body(

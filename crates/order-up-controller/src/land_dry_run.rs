@@ -16,8 +16,9 @@ use async_trait::async_trait;
 use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::github::{
     BranchPrMatch, CheckRunSummary, CiFailureReason, CommitChecksReport, CreateDraftPrRequest,
-    FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt,
-    PrMergeMethod, PullRequestState, PullRequestView, RequiredCiReport,
+    FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary,
+    PrBranchUpdateAccepted, PrLifecycleReceipt, PrMergeMethod, PullRequestState, PullRequestView,
+    RequiredCiReport,
 };
 use time::OffsetDateTime;
 
@@ -431,6 +432,22 @@ impl GitHub for DryRunGitHub {
         ))
     }
 
+    async fn update_pr_branch(
+        &self,
+        repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> AdapterResult<PrBranchUpdateAccepted> {
+        self.suppress(
+            "update_pr_branch",
+            format!("{repository}#{number}@{expected_head_sha}"),
+        );
+        Err(AdapterError::refused(
+            None,
+            format!("{DRY_RUN_SIMULATED}: updating PR branch is not allowed in dry-run"),
+        ))
+    }
+
     async fn update_pr_body(
         &self,
         repository: &str,
@@ -757,6 +774,7 @@ mod tests {
             .unwrap();
         g.comment_pr("example/demo", 7, "hi").await.unwrap();
         assert!(g.update_pr_base("example/demo", 7, "main").await.is_err());
+        assert!(g.update_pr_branch("example/demo", 7, HEAD).await.is_err());
         let ops: Vec<_> = g
             .ledger()
             .events()
@@ -766,7 +784,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ops, ["set_commit_status", "comment_pr", "update_pr_base"]);
+        assert_eq!(
+            ops,
+            [
+                "set_commit_status",
+                "comment_pr",
+                "update_pr_base",
+                "update_pr_branch"
+            ]
+        );
         assert_eq!(forge.writes.load(Ordering::SeqCst), 0);
     }
 
