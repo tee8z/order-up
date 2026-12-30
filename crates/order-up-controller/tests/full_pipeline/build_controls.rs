@@ -668,3 +668,74 @@ async fn changes_requested_block_the_candidate_and_replay_cannot_approve_a_new_h
     assert_eq!(count(&h.db).await, 1);
     close_writer(h.writer).await;
 }
+
+#[tokio::test]
+async fn paseo_pr_actions_on_approval_target_respect_named_review_draft_exclusion() {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let mut f = Fixture::new(Fault::None);
+    let host = ReviewHost::new(&f);
+    let intake = h.controller.buzz_intake().with_review_authority(&host);
+    let mut offer = Click::offer(&f);
+    offer.brief.reviewer = Some(host.reviewer.key.clone());
+    offer.record(&intake, &f).await.unwrap();
+    let signed = offer
+        .brief
+        .reviewed_task_instructions(host.reviewer.kitchen)
+        .unwrap();
+    Click::set_instructions(&mut f, 0, signed);
+    offer.accept(f.id(0)).record(&intake, &f).await.unwrap();
+    let run = intake
+        .hosted(Some(&f.host()), Delivery::Original, f.id(0))
+        .await
+        .unwrap();
+    let head = "a".repeat(40);
+    let branch = "order-up/named-review";
+    let pr_url = "https://github.com/example/demo/pull/42";
+    start_candidate(&h, &run, &head).await;
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run.clone(),
+        pr_url: Some(pr_url.into()),
+        published_head: Some(head.clone()),
+        published_branch: Some(branch.into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: run.clone(),
+        stage: "pr_open".into(),
+        summary: "Draft PR open for named review.".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let mut draft = register_open_pr(&h.github, 42, branch, &head);
+    draft.is_draft = true;
+    h.github.landing_prs.lock().unwrap().insert(42, draft);
+
+    let pub_err = h
+        .controller
+        .handle_rpc(json!({"action":"publish_pr","run_id":run,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        pub_err.to_string().contains("named review"),
+        "named review must block publish_pr on approval target, got: {pub_err}"
+    );
+    let merge_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":run,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        merge_err.to_string().contains("named review")
+            && !merge_err.to_string().contains("Approve head"),
+        "named review must block merge_pr on approval target, got: {merge_err}"
+    );
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}

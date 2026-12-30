@@ -581,23 +581,35 @@ The loopback endpoint `POST /api/v1/rpc` accepts `publish_pr`, `merge_pr` and
 `resume_pr` as actions. Supply only `action`, the original `run_id` and the
 full candidate SHA in `head`. The controller derives the repository, branch,
 PR and owner from its own records. Hosted controllers require GitHub writes
-and required CI checks. These actions apply to forge targets using review
-mode. They cannot act as an enrolled approver.
+and required CI checks. These actions never act as an enrolled approver.
+
+Review-mode forge targets accept all three actions. Person-only approval forge
+targets also accept `publish_pr` and `merge_pr` when the operator is an
+enrolled approver and `auto_open_pr` is enabled. Manual targets, mixed or
+agent approver targets, Git queue targets and `resume_pr` restrictions stay
+unchanged.
 
 - `publish_pr` queues a verified candidate for publication, retries a
-  publication awaiting attention or promotes an existing verified draft.
-  Promotion can write to GitHub even when merge simulation is enabled.
-- `merge_pr` requests landing with the controller's existing verification
-  and review evidence. It refuses dry-run mode. Inspect the Land Queue and
-  the forge for the final outcome. If the PR's landing was already dequeued
-  by a merge refusal (a legacy `MERGE_FAILED` entry or an exhausted merge
-  retry budget), the same request recovers it: see
-  [Merge refusal recovery](#merge-refusal-recovery).
-- `resume_pr` can recheck a retained draft once after an invalid verdict
-  or an interrupted hosted review. It requires a passing quick check and
-  the same task, open draft, branch, commit and target policy. Verification and independent review run
-  again on the same attempt. Changes requested during that review go back
-  to the owner. A failed review verdict needs a separate decision.
+  publication awaiting attention or promotes an existing verified draft on
+  review targets. On eligible person-only approval targets, it promotes only
+  an existing `pr_open` draft under the same verification, review, forge and
+  draft-only exclusion checks. It never starts new publication in approval
+  mode. Promotion can write to GitHub even when merge simulation is enabled.
+- `merge_pr` requests landing on review targets with the controller's existing
+  verification and review evidence. It refuses dry-run mode. Inspect the Land
+  Queue and the forge for the final outcome. If the PR's landing was already
+  dequeued by a merge refusal (a legacy `MERGE_FAILED` entry or an exhausted
+  merge retry budget), the same request recovers it: see
+  [Merge refusal recovery](#merge-refusal-recovery). On eligible person-only
+  approval targets, `merge_pr` never enrolls, approves or modifies approval
+  records. For a current reviewed ready PR it directs the owner to
+  **The Pass > Approve head**; otherwise it returns a safe refusal.
+- `resume_pr` stays restricted to review-mode forge targets. It can recheck a
+  retained draft once after an invalid verdict or an interrupted hosted review.
+  It requires a passing quick check and the same task, open draft, branch,
+  commit and target policy. Verification and independent review run again on
+  the same attempt. Changes requested during that review go back to the owner.
+  A failed review verdict needs a separate decision.
 
 When a verdict fails schema validation, `retry` uses that same check on the
 draft. It never sends the retained draft back to the coder for this failure.

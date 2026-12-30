@@ -1950,6 +1950,7 @@ struct MockGitHub {
     inspect_pr_transient_calls: Mutex<BTreeMap<usize, String>>,
     inspect_pr_async_hook: Mutex<Option<InspectPrAsyncHook>>,
     after_merge: Mutex<Option<AfterMergeHook>>,
+    after_comment: Mutex<Option<AfterMergeHook>>,
     merge_script: Mutex<std::collections::VecDeque<MergeScript>>,
     merge_attempts: AtomicUsize,
 }
@@ -1995,6 +1996,7 @@ impl MockGitHub {
             inspect_pr_transient_calls: Mutex::new(BTreeMap::new()),
             inspect_pr_async_hook: Mutex::new(None),
             after_merge: Mutex::new(None),
+            after_comment: Mutex::new(None),
             merge_script: Mutex::new(std::collections::VecDeque::new()),
             merge_attempts: AtomicUsize::new(0),
         }
@@ -2496,6 +2498,10 @@ impl GitHub for MockGitHub {
             .lock()
             .unwrap()
             .push((number, body.to_owned()));
+        let hook = self.after_comment.lock().unwrap().clone();
+        if let Some(cb) = hook {
+            cb(number);
+        }
         Ok(())
     }
 }
@@ -23383,6 +23389,895 @@ async fn paseo_pr_actions_never_impersonate_an_approver() {
         assert!(err.to_string().contains("review-based merging"));
     }
     assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+async fn auto_open_landing_harness(settings: &str, raw: bool) -> TestHarness {
+    let h = landing_harness(settings, raw).await;
+    let path = h.controller.config().projects_file.as_ref().unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains("auto_open_pr = false"));
+    std::fs::write(
+        path,
+        text.replace("auto_open_pr = false", "auto_open_pr = true"),
+    )
+    .unwrap();
+    h
+}
+
+async fn auto_open_reviewed_pr(h: &TestHarness) -> (String, String, String) {
+    let result = h
+        .controller
+        .handle_rpc(json!({
+            "action":"queue", "issue_id":92, "seq":1, "target_id":"demo"
+        }))
+        .await
+        .unwrap();
+    let id = result["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(h, &id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let head = run.head.unwrap();
+    let branch = run.published_branch.unwrap();
+    register_open_pr(&h.github, 42, &branch, &head);
+    h.github.ready_prs.lock().unwrap().clear();
+    (id, head, branch)
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_and_guide_merge() {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let (id, head, branch) = auto_open_reviewed_pr(&h).await;
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+
+    // Approval mode must never start new publication from `ready`.
+    let ready_run =
+        h.db.insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: 94_001,
+            identifier: "READY-94001".into(),
+            title: "Unpublished ready run".into(),
+            instructions: "Should not start publication in approval mode".into(),
+            fingerprint: "fp-ready-94001".into(),
+            target_id: "demo".into(),
+            profile_hash: run.profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: run.stage_hash.clone(),
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "ready".into(),
+            initial_summary: "Ready for publication".into(),
+        })
+        .await
+        .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: ready_run.run_id.clone(),
+        base: run.base.clone(),
+        head: Some(head.clone()),
+        tree: run.tree.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let pre_publish_err = h
+        .controller
+        .handle_rpc(json!({"action":"publish_pr","run_id":ready_run.run_id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        pre_publish_err
+            .to_string()
+            .contains("cannot start new publication"),
+        "{pre_publish_err}"
+    );
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id(&ready_run.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "ready"
+    );
+    let pre_merge_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":ready_run.run_id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        !pre_merge_err.to_string().contains("Approve head"),
+        "ineligible pre-PR run must not return Approve head guidance: {pre_merge_err}"
+    );
+
+    // Put PR #42 in draft state on the fake forge matching the exact reviewed head.
+    let mut draft = register_open_pr(&h.github, 42, &branch, &head);
+    draft.is_draft = true;
+    h.github.landing_prs.lock().unwrap().insert(42, draft);
+
+    // While still a draft, `merge_pr` returns a distinct safe refusal (not Approve head).
+    let draft_merge_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        draft_merge_err.to_string().contains("draft")
+            && !draft_merge_err.to_string().contains("Approve head"),
+        "draft PR must return a distinct safe refusal, got: {draft_merge_err}"
+    );
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+
+    // `publish_pr` promotes the existing eligible draft on a person-only approval target.
+    let promoted = h
+        .controller
+        .handle_rpc(json!({"action":"publish_pr","run_id":id,"head":head}))
+        .await
+        .unwrap();
+    assert_eq!(promoted["status"], "ready_for_review");
+    assert_eq!(promoted["head"], head);
+    assert_eq!(
+        h.github.ready_prs.lock().unwrap().as_slice(),
+        &[(42, head.clone())]
+    );
+    assert!(!h.github.landing_prs.lock().unwrap()[&42].is_draft);
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+
+    // `resume_pr` stays restricted to review-mode forge targets.
+    let resume_err = h
+        .controller
+        .handle_rpc(json!({"action":"resume_pr","run_id":id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        resume_err.to_string().contains("review-based merging"),
+        "resume_pr must stay restricted to review mode, got: {resume_err}"
+    );
+
+    // Now that the PR is eligible, current, reviewed, and ready, `merge_pr` returns
+    // actionable owner guidance to `The Pass > Approve head` without enrolling or approving.
+    let guide_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        guide_err.to_string().contains("The Pass > Approve head"),
+        "expected Approve head guidance, got: {guide_err}"
+    );
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    assert!(h
+        .db
+        .setting_value(&format!("git-approval:{id}:{}:{head}", run.attempt))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h
+        .db
+        .setting_value(&format!(
+            "land-authorization:{id}:{}:{head}:person:operator",
+            run.attempt
+        ))
+        .await
+        .unwrap()
+        .is_none());
+
+    // Once the human operator explicitly approves via The Pass (`enqueue`), `merge_pr`
+    // no longer instructs them to click Approve head.
+    h.controller
+        .handle_rpc(json!({"action":"enqueue","run_id":id,"head":head}))
+        .await
+        .unwrap();
+    let already_queued_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        already_queued_err
+            .to_string()
+            .contains("already queued or settled")
+            && !already_queued_err.to_string().contains("Approve head"),
+        "already-queued head must return distinct refusal, got: {already_queued_err}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_on_approval_target_reject_draft_only_exclusions_holds_and_policy_variants(
+) {
+    // 1. Policy variants that must stay rejected with the generic review-mode error.
+    for (label, settings, raw, auto_open) in [
+        (
+            "auto_open_pr disabled",
+            "merge='approval'\napprovers=['person:operator']",
+            false,
+            false,
+        ),
+        (
+            "operator not enrolled",
+            "merge='approval'\napprovers=['person:other']",
+            false,
+            true,
+        ),
+        (
+            "mixed approvers",
+            "merge='approval'\napprovers=['person:operator','agent:second']",
+            false,
+            true,
+        ),
+        (
+            "agent-only approver",
+            "merge='approval'\napprovers=['agent:second']",
+            false,
+            true,
+        ),
+        ("manual mode", "merge='manual'", false, true),
+        (
+            "git queue approval",
+            "merge='approval'\napprovers=['person:operator']",
+            true,
+            true,
+        ),
+    ] {
+        let h = if auto_open {
+            auto_open_landing_harness(settings, raw).await
+        } else {
+            landing_harness(settings, raw).await
+        };
+        let (id, head) = if raw {
+            reviewed_run(&h).await
+        } else if auto_open {
+            let (id, head, branch) = auto_open_reviewed_pr(&h).await;
+            let mut draft = register_open_pr(&h.github, 42, &branch, &head);
+            draft.is_draft = true;
+            h.github.landing_prs.lock().unwrap().insert(42, draft);
+            (id, head)
+        } else {
+            let (id, head, branch) = reviewed_pr(&h).await;
+            let mut draft = register_open_pr(&h.github, 42, &branch, &head);
+            draft.is_draft = true;
+            h.github.landing_prs.lock().unwrap().insert(42, draft);
+            (id, head)
+        };
+        for action in ["publish_pr", "merge_pr", "resume_pr"] {
+            let err = h
+                .controller
+                .handle_rpc(json!({"action":action,"run_id":id,"head":head}))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("review-based merging"),
+                "{label} ({action}) expected review-mode refusal, got: {err}"
+            );
+        }
+        assert!(h.github.ready_prs.lock().unwrap().is_empty(), "{label}");
+        assert!(
+            h.db.active_land_queue().await.unwrap().is_empty(),
+            "{label}"
+        );
+        close_writer(h.writer).await;
+    }
+
+    // 2. Execution hold, draft-only task kinds (bootstrap, friction), and missing evidence
+    //    must all refuse both `publish_pr` and `merge_pr`.
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let (id, head, branch) = auto_open_reviewed_pr(&h).await;
+    let mut draft = register_open_pr(&h.github, 42, &branch, &head);
+    draft.is_draft = true;
+    h.github.landing_prs.lock().unwrap().insert(42, draft);
+
+    // Hold active
+    h.db.set_setting("execution_hold".into(), json!({"enabled": true}))
+        .await
+        .unwrap();
+    for action in ["publish_pr", "merge_pr"] {
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":action,"run_id":id,"head":head}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("on hold") && !err.to_string().contains("Approve head"),
+            "hold ({action}) got: {err}"
+        );
+    }
+    h.db.delete_setting("execution_hold".into()).await.unwrap();
+
+    let orig = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let base = orig.base.clone().unwrap();
+    let tree = orig.tree.clone().unwrap();
+    let profile_hash = orig.profile_hash.clone();
+
+    // Bootstrap, friction upkeep, and review-only exclusions on approval-mode Paseo PR actions
+    for (idx, kind) in [
+        order_up_core::lessons::BOOTSTRAP_VERIFICATION_TASK,
+        order_up_core::lessons::FRICTION_UPKEEP_TASK,
+        order_up_core::lessons::PR_REVIEW_TASK,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pr_num = 142 + idx as u64;
+        let pr_url = format!("https://github.com/example/demo/pull/{pr_num}");
+        let excl_branch = format!("order-up/excl-{pr_num}");
+        let inserted =
+            h.db.insert_run(order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id: 95_000 + idx as i64,
+                identifier: format!("EXCL-{pr_num}"),
+                title: format!("Draft-only {kind}"),
+                instructions: "Draft-only task".into(),
+                fingerprint: format!("fp-{kind}-{pr_num}"),
+                target_id: "demo".into(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: orig.stage_hash.clone(),
+                stage_spec: None,
+                task_spec: Some(json!({"inputs": {"kind": kind}}).to_string()),
+                feedback_parent: None,
+                attach_kind: Some("upkeep".into()),
+                initial_stage: "pr_open".into(),
+                initial_summary: "Draft opened".into(),
+            })
+            .await
+            .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: inserted.run_id.clone(),
+            base: Some(base.clone()),
+            head: Some(head.clone()),
+            tree: Some(tree.clone()),
+            pr_url: Some(pr_url),
+            published_head: Some(head.clone()),
+            published_branch: Some(excl_branch.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut pr = register_open_pr(&h.github, pr_num, &excl_branch, &head);
+        pr.is_draft = true;
+        h.github.landing_prs.lock().unwrap().insert(pr_num, pr);
+
+        for action in ["publish_pr", "merge_pr"] {
+            let err = h
+                .controller
+                .handle_rpc(json!({"action":action,"run_id":inserted.run_id,"head":head}))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(
+                    "Draft-only or review-only runs cannot use approval-mode Paseo PR actions"
+                ) && !err.to_string().contains("Approve head"),
+                "{kind} ({action}) must be refused by approval-mode Paseo exclusion, got: {err}"
+            );
+        }
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&pr_num)
+            .unwrap()
+            .is_draft = false;
+        let ready_merge_err = h
+            .controller
+            .handle_rpc(json!({"action":"merge_pr","run_id":inserted.run_id,"head":head}))
+            .await
+            .unwrap_err();
+        assert!(
+            ready_merge_err
+                .to_string()
+                .contains("Draft-only or review-only runs cannot use approval-mode Paseo PR actions")
+                && !ready_merge_err.to_string().contains("Approve head"),
+            "{kind} (ready merge_pr) must be refused by approval-mode Paseo exclusion, got: {ready_merge_err}"
+        );
+    }
+
+    // Missing verification evidence on an otherwise valid `pr_open` run
+    let missing_pr_num = 199;
+    let missing_branch = "order-up/missing-verify";
+    let missing_run =
+        h.db.insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: 95_199,
+            identifier: "MISS-199".into(),
+            title: "Missing evidence run".into(),
+            instructions: "Missing verification".into(),
+            fingerprint: "fp-missing-199".into(),
+            target_id: "demo".into(),
+            profile_hash,
+            stage_id: String::new(),
+            stage_hash: orig.stage_hash,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".into(),
+            initial_summary: "Draft opened".into(),
+        })
+        .await
+        .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: missing_run.run_id.clone(),
+        base: Some(base),
+        head: Some(head.clone()),
+        tree: Some(tree),
+        pr_url: Some(format!(
+            "https://github.com/example/demo/pull/{missing_pr_num}"
+        )),
+        published_head: Some(head.clone()),
+        published_branch: Some(missing_branch.into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut missing_pr = register_open_pr(&h.github, missing_pr_num, missing_branch, &head);
+    missing_pr.is_draft = false;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(missing_pr_num, missing_pr);
+    let missing_merge_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":missing_run.run_id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        missing_merge_err
+            .to_string()
+            .contains("Missing exact-head verification")
+            && !missing_merge_err.to_string().contains("Approve head"),
+        "missing verification must refuse safely, got: {missing_merge_err}"
+    );
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&missing_pr_num)
+        .unwrap()
+        .is_draft = true;
+    let missing_pub_err = h
+        .controller
+        .handle_rpc(json!({"action":"publish_pr","run_id":missing_run.run_id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        missing_pub_err
+            .to_string()
+            .contains("Missing exact-head verification"),
+        "missing verification must refuse publish_pr, got: {missing_pub_err}"
+    );
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_on_approval_target_reject_changed_head_after_main_update_even_with_review_only_verdict(
+) {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let (id, head_1, branch) = auto_open_reviewed_pr(&h).await;
+    let mut draft = register_open_pr(&h.github, 42, &branch, &head_1);
+    draft.is_draft = true;
+    h.github.landing_prs.lock().unwrap().insert(42, draft);
+
+    // Advance `main`, then update the PR branch to a new head `head_2` on top of updated `main`.
+    let main_updated = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "main_update.txt",
+        "upstream change on main\n",
+        "chore: advance main",
+    );
+    let head_2 = push_file_commit(
+        &h.bare_repo,
+        &branch,
+        Some(&main_updated),
+        "feature_after_main.txt",
+        "rebased onto updated main\n",
+        "feat: update PR head after main update",
+    );
+    assert_ne!(head_1, head_2);
+    git_cmd(&h.bare_repo, &["update-ref", "refs/pull/42/head", &head_2]);
+    *h.github.head_sha.lock().unwrap() = head_2.clone();
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .head_ref_oid = head_2.clone();
+
+    // Run a separate read-only review (`kind = "review"`) on the new PR head `head_2`.
+    let review_req = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "Review-only check after main update",
+            "instructions": "Review PR #42 after main update.",
+            "kind": "review",
+            "pr_number": 42
+        }))
+        .await
+        .unwrap();
+    let review_run_id = review_req["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &review_run_id, "done", 10).await;
+    assert_eq!(stage, "done", "{summary}");
+    let review_run =
+        h.db.read_handle()
+            .run_by_id(&review_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(review_run.head.as_deref(), Some(head_2.as_str()));
+
+    // Neither the original run (stale head_1 or unverified head_2) nor the review-only
+    // run (passing verdict without original-run verification) may promote the draft.
+    for (label, run_id, candidate) in [
+        ("original run with old head", id.as_str(), head_1.as_str()),
+        ("original run with new head", id.as_str(), head_2.as_str()),
+        (
+            "review-only run with new head",
+            review_run_id.as_str(),
+            head_2.as_str(),
+        ),
+    ] {
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":"publish_pr","run_id":run_id,"head":candidate}))
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("ready_for_review"),
+            "{label} unexpectedly promoted: {err}"
+        );
+    }
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+
+    // Even if the PR is ready on GitHub, `merge_pr` must refuse every combination and
+    // must NOT return `The Pass > Approve head` guidance.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .is_draft = false;
+    let stale_forge_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head_1}))
+        .await
+        .unwrap_err();
+    assert!(
+        stale_forge_err.to_string().contains("PR head changed")
+            && !stale_forge_err.to_string().contains("Approve head"),
+        "stale live forge head must return distinct refusal, got: {stale_forge_err}"
+    );
+    for (label, run_id, candidate) in [
+        ("original run with new head", id.as_str(), head_2.as_str()),
+        (
+            "review-only run with new head",
+            review_run_id.as_str(),
+            head_2.as_str(),
+        ),
+    ] {
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":"merge_pr","run_id":run_id,"head":candidate}))
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("Approve head"),
+            "{label} must not return Approve head guidance, got: {err}"
+        );
+    }
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_on_approval_target_recheck_target_policy_drift_after_review_comment() {
+    let h = auto_open_landing_harness(
+        "merge='approval'\napprovers=['person:operator']\npost_review_comment = true",
+        false,
+    )
+    .await;
+    let (id, head, _branch) = auto_open_reviewed_pr(&h).await;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .is_draft = true;
+    h.github.comments.lock().unwrap().clear();
+
+    let projects_path = h
+        .controller
+        .config()
+        .projects_file
+        .as_ref()
+        .unwrap()
+        .clone();
+    let baseline_toml = std::fs::read_to_string(&projects_path).unwrap();
+
+    for (label, drifted_toml, expected_err) in [
+        (
+            "target removed after review comment",
+            r#"version = 2
+
+[targets.other]
+name = "Other"
+project = "OTHER"
+repository = "example/other"
+branch = "main"
+deployment = "Other target."
+"#
+            .to_owned(),
+            "Target removed before promotion",
+        ),
+        (
+            "auto_open_pr disabled after review comment",
+            baseline_toml.replace("auto_open_pr = true", "auto_open_pr = false"),
+            "Target policy changed or is no longer eligible before promotion",
+        ),
+        (
+            "mixed approvers after review comment",
+            baseline_toml.replace(
+                "approvers=['person:operator']",
+                "approvers=['person:operator', 'agent:second']",
+            ),
+            "Target policy changed or is no longer eligible before promotion",
+        ),
+    ] {
+        std::fs::write(&projects_path, &baseline_toml).unwrap();
+        let before_comments = h.github.comments.lock().unwrap().len();
+        let path_for_hook = projects_path.clone();
+        let drift_for_hook = drifted_toml.clone();
+        *h.github.after_comment.lock().unwrap() = Some(Arc::new(move |_| {
+            std::fs::write(&path_for_hook, &drift_for_hook).unwrap();
+        }));
+
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":"publish_pr","run_id":id,"head":head}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_err),
+            "{label}: expected `{expected_err}`, got: {err}"
+        );
+        assert_eq!(
+            h.github.comments.lock().unwrap().len(),
+            before_comments + 1,
+            "{label}: review comment should have run before drift check"
+        );
+        assert!(
+            h.github.ready_prs.lock().unwrap().is_empty(),
+            "{label}: drifted target must not promote PR"
+        );
+        assert!(
+            h.github
+                .landing_prs
+                .lock()
+                .unwrap()
+                .get(&42)
+                .unwrap()
+                .is_draft,
+            "{label}: PR must remain draft"
+        );
+    }
+
+    // Restoring the eligible policy without drift allows promotion cleanly.
+    *h.github.after_comment.lock().unwrap() = None;
+    std::fs::write(&projects_path, &baseline_toml).unwrap();
+    let promoted = h
+        .controller
+        .handle_rpc(json!({"action":"publish_pr","run_id":id,"head":head}))
+        .await
+        .unwrap();
+    assert_eq!(promoted["status"], "ready_for_review");
+    assert_eq!(h.github.ready_prs.lock().unwrap().len(), 1);
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_approval_exclusions_leave_the_pass_queue_and_operator_friction_prs_unchanged(
+) {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let (orig_id, head, _branch) = auto_open_reviewed_pr(&h).await;
+    let orig =
+        h.db.read_handle()
+            .run_by_id(&orig_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let base = orig.base.clone().unwrap();
+    let tree = orig.tree.clone().unwrap();
+    let profile_hash = orig.profile_hash.clone();
+    let orig_ver =
+        h.db.full_verification_pass_detail(&orig_id, orig.attempt, &head)
+            .await
+            .unwrap()
+            .unwrap();
+    let orig_rev =
+        h.db.passing_review_detail(&orig_id, orig.attempt, &head)
+            .await
+            .unwrap()
+            .unwrap();
+    let orig_coding =
+        h.db.coding_session(&orig_id, orig.attempt)
+            .await
+            .unwrap()
+            .unwrap();
+
+    // Create a friction upkeep PR and a bootstrap verification PR with valid verification/review.
+    let mut created_runs = Vec::new();
+    for (idx, kind) in [
+        order_up_core::lessons::FRICTION_UPKEEP_TASK,
+        order_up_core::lessons::BOOTSTRAP_VERIFICATION_TASK,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pr_num = 242 + idx as u64;
+        let pr_url = format!("https://github.com/example/demo/pull/{pr_num}");
+        let pr_branch = format!("order-up/op-{pr_num}");
+        let inserted =
+            h.db.insert_run(order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id: 98_000 + idx as i64,
+                identifier: format!("OP-{pr_num}"),
+                title: format!("Operator {kind}"),
+                instructions: "Operator-managed task".into(),
+                fingerprint: orig.fingerprint.clone(),
+                target_id: "demo".into(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: orig.stage_hash.clone(),
+                stage_spec: None,
+                task_spec: Some(json!({"inputs": {"kind": kind}}).to_string()),
+                feedback_parent: None,
+                attach_kind: Some("upkeep".into()),
+                initial_stage: "pr_open".into(),
+                initial_summary: "PR open".into(),
+            })
+            .await
+            .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: inserted.run_id.clone(),
+            base: Some(base.clone()),
+            head: Some(head.clone()),
+            tree: Some(tree.clone()),
+            pr_url: Some(pr_url),
+            published_head: Some(head.clone()),
+            published_branch: Some(pr_branch.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let inserted_run =
+            h.db.read_handle()
+                .run_by_id(&inserted.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        let attempt = inserted_run.attempt;
+        let run_coder_session = uuid::Uuid::new_v4().to_string();
+        let mut rev_json: serde_json::Value = serde_json::from_str(&orig_rev).unwrap();
+        rev_json["coder_session"] = json!(run_coder_session);
+        h.db.record_coding_session(order_up_db::RecordCodingSessionRequest {
+            run_id: inserted.run_id.clone(),
+            attempt,
+            session: run_coder_session,
+            base: base.clone(),
+            bundle: orig_coding.bundle.clone(),
+            provider: orig_coding.provider.clone(),
+            model: orig_coding.model.clone(),
+            preferences_json: orig_coding.preferences.clone(),
+            deadline_unix: orig_coding.deadline,
+            agent_id: orig_coding.agent_id.clone(),
+            coder_family: orig_coding.coder_family.clone(),
+        })
+        .await
+        .unwrap();
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: inserted.run_id.clone(),
+            attempt,
+            round: 1,
+            kind: "full".into(),
+            head: Some(head.clone()),
+            started: "2026-12-30T05:00:00+00:00".into(),
+            finished: Some("2026-12-30T05:01:00+00:00".into()),
+            outcome: Some("pass".into()),
+            detail: Some(orig_ver.clone()),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: inserted.run_id.clone(),
+            attempt,
+            round: 2,
+            kind: "review".into(),
+            head: Some(head.clone()),
+            started: "2026-12-30T05:01:00+00:00".into(),
+            finished: Some("2026-12-30T05:02:00+00:00".into()),
+            outcome: Some("pass".into()),
+            detail: Some(rev_json.to_string()),
+            reviewer_provider: Some("codex".into()),
+        })
+        .await
+        .unwrap();
+        let mut pr = register_open_pr(&h.github, pr_num, &pr_branch, &head);
+        pr.is_draft = false;
+        h.github.landing_prs.lock().unwrap().insert(pr_num, pr);
+        created_runs.push(inserted.run_id);
+    }
+    let friction_id = &created_runs[0];
+    let bootstrap_id = &created_runs[1];
+
+    // The Pass (`queue_status`) still lists the operator-managed friction PR as eligible for
+    // approval, while bootstrap verification remains excluded by baseline `eligible()`.
+    let status = h
+        .controller
+        .handle_rpc(json!({"action":"queue_status"}))
+        .await
+        .unwrap();
+    let rows = status["git_queue"].as_array().unwrap();
+    let friction_row = rows
+        .iter()
+        .find(|row| row["run_id"].as_str() == Some(friction_id.as_str()))
+        .expect("friction PR must remain visible and eligible in The Pass");
+    assert_eq!(friction_row["state"], "approval");
+    assert_eq!(friction_row["can_approve"], true);
+    assert!(
+        rows.iter()
+            .all(|row| row["run_id"].as_str() != Some(bootstrap_id.as_str())),
+        "bootstrap verification must remain excluded from The Pass"
+    );
+
+    // Paseo approval-mode actions still refuse the friction PR.
+    let paseo_err = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":friction_id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        paseo_err
+            .to_string()
+            .contains("Draft-only or review-only runs cannot use approval-mode Paseo PR actions")
+            && !paseo_err.to_string().contains("Approve head"),
+        "Paseo merge_pr must still refuse friction PR, got: {paseo_err}"
+    );
+
+    // Operator approval via The Pass (`enqueue`) still works for the friction PR, while
+    // bootstrap verification stays refused.
+    let boot_enqueue_err = h
+        .controller
+        .handle_rpc(json!({"action":"enqueue","run_id":bootstrap_id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(
+        boot_enqueue_err
+            .to_string()
+            .contains("Run, policy or source head changed"),
+        "bootstrap PR must remain refused by operator enqueue, got: {boot_enqueue_err}"
+    );
+    let enqueued = h
+        .controller
+        .handle_rpc(json!({"action":"enqueue","run_id":friction_id,"head":head}))
+        .await
+        .unwrap();
+    assert!(enqueued["id"].as_i64().is_some_and(|id| id > 0));
     close_writer(h.writer).await;
 }
 

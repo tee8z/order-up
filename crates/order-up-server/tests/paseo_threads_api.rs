@@ -1029,3 +1029,479 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
 
     close_writer(writer).await;
 }
+
+#[derive(Clone)]
+struct StubApprovalPrGitHub {
+    pr: Arc<std::sync::Mutex<order_up_adapters::github::LandingPrInfo>>,
+    ready_prs: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+}
+
+#[async_trait::async_trait]
+impl order_up_adapters::github::GitHub for StubApprovalPrGitHub {
+    async fn view_pr(
+        &self,
+        _url: &str,
+    ) -> order_up_adapters::AdapterResult<order_up_adapters::github::PullRequestView> {
+        Err(order_up_adapters::AdapterError::refused(
+            None,
+            "unexpected view_pr",
+        ))
+    }
+
+    async fn fetch_pr_lifecycle(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _observed_at: time::OffsetDateTime,
+    ) -> order_up_adapters::AdapterResult<order_up_adapters::github::PrLifecycleReceipt> {
+        Err(order_up_adapters::AdapterError::refused(
+            None,
+            "unexpected fetch_pr_lifecycle",
+        ))
+    }
+
+    async fn find_branch_pr(
+        &self,
+        _repository: &str,
+        _base_ref: &str,
+        _branch: &str,
+        _head: &str,
+    ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::github::BranchPrMatch>> {
+        Ok(None)
+    }
+
+    async fn list_open_order_up_prs(
+        &self,
+        _repository: &str,
+    ) -> order_up_adapters::AdapterResult<Vec<order_up_adapters::github::OpenOrderUpPr>> {
+        Ok(Vec::new())
+    }
+
+    async fn create_draft_pr(
+        &self,
+        _req: &order_up_adapters::github::CreateDraftPrRequest,
+    ) -> order_up_adapters::AdapterResult<String> {
+        Err(order_up_adapters::AdapterError::refused(
+            None,
+            "unexpected create_draft_pr",
+        ))
+    }
+
+    async fn set_commit_status(
+        &self,
+        _repository: &str,
+        _head: &str,
+        _state: &str,
+        _context: &str,
+        _description: &str,
+    ) -> order_up_adapters::AdapterResult<()> {
+        Ok(())
+    }
+
+    async fn required_ci_checks(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _head: &str,
+    ) -> order_up_adapters::AdapterResult<order_up_adapters::github::RequiredCiReport> {
+        Ok(order_up_adapters::github::RequiredCiReport::default())
+    }
+
+    async fn diagnose_ci_failure(
+        &self,
+        _repository: &str,
+        _head: &str,
+        _check: &order_up_adapters::github::CheckRunSummary,
+    ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::github::CiFailureReason>> {
+        Ok(None)
+    }
+
+    async fn owner_reviews(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _head: &str,
+        _owner: &str,
+    ) -> order_up_adapters::AdapterResult<order_up_adapters::github::OwnerReviewSummary> {
+        Ok(order_up_adapters::github::OwnerReviewSummary::default())
+    }
+
+    async fn investigate_flaky_rerun(
+        &self,
+        _repository: &str,
+        _head: &str,
+        _check: &order_up_adapters::github::CheckRunSummary,
+    ) -> order_up_adapters::AdapterResult<Vec<order_up_adapters::github::FlakyTestMatch>> {
+        Ok(Vec::new())
+    }
+
+    async fn inspect_pr_for_landing(
+        &self,
+        _repository: &str,
+        _number: u64,
+    ) -> order_up_adapters::AdapterResult<order_up_adapters::github::LandingPrInfo> {
+        Ok(self.pr.lock().unwrap().clone())
+    }
+
+    async fn merge_pr(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _expected_head_sha: &str,
+        _method: order_up_adapters::github::PrMergeMethod,
+        _commit_body: Option<&str>,
+    ) -> order_up_adapters::AdapterResult<()> {
+        Err(order_up_adapters::AdapterError::refused(
+            None,
+            "unexpected merge_pr",
+        ))
+    }
+
+    async fn mark_pr_ready(
+        &self,
+        _repository: &str,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> order_up_adapters::AdapterResult<()> {
+        let mut pr = self.pr.lock().unwrap();
+        pr.is_draft = false;
+        self.ready_prs
+            .lock()
+            .unwrap()
+            .push((number, expected_head_sha.to_owned()));
+        Ok(())
+    }
+
+    async fn update_pr_body(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _body: &str,
+    ) -> order_up_adapters::AdapterResult<()> {
+        Ok(())
+    }
+
+    async fn comment_pr(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _body: &str,
+    ) -> order_up_adapters::AdapterResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn paseo_pr_actions_http_rpc_approval_target_guidance_and_stale_refusal() {
+    let tmp = TempDir::new().unwrap();
+    let projects_toml = tmp.path().join("projects.toml");
+    fs::write(
+        &projects_toml,
+        r#"
+version = 2
+
+[targets.demo]
+name = "Demo"
+project = "DEMO"
+repository = "acme/demo"
+branch = "main"
+deployment = "Local test."
+auto_open_pr = true
+merge = "approval"
+approvers = ["person:tee8z"]
+"#,
+    )
+    .unwrap();
+    let registry =
+        ProjectRegistry::from_toml_str(&fs::read_to_string(&projects_toml).unwrap()).unwrap();
+    let profile = registry.targets.get("demo").unwrap().clone();
+
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("runs.sqlite3");
+    let metrics = Arc::new(ServerMetrics::default());
+    let (write_db, writer) = OrderUpWriteDb::open(&db_path, 32, Some(metrics.clone()))
+        .await
+        .unwrap();
+    write_db
+        .mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-30 05:00:00 UTC)));
+
+    let head_1 = "1".repeat(40);
+    let head_2 = "2".repeat(40);
+    let base_sha = "0".repeat(40);
+    let tree_sha = "3".repeat(40);
+    let pr_url = "https://github.com/acme/demo/pull/42";
+    let branch = "order-up/http-approval-test";
+
+    let stub_github = StubApprovalPrGitHub {
+        pr: Arc::new(std::sync::Mutex::new(
+            order_up_adapters::github::LandingPrInfo {
+                url: pr_url.to_owned(),
+                number: 42,
+                state: order_up_adapters::github::PullRequestState::Open,
+                is_draft: true,
+                is_cross_repository: Some(false),
+                head_ref_name: branch.to_owned(),
+                base_ref_name: "main".to_owned(),
+                head_ref_oid: head_1.clone(),
+                mergeable: "MERGEABLE".to_owned(),
+                merge_state_status: "CLEAN".to_owned(),
+                review_decision: None,
+                checks: order_up_adapters::github::LandingChecksSummary::default(),
+                changed_files: Some(1),
+                additions: Some(10),
+                deletions: Some(2),
+                files: vec!["src/lib.rs".to_owned()],
+                files_truncated: false,
+                all_commits_signed: Some(true),
+                unresolved_review_threads: Some(0),
+                squash_commit_body: None,
+            },
+        )),
+        ready_prs: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+
+    let mut cfg: ControllerConfig = serde_json::from_value(json!({
+        "state": state_dir,
+        "owner": "tee8z",
+        "projects_file": projects_toml,
+        "runtime": "remote",
+        "remote_paseo_cwd": "/tmp/assistant"
+    }))
+    .unwrap();
+    cfg.github_write_enabled = true;
+    cfg.remote_ci_require_checks = true;
+    let mut deps = ControllerDeps::production(cfg, Arc::new(write_db.clone())).unwrap();
+    deps.github = Arc::new(stub_github.clone());
+    let controller = Arc::new(Controller::new(deps));
+
+    let builder = Arc::new(BuilderConfig {
+        home: tmp.path().to_path_buf(),
+        policy: tmp.path().join("missing-policy.toml"),
+        units: Units::Fixed {
+            states: HashMap::new(),
+            memory: HashMap::new(),
+        },
+        host: None,
+        now: Some(1_798_606_800.0),
+        allowed_hosts: vec!["order-up.lab.example".to_owned()],
+        paseo_url: None,
+        paseo_cgroup: None,
+    });
+    let state = AppState::new(AppStateInner {
+        db: write_db.read_handle(),
+        writer: Some(write_db.clone()),
+        controller: Some(controller),
+        api_write_token: None,
+        forecasts: None,
+        builder,
+        logs_dir: None,
+        bundled_benchmarks: None,
+        projects_file: Some(projects_toml),
+        fallback_registry: registry,
+        limits: Limits::default(),
+        live_environments: vec![],
+        allowed_hosts: vec!["order-up.lab.example".to_owned()],
+        paseo_url: None,
+        host_alias: Some("lab".to_owned()),
+        public_url: None,
+        fleet: None,
+        fixed_now: Some(datetime!(2026-12-30 05:00:00 UTC)),
+        metrics,
+    });
+    let app = router(state);
+
+    // Seed a verified and independently reviewed draft PR run in `pr_open`.
+    let inserted = write_db
+        .insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: 4242,
+            identifier: "DEMO-42".into(),
+            title: "HTTP approval RPC test".into(),
+            instructions: "Verify HTTP RPC behavior.".into(),
+            fingerprint: "fp-http-approval-42".into(),
+            target_id: "demo".into(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: Some("stage-hash-42".into()),
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".into(),
+            initial_summary: "Draft PR open".into(),
+        })
+        .await
+        .unwrap();
+    let run_id = inserted.run_id;
+    write_db
+        .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run_id.clone(),
+            base: Some(base_sha.clone()),
+            head: Some(head_1.clone()),
+            tree: Some(tree_sha.clone()),
+            pr_url: Some(pr_url.to_owned()),
+            published_head: Some(head_1.clone()),
+            published_branch: Some(branch.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let inserted_run = write_db
+        .read_handle()
+        .run_by_id(&run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt = inserted_run.attempt;
+    let coder_session = Uuid::new_v4().to_string();
+    let review_session = Uuid::new_v4().to_string();
+    write_db
+        .record_coding_session(order_up_db::RecordCodingSessionRequest {
+            run_id: run_id.clone(),
+            attempt,
+            session: coder_session.clone(),
+            base: base_sha.clone(),
+            bundle: String::new(),
+            provider: "claude".into(),
+            model: "sonnet".into(),
+            preferences_json: "{}".into(),
+            deadline_unix: 1_798_610_400.0,
+            agent_id: None,
+            coder_family: None,
+        })
+        .await
+        .unwrap();
+    let identity = order_up_core::git_queue::VerificationIdentity {
+        base: Some(base_sha),
+        fingerprint: "fp-http-approval-42".into(),
+        profile_hash: profile.digest(),
+        stage_hash: Some("stage-hash-42".into()),
+        target_id: "demo".into(),
+        tree: Some(tree_sha),
+    };
+    write_db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: run_id.clone(),
+            attempt,
+            round: 1,
+            kind: "full".into(),
+            head: Some(head_1.clone()),
+            started: "2026-12-30T05:00:00+00:00".into(),
+            finished: Some("2026-12-30T05:01:00+00:00".into()),
+            outcome: Some("pass".into()),
+            detail: Some(serde_json::to_string(&identity).unwrap()),
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+    let review_detail = json!({
+        "role": "review",
+        "coder_session": coder_session,
+        "review_session": review_session,
+        "verdict": {
+            "verdict": "pass",
+            "findings": [],
+            "test_integrity": {
+                "weakened": false,
+                "hardcoded_or_special_cased": false,
+                "notes": "All tests preserved."
+            },
+            "within_task_scope": true
+        }
+    });
+    write_db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: run_id.clone(),
+            attempt,
+            round: 2,
+            kind: "review".into(),
+            head: Some(head_1.clone()),
+            started: "2026-12-30T05:01:00+00:00".into(),
+            finished: Some("2026-12-30T05:02:00+00:00".into()),
+            outcome: Some("pass".into()),
+            detail: Some(review_detail.to_string()),
+            reviewer_provider: Some("codex".into()),
+        })
+        .await
+        .unwrap();
+
+    // 1. Draft PR `merge_pr` over HTTP returns safe draft refusal without Approve head guidance.
+    let (st, draft_merge) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &json!({"action": "merge_pr", "run_id": run_id, "head": head_1}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={draft_merge}");
+    let draft_err = draft_merge["error"].as_str().unwrap_or_default();
+    assert!(
+        draft_err.contains("draft") && !draft_err.contains("Approve head"),
+        "expected draft refusal, got: {draft_err}"
+    );
+
+    // 2. `publish_pr` promotes the eligible draft over HTTP.
+    let (st, promoted) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &json!({"action": "publish_pr", "run_id": run_id, "head": head_1}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={promoted}");
+    assert_eq!(promoted["status"], "ready_for_review");
+    assert_eq!(promoted["head"], head_1);
+    assert_eq!(promoted["pr_url"], pr_url);
+    assert_eq!(
+        stub_github.ready_prs.lock().unwrap().as_slice(),
+        &[(42, head_1.clone())]
+    );
+
+    // 3. `merge_pr` on the current reviewed ready PR returns actionable Approve head guidance.
+    let (st, guided) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &json!({"action": "merge_pr", "run_id": run_id, "head": head_1}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={guided}");
+    let guide_err = guided["error"].as_str().unwrap_or_default();
+    assert!(
+        guide_err.contains("The Pass > Approve head") && guide_err.contains("PR #42"),
+        "expected Approve head guidance, got: {guide_err}"
+    );
+
+    // 4. Stale live forge head returns distinct refusal without Approve head guidance.
+    stub_github.pr.lock().unwrap().head_ref_oid = head_2;
+    let (st, stale) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &json!({"action": "merge_pr", "run_id": run_id, "head": head_1}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={stale}");
+    let stale_err = stale["error"].as_str().unwrap_or_default();
+    assert!(
+        stale_err.contains("PR head changed") && !stale_err.contains("Approve head"),
+        "expected stale refusal, got: {stale_err}"
+    );
+
+    // 5. No approval receipts or queue entries were created.
+    assert!(write_db.active_land_queue().await.unwrap().is_empty());
+    assert!(write_db.git_queue().await.unwrap().is_empty());
+    close_writer(writer).await;
+}

@@ -20,7 +20,7 @@ use order_up_core::{
         VerificationIdentity,
     },
     land_queue::LandQueueEntry,
-    lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK},
+    lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK},
     model::RunRow,
 };
 use order_up_db::{EnqueueLandOutcome, EnqueueLandRequest, OrderUpWriteDb};
@@ -227,6 +227,13 @@ fn pr_for_repository(url: &str, repository: &str) -> Result<PrRef> {
     Ok(pr)
 }
 
+fn is_approval_paseo_excluded_task(run: &RunRow) -> bool {
+    matches!(
+        run_task_kind(run.task_spec.as_deref()).as_deref(),
+        Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK | PR_REVIEW_TASK)
+    )
+}
+
 fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
     !run.is_cancelled()
         && run_task_kind(run.task_spec.as_deref()).as_deref() != Some(BOOTSTRAP_VERIFICATION_TASK)
@@ -240,6 +247,41 @@ fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
                     .as_deref()
                     .is_some_and(|url| pr_for_repository(url, &profile.repository).is_ok())
         }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PaseoPrTargetMode {
+    Review,
+    PersonOnlyApproval,
+}
+
+fn is_person_only_approval_forge_target(owner: &str, profile: &TargetProfile) -> bool {
+    !profile.uses_git_queue()
+        && profile.merge.mode == MergeMode::Approval
+        && profile.auto_open_pr
+        && !profile.merge.approvers.is_empty()
+        && profile
+            .merge
+            .approvers
+            .iter()
+            .all(|a| matches!(Actor::parse(a), Ok(Actor::Person(_))))
+        && person(owner, profile).is_some()
+}
+
+fn paseo_pr_target_mode(
+    action: &str,
+    owner: &str,
+    profile: &TargetProfile,
+) -> Result<PaseoPrTargetMode> {
+    if !profile.uses_git_queue() && profile.merge.mode == MergeMode::Review {
+        return Ok(PaseoPrTargetMode::Review);
+    }
+    if matches!(action, "publish_pr" | "merge_pr")
+        && is_person_only_approval_forge_target(owner, profile)
+    {
+        return Ok(PaseoPrTargetMode::PersonOnlyApproval);
+    }
+    bail!("Paseo PR actions require a forge target with review-based merging");
 }
 
 // An operator and an agent may both approve while the agent session runs.
@@ -1048,16 +1090,19 @@ impl Controller {
         let profile = self
             .git_target(&run.target_id)
             .context("Target not enrolled")?;
-        ensure!(
-            !profile.uses_git_queue() && profile.merge.mode == MergeMode::Review,
-            "Paseo PR actions require a forge target with review-based merging"
-        );
+        let target_mode = paseo_pr_target_mode(action, &self.deps.config.owner, &profile)?;
         ensure!(
             run.head.as_deref() == Some(head)
                 && !run.is_cancelled()
                 && run.profile_hash == profile.digest(),
             "Run, policy or source head changed"
         );
+        if target_mode == PaseoPrTargetMode::PersonOnlyApproval {
+            ensure!(
+                !is_approval_paseo_excluded_task(&run),
+                "Draft-only or review-only runs cannot use approval-mode Paseo PR actions"
+            );
+        }
         let cfg = &self.deps.config;
         if cfg.runtime == order_up_core::config::RuntimeMode::Remote {
             ensure!(
@@ -1069,13 +1114,18 @@ impl Controller {
             !self.git_paused().await?,
             "Execution is on hold or the builder is reserved"
         );
-        match action {
-            "publish_pr" if run.stage != "pr_open" => {
+        match (target_mode, action) {
+            (PaseoPrTargetMode::Review, "publish_pr") if run.stage != "pr_open" => {
                 self.buzz_intake().require_review(&run.id, head).await?;
                 let message = self.deps.db.queue_publish(run.id, head.to_owned()).await?;
                 Ok(json!({"message":message,"status":"publication_queued","head":head}))
             }
-            "merge_pr" => {
+            (PaseoPrTargetMode::PersonOnlyApproval, "publish_pr") if run.stage != "pr_open" => {
+                bail!(
+                    "Approval targets cannot start new publication via publish_pr; only an existing reviewed draft PR in pr_open can be promoted"
+                );
+            }
+            (PaseoPrTargetMode::Review, "merge_pr") => {
                 ensure!(
                     !cfg.land_dry_run,
                     "Landing is in dry-run mode. No live merge was requested."
@@ -1089,7 +1139,10 @@ impl Controller {
                 )?;
                 Ok(json!({"status":"queued","id":id,"head":head,"pr_url":run.pr_url}))
             }
-            "publish_pr" | "resume_pr" => {
+            (PaseoPrTargetMode::PersonOnlyApproval, "merge_pr") => {
+                self.refuse_approval_merge_pr(&run, &profile, head).await
+            }
+            (_, "publish_pr") | (PaseoPrTargetMode::Review, "resume_pr") => {
                 let url = run
                     .pr_url
                     .as_deref()
@@ -1128,6 +1181,28 @@ impl Controller {
                         current.as_ref() == Some(&run) && !self.git_paused().await?,
                         "Run changed or paused before promotion"
                     );
+                    if target_mode == PaseoPrTargetMode::PersonOnlyApproval {
+                        let current_registry = self
+                            .deps
+                            .config
+                            .try_load_registry()
+                            .context("Target policy unreadable before promotion")?;
+                        let current_profile = current_registry
+                            .targets
+                            .get(&run.target_id)
+                            .context("Target removed before promotion")?;
+                        ensure!(
+                            is_person_only_approval_forge_target(
+                                &self.deps.config.owner,
+                                current_profile,
+                            ) && current_profile.digest() == profile.digest()
+                                && run.profile_hash == current_profile.digest()
+                                && eligible(&run, current_profile)
+                                && !is_approval_paseo_excluded_task(&run)
+                                && self.deps.db.buzz_review(&run.id).await?.is_none(),
+                            "Target policy changed or is no longer eligible before promotion"
+                        );
+                    }
                     self.deps.github.mark_pr_ready(repo, number, head).await?;
                     self.deps
                         .db
@@ -1158,6 +1233,57 @@ impl Controller {
             }
             _ => bail!("Unsupported PR action"),
         }
+    }
+
+    async fn refuse_approval_merge_pr(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        head: &str,
+    ) -> Result<Value> {
+        ensure!(
+            !self.deps.config.land_dry_run,
+            "Landing is in dry-run mode. No live merge was requested."
+        );
+        Self::exact_proof(&self.deps.db, run, profile, head).await?;
+        let url = run
+            .pr_url
+            .as_deref()
+            .context("Use the original run with an existing PR")?;
+        let pr_ref = pr_for_repository(url, &profile.repository)?;
+        let repo = pr_ref.repo().path().as_str();
+        let number = pr_ref.number();
+        let pr = self
+            .deps
+            .github
+            .inspect_pr_for_landing(repo, number)
+            .await?;
+        ensure!(
+            pr.state == PullRequestState::Open
+                && pr.number == number
+                && pr.is_cross_repository == Some(false)
+                && pr.url == url
+                && pr.base_ref_name == profile.branch
+                && run.published_branch.as_deref() == Some(pr.head_ref_name.as_str()),
+            "PR is not open, same-repository, and on the reviewed branch and target."
+        );
+        ensure!(
+            pr.head_ref_oid == head,
+            "PR head changed from the reviewed commit. Verify and review the current head before approving."
+        );
+        ensure!(
+            !pr.is_draft,
+            "PR is still a draft. Promote it with publish_pr before requesting human approval."
+        );
+        ensure!(
+            !self.was_queued(run, profile, head).await?,
+            "This reviewed head is already queued or settled in The Pass. Inspect the Land Queue for its status."
+        );
+        bail!(
+            "This target requires human approval before landing. Open The Pass > Approve head to approve {} (PR #{number}, head {}).",
+            run.target_id,
+            &head[..8]
+        )
     }
 
     pub(super) async fn rpc_git_enqueue(
@@ -1459,5 +1585,85 @@ mod tests {
             .remove("carried_review_from_head");
         proof["review_session"] = json!(author);
         assert!(valid_review(&proof, &author, false).is_err());
+    }
+
+    #[test]
+    fn paseo_pr_target_mode_scopes_approval_actions_to_enrolled_person_only_auto_open_forge_targets(
+    ) {
+        use order_up_core::config::ProjectRegistry;
+
+        let load = |extra: &str| {
+            let raw = format!(
+                "version = 2\n[targets.demo]\nname = 'Demo'\nproject = 'DEMO'\n\
+                 repository = 'example/demo'\nbranch = 'main'\ndeployment = 'test'\n{extra}\n"
+            );
+            ProjectRegistry::from_toml_str(&raw)
+                .unwrap()
+                .targets
+                .remove("demo")
+                .unwrap()
+        };
+
+        let review = load("merge = 'review'");
+        for action in ["publish_pr", "merge_pr", "resume_pr"] {
+            assert_eq!(
+                paseo_pr_target_mode(action, "operator", &review).unwrap(),
+                PaseoPrTargetMode::Review
+            );
+        }
+
+        let person_approval =
+            load("merge = 'approval'\napprovers = ['person:operator', 'person:alice']");
+        assert_eq!(
+            paseo_pr_target_mode("publish_pr", "operator", &person_approval).unwrap(),
+            PaseoPrTargetMode::PersonOnlyApproval
+        );
+        assert_eq!(
+            paseo_pr_target_mode("merge_pr", "operator", &person_approval).unwrap(),
+            PaseoPrTargetMode::PersonOnlyApproval
+        );
+        assert!(paseo_pr_target_mode("resume_pr", "operator", &person_approval).is_err());
+
+        for (label, profile, owner) in [
+            (
+                "auto_open_pr disabled",
+                load("merge = 'approval'\napprovers = ['person:operator']\nauto_open_pr = false"),
+                "operator",
+            ),
+            (
+                "operator not enrolled",
+                load("merge = 'approval'\napprovers = ['person:other']"),
+                "operator",
+            ),
+            (
+                "mixed approvers",
+                load("merge = 'approval'\napprovers = ['person:operator', 'agent:second']"),
+                "operator",
+            ),
+            (
+                "agent-only approver",
+                load("merge = 'approval'\napprovers = ['agent:second']"),
+                "operator",
+            ),
+            ("manual mode", load("merge = 'manual'"), "operator"),
+            (
+                "git queue approval",
+                load(
+                    "land = 'fast-forward'\nremote = '/tmp/demo.git'\n\
+                     merge = 'approval'\napprovers = ['person:operator']",
+                ),
+                "operator",
+            ),
+        ] {
+            for action in ["publish_pr", "merge_pr", "resume_pr"] {
+                let err = paseo_pr_target_mode(action, owner, &profile)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("review-based merging"),
+                    "{label} ({action}) unexpectedly returned: {err}"
+                );
+            }
+        }
     }
 }
