@@ -225,6 +225,96 @@ async fn read_only_db_refuses_mutations_and_missing_files() {
 }
 
 #[tokio::test]
+async fn coder_shadow_separates_abstention_withholding_and_read_errors() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("runs.sqlite3");
+    let mut conn = create_seed_db(&path).await;
+    conn.execute(
+        r#"INSERT INTO runs(id,issue_id,identifier,title,instructions,fingerprint,stage,created,updated)
+           VALUES ('r',1,'TEST-1','Synthetic','','fp','coding','now','now');
+           INSERT INTO coding_sessions(run_id,attempt,session,base,bundle,provider,model,preferences,deadline)
+           VALUES ('r',1,'session','base','bundle','provider','a','{"revision":1}',0);
+           INSERT INTO rounds(run_id,attempt,round,kind,outcome,detail)
+           VALUES ('r',1,1,'coder_assignment','assigned','{
+             "assignment_version":1,"role":"implement","session":"session",
+             "coder":{"provider":"provider","model":"a"},
+             "routing":{"version":1,"preferences_revision":1,"reason":"priority","selected_index":0,
+               "candidates":[{"adapter":"codex","model":"a"},{"adapter":"claude","model":"b"}],
+               "shadow":{"model":"first_full_failure_beta_v1","status":"insufficient_history",
+                 "scores":[{"observations":9,"failure_probability":null,"extra":"synthetic"},
+                           {"observations":18,"failure_probability":0.1}]}}}');"#,
+    ).await?;
+    let db = OrderUpReadDb::open(&path).await?;
+    let lookup = || order_up_db::coder_shadow::first_assignment(db.readers(), "r");
+    let mut expected = json!({
+        "model":"first_full_failure_beta_v1","status":"insufficient_history",
+        "selected_index":0,"expected_index":0,"selection_matches_policy":true,
+        "recommended_index":null,"selected_score":{"observations":9,"failure_probability":null}
+    });
+    assert_eq!(serde_json::to_value(lookup().await?)?, expected);
+
+    // Each invalid input differs from the valid abstention by just one field.
+    let original: String = sqlx::query_scalar("SELECT detail FROM rounds")
+        .fetch_one(&mut conn)
+        .await?;
+    let valid: Value = serde_json::from_str(&original)?;
+    for (field, value) in [
+        ("/role", json!("review")),
+        ("/assignment_version", json!(2)),
+        ("/coder/provider", json!("other")),
+        ("/routing/preferences_revision", json!(2)),
+        ("/routing/version", json!(2)),
+        ("/routing/shadow/model", json!("unknown")),
+        ("/routing/shadow/scores/1/observations", json!(9)),
+    ] {
+        let mut detail = valid.clone();
+        *detail.pointer_mut(field).unwrap() = value;
+        sqlx::query("UPDATE rounds SET detail=?")
+            .bind(detail.to_string())
+            .execute(&mut conn)
+            .await?;
+        assert!(lookup().await?.is_none(), "{field}");
+    }
+
+    conn.execute("UPDATE rounds SET detail='invalid'").await?;
+    assert!(lookup().await?.is_none(), "malformed JSON");
+
+    sqlx::query(
+        "UPDATE rounds SET detail=json_remove(
+            json_set(?, '$.routing.shadow.status', 'unavailable'), '$.routing.shadow.scores')",
+    )
+    .bind(original)
+    .execute(&mut conn)
+    .await?;
+    expected["status"] = json!("unavailable");
+    expected["selected_score"] = Value::Null;
+    assert_eq!(serde_json::to_value(lookup().await?)?, expected);
+
+    conn.execute(
+        "INSERT INTO rounds(run_id,attempt,round,kind,outcome,detail)
+         SELECT run_id,attempt,2,kind,outcome,detail FROM rounds",
+    )
+    .await?;
+    assert!(lookup().await?.is_none(), "ambiguous first assignment");
+    conn.execute(
+        "DELETE FROM rounds WHERE round=2;
+         UPDATE rounds SET attempt=2;
+         UPDATE coding_sessions SET attempt=2",
+    )
+    .await?;
+    assert!(lookup().await?.is_none(), "retry only");
+    conn.execute("UPDATE rounds SET attempt=1; UPDATE coding_sessions SET attempt=1")
+        .await?;
+    assert_eq!(serde_json::to_value(lookup().await?)?, expected);
+
+    conn.execute("ALTER TABLE coding_sessions RENAME COLUMN preferences TO other")
+        .await?;
+    assert!(matches!(lookup().await, Err(sqlx::Error::Database(_))));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn order_detail_derives_stations_soft_rules_offers_and_splits() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("runs.sqlite3");
