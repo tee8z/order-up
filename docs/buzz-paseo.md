@@ -581,7 +581,9 @@ The loopback endpoint `POST /api/v1/rpc` accepts `publish_pr`, `merge_pr` and
 `resume_pr` as actions. Supply only `action`, the original `run_id` and the
 full candidate SHA in `head`. The controller derives the repository, branch,
 PR and owner from its own records. Hosted controllers require GitHub writes
-and required CI checks. These actions never act as an enrolled approver.
+and required CI checks. Explicit owner-directed `merge_pr` records human
+approval as `person:<owner>`. Unattended auto-merge stays disabled on approval
+targets.
 
 Review-mode forge targets accept all three actions. Person-only approval forge
 targets also accept `publish_pr` and `merge_pr` when the operator is an
@@ -596,14 +598,17 @@ unchanged.
   draft-only exclusion checks. It never starts new publication in approval
   mode. Promotion can write to GitHub even when merge simulation is enabled.
 - `merge_pr` requests landing on review targets with the controller's existing
-  verification and review evidence. It refuses dry-run mode. Inspect the Land
-  Queue and the forge for the final outcome. If the PR's landing was already
-  dequeued by a merge refusal (a legacy `MERGE_FAILED` entry or an exhausted
-  merge retry budget), the same request recovers it: see
-  [Merge refusal recovery](#merge-refusal-recovery). On eligible person-only
-  approval targets, `merge_pr` never enrolls, approves or modifies approval
-  records. For a current reviewed ready PR it directs the owner to
-  **The Pass > Approve head**; otherwise it returns a safe refusal.
+  verification and review evidence. It records explicit human approval as
+  `person:<owner>` and refuses dry-run mode. Inspect the Land Queue and the
+  forge for the final outcome. On eligible person-only approval targets,
+  `merge_pr` verifies the live open non-draft PR, exact head, policy, and hold
+  state. It records human approval as `person:<owner>`, enrolls the PR in the
+  Land Queue, and returns `approved_by`. Explicit human approval bypasses
+  `auto_bounds.exclude_paths` while keeping silent auto-merge blocked and all
+  other bounds enforced. If the PR was previously dequeued for a recoverable
+  merge refusal, `merge_pr` recovers it in place: see
+  [Merge refusal recovery](#merge-refusal-recovery). Repeat requests for an
+  already queued or settled head return a safe refusal.
 - `resume_pr` stays restricted to review-mode forge targets. It can recheck a
   retained draft once after an invalid verdict or an interrupted hosted review.
   It requires a passing quick check and the same task, open draft, branch,

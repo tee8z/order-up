@@ -300,12 +300,22 @@ pub(crate) async fn verify_land_policy(
     profile: &TargetProfile,
     entry: &LandQueueEntry,
 ) -> Result<()> {
+    verify_land_policy_proof(db, profile, entry)
+        .await
+        .map(|_| ())
+}
+
+async fn verify_land_policy_proof(
+    db: &OrderUpWriteDb,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+) -> Result<Option<GitEnqueue>> {
     ensure!(
         !profile.uses_git_queue(),
         "Target now requires a reviewed Git queue entry"
     );
     if profile.merge.mode == MergeMode::Manual {
-        return Ok(());
+        return Ok(None);
     }
     let id = entry.run_id.as_deref().context("Missing reviewed run")?;
     let run = db
@@ -332,7 +342,7 @@ pub(crate) async fn verify_land_policy(
                 == proof.parse_review_receipt()?,
         "PR authorization changed. Verify and review the new head."
     );
-    Ok(())
+    Ok(Some(proof))
 }
 
 /// Re-verify land policy AND all enabled per-repo `[merge.auto_bounds]` immediately
@@ -348,10 +358,13 @@ pub(crate) async fn verify_land_policy_for_merge(
     entry: &LandQueueEntry,
     live_info: &LandingPrInfo,
 ) -> Result<()> {
-    verify_land_policy(db, profile, entry).await?;
+    let proof = verify_land_policy_proof(db, profile, entry).await?;
     if profile.merge.active_auto_bounds().is_none() {
         return Ok(());
     }
+    let bypass_exclude_paths = proof
+        .as_ref()
+        .is_some_and(GitEnqueue::has_explicit_human_approval);
     let id = entry.run_id.as_deref().context(
         "Auto-merge skipped [require_cross_family_review]: Land Queue entry has no linked Order Up run.",
     )?;
@@ -383,6 +396,7 @@ pub(crate) async fn verify_land_policy_for_merge(
         live_info,
         &review_detail,
         &coding,
+        bypass_exclude_paths,
     )
     .await?
     {
@@ -456,6 +470,7 @@ async fn enroll_pr_with_bounds(
         "PR must be open, ready and match the reviewed head and target"
     );
     if profile.merge.active_auto_bounds().is_some() {
+        let bypass_exclude_paths = request.has_explicit_human_approval();
         let review_raw = db
             .passing_review_detail(&run.id, run.attempt, &request.source_head)
             .await?
@@ -476,6 +491,7 @@ async fn enroll_pr_with_bounds(
             &info,
             &review_detail,
             &coding,
+            bypass_exclude_paths,
         )
         .await?
         {
@@ -679,6 +695,12 @@ impl Controller {
                 operator(&self.deps.config.owner).context("Missing operator identity")?,
                 None,
             ),
+            MergeMode::Review if manual => {
+                let actor =
+                    operator(&self.deps.config.owner).context("Missing operator identity")?;
+                let decision = ApprovalProof::human_approved(actor.clone(), head);
+                (actor, Some(serde_json::to_string(&decision)?))
+            }
             MergeMode::Review => ("controller".to_owned(), None),
             MergeMode::Approval if manual => {
                 let actor = person(&self.deps.config.owner, &profile)
@@ -1050,8 +1072,9 @@ impl Controller {
         Ok(Some(out))
     }
 
-    /// Paseo may request work on an existing reviewed target. In particular,
-    /// a chat request never acts as an operator's approval on an approval target.
+    /// Paseo may request work on an existing reviewed target. On person-only
+    /// approval forge targets, explicit owner-directed `merge_pr` records human
+    /// approval as `person:<owner>` while unattended auto-merge stays disabled.
     pub(super) async fn rpc_paseo_pr(
         &self,
         action: &str,
@@ -1134,13 +1157,13 @@ impl Controller {
                 {
                     return Ok(recovered);
                 }
-                let id = self.enroll_git(&run, head, false).await?.context(
+                let id = self.enroll_git(&run, head, true).await?.context(
                     "Controller policy requires human intervention. Check the Land Queue.",
                 )?;
                 Ok(json!({"status":"queued","id":id,"head":head,"pr_url":run.pr_url}))
             }
             (PaseoPrTargetMode::PersonOnlyApproval, "merge_pr") => {
-                self.refuse_approval_merge_pr(&run, &profile, head).await
+                self.approve_and_enqueue_pr(&run, &profile, head).await
             }
             (_, "publish_pr") | (PaseoPrTargetMode::Review, "resume_pr") => {
                 let url = run
@@ -1235,7 +1258,7 @@ impl Controller {
         }
     }
 
-    async fn refuse_approval_merge_pr(
+    async fn approve_and_enqueue_pr(
         &self,
         run: &RunRow,
         profile: &TargetProfile,
@@ -1245,6 +1268,10 @@ impl Controller {
             !self.deps.config.land_dry_run,
             "Landing is in dry-run mode. No live merge was requested."
         );
+        ensure!(
+            !is_approval_paseo_excluded_task(run),
+            "Draft-only or review-only runs cannot use approval-mode Paseo PR actions"
+        );
         Self::exact_proof(&self.deps.db, run, profile, head).await?;
         let url = run
             .pr_url
@@ -1253,6 +1280,50 @@ impl Controller {
         let pr_ref = pr_for_repository(url, &profile.repository)?;
         let repo = pr_ref.repo().path().as_str();
         let number = pr_ref.number();
+
+        let verify_policy_non_drift = || -> Result<(TargetProfile, String)> {
+            let current_registry = self
+                .deps
+                .config
+                .try_load_registry()
+                .context("Target policy unreadable before approval")?;
+            let current_profile = current_registry
+                .targets
+                .get(&run.target_id)
+                .context("Target removed before approval")?;
+            ensure!(
+                is_person_only_approval_forge_target(&self.deps.config.owner, current_profile)
+                    && current_profile.digest() == profile.digest()
+                    && run.profile_hash == current_profile.digest()
+                    && eligible(run, current_profile)
+                    && !is_approval_paseo_excluded_task(run),
+                "Target policy changed or is no longer eligible before approval"
+            );
+            let actor = person(&self.deps.config.owner, current_profile)
+                .context("Operator is not an enrolled approver")?;
+            Ok((current_profile.clone(), actor))
+        };
+
+        let (current_profile, _actor) = verify_policy_non_drift()?;
+        ensure!(
+            !self.git_paused().await?,
+            "Execution is on hold or the builder is reserved"
+        );
+
+        if let Some(entry) = self.deps.db.latest_land_entry_for_pr(repo, number).await? {
+            if entry.run_id.as_deref() == Some(run.id.as_str())
+                && entry.queued_head == head
+                && entry.state == order_up_core::land_queue::LandQueueState::Dequeued
+            {
+                if let Some(recovered) = self
+                    .recover_dequeued_landing(run, &current_profile, head)
+                    .await?
+                {
+                    return Ok(recovered);
+                }
+            }
+        }
+
         let pr = self
             .deps
             .github
@@ -1263,7 +1334,7 @@ impl Controller {
                 && pr.number == number
                 && pr.is_cross_repository == Some(false)
                 && pr.url == url
-                && pr.base_ref_name == profile.branch
+                && pr.base_ref_name == current_profile.branch
                 && run.published_branch.as_deref() == Some(pr.head_ref_name.as_str()),
             "PR is not open, same-repository, and on the reviewed branch and target."
         );
@@ -1275,15 +1346,43 @@ impl Controller {
             !pr.is_draft,
             "PR is still a draft. Promote it with publish_pr before requesting human approval."
         );
+
+        let entries = self
+            .deps
+            .db
+            .read_handle()
+            .list_land_queue(Some(repo), Some(number), None, false, 1)
+            .await?;
+        let already_in_land_queue = entries.iter().any(|e| {
+            e.state.is_active()
+                || (e.run_id.as_deref() == Some(run.id.as_str()) && e.queued_head == head)
+        });
         ensure!(
-            !self.was_queued(run, profile, head).await?,
+            !already_in_land_queue,
             "This reviewed head is already queued or settled in The Pass. Inspect the Land Queue for its status."
         );
-        bail!(
-            "This target requires human approval before landing. Open The Pass > Approve head to approve {} (PR #{number}, head {}).",
-            run.target_id,
-            &head[..8]
-        )
+
+        let (_current_profile, actor) = verify_policy_non_drift()?;
+        ensure!(
+            self.deps.db.buzz_review(&run.id).await?.is_none(),
+            "named review requires draft publication"
+        );
+        ensure!(
+            !self.git_paused().await?,
+            "Execution is on hold or the builder is reserved"
+        );
+
+        let id = self
+            .enroll_git(run, head, true)
+            .await?
+            .context("Controller policy requires human intervention. Check the Land Queue.")?;
+        Ok(json!({
+            "status": "queued",
+            "id": id,
+            "head": head,
+            "pr_url": pr.url,
+            "approved_by": actor
+        }))
     }
 
     pub(super) async fn rpc_git_enqueue(

@@ -1465,24 +1465,7 @@ approvers = ["person:tee8z"]
         &[(42, head_1.clone())]
     );
 
-    // 3. `merge_pr` on the current reviewed ready PR returns actionable Approve head guidance.
-    let (st, guided) = send_req(
-        &app,
-        loopback_post(
-            "/api/v1/rpc",
-            &json!({"action": "merge_pr", "run_id": run_id, "head": head_1}),
-            &[],
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "body={guided}");
-    let guide_err = guided["error"].as_str().unwrap_or_default();
-    assert!(
-        guide_err.contains("The Pass > Approve head") && guide_err.contains("PR #42"),
-        "expected Approve head guidance, got: {guide_err}"
-    );
-
-    // 4. Stale live forge head returns distinct refusal without Approve head guidance.
+    // 3. Stale live forge head returns distinct refusal and creates no queue entries or receipts.
     stub_github.pr.lock().unwrap().head_ref_oid = head_2;
     let (st, stale) = send_req(
         &app,
@@ -1499,9 +1482,60 @@ approvers = ["person:tee8z"]
         stale_err.contains("PR head changed") && !stale_err.contains("Approve head"),
         "expected stale refusal, got: {stale_err}"
     );
-
-    // 5. No approval receipts or queue entries were created.
     assert!(write_db.active_land_queue().await.unwrap().is_empty());
+    assert!(write_db.git_queue().await.unwrap().is_empty());
+
+    // 4. `merge_pr` on the current reviewed ready PR records explicit human approval as
+    //    `person:tee8z` and enqueues the PR in the Land Queue.
+    stub_github.pr.lock().unwrap().head_ref_oid = head_1.clone();
+    let (st, approved) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &json!({"action": "merge_pr", "run_id": run_id, "head": head_1}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={approved}");
+    assert_eq!(approved["status"], "queued");
+    assert_eq!(approved["head"], head_1);
+    assert_eq!(approved["pr_url"], pr_url);
+    assert_eq!(approved["approved_by"], "person:tee8z");
+    assert!(approved["id"].as_i64().is_some());
+
+    let active = write_db.active_land_queue().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].queued_by, "person:tee8z");
+    assert_eq!(active[0].queued_head, head_1);
+
+    let receipt_raw = write_db
+        .setting_value(&format!(
+            "land-authorization:{run_id}:{attempt}:{head_1}:person:tee8z"
+        ))
+        .await
+        .unwrap()
+        .expect("land authorization receipt recorded");
+    let receipt: order_up_core::git_queue::GitEnqueue =
+        serde_json::from_value(receipt_raw).unwrap();
+    assert!(receipt.has_explicit_human_approval());
+
+    // 5. Repeat `merge_pr` while already queued refuses safely.
+    let (st, dup) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &json!({"action": "merge_pr", "run_id": run_id, "head": head_1}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={dup}");
+    let dup_err = dup["error"].as_str().unwrap_or_default();
+    assert!(
+        dup_err.contains("already queued or settled"),
+        "expected already-queued refusal, got: {dup_err}"
+    );
     assert!(write_db.git_queue().await.unwrap().is_empty());
     close_writer(writer).await;
 }

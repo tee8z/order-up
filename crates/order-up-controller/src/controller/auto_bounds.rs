@@ -50,6 +50,7 @@ pub(crate) struct AutoMergeEvalInput<'a> {
     pub had_human_intervention: bool,
     pub recent_merges_in_hour: usize,
     pub main_checks: Option<Result<&'a CommitChecksReport, &'a str>>,
+    pub bypass_exclude_paths: bool,
 }
 
 /// Pure, fail-closed evaluator for all 11 [`AutoMergeBounds`] rules.
@@ -165,7 +166,7 @@ pub(crate) fn evaluate_auto_merge_bounds(input: &AutoMergeEvalInput<'_>) -> Auto
         );
     }
 
-    if !bounds.exclude_paths.is_empty() {
+    if !input.bypass_exclude_paths && !bounds.exclude_paths.is_empty() {
         if !paths_complete {
             return AutoMergeDecision::routed(
                 "exclude_paths",
@@ -389,6 +390,7 @@ pub(crate) async fn evaluate_auto_merge_bounds_live(
     info: &LandingPrInfo,
     review_detail: &Value,
     coding: &CodingSessionRow,
+    bypass_exclude_paths: bool,
 ) -> anyhow::Result<AutoMergeDecision> {
     let Some(bounds) = profile.merge.active_auto_bounds() else {
         return Ok(AutoMergeDecision::Allowed);
@@ -442,6 +444,7 @@ pub(crate) async fn evaluate_auto_merge_bounds_live(
         had_human_intervention,
         recent_merges_in_hour,
         main_checks,
+        bypass_exclude_paths,
     }))
 }
 
@@ -576,6 +579,7 @@ mod tests {
             had_human_intervention: false,
             recent_merges_in_hour: 0,
             main_checks: Some(Ok(&green)),
+            bypass_exclude_paths: false,
         };
 
         assert_eq!(
@@ -990,6 +994,7 @@ mod tests {
                 had_human_intervention: false,
                 recent_merges_in_hour: 1_000,
                 main_checks: Some(Ok(&green)),
+                bypass_exclude_paths: false,
             })
         };
         assert_eq!(input(&info), AutoMergeDecision::Allowed);
@@ -1028,6 +1033,7 @@ mod tests {
                 had_human_intervention: false,
                 recent_merges_in_hour: 0,
                 main_checks: Some(Ok(&green)),
+                bypass_exclude_paths: false,
             }),
             AutoMergeDecision::Allowed
         );
@@ -1067,6 +1073,7 @@ mod tests {
                 had_human_intervention: false,
                 recent_merges_in_hour: 0,
                 main_checks: Some(Ok(&green)),
+                bypass_exclude_paths: false,
             }),
             AutoMergeDecision::HumanMergeRequired {
                 bound: "require_cross_family_review",
@@ -1093,6 +1100,7 @@ mod tests {
                 had_human_intervention: false,
                 recent_merges_in_hour: 0,
                 main_checks: Some(Ok(&green)),
+                bypass_exclude_paths: false,
             }),
             AutoMergeDecision::Allowed
         );
@@ -1113,6 +1121,7 @@ mod tests {
                 had_human_intervention: false,
                 recent_merges_in_hour: 0,
                 main_checks: Some(Ok(&green)),
+                bypass_exclude_paths: false,
             }),
             AutoMergeDecision::HumanMergeRequired {
                 bound: "require_cross_family_review",
@@ -1139,6 +1148,7 @@ mod tests {
                 had_human_intervention: false,
                 recent_merges_in_hour: 0,
                 main_checks: Some(Ok(&green)),
+                bypass_exclude_paths: false,
             }),
             AutoMergeDecision::HumanMergeRequired {
                 bound: "require_cross_family_review",
@@ -1175,6 +1185,7 @@ mod tests {
                         had_human_intervention: false,
                         recent_merges_in_hour: 0,
                         main_checks: Some(Ok(&green)),
+                        bypass_exclude_paths: false,
                     }),
                     AutoMergeDecision::HumanMergeRequired {
                         bound: "require_cross_family_review",
@@ -1183,5 +1194,117 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn explicit_human_approval_bypasses_exclude_paths_but_enforces_all_other_bounds() {
+        let mut profile = sample_profile();
+        let mut bounds = profile.merge.active_auto_bounds().unwrap().clone();
+        bounds
+            .exclude_paths
+            .push("crates/database/migrations/**".into());
+        profile.merge.auto_bounds = Some(bounds.clone());
+
+        let info = sample_info();
+        let review = sample_review();
+        let green = CommitChecksReport {
+            passed: vec!["test".into()],
+            ..Default::default()
+        };
+        let migration_diff = vec![DiffFileStat {
+            path: "crates/database/migrations/20261230_init.sql".into(),
+            additions: 12,
+            deletions: 0,
+            is_binary: false,
+        }];
+
+        let base_input = |bypass_exclude_paths: bool| AutoMergeEvalInput {
+            bounds: &bounds,
+            profile: &profile,
+            info: &info,
+            review_detail: &review,
+            coder_provider: "codex",
+            coder_model: "gpt-5.3-codex",
+            coder_family: Some("openai"),
+            diff_stats: Some(&migration_diff),
+            had_human_intervention: false,
+            recent_merges_in_hour: 0,
+            main_checks: Some(Ok(&green)),
+            bypass_exclude_paths,
+        };
+
+        // Silent auto-merge (bypass_exclude_paths = false) stays blocked on exclude_paths.
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&base_input(false)),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "exclude_paths",
+                ..
+            }
+        ));
+
+        // Explicit human approval (bypass_exclude_paths = true) allows excluded paths.
+        assert_eq!(
+            evaluate_auto_merge_bounds(&base_input(true)),
+            AutoMergeDecision::Allowed
+        );
+
+        // Every other bound stays strictly enforced even when bypass_exclude_paths = true.
+        let mut unsigned_info = sample_info();
+        unsigned_info.all_commits_signed = Some(false);
+        let mut inp = base_input(true);
+        inp.info = &unsigned_info;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_signed_commits",
+                ..
+            }
+        ));
+
+        let mut threads_info = sample_info();
+        threads_info.unresolved_review_threads = Some(1);
+        let mut inp = base_input(true);
+        inp.info = &threads_info;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_zero_unresolved_threads",
+                ..
+            }
+        ));
+
+        let same_family_review = json!({
+            "role": "review",
+            "coder": { "provider": "codex", "model": "gpt-5.3-codex" },
+            "reviewer": { "provider": "openai", "model": "gpt-5.4" },
+        });
+        let mut inp = base_input(true);
+        inp.review_detail = &same_family_review;
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "require_cross_family_review",
+                ..
+            }
+        ));
+
+        let red = CommitChecksReport {
+            failed: vec![FailedCheckDetail {
+                name: "ci/test".into(),
+                conclusion: "failure".into(),
+                details_url: None,
+                summary: None,
+            }],
+            ..Default::default()
+        };
+        let mut inp = base_input(true);
+        inp.main_checks = Some(Ok(&red));
+        assert!(matches!(
+            evaluate_auto_merge_bounds(&inp),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "pause_on_main_red",
+                ..
+            }
+        ));
     }
 }

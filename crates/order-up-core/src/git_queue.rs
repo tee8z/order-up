@@ -663,6 +663,17 @@ impl GitEnqueue {
             .transpose()
     }
 
+    /// True iff this enrollment carries an explicit human operator approval
+    /// (never an agent session or unattended controller enrollment) bound to
+    /// the exact `source_head` and `enqueued_by` principal.
+    pub fn has_explicit_human_approval(&self) -> bool {
+        self.enqueued_by.starts_with("person:")
+            && self.parse_approval().ok().flatten().is_some_and(|proof| {
+                proof.session.is_none()
+                    && proof.is_approved_for(&self.source_head, &self.enqueued_by)
+            })
+    }
+
     /// Recheck trusted enrollment and recorded proof immediately before each effect.
     /// RPC callers supply neither the proof nor the principal.
     pub fn permits(&self, profile: &crate::config::TargetProfile) -> bool {
@@ -1542,5 +1553,59 @@ mod tests {
             ),
             "Body\n\nCo-authored-by: Bob <b@x>\nVerified-by: fmt,test,review(anthropic)"
         );
+    }
+
+    #[test]
+    fn explicit_human_approval_requires_person_principal_sessionless_proof_and_exact_head() {
+        let head = "a".repeat(40);
+        let other_head = "b".repeat(40);
+        let base_enqueue = |enqueued_by: &str, approval: Option<ApprovalProof>| GitEnqueue {
+            target: "demo".into(),
+            target_ref: "main".into(),
+            source_ref: "order-up/feat".into(),
+            source_head: head.clone(),
+            enqueued_by: enqueued_by.into(),
+            review_receipt: "{}".into(),
+            approval: approval.map(|p| serde_json::to_string(&p).unwrap()),
+        };
+
+        // Valid explicit human approval.
+        assert!(base_enqueue(
+            "person:tee8z",
+            Some(ApprovalProof::human_approved("person:tee8z", &head))
+        )
+        .has_explicit_human_approval());
+
+        // Unattended controller or missing approval proof must return false.
+        assert!(!base_enqueue("controller", None).has_explicit_human_approval());
+        assert!(!base_enqueue("person:tee8z", None).has_explicit_human_approval());
+
+        // Agent principal or session-bearing proof must return false.
+        assert!(!base_enqueue(
+            "agent:reviewer",
+            Some(ApprovalProof::human_approved("agent:reviewer", &head))
+        )
+        .has_explicit_human_approval());
+        let agent_session_proof =
+            ApprovalProof::pending_agent(&head, "person:tee8z", Uuid::new_v4(), "codex", "gpt-5")
+                .resolve(true, serde_json::json!({"verdict": "pass"}));
+        assert!(
+            !base_enqueue("person:tee8z", Some(agent_session_proof)).has_explicit_human_approval()
+        );
+
+        // Wrong approver, wrong head, or declined proof must return false.
+        assert!(!base_enqueue(
+            "person:tee8z",
+            Some(ApprovalProof::human_approved("person:other", &head))
+        )
+        .has_explicit_human_approval());
+        assert!(!base_enqueue(
+            "person:tee8z",
+            Some(ApprovalProof::human_approved("person:tee8z", &other_head))
+        )
+        .has_explicit_human_approval());
+        let mut declined = ApprovalProof::human_approved("person:tee8z", &head);
+        declined.decision = ApprovalDecision::Decline;
+        assert!(!base_enqueue("person:tee8z", Some(declined)).has_explicit_human_approval());
     }
 }

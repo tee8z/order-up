@@ -23557,24 +23557,12 @@ async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_
         "resume_pr must stay restricted to review mode, got: {resume_err}"
     );
 
-    // Now that the PR is eligible, current, reviewed, and ready, `merge_pr` returns
-    // actionable owner guidance to `The Pass > Approve head` without enrolling or approving.
-    let guide_err = h
-        .controller
-        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
+    // Unattended tick on `mode = "approval"` must never silently auto-enroll the ready PR.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
         .await
-        .unwrap_err();
-    assert!(
-        guide_err.to_string().contains("The Pass > Approve head"),
-        "expected Approve head guidance, got: {guide_err}"
-    );
+        .unwrap();
     assert!(h.db.active_land_queue().await.unwrap().is_empty());
-    assert!(h
-        .db
-        .setting_value(&format!("git-approval:{id}:{}:{head}", run.attempt))
-        .await
-        .unwrap()
-        .is_none());
     assert!(h
         .db
         .setting_value(&format!(
@@ -23585,12 +23573,37 @@ async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_
         .unwrap()
         .is_none());
 
-    // Once the human operator explicitly approves via The Pass (`enqueue`), `merge_pr`
-    // no longer instructs them to click Approve head.
-    h.controller
-        .handle_rpc(json!({"action":"enqueue","run_id":id,"head":head}))
+    // Now that the PR is eligible, current, reviewed, and ready, explicit owner-directed
+    // `merge_pr` records `ApprovalProof::human_approved` as `person:operator` and enqueues it.
+    let approved = h
+        .controller
+        .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
         .await
         .unwrap();
+    assert_eq!(approved["status"], "queued");
+    assert_eq!(approved["head"], head);
+    assert_eq!(approved["pr_url"], run.pr_url.as_deref().unwrap());
+    assert_eq!(approved["approved_by"], "person:operator");
+    let queued_id = approved["id"].as_i64().unwrap();
+
+    let active = h.db.active_land_queue().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, queued_id);
+    assert_eq!(active[0].queued_by, "person:operator");
+
+    let receipt_raw =
+        h.db.setting_value(&format!(
+            "land-authorization:{id}:{}:{head}:person:operator",
+            run.attempt
+        ))
+        .await
+        .unwrap()
+        .expect("land authorization receipt recorded");
+    let receipt: order_up_core::git_queue::GitEnqueue =
+        serde_json::from_value(receipt_raw).unwrap();
+    assert!(receipt.has_explicit_human_approval());
+
+    // Repeat `merge_pr` while already queued refuses safely.
     let already_queued_err = h
         .controller
         .handle_rpc(json!({"action":"merge_pr","run_id":id,"head":head}))
@@ -23602,6 +23615,169 @@ async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_
             .contains("already queued or settled")
             && !already_queued_err.to_string().contains("Approve head"),
         "already-queued head must return distinct refusal, got: {already_queued_err}"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn explicit_merge_pr_bypasses_exclude_paths_while_keeping_silent_auto_merge_blocked() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    *h.paseo.agent_log_items.lock().unwrap() = vec![json!({
+        "type": "assistant_message",
+        "text": "Added database migration and verified."
+    })];
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+exclude_paths = ["crates/database/migrations/**"]
+require_zero_unresolved_threads = true
+"#,
+    )
+    .unwrap();
+
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let migration_head = push_file_commit(
+        &h.bare_repo,
+        "order-up/add-migration",
+        Some(&base),
+        "crates/database/migrations/20261230_init.sql",
+        "CREATE TABLE demo (id INTEGER PRIMARY KEY);\n",
+        "feat: add demo migration",
+    );
+    let sandbox_pr = "https://github.com/example/demo/pull/95".to_owned();
+    let mut pr95 = register_open_pr(&h.github, 95, "order-up/add-migration", &migration_head);
+    pr95.is_draft = true;
+    pr95.files = vec!["crates/database/migrations/20261230_init.sql".to_owned()];
+    pr95.unresolved_review_threads = Some(1);
+    h.github.landing_prs.lock().unwrap().insert(95, pr95);
+    *h.github.head_sha.lock().unwrap() = migration_head.clone();
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: migration_head.clone(),
+            branch: "order-up/add-migration".to_owned(),
+            pr_url: Some(sandbox_pr.clone()),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "queue",
+            "issue_id": 92,
+            "seq": 1,
+            "target_id": "demo"
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+
+    // Silent auto-enroll is blocked by `exclude_paths` (PR promoted to Open, NOT enqueued).
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "summary: {summary}");
+    assert!(
+        summary.contains("Auto-merge skipped [exclude_paths]"),
+        "expected exclude_paths block on silent auto-merge, got: {summary}"
+    );
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+
+    // Explicit `merge_pr` bypasses `exclude_paths`, but `require_zero_unresolved_threads`
+    // is still strictly enforced!
+    let thread_err = h
+        .controller
+        .handle_rpc(json!({
+            "action": "merge_pr",
+            "run_id": run_id,
+            "head": migration_head
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        thread_err
+            .to_string()
+            .contains("Controller policy requires human intervention"),
+        "expected auto_bounds refusal for unresolved thread, got: {thread_err}"
+    );
+    let routed =
+        h.db.setting_value(&format!("auto-merge-routed:{run_id}:{migration_head}"))
+            .await
+            .unwrap()
+            .expect("routed setting recorded");
+    assert_eq!(routed["bound"], "require_zero_unresolved_threads");
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+
+    // Once the unresolved review thread is resolved, explicit `merge_pr` enrolls the PR
+    // with `person:operator` human approval and `verify_land_policy_for_merge` permits merge.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&95)
+        .unwrap()
+        .unresolved_review_threads = Some(0);
+    let enqueued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "merge_pr",
+            "run_id": run_id,
+            "head": migration_head
+        }))
+        .await
+        .unwrap();
+    assert_eq!(enqueued["status"], "queued");
+    assert_eq!(enqueued["head"], migration_head);
+    assert_eq!(enqueued["pr_url"], sandbox_pr);
+
+    let active = h.db.active_land_queue().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].queued_by, "person:operator");
+
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let receipt_raw =
+        h.db.setting_value(&format!(
+            "land-authorization:{run_id}:{}:{migration_head}:person:operator",
+            run.attempt
+        ))
+        .await
+        .unwrap()
+        .expect("explicit human approval receipt");
+    let receipt: order_up_core::git_queue::GitEnqueue =
+        serde_json::from_value(receipt_raw).unwrap();
+    assert!(receipt.has_explicit_human_approval());
+
+    // Advance the Land Queue through merge to verify `verify_land_policy_for_merge` also
+    // honors `bypass_exclude_paths` for the explicit human-approved enrollment.
+    for _ in 0..8 {
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        if !h.github.merged_prs.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        h.github.merged_prs.lock().unwrap().len(),
+        1,
+        "explicitly approved migration PR should merge once all other bounds pass"
     );
     close_writer(h.writer).await;
 }
