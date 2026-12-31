@@ -817,6 +817,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
             reason: "Private tracked reason".to_owned(),
             updated_at: now - 10,
             pr_url: Some("https://github.com/acme/private/pull/77".to_owned()),
+            owner_brief: None,
         }],
         proposals: vec![ExpediterProposal {
             fingerprint: "fp-shadow-1".to_owned(),
@@ -828,6 +829,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
             action: ExpediterActionKind::NudgeOwnerOrAutoLand,
             reason: "Private proposal detail".to_owned(),
             proposed_at: now,
+            owner_brief: None,
         }],
     };
     state.apply_sweep(&first_plan, now);

@@ -1571,6 +1571,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         action: ExpediterActionKind::NudgeOwnerOrAutoLand,
         reason: "stale".to_owned(),
         proposed_at: now_unix,
+        owner_brief: None,
     };
     let req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
@@ -1586,6 +1587,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                     reason: "stale".to_owned(),
                     pr_url: Some(pr_url.to_owned()),
                     updated_at: now_unix,
+                    owner_brief: None,
                 }],
                 proposals: vec![missing_prop],
             },
@@ -2170,13 +2172,13 @@ async fn pending_question_planner_to_writer_accepts_while_pending_and_rejects_af
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE runs SET updated = '2026-12-30T09:00:00Z', created = '2026-12-30T09:00:00Z' WHERE id = 'r-pq'")
+    sqlx::query("UPDATE runs SET updated = '2026-12-30T09:00:00Z', created = '2026-12-30T09:00:00Z', agent_id = 'worker-pq-1' WHERE id = 'r-pq'")
         .execute(&mut conn)
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO run_questions (question_id, run_id, attempt, prompt, status, created, updated)
-         VALUES ('q-110', 'r-pq', 1, 'Which option?', 'pending', '2026-12-30T09:00:00Z', '2026-12-30T09:00:00Z')",
+        "INSERT INTO run_questions (question_id, run_id, attempt, worker_agent_id, prompt, status, created, updated)
+         VALUES ('q-110', 'r-pq', 1, 'worker-pq-1', 'Which option?', 'pending', '2026-12-30T09:00:00Z', '2026-12-30T09:00:00Z')",
     )
     .execute(&mut conn)
     .await

@@ -30380,6 +30380,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
         action: order_up_core::expediter::ExpediterActionKind::EmitActionBrief,
         reason: "test".to_owned(),
         proposed_at: 0,
+        owner_brief: None,
     };
     assert!(order_up_db::RecordExpediterSweepRequest::try_new(
         order_up_db::RecordExpediterSweepInput {
@@ -30506,6 +30507,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
         action: order_up_core::expediter::ExpediterActionKind::EnqueueReviseForCi,
         reason: "Failing check API_KEY=direct_writer_secret_99 token=ghp_direct987654".to_owned(),
         proposed_at: now_unix,
+        owner_brief: None,
     };
     let direct_req =
         order_up_db::RecordExpediterSweepRequest::try_new(order_up_db::RecordExpediterSweepInput {
@@ -30524,6 +30526,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
                             .to_owned(),
                     ),
                     updated_at: now_unix,
+                    owner_brief: None,
                 }],
                 proposals: vec![direct_secret_prop],
             },
@@ -30654,6 +30657,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
             action: order_up_core::expediter::ExpediterActionKind::EmitActionBrief,
             reason: "needs owner".to_owned(),
             proposed_at: now_unix,
+            owner_brief: None,
         };
         assert!(order_up_db::RecordExpediterSweepRequest::try_new(
             order_up_db::RecordExpediterSweepInput {
@@ -30699,6 +30703,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
                         reason: "open".to_owned(),
                         pr_url: None,
                         updated_at: now_unix,
+                        owner_brief: None,
                     }],
                     proposals: Vec::new(),
                 },
@@ -31540,6 +31545,310 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         "valid failing CI + invalid owner feedback must suppress EnqueueReviseForCi and NudgeOwnerOrAutoLand, got {:?}",
         plan_combo.proposals
     );
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_owner_briefs_render_accurately_across_handoff_and_digest() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(25);
+    h.db.mutations().clock().pin(Some(past));
+
+    // 1. Synthetic Case 1: unknown write outcome, no worker/head/PR URL, explicit no question.
+    let unknown_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(unknown_id.clone()),
+            issue_id: -92101,
+            identifier: "BRIEF-1".to_owned(),
+            title: "Unknown write outcome case".to_owned(),
+            instructions: "Synthetic unknown write outcome.".to_owned(),
+            fingerprint: "fp-brief-1".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "needs_you".to_owned(),
+            initial_summary:
+                "write outcome unknown during review submission; preserve for reconciliation"
+                    .to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Synthetic Case 2: attempt 3 `needs_you` with assigned worker + independent review finding
+    //    and no pending question.
+    let review_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(review_id.clone()),
+            issue_id: -92102,
+            identifier: "BRIEF-2".to_owned(),
+            title: "Independent review finding case".to_owned(),
+            instructions: "Synthetic review finding.".to_owned(),
+            fingerprint: "fp-brief-2".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "needs_you".to_owned(),
+            initial_summary: "Independent review requested changes.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    for prev_worker in ["worker-rev-1", "worker-rev-2"] {
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: review_id.clone(),
+            stage: Some("needs_you".to_owned()),
+            agent_id: Some(prev_worker.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.db.queue_retry(
+            review_id.clone(),
+            5,
+            5,
+            order_up_core::model::AttemptCeiling::Unbounded,
+            profile.digest(),
+            "fp-brief-2".to_owned(),
+        )
+        .await
+        .unwrap();
+    }
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: review_id.clone(),
+        stage: Some("needs_you".to_owned()),
+        agent_id: Some("worker-rev-3".to_owned()),
+        summary: Some("Independent review requested changes.".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: review_id.clone(),
+        attempt: 3,
+        round: 1,
+        kind: "review".to_owned(),
+        head: None,
+        started: order_up_core::format_utc_seconds(past),
+        finished: Some(order_up_core::format_utc_seconds(past)),
+        outcome: Some("changes".to_owned()),
+        detail: Some(
+            json!({
+                "verdict": {
+                    "verdict": "changes",
+                    "findings": [{
+                        "severity": "major",
+                        "file": "src/handler.rs",
+                        "line": 71,
+                        "summary": "missing idempotency check"
+                    }]
+                }
+            })
+            .to_string(),
+        ),
+        reviewer_provider: Some("codex".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    // 3. Valid control: matched pending worker question bound to attempt 2 + worker + question ID.
+    let valid_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(valid_id.clone()),
+            issue_id: -92103,
+            identifier: "BRIEF-3".to_owned(),
+            title: "Matched pending question control".to_owned(),
+            instructions: "Synthetic valid question.".to_owned(),
+            fingerprint: "fp-brief-3".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "needs_you".to_owned(),
+            initial_summary: "Should we keep compatibility alias?".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: valid_id.clone(),
+        stage: Some("needs_you".to_owned()),
+        agent_id: Some("worker-live-1".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.queue_retry(
+        valid_id.clone(),
+        5,
+        5,
+        order_up_core::model::AttemptCeiling::Unbounded,
+        profile.digest(),
+        "fp-brief-3".to_owned(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: valid_id.clone(),
+        stage: Some("needs_you".to_owned()),
+        agent_id: Some("worker-live-2".to_owned()),
+        summary: Some("Should we keep compatibility alias?".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-ctrl-1".to_owned()),
+        run_id: valid_id.clone(),
+        attempt: 2,
+        worker_agent_id: Some("worker-live-2".to_owned()),
+        prompt: "Should we keep compatibility alias?".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // Return clock to live now so all three runs pass `needs_owner_brief_secs`.
+    h.db.mutations().clock().pin(None);
+
+    // Tick 1: initial Expediter thread launch renders accurate shared owner briefs in handoff + digest.
+    let tick1 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick1.expediter_proposals_recorded, 3);
+    let launches = h.paseo.expediter_launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 1);
+    let handoff_prompt = &launches[0].2;
+    assert!(handoff_prompt.contains("Evidence rule: never infer a pending worker question"));
+    for line in handoff_prompt.lines().filter(|l| l.contains("BRIEF-1")) {
+        assert!(line.contains("no assigned worker"));
+        assert!(line.contains("no pending worker question"));
+        assert!(line.contains("unknown write outcome preserved for reconciliation"));
+        assert!(line.contains("do not reply, nudge, or replay"));
+        assert!(!line.contains("owner reply eligible"));
+    }
+    for line in handoff_prompt.lines().filter(|l| l.contains("BRIEF-2")) {
+        assert!(line.contains("attempt 3"));
+        assert!(line.contains("worker worker-rev-3"));
+        assert!(line.contains("no pending worker question"));
+        assert!(line.contains("independent review finding (changes)"));
+        assert!(line.contains("src/handler.rs:71"));
+        assert!(!line.contains("owner reply eligible"));
+    }
+    for line in handoff_prompt.lines().filter(|l| l.contains("BRIEF-3")) {
+        assert!(line.contains("attempt 2"));
+        assert!(line.contains("worker worker-live-2"));
+        assert!(line.contains("actionable pending question q-ctrl-1"));
+        assert!(line.contains("owner reply eligible"));
+    }
+
+    // Unknown write outcome run row remains completely untouched for reconciliation.
+    let unknown_row =
+        h.db.read_handle()
+            .run_by_id(&unknown_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(unknown_row.stage, "needs_you");
+    assert_eq!(unknown_row.attempt, 1);
+    assert_eq!(unknown_row.agent_id, None);
+    assert_eq!(unknown_row.head, None);
+    assert_eq!(unknown_row.pr_url, None);
+
+    // Tick 2: immediate follow-up respects cooldown with zero Paseo posts (idle safety).
+    let tick2 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick2.expediter_proposals_recorded, 0);
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+
+    // Tick 3: replacing `q-ctrl-1` -> `q-ctrl-2` emits ONE follow-up digest on the same thread
+    // containing only the new matched question (while BRIEF-1 and BRIEF-2 stay in cooldown).
+    let mut exp_labels = BTreeMap::new();
+    exp_labels.insert(
+        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+    );
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(launches[0].0, exp_labels);
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(launches[0].0, "idle".to_owned());
+
+    h.db.mutations().clock().pin(Some(past));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-ctrl-2".to_owned()),
+        run_id: valid_id.clone(),
+        attempt: 2,
+        worker_agent_id: Some("worker-live-2".to_owned()),
+        prompt: "Use strict validation for the new flag?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let tick3 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick3.expediter_proposals_recorded, 1);
+    let replies = h.paseo.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, launches[0].0);
+    assert!(replies[0]
+        .1
+        .contains("actionable pending question q-ctrl-2"));
+    assert!(replies[0].1.contains("owner reply eligible"));
+    assert!(!replies[0].1.contains("q-ctrl-1"));
+    assert!(!replies[0].1.contains("BRIEF-1"));
+    assert!(!replies[0].1.contains("BRIEF-2"));
+
+    // Tick 4: `execution_hold` suppresses a newly replaced question with zero Paseo posts.
+    h.db.mutations().clock().pin(Some(past));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-ctrl-3".to_owned()),
+        run_id: valid_id,
+        attempt: 2,
+        worker_agent_id: Some("worker-live-2".to_owned()),
+        prompt: "Blocked by hold?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+    h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": true }))
+        .await
+        .unwrap();
+    let tick4 = h.controller.run_tick(cancel, true).await.unwrap();
+    assert_eq!(tick4.expediter_proposals_recorded, 0);
+    assert_eq!(h.paseo.replies.lock().unwrap().len(), 1);
 
     close_writer(h.writer).await;
 }

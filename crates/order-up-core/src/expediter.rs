@@ -348,7 +348,7 @@ pub struct DriveStateCounts {
 }
 
 impl DriveStateCounts {
-    fn inc(&mut self, state: ThreadDriveState) {
+    pub fn inc(&mut self, state: ThreadDriveState) {
         match state {
             ThreadDriveState::Driving => self.driving = self.driving.saturating_add(1),
             ThreadDriveState::WaitingExternal => {
@@ -661,6 +661,626 @@ pub fn validate_safe_identity(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Maximum display length (in chars) for bounded single-line owner-brief excerpts.
+const MAX_OWNER_BRIEF_EXCERPT_CHARS: usize = 200;
+
+/// Collapse control characters and whitespace/newlines to single spaces, scrub
+/// secrets & URL userinfo, and clip cleanly to a bounded single-line excerpt for
+/// owner briefs.
+pub fn sanitize_owner_brief_excerpt(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let single_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        return None;
+    }
+    let scrubbed = sanitize_pr_url(&single_line);
+    let trimmed = scrubbed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let clipped: String = chars.by_ref().take(MAX_OWNER_BRIEF_EXCERPT_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{}...", clipped.trim_end()))
+    } else {
+        Some(clipped)
+    }
+}
+
+/// Returns `true` when a run summary explicitly records an unknown write,
+/// sandbox-create, push, or review-pickup outcome that must be preserved for
+/// reconciliation without worker reply, nudge, or replay.
+pub fn is_unknown_write_outcome_summary(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    lower.contains("write outcome unknown")
+        || lower.contains("unknown write outcome")
+        || lower.contains("unknown-write outcome")
+        || lower.contains("outcome unknown")
+        || lower.contains("outcome_unknown")
+        || lower.contains("writeoutcomeunknown")
+        || summary.starts_with(crate::model::REVIEW_INTERRUPTED)
+        || summary.starts_with("Invalid structured review: unknown field `agentId`")
+}
+
+/// One verified pending worker question matched strictly to the run's current
+/// attempt, assigned worker agent ID, and question ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionablePendingQuestion {
+    pub attempt: i64,
+    pub question_id: String,
+    pub worker_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_excerpt: Option<String>,
+}
+
+impl ActionablePendingQuestion {
+    pub fn validate(&self) -> Result<()> {
+        if self.attempt < 1 {
+            return Err(OrderUpError::InvalidData(
+                "expediter pending question requires attempt >= 1".to_owned(),
+            ));
+        }
+        validate_safe_identity("owner_brief.question_id", &self.question_id)?;
+        validate_safe_identity("owner_brief.worker_agent_id", &self.worker_agent_id)?;
+        Ok(())
+    }
+
+    pub fn sanitize_display_fields(&mut self) {
+        self.prompt_excerpt = self
+            .prompt_excerpt
+            .as_deref()
+            .and_then(sanitize_owner_brief_excerpt);
+    }
+}
+
+/// Explicit worker-question evidence state for a run snapshot.
+///
+/// Makes inferring a pending worker question from `stage = "needs_you"` or an
+/// assigned agent alone unrepresentable: only [`Self::Actionable`] may offer an
+/// owner reply, and [`Self::None`] is strictly distinct from [`Self::Unavailable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PendingQuestionEvidence {
+    /// Explicitly verified from storage: no pending worker question exists for
+    /// this run's current attempt (including answered, superseded, cancelled,
+    /// or stale-attempt questions).
+    #[default]
+    None,
+    /// Question evidence is absent by schema or unreadable (e.g., legacy replica,
+    /// missing table/columns, malformed textual status, corrupt row, or unavailable
+    /// thread detail).
+    Unavailable,
+    /// A pending question row exists for this run/attempt but cannot be matched
+    /// safely to one unique `(attempt, worker_agent_id, question_id)`, or is
+    /// suppressed pending reconciliation of an unknown write outcome.
+    MismatchedOrAmbiguous { reason: String },
+    /// One unique pending worker question matched to `(attempt, worker_agent_id, question_id)`.
+    Actionable(ActionablePendingQuestion),
+}
+
+impl PendingQuestionEvidence {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::None | Self::Unavailable => Ok(()),
+            Self::MismatchedOrAmbiguous { reason } => {
+                if reason.trim().is_empty() {
+                    return Err(OrderUpError::InvalidData(
+                        "expediter mismatched question evidence requires non-empty reason"
+                            .to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Actionable(q) => q.validate(),
+        }
+    }
+
+    pub fn sanitize_display_fields(&mut self) {
+        match self {
+            Self::None | Self::Unavailable => {}
+            Self::MismatchedOrAmbiguous { reason } => {
+                *reason = sanitize_owner_brief_excerpt(reason)
+                    .unwrap_or_else(|| "unmatched pending question".to_owned());
+            }
+            Self::Actionable(q) => q.sanitize_display_fields(),
+        }
+    }
+
+    fn tag_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Unavailable => "unavailable",
+            Self::MismatchedOrAmbiguous { .. } => "mismatched",
+            Self::Actionable(_) => "actionable",
+        }
+    }
+}
+
+/// Independent review finding evidenced on the current run attempt from `rounds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewFindingEvidence {
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Evidenced blocker category for a [`ThreadDriveState::NeedsOwner`] run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OwnerBriefKind {
+    /// Verified pending worker question matched to `(attempt, worker_agent_id, question_id)`.
+    PendingWorkerQuestion(ActionablePendingQuestion),
+    /// Unknown write/delivery/pickup outcome preserved for reconciliation; no reply,
+    /// nudge, or replay may be proposed (takes precedence over any pending question).
+    UnknownWriteOutcome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Independent review produced findings (`changes` / `escalate`) on the current
+    /// attempt; not a pending worker question awaiting reply.
+    IndependentReviewFinding {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    /// Separately evidenced owner decision or manual intervention without an
+    /// actionable worker question.
+    OwnerDecision {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+}
+
+/// Single matched owner-brief snapshot attached to [`TrackedRunDrive`] and
+/// [`ExpediterProposal`] so digest, handoff, and health render through one shared path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerBriefEvidence {
+    pub attempt: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_worker: Option<String>,
+    /// Reviewed PR commit SHA when this owner brief is derived from open-PR
+    /// owner review feedback (`stage == "pr_open"`), preventing stale-head
+    /// acceptance or cross-head cooldown suppression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_head: Option<String>,
+    pub question_evidence: PendingQuestionEvidence,
+    pub kind: OwnerBriefKind,
+}
+
+impl OwnerBriefEvidence {
+    /// Enforce internal binding invariants across deserialization and write tokens:
+    /// `PendingWorkerQuestion` is legal iff `question_evidence` is `Actionable`
+    /// with identical `(attempt, question_id, worker_agent_id)` matching `assigned_worker`.
+    pub fn validate(&self) -> Result<()> {
+        if self.attempt < 1 {
+            return Err(OrderUpError::InvalidData(
+                "expediter `owner_brief.attempt` must be >= 1".to_owned(),
+            ));
+        }
+        if let Some(ref worker) = self.assigned_worker {
+            validate_safe_identity("owner_brief.assigned_worker", worker)?;
+        }
+        if let Some(ref head) = self.tracked_head {
+            if !crate::is_valid_git_sha1(head) {
+                return Err(OrderUpError::InvalidData(
+                    "expediter `owner_brief.tracked_head` must be a valid 40-hex commit SHA"
+                        .to_owned(),
+                ));
+            }
+        }
+        self.question_evidence.validate()?;
+        match (&self.question_evidence, &self.kind) {
+            (
+                PendingQuestionEvidence::Actionable(q_ev),
+                OwnerBriefKind::PendingWorkerQuestion(q_k),
+            ) => {
+                q_k.validate()?;
+                if q_ev != q_k
+                    || q_ev.attempt != self.attempt
+                    || self.assigned_worker.as_deref() != Some(q_ev.worker_agent_id.as_str())
+                {
+                    return Err(OrderUpError::InvalidData(
+                        "expediter `owner_brief` actionable question does not match attempt/worker"
+                            .to_owned(),
+                    ));
+                }
+            }
+            (PendingQuestionEvidence::Actionable(_), _)
+            | (_, OwnerBriefKind::PendingWorkerQuestion(_)) => {
+                return Err(OrderUpError::InvalidData(
+                    "expediter `owner_brief` pending worker question requires matching actionable question evidence"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn sanitize_display_fields(&mut self) {
+        self.question_evidence.sanitize_display_fields();
+        match &mut self.kind {
+            OwnerBriefKind::PendingWorkerQuestion(q) => q.sanitize_display_fields(),
+            OwnerBriefKind::UnknownWriteOutcome { detail } => {
+                *detail = detail.as_deref().and_then(sanitize_owner_brief_excerpt);
+            }
+            OwnerBriefKind::IndependentReviewFinding { verdict, summary } => {
+                *verdict = verdict.as_deref().and_then(sanitize_owner_brief_excerpt);
+                *summary = summary.as_deref().and_then(sanitize_owner_brief_excerpt);
+            }
+            OwnerBriefKind::OwnerDecision { summary } => {
+                *summary = summary.as_deref().and_then(sanitize_owner_brief_excerpt);
+            }
+        }
+    }
+
+    fn kind_tag(&self) -> &'static str {
+        match &self.kind {
+            OwnerBriefKind::PendingWorkerQuestion(_) => "pending_worker_question",
+            OwnerBriefKind::UnknownWriteOutcome { .. } => "unknown_write_outcome",
+            OwnerBriefKind::IndependentReviewFinding { .. } => "independent_review_finding",
+            OwnerBriefKind::OwnerDecision { .. } => "owner_decision",
+        }
+    }
+}
+
+/// Normalize and verify whether `question_evidence` is strictly actionable for
+/// `(attempt, assigned_worker)`. Any mismatch downgrades fail-closed to
+/// `PendingQuestionEvidence::MismatchedOrAmbiguous`.
+fn normalize_question_evidence_for_run(
+    attempt: i64,
+    assigned_worker: Option<&str>,
+    question_evidence: &PendingQuestionEvidence,
+) -> PendingQuestionEvidence {
+    match question_evidence {
+        PendingQuestionEvidence::None => PendingQuestionEvidence::None,
+        PendingQuestionEvidence::Unavailable => PendingQuestionEvidence::Unavailable,
+        PendingQuestionEvidence::MismatchedOrAmbiguous { reason } => {
+            PendingQuestionEvidence::MismatchedOrAmbiguous {
+                reason: sanitize_owner_brief_excerpt(reason)
+                    .unwrap_or_else(|| "unmatched pending question".to_owned()),
+            }
+        }
+        PendingQuestionEvidence::Actionable(q) => {
+            if attempt < 1 {
+                return PendingQuestionEvidence::MismatchedOrAmbiguous {
+                    reason: "run has invalid attempt number".to_owned(),
+                };
+            }
+            if q.attempt != attempt {
+                return PendingQuestionEvidence::MismatchedOrAmbiguous {
+                    reason: format!(
+                        "pending question attempt {} does not match current attempt {}",
+                        q.attempt, attempt
+                    ),
+                };
+            }
+            if validate_safe_identity("question_id", &q.question_id).is_err()
+                || validate_safe_identity("worker_agent_id", &q.worker_agent_id).is_err()
+            {
+                return PendingQuestionEvidence::MismatchedOrAmbiguous {
+                    reason: "pending question has invalid question_id or worker_agent_id"
+                        .to_owned(),
+                };
+            }
+            let Some(worker) = assigned_worker
+                .filter(|w| !w.is_empty() && validate_safe_identity("assigned_worker", w).is_ok())
+            else {
+                return PendingQuestionEvidence::MismatchedOrAmbiguous {
+                    reason: "current attempt has no valid assigned worker".to_owned(),
+                };
+            };
+            if worker != q.worker_agent_id {
+                return PendingQuestionEvidence::MismatchedOrAmbiguous {
+                    reason: "pending question worker does not match current assigned worker"
+                        .to_owned(),
+                };
+            }
+            let mut normalized = q.clone();
+            normalized.sanitize_display_fields();
+            PendingQuestionEvidence::Actionable(normalized)
+        }
+    }
+}
+
+/// Build the canonical [`OwnerBriefEvidence`] for a `NeedsOwner` run from a
+/// single matched snapshot. Shared by both sweep planning and sole-writer
+/// in-transaction revalidation.
+///
+/// Unknown write outcomes ALWAYS take precedence over matching worker questions
+/// so uncertain writes are preserved strictly for reconciliation without reply,
+/// nudge, or replay.
+#[allow(clippy::too_many_arguments)]
+fn build_owner_brief_evidence(
+    attempt: i64,
+    assigned_worker: Option<&str>,
+    tracked_head: Option<&str>,
+    question_evidence: &PendingQuestionEvidence,
+    unknown_write_outcome: bool,
+    review_finding: Option<&ReviewFindingEvidence>,
+    owner_summary: Option<&str>,
+    fallback_decision_summary: Option<&str>,
+) -> OwnerBriefEvidence {
+    let safe_worker = assigned_worker
+        .filter(|w| !w.is_empty() && validate_safe_identity("assigned_worker", w).is_ok())
+        .map(ToOwned::to_owned);
+    let safe_head = tracked_head
+        .filter(|h| crate::is_valid_git_sha1(h))
+        .map(ToOwned::to_owned);
+    // Match against raw `attempt` before clamping so invalid attempts (< 1)
+    // never accidentally match a question recorded for attempt 1.
+    let mut normalized_q =
+        normalize_question_evidence_for_run(attempt, safe_worker.as_deref(), question_evidence);
+    let safe_attempt = attempt.max(1);
+    let kind = if unknown_write_outcome {
+        // Unknown write outcome overrides even a matching pending question:
+        // downgrade `Actionable` so `OwnerBriefEvidence::validate` maintains the
+        // strict 1:1 `Actionable <-> PendingWorkerQuestion` invariant.
+        if matches!(normalized_q, PendingQuestionEvidence::Actionable(_)) {
+            normalized_q = PendingQuestionEvidence::MismatchedOrAmbiguous {
+                reason: "suppressed while unknown write outcome awaits reconciliation".to_owned(),
+            };
+        }
+        OwnerBriefKind::UnknownWriteOutcome {
+            detail: owner_summary.and_then(sanitize_owner_brief_excerpt),
+        }
+    } else if let PendingQuestionEvidence::Actionable(ref q) = normalized_q {
+        OwnerBriefKind::PendingWorkerQuestion(q.clone())
+    } else if let Some(finding) = review_finding {
+        OwnerBriefKind::IndependentReviewFinding {
+            verdict: sanitize_owner_brief_excerpt(&finding.verdict),
+            summary: finding
+                .summary
+                .as_deref()
+                .and_then(sanitize_owner_brief_excerpt)
+                .or_else(|| owner_summary.and_then(sanitize_owner_brief_excerpt)),
+        }
+    } else {
+        OwnerBriefKind::OwnerDecision {
+            summary: fallback_decision_summary
+                .and_then(sanitize_owner_brief_excerpt)
+                .or_else(|| owner_summary.and_then(sanitize_owner_brief_excerpt)),
+        }
+    };
+    let mut brief = OwnerBriefEvidence {
+        attempt: safe_attempt,
+        assigned_worker: safe_worker,
+        tracked_head: safe_head,
+        question_evidence: normalized_q,
+        kind,
+    };
+    brief.sanitize_display_fields();
+    brief
+}
+
+fn neutral_legacy_owner_brief(stage: Option<&str>) -> String {
+    let stage_clause = stage
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && validate_safe_identity("stage", s).is_ok())
+        .map(|s| format!("stage `{s}` · "))
+        .unwrap_or_default();
+    format!(
+        "{stage_clause}legacy owner-attention record · question evidence unavailable — do not infer pending worker question or offer reply"
+    )
+}
+
+fn neutral_historical_legacy_owner_brief(stage: Option<&str>) -> String {
+    let stage_clause = stage
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && validate_safe_identity("stage", s).is_ok())
+        .map(|s| format!("stage `{s}` · "))
+        .unwrap_or_default();
+    format!(
+        "{stage_clause}historical legacy owner-attention record · question evidence unavailable — recorded in prior sweep; verify current run state and do not infer pending worker question"
+    )
+}
+
+fn owner_brief_common_clauses(brief: &OwnerBriefEvidence) -> (String, String, String) {
+    let worker_clause = brief
+        .assigned_worker
+        .as_deref()
+        .map(|w| format!("worker {w}"))
+        .unwrap_or_else(|| "no assigned worker".to_owned());
+    let head_clause = brief
+        .tracked_head
+        .as_deref()
+        .map(|h| {
+            let short_head: String = h.chars().take(12).collect();
+            format!(" · head `{short_head}`")
+        })
+        .unwrap_or_default();
+    let question_clause = match &brief.question_evidence {
+        PendingQuestionEvidence::None => "no pending worker question".to_owned(),
+        PendingQuestionEvidence::Unavailable => "question evidence unavailable".to_owned(),
+        PendingQuestionEvidence::MismatchedOrAmbiguous { reason } => {
+            format!("unmatched worker question ({reason})")
+        }
+        PendingQuestionEvidence::Actionable(q) => format!(
+            "actionable pending question {} (worker {})",
+            q.question_id, q.worker_agent_id
+        ),
+    };
+    (worker_clause, head_clause, question_clause)
+}
+
+/// Shared accurate owner-brief formatter for LIVE current snapshots, used
+/// identically by sweep projection, [`build_thread_digest`], and
+/// [`build_thread_handoff`].
+///
+/// Legacy records without structured `OwnerBriefEvidence` always render a
+/// neutral notice without repeating historical free-text reply advice.
+fn render_owner_brief_detail(stage: Option<&str>, brief: Option<&OwnerBriefEvidence>) -> String {
+    let Some(brief) = brief else {
+        return neutral_legacy_owner_brief(stage);
+    };
+    let (worker_clause, head_clause, question_clause) = owner_brief_common_clauses(brief);
+    match &brief.kind {
+        OwnerBriefKind::PendingWorkerQuestion(q) => {
+            let prompt_suffix = q
+                .prompt_excerpt
+                .as_deref()
+                .map(|p| format!(": \"{p}\""))
+                .unwrap_or_default();
+            format!(
+                "attempt {} · worker {} · actionable pending question {}{} — owner reply eligible",
+                q.attempt, q.worker_agent_id, q.question_id, prompt_suffix
+            )
+        }
+        OwnerBriefKind::UnknownWriteOutcome { detail } => {
+            let detail_suffix = detail
+                .as_deref()
+                .map(|d| format!(" (\"{d}\")"))
+                .unwrap_or_default();
+            format!(
+                "attempt {} · {} · {} · unknown write outcome preserved for reconciliation{} — do not reply, nudge, or replay",
+                brief.attempt, worker_clause, question_clause, detail_suffix
+            )
+        }
+        OwnerBriefKind::IndependentReviewFinding { verdict, summary } => {
+            let verdict_label = verdict.as_deref().unwrap_or("review");
+            let summary_suffix = summary
+                .as_deref()
+                .map(|s| format!(": \"{s}\""))
+                .unwrap_or_default();
+            format!(
+                "attempt {} · {} · {} · independent review finding ({}){} — no actionable worker question; do not offer worker reply",
+                brief.attempt, worker_clause, question_clause, verdict_label, summary_suffix
+            )
+        }
+        OwnerBriefKind::OwnerDecision { summary } => {
+            let stage_fallback = stage
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("stage `{s}`"));
+            let detail_suffix = summary
+                .as_deref()
+                .map(|s| format!(" (\"{s}\")"))
+                .or_else(|| stage_fallback.map(|s| format!(" ({s})")))
+                .unwrap_or_default();
+            format!(
+                "attempt {} · {}{} · {} · owner decision required{} — no actionable worker question; do not offer worker reply",
+                brief.attempt, worker_clause, head_clause, question_clause, detail_suffix
+            )
+        }
+    }
+}
+
+/// Shared formatter for HISTORICAL or superseded owner-brief proposals (such as
+/// Health's `recent_proposals` history, `/api/v1/status` audit entries, or stale
+/// proposals): explicitly labels EVERY variant historical and NEVER presents
+/// live reply (`owner reply eligible`) or owner-decision (`owner decision
+/// required`) directives as current actionability.
+fn render_historical_owner_brief_detail(
+    stage: Option<&str>,
+    brief: Option<&OwnerBriefEvidence>,
+) -> String {
+    let Some(brief) = brief else {
+        return neutral_historical_legacy_owner_brief(stage);
+    };
+    let (worker_clause, head_clause, question_clause) = owner_brief_common_clauses(brief);
+    match &brief.kind {
+        OwnerBriefKind::PendingWorkerQuestion(q) => {
+            let prompt_suffix = q
+                .prompt_excerpt
+                .as_deref()
+                .map(|p| format!(": \"{p}\""))
+                .unwrap_or_default();
+            format!(
+                "historical proposal · attempt {} · worker {} · pending question {}{} — recorded in prior sweep; verify current run state before acting",
+                q.attempt, q.worker_agent_id, q.question_id, prompt_suffix
+            )
+        }
+        OwnerBriefKind::UnknownWriteOutcome { detail } => {
+            let detail_suffix = detail
+                .as_deref()
+                .map(|d| format!(" (\"{d}\")"))
+                .unwrap_or_default();
+            format!(
+                "historical proposal · attempt {} · {} · {} · prior unknown write outcome preserved for reconciliation{} — recorded in prior sweep; verify current run state (do not reply, nudge, or replay)",
+                brief.attempt, worker_clause, question_clause, detail_suffix
+            )
+        }
+        OwnerBriefKind::IndependentReviewFinding { verdict, summary } => {
+            let verdict_label = verdict.as_deref().unwrap_or("review");
+            let summary_suffix = summary
+                .as_deref()
+                .map(|s| format!(": \"{s}\""))
+                .unwrap_or_default();
+            format!(
+                "historical proposal · attempt {} · {} · {} · prior independent review finding ({}){} — recorded in prior sweep; verify current run state",
+                brief.attempt, worker_clause, question_clause, verdict_label, summary_suffix
+            )
+        }
+        OwnerBriefKind::OwnerDecision { summary } => {
+            let stage_fallback = stage
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("stage `{s}`"));
+            let detail_suffix = summary
+                .as_deref()
+                .map(|s| format!(" (\"{s}\")"))
+                .or_else(|| stage_fallback.map(|s| format!(" ({s})")))
+                .unwrap_or_default();
+            format!(
+                "historical proposal · attempt {} · {}{} · {} · prior owner-decision notice{} — recorded in prior sweep; verify current run state",
+                brief.attempt, worker_clause, head_clause, question_clause, detail_suffix
+            )
+        }
+    }
+}
+
+/// Unified proposal detail renderer shared across Health (`historical = true`),
+/// `/api/v1/status` audit projection (`historical = true`), [`build_thread_digest`],
+/// and [`build_thread_handoff`] (`historical = false`).
+///
+/// Even when `historical = false`, an `EmitActionBrief` proposal is demoted to
+/// historical rendering whenever `state` shows it predates `last_sweep_at`,
+/// disagrees with the current `tracked_runs` snapshot, or refers to a run no
+/// longer present in a non-truncated `tracked_runs` snapshot.
+pub fn render_expediter_proposal_detail(
+    state: &ExpediterState,
+    prop: &ExpediterProposal,
+    historical: bool,
+) -> String {
+    if prop.action != ExpediterActionKind::EmitActionBrief {
+        return crate::land_queue::scrub_secrets(&prop.reason);
+    }
+    let current_run = state.tracked_runs.iter().find(|r| r.run_id == prop.run_id);
+    let stage_hint = current_run.map(|r| r.stage.as_str());
+    let Some(ref brief) = prop.owner_brief else {
+        return if historical {
+            neutral_historical_legacy_owner_brief(stage_hint)
+        } else {
+            neutral_legacy_owner_brief(stage_hint)
+        };
+    };
+    if historical {
+        return render_historical_owner_brief_detail(stage_hint, Some(brief));
+    }
+    let superseded_by_sweep_time = state
+        .last_sweep_at
+        .is_some_and(|sweep_ts| prop.proposed_at < sweep_ts);
+    let disagrees_with_tracked = match current_run {
+        Some(run) => {
+            run.drive_state != ThreadDriveState::NeedsOwner
+                || run.owner_brief.as_ref() != Some(brief)
+        }
+        None => state.last_sweep_at.is_some() && state.tracked_runs.len() < MAX_TRACKED_RUNS,
+    };
+    if superseded_by_sweep_time || disagrees_with_tracked {
+        render_historical_owner_brief_detail(stage_hint, Some(brief))
+    } else {
+        render_owner_brief_detail(stage_hint, Some(brief))
+    }
+}
+
 /// One deduplicated shadow proposal produced by [`evaluate_expediter_sweep`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -675,6 +1295,8 @@ pub struct ExpediterProposal {
     pub action: ExpediterActionKind,
     pub reason: String,
     pub proposed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_brief: Option<OwnerBriefEvidence>,
 }
 
 /// Remove URL userinfo (`user[:pass]@`) from every `scheme://...`, leading `//...`,
@@ -716,12 +1338,21 @@ pub fn sanitize_pr_url(raw: &str) -> String {
 }
 
 impl ExpediterProposal {
-    /// Scrub credential shapes and URL userinfo from all externally supplied display fields.
+    /// Scrub credential shapes and URL userinfo from all externally supplied display fields,
+    /// and neutralize legacy pre-structured `EmitActionBrief` reasons so historical reply
+    /// advice never resurfaces on API, Health, digest, or handoff surfaces.
     pub fn sanitize_display_fields(&mut self) {
         self.identifier = crate::land_queue::scrub_secrets(&self.identifier);
         self.target_id = crate::land_queue::scrub_secrets(&self.target_id);
         self.pr_url = self.pr_url.as_deref().map(sanitize_pr_url);
-        self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        if let Some(ref mut brief) = self.owner_brief {
+            brief.sanitize_display_fields();
+            self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        } else if self.action == ExpediterActionKind::EmitActionBrief {
+            self.reason = neutral_legacy_owner_brief(None);
+        } else {
+            self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        }
     }
 }
 
@@ -738,16 +1369,26 @@ pub struct TrackedRunDrive {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_brief: Option<OwnerBriefEvidence>,
 }
 
 impl TrackedRunDrive {
-    /// Scrub credential shapes and URL userinfo from all externally supplied display fields.
+    /// Scrub credential shapes and URL userinfo from all externally supplied display fields,
+    /// and neutralize legacy pre-structured `NeedsOwner` reasons.
     pub fn sanitize_display_fields(&mut self) {
         self.identifier = crate::land_queue::scrub_secrets(&self.identifier);
         self.target_id = crate::land_queue::scrub_secrets(&self.target_id);
         self.stage = crate::land_queue::scrub_secrets(&self.stage);
         self.pr_url = self.pr_url.as_deref().map(sanitize_pr_url);
-        self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        if let Some(ref mut brief) = self.owner_brief {
+            brief.sanitize_display_fields();
+            self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        } else if self.drive_state == ThreadDriveState::NeedsOwner {
+            self.reason = neutral_legacy_owner_brief(Some(&self.stage));
+        } else {
+            self.reason = crate::land_queue::scrub_secrets(&self.reason);
+        }
     }
 }
 
@@ -917,10 +1558,28 @@ impl ExpediterState {
         }
         for run in &state.tracked_runs {
             validate_safe_identity("tracked_runs.run_id", &run.run_id)?;
+            if let Some(ref brief) = run.owner_brief {
+                if run.drive_state != ThreadDriveState::NeedsOwner {
+                    return Err(OrderUpError::InvalidData(
+                        "expediter `tracked_runs.owner_brief` is only valid for `needs_owner` runs"
+                            .to_owned(),
+                    ));
+                }
+                brief.validate()?;
+            }
         }
         for prop in &state.recent_proposals {
             validate_safe_identity("recent_proposals.fingerprint", &prop.fingerprint)?;
             validate_safe_identity("recent_proposals.run_id", &prop.run_id)?;
+            if let Some(ref brief) = prop.owner_brief {
+                if prop.action != ExpediterActionKind::EmitActionBrief {
+                    return Err(OrderUpError::InvalidData(
+                        "expediter `recent_proposals.owner_brief` is only valid for `emit_action_brief` proposals"
+                            .to_owned(),
+                    ));
+                }
+                brief.validate()?;
+            }
         }
         // Sanitize all restored external display text before exposing via API/Health
         // or re-persisting on later sweeps.
@@ -1002,6 +1661,24 @@ impl ExpediterState {
             accepted.len()
         ));
         accepted
+    }
+
+    /// Produce a read-only status/Health projection of this durable state
+    /// without mutating stored SQLite rows.
+    ///
+    /// Preserves durable `recent_proposals` audit entries and exact JSON schema
+    /// while rewriting every `EmitActionBrief` in `recent_proposals` through the
+    /// shared historical renderer so `/api/v1/status`, `/api/v1/schedule`, and
+    /// Health never emit live `"owner reply eligible"` or `"owner decision
+    /// required"` directives for prior proposals.
+    pub fn to_status_projection(&self) -> Self {
+        let mut projected = self.clone();
+        for prop in &mut projected.recent_proposals {
+            if prop.action == ExpediterActionKind::EmitActionBrief {
+                prop.reason = render_expediter_proposal_detail(self, prop, true);
+            }
+        }
+        projected
     }
 }
 
@@ -1220,6 +1897,7 @@ pub struct RunDriveInput {
     pub target_id: String,
     pub stage: String,
     pub attempt: i64,
+    pub assigned_worker: Option<String>,
     pub cancel: bool,
     pub updated_unix: i64,
     /// Exact nanosecond `runs.updated` timestamp when parsed strictly from RFC 3339.
@@ -1231,6 +1909,15 @@ pub struct RunDriveInput {
     pub tracked_head: Option<String>,
     pub reviewed_head: Option<String>,
     pub owner_action: Option<OwnerAction>,
+    /// Verified pending-question evidence matched strictly to `(run_id, attempt, worker, question_id)`.
+    pub question_evidence: PendingQuestionEvidence,
+    /// True when the run stopped with an unknown write/delivery/pickup outcome
+    /// that must be preserved for reconciliation without reply, nudge, or replay.
+    pub unknown_write_outcome: bool,
+    /// Evidenced independent review finding (`changes` / `escalate`) on the current attempt.
+    pub review_finding: Option<ReviewFindingEvidence>,
+    /// Scrubbed run summary / owner-decision detail from `runs.summary`.
+    pub owner_summary: Option<String>,
     pub in_active_land_queue: bool,
     pub has_active_revise_run: bool,
     pub failing_ci_checks: Vec<String>,
@@ -1272,9 +1959,17 @@ pub struct RunDriveInput {
 }
 
 impl RunDriveInput {
-    /// A board decision takes precedence over a Pass card for the same run.
+    /// A board decision, unknown write outcome, or actionable worker question
+    /// takes precedence over a Pass card for the same run.
     pub fn include_pass(&mut self, head: Option<&String>) {
+        let normalized_q = normalize_question_evidence_for_run(
+            self.attempt,
+            self.assigned_worker.as_deref(),
+            &self.question_evidence,
+        );
         if self.owner_action.is_none()
+            && !self.unknown_write_outcome
+            && !matches!(normalized_q, PendingQuestionEvidence::Actionable(_))
             && matches!(self.stage.as_str(), "ready" | "pr_open")
             && head.is_some()
             && head == self.reviewed_head.as_ref()
@@ -1285,9 +1980,15 @@ impl RunDriveInput {
     }
 
     pub fn open_pr(&self) -> Option<String> {
+        let normalized_q = normalize_question_evidence_for_run(
+            self.attempt,
+            self.assigned_worker.as_deref(),
+            &self.question_evidence,
+        );
         if self.cancel
             || self.stage != "pr_open"
-            || self.owner_action == Some(OwnerAction::Question)
+            || self.unknown_write_outcome
+            || matches!(normalized_q, PendingQuestionEvidence::Actionable(_))
         {
             return None;
         }
@@ -1328,6 +2029,32 @@ impl RunDriveInput {
     }
 }
 
+/// Collapses duplicate open-PR observers onto one canonical observer per
+/// canonical GitHub PR URL before totals, cooldowns, per-pass caps, and
+/// sole-writer revalidation. Independent worker questions, unknown write
+/// outcomes, and non-PR runs stay separate.
+pub fn select_canonical_expediter_inputs(inputs: &[RunDriveInput]) -> Vec<&RunDriveInput> {
+    let mut observers: BTreeMap<String, &RunDriveInput> = BTreeMap::new();
+    let mut ordered = Vec::new();
+    for input in inputs {
+        if let Some(pr) = input.open_pr() {
+            let best = observers.entry(pr).or_insert(input);
+            if input.observer_priority() > best.observer_priority() {
+                *best = input;
+            }
+        } else {
+            ordered.push(input);
+        }
+    }
+    ordered.extend(observers.into_values());
+    ordered.sort_by(|a, b| {
+        a.updated_unix
+            .cmp(&b.updated_unix)
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+    ordered
+}
+
 /// Target-level policy knobs carried into the sole-writer revalidator so writer
 /// commit checks re-evaluate live eligibility using the exact planner precedence
 /// and reason/fingerprint construction.
@@ -1363,12 +2090,14 @@ pub struct ExpediterSweepPlan {
     pub proposals: Vec<ExpediterProposal>,
 }
 
-/// Candidate action, reason text, and canonical fingerprint produced for one run.
+/// Candidate action, reason text, canonical fingerprint, and optional owner brief
+/// produced for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluatedProposalCandidate {
     pub action: ExpediterActionKind,
     pub proposal_reason: String,
     pub fingerprint: String,
+    pub owner_brief: Option<OwnerBriefEvidence>,
 }
 
 /// Shared per-run classification and optional proposal candidate used by both
@@ -1377,6 +2106,7 @@ pub struct EvaluatedProposalCandidate {
 pub struct EvaluatedRunCandidate {
     pub drive_state: ThreadDriveState,
     pub reason: String,
+    pub owner_brief: Option<OwnerBriefEvidence>,
     pub candidate: Option<EvaluatedProposalCandidate>,
 }
 
@@ -1415,77 +2145,193 @@ fn is_driving_stage(stage: &str) -> bool {
 
 fn classify_run_drive_state(
     input: &RunDriveInput,
+    normalized_q: &PendingQuestionEvidence,
     hold_active: bool,
-) -> (ThreadDriveState, String) {
+) -> (ThreadDriveState, String, Option<OwnerBriefEvidence>) {
     if input.cancel || is_terminal_stage(input.stage.as_str()) {
         return (
             ThreadDriveState::Done,
             format!("terminal stage `{}`", input.stage),
+            None,
         );
     }
+    // Unknown write/delivery/pickup outcome ALWAYS takes precedence over any
+    // matching worker question, Pass card, or active stage: reconcile only,
+    // never reply, nudge, or replay.
+    if input.unknown_write_outcome {
+        let brief = build_owner_brief_evidence(
+            input.attempt,
+            input.assigned_worker.as_deref(),
+            None,
+            normalized_q,
+            true,
+            None,
+            input.owner_summary.as_deref(),
+            None,
+        );
+        let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+        return (ThreadDriveState::NeedsOwner, detail, Some(brief));
+    }
+    if matches!(normalized_q, PendingQuestionEvidence::Actionable(_)) {
+        let brief = build_owner_brief_evidence(
+            input.attempt,
+            input.assigned_worker.as_deref(),
+            None,
+            normalized_q,
+            false,
+            None,
+            input.owner_summary.as_deref(),
+            None,
+        );
+        let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+        return (ThreadDriveState::NeedsOwner, detail, Some(brief));
+    }
     if let Some(action) = input.owner_action {
-        let reason = match action {
-            OwnerAction::Question => "pending worker question awaiting owner reply",
-            OwnerAction::Publish => "verified draft awaiting publication",
-            OwnerAction::PublicationAttention => "publication requires inspection",
-            OwnerAction::Pass => "review the current commit in The Pass",
-        };
-        return (ThreadDriveState::NeedsOwner, reason.to_owned());
+        match action {
+            OwnerAction::PublicationAttention => {
+                let brief = build_owner_brief_evidence(
+                    input.attempt,
+                    input.assigned_worker.as_deref(),
+                    input.tracked_head.as_deref(),
+                    normalized_q,
+                    false,
+                    input.review_finding.as_ref(),
+                    input.owner_summary.as_deref(),
+                    Some("publication requires inspection"),
+                );
+                let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+                return (ThreadDriveState::NeedsOwner, detail, Some(brief));
+            }
+            OwnerAction::Publish => {
+                let brief = build_owner_brief_evidence(
+                    input.attempt,
+                    input.assigned_worker.as_deref(),
+                    input.tracked_head.as_deref(),
+                    normalized_q,
+                    false,
+                    None,
+                    Some("verified draft awaiting publication"),
+                    None,
+                );
+                let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+                return (ThreadDriveState::NeedsOwner, detail, Some(brief));
+            }
+            OwnerAction::Pass => {
+                let brief = build_owner_brief_evidence(
+                    input.attempt,
+                    input.assigned_worker.as_deref(),
+                    input.tracked_head.as_deref(),
+                    normalized_q,
+                    false,
+                    None,
+                    Some("review the current commit in The Pass"),
+                    None,
+                );
+                let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+                return (ThreadDriveState::NeedsOwner, detail, Some(brief));
+            }
+            // Never infer an actionable worker question from `OwnerAction::Question`
+            // without a matched `PendingQuestionEvidence::Actionable`.
+            OwnerAction::Question => {}
+        }
     }
     if is_stopped_or_ready(input.stage.as_str()) {
         return (
             ThreadDriveState::Parked,
             format!("no current owner action in `{}`", input.stage),
+            None,
         );
     }
     if hold_active && input.stage == "queued" {
         return (
             ThreadDriveState::Parked,
             "queued while execution_hold is active".to_owned(),
+            None,
         );
     }
     if input.in_active_land_queue {
         return (
             ThreadDriveState::Driving,
             "queued in Land Queue for merge verification".to_owned(),
+            None,
         );
     }
     if input.has_active_revise_run {
         return (
             ThreadDriveState::Driving,
             "active revision run in progress for this PR".to_owned(),
+            None,
         );
     }
     if is_driving_stage(input.stage.as_str()) {
-        return (
-            ThreadDriveState::Driving,
-            format!("active in stage `{}`", input.stage),
-        );
+        let reason = match normalized_q {
+            PendingQuestionEvidence::None => format!("active in stage `{}`", input.stage),
+            PendingQuestionEvidence::Unavailable => format!(
+                "active in stage `{}` (stall nudge withheld: question evidence unavailable)",
+                input.stage
+            ),
+            PendingQuestionEvidence::MismatchedOrAmbiguous { reason } => format!(
+                "active in stage `{}` (stall nudge withheld: unmatched worker question ({reason}))",
+                input.stage
+            ),
+            PendingQuestionEvidence::Actionable(_) => {
+                format!("active in stage `{}`", input.stage)
+            }
+        };
+        return (ThreadDriveState::Driving, reason, None);
     }
     if input.stage == "pr_open" {
         if input.has_unhandled_owner_changes && !input.auto_revise_enabled {
-            return (
-                ThreadDriveState::NeedsOwner,
-                "owner requested changes and automatic revision is disabled for this target"
-                    .to_owned(),
+            let reason_text =
+                "owner requested changes and automatic revision is disabled for this target";
+            let brief = build_owner_brief_evidence(
+                input.attempt,
+                input.assigned_worker.as_deref(),
+                input.tracked_head.as_deref(),
+                normalized_q,
+                false,
+                None,
+                input.owner_summary.as_deref(),
+                Some(reason_text),
             );
+            let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+            return (ThreadDriveState::NeedsOwner, detail, Some(brief));
         }
         if input.has_unhandled_owner_changes && input.auto_revise_budget_unreadable {
-            return (
-                ThreadDriveState::NeedsOwner,
-                "owner requested changes and auto-revise ledger is unreadable".to_owned(),
+            let reason_text = "owner requested changes and auto-revise ledger is unreadable";
+            let brief = build_owner_brief_evidence(
+                input.attempt,
+                input.assigned_worker.as_deref(),
+                input.tracked_head.as_deref(),
+                normalized_q,
+                false,
+                None,
+                input.owner_summary.as_deref(),
+                Some(reason_text),
             );
+            let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+            return (ThreadDriveState::NeedsOwner, detail, Some(brief));
         }
         if input.auto_revise_cap_reached && input.has_unhandled_owner_changes {
-            return (
-                ThreadDriveState::NeedsOwner,
-                "owner requested changes and auto-revise cap reached".to_owned(),
+            let reason_text = "owner requested changes and auto-revise cap reached";
+            let brief = build_owner_brief_evidence(
+                input.attempt,
+                input.assigned_worker.as_deref(),
+                input.tracked_head.as_deref(),
+                normalized_q,
+                false,
+                None,
+                input.owner_summary.as_deref(),
+                Some(reason_text),
             );
+            let detail = render_owner_brief_detail(Some(&input.stage), Some(&brief));
+            return (ThreadDriveState::NeedsOwner, detail, Some(brief));
         }
         if input.ci_observation_invalid || input.owner_feedback_invalid {
             return (
                 ThreadDriveState::WaitingExternal,
                 "open PR has unreadable cached CI or owner-review observation".to_owned(),
+                None,
             );
         }
         if !input.failing_ci_checks.is_empty() {
@@ -1495,22 +2341,26 @@ fn classify_run_drive_state(
                     "open PR has {} failing required CI check(s)",
                     input.failing_ci_checks.len()
                 ),
+                None,
             );
         }
         if input.has_unhandled_owner_changes {
             return (
                 ThreadDriveState::WaitingExternal,
                 "open PR awaiting automatic revision for owner changes".to_owned(),
+                None,
             );
         }
         return (
             ThreadDriveState::WaitingExternal,
             "open PR awaiting review or landing".to_owned(),
+            None,
         );
     }
     (
         ThreadDriveState::Parked,
         format!("unclassified stage `{}`", input.stage),
+        None,
     )
 }
 
@@ -1593,12 +2443,19 @@ pub fn evaluate_run_proposal_candidate(
         effective_input.owner_feedback_invalid = true;
         effective_input.has_unhandled_owner_changes = false;
     }
-    let (drive_state, reason) = classify_run_drive_state(&effective_input, hold_active);
+    let normalized_q = normalize_question_evidence_for_run(
+        input.attempt,
+        input.assigned_worker.as_deref(),
+        &input.question_evidence,
+    );
+    let (drive_state, reason, owner_brief) =
+        classify_run_drive_state(&effective_input, &normalized_q, hold_active);
 
     if cfg.mode == ExpediterMode::Off || hold_active {
         return EvaluatedRunCandidate {
             drive_state,
             reason,
+            owner_brief,
             candidate: None,
         };
     }
@@ -1612,8 +2469,12 @@ pub fn evaluate_run_proposal_candidate(
             .filter(|&d| d >= 0)
     };
     let candidate = match drive_state {
+        // Block stall nudges fail-closed whenever unresolved mismatched/ambiguous
+        // or unavailable pending-question evidence exists for the run.
         ThreadDriveState::Driving
-            if !input.in_active_land_queue && !input.has_active_revise_run =>
+            if !input.in_active_land_queue
+                && !input.has_active_revise_run
+                && matches!(normalized_q, PendingQuestionEvidence::None) =>
         {
             age_nanos
                 .filter(|&elapsed| elapsed >= stall_threshold_nanos)
@@ -1628,6 +2489,7 @@ pub fn evaluate_run_proposal_candidate(
                             age_secs / 60
                         ),
                         format!("attempt:{}:stall:{}", input.attempt, input.updated_unix),
+                        None,
                     )
                 })
         }
@@ -1664,6 +2526,7 @@ pub fn evaluate_run_proposal_candidate(
                         ci_age_secs / 60
                     )),
                     format!("ci:{head}:{checks_list}"),
+                    None,
                 )
             })
         }
@@ -1694,6 +2557,7 @@ pub fn evaluate_run_proposal_candidate(
                             age_secs / 3_600
                         ),
                         format!("stale-pr:{head}"),
+                        None,
                     )
                 })
         }
@@ -1701,26 +2565,59 @@ pub fn evaluate_run_proposal_candidate(
             .filter(|&elapsed| elapsed >= needs_owner_brief_nanos)
             .map(|elapsed| {
                 let age_secs = (elapsed / 1_000_000_000) as i64;
+                let anchor = if input.owner_action == Some(OwnerAction::Pass)
+                    && !input.unknown_write_outcome
+                    && !matches!(normalized_q, PendingQuestionEvidence::Actionable(_))
+                {
+                    format!("pass:{}", input.tracked_head.as_deref().unwrap_or_default())
+                } else {
+                    match &owner_brief {
+                        Some(brief) => match &brief.kind {
+                            OwnerBriefKind::PendingWorkerQuestion(q) => format!(
+                                "attempt:{}:needs-owner:q:{}:{}:{}",
+                                q.attempt, q.question_id, q.worker_agent_id, input.updated_unix
+                            ),
+                            _ => {
+                                let head_clause = match brief.tracked_head.as_deref() {
+                                    Some(h) => format!(":head:{h}"),
+                                    None if input.stage == "pr_open" => format!(
+                                        ":head:{}",
+                                        input.tracked_head.as_deref().unwrap_or("unknown")
+                                    ),
+                                    None => String::new(),
+                                };
+                                format!(
+                                    "attempt:{}:needs-owner:{}:{}{}:{}:{}",
+                                    brief.attempt,
+                                    brief.kind_tag(),
+                                    brief.question_evidence.tag_str(),
+                                    head_clause,
+                                    input.updated_unix,
+                                    reason
+                                )
+                            }
+                        },
+                        None => format!(
+                            "attempt:{}:needs-owner:{}:{}",
+                            input.attempt, input.updated_unix, reason
+                        ),
+                    }
+                };
                 (
                     ExpediterActionKind::EmitActionBrief,
                     format!(
-                        "{} has been waiting {}m. Owner action requested ({reason}).",
+                        "{} owner brief ({}m): {}",
                         input.identifier,
-                        age_secs / 60
+                        age_secs / 60,
+                        reason
                     ),
-                    if input.owner_action == Some(OwnerAction::Pass) {
-                        format!("pass:{}", input.tracked_head.as_deref().unwrap_or_default())
-                    } else {
-                        format!(
-                            "attempt:{}:needs-owner:{}:{}",
-                            input.attempt, input.updated_unix, reason
-                        )
-                    },
+                    anchor,
+                    owner_brief.clone(),
                 )
             }),
         _ => None,
     }
-    .map(|(action, proposal_reason, anchor)| {
+    .map(|(action, proposal_reason, anchor, prop_owner_brief)| {
         let pr = input.open_pr();
         let identity = pr.as_deref().unwrap_or(&input.run_id);
         let fingerprint = proposal_fingerprint(action, identity, &input.stage, &anchor);
@@ -1728,12 +2625,14 @@ pub fn evaluate_run_proposal_candidate(
             action,
             proposal_reason,
             fingerprint,
+            owner_brief: prop_owner_brief,
         }
     });
 
     EvaluatedRunCandidate {
         drive_state,
         reason,
+        owner_brief,
         candidate,
     }
 }
@@ -1792,6 +2691,7 @@ pub fn evaluate_expediter_sweep(
                 reason: eval.reason,
                 updated_at: input.updated_unix,
                 pr_url: input.pr_url.clone(),
+                owner_brief: eval.owner_brief,
             };
             tracked.sanitize_display_fields();
             tracked_runs.push(tracked);
@@ -1818,6 +2718,7 @@ pub fn evaluate_expediter_sweep(
                 action: cand.action,
                 reason: cand.proposal_reason,
                 proposed_at: now_unix,
+                owner_brief: cand.owner_brief,
             };
             proposal.sanitize_display_fields();
             proposals.push(proposal);
@@ -1833,6 +2734,11 @@ pub fn evaluate_expediter_sweep(
 
 /// Build a concise digest posted to the dedicated Paseo `"Order Up Expediter"`
 /// thread when new shadow proposals fire.
+///
+/// Shares [`render_expediter_proposal_detail`] and `render_owner_brief_detail`
+/// with [`build_thread_handoff`] and Health so owner briefs never infer pending
+/// worker questions from `needs_you` alone and never surface historical reply
+/// advice as current.
 pub fn build_thread_digest(
     state: &ExpediterState,
     new_proposals: &[ExpediterProposal],
@@ -1857,13 +2763,14 @@ pub fn build_thread_digest(
                 .as_deref()
                 .map(|u| format!(" ({})", sanitize_pr_url(u)))
                 .unwrap_or_default();
+            let rendered_reason = render_expediter_proposal_detail(state, prop, false);
             lines.push(format!(
                 "- [{}] {} ({}){}: {}",
                 prop.action.as_str(),
                 prop.identifier,
                 prop.target_id,
                 pr_suffix,
-                prop.reason
+                rendered_reason
             ));
         }
     }
@@ -1873,6 +2780,9 @@ pub fn build_thread_digest(
 
 /// Build the initial seed prompt when creating or auto-rotating (compacting) the
 /// dedicated Paseo `"Order Up Expediter"` thread from durable SQLite state.
+///
+/// Shares `render_owner_brief_detail` and [`build_thread_digest`] so digest
+/// and handoff render identical evidence-backed owner briefs.
 pub fn build_thread_handoff(
     state: &ExpediterState,
     rotation_reason: Option<ThreadRotationReason>,
@@ -1883,6 +2793,7 @@ pub fn build_thread_handoff(
         "You are the **Order Up Expediter** thread — keeps active work moving (status & follow-ups only).".to_owned(),
         "Scope: provide concise status overviews and track in-flight workstreams. Do not start new features or unrelated tasks here; if asked to create new work, direct the owner to start a dedicated workspace thread.".to_owned(),
         "Durable workstream state lives in Order Up SQLite (`settings[\"workstream_expediter\"]`), not in chat memory.".to_owned(),
+        "Evidence rule: never infer a pending worker question from `needs_you` or an assigned agent alone. Offer a worker reply only when an actionable pending question is explicitly matched to the current attempt, worker, and question ID. Distinguish explicit no-question from unavailable evidence, and preserve unknown write outcomes for reconciliation without reply, nudge, or replay.".to_owned(),
     ];
     if let Some(reason) = rotation_reason {
         let label = match reason {
@@ -1921,13 +2832,18 @@ pub fn build_thread_handoff(
                 .as_deref()
                 .map(|u| format!(" · {}", sanitize_pr_url(u)))
                 .unwrap_or_default();
+            let rendered_reason = if run.drive_state == ThreadDriveState::NeedsOwner {
+                render_owner_brief_detail(Some(&run.stage), run.owner_brief.as_ref())
+            } else {
+                crate::land_queue::scrub_secrets(&run.reason)
+            };
             lines.push(format!(
                 "- {} [{}] ({} / {}): {}{}",
                 run.identifier,
                 run.drive_state.as_str(),
                 run.target_id,
                 run.stage,
-                run.reason,
+                rendered_reason,
                 pr_suffix
             ));
         }
@@ -1956,6 +2872,7 @@ mod tests {
             target_id: "demo".to_owned(),
             stage: stage.to_owned(),
             attempt: 1,
+            assigned_worker: None,
             cancel: false,
             updated_unix,
             updated_nanos: None,
@@ -1964,11 +2881,14 @@ mod tests {
             tracked_head: None,
             reviewed_head: None,
             owner_action: match stage {
-                "needs_you" | "failed" | "interrupted" => Some(OwnerAction::Question),
                 "publication_attention" => Some(OwnerAction::PublicationAttention),
                 "ready" => Some(OwnerAction::Publish),
                 _ => None,
             },
+            question_evidence: PendingQuestionEvidence::None,
+            unknown_write_outcome: false,
+            review_finding: None,
+            owner_summary: None,
             in_active_land_queue: false,
             has_active_revise_run: false,
             failing_ci_checks: Vec::new(),
@@ -2149,7 +3069,8 @@ mod tests {
         ];
         for (stage, expected) in cases {
             let input = sample_input(stage, stage, now - 10);
-            let (got, _) = classify_run_drive_state(&input, false);
+            let (got, _, _) =
+                classify_run_drive_state(&input, &PendingQuestionEvidence::None, false);
             assert_eq!(got, *expected, "stage `{stage}` misclassified");
         }
     }
@@ -2621,6 +3542,7 @@ mod tests {
             action: ExpediterActionKind::EnqueueReviseForCi,
             reason: "CI check failed".to_owned(),
             proposed_at: now,
+            owner_brief: None,
         };
         let mut run_with_url = TrackedRunDrive {
             run_id: "r-url-1".to_owned(),
@@ -2631,6 +3553,7 @@ mod tests {
             reason: "Waiting on CI".to_owned(),
             updated_at: now,
             pr_url: Some(cred_url.to_owned()),
+            owner_brief: None,
         };
         // Even before calling sanitize_display_fields, digest & handoff strip userinfo.
         let raw_state = ExpediterState {
@@ -2706,6 +3629,7 @@ mod tests {
                     action: ExpediterActionKind::NudgeOwnerOrAutoLand,
                     reason: "Open PR idle".to_owned(),
                     proposed_at: now,
+                    owner_brief: None,
                 },
                 ExpediterProposal {
                     fingerprint: "fp-2".to_owned(),
@@ -2717,6 +3641,7 @@ mod tests {
                     action: ExpediterActionKind::EmitActionBrief,
                     reason: "Needs call".to_owned(),
                     proposed_at: now,
+                    owner_brief: None,
                 },
             ],
         };
@@ -3144,5 +4069,389 @@ mod tests {
             decide_observation_upsert(Some("2026-12-30T10:00:00.100Z"), t_same_sec, false),
             ObservationUpsertDecision::InvalidateConflict
         );
+    }
+
+    #[test]
+    fn owner_briefs_enforce_unknown_write_precedence_and_neutral_legacy_historical_rendering() {
+        let now = 1_800_050_000_i64;
+        let cfg = ExpediterConfig::default();
+
+        // 1. Unknown write outcome MUST take precedence over a matching pending question
+        //    (reconcile only — never reply, nudge, or replay).
+        let mut unknown_with_matching_q = sample_input("run-unk-q", "needs_you", now - 900);
+        unknown_with_matching_q.attempt = 2;
+        unknown_with_matching_q.assigned_worker = Some("worker-u2".to_owned());
+        unknown_with_matching_q.unknown_write_outcome = true;
+        unknown_with_matching_q.owner_summary =
+            Some("write outcome unknown during review submission".to_owned());
+        unknown_with_matching_q.question_evidence =
+            PendingQuestionEvidence::Actionable(ActionablePendingQuestion {
+                attempt: 2,
+                question_id: "q-u2".to_owned(),
+                worker_agent_id: "worker-u2".to_owned(),
+                prompt_excerpt: Some("Should we continue?".to_owned()),
+            });
+
+        // Also check unknown write outcome on an active coding stage takes precedence over NudgeOrInspect.
+        let mut unknown_coding = sample_input("run-unk-code", "coding", now - 3_600);
+        unknown_coding.attempt = 1;
+        unknown_coding.assigned_worker = Some("worker-c1".to_owned());
+        unknown_coding.unknown_write_outcome = true;
+        unknown_coding.owner_summary = Some("push outcome unknown; reconcile".to_owned());
+
+        // Synthetic Case 1 (unknown write outcome, no worker/head/PR URL, explicit None).
+        let mut case1 = sample_input("run-case1", "needs_you", now - 48_060);
+        case1.attempt = 1;
+        case1.unknown_write_outcome = true;
+        case1.question_evidence = PendingQuestionEvidence::None;
+        case1.owner_summary = Some("write outcome unknown; preserve for reconciliation".to_owned());
+
+        // Synthetic Case 2a (attempt 3, assigned worker, independent review finding, Unavailable).
+        let mut case2_unavail = sample_input("run-case2-u", "needs_you", now - 900);
+        case2_unavail.attempt = 3;
+        case2_unavail.assigned_worker = Some("worker-rev-3".to_owned());
+        case2_unavail.question_evidence = PendingQuestionEvidence::Unavailable;
+        case2_unavail.review_finding = Some(ReviewFindingEvidence {
+            verdict: "changes".to_owned(),
+            summary: Some("[major] src/lib.rs:42 — missing error path".to_owned()),
+        });
+
+        // Synthetic Case 2b (same review finding with explicit None).
+        let mut case2_none = sample_input("run-case2-n", "needs_you", now - 850);
+        case2_none.attempt = 3;
+        case2_none.assigned_worker = Some("worker-rev-3b".to_owned());
+        case2_none.question_evidence = PendingQuestionEvidence::None;
+        case2_none.review_finding = Some(ReviewFindingEvidence {
+            verdict: "changes".to_owned(),
+            summary: Some("[major] src/lib.rs:42 — missing error path".to_owned()),
+        });
+
+        // Valid control (matched pending question).
+        let mut valid_q = sample_input("run-valid-q", "needs_you", now - 800);
+        valid_q.attempt = 2;
+        valid_q.assigned_worker = Some("worker-live-2".to_owned());
+        valid_q.question_evidence =
+            PendingQuestionEvidence::Actionable(ActionablePendingQuestion {
+                attempt: 2,
+                question_id: "q-live-42".to_owned(),
+                worker_agent_id: "worker-live-2".to_owned(),
+                prompt_excerpt: Some("Keep legacy flag?".to_owned()),
+            });
+
+        let plan = evaluate_expediter_sweep(
+            &[
+                unknown_with_matching_q,
+                unknown_coding,
+                case1,
+                case2_unavail,
+                case2_none,
+                valid_q,
+            ],
+            &BTreeMap::new(),
+            &cfg,
+            false,
+            now,
+        );
+        assert_eq!(plan.drive_counts.needs_owner, 6);
+        assert_eq!(plan.proposals.len(), 6);
+
+        let unk_q_prop = plan
+            .proposals
+            .iter()
+            .find(|p| p.run_id == "run-unk-q")
+            .unwrap();
+        let unk_q_brief = unk_q_prop.owner_brief.as_ref().unwrap();
+        assert!(unk_q_brief.validate().is_ok());
+        assert!(matches!(
+            unk_q_brief.kind,
+            OwnerBriefKind::UnknownWriteOutcome { .. }
+        ));
+        assert!(matches!(
+            unk_q_brief.question_evidence,
+            PendingQuestionEvidence::MismatchedOrAmbiguous { .. }
+        ));
+
+        let unk_code_prop = plan
+            .proposals
+            .iter()
+            .find(|p| p.run_id == "run-unk-code")
+            .unwrap();
+        assert_eq!(unk_code_prop.action, ExpediterActionKind::EmitActionBrief);
+        assert!(matches!(
+            unk_code_prop.owner_brief.as_ref().unwrap().kind,
+            OwnerBriefKind::UnknownWriteOutcome { .. }
+        ));
+
+        let mut state = ExpediterState::default();
+        let accepted = state.apply_sweep(&plan, now);
+        let digest = build_thread_digest(&state, &accepted, now);
+        let handoff = build_thread_handoff(&state, None, &accepted, now);
+        for surface in [&digest, &handoff] {
+            for id in ["DEMO-run-unk-q", "DEMO-run-unk-code", "DEMO-run-case1"] {
+                let line = surface.lines().find(|l| l.contains(id)).unwrap();
+                assert!(line.contains("unknown write outcome preserved for reconciliation"));
+                assert!(line.contains("do not reply, nudge, or replay"));
+                assert!(!line.contains("owner reply eligible"));
+            }
+            let c2u = surface
+                .lines()
+                .find(|l| l.contains("DEMO-run-case2-u"))
+                .unwrap();
+            assert!(c2u.contains("question evidence unavailable"));
+            assert!(c2u.contains("independent review finding (changes)"));
+            assert!(!c2u.contains("no pending worker question"));
+            assert!(!c2u.contains("owner reply eligible"));
+
+            let c2n = surface
+                .lines()
+                .find(|l| l.contains("DEMO-run-case2-n"))
+                .unwrap();
+            assert!(c2n.contains("no pending worker question"));
+            assert!(c2n.contains("independent review finding (changes)"));
+            assert!(!c2n.contains("question evidence unavailable"));
+            assert!(!c2n.contains("owner reply eligible"));
+
+            let ctrl = surface
+                .lines()
+                .find(|l| l.contains("DEMO-run-valid-q"))
+                .unwrap();
+            assert!(ctrl.contains("actionable pending question q-live-42"));
+            assert!(ctrl.contains("owner reply eligible"));
+        }
+
+        // 2. Historical / superseded proposals (pending question, owner decision,
+        //    review finding, unknown write) MUST explicitly label themselves historical
+        //    and NEVER render live `owner reply eligible` or `owner decision required`
+        //    directives on Health, status projection, digest, or handoff.
+        let valid_prop = accepted
+            .iter()
+            .find(|p| p.run_id == "run-valid-q")
+            .unwrap()
+            .clone();
+        let health_rendered = render_expediter_proposal_detail(&state, &valid_prop, true);
+        assert!(health_rendered.contains("historical proposal"));
+        assert!(health_rendered.contains("pending question q-live-42"));
+        assert!(health_rendered.contains("recorded in prior sweep"));
+        assert!(!health_rendered.contains("owner reply eligible"));
+        assert!(!health_rendered.contains("owner decision required"));
+
+        // Status projection preserves durable audit history and exact schema while
+        // rewriting `recent_proposals` to explicitly historical wording without
+        // mutating the original state.
+        let projected = state.to_status_projection();
+        assert_eq!(
+            projected.recent_proposals.len(),
+            state.recent_proposals.len()
+        );
+        let proj_q = projected
+            .recent_proposals
+            .iter()
+            .find(|p| p.run_id == "run-valid-q")
+            .unwrap();
+        assert!(proj_q.reason.contains("historical proposal"));
+        assert!(!proj_q.reason.contains("owner reply eligible"));
+        assert!(!proj_q.reason.contains("owner decision required"));
+        // Genuine current control: `tracked_runs` in status projection and current
+        // digest/handoff still accurately report the active pending question.
+        let proj_run = projected
+            .tracked_runs
+            .iter()
+            .find(|r| r.run_id == "run-valid-q")
+            .unwrap();
+        assert!(proj_run
+            .reason
+            .contains("actionable pending question q-live-42"));
+        assert!(proj_run.reason.contains("owner reply eligible"));
+        // Round-trip schema preserved.
+        let round_trip =
+            ExpediterState::try_parse(Some(&serde_json::to_value(&projected).unwrap()), None)
+                .unwrap();
+        assert_eq!(
+            round_trip.recent_proposals.len(),
+            projected.recent_proposals.len()
+        );
+
+        // Superseded by a later sweep where `run-valid-q` is no longer pending a question.
+        let mut later_state = state.clone();
+        later_state.last_sweep_at = Some(now + 300);
+        later_state
+            .tracked_runs
+            .retain(|r| r.run_id != "run-valid-q");
+        for stale_surface in [
+            build_thread_digest(&later_state, std::slice::from_ref(&valid_prop), now + 300),
+            build_thread_handoff(
+                &later_state,
+                None,
+                std::slice::from_ref(&valid_prop),
+                now + 300,
+            ),
+        ] {
+            assert!(!stale_surface.contains("owner reply eligible"));
+            assert!(stale_surface.contains("historical proposal"));
+            assert!(stale_surface.contains("pending question q-live-42"));
+        }
+
+        // 3. Legacy `owner_brief: None` with historical `"requires owner decision or reply"`
+        //    text MUST be completely neutralized across try_parse, status projection,
+        //    Health, digest, and handoff.
+        let legacy_prop = ExpediterProposal {
+            fingerprint: "fp-legacy-reply".to_owned(),
+            run_id: "r-legacy-reply".to_owned(),
+            identifier: "DEMO-LEG".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: None,
+            drive_state: ThreadDriveState::NeedsOwner,
+            action: ExpediterActionKind::EmitActionBrief,
+            reason: "DEMO-LEG owner brief: stage needs_you requires owner decision or reply"
+                .to_owned(),
+            proposed_at: now,
+            owner_brief: None,
+        };
+        let legacy_run = TrackedRunDrive {
+            run_id: "r-legacy-reply".to_owned(),
+            identifier: "DEMO-LEG".to_owned(),
+            target_id: "demo".to_owned(),
+            stage: "needs_you".to_owned(),
+            drive_state: ThreadDriveState::NeedsOwner,
+            reason: "stage needs_you requires owner decision or reply".to_owned(),
+            updated_at: now,
+            pr_url: None,
+            owner_brief: None,
+        };
+        let raw_legacy_state = ExpediterState {
+            last_sweep_at: Some(now),
+            tracked_runs: vec![legacy_run],
+            recent_proposals: vec![legacy_prop.clone()],
+            ..Default::default()
+        };
+        let restored = ExpediterState::try_parse(
+            Some(&serde_json::to_value(&raw_legacy_state).unwrap()),
+            None,
+        )
+        .unwrap();
+        let legacy_proj = restored.to_status_projection();
+        assert!(legacy_proj.recent_proposals[0]
+            .reason
+            .contains("historical legacy owner-attention record"));
+        for rendered in [
+            restored.recent_proposals[0].reason.clone(),
+            restored.tracked_runs[0].reason.clone(),
+            legacy_proj.recent_proposals[0].reason.clone(),
+            render_expediter_proposal_detail(&raw_legacy_state, &legacy_prop, true),
+            build_thread_digest(&raw_legacy_state, std::slice::from_ref(&legacy_prop), now),
+            build_thread_handoff(
+                &raw_legacy_state,
+                None,
+                std::slice::from_ref(&legacy_prop),
+                now,
+            ),
+        ] {
+            assert!(
+                !rendered.contains("requires owner decision or reply"),
+                "legacy reply advice leaked: {rendered}"
+            );
+            assert!(!rendered.contains("owner reply eligible"));
+            assert!(!rendered.contains("owner decision required"));
+            assert!(rendered.contains("legacy owner-attention record"));
+            assert!(rendered.contains("question evidence unavailable"));
+        }
+
+        // 4. Mismatched/ambiguous or unavailable pending-question evidence MUST block
+        //    stall nudges on aged driving runs, while `None` allows stall nudges.
+        let mut coding_mismatched = sample_input("run-code-mm", "coding", now - 3_600);
+        coding_mismatched.assigned_worker = Some("worker-a".to_owned());
+        coding_mismatched.question_evidence = PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "pending question worker does not match current assigned worker".to_owned(),
+        };
+        let mut coding_unavail = sample_input("run-code-unavail", "coding", now - 3_600);
+        coding_unavail.assigned_worker = Some("worker-b".to_owned());
+        coding_unavail.question_evidence = PendingQuestionEvidence::Unavailable;
+        let mut coding_clean = sample_input("run-code-clean", "coding", now - 3_600);
+        coding_clean.assigned_worker = Some("worker-c".to_owned());
+        coding_clean.question_evidence = PendingQuestionEvidence::None;
+
+        let nudge_plan = evaluate_expediter_sweep(
+            &[coding_mismatched, coding_unavail, coding_clean],
+            &BTreeMap::new(),
+            &cfg,
+            false,
+            now,
+        );
+        assert_eq!(nudge_plan.proposals.len(), 1);
+        assert_eq!(nudge_plan.proposals[0].run_id, "run-code-clean");
+        assert_eq!(
+            nudge_plan.proposals[0].action,
+            ExpediterActionKind::NudgeOrInspect
+        );
+
+        // 5. PR-derived `OwnerDecision` binds the exact 40-char reviewed `tracked_head`:
+        //    advancing head (even in final character only) produces a distinct fingerprint
+        //    and brief not suppressed by the old head's cooldown, and historical rendering
+        //    replaces `owner decision required` with explicit historical wording.
+        let head_1 = format!("{}1", "a".repeat(39));
+        let head_2 = format!("{}2", "a".repeat(39));
+        let mut pr_h1 = sample_input("run-pr-hd", "pr_open", now - 900);
+        pr_h1.pr_url = Some("https://github.com/acme/demo/pull/77".to_owned());
+        pr_h1.tracked_head = Some(head_1.clone());
+        pr_h1.has_unhandled_owner_changes = true;
+        pr_h1.auto_revise_enabled = false;
+        let plan_h1 =
+            evaluate_expediter_sweep(&[pr_h1.clone()], &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(plan_h1.proposals.len(), 1);
+        let prop_h1 = &plan_h1.proposals[0];
+        assert_eq!(
+            prop_h1
+                .owner_brief
+                .as_ref()
+                .unwrap()
+                .tracked_head
+                .as_deref(),
+            Some(head_1.as_str())
+        );
+
+        let mut pr_state = ExpediterState::default();
+        let acc_h1 = pr_state.apply_sweep(&plan_h1, now);
+        assert_eq!(acc_h1.len(), 1);
+
+        // Same head is suppressed by cooldown.
+        let plan_same =
+            evaluate_expediter_sweep(&[pr_h1.clone()], &pr_state.cooldowns, &cfg, false, now + 60);
+        assert!(plan_same.proposals.is_empty());
+
+        // New head with identical timestamp and review reason produces distinct proposal.
+        let mut pr_h2 = pr_h1;
+        pr_h2.tracked_head = Some(head_2.clone());
+        let plan_h2 =
+            evaluate_expediter_sweep(&[pr_h2], &pr_state.cooldowns, &cfg, false, now + 60);
+        assert_eq!(plan_h2.proposals.len(), 1);
+        assert_ne!(plan_h2.proposals[0].fingerprint, prop_h1.fingerprint);
+        assert_eq!(
+            plan_h2.proposals[0]
+                .owner_brief
+                .as_ref()
+                .unwrap()
+                .tracked_head
+                .as_deref(),
+            Some(head_2.as_str())
+        );
+
+        // Historical rendering of `OwnerDecision` never emits `owner decision required`.
+        let hist_pr = render_expediter_proposal_detail(&pr_state, prop_h1, true);
+        assert!(hist_pr.contains("historical proposal"));
+        assert!(hist_pr.contains("prior owner-decision notice"));
+        assert!(!hist_pr.contains("owner decision required"));
+        assert!(!hist_pr.contains("owner reply eligible"));
+        let pr_proj = pr_state.to_status_projection();
+        assert!(pr_proj.recent_proposals[0]
+            .reason
+            .contains("historical proposal"));
+        assert!(!pr_proj.recent_proposals[0]
+            .reason
+            .contains("owner decision required"));
+
+        // Invalid non-40-hex `tracked_head` is rejected by `OwnerBriefEvidence::validate`.
+        let mut bad_head_brief = prop_h1.owner_brief.clone().unwrap();
+        bad_head_brief.tracked_head = Some("not-a-sha".to_owned());
+        assert!(bad_head_brief.validate().is_err());
     }
 }

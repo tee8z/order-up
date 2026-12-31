@@ -2275,6 +2275,7 @@ async fn summary_exposes_aggregate_only_expediter_without_per_run_or_stale_leaka
             reason: "SENTINEL-TRACKED-REASON".to_owned(),
             updated_at: base_now - 30,
             pr_url: Some("https://github.com/acme/sentinel-repo/pull/42".to_owned()),
+            owner_brief: None,
         }],
         proposals: vec![ExpediterProposal {
             fingerprint: "sentinel-fp-42".to_owned(),
@@ -2286,6 +2287,7 @@ async fn summary_exposes_aggregate_only_expediter_without_per_run_or_stale_leaka
             action: ExpediterActionKind::NudgeOwnerOrAutoLand,
             reason: "SENTINEL-PROPOSAL-REASON".to_owned(),
             proposed_at: base_now,
+            owner_brief: None,
         }],
     };
     exp.apply_sweep(&first_plan, base_now);

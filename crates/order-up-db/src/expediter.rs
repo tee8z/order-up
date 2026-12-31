@@ -11,9 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use order_up_core::config::ProjectRegistry;
 use order_up_core::expediter::{
     decode_ci_observation, decode_owner_feedback, evaluate_run_proposal_candidate,
-    parse_json_no_duplicate_keys, parse_pr_watch_tainted_str, sanitize_pr_url, ExpediterConfig,
-    ExpediterMode, ExpediterProposal, ExpediterState, ExpediterSummary, ExpediterSweepPlan,
-    ExpediterTargetPolicy, ExpediterThreadState, OwnerAction, PrWatchTaintState, RunDriveInput,
+    is_unknown_write_outcome_summary, parse_json_no_duplicate_keys, parse_pr_watch_tainted_str,
+    sanitize_owner_brief_excerpt, sanitize_pr_url, select_canonical_expediter_inputs,
+    validate_safe_identity, ActionablePendingQuestion, DriveStateCounts, EvaluatedRunCandidate,
+    ExpediterActionKind, ExpediterConfig, ExpediterMode, ExpediterProposal, ExpediterState,
+    ExpediterSummary, ExpediterSweepPlan, ExpediterTargetPolicy, ExpediterThreadState, OwnerAction,
+    PendingQuestionEvidence, PrWatchTaintState, ReviewFindingEvidence, RunDriveInput,
+    ThreadDriveState, TrackedRunDrive,
     ValidCiObservation, ValidOwnerFeedback, PR_WATCH_OBSERVATIONS_TAINTED_KEY,
     WORKSTREAM_EXPEDITER_SETTING_KEY,
 };
@@ -196,7 +200,8 @@ pub(crate) async fn read_expediter_status_json(
     };
     Ok(Some(
         match ExpediterState::try_parse_str(Some(&raw), None) {
-            Ok(state) => serde_json::to_value(&state).unwrap_or_else(|_| fixed_corrupt()),
+            Ok(state) => serde_json::to_value(state.to_status_projection())
+                .unwrap_or_else(|_| fixed_corrupt()),
             Err(_) => fixed_corrupt(),
         },
     ))
@@ -233,49 +238,493 @@ async fn has_table(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
-/// Read-only snapshot gathered from SQLite for one Shadow Expediter sweep.
-#[derive(Debug, Clone)]
-pub struct ExpediterSweepInputs {
-    pub hold_active: bool,
-    pub terminal_runs_count: u32,
-    pub run_inputs: Vec<RunDriveInput>,
-    /// Raw JSON text from `settings["workstream_expediter"]` so duplicate keys
-    /// are rejected before validation.
-    pub existing_state_raw_text: Option<String>,
+async fn table_has_columns(
+    conn: &mut SqliteConnection,
+    pragma_sql: &'static str,
+    required: &[&str],
+) -> Result<bool> {
+    let rows = sqlx::query(pragma_sql)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let mut cols = BTreeSet::new();
+    for row in rows {
+        if let Ok(name) = row.try_get::<String, _>("name") {
+            cols.insert(name.to_ascii_lowercase());
+        }
+    }
+    Ok(required.iter().all(|c| cols.contains(*c)))
 }
 
-/// Collects active/open workstream runs plus cached PR CI/review observations
-/// (matched strictly to current tracked head & PR URL), pending worker questions,
-/// active Land Queue entries, auto-revise caps (fail-closed on corrupt ledger),
-/// and `execution_hold` state in one read-only SQLite pass.
-pub async fn collect_expediter_inputs(
+async fn run_questions_schema_available(conn: &mut SqliteConnection) -> Result<bool> {
+    table_has_columns(
+        conn,
+        "PRAGMA table_info(run_questions)",
+        &[
+            "question_id",
+            "run_id",
+            "attempt",
+            "worker_agent_id",
+            "prompt",
+            "status",
+        ],
+    )
+    .await
+}
+
+async fn run_worker_sessions_schema_available(conn: &mut SqliteConnection) -> Result<bool> {
+    table_has_columns(
+        conn,
+        "PRAGMA table_info(run_worker_sessions)",
+        &["run_id", "attempt", "role", "agent_id", "status", "started"],
+    )
+    .await
+}
+
+async fn rounds_schema_available(conn: &mut SqliteConnection) -> Result<bool> {
+    table_has_columns(
+        conn,
+        "PRAGMA table_info(rounds)",
+        &["id", "run_id", "attempt", "kind", "outcome", "detail"],
+    )
+    .await
+}
+
+#[derive(Debug, Clone)]
+struct RawPendingQuestionRow {
+    question_id: String,
+    attempt: i64,
+    worker_agent_id: Option<String>,
+    prompt: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerSessionStatusKind {
+    /// Exact active / awaiting-owner-input implement session statuses.
+    Active,
+    /// Exact closed / terminal / stopped implement session statuses.
+    Inactive,
+    /// Malformed, padded, wrong-case, or unknown textual status -> fail closed `Unavailable`.
+    Malformed,
+}
+
+fn classify_worker_session_status(status: &str) -> WorkerSessionStatusKind {
+    match status {
+        "starting" | "running" | "needs_input" => WorkerSessionStatusKind::Active,
+        "completed" | "failed" | "cancelled" | "superseded" | "abandoned" | "stopped"
+        | "closed" => WorkerSessionStatusKind::Inactive,
+        _ => WorkerSessionStatusKind::Malformed,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LatestImplementSession {
+    agent_id: Option<String>,
+    status_kind: WorkerSessionStatusKind,
+}
+
+struct RunQuestionsSnapshot {
+    schema_ok: bool,
+    table_corrupt: bool,
+    corrupt_runs: BTreeSet<String>,
+    pending_by_run: BTreeMap<String, Vec<RawPendingQuestionRow>>,
+}
+
+async fn load_run_questions_snapshot(conn: &mut SqliteConnection) -> Result<RunQuestionsSnapshot> {
+    let schema_ok = run_questions_schema_available(conn).await?;
+    let mut table_corrupt = false;
+    let mut corrupt_runs = BTreeSet::new();
+    let mut pending_by_run: BTreeMap<String, Vec<RawPendingQuestionRow>> = BTreeMap::new();
+    if !schema_ok {
+        return Ok(RunQuestionsSnapshot {
+            schema_ok,
+            table_corrupt,
+            corrupt_runs,
+            pending_by_run,
+        });
+    }
+    // Load every pending row PLUS any non-text or malformed textual status row
+    // (anything outside the closed resolved set `answered|superseded|cancelled`).
+    let q_rows = sqlx::query(
+        "SELECT question_id, run_id, attempt, worker_agent_id, prompt, status
+         FROM run_questions
+         WHERE status NOT IN ('answered', 'superseded', 'cancelled')
+            OR typeof(status) != 'text'
+         ORDER BY rowid ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    for row in q_rows {
+        let Ok(rid) = row.try_get::<String, _>("run_id") else {
+            table_corrupt = true;
+            continue;
+        };
+        let Ok(status) = row.try_get::<String, _>("status") else {
+            corrupt_runs.insert(rid);
+            continue;
+        };
+        match status.as_str() {
+            "pending" => {}
+            "answered" | "superseded" | "cancelled" => continue,
+            _ => {
+                // Malformed/unknown/wrong-case/padded textual status fails closed.
+                corrupt_runs.insert(rid);
+                continue;
+            }
+        }
+        let (Ok(question_id), Ok(attempt), Ok(worker_agent_id), Ok(prompt)) = (
+            row.try_get::<String, _>("question_id"),
+            row.try_get::<i64, _>("attempt"),
+            row.try_get::<Option<String>, _>("worker_agent_id"),
+            row.try_get::<String, _>("prompt"),
+        ) else {
+            corrupt_runs.insert(rid);
+            continue;
+        };
+        pending_by_run
+            .entry(rid)
+            .or_default()
+            .push(RawPendingQuestionRow {
+                question_id,
+                attempt,
+                worker_agent_id,
+                prompt,
+            });
+    }
+    Ok(RunQuestionsSnapshot {
+        schema_ok,
+        table_corrupt,
+        corrupt_runs,
+        pending_by_run,
+    })
+}
+
+struct ImplementSessionsSnapshot {
+    table_corrupt: bool,
+    latest_by_run_attempt: BTreeMap<(String, i64), std::result::Result<LatestImplementSession, ()>>,
+}
+
+async fn load_implement_sessions_snapshot(
     conn: &mut SqliteConnection,
-    registry: &ProjectRegistry,
-) -> Result<ExpediterSweepInputs> {
-    // 1. Fail-closed `execution_hold` check (active, malformed, or duplicate-key => held).
-    let hold_active = match read_execution_hold_strict(conn).await {
-        Ok(state) => state.is_held(),
-        Err(_) => true,
+) -> Result<ImplementSessionsSnapshot> {
+    let mut table_corrupt = false;
+    let mut latest_by_run_attempt: BTreeMap<
+        (String, i64),
+        std::result::Result<LatestImplementSession, ()>,
+    > = BTreeMap::new();
+    if !run_worker_sessions_schema_available(conn).await? {
+        return Ok(ImplementSessionsSnapshot {
+            table_corrupt,
+            latest_by_run_attempt,
+        });
+    }
+    // Load exact `implement` rows PLUS any non-text role or malformed case/padded
+    // variant of `implement` so corrupt session rows fail closed.
+    let s_rows = sqlx::query(
+        "SELECT run_id, attempt, role, agent_id, status
+         FROM run_worker_sessions
+         WHERE role = 'implement'
+            OR typeof(role) != 'text'
+            OR lower(trim(role)) = 'implement'
+         ORDER BY started ASC, rowid ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    for row in s_rows {
+        let (Ok(rid), Ok(att)) = (
+            row.try_get::<String, _>("run_id"),
+            row.try_get::<i64, _>("attempt"),
+        ) else {
+            table_corrupt = true;
+            continue;
+        };
+        let key = (rid, att);
+        if matches!(latest_by_run_attempt.get(&key), Some(Err(()))) {
+            continue;
+        }
+        let Ok(role) = row.try_get::<String, _>("role") else {
+            latest_by_run_attempt.insert(key, Err(()));
+            continue;
+        };
+        if role != "implement" {
+            // Malformed case/padded textual role variant fails closed.
+            latest_by_run_attempt.insert(key, Err(()));
+            continue;
+        }
+        let (Ok(agent_id), Ok(status)) = (
+            row.try_get::<Option<String>, _>("agent_id"),
+            row.try_get::<String, _>("status"),
+        ) else {
+            latest_by_run_attempt.insert(key, Err(()));
+            continue;
+        };
+        let status_kind = classify_worker_session_status(&status);
+        if status_kind == WorkerSessionStatusKind::Malformed {
+            latest_by_run_attempt.insert(key, Err(()));
+            continue;
+        }
+        latest_by_run_attempt.insert(
+            key,
+            Ok(LatestImplementSession {
+                agent_id,
+                status_kind,
+            }),
+        );
+    }
+    Ok(ImplementSessionsSnapshot {
+        table_corrupt,
+        latest_by_run_attempt,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_pending_question_evidence(
+    schema_available: bool,
+    corrupt_table: bool,
+    corrupt_run_rows: bool,
+    run_attempt: i64,
+    assigned_worker: Option<&str>,
+    latest_implement_session: Option<std::result::Result<&LatestImplementSession, ()>>,
+    pending_rows: &[RawPendingQuestionRow],
+) -> PendingQuestionEvidence {
+    if !schema_available || corrupt_table || corrupt_run_rows {
+        return PendingQuestionEvidence::Unavailable;
+    }
+    if pending_rows.is_empty() {
+        return PendingQuestionEvidence::None;
+    }
+    if matches!(latest_implement_session, Some(Err(()))) {
+        return PendingQuestionEvidence::Unavailable;
+    }
+    if run_attempt < 1 {
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "run has invalid attempt number".to_owned(),
+        };
+    }
+    let matching_attempt: Vec<&RawPendingQuestionRow> = pending_rows
+        .iter()
+        .filter(|q| q.attempt == run_attempt)
+        .collect();
+    if matching_attempt.is_empty() {
+        let stale_attempt = pending_rows[0].attempt;
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: format!(
+                "pending question belongs to stale attempt {stale_attempt} (current attempt {run_attempt})"
+            ),
+        };
+    }
+    if matching_attempt.len() > 1 {
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "multiple pending worker questions exist for this attempt".to_owned(),
+        };
+    }
+    let q = matching_attempt[0];
+    if validate_safe_identity("question_id", &q.question_id).is_err() {
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "pending question has invalid question_id".to_owned(),
+        };
+    }
+    let Some(q_worker) = q
+        .worker_agent_id
+        .as_deref()
+        .filter(|w| !w.is_empty() && validate_safe_identity("worker_agent_id", w).is_ok())
+    else {
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "pending question has missing or invalid worker_agent_id".to_owned(),
+        };
     };
+    let Some(prompt_excerpt) = sanitize_owner_brief_excerpt(&q.prompt) else {
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "pending question has empty prompt".to_owned(),
+        };
+    };
+    let Some(cur_worker) = assigned_worker
+        .filter(|w| !w.is_empty() && validate_safe_identity("assigned_worker", w).is_ok())
+    else {
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "current attempt has no valid assigned worker".to_owned(),
+        };
+    };
+    if cur_worker != q_worker {
+        return PendingQuestionEvidence::MismatchedOrAmbiguous {
+            reason: "pending question worker does not match current assigned worker".to_owned(),
+        };
+    }
+    if let Some(Ok(session)) = latest_implement_session {
+        if session.agent_id.as_deref() != Some(q_worker) {
+            return PendingQuestionEvidence::MismatchedOrAmbiguous {
+                reason: "pending question worker does not match latest implement worker session"
+                    .to_owned(),
+            };
+        }
+        if session.status_kind != WorkerSessionStatusKind::Active {
+            return PendingQuestionEvidence::MismatchedOrAmbiguous {
+                reason: "worker session for pending question is no longer active".to_owned(),
+            };
+        }
+    }
+    PendingQuestionEvidence::Actionable(ActionablePendingQuestion {
+        attempt: q.attempt,
+        question_id: q.question_id.clone(),
+        worker_agent_id: q_worker.to_owned(),
+        prompt_excerpt: Some(prompt_excerpt),
+    })
+}
+
+fn format_first_review_finding(findings: &[Value]) -> Option<String> {
+    let first = findings.first()?.as_object()?;
+    let summary = first
+        .get("summary")
+        .and_then(Value::as_str)
+        .and_then(sanitize_owner_brief_excerpt)?;
+    let severity = first
+        .get("severity")
+        .and_then(Value::as_str)
+        .and_then(sanitize_owner_brief_excerpt);
+    let file = first
+        .get("file")
+        .and_then(Value::as_str)
+        .and_then(sanitize_owner_brief_excerpt);
+    let line = first.get("line").and_then(Value::as_u64);
+    let mut parts = String::new();
+    if let Some(sev) = severity {
+        parts.push('[');
+        parts.push_str(&sev);
+        parts.push_str("] ");
+    }
+    if let Some(f) = file {
+        parts.push_str(&f);
+        if let Some(ln) = line.filter(|&l| l > 0) {
+            parts.push(':');
+            parts.push_str(&ln.to_string());
+        }
+        parts.push_str(" — ");
+    }
+    parts.push_str(&summary);
+    if findings.len() > 1 {
+        parts.push_str(&format!(" (+{} more)", findings.len() - 1));
+    }
+    sanitize_owner_brief_excerpt(&parts)
+}
+
+fn extract_review_finding_summary(detail: Option<&str>) -> Option<String> {
+    let raw = detail?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        if let Some(findings) = parsed
+            .pointer("/verdict/findings")
+            .and_then(Value::as_array)
+            .or_else(|| parsed.get("findings").and_then(Value::as_array))
+        {
+            if let Some(formatted) = format_first_review_finding(findings) {
+                return Some(formatted);
+            }
+        }
+        if let Some(summary) = parsed
+            .pointer("/verdict/summary")
+            .and_then(Value::as_str)
+            .or_else(|| parsed.get("summary").and_then(Value::as_str))
+        {
+            return sanitize_owner_brief_excerpt(summary);
+        }
+        return None;
+    }
+    if raw.starts_with('{') || raw.starts_with('[') {
+        return None;
+    }
+    sanitize_owner_brief_excerpt(raw)
+}
+
+fn review_finding_from_latest_round(
+    outcome: &str,
+    detail: Option<&str>,
+) -> Option<ReviewFindingEvidence> {
+    let trimmed = outcome.trim();
+    if !trimmed.eq_ignore_ascii_case("changes") && !trimmed.eq_ignore_ascii_case("escalate") {
+        return None;
+    }
+    Some(ReviewFindingEvidence {
+        verdict: trimmed.to_ascii_lowercase(),
+        summary: extract_review_finding_summary(detail),
+    })
+}
+
+async fn load_latest_review_rounds(
+    conn: &mut SqliteConnection,
+) -> Result<BTreeMap<(String, i64), (String, Option<String>)>> {
+    let mut latest_review_rounds = BTreeMap::new();
+    if !rounds_schema_available(conn).await? {
+        return Ok(latest_review_rounds);
+    }
+    let r_rows = sqlx::query(
+        "SELECT run_id, attempt, outcome, detail
+         FROM rounds
+         WHERE kind IN ('review', 'second_review')
+           AND outcome IS NOT NULL
+         ORDER BY id ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    for row in r_rows {
+        let (Ok(rid), Ok(att)) = (
+            row.try_get::<String, _>("run_id"),
+            row.try_get::<i64, _>("attempt"),
+        ) else {
+            continue;
+        };
+        let Ok(outcome) = row.try_get::<String, _>("outcome") else {
+            // Do not retain a stale earlier review verdict if a newer review
+            // round row for `(run_id, attempt)` is unreadable.
+            latest_review_rounds.remove(&(rid, att));
+            continue;
+        };
+        let detail = row.try_get::<Option<String>, _>("detail").ok().flatten();
+        latest_review_rounds.insert((rid, att), (outcome, detail));
+    }
+    Ok(latest_review_rounds)
+}
+
+struct LiveExpediterSnapshot {
+    terminal_runs_count: u32,
+    run_inputs: Vec<RunDriveInput>,
+    land_queue_corrupt: bool,
+    active_revise_corrupt: bool,
+}
+
+/// Shared live SQLite snapshot loader reused identically by both
+/// [`collect_expediter_inputs`] (read snapshot) and [`record_expediter_sweep`]
+/// (in-transaction sole-writer revalidation) so planner and writer observe the
+/// exact same strict decoders, policies, timestamps, heads, PR observations,
+/// pending questions, worker sessions, and review verdicts.
+async fn load_live_expediter_snapshot(
+    conn: &mut SqliteConnection,
+    target_policies: &BTreeMap<String, ExpediterTargetPolicy>,
+) -> Result<LiveExpediterSnapshot> {
     let pr_watch_tainted = read_pr_watch_tainted_strict(conn).await;
 
-    // Read raw JSON text so duplicate keys never silently collapse.
-    let existing_state_raw_text = setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await?;
-
-    // 2. Strictly decode `settings["pr_auto_revise_state"]`, distinguishing absent
+    // Strictly decode `settings["pr_auto_revise_state"]`, distinguishing absent
     // from corrupt so a corrupt budget ledger fails closed to NeedsOwner.
     let (auto_revise_ledger, auto_revise_budget_unreadable) =
-        match setting_raw_text(conn, PR_AUTO_REVISE_SETTING_KEY).await? {
-            None => (AutoReviseLedger::default(), false),
-            Some(raw_text) => match parse_json_no_duplicate_keys(&raw_text)
+        match setting_raw_text(conn, PR_AUTO_REVISE_SETTING_KEY).await {
+            Ok(None) => (AutoReviseLedger::default(), false),
+            Ok(Some(raw_text)) => match parse_json_no_duplicate_keys(&raw_text)
                 .and_then(|v| AutoReviseLedger::try_parse(Some(&v)))
             {
                 Ok(ledger) => (ledger, false),
                 Err(_) => (AutoReviseLedger::default(), true),
             },
+            Err(_) => (AutoReviseLedger::default(), true),
         };
 
-    // 3. Count terminal/cancelled runs without loading full historical rows.
+    // Count terminal/cancelled runs without loading full historical rows.
     let terminal_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM runs
          WHERE cancel != 0
@@ -286,10 +735,10 @@ pub async fn collect_expediter_inputs(
     .map_err(db_err)?;
     let terminal_runs_count = u32::try_from(terminal_cnt.max(0)).unwrap_or(u32::MAX);
 
-    // 4. Load non-terminal, non-cancelled runs.
+    // Load non-terminal, non-cancelled runs.
     let open_rows = sqlx::query(
         "SELECT id, identifier, target_id, stage, attempt, cancel, updated,
-                pr_url, published_head, head, task_spec
+                pr_url, published_head, head, agent_id, summary, task_spec
          FROM runs
          WHERE cancel = 0
            AND stage NOT IN ('done', 'merged', 'closed', 'cancelled', 'superseded', 'abandoned')",
@@ -302,14 +751,19 @@ pub async fn collect_expediter_inputs(
     // (excluding published `pr_open` observers, matching `conflicting_revision_owner`
     // and `admit_auto_revise_run`).
     let mut active_revise_urls: BTreeSet<String> = BTreeSet::new();
+    let mut active_revise_corrupt = false;
     for row in &open_rows {
         let Ok(stage) = row.try_get::<String, _>("stage") else {
+            active_revise_corrupt = true;
             continue;
         };
         if !ACTIVE_STAGES.contains(&stage.as_str()) || stage == "pr_open" {
             continue;
         }
-        let task_spec: Option<String> = row.try_get("task_spec").ok().flatten();
+        let Ok(task_spec) = row.try_get::<Option<String>, _>("task_spec") else {
+            active_revise_corrupt = true;
+            continue;
+        };
         if let Some(rv) = pr_revise_inputs(task_spec.as_deref()) {
             let norm = normalize_pr_url(&rv.pr_url);
             if !norm.is_empty() {
@@ -318,9 +772,10 @@ pub async fn collect_expediter_inputs(
         }
     }
 
-    // 5. Active Land Queue entries (by PR URL and run_id).
+    // Active Land Queue entries (by PR URL and run_id).
     let mut land_urls: BTreeSet<String> = BTreeSet::new();
     let mut land_run_ids: BTreeSet<String> = BTreeSet::new();
+    let mut land_queue_corrupt = false;
     if has_table(conn, "land_queue").await? {
         let lq_rows = sqlx::query(
             "SELECT pr_url, run_id FROM land_queue
@@ -330,46 +785,39 @@ pub async fn collect_expediter_inputs(
         .await
         .map_err(db_err)?;
         for row in lq_rows {
-            if let Ok(url) = row.try_get::<String, _>("pr_url") {
-                let norm = normalize_pr_url(&url);
-                if !norm.is_empty() {
-                    land_urls.insert(norm);
+            match row.try_get::<String, _>("pr_url") {
+                Ok(url) => {
+                    let norm = normalize_pr_url(&url);
+                    if !norm.is_empty() {
+                        land_urls.insert(norm);
+                    }
                 }
+                Err(_) => land_queue_corrupt = true,
             }
-            if let Ok(Some(rid)) = row.try_get::<Option<String>, _>("run_id") {
-                if !rid.is_empty() {
+            match row.try_get::<Option<String>, _>("run_id") {
+                Ok(Some(rid)) if !rid.is_empty() => {
                     land_run_ids.insert(rid);
                 }
+                Ok(_) => {}
+                Err(_) => land_queue_corrupt = true,
             }
         }
     }
 
     let board = order_up_core::workstreams::StoredBoard::from_setting(
-        read.setting_json(conn, "order_up_board").await?,
+        setting_raw_text(conn, "order_up_board")
+            .await?
+            .as_deref()
+            .and_then(|raw| parse_json_no_duplicate_keys(raw).ok()),
     );
     let publishable = board.publishable_attempts();
 
-    // 6. Pending unanswered worker questions.
-    let mut pending_questions: BTreeSet<(String, i64)> = BTreeSet::new();
-    if has_table(conn, "run_questions").await? {
-        let q_rows =
-            sqlx::query("SELECT run_id, attempt FROM run_questions WHERE status = 'pending'")
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(db_err)?;
-        for row in q_rows {
-            if let (Ok(rid), Ok(att)) = (
-                row.try_get::<String, _>("run_id"),
-                row.try_get::<i64, _>("attempt"),
-            ) {
-                pending_questions.insert((rid, att));
-            }
-        }
-    }
+    let questions_snap = load_run_questions_snapshot(conn).await?;
+    let sessions_snap = load_implement_sessions_snapshot(conn).await?;
+    let latest_review_rounds = load_latest_review_rounds(conn).await?;
 
-    // 7. Cached PR CI observations (`pr_ci_observations`), decoded strictly through
-    // the shared `order_up_core::expediter::decode_ci_observation` boundary without
-    // panicking on corrupt SQLite column types.
+    // Cached PR CI observations (`pr_ci_observations`), decoded strictly through
+    // the shared `order_up_core::expediter::decode_ci_observation` boundary.
     let mut ci_by_run: BTreeMap<(String, i64), CiObsRow> = BTreeMap::new();
     if has_table(conn, "pr_ci_observations").await? {
         let ci_rows = sqlx::query(
@@ -389,9 +837,8 @@ pub async fn collect_expediter_inputs(
         }
     }
 
-    // 8. Cached owner review feedback (`pr_owner_feedback`), decoded strictly
-    // through `order_up_core::expediter::decode_owner_feedback` (including
-    // `observed`) without panicking on corrupt SQLite column types.
+    // Cached owner review feedback (`pr_owner_feedback`), decoded strictly
+    // through `order_up_core::expediter::decode_owner_feedback`.
     let mut owner_fb_by_run: BTreeMap<(String, i64), OwnerFbRow> = BTreeMap::new();
     if has_table(conn, "pr_owner_feedback").await? {
         let fb_rows = sqlx::query(
@@ -411,7 +858,7 @@ pub async fn collect_expediter_inputs(
         }
     }
 
-    // 9. Assemble pure `RunDriveInput` entries without panicking on corrupt rows.
+    // Assemble pure `RunDriveInput` entries without panicking on corrupt rows.
     let mut run_inputs = Vec::with_capacity(open_rows.len());
     for row in open_rows {
         let (Ok(run_id), Ok(identifier), Ok(target_id), Ok(stage), Ok(attempt), Ok(cancel)) = (
@@ -440,6 +887,18 @@ pub async fn collect_expediter_inputs(
             ResolvedTrackedHead::Absent => (None, false),
             ResolvedTrackedHead::InvalidOrUnreadable => (None, true),
         };
+        let agent_id_res = row.try_get::<Option<String>, _>("agent_id");
+        let assigned_worker = agent_id_res
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.clone())
+            .filter(|s| !s.is_empty());
+        let summary_raw: String = row
+            .try_get::<Option<String>, _>("summary")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
         // Strictly parse `runs.updated` without falling back to `runs.created` or
         // epoch 0; malformed/missing `updated` marks `updated_invalid = true`.
         let (updated_unix, updated_nanos, updated_invalid) =
@@ -447,6 +906,40 @@ pub async fn collect_expediter_inputs(
                 Some(dt) => (dt.unix_timestamp(), Some(dt.unix_timestamp_nanos()), false),
                 None => (0, None, true),
             };
+
+        let latest_session = if sessions_snap.table_corrupt {
+            Some(Err(()))
+        } else {
+            sessions_snap
+                .latest_by_run_attempt
+                .get(&(run_id.clone(), attempt))
+                .map(|res| res.as_ref().map_err(|_| ()))
+        };
+        let question_evidence = if agent_id_res.is_err() {
+            PendingQuestionEvidence::Unavailable
+        } else {
+            let pending_rows = questions_snap
+                .pending_by_run
+                .get(&run_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            resolve_pending_question_evidence(
+                questions_snap.schema_ok,
+                questions_snap.table_corrupt,
+                questions_snap.corrupt_runs.contains(&run_id),
+                attempt,
+                assigned_worker.as_deref(),
+                latest_session,
+                pending_rows,
+            )
+        };
+        let unknown_write_outcome = is_unknown_write_outcome_summary(&summary_raw);
+        let owner_summary = sanitize_owner_brief_excerpt(&summary_raw);
+        let review_finding = latest_review_rounds
+            .get(&(run_id.clone(), attempt))
+            .and_then(|(outcome, detail)| {
+                review_finding_from_latest_round(outcome, detail.as_deref())
+            });
 
         let norm_pr = pr_url
             .as_deref()
@@ -562,19 +1055,18 @@ pub async fn collect_expediter_inputs(
         let ci_observation_invalid = ci_observation_invalid || pr_open_metadata_invalid;
         let owner_feedback_invalid = owner_feedback_invalid || pr_open_metadata_invalid;
 
-        let profile = registry.targets.get(&target_id);
-        let auto_bounds_enabled = profile.is_some_and(|p| p.merge.active_auto_bounds().is_some());
-        let auto_revise_enabled =
-            profile.is_some_and(|p| p.pr_advance.auto_revise_on_owner_changes);
-        let auto_revise_cap_reached = match (norm_pr.as_deref(), profile) {
+        let policy = target_policies.get(&target_id);
+        let auto_bounds_enabled = policy.is_some_and(|p| p.auto_bounds_enabled);
+        let auto_revise_enabled = policy.is_some_and(|p| p.auto_revise_on_owner_changes);
+        let auto_revise_cap_reached = match (norm_pr.as_deref(), policy) {
             (Some(url), Some(p)) if !auto_revise_budget_unreadable => auto_revise_ledger
                 .get(url)
-                .is_some_and(|rec| rec.revisions_queued >= p.pr_advance.max_auto_revisions_per_pr),
+                .is_some_and(|rec| rec.revisions_queued >= p.max_auto_revisions_per_pr),
             _ => false,
         };
 
         let key = (run_id.clone(), attempt);
-        let owner_action = if pending_questions.contains(&key) {
+        let owner_action = if matches!(question_evidence, PendingQuestionEvidence::Actionable(_)) {
             Some(OwnerAction::Question)
         } else if stage == "publication_attention" {
             Some(OwnerAction::PublicationAttention)
@@ -584,11 +1076,12 @@ pub async fn collect_expediter_inputs(
             None
         };
         run_inputs.push(RunDriveInput {
-            run_id: run_id.clone(),
+            run_id,
             identifier,
             target_id,
             stage,
             attempt,
+            assigned_worker,
             cancel: cancel != 0,
             updated_unix,
             updated_nanos,
@@ -597,6 +1090,10 @@ pub async fn collect_expediter_inputs(
             tracked_head,
             reviewed_head: head,
             owner_action,
+            question_evidence,
+            unknown_write_outcome,
+            review_finding,
+            owner_summary,
             in_active_land_queue,
             has_active_revise_run,
             failing_ci_checks,
@@ -616,10 +1113,49 @@ pub async fn collect_expediter_inputs(
         });
     }
 
-    Ok(ExpediterSweepInputs {
-        hold_active,
+    Ok(LiveExpediterSnapshot {
         terminal_runs_count,
         run_inputs,
+        land_queue_corrupt,
+        active_revise_corrupt,
+    })
+}
+
+/// Read-only snapshot gathered from SQLite for one Shadow Expediter sweep.
+#[derive(Debug, Clone)]
+pub struct ExpediterSweepInputs {
+    pub hold_active: bool,
+    pub terminal_runs_count: u32,
+    pub run_inputs: Vec<RunDriveInput>,
+    /// Raw JSON text from `settings["workstream_expediter"]` so duplicate keys
+    /// are rejected before validation.
+    pub existing_state_raw_text: Option<String>,
+}
+
+/// Collects active/open workstream runs plus cached PR CI/review observations
+/// (matched strictly to current tracked head & PR URL), pending worker questions,
+/// active Land Queue entries, auto-revise caps (fail-closed on corrupt ledger),
+/// and `execution_hold` state in one read-only SQLite pass.
+pub async fn collect_expediter_inputs(
+    conn: &mut SqliteConnection,
+    registry: &ProjectRegistry,
+) -> Result<ExpediterSweepInputs> {
+    // 1. Fail-closed `execution_hold` check (active, malformed, or duplicate-key => held).
+    let hold_active = match read_execution_hold_strict(conn).await {
+        Ok(state) => state.is_held(),
+        Err(_) => true,
+    };
+
+    // Read raw JSON text so duplicate keys never silently collapse.
+    let existing_state_raw_text = setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await?;
+
+    let target_policies = ExpediterTargetPolicy::map_from_registry(registry);
+    let snapshot = load_live_expediter_snapshot(conn, &target_policies).await?;
+
+    Ok(ExpediterSweepInputs {
+        hold_active,
+        terminal_runs_count: snapshot.terminal_runs_count,
+        run_inputs: snapshot.run_inputs,
         existing_state_raw_text,
     })
 }
@@ -713,6 +1249,15 @@ impl RecordExpediterSweepRequest {
                 &prop.fingerprint,
             )?;
             order_up_core::expediter::validate_safe_identity("proposal.run_id", &prop.run_id)?;
+            if let Some(ref brief) = prop.owner_brief {
+                if prop.action != ExpediterActionKind::EmitActionBrief {
+                    return Err(OrderUpError::InvalidData(
+                        "expediter `proposal.owner_brief` is only valid for `emit_action_brief` proposals"
+                            .to_owned(),
+                    ));
+                }
+                brief.validate()?;
+            }
             prop.sanitize_display_fields();
             if prop.identifier.trim().is_empty()
                 || prop.target_id.trim().is_empty()
@@ -730,6 +1275,15 @@ impl RecordExpediterSweepRequest {
         }
         for run in &mut input.plan.tracked_runs {
             order_up_core::expediter::validate_safe_identity("tracked_run.run_id", &run.run_id)?;
+            if let Some(ref brief) = run.owner_brief {
+                if run.drive_state != ThreadDriveState::NeedsOwner {
+                    return Err(OrderUpError::InvalidData(
+                        "expediter `tracked_run.owner_brief` is only valid for `needs_owner` runs"
+                            .to_owned(),
+                    ));
+                }
+                brief.validate()?;
+            }
             run.sanitize_display_fields();
             if run.identifier.trim().is_empty()
                 || run.target_id.trim().is_empty()
@@ -752,382 +1306,163 @@ impl RecordExpediterSweepRequest {
     }
 }
 
-/// Revalidates one planned proposal against live in-transaction SQLite rows
-/// and carried target policies by rebuilding the live [`RunDriveInput`] and
-/// invoking the shared [`evaluate_run_proposal_candidate`] evaluator.
+/// Revalidates EVERY planned proposal and EVERY tracked run inside the
+/// sole-writer transaction using the exact shared [`load_live_expediter_snapshot`]
+/// loader and [`evaluate_run_proposal_candidate`] evaluator.
 ///
-/// Guarantees exact agreement with planner precedence, reason strings,
-/// fingerprints, strict tracked-head fallback, taint, ledger readability,
-/// and nanosecond thresholds.
-async fn proposal_has_fresh_writer_evidence(
+/// Guarantees:
+/// - No stale proposal (nudge, CI revision, auto-land, or owner brief) can be
+///   accepted or consume cooldown after concurrent question answers/replacements,
+///   unknown write outcomes, PR feedback resolution, head/attempt changes,
+///   timestamp refreshes, policy changes, holds, or run cancellation.
+/// - Every tracked run (non-owner and owner-blocked alike) and `drive_counts`
+///   are refreshed from the exact same live SQLite snapshot with zero recycled
+///   planned reasons.
+async fn revalidate_sweep_plan_in_tx(
     conn: &mut SqliteConnection,
     cfg: &ExpediterConfig,
     target_policies: &BTreeMap<String, ExpediterTargetPolicy>,
-    prop: &ExpediterProposal,
+    plan: &mut ExpediterSweepPlan,
+    terminal_runs_count: u32,
+    hold_active: bool,
     now_nanos: i128,
-) -> Result<bool> {
-    let run_row = sqlx::query(
-        "SELECT identifier, target_id, stage, attempt, cancel, updated, pr_url, published_head, head
-         FROM runs
-         WHERE id = ?",
-    )
-    .bind(&prop.run_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    let Some(row) = run_row else {
-        return Ok(false);
-    };
-    let (Ok(identifier), Ok(target_id), Ok(stage), Ok(attempt), Ok(cancel)) = (
-        row.try_get::<String, _>("identifier"),
-        row.try_get::<String, _>("target_id"),
-        row.try_get::<String, _>("stage"),
-        row.try_get::<i64, _>("attempt"),
-        row.try_get::<i64, _>("cancel"),
-    ) else {
-        return Ok(false);
-    };
-    if cancel != 0
-        || matches!(
-            stage.as_str(),
-            "done" | "merged" | "closed" | "cancelled" | "superseded" | "abandoned"
-        )
-    {
-        return Ok(false);
-    }
-    if order_up_core::land_queue::scrub_secrets(&identifier) != prop.identifier
-        || order_up_core::land_queue::scrub_secrets(&target_id) != prop.target_id
-    {
-        return Ok(false);
+) -> Result<()> {
+    // Never accept an un-evidenced `EmitActionBrief` proposal through the sole writer.
+    plan.proposals
+        .retain(|p| p.action != ExpediterActionKind::EmitActionBrief || p.owner_brief.is_some());
+    if hold_active {
+        plan.proposals.clear();
     }
 
-    let Ok(pr_url) = row.try_get::<Option<String>, _>("pr_url") else {
-        return Ok(false);
-    };
-    let (tracked_head, head_invalid) = match resolve_tracked_pr_head(&row) {
-        ResolvedTrackedHead::Valid(h) => (Some(h), false),
-        ResolvedTrackedHead::Absent => (None, false),
-        ResolvedTrackedHead::InvalidOrUnreadable => (None, true),
-    };
-    let norm_pr = pr_url
-        .as_deref()
-        .map(normalize_pr_url)
-        .filter(|s| !s.is_empty());
-    let live_sanitized_url = pr_url
-        .as_deref()
-        .map(|u| normalize_pr_url(&sanitize_pr_url(u)))
-        .filter(|s| !s.is_empty());
-    let prop_sanitized_url = prop
-        .pr_url
-        .as_deref()
-        .map(|u| normalize_pr_url(&sanitize_pr_url(u)))
-        .filter(|s| !s.is_empty());
-    if prop_sanitized_url != live_sanitized_url {
-        return Ok(false);
+    if plan.proposals.is_empty() && plan.tracked_runs.is_empty() {
+        plan.drive_counts.done = plan.drive_counts.done.saturating_add(terminal_runs_count);
+        return Ok(());
     }
 
-    let updated: Option<String> = row.try_get("updated").ok();
-    let (updated_unix, updated_nanos, updated_invalid) =
-        match updated.as_deref().and_then(parse_strict_rfc3339_utc) {
-            Some(dt) => (dt.unix_timestamp(), Some(dt.unix_timestamp_nanos()), false),
-            None => (0, None, true),
-        };
+    let snapshot = load_live_expediter_snapshot(conn, target_policies).await?;
+    let live_evals: BTreeMap<&str, (&RunDriveInput, EvaluatedRunCandidate)> = snapshot
+        .run_inputs
+        .iter()
+        .map(|inp| {
+            let eval = evaluate_run_proposal_candidate(inp, cfg, hold_active, now_nanos);
+            (inp.run_id.as_str(), (inp, eval))
+        })
+        .collect();
 
-    // Live pending worker question check for `(run_id, attempt)`.
-    let has_pending_question = if has_table(conn, "run_questions").await? {
-        let cnt: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM run_questions
-             WHERE run_id = ? AND attempt = ? AND status = 'pending'",
-        )
-        .bind(&prop.run_id)
-        .bind(attempt)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(db_err)?;
-        cnt > 0
+    // 1. Revalidate EVERY planned proposal (all action kinds) BEFORE `apply_sweep`
+    //    so rejected proposals burn zero cooldown and leave zero audit entry.
+    //    Accepted proposals adopt live recomputed reason/brief so no stale
+    //    planned text can ever survive the sole writer.
+    if hold_active {
+        plan.proposals.clear();
     } else {
-        false
-    };
-
-    // Live active Land Queue check (by `run_id` or normalized `pr_url`).
-    let mut in_active_land_queue = false;
-    if has_table(conn, "land_queue").await? {
-        let lq_rows = sqlx::query(
-            "SELECT pr_url, run_id FROM land_queue
-             WHERE state IN ('queued', 'blocked', 'rebasing', 'verifying', 'waiting_checks', 'merging')",
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?;
-        for lq_row in lq_rows {
-            let Ok(lq_url) = lq_row.try_get::<String, _>("pr_url") else {
-                return Ok(false);
-            };
-            let Ok(lq_rid) = lq_row.try_get::<Option<String>, _>("run_id") else {
-                return Ok(false);
-            };
-            if lq_rid.as_deref() == Some(prop.run_id.as_str())
-                || norm_pr
-                    .as_deref()
-                    .is_some_and(|u| normalize_pr_url(&lq_url) == u)
-            {
-                in_active_land_queue = true;
-                break;
+        plan.proposals.retain_mut(|prop| {
+            if prop.action == ExpediterActionKind::EmitActionBrief && prop.owner_brief.is_none() {
+                return false;
             }
-        }
+            let Some((live_inp, eval)) = live_evals.get(prop.run_id.as_str()) else {
+                return false;
+            };
+            if (snapshot.land_queue_corrupt || snapshot.active_revise_corrupt)
+                && (prop.action != ExpediterActionKind::EmitActionBrief
+                    || live_inp.stage == "pr_open")
+            {
+                return false;
+            }
+            if order_up_core::land_queue::scrub_secrets(&live_inp.identifier) != prop.identifier
+                || order_up_core::land_queue::scrub_secrets(&live_inp.target_id) != prop.target_id
+            {
+                return false;
+            }
+            let live_sanitized_url = live_inp
+                .pr_url
+                .as_deref()
+                .map(|u| normalize_pr_url(&sanitize_pr_url(u)))
+                .filter(|s| !s.is_empty());
+            let prop_sanitized_url = prop
+                .pr_url
+                .as_deref()
+                .map(|u| normalize_pr_url(&sanitize_pr_url(u)))
+                .filter(|s| !s.is_empty());
+            if prop_sanitized_url != live_sanitized_url {
+                return false;
+            }
+            if eval.drive_state != prop.drive_state {
+                return false;
+            }
+            let Some(cand) = eval.candidate.as_ref() else {
+                return false;
+            };
+            if cand.action != prop.action
+                || cand.fingerprint != prop.fingerprint
+                || cand.owner_brief != prop.owner_brief
+            {
+                return false;
+            }
+            prop.reason = cand.proposal_reason.clone();
+            prop.owner_brief = cand.owner_brief.clone();
+            prop.sanitize_display_fields();
+            true
+        });
     }
 
-    // Live active `pr-revise` run conflict check for this PR URL.
-    let mut has_active_revise_run = false;
-    if let Some(cur_url) = norm_pr.as_deref() {
-        let active_rows = sqlx::query(
-            "SELECT stage, task_spec
-             FROM runs
-             WHERE cancel = 0 AND stage != 'pr_open'
-               AND stage NOT IN ('done', 'merged', 'closed', 'cancelled', 'superseded', 'abandoned')",
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?;
-        for active_row in active_rows {
-            let Ok(active_stage) = active_row.try_get::<String, _>("stage") else {
-                return Ok(false);
-            };
-            if !ACTIVE_STAGES.contains(&active_stage.as_str()) {
+    // 2. Refresh EVERY tracked run (non-owner and owner-blocked alike) and recompute
+    //    `drive_counts` from the exact same live SQLite snapshot.
+    let had_tracked = !plan.tracked_runs.is_empty();
+    let mut refreshed_tracked = Vec::with_capacity(plan.tracked_runs.len());
+    let mut newly_terminal_count: u32 = 0;
+
+    for tracked in std::mem::take(&mut plan.tracked_runs) {
+        if let Some((live_inp, eval)) = live_evals.get(tracked.run_id.as_str()) {
+            if eval.drive_state == ThreadDriveState::Done {
+                newly_terminal_count = newly_terminal_count.saturating_add(1);
                 continue;
             }
-            let Ok(active_spec) = active_row.try_get::<Option<String>, _>("task_spec") else {
-                return Ok(false);
+            let mut updated = TrackedRunDrive {
+                run_id: live_inp.run_id.clone(),
+                identifier: live_inp.identifier.clone(),
+                target_id: live_inp.target_id.clone(),
+                stage: live_inp.stage.clone(),
+                drive_state: eval.drive_state,
+                reason: eval.reason.clone(),
+                updated_at: live_inp.updated_unix,
+                pr_url: live_inp.pr_url.clone(),
+                owner_brief: eval.owner_brief.clone(),
             };
-            if let Some(rv) = pr_revise_inputs(active_spec.as_deref()) {
-                if normalize_pr_url(&rv.pr_url) == cur_url {
-                    has_active_revise_run = true;
-                    break;
-                }
+            updated.sanitize_display_fields();
+            refreshed_tracked.push(updated);
+        } else {
+            // Check whether this planned open run moved to terminal/cancelled in `runs`
+            // (as opposed to never existing), so `drive_counts.done` stays exact.
+            let is_terminal_in_db: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM runs
+                    WHERE id = ?
+                      AND (cancel != 0 OR stage IN ('done', 'merged', 'closed', 'cancelled', 'superseded', 'abandoned'))
+                 )",
+            )
+            .bind(&tracked.run_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            if is_terminal_in_db != 0 {
+                newly_terminal_count = newly_terminal_count.saturating_add(1);
             }
         }
     }
 
-    // Live auto-revise ledger decoded strictly from raw text.
-    let (auto_revise_ledger, auto_revise_budget_unreadable) =
-        match setting_raw_text(conn, PR_AUTO_REVISE_SETTING_KEY).await {
-            Ok(None) => (AutoReviseLedger::default(), false),
-            Ok(Some(raw_text)) => match parse_json_no_duplicate_keys(&raw_text)
-                .and_then(|val| AutoReviseLedger::try_parse(Some(&val)))
-            {
-                Ok(parsed) => (parsed, false),
-                Err(_) => (AutoReviseLedger::default(), true),
-            },
-            Err(_) => (AutoReviseLedger::default(), true),
-        };
-
-    let pr_watch_tainted = read_pr_watch_tainted_strict(conn).await;
-
-    // Live CI observation row decoded through the exact shared decoder.
-    let ci_row = if has_table(conn, "pr_ci_observations").await? {
-        sqlx::query(
-            "SELECT head, pr_url, observed, checks
-             FROM pr_ci_observations
-             WHERE run_id = ? AND attempt = ?",
-        )
-        .bind(&prop.run_id)
-        .bind(attempt)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(db_err)?
+    if had_tracked {
+        let mut counts = DriveStateCounts::default();
+        for run in &refreshed_tracked {
+            counts.inc(run.drive_state);
+        }
+        counts.done = terminal_runs_count.saturating_add(newly_terminal_count);
+        plan.drive_counts = counts;
     } else {
-        None
-    };
-    let (
-        failing_ci_checks,
-        ci_failed_since_unix,
-        ci_failed_since_nanos,
-        ci_failed_latest_nanos,
-        ci_observed_nanos,
-        ci_observation_invalid,
-    ) = match (
-        ci_row.as_ref().map(decode_ci_obs_sqlite_row),
-        tracked_head.as_deref(),
-        norm_pr.as_deref(),
-    ) {
-        (Some(CiObsRow::Corrupt), _, _) => (Vec::new(), None, None, None, None, true),
-        (
-            Some(CiObsRow::Matched {
-                head,
-                norm_pr_url,
-                state,
-            }),
-            Some(cur_head),
-            Some(cur_url),
-        ) if head == cur_head && norm_pr_url == cur_url => match state {
-            DecodedCiObs::Valid(valid) => {
-                let earliest_unix = valid
-                    .earliest_completed_nanos
-                    .and_then(|ns| i64::try_from(ns.div_euclid(1_000_000_000)).ok());
-                (
-                    valid.failed_names,
-                    earliest_unix,
-                    valid.earliest_completed_nanos,
-                    valid.latest_completed_nanos,
-                    Some(valid.observed_nanos),
-                    false,
-                )
-            }
-            DecodedCiObs::Invalid => (Vec::new(), None, None, None, None, true),
-        },
-        _ => (Vec::new(), None, None, None, None, false),
-    };
-
-    // Live owner-feedback row decoded through the exact shared decoder.
-    let fb_row = if has_table(conn, "pr_owner_feedback").await? {
-        sqlx::query(
-            "SELECT head, pr_url, observed, reviews
-             FROM pr_owner_feedback
-             WHERE run_id = ? AND attempt = ?",
-        )
-        .bind(&prop.run_id)
-        .bind(attempt)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(db_err)?
-    } else {
-        None
-    };
-    let (
-        has_unhandled_owner_changes,
-        owner_feedback_observed_nanos,
-        owner_feedback_latest_submitted_nanos,
-        owner_feedback_invalid,
-    ) = match (
-        fb_row.as_ref().map(decode_owner_fb_sqlite_row),
-        tracked_head.as_deref(),
-        norm_pr.as_deref(),
-    ) {
-        (Some(OwnerFbRow::Corrupt), _, _) => (false, None, None, true),
-        (
-            Some(OwnerFbRow::Matched {
-                head,
-                norm_pr_url,
-                state,
-            }),
-            Some(cur_head),
-            Some(cur_url),
-        ) if head == cur_head && norm_pr_url == cur_url => match state {
-            DecodedOwnerFb::Valid(valid) if valid.has_changes_requested => {
-                let batch_already_handled = !auto_revise_budget_unreadable
-                    && !valid.changes_requested_review_ids.is_empty()
-                    && auto_revise_ledger.get(cur_url).is_some_and(|rec| {
-                        let key = order_up_core::pr_advance::review_batch_key(
-                            cur_url,
-                            cur_head,
-                            &valid.changes_requested_review_ids,
-                        );
-                        rec.handled_batches.iter().any(|k| k == &key)
-                    });
-                (
-                    !batch_already_handled,
-                    Some(valid.observed_nanos),
-                    valid.latest_submitted_nanos,
-                    false,
-                )
-            }
-            DecodedOwnerFb::Valid(valid) => (
-                false,
-                Some(valid.observed_nanos),
-                valid.latest_submitted_nanos,
-                false,
-            ),
-            DecodedOwnerFb::Invalid => (false, None, None, true),
-        },
-        _ => (false, None, None, false),
-    };
-
-    let has_pending_branch_update = if stage == "pr_open" {
-        crate::controller_store::has_pending_pr_branch_update_row(conn, &prop.run_id, attempt)
-            .await
-            .unwrap_or(true)
-    } else {
-        false
-    };
-    let pr_open_metadata_invalid = stage == "pr_open"
-        && (head_invalid
-            || tracked_head.is_none()
-            || norm_pr.is_none()
-            || pr_watch_tainted.is_run_tainted(&prop.run_id, attempt)
-            || has_pending_branch_update);
-    let ci_observation_invalid = ci_observation_invalid || pr_open_metadata_invalid;
-    let owner_feedback_invalid = owner_feedback_invalid || pr_open_metadata_invalid;
-
-    let policy = target_policies.get(&target_id);
-    let auto_bounds_enabled = policy.is_some_and(|p| p.auto_bounds_enabled);
-    let auto_revise_enabled = policy.is_some_and(|p| p.auto_revise_on_owner_changes);
-    let auto_revise_cap_reached = match (norm_pr.as_deref(), policy) {
-        (Some(url), Some(p)) if !auto_revise_budget_unreadable => auto_revise_ledger
-            .get(url)
-            .is_some_and(|rec| rec.revisions_queued >= p.max_auto_revisions_per_pr),
-        _ => false,
-    };
-
-    let reviewed_head: Option<String> = row
-        .try_get::<Option<String>, _>("head")
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let board = order_up_core::workstreams::StoredBoard::from_setting(
-        setting_raw_text(conn, "order_up_board")
-            .await?
-            .as_deref()
-            .and_then(|raw| parse_json_no_duplicate_keys(raw).ok()),
-    );
-    let publishable = board.publishable_attempts();
-    let owner_action = if has_pending_question {
-        Some(OwnerAction::Question)
-    } else if stage == "publication_attention" {
-        Some(OwnerAction::PublicationAttention)
-    } else if stage == "ready" && publishable.contains(&(prop.run_id.clone(), attempt)) {
-        Some(OwnerAction::Publish)
-    } else {
-        None
-    };
-
-    let live_input = RunDriveInput {
-        run_id: prop.run_id.clone(),
-        identifier,
-        target_id,
-        stage,
-        attempt,
-        cancel: false,
-        updated_unix,
-        updated_nanos,
-        updated_invalid,
-        pr_url,
-        tracked_head,
-        reviewed_head,
-        owner_action,
-        in_active_land_queue,
-        has_active_revise_run,
-        failing_ci_checks,
-        ci_failed_since_unix,
-        ci_failed_since_nanos,
-        ci_failed_latest_nanos,
-        ci_observed_nanos,
-        ci_observation_invalid,
-        has_unhandled_owner_changes,
-        owner_feedback_observed_nanos,
-        owner_feedback_latest_submitted_nanos,
-        owner_feedback_invalid,
-        auto_revise_enabled,
-        auto_revise_cap_reached,
-        auto_revise_budget_unreadable,
-        auto_bounds_enabled,
-    };
-
-    let eval = evaluate_run_proposal_candidate(&live_input, cfg, false, now_nanos);
-    Ok(eval.drive_state == prop.drive_state
-        && eval
-            .candidate
-            .is_some_and(|c| c.action == prop.action && c.fingerprint == prop.fingerprint))
+        plan.drive_counts.done = plan.drive_counts.done.saturating_add(terminal_runs_count);
+    }
+    plan.tracked_runs = refreshed_tracked;
+    Ok(())
 }
 
 /// Payload returned when [`record_expediter_sweep`] persists a sweep.
@@ -1180,31 +1515,20 @@ pub async fn record_expediter_sweep(
     };
 
     let mut effective_plan = req.plan.clone();
-    effective_plan.drive_counts.done = effective_plan
-        .drive_counts
-        .done
-        .saturating_add(req.terminal_runs_count);
-    if hold_active {
-        effective_plan.proposals.clear();
-    } else if !effective_plan.proposals.is_empty() {
-        // 3. Revalidate planned proposals against live in-transaction SQLite
-        // evidence and exact fractional grace boundaries before persisting.
-        let mut fresh_proposals = Vec::with_capacity(effective_plan.proposals.len());
-        for prop in effective_plan.proposals {
-            if proposal_has_fresh_writer_evidence(
-                conn,
-                &req.config,
-                &req.target_policies,
-                &prop,
-                req.now_nanos,
-            )
-            .await?
-            {
-                fresh_proposals.push(prop);
-            }
-        }
-        effective_plan.proposals = fresh_proposals;
-    }
+
+    // 3. Revalidate ALL planned proposals and ALL tracked runs against live
+    //    in-transaction SQLite evidence, policies, and exact fractional grace
+    //    boundaries before applying cooldowns or persisting.
+    revalidate_sweep_plan_in_tx(
+        conn,
+        &req.config,
+        &req.target_policies,
+        &mut effective_plan,
+        req.terminal_runs_count,
+        hold_active,
+        req.now_nanos,
+    )
+    .await?;
 
     let new_proposals = state.apply_sweep(&effective_plan, req.now_unix);
     let encoded = serde_json::to_value(&state)
