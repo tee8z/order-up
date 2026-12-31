@@ -23,7 +23,7 @@ import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
 import {Expediter} from "./expediter";
 import {FocusStrip} from "./focus-strip";
-import {focusBoard,focusProjects,staleObservation,type Section} from "./focus";
+import {attentionSources,focusBoard,focusProjects,type Section} from "./focus";
 import {applyChoice,pruneChoices,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice} from "./focus-settings";
 import {createCatchupStore} from "./catchup-store";
 import {
@@ -265,6 +265,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   );
   const [taskOverlay, setTaskOverlay] = useState<{mode:"new"}|{mode:"issue"; issueId:number}|null>(null);
   const [opened, setOpened] = useState<Workstream|null>(null);
+  const [section,setSection] = useState<Section>("now");
   const [selectedProject, setSelectedProject] = useState<string|null>(null);
   const [healthProject, setHealthProject] = useState<string|null>(null);
   const [notice, setNotice] = useState("");
@@ -273,6 +274,10 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     const requested = parseOrderUpTab(props.params?.tab);
     if (requested) {
       setTab(requested);
+      if (requested === "Now") {
+        setSection("now");
+        setSelectedProject(null);
+      }
       setTaskOverlay(null);
       setOpened(null);
     }
@@ -353,7 +358,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const liveAgentIds = useMemo(() => new Set(agents.map(a => a.id)), [agents]);
 
   const boardData = shown.data;
-  const [section,setSection] = useState<Section>("now");
   const settings = useSettings(focusSettings);
   const saving = useRef(false);
   // Bucket wall clock to 10s so clicking project filter chips hits the memoized model.
@@ -442,12 +446,11 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     projectFilter: null,
   }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, viewerCatchup, nowMs]);
 
-  const stale = shown.isError || !!shown.data?.pending || !shown.data ||
-    nowMs - shown.dataUpdatedAt > 60_000 || staleObservation(boardData?.observed,nowMs);
+  const {board: stale, queue} = attentionSources(shown,gitQueue,nowMs);
   const errors = {
     board: stale,
     builder: builder.isError || builder.data?.reachable === false,
-    queue: gitQueue.isError || !gitQueue.data || nowMs - gitQueue.dataUpdatedAt > 60_000,
+    queue,
     viewer: !!catchupSnap.loadError || !catchupSnap.hasLoaded || settings.status !== "ready" || settings.saving,
   };
   const warnings = [
@@ -583,7 +586,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     <View accessibilityRole="tablist" style={{flexDirection:"row", flexWrap:"wrap", marginTop:6}}>
       {visibleTabs.map(name => {
         const active = !taskOverlay && activeTab === name;
-        const suffix = name === "Now" && !serverLoading && focus.now.attention > 0 ? ` (${focus.now.attention})` : "";
+        const suffix = name === "Now" && !stale && !queue && focus.now.attention > 0 ? ` (${focus.now.attention})` : "";
         return <Pressable key={name} accessibilityRole="tab" accessibilityState={{selected:active}}
           onPress={() => {
             setTab(name);
@@ -701,7 +704,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
 
       {!taskOverlay && !opened && activeTab === "Now" && <>
         <FocusStrip focus={focus} selected={section} select={id=>{setSection(id);setSelectedProject(null);}}
-          synced={shown.dataUpdatedAt} stale={stale} c={c}/>
+          synced={shown.dataUpdatedAt} stale={stale} queueUnavailable={queue} c={c}/>
         {!!warnings && <Text accessibilityRole="alert" style={{color:c.statusWarning,marginBottom:8}}>
           {warnings}
         </Text>}
@@ -722,7 +725,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           c={c}
         />
 
-        <CatchupBoard key={section}
+        <CatchupBoard key={section + (props.params?.navSeq ?? "")}
           model={catchupModel}
           compact={layout.compact}
           layout={nowLayout}

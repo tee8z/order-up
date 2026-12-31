@@ -187,6 +187,7 @@ pub struct PaseoDecisionChat {
 #[serde(rename_all = "camelCase")]
 pub struct AttentionCounts {
     pub now: usize,
+    pub stopped: usize,
     pub waiting: usize,
     pub maintenance: usize,
     pub earlier: usize,
@@ -209,6 +210,7 @@ struct AttentionInput {
 #[serde(rename_all = "lowercase")]
 enum Section {
     Now,
+    Stopped,
     Waiting,
     Maintenance,
     Earlier,
@@ -224,18 +226,17 @@ impl AttentionInput {
     }
 
     fn section(&self, now: OffsetDateTime) -> Section {
-        if matches!(self.action.as_deref(), Some("publish" | "decide")) {
+        let stage = self.stage.as_deref().unwrap_or_default();
+        if matches!(self.action.as_deref(), Some("publish" | "decide"))
+            || stage == "publication_attention"
+        {
             return Section::Now;
         }
-        let stage = self.stage.as_deref().unwrap_or_default();
         if matches!(
             stage,
             "queued" | "verification_queued" | "review_queued" | "publish_queued"
         ) {
             return Section::Waiting;
-        }
-        if !STALLED.contains(&stage) {
-            return Section::Now;
         }
         if self.maintenance {
             return Section::Maintenance;
@@ -246,7 +247,7 @@ impl AttentionInput {
         if moved.is_some_and(|at| now - at >= time::Duration::hours(72)) {
             Section::Earlier
         } else {
-            Section::Now
+            Section::Stopped
         }
     }
 }
@@ -278,13 +279,14 @@ impl StoredBoard {
                     Section::Now
                 }
                 Ok(row) => row.section(now),
-                Err(_) => Section::Now,
+                Err(_) => Section::Stopped,
             };
             if let Some(fields) = item.as_object_mut() {
                 fields.insert("section".into(), json!(section));
             }
             counts.unresolved += 1;
             match section {
+                Section::Stopped => counts.stopped += 1,
                 Section::Waiting => counts.waiting += 1,
                 Section::Maintenance => counts.maintenance += 1,
                 Section::Earlier => counts.earlier += 1,
@@ -447,6 +449,7 @@ fn attention_action(run: &RunRow, budgets: &crate::model::RetryBudgets) -> &'sta
 /// Builds the controller's stored `order_up_board` document from recorded runs and the
 /// enrolled project registry, matching `plugin/shared/workstreams.ts::orderUpBoardDocument`
 /// and [`StoredBoard`].
+/// Keep obsolete or unconfirmed proposals inspectable without inviting publication.
 pub fn build_stored_board(
     runs: &[RunRow],
     registry: &ProjectRegistry,
@@ -454,6 +457,7 @@ pub fn build_stored_board(
     budgets: &crate::model::RetryBudgets,
     report_project: &str,
     now: OffsetDateTime,
+    stops: &BTreeMap<String, &str>,
 ) -> StoredBoard {
     struct ProjectBucket {
         key: String,
@@ -627,15 +631,16 @@ pub fn build_stored_board(
             run.stage.clone()
         };
         let action = attention_action(run, budgets);
-        let (action, reason) =
-            if action == "retry" && !registry.targets.contains_key(&run.target_id) {
-                (
-                    "open",
-                    format!("Target {} is no longer enrolled. {reason}", run.target_id),
-                )
-            } else {
-                (action, reason)
-            };
+        let (action, reason) = if let Some(reason) = stops.get(&run.id) {
+            ("open", reason.to_string())
+        } else if action == "retry" && !registry.targets.contains_key(&run.target_id) {
+            (
+                "open",
+                format!("Target {} is no longer enrolled. {reason}", run.target_id),
+            )
+        } else {
+            (action, reason)
+        };
         if let Some(bucket) = project_key_of(run, &buckets).and_then(|key| buckets.get_mut(&key)) {
             bucket.needs_you_count += 1;
         }
@@ -922,6 +927,7 @@ mod tests {
             &Default::default(),
             "LAB",
             now,
+            &Default::default(),
         );
         assert!(!built.pending);
         assert_eq!(built.needs_you_count, 1);
@@ -937,6 +943,7 @@ mod tests {
             &Default::default(),
             "LAB",
             now,
+            &Default::default(),
         );
         assert_eq!(retired.needs_you[0]["action"], "open");
         assert!(retired.needs_you[0]["reason"]
@@ -986,7 +993,7 @@ mod tests {
         }
         assert_eq!(
             hex::encode(Sha256::digest(FOCUS_FIXTURE.as_bytes())),
-            "f4231c0822a0f5cf358e7cd983b335f36f0f5427af6972263cd3f75a1a14d30e"
+            "8e4ba5cba0acb2b0b44cce514b75c369e97a67a54762d45cc7e139b70d9b6f60"
         );
     }
 

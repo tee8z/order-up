@@ -62,13 +62,15 @@ export type OrderUpRowCounts = {
  * gated engineering runs.
  */
 export function orderUpRowLabel(
-  attentionCount: number,
+  attentionCount: number | null,
   pulse: BuilderPulse | null,
   hostAlias?: string | null,
   extra?: OrderUpRowCounts,
 ): string {
   const details: string[] = [];
-  if (attentionCount > 0) {
+  if (attentionCount === null) {
+    details.push("attention count unavailable");
+  } else if (attentionCount > 0) {
     details.push(attentionLabel(attentionCount));
   }
   const gating = pulse?.gating ?? 0;

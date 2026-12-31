@@ -352,21 +352,21 @@ test("pull queue orders live error -> permission -> stopped kitchen run / stale 
   assert.equal(recentOrderup.subtitle, "Recent finished thread");
   assert.equal(recentOrderup.reason, "Review the latest response");
 
-  // Project Andon tiles sort Stopped first, then Decision, and keep quiet projects in clearProjects.
+  // Keep all three diagnostics accessible without counting them as decisions.
+  assert.deepEqual(model.attention.filter(c => c.section === "stopped").map(c => c.key),
+    ["agent:a-err", "stale:lab-job-stale.service:Stale gate run", "run:run:run-1"]);
   assert.deepEqual(
     model.activeProjects.map((p) => [p.label, p.signal, p.stoppedCount, p.decisionCount]),
     [
-      ["demo", "stopped", 1, 1],
-      ["suite", "stopped", 1, 1],
-      ["nixos-config", "stopped", 1, 0],
-
+      ["demo", "decision", 0, 1],
+      ["suite", "decision", 0, 1],
     ],
   );
   assert.deepEqual(
     model.clearProjects.map((p) => [p.label, p.signal]),
-    [["investigation", "idle"], ["orderup", "idle"]],
+    [["investigation", "idle"], ["nixos-config", "idle"], ["orderup", "idle"]],
   );
-  assert.equal(model.overallSignal, "stopped");
+  assert.equal(model.overallSignal, "decision");
   assert.equal(sidebarAttentionCount({ board, builder: b, agents }), model.needsYouCount);
 });
 
@@ -780,7 +780,8 @@ test("witness alerts surface thrashing/hung in AT THE PASS with sidebar parity, 
 
   // ag-err-and-thrash gets an agent card (not duplicated as a witness card),
   // ag-thrash + ag-hung-detached get witness cards, ag-long stays in In Flight only.
-  assert.equal(model.needsYouCount, 3);
+  assert.equal(model.attention.filter(c => c.section === "stopped").length, 3);
+  assert.equal(model.needsYouCount, 0);
   const witnessCards = model.attention.filter((c) => c.kind === "witness");
   assert.equal(witnessCards.length, 2);
   assert.equal(witnessCards[0].badgeLabel, "WITNESS · THRASHING");
@@ -858,7 +859,8 @@ test("witness alerts surface thrashing/hung in AT THE PASS with sidebar parity, 
     builder: linkedBuilder,
     nowMs: NOW,
   });
-  assert.equal(linkedModel.needsYouCount, 1);
+  assert.equal(linkedModel.attention.filter(c => c.section === "stopped").length, 1);
+  assert.equal(linkedModel.needsYouCount, 0);
   assert.equal(
     sidebarAttentionCount({ board: needsYouBoard, builder: linkedBuilder, agents: linkedAgents }),
     linkedModel.needsYouCount,
@@ -904,13 +906,14 @@ test("worker completions leave decisions to the run on both Now and the sidebar"
   assert.deepEqual(model.attention.map(card => card.agentId).sort(),
     ["chat", "error", "no-session", "permission", "question", "watcher"]);
   assert.equal(model.attention.find(card => card.agentId === "question").reason, "Which repository?");
-  assert.equal(sidebarAttentionCount(input), 3);
-  assert.equal(sidebarAttentionCount({...input,board:liveBoardData({data:board,isError:true})}),3);
+  assert.equal(model.attention.find(c => c.agentId === "error").section, "stopped");
+  assert.equal(sidebarAttentionCount(input), 2);
+  assert.equal(sidebarAttentionCount({...input,board:liveBoardData({data:board,isError:true})}),2);
   for (const unavailable of [null, { ...board, pending: true }]) {
     const fallback = { ...input, board: unavailable };
     assert.equal(buildAndonBoard(fallback).attention.length, agents.length);
-    assert.equal(buildAndonBoard(fallback).needsYouCount, 2);
-    assert.equal(sidebarAttentionCount(fallback), 2);
+    assert.equal(buildAndonBoard(fallback).needsYouCount, 1);
+    assert.equal(sidebarAttentionCount(fallback), 1);
   }
   assert.equal(liveBoardData({ data: board, isError: false }), board);
 });
@@ -1147,7 +1150,7 @@ test("builder watcher escalations surface at priority 1 with WATCHER · ESCALATI
 });
 
 test("live permission and error survive old and maintenance stops by issue or run",()=>{
-  for (const section of ["earlier","maintenance","now"]) {
+  for (const section of ["earlier","maintenance","now","stopped"]) {
     for (const reason of ["permission","error"]) {
       for(const link of [{issueRef:"DEMO-1"},{runId:"old"}]){
         const live = agent("live","ws",{...link,requiresAttention:true,attentionReason:reason});
@@ -1157,7 +1160,10 @@ test("live permission and error survive old and maintenance stops by issue or ru
         const input = {projects:[],workspaces:[],agents:[live],builder:null,nowMs:NOW,
           board:{pending:false,projects:[],unfiled:[],needsYou:[item],needsYouCount:1}};
         const board = buildAndonBoard(input);
-        const expected = section==="now" ? 2 : 1;
+        const expected = reason === "permission" ? 1 : 0;
+        assert.equal(board.attention.length, 2);
+        assert.equal(board.attention.find(row => row.key === "run:old").section,
+          section === "now" ? "stopped" : section);
         assert.equal(board.needsYouCount,expected);
         assert.equal(sidebarAttentionCount(input),expected);
         assert.equal(board.projects.reduce((n,p)=>n+p.attentionCount,0),expected);

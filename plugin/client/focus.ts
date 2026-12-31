@@ -3,7 +3,7 @@ import {builderPulse, type BuilderSummary} from "../shared/builder-board";
 import {buildAndonBoard, type AndonBoardModel} from "./andon-view";
 import {buildCatchupBoard,filterCatchupBoardModel, summarizeCatchupProjects, type CatchupBoardModel} from "./catchup-view";
 
-export const sections = ["now", "waiting", "maintenance", "earlier", "history"] as const;
+export const sections = ["now", "stopped", "waiting", "maintenance", "earlier", "history"] as const;
 export type Section = typeof sections[number];
 export type Mark = {revision:string; until:number | null};
 export type Marks = ReadonlyMap<string, Mark>;
@@ -40,7 +40,7 @@ export function markCard(marks: Marks, card: CatchupCard, until: number | null):
 }
 
 export function focusBoard(model: CatchupBoardModel, marks: Marks, section: Section) {
-  const counts = {now:0,waiting:0,maintenance:0,earlier:0,history:0};
+  const counts = {now:0,stopped:0,waiting:0,maintenance:0,earlier:0,history:0};
   const now = {attention:0,running:0,updates:0};
   const visible = new Set<string>();
   const labels = new Map<string,string>();
@@ -87,6 +87,20 @@ export function staleObservation(observed:string|null|undefined, nowMs:number):b
   return !Number.isFinite(at) || nowMs-at > 180_000;
 }
 
+
+type Snapshot<T> = {data?: T; isError: boolean; dataUpdatedAt: number};
+
+export function attentionSources(
+  board: Snapshot<{pending: boolean; observed: string | null}>,
+  queue: Snapshot<{git_queue?: readonly unknown[]}>,
+  nowMs: number,
+) {
+  return {
+    board: board.isError || !board.data || board.data.pending ||
+      nowMs - board.dataUpdatedAt > 60_000 || staleObservation(board.data.observed, nowMs),
+    queue: queue.isError || !queue.data?.git_queue || nowMs - queue.dataUpdatedAt > 60_000,
+  };
+}
 
 function nowCategory(card: CatchupCard) {
   if (card.bucket === "needs_you" || card.action === "approve_pass") return "attention";

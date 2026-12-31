@@ -116,18 +116,23 @@ Read `GET /api/v1/summary` for `attentionCounts`. A null value means the stored 
 
 Each `GET /api/v1/workstreams` entry in `needsYou` contributes once to its `section`. Count entries by key, never by title or PR URL.
 
-- `now` counts owner actions. Include publication decisions, escalations, unknown sections and fresh owner stops, including Retry, Queue and Open.
+- `now` counts explicit decisions, including pending questions, publication decisions and escalations that request a decision.
 - Pending questions override age and maintenance. Match the run and raw attempt. For older snapshots missing the raw attempt, match the run ID alone.
+- `stopped` keeps recent failures, interruptions and other inspection or retry options accessible. A missing timestamp does not make a failure a decision.
 - `maintenance` includes other `skill-consolidate` stops. Nightly `regression-fix` and `dependency-update` stops follow the regular attention rules.
 - `earlier` includes other stops whose `movedAt` is at least 72 hours old.
-- `waiting` covers work queued for another worker or system. An owner stop without a usable timestamp stays in Now.
-- `unresolved` sums those four fields. Age only changes presentation.
+- `waiting` covers work queued for another worker or system.
+- `unresolved` sums those five fields.
 
 Use `attentionCounts.now` for the controller contribution to project and sidebar attention badges. The legacy `needsYouCount` also considers offers and overview counts.
 
-Attention means a visible owner action in Now. Add live permission requests, agent errors, other owner requests, uncovered builder alerts and actionable Pass approvals to the controller count.
-A linked stop never consumes a permission request or agent error. Count a Pass row only once per run and exclude rows already represented by an attention card.
-The summary API cannot observe local Paseo agents or device preferences. The shared fixture in `tests/fixtures/focus.json` gives three controller actions and seven combined actions.
+Add live permission requests and actionable Pass approvals. Show agent errors, stale gates and diagnostic alerts under **Stopped**. A linked stop never consumes a permission request or approval.
+Count an approval once per run. Skip approvals covered by a current run decision, superseded heads, pending branch updates and changed target policies.
+Git-only targets use the queue for approval. For existing PRs, the board refresh checks publication status, sharing observations across runs for five minutes and retaining confirmed merges.
+Closed, superseded or unconfirmed publication candidates remain available for inspection. These checks only affect presentation.
+The sidebar marks the count unavailable when workstream or queue data is missing or stale.
+
+The summary API cannot observe local Paseo agents or device preferences. The shared fixture in `tests/fixtures/focus.json` gives two controller actions and four combined actions.
 
 Show running work and unseen finished updates separately. Neither contributes to attention. Waiting also includes passive queue rows and viewer snoozes.
 Tiles, sidebar and the Now badge use the same owner actions. Acknowledging or snoozing an update removes it from update counts on all three surfaces.
@@ -149,5 +154,5 @@ Existing host Checked timestamps, acknowledgements and watermarks remain effecti
 The plugin leaves the host catch-up file unchanged by viewer actions. Storage errors pause viewer changes until settings reload. Resetting invalid settings requires confirmation and clears Now choices across hosts on this device.
 The optional `missingSince` field tracks a missing card across complete snapshots. Pruning requires two successful observations at least one day apart. Failed or partial reads never trigger pruning.
 
-Upgrade the controller and server before the plugin. Allow one board refresh for maintenance and attempt metadata. Older clients ignore the additional fields.
+Upgrade the controller and server before the plugin. Allow one board refresh for maintenance and attempt metadata. Older clients can still count stopped work until you upgrade the plugin.
 Rollback restores the previous plugin and binaries without a database migration. Older plugins ignore the device settings and continue reading host Checked records.

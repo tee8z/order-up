@@ -10,7 +10,7 @@ import {kitchenRpc} from "./shared/contracts";
 import {orderUpCatchupState} from "./shared/catchup";
 import {focusSettings,viewerState} from "./client/focus-settings";
 import {selectReceiptBackfillAgentIds} from "./client/catchup-view";
-import {sidebarRowCounts} from "./client/focus";
+import {attentionSources,sidebarRowCounts} from "./client/focus";
 import { orderUpBoard } from "./shared/workstreams";
 import { builderPulse } from "./shared/builder-board";
 import {
@@ -55,6 +55,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
   const input = {projects:[],workspaces:[],board:liveBoardData(shown),builder:builder.data,
     agents:candidates,nowMs:Date.now(),gitQueue:gitQueue.data?.git_queue};
   const {attention:count, working, updates} = sidebarRowCounts(input,viewer);
+  const unavailable = attentionSources(shown,gitQueue,input.nowMs);
   const pulse = builderPulse(builder.data);
   const targetTab = resolveOrderUpEntryTab(count);
   const alias = shouldShowHostAlias(hosts.length, hostInfo.data?.alias)
@@ -67,7 +68,7 @@ function OrderUpItem({currentScreen, openScreen, host}: PluginSidebarItemProps) 
   if (embedded) return null;
   return <SidebarRow icon="LayoutDashboard"
     active={currentScreen?.screenId === "order-up"}
-    label={orderUpRowLabel(count, pulse, alias, { working, ready: updates })}
+    label={orderUpRowLabel(unavailable.board || unavailable.queue ? null : count, pulse, alias, { working, ready: updates })}
     onPress={() => openScreen({screenId:"order-up", params:{tab:targetTab, navSeq:String(Date.now())}})}/>;
 }
 

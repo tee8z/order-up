@@ -103,6 +103,7 @@ pub mod decision_chat;
 mod discovery;
 mod draft_actions;
 mod git_enrollment;
+mod publication_status;
 pub mod repair_events;
 mod reply_delivery;
 mod update_branch;
@@ -660,6 +661,7 @@ pub struct Controller {
     live_usage_cache: Arc<watch::Sender<Option<Arc<CachedUsage>>>>,
     model_catalog_cache: Arc<std::sync::Mutex<BTreeMap<String, CachedModelCatalog>>>,
     verifier_ready_cache: Arc<watch::Sender<Option<CachedVerifierReady>>>,
+    publication_status: Arc<Mutex<publication_status::PublicationStatus>>,
     watcher_run_lock: Arc<Mutex<()>>,
     regression_locks: Arc<KeyedAsyncLocks<String>>,
     decision_wait_locks: Arc<KeyedAsyncLocks<(i64, i64)>>,
@@ -942,6 +944,7 @@ impl Controller {
             live_usage_cache: Arc::new(watch::channel(None).0),
             model_catalog_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             verifier_ready_cache: Arc::new(watch::channel(None).0),
+            publication_status: Default::default(),
             watcher_run_lock: Arc::new(Mutex::new(())),
             regression_locks: Arc::new(KeyedAsyncLocks::default()),
             decision_wait_locks: Arc::new(KeyedAsyncLocks::default()),
@@ -4295,6 +4298,7 @@ impl Controller {
         let previous = self.deps.db.setting_value("order_up_board").await?;
         let runs = self.deps.db.read_handle().all_runs().await?;
         let registry = self.deps.config.load_registry();
+        let stops = self.publication_stops(&runs, &registry).await;
         let mut stored = order_up_core::workstreams::build_stored_board(
             &runs,
             &registry,
@@ -4302,6 +4306,7 @@ impl Controller {
             &self.deps.db.retry_budgets(self.retry_limits()).await?,
             &self.deps.config.report_project,
             now,
+            &stops,
         );
         // Merge any open Builder Watcher escalations into `needsYou` so Paseo and `ntfy` notify the owner.
         let mut watcher_state = self.load_builder_watcher_state().await;

@@ -53,19 +53,25 @@ export type GitQueueEntry = {
 
 // Use the same queue eligibility and run deduplication for cards and tiles.
 export function visiblePassRows(queue: readonly GitQueueEntry[] | null | undefined,
-  covered: Iterable<string>) {
-  const seen = new Set(covered);
-  return (queue ?? []).filter(row => {
-    if (row.state === "merged" || row.state === "cancelled") return false;
-    if (!row.run_id) return true;
-    if (seen.has(row.run_id)) return false;
-    seen.add(row.run_id);
-    return true;
-  });
+  attention: AndonBoardModel["attention"]) {
+  const covered = new Set(attention.map(card => card.runId));
+  const decisions = new Set(attention.filter(card => card.kind === "run" && card.section === "now")
+    .map(card => card.runId));
+  const seen = new Set<string>();
+  // A previous queue entry, stopped run or agent update must not mask a
+  // current approval. A run decision already in Now covers that run once.
+  return (queue ?? []).filter(row => row.state !== "merged" && row.state !== "cancelled")
+    .sort((a, b) => Number(needsApproval(b)) - Number(needsApproval(a)))
+    .filter(row => {
+      if (!row.run_id) return true;
+      if (seen.has(row.run_id) || (needsApproval(row) ? decisions : covered).has(row.run_id)) return false;
+      seen.add(row.run_id);
+      return true;
+    });
 }
 
 export function needsApproval(row: GitQueueEntry) {
-  return Boolean(row.can_approve || row.can_enqueue);
+  return Boolean(row.run_id && row.source_head && (row.can_approve || row.can_enqueue));
 }
 
 export type CatchupLane = {
@@ -537,7 +543,7 @@ export function buildCatchupBoard(input: {
         actionKind: "retry",
         tone: "warning",
       });
-    } else if (item.kind === "agent" && item.agentId) {
+    } else if (item.kind === "agent" && item.agentId && item.section !== "stopped") {
       rawBlocks.push({
         id: "unstick-agent",
         revision: 1,
@@ -548,7 +554,7 @@ export function buildCatchupBoard(input: {
         actionLabel: "Open thread",
         url: null,
       });
-    } else if (item.agentId) {
+    } else if (item.agentId && (!item.section || item.section === "now")) {
       rawBlocks.push({
         id: "ask-decide",
         revision: 1,
@@ -603,7 +609,7 @@ export function buildCatchupBoard(input: {
   }
 
   // 2. Active Pass / Land Queue items -> `ready_to_check` (actionable approval/merge queue).
-  for (const row of visiblePassRows(gitQueue, coveredRunIds)) {
+  for (const row of visiblePassRows(gitQueue, andon.attention)) {
     const projKey = normalizeProjectKey(row.target);
     if (projectFilter && projKey !== projectFilter) continue;
     if (row.run_id) coveredRunIds.add(row.run_id);

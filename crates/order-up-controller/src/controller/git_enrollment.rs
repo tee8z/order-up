@@ -1588,6 +1588,20 @@ impl Controller {
                     continue;
                 }
                 let Some(head) = &run.head else { continue };
+                // The PR watcher advances published_head while preserving the
+                // reviewed commit in head. An old approval cannot land the new tip.
+                if (!profile.uses_git_queue()
+                    && run.published_head.as_deref().is_some_and(|tip| tip != head))
+                    || run.profile_hash != profile.digest()
+                    || self
+                        .deps
+                        .db
+                        .pending_pr_branch_update(&run.id, run.attempt)
+                        .await?
+                        .is_some()
+                {
+                    continue;
+                }
                 if self.was_queued(&run, profile, head).await? {
                     continue;
                 }
