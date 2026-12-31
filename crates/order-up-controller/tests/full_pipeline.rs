@@ -28014,6 +28014,16 @@ async fn expediter_shadow_sweep_classifies_drive_states_and_launches_paseo_threa
     .await
     .unwrap();
 
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        run_id: needs_id,
+        attempt: 1,
+        question_id: None,
+        worker_agent_id: None,
+        prompt: "Which format should the worker use?".into(),
+    })
+    .await
+    .unwrap();
+
     // Seed an open PR with failing CI backdated by 20m.
     let (_main, pr_head) = seed_order_up_pr(&h, 92, REVISE_BRANCH);
     let pr_url = "https://github.com/example/demo/pull/92";
@@ -28667,9 +28677,10 @@ async fn expediter_initial_launch_refuses_to_recreate_deleted_ledger_mid_flight(
 
     let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
     h.db.mutations().clock().pin(Some(past));
+    let needs_id = uuid::Uuid::new_v4().to_string();
     h.db.insert_run_with_repository(
         order_up_db::InsertRunRequest {
-            run_id: Some(uuid::Uuid::new_v4().to_string()),
+            run_id: Some(needs_id.clone()),
             issue_id: -91099,
             identifier: "DEMO-99".to_owned(),
             title: "Stuck needing owner for deleted-ledger CAS test".to_owned(),
@@ -28689,6 +28700,15 @@ async fn expediter_initial_launch_refuses_to_recreate_deleted_ledger_mid_flight(
         profile.repository.clone(),
         profile.trusted_forge_authority(),
     )
+    .await
+    .unwrap();
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        run_id: needs_id,
+        attempt: 1,
+        question_id: None,
+        worker_agent_id: None,
+        prompt: "Which format should the worker use?".into(),
+    })
     .await
     .unwrap();
     h.db.mutations().clock().pin(None);

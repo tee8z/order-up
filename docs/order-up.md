@@ -223,6 +223,11 @@ Order Up runs a deterministic Workstream Expediter in `shadow` mode by default t
 Each sweep classifies open runs into an explicit `ThreadDriveState` (`driving`, `waiting_external`, `needs_owner`, `done`, or `parked`) and records cooldown-bounded shadow proposals in `settings["workstream_expediter"]`.
 Shadow mode never mutates runs, branches, or pull requests.
 
+Owner decisions include pending questions, confirmed publication actions and approvals available in The Pass.
+A stopped run with only a retry or inspection stays parked. A run with two ways to answer counts once.
+Multiple observations of the same GitHub PR share one external wait and reminder cooldown for the same head.
+A new commit can trigger a new reminder. The thread reports the current snapshot without comparing older counts.
+
 When `paseo_thread_enabled` is `true`, the controller maintains one dedicated `"Order Up Expediter"` Paseo thread (`order-up.role=workstream-expediter`) for status overviews and follow-ups only.
 The controller posts to that thread only when new proposals fire and never interrupts an active turn.
 Once the thread reaches `thread_max_turns` (default `40`) or `thread_max_age_secs` (default 7 days) while idle, the controller opens a fresh thread seeded from SQLite.

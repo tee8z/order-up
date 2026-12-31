@@ -266,6 +266,22 @@ pub struct StoredBoard {
 }
 
 impl StoredBoard {
+    /// Only the board builder verifies linked drafts and the current target policy.
+    /// Keep the raw attempt here so a previous attempt cannot authorize a new brief.
+    pub fn publishable_attempts(&self) -> BTreeSet<(String, i64)> {
+        self.needs_you
+            .iter()
+            .filter_map(|value| {
+                let row = serde_json::from_value::<AttentionInput>(value.clone()).ok()?;
+                if row.action.as_deref() != Some("publish") || row.stage.as_deref() != Some("ready")
+                {
+                    return None;
+                }
+                Some((row.run_id?, row.raw_attempt?))
+            })
+            .collect()
+    }
+
     pub fn focus(
         &mut self,
         now: OffsetDateTime,

@@ -3389,7 +3389,7 @@ impl Controller {
                 match crate::expediter::run_expediter_sweep(
                     &self.deps.db,
                     self.deps.paseo.as_ref(),
-                    &self.deps.config,
+                    self,
                     now,
                 )
                 .await

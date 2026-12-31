@@ -1542,7 +1542,6 @@ impl Controller {
     }
 
     pub(super) async fn git_queue_status(&self) -> Result<Value> {
-        let targets = self.deps.config.load_registry();
         let mut entries = self.deps.db.git_queue().await?;
         entries.sort_by_key(|entry| entry.id);
         let mut positions = BTreeMap::<&str, usize>::new();
@@ -1569,6 +1568,36 @@ impl Controller {
                 rebuilds: entry.rebuilds,
             });
         }
+        rows.extend(self.eligible_queue_rows().await?);
+        Ok(serde_json::to_value(GitQueueStatusResponse {
+            git_queue: rows,
+        })?)
+    }
+
+    /// Use the same permission, head, policy and queue checks as the owner's Pass cards.
+    pub(crate) async fn expediter_pass_heads(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .eligible_queue_rows()
+            .await?
+            .into_iter()
+            .filter_map(|row| match row {
+                GitQueueStatusRow::Eligible {
+                    run_id,
+                    source_head,
+                    can_approve,
+                    can_enqueue,
+                    ..
+                } if (can_approve || can_enqueue) && !source_head.is_empty() => {
+                    Some((run_id, source_head))
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn eligible_queue_rows(&self) -> Result<Vec<GitQueueStatusRow>> {
+        let targets = self.deps.config.load_registry();
+        let mut rows = Vec::new();
         if targets
             .targets
             .values()
@@ -1622,9 +1651,7 @@ impl Controller {
                 });
             }
         }
-        Ok(serde_json::to_value(GitQueueStatusResponse {
-            git_queue: rows,
-        })?)
+        Ok(rows)
     }
 }
 
