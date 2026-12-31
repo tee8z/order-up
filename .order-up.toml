@@ -97,7 +97,8 @@ if [[ ${ORDER_UP_CRAP_SCOPE:-full} != changed-files || ${ORDER_UP_CHANGED_FILES:
   packages=(--workspace)
 fi
 # Cargo includes the property suites in this pass.
-PROPTEST_CASES=256 CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked "${packages[@]}"
+# Override the verifier test profile too, since it takes precedence over dev debug.
+PROPTEST_CASES=256 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked "${packages[@]}"
 ''',
 ]
 sandbox_template = "ci-order-up"
