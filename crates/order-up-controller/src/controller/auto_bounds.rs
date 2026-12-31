@@ -1307,4 +1307,90 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn exclude_paths_fallback_without_git_stats_fails_closed_when_files_truncated() {
+        let mut profile = sample_profile();
+        let mut bounds = profile.merge.active_auto_bounds().unwrap().clone();
+        bounds
+            .exclude_paths
+            .push("crates/database/migrations/**".into());
+        profile.merge.auto_bounds = Some(bounds.clone());
+
+        let review = sample_review();
+        let green = CommitChecksReport {
+            passed: vec!["test".into()],
+            ..Default::default()
+        };
+
+        let eval = |bounds: &AutoMergeBounds, info: &LandingPrInfo| {
+            evaluate_auto_merge_bounds(&AutoMergeEvalInput {
+                bounds,
+                profile: &profile,
+                info,
+                review_detail: &review,
+                coder_provider: "codex",
+                coder_model: "gpt-5.3-codex",
+                coder_family: Some("openai"),
+                diff_stats: None,
+                had_human_intervention: false,
+                recent_merges_in_hour: 0,
+                main_checks: Some(Ok(&green)),
+                bypass_exclude_paths: false,
+            })
+        };
+
+        // Branch 1 (counts present): nonempty innocuous partial path list with
+        // `files_truncated = true` (e.g., rename/count mismatch/missing pageInfo)
+        // must fail closed on `exclude_paths`.
+        let mut truncated_with_counts = sample_info();
+        truncated_with_counts.changed_files = Some(2);
+        truncated_with_counts.additions = Some(10);
+        truncated_with_counts.deletions = Some(2);
+        truncated_with_counts.files = vec!["src/lib.rs".into()];
+        truncated_with_counts.files_truncated = true;
+        assert!(matches!(
+            eval(&bounds, &truncated_with_counts),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "exclude_paths",
+                ..
+            }
+        ));
+
+        // Positive complete control (counts present): identical innocuous path
+        // with `files_truncated = false` is allowed.
+        let mut complete_with_counts = truncated_with_counts.clone();
+        complete_with_counts.changed_files = Some(1);
+        complete_with_counts.files_truncated = false;
+        assert_eq!(
+            eval(&bounds, &complete_with_counts),
+            AutoMergeDecision::Allowed
+        );
+
+        // Branch 2 (size caps disabled, counts absent): nonempty innocuous partial
+        // path list with `files_truncated = true` still fails closed on `exclude_paths`.
+        let mut uncapped_bounds = bounds.clone();
+        uncapped_bounds.max_files_changed = 0;
+        uncapped_bounds.max_loc_changed = 0;
+        let mut truncated_no_counts = truncated_with_counts;
+        truncated_no_counts.changed_files = None;
+        truncated_no_counts.additions = None;
+        truncated_no_counts.deletions = None;
+        assert!(matches!(
+            eval(&uncapped_bounds, &truncated_no_counts),
+            AutoMergeDecision::HumanMergeRequired {
+                bound: "exclude_paths",
+                ..
+            }
+        ));
+
+        // Positive complete control (size caps disabled, counts absent): complete
+        // innocuous path list is allowed.
+        let mut complete_no_counts = truncated_no_counts;
+        complete_no_counts.files_truncated = false;
+        assert_eq!(
+            eval(&uncapped_bounds, &complete_no_counts),
+            AutoMergeDecision::Allowed
+        );
+    }
 }
