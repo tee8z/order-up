@@ -670,6 +670,7 @@ test("Expediter only suggests on review, skips and returns to a draft, sends onc
   paseoClient.__setRpcMock("order-up.expediter.advice", async () => ({
     answer: "Split the work",
     reason: "Both are overloaded.",
+    alternatives:["Move one issue","Keep owners"],
   }));
   paseoClient.__setRpcMock("order-up.expediter.answer", async (input) => {
     replies.push(input);
@@ -681,7 +682,7 @@ test("Expediter only suggests on review, skips and returns to a draft, sends onc
   render();
   await tick();
   assert.match(text(), /Question 1 of 2.*Question A.*Model recommendation.*Split the work.*Both are overloaded/);
-  tap("Write my own");
+  tap("Review answers");
   collectNodes(render(), (n) => n.type === "TextInput")[0].props.onChangeText("Change priority");
   tap("Skip");
   render();
@@ -695,8 +696,14 @@ test("Expediter only suggests on review, skips and returns to a draft, sends onc
   await tick();
   assert.equal(collectNodes(render(), (n) => n.type === "TextInput")[0].props.value, "Change priority");
   assert.deepEqual(replies, []);
-  tap("Cancel");
-  const send = button("Send recommendation");
+  tap("Back to question");
+  tap("Review answers");
+  assert.ok(button("Choose answer Keep owners"));
+  tap("Choose answer Move one issue");
+  assert.equal(collectNodes(render(), (n) => n.type === "TextInput")[0].props.value,"Move one issue");
+  tap("Recommended answer Split the work");
+  assert.deepEqual(replies, []);
+  const send = button("Send answer");
   send.onPress();
   send.onPress();
   assert.equal(button("Skip").disabled, true);
@@ -729,7 +736,7 @@ test("Expediter stays on a stale question, keeps hosted answers out of direct RP
   render();
   await tick();
   assert.match(text(), /Recommendation unavailable/);
-  tap("Write my own");
+  tap("Review answers");
   collectNodes(render(), (n) => n.type === "TextInput")[0].props.onChangeText("  Another answer ");
   tap("Send answer");
   await tick();
@@ -740,6 +747,15 @@ test("Expediter stays on a stale question, keeps hosted answers out of direct RP
   render();
   await tick();
   assert.match(text(), /No linked chat/);
-  assert.equal(button("Write my own"), undefined);
+  assert.equal(button("Review answers"), undefined);
   assert.equal(button("Send recommendation"), undefined);
+});
+
+test("Expediter caps choices, honors supplied options, and never pads a binary or open question", async ()=>{
+  const {answerChoices}=await import("../shared/expediter.ts");
+  const model={answer:"Yes",reason:"Fits",alternatives:["Maybe","Later"]};
+  assert.deepEqual(answerChoices({options:["yes","No"]},model),["Yes","No"]);
+  assert.deepEqual(answerChoices({options:[]},{...model,alternatives:[]}),["Yes"]);
+  assert.deepEqual(answerChoices({options:[]},null),[]);
+  assert.deepEqual(answerChoices({options:["A","B","C","D"]},null),["A","B","C"]);
 });

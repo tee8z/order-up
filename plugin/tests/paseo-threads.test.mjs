@@ -2988,7 +2988,7 @@ test("Expediter coalesces model requests, scrubs input and output and never send
             calls.push({ request, input });
             return {
               status: "idle",
-              lastMessage: JSON.stringify({ answer: "Synthetic", reason: "Avoid /tmp/sensitive" }),
+              lastMessage: JSON.stringify({ answer: "Synthetic", reason: "Avoid /tmp/sensitive", alternatives:["Local", "Staging", "Extra"] }),
             };
           },
           async archive() {
@@ -3005,6 +3005,7 @@ test("Expediter coalesces model requests, scrubs input and output and never send
   assert.doesNotMatch(calls[0].input, /private/);
   assert.equal(archived.length, 1);
   assert.equal(results[0].answer, "Synthetic");
+  assert.deepEqual(results[0].alternatives,["Local","Staging"]);
   assert.doesNotMatch(results[0].reason, /sensitive/);
   assert.deepEqual(results[0], results[1]);
   live.pending_question.question_id = "next";

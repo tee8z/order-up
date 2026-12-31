@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import type { Attention } from "../shared/workstreams";
-import { expediterAdvice, expediterAnswer, expediterQuestion, type QuestionSlide } from "../shared/expediter";
+import {
+  expediterAdvice,
+  expediterAnswer,
+  expediterQuestion,
+  answerChoices,
+  type Advice,
+  type QuestionSlide,
+} from "../shared/expediter";
 import { orderUpThreadRunReply } from "../shared/paseo-threads";
 import { scrubCatchupText } from "../shared/catchup";
 import { PassButton, passBrassText } from "./pass-ui";
@@ -17,7 +24,6 @@ type Props = {
   openHistory: (runId: string) => void;
   refresh: () => void;
 };
-type Advice = { answer: string; reason: string };
 const row = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 } as const;
 
 export function Expediter(props: Props) {
@@ -158,7 +164,7 @@ function Slide({
         setDraft(saved);
         edit(!!saved);
         if (current.recommendation) {
-          setAdvice({ answer: current.recommendation, reason: current.rationale ?? "" });
+          setAdvice({ answer: current.recommendation, reason: current.rationale ?? "", alternatives: [] });
         } else if (current.mode === "inspect" && current.conversation) {
           setAdvice(null);
         } else {
@@ -222,6 +228,11 @@ function Slide({
   const text = { color: c.foreground };
   const muted = { color: c.foregroundMuted };
   const writable = slide && slide.mode !== "inspect";
+  const choices = slide ? answerChoices(slide, advice) : [];
+  const updateAnswer = (value: string) => {
+    setDraft(value);
+    if (slide) drafts.set(slide.revision, value);
+  };
   return (
     <>
       <Text style={muted}>
@@ -235,7 +246,7 @@ function Slide({
           <Text selectable style={{ ...text, fontWeight: "700", fontSize: 17 }}>
             {slide.prompt}
           </Text>
-          {advice ? (
+          {editing && advice && choices.includes(advice.answer) ? null : advice ? (
             <View style={{ gap: 5, backgroundColor: c.surface2, padding: 12, borderRadius: 8 }}>
               <Text style={{ color: passBrassText(c), fontWeight: "700" }}>Model recommendation</Text>
               <Text selectable style={text}>
@@ -261,65 +272,73 @@ function Slide({
           )}
           {writable && !error && (
             <>
-              {slide.mode === "chat" && <Text style={muted}>Your answer goes through the original chat.</Text>}
-              <View style={row}>
-                {advice && !editing && advice.answer.length <= 2000 && (
-                  <PassButton
-                    c={c}
-                    label="Send recommendation"
-                    variant="primary"
-                    disabled={pending}
-                    onPress={() => void submit(advice.answer)}
-                  />
-                )}
-                {!editing &&
-                  [...new Set(slide.options)]
-                    .filter((o) => o !== advice?.answer && o.length <= 2000)
-                    .map((o) => (
-                      <PassButton
-                        key={o}
-                        c={c}
-                        label={o}
-                        accessibilityLabel={"Send answer " + o}
-                        disabled={pending}
-                        onPress={() => void submit(o)}
-                      />
-                    ))}
-                <PassButton
-                  c={c}
-                  label={editing ? "Cancel" : "Write my own"}
-                  disabled={pending}
-                  onPress={() => edit(!editing)}
-                />
-              </View>
-              {editing && (
+              {!editing ? (
+                <PassButton c={c} label="Review answers" variant="primary" onPress={() => edit(true)} />
+              ) : (
                 <>
+                  {choices.map((option, index) => {
+                    const recommended = option === advice?.answer;
+                    const selected = option === draft;
+                    return (
+                      <Pressable
+                        key={option}
+                        accessibilityRole="button"
+                        accessibilityLabel={(recommended ? "Recommended answer " : "Choose answer ") + option}
+                        accessibilityState={{ selected, disabled: pending }}
+                        disabled={pending}
+                        onPress={() => updateAnswer(option)}
+                        style={({ pressed }) => ({
+                          borderWidth: 1,
+                          borderColor: selected ? c.accent : c.border,
+                          backgroundColor: selected ? c.surface2 : c.surface0,
+                          minHeight: 44,
+                          borderRadius: 9,
+                          padding: 12,
+                          gap: 4,
+                          opacity: pressed || pending ? 0.65 : 1,
+                        })}
+                      >
+                        <Text
+                          style={{ color: recommended ? passBrassText(c) : c.foregroundMuted, fontWeight: "700" }}
+                        >
+                          {String.fromCharCode(65 + index)}
+                          {recommended ? " · Model recommendation" : ""}
+                          {selected ? " · Selected" : ""}
+                        </Text>
+                        <Text style={{ ...text, fontWeight: "600" }}>{option}</Text>
+                        {recommended && !!advice?.reason && <Text style={muted}>{advice.reason}</Text>}
+                      </Pressable>
+                    );
+                  })}
+                  <Text style={{ ...text, fontWeight: "600" }}>Edit or write my own</Text>
                   <TextInput
                     accessibilityLabel="Your answer"
+                    placeholder="Write my own answer"
                     value={draft}
                     multiline
                     editable={!pending}
                     maxLength={2000}
-                    onChangeText={(value) => {
-                      setDraft(value);
-                      drafts.set(slide.revision, value);
-                    }}
+                    onChangeText={updateAnswer}
                     style={{
                       ...text,
                       borderWidth: 1,
                       borderColor: c.border,
                       padding: 10,
                       borderRadius: 8,
-                      minHeight: 70,
+                      minHeight: 64,
                     }}
                   />
-                  <PassButton
-                    c={c}
-                    label="Send answer"
-                    variant="primary"
-                    disabled={pending || !draft.trim()}
-                    onPress={() => void submit(draft)}
-                  />
+                  {slide.mode === "chat" && <Text style={muted}>Your answer goes through the original chat.</Text>}
+                  <View style={row}>
+                    <PassButton
+                      c={c}
+                      label="Send answer"
+                      variant="primary"
+                      disabled={pending || !draft.trim()}
+                      onPress={() => void submit(draft)}
+                    />
+                    <PassButton c={c} label="Back to question" disabled={pending} onPress={() => edit(false)} />
+                  </View>
                 </>
               )}
               {pending && <Text style={muted}>Sending…</Text>}

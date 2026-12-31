@@ -22,10 +22,32 @@ export const expediterQuestion = defineRpc({
   output: slide.nullable(),
 });
 
+const advice = z.object({
+  answer: z.string(),
+  reason: z.string(),
+  alternatives: z.array(z.string().min(1).max(180)).max(2).default([]),
+});
+export type Advice = z.infer<typeof advice>;
+
+// Keep the recommendation first, preserve explicit worker choices and never pad an open question.
+export function answerChoices(slide: QuestionSlide, suggestion: Advice | null | undefined) {
+  const options = slide.options.length ? slide.options : (suggestion?.alternatives ?? []);
+  const seen = new Set<string>();
+  return [suggestion?.answer ?? "", ...options]
+    .map((answer) => answer.trim())
+    .filter((answer) => {
+      const key = answer.toLowerCase();
+      if (!key || answer.length > 2000 || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 3);
+}
+
 export const expediterAdvice = defineRpc({
   name: "order-up.expediter.advice",
   input: z.object({ runId, revision }),
-  output: z.object({ answer: z.string(), reason: z.string() }).nullable(),
+  output: advice.nullable(),
 });
 
 export const expediterAnswer = defineRpc({

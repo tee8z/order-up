@@ -33,7 +33,8 @@ Production releases require separate approval.
 ## Review worker questions in Expediter
 
 Open **Now → Expediter → Review questions**. The deck follows the current project filter.
-Each card shows one pending question. Choose **Send recommendation**, select an alternative or write your own reply.
+Each card shows one pending question. Select **Review answers** to see the recommendation and up to two alternatives when they fit the question.
+Tap an answer to fill the editable field or write your own. Only **Send answer** submits your reply.
 **Skip** leaves the question open. **Previous** returns to the prior card.
 
 When a suggestion is missing, a read-only decision model receives the scrubbed title, question and options.
