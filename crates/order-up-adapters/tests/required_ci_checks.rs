@@ -1710,3 +1710,58 @@ async fn inspect_pr_for_landing_rejects_duplicate_keys_partial_errors_and_wrong_
         assert!(http_log.is_empty());
     }
 }
+
+#[tokio::test]
+async fn inspect_pr_for_landing_requires_affirmative_boolean_is_draft_across_both_transports() {
+    let head = sha('b');
+
+    // Missing, null, or mistyped `isDraft` must fail closed as Malformed on BOTH CLI and HTTP
+    // transports rather than silently defaulting to `is_draft = false`.
+    let mut missing = landing_pr_payload(REPO, PR_NUM, &head, Some(Value::Null));
+    missing["data"]["repository"]["pullRequest"]
+        .as_object_mut()
+        .unwrap()
+        .remove("isDraft");
+
+    let mut null_draft = landing_pr_payload(REPO, PR_NUM, &head, Some(Value::Null));
+    null_draft["data"]["repository"]["pullRequest"]["isDraft"] = Value::Null;
+
+    let mut string_false = landing_pr_payload(REPO, PR_NUM, &head, Some(Value::Null));
+    string_false["data"]["repository"]["pullRequest"]["isDraft"] = json!("false");
+
+    let mut int_zero = landing_pr_payload(REPO, PR_NUM, &head, Some(Value::Null));
+    int_zero["data"]["repository"]["pullRequest"]["isDraft"] = json!(0);
+
+    let dup_is_draft = format!(
+        r#"{{"data":{{"repository":{{"pullRequest":{{"url":"https://github.com/{REPO}/pull/{PR_NUM}","number":{PR_NUM},"state":"OPEN","isDraft":true,"isDraft":false,"isCrossRepository":false,"headRefName":"order-up/task-1","baseRefName":"main","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"commits":{{"nodes":[]}}}}}}}}}}"#
+    );
+
+    for (case, raw) in [
+        ("missing isDraft", to_bytes(&missing)),
+        ("null isDraft", to_bytes(&null_draft)),
+        ("string isDraft", to_bytes(&string_false)),
+        ("integer isDraft", to_bytes(&int_zero)),
+        ("duplicate isDraft", dup_is_draft.into_bytes()),
+    ] {
+        let (cli_out, cli_log, http_out, http_log) =
+            run_inspect_landing_both(REPO, PR_NUM, raw).await;
+        assert_err_class(case, "cli", cli_out.unwrap_err(), ErrClass::Malformed);
+        assert_err_class(case, "http", http_out.unwrap_err(), ErrClass::Malformed);
+        assert_eq!(cli_log.len(), 1);
+        assert_eq!(http_log.len(), 1);
+    }
+
+    // Positive controls: explicit boolean `false` and `true` succeed identically on both transports.
+    for expected in [false, true] {
+        let mut payload = landing_pr_payload(REPO, PR_NUM, &head, Some(Value::Null));
+        payload["data"]["repository"]["pullRequest"]["isDraft"] = json!(expected);
+        let (cli_out, cli_log, http_out, http_log) =
+            run_inspect_landing_both(REPO, PR_NUM, to_bytes(&payload)).await;
+        let cli_info = cli_out.unwrap_or_else(|e| panic!("isDraft={expected} (cli): {e}"));
+        let http_info = http_out.unwrap_or_else(|e| panic!("isDraft={expected} (http): {e}"));
+        assert_eq!(cli_info, http_info);
+        assert_eq!(cli_info.is_draft, expected);
+        assert_eq!(cli_log.len(), 1);
+        assert_eq!(http_log.len(), 1);
+    }
+}

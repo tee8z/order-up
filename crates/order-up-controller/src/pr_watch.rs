@@ -799,11 +799,14 @@ pub(crate) async fn watch_open_prs_with_locks(
                                 .ok()
                                 .flatten();
                             let name_clipped = scrub_and_clip_check_name(&check.name);
+                            let name_hash =
+                                order_up_core::expediter::ci_check_identity(&check.name);
                             checks.insert(
                                 check.database_id.to_string(),
                                 json!({
                                     "completed": check.completed_at,
                                     "name": name_clipped,
+                                    "name_hash": name_hash,
                                     "url": check.details_url,
                                     "reason": reason.map(|r| r.as_str()),
                                     "retry_after": if reason.is_some() { 0.0 } else { now.unix_timestamp() as f64 + 900.0 },
@@ -822,6 +825,8 @@ pub(crate) async fn watch_open_prs_with_locks(
                             }) {
                                 let is_active = active_failure_id == Some(check.database_id);
                                 let safe_name = scrub_and_clip_check_name(&check.name);
+                                let name_hash =
+                                    order_up_core::expediter::ci_check_identity(&check.name);
                                 checks
                                     .entry(check.database_id.to_string())
                                     .and_modify(|existing| {
@@ -830,12 +835,14 @@ pub(crate) async fn watch_open_prs_with_locks(
                                                 "active_failure".to_owned(),
                                                 json!(is_active),
                                             );
+                                            obj.insert("name_hash".to_owned(), json!(name_hash));
                                         }
                                     })
                                     .or_insert_with(|| {
                                         json!({
                                             "completed": check.completed_at,
                                             "name": safe_name,
+                                            "name_hash": name_hash,
                                             "url": check.details_url,
                                             "active_failure": is_active,
                                         })
@@ -1549,6 +1556,92 @@ fn latest_active_failure_id(jobs: &[CheckRunSummary]) -> Option<u64> {
         )
     })?;
     (latest.conclusion.as_deref() == Some("FAILURE")).then_some(latest.database_id)
+}
+
+/// Strictly extracts currently failing required checks from a live
+/// [`RequiredCiReport`] using parsed UTC nanosecond timestamps (never lexical
+/// strings) for opt-in Active Expediter CI revision verification.
+///
+/// Returns `None` (fail-closed) whenever any completed required check lacks a
+/// strict RFC 3339 UTC `completed_at`, carries a future completion instant
+/// (`> now_nanos`), or ties on `(completed_nanos, workflow_run_id, run_attempt)`
+/// with conflicting conclusions.
+pub(crate) fn active_required_failing_checks(
+    report: &order_up_adapters::github::RequiredCiReport,
+    now_nanos: i128,
+) -> Option<Vec<(&CheckRunSummary, i128)>> {
+    let mut group_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut group_names: BTreeSet<&str> = BTreeSet::new();
+    let mut active: Vec<(&CheckRunSummary, i128)> = Vec::new();
+
+    for jobs in report.groups.values() {
+        for job in jobs {
+            group_ids.insert(job.database_id);
+            group_names.insert(job.name.as_str());
+        }
+        if jobs.is_empty() || jobs.iter().any(|j| j.status != "COMPLETED") {
+            continue;
+        }
+        let mut parsed_jobs: Vec<(&CheckRunSummary, (i128, u64, u64), i128)> =
+            Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let dt = job
+                .completed_at
+                .as_deref()
+                .and_then(order_up_core::parse_strict_rfc3339_utc)?;
+            let nanos = dt.unix_timestamp_nanos();
+            if nanos > now_nanos {
+                return None;
+            }
+            parsed_jobs.push((
+                job,
+                (
+                    nanos,
+                    job.workflow_run_id.unwrap_or(0),
+                    job.run_attempt.unwrap_or(0),
+                ),
+                nanos,
+            ));
+        }
+        let max_order = parsed_jobs.iter().map(|(_, ord, _)| *ord).max()?;
+        let mut winners: Vec<(&CheckRunSummary, i128)> = parsed_jobs
+            .into_iter()
+            .filter(|(_, ord, _)| *ord == max_order)
+            .map(|(job, _, nanos)| (job, nanos))
+            .collect();
+        let first_conclusion = winners[0].0.conclusion.as_deref();
+        if winners
+            .iter()
+            .any(|(j, _)| j.conclusion.as_deref() != first_conclusion)
+        {
+            return None;
+        }
+        winners.sort_by_key(|(j, _)| j.database_id);
+        let (latest, nanos) = *winners.last()?;
+        if latest.conclusion.as_deref() == Some("FAILURE") {
+            active.push((latest, nanos));
+        }
+    }
+
+    for check in &report.single_job_failures {
+        if group_ids.contains(&check.database_id) || group_names.contains(check.name.as_str()) {
+            continue;
+        }
+        if check.status != "COMPLETED" || check.conclusion.as_deref() != Some("FAILURE") {
+            return None;
+        }
+        let dt = check
+            .completed_at
+            .as_deref()
+            .and_then(order_up_core::parse_strict_rfc3339_utc)?;
+        let nanos = dt.unix_timestamp_nanos();
+        if nanos > now_nanos {
+            return None;
+        }
+        active.push((check, nanos));
+    }
+
+    Some(active)
 }
 
 #[cfg(test)]
@@ -3161,6 +3254,124 @@ mod tests {
             assert!(!entry.ci_observation_invalid);
 
             close_writer(writer).await;
+        }
+
+        #[test]
+        fn active_required_failing_checks_orders_utc_instants_and_rejects_ambiguous_or_future() {
+            let now = order_up_core::parse_strict_rfc3339_utc("2026-12-30T10:30:00Z")
+                .unwrap()
+                .unix_timestamp_nanos();
+
+            // 1. Same-second UTC ordering: failure at .000Z followed by success at .100Z -> clean.
+            let mut recovered = RequiredCiReport::default();
+            recovered.groups.insert(
+                "cargo-test".to_owned(),
+                vec![
+                    job(
+                        10,
+                        1,
+                        "COMPLETED",
+                        Some("FAILURE"),
+                        Some("2026-12-30T10:00:00.000Z"),
+                    ),
+                    job(
+                        11,
+                        2,
+                        "COMPLETED",
+                        Some("SUCCESS"),
+                        Some("2026-12-30T10:00:00.100Z"),
+                    ),
+                ],
+            );
+            assert_eq!(
+                active_required_failing_checks(&recovered, now),
+                Some(vec![])
+            );
+
+            // 2. Reverse same-second UTC ordering: success at .000Z followed by failure at .100Z -> active failure.
+            let mut regressed = RequiredCiReport::default();
+            let failing_job = job(
+                21,
+                2,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-30T10:00:00.100Z"),
+            );
+            regressed.groups.insert(
+                "cargo-test".to_owned(),
+                vec![
+                    job(
+                        20,
+                        1,
+                        "COMPLETED",
+                        Some("SUCCESS"),
+                        Some("2026-12-30T10:00:00.000Z"),
+                    ),
+                    failing_job.clone(),
+                ],
+            );
+            let expected_nanos =
+                order_up_core::parse_strict_rfc3339_utc("2026-12-30T10:00:00.100Z")
+                    .unwrap()
+                    .unix_timestamp_nanos();
+            let active = active_required_failing_checks(&regressed, now).expect("active failure");
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].0.database_id, 21);
+            assert_eq!(active[0].1, expected_nanos);
+
+            // 3. In-flight rerun clears previous failure.
+            let mut in_flight = RequiredCiReport::default();
+            in_flight.groups.insert(
+                "cargo-test".to_owned(),
+                vec![
+                    job(
+                        30,
+                        1,
+                        "COMPLETED",
+                        Some("FAILURE"),
+                        Some("2026-12-30T10:00:00Z"),
+                    ),
+                    job(31, 2, "IN_PROGRESS", None, None),
+                ],
+            );
+            assert_eq!(
+                active_required_failing_checks(&in_flight, now),
+                Some(vec![])
+            );
+
+            // 4. Same-instant opposite-conclusion tie on same workflow/attempt -> None (ambiguous).
+            let mut ambiguous = RequiredCiReport::default();
+            ambiguous.groups.insert(
+                "cargo-test".to_owned(),
+                vec![
+                    job(
+                        40,
+                        1,
+                        "COMPLETED",
+                        Some("FAILURE"),
+                        Some("2026-12-30T10:00:00Z"),
+                    ),
+                    job(
+                        41,
+                        1,
+                        "COMPLETED",
+                        Some("SUCCESS"),
+                        Some("2026-12-30T10:00:00Z"),
+                    ),
+                ],
+            );
+            assert_eq!(active_required_failing_checks(&ambiguous, now), None);
+
+            // 5. Future completion timestamp -> None.
+            let mut future_report = RequiredCiReport::default();
+            future_report.single_job_failures.push(job(
+                50,
+                1,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-30T10:30:01Z"),
+            ));
+            assert_eq!(active_required_failing_checks(&future_report, now), None);
         }
     }
 }

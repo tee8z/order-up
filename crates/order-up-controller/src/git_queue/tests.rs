@@ -838,6 +838,7 @@ async fn fast_forward_pr() -> (Fixture, i64, Arc<ReadOnlyForge>) {
         bare: f.bare.clone(),
         pr: Mutex::new(json!({
             "url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN",
+            "isDraft":false,
             "headRefName":"topic","baseRefName":"main","isCrossRepository":false,
             "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null
         })),
@@ -1066,8 +1067,8 @@ async fn pr_fast_forward_holds_without_writes_on_ambiguous_review_decision() {
 #[tokio::test]
 async fn pr_fast_forward_never_pushes_on_duplicate_key_or_partial_error_review_decision() {
     for raw_payload in [
-        r#"{"data":{"repository":{"pullRequest":{"url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN","headRefName":"topic","baseRefName":"main","headRefOid":"__HEAD__","isCrossRepository":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"CHANGES_REQUESTED","reviewDecision":"APPROVED"}}}}"#,
-        r#"{"errors":[{"message":"reviewDecision unavailable"}],"data":{"repository":{"pullRequest":{"url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN","headRefName":"topic","baseRefName":"main","headRefOid":"__HEAD__","isCrossRepository":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null}}}}"#,
+        r#"{"data":{"repository":{"pullRequest":{"url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN","isDraft":false,"headRefName":"topic","baseRefName":"main","headRefOid":"__HEAD__","isCrossRepository":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"CHANGES_REQUESTED","reviewDecision":"APPROVED"}}}}"#,
+        r#"{"errors":[{"message":"reviewDecision unavailable"}],"data":{"repository":{"pullRequest":{"url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN","isDraft":false,"headRefName":"topic","baseRefName":"main","headRefOid":"__HEAD__","isCrossRepository":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null}}}}"#,
     ] {
         let (f, id, forge) = fast_forward_pr().await;
         let _verified = advance_pr(&f, id).await.rebased_head.unwrap();

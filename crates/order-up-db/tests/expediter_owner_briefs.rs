@@ -298,6 +298,7 @@ async fn unknown_write_outcome_preserved_and_takes_precedence_over_matching_ques
             terminal_runs_count: inputs.terminal_runs_count,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -396,9 +397,25 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
             run_id: "run-review-case2",
             issue_id: -201,
             identifier: "SYN-201",
-            stage: "needs_you",
+            stage: "publication_attention",
             attempt: 3,
             agent_id: Some("worker-rev-3"),
+            summary: "Independent review requested changes.",
+            updated_rfc3339: stamp,
+        },
+    )
+    .await;
+    // Companion stopped `needs_you` run with only a review finding (no pending question,
+    // no unknown write outcome) MUST stay `Parked` and never inflate `needs_owner`.
+    insert_run_raw(
+        &mut raw,
+        &RunSeed {
+            run_id: "run-stopped-review",
+            issue_id: -202,
+            identifier: "SYN-202",
+            stage: "needs_you",
+            attempt: 2,
+            agent_id: Some("worker-rev-stop"),
             summary: "Independent review requested changes.",
             updated_rfc3339: stamp,
         },
@@ -428,8 +445,10 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
     .to_string();
     sqlx::query(
         "INSERT INTO rounds (run_id, attempt, round, kind, outcome, detail)
-         VALUES ('run-review-case2', 3, 1, 'review', 'changes', ?)",
+         VALUES ('run-review-case2', 3, 1, 'review', 'changes', ?),
+                ('run-stopped-review', 2, 1, 'review', 'changes', ?)",
     )
+    .bind(&detail_json)
     .bind(&detail_json)
     .execute(&mut raw)
     .await
@@ -445,12 +464,18 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
         .collect_expediter_inputs(&reg)
         .await
         .unwrap();
-    assert_eq!(
-        inputs_none.run_inputs[0].question_evidence,
-        PendingQuestionEvidence::None
-    );
+    let case2_input = inputs_none
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "run-review-case2")
+        .unwrap();
+    assert_eq!(case2_input.question_evidence, PendingQuestionEvidence::None);
     let plan_none =
         evaluate_expediter_sweep(&inputs_none.run_inputs, &BTreeMap::new(), &cfg, false, now);
+    assert_eq!(plan_none.drive_counts.needs_owner, 1);
+    assert_eq!(plan_none.drive_counts.parked, 1);
+    assert_eq!(plan_none.proposals.len(), 1);
+    assert_eq!(plan_none.proposals[0].run_id, "run-review-case2");
     let mut state_none = ExpediterState::default();
     let accepted_none = state_none.apply_sweep(&plan_none, now_unix);
     for surface in [
@@ -462,6 +487,7 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
         assert!(surface.contains("no pending worker question"));
         assert!(surface.contains("independent review finding (changes)"));
         assert!(surface.contains("src/service.rs:88"));
+        assert!(!surface.contains("SYN-202"));
         assert!(!surface.contains("question evidence unavailable"));
         assert!(!surface.contains("owner reply eligible"));
     }
@@ -481,8 +507,13 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
         .collect_expediter_inputs(&reg)
         .await
         .unwrap();
+    let case2_corrupt = inputs_corrupt
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "run-review-case2")
+        .unwrap();
     assert_eq!(
-        inputs_corrupt.run_inputs[0].question_evidence,
+        case2_corrupt.question_evidence,
         PendingQuestionEvidence::Unavailable
     );
     let plan_unavail = evaluate_expediter_sweep(
@@ -500,6 +531,7 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
             terminal_runs_count: inputs_corrupt.terminal_runs_count,
             now_unix,
             target_policies: policies,
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -532,8 +564,13 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
         .collect_expediter_inputs(&reg)
         .await
         .unwrap();
+    let case2_missing = inputs_missing_tbl
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "run-review-case2")
+        .unwrap();
     assert_eq!(
-        inputs_missing_tbl.run_inputs[0].question_evidence,
+        case2_missing.question_evidence,
         PendingQuestionEvidence::Unavailable
     );
 
@@ -550,7 +587,12 @@ async fn synthetic_review_finding_distinguishes_unavailable_vs_explicit_none() {
         .collect_expediter_inputs(&reg)
         .await
         .unwrap();
-    assert_eq!(inputs_superseded.run_inputs[0].review_finding, None);
+    let case2_sup = inputs_superseded
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == "run-review-case2")
+        .unwrap();
+    assert_eq!(case2_sup.review_finding, None);
 
     close_writer(writer).await;
 }
@@ -648,6 +690,7 @@ async fn malformed_textual_question_and_session_statuses_fail_closed_at_read_and
                 terminal_runs_count: 0,
                 now_unix,
                 target_policies: policies.clone(),
+                pass_heads: Default::default(),
             },
             now.unix_timestamp_nanos(),
         )
@@ -661,14 +704,16 @@ async fn malformed_textual_question_and_session_statuses_fail_closed_at_read_and
             "writer must reject stale plan when question status is `{bad_q_status}`"
         );
         assert!(rec.state.cooldowns.is_empty());
+        assert_eq!(rec.state.drive_counts.needs_owner, 0);
+        assert_eq!(rec.state.drive_counts.parked, 1);
         assert_eq!(
-            rec.state.tracked_runs[0]
-                .owner_brief
-                .as_ref()
-                .unwrap()
-                .question_evidence,
-            PendingQuestionEvidence::Unavailable
+            rec.state.tracked_runs[0].drive_state,
+            ThreadDriveState::Parked
         );
+        assert!(rec.state.tracked_runs[0].owner_brief.is_none());
+        assert!(rec.state.tracked_runs[0]
+            .reason
+            .contains("question evidence unavailable"));
     }
 
     // Restore valid question status `'pending'`.
@@ -703,6 +748,7 @@ async fn malformed_textual_question_and_session_statuses_fail_closed_at_read_and
                 terminal_runs_count: 0,
                 now_unix,
                 target_policies: policies.clone(),
+                pass_heads: Default::default(),
             },
             now.unix_timestamp_nanos(),
         )
@@ -716,14 +762,16 @@ async fn malformed_textual_question_and_session_statuses_fail_closed_at_read_and
             "writer must reject stale plan when session status is `{bad_s_status}`"
         );
         assert!(rec.state.cooldowns.is_empty());
+        assert_eq!(rec.state.drive_counts.needs_owner, 0);
+        assert_eq!(rec.state.drive_counts.parked, 1);
         assert_eq!(
-            rec.state.tracked_runs[0]
-                .owner_brief
-                .as_ref()
-                .unwrap()
-                .question_evidence,
-            PendingQuestionEvidence::Unavailable
+            rec.state.tracked_runs[0].drive_state,
+            ThreadDriveState::Parked
         );
+        assert!(rec.state.tracked_runs[0].owner_brief.is_none());
+        assert!(rec.state.tracked_runs[0]
+            .reason
+            .contains("question evidence unavailable"));
     }
 
     for inactive_status in ["stopped", "completed", "closed"] {
@@ -773,6 +821,7 @@ async fn malformed_textual_question_and_session_statuses_fail_closed_at_read_and
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies,
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -965,8 +1014,8 @@ async fn writer_rechecks_all_planned_and_tracked_runs_across_races_and_preserves
         .await
         .unwrap();
 
-    // C. `run-owner-trans`: `coding` -> `needs_you` with review finding.
-    raw.execute("UPDATE runs SET stage = 'needs_you', summary = 'Review changes requested' WHERE id = 'run-owner-trans'")
+    // C. `run-owner-trans`: `coding` -> `publication_attention` with review finding.
+    raw.execute("UPDATE runs SET stage = 'publication_attention', summary = 'Review changes requested' WHERE id = 'run-owner-trans'")
         .await
         .unwrap();
     sqlx::query(
@@ -1012,6 +1061,7 @@ async fn writer_rechecks_all_planned_and_tracked_runs_across_races_and_preserves
             terminal_runs_count: inputs_1.terminal_runs_count,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1197,6 +1247,7 @@ async fn writer_refreshes_pr_open_feedback_head_attempt_policy_and_timestamps_wi
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies_disabled.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1238,6 +1289,7 @@ async fn writer_refreshes_pr_open_feedback_head_attempt_policy_and_timestamps_wi
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies_disabled.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1275,6 +1327,7 @@ async fn writer_refreshes_pr_open_feedback_head_attempt_policy_and_timestamps_wi
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies_disabled.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1302,6 +1355,7 @@ async fn writer_refreshes_pr_open_feedback_head_attempt_policy_and_timestamps_wi
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies_enabled,
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1330,6 +1384,7 @@ async fn writer_refreshes_pr_open_feedback_head_attempt_policy_and_timestamps_wi
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies_disabled.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1354,6 +1409,7 @@ async fn writer_refreshes_pr_open_feedback_head_attempt_policy_and_timestamps_wi
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies_disabled,
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1428,6 +1484,7 @@ async fn execution_hold_writer_validation_and_neutral_legacy_ledger_restore() {
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1471,10 +1528,12 @@ async fn execution_hold_writer_validation_and_neutral_legacy_ledger_restore() {
                     proposed_at: now_unix,
                     owner_brief: Some(spoofed_brief),
                 }],
+                active_ci_authorizations: BTreeMap::new(),
             },
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         })
         .is_err()
     );
@@ -1502,10 +1561,12 @@ async fn execution_hold_writer_validation_and_neutral_legacy_ledger_restore() {
                     proposed_at: now_unix,
                     owner_brief: None,
                 }],
+                active_ci_authorizations: BTreeMap::new(),
             },
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies,
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1710,6 +1771,7 @@ async fn mismatched_and_ambiguous_pending_questions_block_stall_nudge_in_plannin
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1790,6 +1852,7 @@ async fn mismatched_and_ambiguous_pending_questions_block_stall_nudge_in_plannin
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1838,6 +1901,7 @@ async fn mismatched_and_ambiguous_pending_questions_block_stall_nudge_in_plannin
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies,
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1954,6 +2018,7 @@ async fn pr_owner_decision_binds_exact_reviewed_tracked_head_across_writer_race_
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -2006,6 +2071,7 @@ async fn pr_owner_decision_binds_exact_reviewed_tracked_head_across_writer_race_
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -2086,6 +2152,7 @@ async fn pr_owner_decision_binds_exact_reviewed_tracked_head_across_writer_race_
             terminal_runs_count: 0,
             now_unix,
             target_policies: policies,
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -2197,6 +2264,7 @@ async fn status_json_schedule_snapshot_and_health_label_prior_proposals_historic
             terminal_runs_count: 0,
             now_unix: t1_unix,
             target_policies: policies.clone(),
+            pass_heads: Default::default(),
         },
         t1.unix_timestamp_nanos(),
     )
@@ -2303,6 +2371,7 @@ async fn status_json_schedule_snapshot_and_health_label_prior_proposals_historic
             terminal_runs_count: 0,
             now_unix: t2_unix,
             target_policies: policies,
+            pass_heads: Default::default(),
         },
         t2.unix_timestamp_nanos(),
     )
@@ -2393,6 +2462,535 @@ async fn status_json_schedule_snapshot_and_health_label_prior_proposals_historic
             assert!(!stale_surface.contains("owner reply eligible"));
             assert!(!stale_surface.contains("owner decision required"));
         }
+    }
+
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn stopped_work_board_publish_pass_heads_and_canonical_observer_revalidated_in_tx() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir
+        .path()
+        .join("owner_brief_decisions_and_observers.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+    let mut raw = open_raw_conn(&db_path).await;
+
+    let reg = demo_registry(true, 2);
+    let policies = ExpediterTargetPolicy::map_from_registry(&reg);
+    let cfg = ExpediterConfig::default();
+    let stamp = "2026-12-30T10:00:00Z";
+    let now = parse_strict_rfc3339_utc("2026-12-30T11:00:00Z").unwrap();
+    let now_unix = now.unix_timestamp();
+    let head_a = "a".repeat(40);
+    let head_b = "b".repeat(40);
+    let pr_url = "https://github.com/example/demo/pull/412";
+
+    // 1. Stopped `needs_you`, `failed`, `interrupted`, and obsolete `ready` (not in
+    //    `order_up_board`) stay `Parked` with zero proposals.
+    for (i, stage) in ["needs_you", "failed", "interrupted", "ready"]
+        .iter()
+        .enumerate()
+    {
+        insert_run_raw(
+            &mut raw,
+            &RunSeed {
+                run_id: &format!("run-park-{i}"),
+                issue_id: -900 - (i as i64),
+                identifier: &format!("PARK-{i}"),
+                stage,
+                attempt: 1,
+                agent_id: None,
+                summary: "stopped without current owner action",
+                updated_rfc3339: stamp,
+            },
+        )
+        .await;
+    }
+
+    // 2. Confirmed publishable draft (`stage = 'ready'` + matching `order_up_board`).
+    insert_run_raw(
+        &mut raw,
+        &RunSeed {
+            run_id: "run-publish-ready",
+            issue_id: -910,
+            identifier: "PUB-910",
+            stage: "ready",
+            attempt: 2,
+            agent_id: None,
+            summary: "verified draft ready",
+            updated_rfc3339: stamp,
+        },
+    )
+    .await;
+    sqlx::query("UPDATE runs SET head = ?, published_head = ? WHERE id = 'run-publish-ready'")
+        .bind(&head_a)
+        .bind(&head_a)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    // Serialize a REAL `order_up_board` document using `build_stored_board` with `max_attempts = 2`
+    // so both `runs.attempt = 2` and `runs.attempt = 3` share identical displayed `attempt = 2`,
+    // while `rawAttempt = 2` strictly distinguishes the stored publishable attempt!
+    let budgets = order_up_core::model::RetryBudgets {
+        limits: order_up_core::config::Limits {
+            max_attempts: 2,
+            ..order_up_core::config::Limits::default()
+        },
+        counts: BTreeMap::new(),
+    };
+    let seeded_runs = db.read_handle().all_runs().await.unwrap();
+    let pub_row_before = seeded_runs
+        .iter()
+        .find(|r| r.id == "run-publish-ready")
+        .unwrap();
+    assert_eq!(budgets.displayed_attempt(pub_row_before), 2);
+    let board_stops = BTreeMap::from([("run-park-3".to_owned(), "obsolete draft")]);
+    let real_board = order_up_core::workstreams::build_stored_board(
+        &seeded_runs,
+        &reg,
+        "operator",
+        &budgets,
+        "",
+        now,
+        &board_stops,
+    );
+    let board_json = serde_json::to_value(&real_board).unwrap();
+    let pub_entry = board_json["needsYou"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["runId"] == "run-publish-ready")
+        .expect("real serialized board must contain run-publish-ready");
+    assert_eq!(pub_entry["action"], "publish");
+    assert_eq!(pub_entry["stage"], "ready");
+    assert_eq!(pub_entry["attempt"], 2);
+    assert_eq!(pub_entry["rawAttempt"], 2);
+    let obsolete_entry = board_json["needsYou"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["runId"] == "run-park-3")
+        .expect("real serialized board must contain run-park-3");
+    assert_eq!(
+        obsolete_entry["action"], "open",
+        "obsolete ready draft must serialize with action=open on real board"
+    );
+    db.set_setting("order_up_board".to_owned(), board_json)
+        .await
+        .unwrap();
+
+    // 3. Open PR eligible in The Pass (`pass_heads` matched to `head == published_head`).
+    insert_run_raw(
+        &mut raw,
+        &RunSeed {
+            run_id: "run-pass-cur",
+            issue_id: -911,
+            identifier: "PASS-911",
+            stage: "pr_open",
+            attempt: 1,
+            agent_id: None,
+            summary: "PR open awaiting Pass",
+            updated_rfc3339: stamp,
+        },
+    )
+    .await;
+    sqlx::query(
+        "UPDATE runs SET pr_url = ?, head = ?, published_head = ? WHERE id = 'run-pass-cur'",
+    )
+    .bind(pr_url)
+    .bind(&head_a)
+    .bind(&head_a)
+    .execute(&mut raw)
+    .await
+    .unwrap();
+
+    // Duplicate older observer for the SAME PR with different URL casing & older reviewed head.
+    insert_run_raw(
+        &mut raw,
+        &RunSeed {
+            run_id: "run-pass-old",
+            issue_id: -912,
+            identifier: "PASS-912",
+            stage: "pr_open",
+            attempt: 1,
+            agent_id: None,
+            summary: "Older PR observer",
+            updated_rfc3339: "2026-12-30T10:30:00Z",
+        },
+    )
+    .await;
+    sqlx::query(
+        "UPDATE runs SET pr_url = ?, head = ?, published_head = ? WHERE id = 'run-pass-old'",
+    )
+    .bind("https://github.com/EXAMPLE/DEMO/pull/412/")
+    .bind(&head_b)
+    .bind(&head_a)
+    .execute(&mut raw)
+    .await
+    .unwrap();
+
+    let mut pass_heads = BTreeMap::new();
+    pass_heads.insert("run-pass-cur".to_owned(), head_a.clone());
+
+    let mut inputs = db
+        .read_handle()
+        .collect_expediter_inputs(&reg)
+        .await
+        .unwrap();
+    assert_eq!(
+        inputs
+            .run_inputs
+            .iter()
+            .find(|r| r.run_id == "run-publish-ready")
+            .unwrap()
+            .owner_action,
+        Some(order_up_core::expediter::OwnerAction::Publish),
+        "real serialized board at matching rawAttempt=2 must grant OwnerAction::Publish"
+    );
+    for inp in &mut inputs.run_inputs {
+        inp.include_pass(pass_heads.get(&inp.run_id));
+    }
+    let plan = evaluate_expediter_sweep(&inputs.run_inputs, &BTreeMap::new(), &cfg, false, now);
+    assert_eq!(plan.drive_counts.parked, 4);
+    assert_eq!(plan.drive_counts.needs_owner, 2);
+    assert_eq!(plan.proposals.len(), 2);
+    assert!(plan
+        .proposals
+        .iter()
+        .any(|p| p.run_id == "run-publish-ready"));
+    assert!(plan.proposals.iter().any(|p| p.run_id == "run-pass-cur"));
+    assert!(plan.tracked_runs.iter().all(|r| r.run_id != "run-pass-old"));
+
+    // Race A: leave `settings["order_up_board"]` UNCHANGED (`attempt: 2, rawAttempt: 2`),
+    // advance ONLY `run-publish-ready.attempt = 3` (identical displayed `attempt == 2`!),
+    // AND advance `run-pass-cur.published_head` to `head_b` (making Pass stale).
+    // Both `collect_expediter_inputs` AND writer revalidation MUST drop stale Publish to `Parked`
+    // and reject BOTH stale proposals with zero cooldown!
+    raw.execute("UPDATE runs SET attempt = 3 WHERE id = 'run-publish-ready'")
+        .await
+        .unwrap();
+    let pub_row_after = db
+        .read_handle()
+        .run_by_id("run-publish-ready")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pub_row_after.attempt, 3);
+    assert_eq!(
+        budgets.displayed_attempt(&pub_row_after),
+        2,
+        "displayed attempt stays identical at 2 while raw attempt advanced 2 -> 3"
+    );
+    let inputs_after_attempt = db
+        .read_handle()
+        .collect_expediter_inputs(&reg)
+        .await
+        .unwrap();
+    assert_eq!(
+        inputs_after_attempt
+            .run_inputs
+            .iter()
+            .find(|r| r.run_id == "run-publish-ready")
+            .unwrap()
+            .owner_action,
+        None,
+        "unchanged stored rawAttempt=2 must become stale after runs.attempt advances to 3"
+    );
+    sqlx::query("UPDATE runs SET published_head = ? WHERE id = 'run-pass-cur'")
+        .bind(&head_b)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+
+    let req_stale = RecordExpediterSweepRequest::try_new_at_nanos(
+        RecordExpediterSweepInput {
+            observed_thread: None,
+            config: cfg.clone(),
+            plan: plan.clone(),
+            terminal_runs_count: 0,
+            now_unix,
+            target_policies: policies.clone(),
+            pass_heads: pass_heads.clone(),
+        },
+        now.unix_timestamp_nanos(),
+    )
+    .unwrap();
+    let ExpediterSweepOutcome::Recorded(rec_stale) =
+        db.record_expediter_sweep(req_stale).await.unwrap()
+    else {
+        panic!("expected Recorded");
+    };
+    assert!(rec_stale.new_proposals.is_empty());
+    assert!(rec_stale.state.cooldowns.is_empty());
+    assert_eq!(rec_stale.state.drive_counts.needs_owner, 0);
+    assert_eq!(rec_stale.state.drive_counts.parked, 5);
+    assert_eq!(rec_stale.state.drive_counts.waiting_external, 1);
+
+    // Race B: restore `published_head = head_a` on `run-pass-cur`, clear ledger, and plan
+    // a clean Pass proposal for `run-pass-cur`. Before commit:
+    // (B1) a late `pending_pr_branch_update` row arrives -> writer MUST reject stale Pass brief
+    //      with 0 cooldown and refresh `tracked_runs` to `WaitingExternal` (no misleading Pass brief);
+    // (B2) after clearing branch update, an active `land_queue` entry arrives -> writer MUST reject
+    //      Pass proposal with 0 cooldown and update PR to `Driving`.
+    db.delete_setting(WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET published_head = ? WHERE id = 'run-pass-cur'")
+        .bind(&head_a)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    let mut in_pass = db
+        .read_handle()
+        .collect_expediter_inputs(&reg)
+        .await
+        .unwrap();
+    for inp in &mut in_pass.run_inputs {
+        inp.include_pass(pass_heads.get(&inp.run_id));
+    }
+    let plan_pass =
+        evaluate_expediter_sweep(&in_pass.run_inputs, &BTreeMap::new(), &cfg, false, now);
+    assert_eq!(plan_pass.proposals.len(), 1);
+    assert_eq!(plan_pass.proposals[0].run_id, "run-pass-cur");
+
+    // B1: late `pending_pr_branch_update` invalidates Pass in writer revalidation.
+    let pending_key =
+        order_up_db::controller_store::pending_pr_branch_update_key("run-pass-cur", 1);
+    db.set_setting(pending_key.clone(), json!({"pending": true}))
+        .await
+        .unwrap();
+    let req_pbu = RecordExpediterSweepRequest::try_new_at_nanos(
+        RecordExpediterSweepInput {
+            observed_thread: None,
+            config: cfg.clone(),
+            plan: plan_pass.clone(),
+            terminal_runs_count: 0,
+            now_unix,
+            target_policies: policies.clone(),
+            pass_heads: pass_heads.clone(),
+        },
+        now.unix_timestamp_nanos(),
+    )
+    .unwrap();
+    let ExpediterSweepOutcome::Recorded(rec_pbu) =
+        db.record_expediter_sweep(req_pbu).await.unwrap()
+    else {
+        panic!("expected Recorded");
+    };
+    assert!(
+        rec_pbu.new_proposals.is_empty(),
+        "late pending_pr_branch_update must reject planned Pass brief in-tx"
+    );
+    assert!(rec_pbu.state.cooldowns.is_empty());
+    assert_eq!(rec_pbu.state.drive_counts.needs_owner, 0);
+    assert_eq!(rec_pbu.state.drive_counts.waiting_external, 1);
+    let tracked_pbu = rec_pbu
+        .state
+        .tracked_runs
+        .iter()
+        .find(|r| r.run_id == "run-pass-cur")
+        .unwrap();
+    assert_eq!(tracked_pbu.drive_state, ThreadDriveState::WaitingExternal);
+    assert!(tracked_pbu.owner_brief.is_none());
+    db.delete_setting(pending_key).await.unwrap();
+    db.delete_setting(WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned())
+        .await
+        .unwrap();
+
+    // B2: active `land_queue` row rejects Pass brief in-tx and updates PR to `Driving`.
+    sqlx::query(
+        "INSERT INTO land_queue (repository, target_id, pr_number, pr_url, branch, base_branch, queued_head, state, queued_by, queued_at, updated_at)
+         VALUES ('example/demo', 'demo', 412, ?, 'order-up/pr-412', 'main', ?, 'queued', 'operator', ?, ?)",
+    )
+    .bind(pr_url)
+    .bind(&head_a)
+    .bind(stamp)
+    .bind(stamp)
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    let req_lq = RecordExpediterSweepRequest::try_new_at_nanos(
+        RecordExpediterSweepInput {
+            observed_thread: None,
+            config: cfg.clone(),
+            plan: plan_pass.clone(),
+            terminal_runs_count: 0,
+            now_unix,
+            target_policies: policies.clone(),
+            pass_heads: pass_heads.clone(),
+        },
+        now.unix_timestamp_nanos(),
+    )
+    .unwrap();
+    let ExpediterSweepOutcome::Recorded(rec_lq) = db.record_expediter_sweep(req_lq).await.unwrap()
+    else {
+        panic!("expected Recorded");
+    };
+    assert!(rec_lq.new_proposals.is_empty());
+    assert!(rec_lq.state.cooldowns.is_empty());
+    assert_eq!(rec_lq.state.drive_counts.driving, 1);
+    assert_eq!(rec_lq.state.drive_counts.needs_owner, 0);
+
+    // Race C: remove `land_queue`, then test canonical observer takeover in-tx:
+    // plan on `run-pass-old` (without `run-pass-cur` having Pass yet), then before commit
+    // promote a newer observer `run-pass-cur` via `pass_heads` -> stale `run-pass-old`
+    // proposal is rejected with 0 cooldown and `tracked_runs` adopts `run-pass-cur`!
+    raw.execute("DELETE FROM land_queue").await.unwrap();
+    db.delete_setting(WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned())
+        .await
+        .unwrap();
+    let later = now + time::Duration::hours(5);
+    sqlx::query("UPDATE runs SET head = ?, published_head = ? WHERE id = 'run-pass-old'")
+        .bind(&head_a)
+        .bind(&head_a)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET head = ?, published_head = ? WHERE id = 'run-pass-cur'")
+        .bind(&head_b)
+        .bind(&head_a)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    let in_old = db
+        .read_handle()
+        .collect_expediter_inputs(&reg)
+        .await
+        .unwrap();
+    let plan_old =
+        evaluate_expediter_sweep(&in_old.run_inputs, &BTreeMap::new(), &cfg, false, later);
+    assert_eq!(plan_old.proposals.len(), 1);
+    assert_eq!(plan_old.proposals[0].run_id, "run-pass-old");
+
+    // Now before write, `run-pass-cur` reviews `head_a` and receives Pass eligibility.
+    sqlx::query("UPDATE runs SET head = ?, published_head = ? WHERE id = 'run-pass-cur'")
+        .bind(&head_a)
+        .bind(&head_a)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    let req_takeover = RecordExpediterSweepRequest::try_new_at_nanos(
+        RecordExpediterSweepInput {
+            observed_thread: None,
+            config: cfg.clone(),
+            plan: plan_old,
+            terminal_runs_count: 0,
+            now_unix: later.unix_timestamp(),
+            target_policies: policies.clone(),
+            pass_heads: pass_heads.clone(),
+        },
+        later.unix_timestamp_nanos(),
+    )
+    .unwrap();
+    let ExpediterSweepOutcome::Recorded(rec_takeover) =
+        db.record_expediter_sweep(req_takeover).await.unwrap()
+    else {
+        panic!("expected Recorded");
+    };
+    assert!(
+        rec_takeover.new_proposals.is_empty(),
+        "non-canonical superseded PR observer proposal must be rejected in-tx"
+    );
+    assert!(rec_takeover.state.cooldowns.is_empty());
+    assert_eq!(rec_takeover.state.drive_counts.needs_owner, 1);
+    assert_eq!(rec_takeover.state.drive_counts.waiting_external, 0);
+    assert!(
+        rec_takeover
+            .state
+            .tracked_runs
+            .iter()
+            .any(|r| r.run_id == "run-pass-cur" && r.drive_state == ThreadDriveState::NeedsOwner),
+        "tracked_runs must adopt replacement canonical observer for the PR"
+    );
+
+    // Race D: canonical observer `A` (`run-pass-cur`) becomes (D1) terminal (`stage = 'merged'`)
+    // AND (D2) cancelled (`cancel = 1` while `stage = 'pr_open'`) after planning while open
+    // sibling `B` (`run-pass-old`) remains on the SAME PR:
+    // writer MUST count `A` independently in `drive_counts.done`, adopt `B` ONCE in
+    // `tracked_runs` (so the open PR is never hidden), and transfer ZERO proposal,
+    // authorization, or cooldown from `A` to `B`!
+    for (label, sql_stmt) in [
+        (
+            "terminal_stage",
+            "UPDATE runs SET stage = 'merged' WHERE id = 'run-pass-cur'",
+        ),
+        (
+            "cancelled_flag",
+            "UPDATE runs SET cancel = 1 WHERE id = 'run-pass-cur'",
+        ),
+    ] {
+        db.delete_setting(WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned())
+            .await
+            .unwrap();
+        raw.execute("UPDATE runs SET stage = 'pr_open', cancel = 0 WHERE id = 'run-pass-cur'")
+            .await
+            .unwrap();
+        let mut in_d = db
+            .read_handle()
+            .collect_expediter_inputs(&reg)
+            .await
+            .unwrap();
+        for inp in &mut in_d.run_inputs {
+            inp.include_pass(pass_heads.get(&inp.run_id));
+        }
+        let plan_d =
+            evaluate_expediter_sweep(&in_d.run_inputs, &BTreeMap::new(), &cfg, false, later);
+        assert_eq!(plan_d.proposals.len(), 1, "{label}: expected A planned");
+        assert_eq!(plan_d.proposals[0].run_id, "run-pass-cur");
+
+        raw.execute(sql_stmt).await.unwrap();
+        let req_d = RecordExpediterSweepRequest::try_new_at_nanos(
+            RecordExpediterSweepInput {
+                observed_thread: None,
+                config: cfg.clone(),
+                plan: plan_d,
+                terminal_runs_count: 0,
+                now_unix: later.unix_timestamp(),
+                target_policies: policies.clone(),
+                pass_heads: pass_heads.clone(),
+            },
+            later.unix_timestamp_nanos(),
+        )
+        .unwrap();
+        let ExpediterSweepOutcome::Recorded(rec_d) =
+            db.record_expediter_sweep(req_d).await.unwrap()
+        else {
+            panic!("{label}: expected Recorded");
+        };
+        assert!(
+            rec_d.new_proposals.is_empty(),
+            "{label}: A's proposal must never transfer to B"
+        );
+        assert!(
+            rec_d.state.cooldowns.is_empty(),
+            "{label}: A's cooldown must never burn or transfer to B"
+        );
+        assert!(
+            rec_d.state.pending_active_proposals.is_empty(),
+            "{label}: zero authorization transferred"
+        );
+        assert_eq!(
+            rec_d.state.drive_counts.done, 1,
+            "{label}: A must be counted independently in done"
+        );
+        assert_eq!(
+            rec_d.state.drive_counts.waiting_external, 1,
+            "{label}: open sibling B must be adopted so PR is not hidden"
+        );
+        assert_eq!(rec_d.state.drive_counts.needs_owner, 0);
+        let b_matches: Vec<_> = rec_d
+            .state
+            .tracked_runs
+            .iter()
+            .filter(|r| r.run_id == "run-pass-old")
+            .collect();
+        assert_eq!(
+            b_matches.len(),
+            1,
+            "{label}: B must be adopted exactly once"
+        );
+        assert_eq!(b_matches[0].drive_state, ThreadDriveState::WaitingExternal);
     }
 
     close_writer(writer).await;

@@ -1192,6 +1192,20 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads one consistent snapshot of cached PR CI observations, owner review
+    /// feedback, taint, pending branch update, and pending questions for Active
+    /// Expediter CI revision dispatch.
+    pub async fn active_ci_pr_snapshot(
+        &self,
+        run_id: &str,
+        attempt: i64,
+    ) -> Result<crate::expediter::ActiveCiPrDbSnapshot> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::expediter::read_active_ci_pr_snapshot(snap.conn(), run_id, attempt).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads self-contained Fleet instance metadata from `settings['fleet_meta']`,
     /// falling back to `settings['target_repositories']` when only the target map exists.
     pub async fn fleet_meta(&self) -> Result<Option<FleetInstanceMeta>> {

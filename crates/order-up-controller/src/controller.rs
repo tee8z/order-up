@@ -353,6 +353,9 @@ pub struct TickReport {
     pub prs_settled: usize,
     pub auto_revisions_queued: usize,
     pub expediter_proposals_recorded: usize,
+    pub expediter_actions_executed: usize,
+    pub expediter_actions_deferred: usize,
+    pub expediter_actions_failed: usize,
     pub stations_visited: usize,
     pub offers_created: usize,
     pub land_merged: usize,
@@ -3425,6 +3428,7 @@ impl Controller {
                 match crate::expediter::run_expediter_sweep(
                     &self.deps.db,
                     self.deps.paseo.as_ref(),
+                    self.deps.github.as_ref(),
                     self,
                     now,
                 )
@@ -3432,6 +3436,9 @@ impl Controller {
                 {
                     Ok(exp_out) => {
                         report.expediter_proposals_recorded = exp_out.proposals_recorded;
+                        report.expediter_actions_executed = exp_out.actions_executed;
+                        report.expediter_actions_deferred = exp_out.actions_deferred;
+                        report.expediter_actions_failed = exp_out.actions_failed;
                     }
                     Err(err) => {
                         tracing::warn!(

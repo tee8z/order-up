@@ -3184,6 +3184,17 @@ impl OrderUpWriteDb {
         crate::expediter::record_expediter_thread(&self.controller, conn, &req).await
     }
 
+    /// Atomically persists validated opt-in Active Expediter outcome audit records
+    /// into `settings["workstream_expediter"].recent_actions`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_expediter_actions(
+        &self,
+        req: crate::expediter::RecordExpediterActionsRequest,
+    ) -> std::result::Result<Option<order_up_core::expediter::ExpediterState>, OrderWriteError>
+    {
+        crate::expediter::record_expediter_actions(&self.controller, conn, &req).await
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn save_run_background_workspace(
         &self,

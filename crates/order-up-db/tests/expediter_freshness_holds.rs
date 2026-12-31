@@ -185,6 +185,7 @@ async fn fractional_grace_and_missing_malformed_future_evidence_across_reader_an
             terminal_runs_count: 0,
             now_unix: boundary.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         boundary.unix_timestamp_nanos(),
     )
@@ -677,6 +678,7 @@ async fn writer_revalidates_fresh_evidence_and_drops_invalidated_proposals() {
             terminal_runs_count: 0,
             now_unix: boundary.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         boundary.unix_timestamp_nanos(),
     )
@@ -958,6 +960,7 @@ async fn shared_strict_execution_hold_blocks_planning_sweep_and_auto_revise_admi
                 terminal_runs_count: 0,
                 now_unix: now.unix_timestamp(),
                 target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                pass_heads: Default::default(),
             },
             now.unix_timestamp_nanos(),
         )
@@ -1012,6 +1015,7 @@ async fn shared_strict_execution_hold_blocks_planning_sweep_and_auto_revise_admi
             terminal_runs_count: 0,
             now_unix: now.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1565,7 +1569,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
             ExpediterActionKind::NudgeOwnerOrAutoLand,
             "r-does-not-exist",
             "pr_open",
-            &format!("attempt:1:stale-pr:{head}"),
+            &format!("stale-pr:{head}"),
         ),
         run_id: "r-does-not-exist".to_owned(),
         identifier: "DEMO-999".to_owned(),
@@ -1595,10 +1599,12 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                     owner_brief: None,
                 }],
                 proposals: vec![missing_prop],
+                active_ci_authorizations: BTreeMap::new(),
             },
             terminal_runs_count: 0,
             now_unix,
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -1651,6 +1657,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                 terminal_runs_count: 0,
                 now_unix,
                 target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                pass_heads: Default::default(),
             },
             now.unix_timestamp_nanos(),
         )
@@ -1665,33 +1672,10 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         );
     }
 
-    // Attempt drift (`attempt = 2`) and head drift in DB drop the planned proposal.
-    sqlx::query("UPDATE runs SET attempt = 2 WHERE id = 'r-wcheck'")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    let ExpediterSweepOutcome::Recorded(r_att) = db
-        .record_expediter_sweep(
-            RecordExpediterSweepRequest::try_new_at_nanos(
-                RecordExpediterSweepInput {
-                    observed_thread: None,
-                    config: cfg.clone(),
-                    plan: valid_plan.clone(),
-                    terminal_runs_count: 0,
-                    now_unix,
-                    target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
-                },
-                now.unix_timestamp_nanos(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected Recorded");
-    };
-    assert!(r_att.new_proposals.is_empty());
-    sqlx::query("UPDATE runs SET attempt = 1, published_head = ? WHERE id = 'r-wcheck'")
+    // Head drift in DB drops the planned PR-scoped `NudgeOwnerOrAutoLand` proposal,
+    // while attempt drift (`attempt = 2`) drops an attempt-bound failing-CI proposal
+    // because `pr_ci_observations` is keyed strictly by `(run_id, attempt)`.
+    sqlx::query("UPDATE runs SET published_head = ? WHERE id = 'r-wcheck'")
         .bind("9".repeat(40))
         .execute(&mut conn)
         .await
@@ -1706,6 +1690,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -1719,6 +1704,71 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
     assert!(r_head.new_proposals.is_empty());
     sqlx::query("UPDATE runs SET published_head = ? WHERE id = 'r-wcheck'")
         .bind(&head)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    // Attempt drift (`attempt = 1 -> 2`) on failing-CI observation drops the planned CI proposal.
+    db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "r-wcheck".to_owned(),
+        attempt: 1,
+        head: head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: "2026-12-30T10:15:00Z".to_owned(),
+        checks_json: json!({
+            "1081": {
+                "name": "cargo-test",
+                "completed": "2026-12-30T10:00:00Z",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    let ci_inputs = db
+        .read_handle()
+        .collect_expediter_inputs(&reg)
+        .await
+        .unwrap();
+    let ci_plan =
+        evaluate_expediter_sweep(&ci_inputs.run_inputs, &BTreeMap::new(), &cfg, false, now);
+    assert_eq!(ci_plan.proposals.len(), 1);
+    assert_eq!(
+        ci_plan.proposals[0].action,
+        ExpediterActionKind::EnqueueReviseForCi
+    );
+    sqlx::query("UPDATE runs SET attempt = 2 WHERE id = 'r-wcheck'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let ExpediterSweepOutcome::Recorded(r_att) = db
+        .record_expediter_sweep(
+            RecordExpediterSweepRequest::try_new_at_nanos(
+                RecordExpediterSweepInput {
+                    observed_thread: None,
+                    config: cfg.clone(),
+                    plan: ci_plan,
+                    terminal_runs_count: 0,
+                    now_unix,
+                    target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
+                },
+                now.unix_timestamp_nanos(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Recorded");
+    };
+    assert!(r_att.new_proposals.is_empty());
+    sqlx::query("DELETE FROM pr_ci_observations WHERE run_id = 'r-wcheck'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET attempt = 1 WHERE id = 'r-wcheck'")
         .execute(&mut conn)
         .await
         .unwrap();
@@ -1752,6 +1802,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -1814,6 +1865,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -1860,6 +1912,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                     terminal_runs_count: 0,
                     now_unix: at_exact.unix_timestamp(),
                     target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
                 },
                 at_exact.unix_timestamp_nanos(),
             )
@@ -1889,6 +1942,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
                     terminal_runs_count: 0,
                     now_unix: at_exact.unix_timestamp(),
                     target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
                 },
                 at_exact.unix_timestamp_nanos(),
             )
@@ -2219,6 +2273,7 @@ async fn pending_question_planner_to_writer_accepts_while_pending_and_rejects_af
             terminal_runs_count: 0,
             now_unix: now.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -2250,6 +2305,7 @@ async fn pending_question_planner_to_writer_accepts_while_pending_and_rejects_af
             terminal_runs_count: 0,
             now_unix: now.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         now.unix_timestamp_nanos(),
     )
@@ -2447,6 +2503,7 @@ async fn tracked_head_fallback_only_on_null_published_head_across_expediter_and_
                         terminal_runs_count: 0,
                         now_unix: now.unix_timestamp(),
                         target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                        pass_heads: Default::default(),
                     },
                     now.unix_timestamp_nanos(),
                 )
@@ -2500,6 +2557,7 @@ async fn tracked_head_fallback_only_on_null_published_head_across_expediter_and_
                     terminal_runs_count: 0,
                     now_unix: now.unix_timestamp(),
                     target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2554,6 +2612,7 @@ async fn tracked_head_fallback_only_on_null_published_head_across_expediter_and_
                     terminal_runs_count: 0,
                     now_unix: now.unix_timestamp(),
                     target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2674,6 +2733,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&enabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2706,6 +2766,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&enabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2751,6 +2812,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&enabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2776,6 +2838,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&disabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2801,6 +2864,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&disabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2850,6 +2914,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&disabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2876,6 +2941,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&enabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -2905,6 +2971,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
                     terminal_runs_count: 0,
                     now_unix,
                     target_policies: ExpediterTargetPolicy::map_from_registry(&enabled_reg),
+                    pass_heads: Default::default(),
                 },
                 now.unix_timestamp_nanos(),
             )
@@ -3174,6 +3241,7 @@ async fn pending_pr_branch_update_blocks_expediter_planning_and_writer_without_c
                 terminal_runs_count: 0,
                 now_unix: sweep_unix,
                 target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+                pass_heads: Default::default(),
             },
             sweep_nanos,
         )
@@ -3249,6 +3317,7 @@ async fn pending_pr_branch_update_blocks_expediter_planning_and_writer_without_c
             terminal_runs_count: 0,
             now_unix: sweep_unix,
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         sweep_nanos,
     )

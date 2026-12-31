@@ -1020,9 +1020,14 @@ fn render_self_correction_and_schedule(
                         .and_then(|v| v.get("disabled"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    @let exp_awaiting_active = exp_raw
+                        .and_then(|v| v.get("awaiting_mode"))
+                        .and_then(Value::as_str)
+                        == Some("active");
                     @let exp_corrupt_msg = exp_raw.and_then(|v| {
                         let is_corrupt = v.get("corrupt").and_then(Value::as_bool) == Some(true)
                             || (!exp_configured_off
+                                && !exp_awaiting_active
                                 && order_up_core::expediter::ExpediterState::try_parse(
                                     Some(v),
                                     None,
@@ -1031,7 +1036,7 @@ fn render_self_correction_and_schedule(
                         is_corrupt
                             .then_some(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE)
                     });
-                    @let exp_state = if exp_configured_off || exp_corrupt_msg.is_some() {
+                    @let exp_state = if exp_configured_off || exp_awaiting_active || exp_corrupt_msg.is_some() {
                         None
                     } else {
                         exp_raw.and_then(|v| {
@@ -1042,6 +1047,8 @@ fn render_self_correction_and_schedule(
                         "off"
                     } else if exp_corrupt_msg.is_some() {
                         "corrupt"
+                    } else if exp_awaiting_active {
+                        "active"
                     } else {
                         exp_state
                             .as_ref()
@@ -1090,7 +1097,18 @@ fn render_self_correction_and_schedule(
                                     @if th.rotations > 0 { " · auto-rotated " (th.rotations) "×" }
                                 }
                             }
-                            @if exp_proposals > 0 {
+                            @if exp.config.mode == order_up_core::expediter::ExpediterMode::Active {
+                                @if !exp.recent_actions.is_empty() {
+                                    ul class="small" {
+                                        @for act in exp.recent_actions.iter().take(3) {
+                                            li {
+                                                strong { (act.identifier) }
+                                                " [" (act.action.as_str()) " · " (act.outcome.as_str()) "] — " (act.detail)
+                                            }
+                                        }
+                                    }
+                                }
+                            } @else if exp.config.mode == order_up_core::expediter::ExpediterMode::Shadow && exp_proposals > 0 {
                                 ul class="small" {
                                     @for prop in exp.recent_proposals.iter().take(3) {
                                         @let prop_detail = order_up_core::expediter::render_expediter_proposal_detail(exp, prop, true);
@@ -1101,6 +1119,8 @@ fn render_self_correction_and_schedule(
                                     }
                                 }
                             }
+                        } @else if exp_awaiting_active {
+                            p class="muted small" { "Awaiting first active sweep." }
                         } @else {
                             p class="muted small" { "Awaiting first shadow sweep." }
                         }
@@ -1302,6 +1322,10 @@ pub async fn page(
             snap.health_message = health.message;
             if controller.expediter_mode() == order_up_core::expediter::ExpediterMode::Off {
                 snap.expediter = Some(serde_json::json!({ "disabled": true, "mode": "off" }));
+            } else if controller.expediter_mode() == order_up_core::expediter::ExpediterMode::Active
+                && snap.expediter.is_none()
+            {
+                snap.expediter = Some(serde_json::json!({ "awaiting_mode": "active" }));
             }
         }
     }
@@ -1441,6 +1465,7 @@ mod tests {
 
         let exp = ExpediterState {
             config: ExpediterConfig::default(),
+            sweep_seq: 1,
             last_sweep_at: Some(1_800_000_000),
             last_summary: Some("2 driving · 1 waiting · 1 needs owner · 0 parked".to_owned()),
             drive_counts: DriveStateCounts {
@@ -1463,6 +1488,8 @@ mod tests {
                 proposed_at: 1_800_000_000,
                 owner_brief: None,
             }],
+            recent_actions: Vec::new(),
+            pending_active_proposals: Vec::new(),
             cooldowns: std::collections::BTreeMap::new(),
             thread: Some(ExpediterThreadState {
                 agent_id: "12345678-1234-1234-1234-1234567890ab".to_owned(),

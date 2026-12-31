@@ -891,6 +891,7 @@ async fn watch_open_prs_ci_persistence_failure_invalidates_or_surfaces_error_the
             terminal_runs_count: 0,
             now_unix: sweep_ts.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         sweep_ts.unix_timestamp_nanos(),
     )
@@ -2036,6 +2037,7 @@ async fn watch_open_prs_clear_taint_skipped_pending_update_blocks_expediter_unti
             terminal_runs_count: 0,
             now_unix: sweep_ts.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         sweep_ts.unix_timestamp_nanos(),
     )
@@ -2074,6 +2076,7 @@ async fn watch_open_prs_clear_taint_skipped_pending_update_blocks_expediter_unti
             terminal_runs_count: 0,
             now_unix: sweep_ts.unix_timestamp(),
             target_policies: ExpediterTargetPolicy::map_from_registry(&reg),
+            pass_heads: Default::default(),
         },
         sweep_ts.unix_timestamp_nanos(),
     )

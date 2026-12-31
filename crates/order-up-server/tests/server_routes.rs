@@ -2289,6 +2289,7 @@ async fn summary_exposes_aggregate_only_expediter_without_per_run_or_stale_leaka
             proposed_at: base_now,
             owner_brief: None,
         }],
+        active_ci_authorizations: std::collections::BTreeMap::new(),
     };
     exp.apply_sweep(&first_plan, base_now);
     sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
@@ -2364,6 +2365,7 @@ async fn summary_exposes_aggregate_only_expediter_without_per_run_or_stale_leaka
         },
         tracked_runs: Vec::new(),
         proposals: Vec::new(),
+        active_ci_authorizations: std::collections::BTreeMap::new(),
     };
     assert!(exp.apply_sweep(&empty_plan, t2).is_empty());
     sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
@@ -2569,4 +2571,162 @@ async fn summary_exposes_aggregate_only_expediter_without_per_run_or_stale_leaka
             "pendingProposalsCount": 0
         })
     );
+}
+
+#[tokio::test]
+async fn active_expediter_summary_and_health_show_actions_without_shadow_leakage() {
+    use order_up_core::expediter::{
+        DriveStateCounts, ExpediterActionKind, ExpediterActionOutcome, ExpediterActionRecord,
+        ExpediterConfig, ExpediterMode, ExpediterProposal, ExpediterState, ExpediterSweepPlan,
+        ThreadDriveState, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    let (tmp, mut state) = seed_fixture().await;
+    let base_now = 1_800_000_000i64;
+    state.make_mut().fixed_now = Some(time::OffsetDateTime::from_unix_timestamp(base_now).unwrap());
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+
+    // Seed an Active Expediter state that still carries legacy historical Shadow `recent_proposals`
+    // and zero `recent_actions` yet: `/api/v1/summary` must report `mode = "active"` and
+    // `pendingProposalsCount = 0`, and `/health` must NOT render the historical Shadow proposals.
+    let mut active_exp = ExpediterState {
+        config: ExpediterConfig {
+            mode: ExpediterMode::Active,
+            ..Default::default()
+        },
+        recent_proposals: vec![ExpediterProposal {
+            fingerprint: "legacy-shadow-only".to_owned(),
+            run_id: "r-old".to_owned(),
+            identifier: "LEGACY-SHADOW-99".to_owned(),
+            target_id: "demo".to_owned(),
+            drive_state: ThreadDriveState::WaitingExternal,
+            action: ExpediterActionKind::EnqueueReviseForCi,
+            reason: "HISTORICAL-SHADOW-MUST-NOT-RENDER-IN-ACTIVE".to_owned(),
+            pr_url: None,
+            proposed_at: base_now - 600,
+            owner_brief: None,
+        }],
+        ..Default::default()
+    };
+    active_exp.apply_sweep(
+        &ExpediterSweepPlan {
+            drive_counts: DriveStateCounts {
+                driving: 1,
+                waiting_external: 2,
+                needs_owner: 0,
+                done: 5,
+                parked: 0,
+            },
+            tracked_runs: Vec::new(),
+            proposals: Vec::new(),
+            active_ci_authorizations: std::collections::BTreeMap::new(),
+        },
+        base_now,
+    );
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&active_exp).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let (status, _, summary_body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary_json: Value = serde_json::from_slice(&summary_body).unwrap();
+    assert_eq!(
+        summary_json["expediter"],
+        json!({
+            "mode": "active",
+            "corrupt": false,
+            "driveCounts": {
+                "driving": 1,
+                "waitingExternal": 2,
+                "needsOwner": 0,
+                "done": 5,
+                "parked": 0
+            },
+            "pendingProposalsCount": 0
+        })
+    );
+
+    let (status, _, health_empty_body) = send(
+        &state,
+        Method::GET,
+        "/health",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let health_empty = String::from_utf8(health_empty_body).unwrap();
+    assert!(health_empty.contains("active"));
+    assert!(
+        !health_empty.contains("HISTORICAL-SHADOW-MUST-NOT-RENDER-IN-ACTIVE"),
+        "Active /health card must never display legacy Shadow recent_proposals"
+    );
+
+    // Record one Executed Active action and confirm `/health` displays it cleanly while
+    // `/api/v1/summary` still stays aggregate-only without leaking per-run detail.
+    assert!(active_exp.record_actions_for_sweep(
+        active_exp.sweep_seq,
+        base_now,
+        vec![ExpediterActionRecord {
+            fingerprint: "fp-act-1".to_owned(),
+            run_id: "r-parent-1".to_owned(),
+            identifier: "DEMO-ACTIVE-42".to_owned(),
+            target_id: "demo".to_owned(),
+            pr_url: Some("https://github.com/acme/demo/pull/42".to_owned()),
+            action: ExpediterActionKind::EnqueueReviseForCi,
+            outcome: ExpediterActionOutcome::Executed,
+            detail: "Queued CI revision run child1234 for PR #42.".to_owned(),
+            spawned_run_id: Some("child1234-run".to_owned()),
+            recorded_at: base_now,
+        }],
+    ));
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&active_exp).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let (status, _, health_act_body) = send(
+        &state,
+        Method::GET,
+        "/health",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let health_act = String::from_utf8(health_act_body).unwrap();
+    assert!(health_act.contains("DEMO-ACTIVE-42"));
+    assert!(health_act.contains("executed"));
+    assert!(health_act.contains("Queued CI revision run child1234"));
+    assert!(!health_act.contains("HISTORICAL-SHADOW-MUST-NOT-RENDER-IN-ACTIVE"));
+
+    let (status, _, summary_act_body) = send(
+        &state,
+        Method::GET,
+        "/api/v1/summary",
+        Some("127.0.0.1:8741"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary_act_raw = String::from_utf8(summary_act_body).unwrap();
+    assert!(!summary_act_raw.contains("DEMO-ACTIVE-42"));
+    assert!(!summary_act_raw.contains("child1234"));
 }

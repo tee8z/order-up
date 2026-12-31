@@ -3317,11 +3317,16 @@ pub(crate) fn parse_landing_pr_graphql(
         unresolved_visible + total.saturating_sub(nodes.len())
     });
 
+    let is_draft = pr
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AdapterError::malformed("Missing or invalid pull request isDraft"))?;
+
     Ok(LandingPrInfo {
         url,
         number,
         state,
-        is_draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        is_draft,
         is_cross_repository: pr.get("isCrossRepository").and_then(Value::as_bool),
         head_ref_name,
         base_ref_name,

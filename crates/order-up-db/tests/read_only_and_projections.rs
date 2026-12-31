@@ -831,6 +831,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
             proposed_at: now,
             owner_brief: None,
         }],
+        active_ci_authorizations: std::collections::BTreeMap::new(),
     };
     state.apply_sweep(&first_plan, now);
     sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
@@ -869,6 +870,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         },
         tracked_runs: Vec::new(),
         proposals: Vec::new(),
+        active_ci_authorizations: std::collections::BTreeMap::new(),
     };
     assert!(state.apply_sweep(&empty_plan, t2).is_empty());
     sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
