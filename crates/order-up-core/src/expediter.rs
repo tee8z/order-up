@@ -897,6 +897,15 @@ impl ExpediterState {
     }
 }
 
+/// An owner action backed by a current question, publication or eligible Pass row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerAction {
+    Question,
+    PublicationAttention,
+    Publish,
+    Pass,
+}
+
 /// Snapshot input for classifying a single run into [`ThreadDriveState`] and
 /// evaluating deterministic Shadow Expediter tripwires.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -909,7 +918,8 @@ pub struct RunDriveInput {
     pub updated_unix: i64,
     pub pr_url: Option<String>,
     pub tracked_head: Option<String>,
-    pub has_pending_question: bool,
+    pub reviewed_head: Option<String>,
+    pub owner_action: Option<OwnerAction>,
     pub in_active_land_queue: bool,
     pub has_active_revise_run: bool,
     pub failing_ci_checks: Vec<String>,
@@ -937,6 +947,46 @@ pub struct RunDriveInput {
     pub auto_bounds_enabled: bool,
 }
 
+impl RunDriveInput {
+    /// A board decision takes precedence over a Pass card for the same run.
+    pub fn include_pass(&mut self, head: Option<&String>) {
+        if self.owner_action.is_none()
+            && matches!(self.stage.as_str(), "ready" | "pr_open")
+            && head.is_some()
+            && head == self.reviewed_head.as_ref()
+            && head == self.tracked_head.as_ref()
+        {
+            self.owner_action = Some(OwnerAction::Pass);
+        }
+    }
+
+    fn open_pr(&self) -> Option<String> {
+        if self.cancel
+            || self.stage != "pr_open"
+            || self.owner_action == Some(OwnerAction::Question)
+        {
+            return None;
+        }
+        crate::forge::PrRef::parse_github_pr(self.pr_url.as_deref()?.trim())
+            .map(|pr| pr.canonical_url().to_ascii_lowercase())
+    }
+
+    // Older runs can observe the same published tip after a revision. Prefer
+    // the actual owner action, then the run that reviewed the current commit.
+    fn observer_priority(&self) -> (bool, bool, bool, i64, &str) {
+        (
+            self.owner_action.is_some(),
+            self.reviewed_head.is_some() && self.reviewed_head == self.tracked_head,
+            self.has_unhandled_owner_changes
+                || !self.failing_ci_checks.is_empty()
+                || self.ci_observation_invalid
+                || self.owner_feedback_invalid,
+            self.updated_unix,
+            &self.run_id,
+        )
+    }
+}
+
 /// Pure output of [`evaluate_expediter_sweep`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpediterSweepPlan {
@@ -952,7 +1002,7 @@ fn is_terminal_stage(stage: &str) -> bool {
     )
 }
 
-fn is_owner_blocked_stage(stage: &str) -> bool {
+fn is_stopped_or_ready(stage: &str) -> bool {
     matches!(
         stage,
         "needs_you" | "failed" | "interrupted" | "publication_attention" | "ready"
@@ -988,16 +1038,19 @@ fn classify_run_drive_state(
             format!("terminal stage `{}`", input.stage),
         );
     }
-    if input.has_pending_question {
-        return (
-            ThreadDriveState::NeedsOwner,
-            "pending worker question awaiting owner reply".to_owned(),
-        );
+    if let Some(action) = input.owner_action {
+        let reason = match action {
+            OwnerAction::Question => "pending worker question awaiting owner reply",
+            OwnerAction::Publish => "verified draft awaiting publication",
+            OwnerAction::PublicationAttention => "publication requires inspection",
+            OwnerAction::Pass => "review the current commit in The Pass",
+        };
+        return (ThreadDriveState::NeedsOwner, reason.to_owned());
     }
-    if is_owner_blocked_stage(input.stage.as_str()) {
+    if is_stopped_or_ready(input.stage.as_str()) {
         return (
-            ThreadDriveState::NeedsOwner,
-            format!("run in `{}` requires owner decision", input.stage),
+            ThreadDriveState::Parked,
+            format!("no current owner action in `{}`", input.stage),
         );
     }
     if hold_active && input.stage == "queued" {
@@ -1111,7 +1164,21 @@ pub fn evaluate_expediter_sweep(
     let mut proposals = Vec::new();
     let cooldown = cfg.proposal_cooldown_secs as i64;
 
-    let mut ordered: Vec<&RunDriveInput> = inputs.iter().collect();
+    // Collapse duplicate PR observers before totals, cooldowns and the per-pass cap.
+    // Independent worker questions and in-flight revision runs stay separate.
+    let mut observers = BTreeMap::new();
+    let mut ordered = Vec::new();
+    for input in inputs {
+        if let Some(pr) = input.open_pr() {
+            let best = observers.entry(pr).or_insert(input);
+            if input.observer_priority() > best.observer_priority() {
+                *best = input;
+            }
+        } else {
+            ordered.push(input);
+        }
+    }
+    ordered.extend(observers.into_values());
     ordered.sort_by(|a, b| {
         a.updated_unix
             .cmp(&b.updated_unix)
@@ -1213,7 +1280,7 @@ pub fn evaluate_expediter_sweep(
                 Some((
                     ExpediterActionKind::NudgeOwnerOrAutoLand,
                     format!(
-                        "Open PR for {} has been idle for {}h with no failing CI ({hint}).",
+                        "Open PR for {} has had no recorded run activity for {}h. No CI failures reported ({hint}).",
                         input.identifier,
                         age / 3_600
                     ),
@@ -1223,17 +1290,23 @@ pub fn evaluate_expediter_sweep(
             ThreadDriveState::NeedsOwner if age >= cfg.needs_owner_brief_secs as i64 => Some((
                 ExpediterActionKind::EmitActionBrief,
                 format!(
-                    "{} needs owner call ({reason}) for {}m; propose crisp Action Brief.",
+                    "{} has been waiting {}m. Owner action requested ({reason}).",
                     input.identifier,
                     age / 60
                 ),
-                format!("needs-owner:{}:{}", input.updated_unix, reason),
+                if input.owner_action == Some(OwnerAction::Pass) {
+                    format!("pass:{}", input.tracked_head.as_deref().unwrap_or_default())
+                } else {
+                    format!("needs-owner:{}:{}", input.updated_unix, reason)
+                },
             )),
             _ => None,
         };
 
         if let Some((action, prop_reason, anchor)) = candidate {
-            let fp = proposal_fingerprint(action, &input.run_id, &input.stage, &anchor);
+            let pr = input.open_pr();
+            let identity = pr.as_deref().unwrap_or(&input.run_id);
+            let fp = proposal_fingerprint(action, identity, &input.stage, &anchor);
             if prev_cooldowns
                 .get(&fp)
                 .is_some_and(|&prev_at| now_unix.saturating_sub(prev_at) < cooldown)
@@ -1299,10 +1372,7 @@ pub fn build_thread_digest(
             ));
         }
     }
-    lines.push(
-        "No mutations were executed (shadow mode). Reply anytime for a status overview or to adjust expediter policy."
-            .to_owned(),
-    );
+    lines.push("Use this snapshot only. Give the current owner decision count, then one concrete next step per PR. Do not compare to previous totals or repeat parked work. Shadow mode took no actions.".to_owned());
     crate::land_queue::scrub_secrets(&lines.join("\n"))
 }
 
@@ -1336,7 +1406,18 @@ pub fn build_thread_handoff(
         state.drive_counts.needs_owner,
         state.drive_counts.parked,
     ));
-    let active_snapshot: Vec<&TrackedRunDrive> = state.tracked_runs.iter().take(12).collect();
+    let active_snapshot: Vec<&TrackedRunDrive> = state
+        .tracked_runs
+        .iter()
+        .filter(|run| run.drive_state != ThreadDriveState::Parked)
+        .filter(|run| {
+            !new_proposals
+                .iter()
+                .take(10)
+                .any(|p| p.run_id == run.run_id)
+        })
+        .take(12)
+        .collect();
     if !active_snapshot.is_empty() {
         lines.push("Tracked open workstreams:".to_owned());
         for run in active_snapshot {
@@ -1383,7 +1464,13 @@ mod tests {
             updated_unix,
             pr_url: None,
             tracked_head: None,
-            has_pending_question: false,
+            reviewed_head: None,
+            owner_action: match stage {
+                "needs_you" | "failed" | "interrupted" => Some(OwnerAction::Question),
+                "publication_attention" => Some(OwnerAction::PublicationAttention),
+                "ready" => Some(OwnerAction::Publish),
+                _ => None,
+            },
             in_active_land_queue: false,
             has_active_revise_run: false,
             failing_ci_checks: Vec::new(),
@@ -1562,6 +1649,94 @@ mod tests {
             let (got, _) = classify_run_drive_state(&input, false);
             assert_eq!(got, *expected, "stage `{stage}` misclassified");
         }
+    }
+
+    #[test]
+    fn stopped_runs_and_obsolete_drafts_do_not_inflate_owner_decisions() {
+        let cfg = ExpediterConfig::default();
+        let now = 100_000;
+        let mut inputs = Vec::new();
+        for (i, stage) in ["needs_you", "failed", "interrupted", "ready"]
+            .iter()
+            .enumerate()
+        {
+            let mut stop = sample_input(&format!("stop-{i}"), stage, 10);
+            stop.owner_action = None;
+            inputs.push(stop);
+        }
+        let mut question = sample_input("question", "needs_you", 10);
+        question.owner_action = Some(OwnerAction::Question);
+        inputs.push(question);
+        let mut draft = sample_input("draft", "ready", 10);
+        draft.owner_action = Some(OwnerAction::Publish);
+        draft.reviewed_head = Some("a".repeat(40));
+        draft.tracked_head = draft.reviewed_head.clone();
+        draft.include_pass(Some(&"a".repeat(40)));
+        assert_eq!(draft.owner_action, Some(OwnerAction::Publish));
+        inputs.push(draft);
+
+        let mut approval = sample_input("approval", "pr_open", 10);
+        approval.reviewed_head = Some("b".repeat(40));
+        approval.tracked_head = approval.reviewed_head.clone();
+        approval.include_pass(Some(&"c".repeat(40)));
+        assert_eq!(approval.owner_action, None);
+        approval.include_pass(Some(&"b".repeat(40)));
+        assert_eq!(approval.owner_action, Some(OwnerAction::Pass));
+        inputs.push(approval);
+        let plan = evaluate_expediter_sweep(&inputs, &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(plan.drive_counts.needs_owner, 3);
+        assert_eq!(plan.drive_counts.parked, 4);
+        assert_eq!(plan.proposals.len(), 3);
+        assert!(plan.proposals.iter().all(|p| !p.run_id.starts_with("stop")));
+    }
+
+    #[test]
+    fn one_pr_has_one_wait_one_reminder_and_one_cooldown_across_observers() {
+        let cfg = ExpediterConfig {
+            max_proposals_per_pass: 2,
+            ..Default::default()
+        };
+        let now = 100_000;
+        let mut current = sample_input("current", "pr_open", 500);
+        current.pr_url = Some("https://github.com/acme/demo/pull/284".into());
+        current.reviewed_head = Some("a".repeat(40));
+        current.tracked_head = current.reviewed_head.clone();
+        let mut old = current.clone();
+        old.run_id = "old".into();
+        old.pr_url = Some("https://github.com/Acme/Demo/pull/284/".into());
+        old.reviewed_head = Some("b".repeat(40));
+        old.updated_unix += 100;
+        let mut older = old.clone();
+        older.run_id = "older".into();
+        older.updated_unix = 10;
+        let mut other = current.clone();
+        other.pr_url = Some("https://github.com/another/demo/pull/284".into());
+        other.run_id = "other".into();
+        let mut inputs = vec![old, current.clone(), older, other];
+        let plan = evaluate_expediter_sweep(&inputs, &BTreeMap::new(), &cfg, false, now);
+        assert_eq!(plan.drive_counts.waiting_external, 2);
+        assert_eq!(plan.tracked_runs.len(), 2);
+        assert_eq!(plan.proposals.len(), 2);
+        assert_eq!(plan.proposals[0].run_id, "current");
+        assert_eq!(plan.proposals[1].run_id, "other");
+        inputs.reverse();
+        assert_eq!(
+            plan,
+            evaluate_expediter_sweep(&inputs, &BTreeMap::new(), &cfg, false, now)
+        );
+        let mut state = ExpediterState::default();
+        let accepted = state.apply_sweep(&plan, now);
+        let digest = build_thread_digest(&state, &accepted, now);
+        assert_eq!(digest.matches("acme/demo/pull/284").count(), 1);
+        let handoff = build_thread_handoff(&state, None, &accepted, now);
+        assert_eq!(handoff.matches("acme/demo/pull/284").count(), 1);
+        current.run_id = "replacement".into();
+        let sweep =
+            |input| evaluate_expediter_sweep(&[input], &state.cooldowns, &cfg, false, now + 60);
+        assert!(sweep(current.clone()).proposals.is_empty());
+        current.tracked_head = Some("c".repeat(40));
+        current.reviewed_head = current.tracked_head.clone();
+        assert_eq!(sweep(current).proposals.len(), 1);
     }
 
     #[test]

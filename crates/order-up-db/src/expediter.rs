@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use order_up_core::config::ProjectRegistry;
 use order_up_core::expediter::{
     parse_json_no_duplicate_keys, ExpediterConfig, ExpediterMode, ExpediterProposal,
-    ExpediterState, ExpediterSummary, ExpediterSweepPlan, ExpediterThreadState, RunDriveInput,
-    WORKSTREAM_EXPEDITER_SETTING_KEY,
+    ExpediterState, ExpediterSummary, ExpediterSweepPlan, ExpediterThreadState, OwnerAction,
+    RunDriveInput, WORKSTREAM_EXPEDITER_SETTING_KEY,
 };
 use order_up_core::lessons::pr_revise_inputs;
 use order_up_core::pr_advance::{AutoReviseLedger, PR_AUTO_REVISE_SETTING_KEY};
@@ -213,6 +213,11 @@ pub async fn collect_expediter_inputs(
         }
     }
 
+    let board = order_up_core::workstreams::StoredBoard::from_setting(
+        read.setting_json(conn, "order_up_board").await?,
+    );
+    let publishable = board.publishable_attempts();
+
     // 6. Pending unanswered worker questions.
     let mut pending_questions: BTreeSet<(String, i64)> = BTreeSet::new();
     if has_table(conn, "run_questions").await? {
@@ -346,7 +351,12 @@ pub async fn collect_expediter_inputs(
         let tracked_head = published_head
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .or_else(|| head.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()));
+            .or_else(|| {
+                head.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
         let updated_unix = parse_rfc3339_unix(&updated)
             .or_else(|| parse_rfc3339_unix(&created))
             .unwrap_or(0);
@@ -418,6 +428,16 @@ pub async fn collect_expediter_inputs(
             _ => false,
         };
 
+        let key = (run_id.clone(), attempt);
+        let owner_action = if pending_questions.contains(&key) {
+            Some(OwnerAction::Question)
+        } else if stage == "publication_attention" {
+            Some(OwnerAction::PublicationAttention)
+        } else if stage == "ready" && publishable.contains(&key) {
+            Some(OwnerAction::Publish)
+        } else {
+            None
+        };
         run_inputs.push(RunDriveInput {
             run_id: run_id.clone(),
             identifier,
@@ -427,7 +447,8 @@ pub async fn collect_expediter_inputs(
             updated_unix,
             pr_url,
             tracked_head,
-            has_pending_question: pending_questions.contains(&(run_id, attempt)),
+            reviewed_head: head,
+            owner_action,
             in_active_land_queue,
             has_active_revise_run,
             failing_ci_checks,

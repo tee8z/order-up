@@ -115,9 +115,10 @@ fn is_explicit_gone(insp: &AgentInspection) -> bool {
 pub(crate) async fn run_expediter_sweep(
     db: &OrderUpWriteDb,
     paseo: &dyn Paseo,
-    config: &ControllerConfig,
+    controller: &crate::controller::Controller,
     now: OffsetDateTime,
 ) -> Result<ExpediterPassReport> {
+    let config = controller.config();
     let cfg = effective_expediter_config(config);
     if cfg.mode == ExpediterMode::Off {
         return Ok(ExpediterPassReport::default());
@@ -130,7 +131,11 @@ pub(crate) async fn run_expediter_sweep(
     }
 
     let registry = config.load_registry();
-    let inputs = db.read_handle().collect_expediter_inputs(&registry).await?;
+    let pass_heads = controller.expediter_pass_heads().await?;
+    let mut inputs = db.read_handle().collect_expediter_inputs(&registry).await?;
+    for input in &mut inputs.run_inputs {
+        input.include_pass(pass_heads.get(&input.run_id));
+    }
 
     // Strictly decode raw JSON text (rejecting duplicate keys recursively); fail
     // closed on corrupt stored state rather than resetting cooldowns.
