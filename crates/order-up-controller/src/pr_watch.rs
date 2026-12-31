@@ -2909,8 +2909,8 @@ mod tests {
             };
             let t0 = OffsetDateTime::from_unix_timestamp(1_798_664_500).unwrap();
 
-            // Tick 1: valid page 1 followed by wrong-repository page 2 -> adapter error ->
-            // watch_open_prs must persist ZERO CI observation rows.
+            // Tick 1: a wrong repository on page 2 invalidates the observation.
+            // Neither a partial failure nor a clean report can be inferred from page 1.
             runner.push_pages([
                 make_page(REPO, 42, &head, true, Some("c1"), vec![fail_node.clone()]),
                 make_page("other/demo", 42, &head, false, None, vec![]),
@@ -2928,9 +2928,11 @@ mod tests {
                 .iter()
                 .find(|r| r.run_id == "run-watch-ci")
                 .unwrap();
+            assert!(runner.pages.lock().unwrap().is_empty());
             assert!(entry.failing_ci_checks.is_empty());
             assert_eq!(entry.ci_failed_since_unix, None);
-            assert!(!entry.ci_observation_invalid);
+            assert_eq!(entry.ci_observed_nanos, None);
+            assert!(entry.ci_observation_invalid);
 
             // Tick 2: clean single-failure report + optional failure -> only required failure persisted.
             runner.push_pages([make_page(
@@ -2965,8 +2967,8 @@ mod tests {
             assert!(entry.ci_failed_since_unix.is_some());
             assert!(!entry.ci_observation_invalid);
 
-            // Tick 3: page 2 head drift -> adapter conflict error -> existing CI observation
-            // is preserved untouched (never overwritten with empty `{}`).
+            // Tick 3: head drift on page 2 invalidates the previous failure too.
+            // A clean empty report would incorrectly restore eligibility.
             runner.push_pages([
                 make_page(REPO, 42, &head, true, Some("c1"), vec![fail_node.clone()]),
                 make_page(REPO, 42, &other_head, false, None, vec![]),
@@ -2991,10 +2993,13 @@ mod tests {
                 .iter()
                 .find(|r| r.run_id == "run-watch-ci")
                 .unwrap();
-            assert_eq!(entry.failing_ci_checks, vec!["cargo-test".to_owned()]);
-            assert!(!entry.ci_observation_invalid);
+            assert!(runner.pages.lock().unwrap().is_empty());
+            assert!(entry.failing_ci_checks.is_empty());
+            assert_eq!(entry.ci_failed_since_unix, None);
+            assert_eq!(entry.ci_observed_nanos, None);
+            assert!(entry.ci_observation_invalid);
 
-            // Tick 4: failure followed by successful rerun -> active failure cleared cleanly.
+            // Tick 4: a complete two-page refresh restores valid, recovered CI.
             runner.push_pages([
                 make_page(
                     REPO,
@@ -3028,6 +3033,10 @@ mod tests {
                 .unwrap();
             assert!(entry.failing_ci_checks.is_empty());
             assert!(!entry.ci_observation_invalid);
+            assert_eq!(
+                entry.ci_observed_nanos,
+                Some((t0 + time::Duration::seconds(180)).unix_timestamp_nanos())
+            );
 
             // Tick 5: same-second fractional recovery (.000Z failure -> .100Z success) must
             // persist recovered state despite canonical "Z" > "." lexical order.
