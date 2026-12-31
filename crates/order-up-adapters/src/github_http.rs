@@ -2695,7 +2695,10 @@ mod tests {
                         "additions": 15,
                         "deletions": 4,
                         "files": {
-                            "nodes": [{ "path": "src/a.rs" }, { "path": "src/b.rs" }],
+                            "nodes": [
+                                { "path": "src/a.rs", "changeType": "MODIFIED" },
+                                { "path": "src/b.rs", "changeType": "ADDED" }
+                            ],
                             "pageInfo": { "hasNextPage": false }
                         },
                         "allCommits": {
@@ -2737,6 +2740,185 @@ mod tests {
         assert_eq!(degraded_info.all_commits_signed, Some(false));
         assert_eq!(degraded_info.unresolved_review_threads, Some(2));
         assert!(degraded_info.files_truncated);
+
+        // Positive control: all five supported non-rename PatchStatus values attest complete.
+        let mut all_supported = full.clone();
+        all_supported["data"]["repository"]["pullRequest"]["changedFiles"] = json!(5);
+        all_supported["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([
+            { "path": "src/added.rs", "changeType": "ADDED" },
+            { "path": "src/deleted.rs", "changeType": "DELETED" },
+            { "path": "src/modified.rs", "changeType": "MODIFIED" },
+            { "path": "src/changed.rs", "changeType": "CHANGED" },
+            { "path": "src/copied.rs", "changeType": "COPIED" }
+        ]);
+        let all_supported_info = parse_landing_pr_graphql(&all_supported, 5).unwrap();
+        assert!(!all_supported_info.files_truncated);
+        assert_eq!(all_supported_info.files.len(), 5);
+
+        // Known-empty PR (`changedFiles == 0`, explicit empty `nodes`, `hasNextPage == false`)
+        // stays complete and distinct from missing `files`.
+        let mut known_empty = full.clone();
+        known_empty["data"]["repository"]["pullRequest"]["changedFiles"] = json!(0);
+        known_empty["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([]);
+        let known_empty_info = parse_landing_pr_graphql(&known_empty, 5).unwrap();
+        assert!(known_empty_info.files.is_empty());
+        assert!(!known_empty_info.files_truncated);
+
+        // Legitimate leading/trailing whitespace paths stay distinct and verbatim.
+        let mut whitespace_paths = full.clone();
+        whitespace_paths["data"]["repository"]["pullRequest"]["changedFiles"] = json!(2);
+        whitespace_paths["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([
+            { "path": " src/a.rs", "changeType": "MODIFIED" },
+            { "path": "src/a.rs ", "changeType": "ADDED" }
+        ]);
+        let ws_info = parse_landing_pr_graphql(&whitespace_paths, 5).unwrap();
+        assert_eq!(ws_info.files, vec![" src/a.rs", "src/a.rs "]);
+        assert!(!ws_info.files_truncated);
+
+        // Fail-closed completeness controls: missing/invalid fields, count mismatch,
+        // duplicates, blank paths, RENAMED, and missing/unsupported changeType.
+        let mut missing_files = full.clone();
+        missing_files["data"]["repository"]["pullRequest"]
+            .as_object_mut()
+            .unwrap()
+            .remove("files");
+        assert!(
+            parse_landing_pr_graphql(&missing_files, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut null_files = full.clone();
+        null_files["data"]["repository"]["pullRequest"]["files"] = Value::Null;
+        assert!(
+            parse_landing_pr_graphql(&null_files, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut missing_nodes = full.clone();
+        missing_nodes["data"]["repository"]["pullRequest"]["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nodes");
+        assert!(
+            parse_landing_pr_graphql(&missing_nodes, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut missing_page_info = full.clone();
+        missing_page_info["data"]["repository"]["pullRequest"]["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pageInfo");
+        assert!(
+            parse_landing_pr_graphql(&missing_page_info, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut non_bool_has_next = full.clone();
+        non_bool_has_next["data"]["repository"]["pullRequest"]["files"]["pageInfo"]
+            ["hasNextPage"] = Value::Null;
+        assert!(
+            parse_landing_pr_graphql(&non_bool_has_next, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut missing_count = full.clone();
+        missing_count["data"]["repository"]["pullRequest"]
+            .as_object_mut()
+            .unwrap()
+            .remove("changedFiles");
+        assert!(
+            parse_landing_pr_graphql(&missing_count, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut invalid_count = full.clone();
+        invalid_count["data"]["repository"]["pullRequest"]["changedFiles"] = json!(-1);
+        assert!(
+            parse_landing_pr_graphql(&invalid_count, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut count_mismatch = full.clone();
+        count_mismatch["data"]["repository"]["pullRequest"]["changedFiles"] = json!(2);
+        count_mismatch["data"]["repository"]["pullRequest"]["files"]["nodes"] =
+            json!([{ "path": "src/a.rs", "changeType": "MODIFIED" }]);
+        let mismatch_info = parse_landing_pr_graphql(&count_mismatch, 5).unwrap();
+        assert_eq!(mismatch_info.files, vec!["src/a.rs"]);
+        assert!(mismatch_info.files_truncated);
+
+        let mut duplicate_count_two = full.clone();
+        duplicate_count_two["data"]["repository"]["pullRequest"]["changedFiles"] = json!(2);
+        duplicate_count_two["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([
+            { "path": "src/a.rs", "changeType": "MODIFIED" },
+            { "path": "src/a.rs", "changeType": "MODIFIED" }
+        ]);
+        assert!(
+            parse_landing_pr_graphql(&duplicate_count_two, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        let mut duplicate_count_one = full.clone();
+        duplicate_count_one["data"]["repository"]["pullRequest"]["changedFiles"] = json!(1);
+        duplicate_count_one["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([
+            { "path": "src/a.rs", "changeType": "MODIFIED" },
+            { "path": "src/a.rs", "changeType": "MODIFIED" }
+        ]);
+        assert!(
+            parse_landing_pr_graphql(&duplicate_count_one, 5)
+                .unwrap()
+                .files_truncated
+        );
+
+        for bad_node in [
+            json!({ "changeType": "MODIFIED" }),
+            json!({ "path": "", "changeType": "MODIFIED" }),
+            json!({ "path": "   \t ", "changeType": "MODIFIED" }),
+            json!({ "path": 42, "changeType": "MODIFIED" }),
+        ] {
+            let mut bad_path = full.clone();
+            bad_path["data"]["repository"]["pullRequest"]["changedFiles"] = json!(1);
+            bad_path["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([bad_node]);
+            assert!(
+                parse_landing_pr_graphql(&bad_path, 5)
+                    .unwrap()
+                    .files_truncated
+            );
+        }
+
+        let mut renamed = full.clone();
+        renamed["data"]["repository"]["pullRequest"]["changedFiles"] = json!(2);
+        renamed["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([
+            { "path": "src/a.rs", "changeType": "MODIFIED" },
+            { "path": "src/renamed_dst.rs", "changeType": "RENAMED" }
+        ]);
+        let renamed_info = parse_landing_pr_graphql(&renamed, 5).unwrap();
+        assert_eq!(renamed_info.files, vec!["src/a.rs", "src/renamed_dst.rs"]);
+        assert!(renamed_info.files_truncated);
+
+        for bad_change in [
+            json!({ "path": "src/a.rs" }),
+            json!({ "path": "src/a.rs", "changeType": Value::Null }),
+            json!({ "path": "src/a.rs", "changeType": "modified" }),
+            json!({ "path": "src/a.rs", "changeType": "UNKNOWN" }),
+        ] {
+            let mut bad_ct = full.clone();
+            bad_ct["data"]["repository"]["pullRequest"]["changedFiles"] = json!(1);
+            bad_ct["data"]["repository"]["pullRequest"]["files"]["nodes"] = json!([bad_change]);
+            assert!(
+                parse_landing_pr_graphql(&bad_ct, 5)
+                    .unwrap()
+                    .files_truncated
+            );
+        }
     }
 
     #[tokio::test]

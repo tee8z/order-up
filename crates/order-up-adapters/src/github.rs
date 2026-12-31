@@ -54,7 +54,7 @@ pub(crate) const LANDING_PR_GRAPHQL: &str = r#"query($owner:String!, $name:Strin
       mergeable mergeStateStatus reviewDecision
       changedFiles additions deletions
       files(first:100) {
-        nodes { path }
+        nodes { path changeType }
         pageInfo { hasNextPage }
       }
       allCommits: commits(first:100) {
@@ -2639,7 +2639,7 @@ pub(crate) fn parse_landing_pr_graphql(
     let changed_files = pr
         .get("changedFiles")
         .and_then(Value::as_u64)
-        .map(|n| n as usize);
+        .and_then(|n| usize::try_from(n).ok());
     let additions = pr
         .get("additions")
         .and_then(Value::as_u64)
@@ -2648,23 +2648,56 @@ pub(crate) fn parse_landing_pr_graphql(
         .get("deletions")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
-    let (files, files_truncated) = if let Some(files_obj) = pr.get("files") {
-        let nodes = files_obj
-            .get("nodes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|n| n.get("path").and_then(Value::as_str).map(ToOwned::to_owned))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let has_next = files_obj
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        (nodes, has_next)
-    } else {
-        (Vec::new(), false)
+    let (files, files_truncated) = match pr.get("files").and_then(Value::as_object) {
+        Some(files_obj) => {
+            let mut parsed_files = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut incomplete = false;
+            match files_obj.get("nodes").and_then(Value::as_array) {
+                Some(arr) => {
+                    for node in arr {
+                        match node.get("path").and_then(Value::as_str) {
+                            Some(path) if !path.trim().is_empty() => {
+                                if seen.insert(path) {
+                                    parsed_files.push(path.to_owned());
+                                } else {
+                                    incomplete = true;
+                                }
+                            }
+                            _ => {
+                                incomplete = true;
+                                continue;
+                            }
+                        }
+                        match node.get("changeType").and_then(Value::as_str) {
+                            Some("ADDED" | "DELETED" | "MODIFIED" | "CHANGED" | "COPIED") => {}
+                            Some("RENAMED") => {
+                                // GitHub GraphQL PullRequestChangedFile reports `changeType`
+                                // without a rename source path; mark coverage incomplete so a
+                                // rename out of excluded paths cannot appear proven complete.
+                                incomplete = true;
+                            }
+                            _ => {
+                                // Missing or unsupported changeType cannot rule out a rename.
+                                incomplete = true;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    incomplete = true;
+                }
+            }
+            let has_next = files_obj
+                .get("pageInfo")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("hasNextPage"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let count_mismatch = changed_files != Some(seen.len());
+            (parsed_files, has_next || incomplete || count_mismatch)
+        }
+        None => (Vec::new(), true),
     };
     let all_commits_signed = pr.get("allCommits").map(|ac| {
         let total = ac.get("totalCount").and_then(Value::as_u64).unwrap_or(0) as usize;
