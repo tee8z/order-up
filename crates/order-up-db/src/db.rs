@@ -1143,6 +1143,34 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Strictly reads `settings["execution_hold"]` from raw JSON text using the
+    /// shared duplicate-key-rejecting decoder (fail-closed on active or corrupt).
+    pub async fn read_execution_hold_strict(
+        &self,
+    ) -> Result<order_up_core::settings::ExecutionHoldState> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::expediter::read_execution_hold_strict(snap.conn()).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Strictly reads `settings["pr_watch_observations_tainted"]` inside a
+    /// read-only snapshot, propagating SQLite read/decode errors so `watch_open_prs`
+    /// can distinguish transient/unreadable storage failures from persisted `Global` taint.
+    pub async fn pr_watch_taint_state(
+        &self,
+    ) -> Result<order_up_core::expediter::PrWatchTaintState> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::expediter::setting_raw_text(
+            snap.conn(),
+            order_up_core::expediter::PR_WATCH_OBSERVATIONS_TAINTED_KEY,
+        )
+        .await
+        .map(|raw| order_up_core::expediter::parse_pr_watch_tainted_str(raw.as_deref()));
+        snap.rollback().await;
+        res
+    }
+
     /// Reads `settings["workstream_expediter"]` strictly (rejecting duplicate keys)
     /// for `/api/v1/status` and Health diagnostics.
     pub async fn expediter_status_json(&self) -> Result<Option<serde_json::Value>> {

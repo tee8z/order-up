@@ -2,7 +2,7 @@
 //! late abandoned-publication watcher (`pipeline.py::watch_open_prs` &
 //! `watch_abandoned_publication`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -13,6 +13,10 @@ use order_up_adapters::github::{
 };
 use order_up_adapters::tracker::{CreateIssueRequest, Tracker};
 use order_up_core::config::ProjectRegistry;
+use order_up_core::expediter::{
+    encode_pr_watch_taint_runs, ObservationUpsertOutcome, PrWatchTaintState,
+    PR_WATCH_OBSERVATIONS_TAINTED_KEY,
+};
 use order_up_core::forge::PrRef;
 use order_up_core::format_utc_seconds;
 use order_up_db::{
@@ -24,18 +28,31 @@ use order_up_db::{
 use crate::controller::KeyedAsyncLocks;
 use crate::pipeline::clip_lesson_summary;
 
+/// Outcome of re-verifying a `pr_open` run before performing observation writes or
+/// side effects inside `watch_open_prs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrWatchRunGate {
+    /// No pending/unresolved branch-update intent and the run snapshot still matches.
+    Unblocked,
+    /// Run is no longer in `pr_open` (settled/closed/deleted cleanly outside this watch).
+    NoLongerOpen,
+    /// Run is still `pr_open` (or unreadable) and was skipped without refreshing/invalidating
+    /// its cached observations (pending/unresolved/unreadable intent, DB read error, or drift).
+    SkippedStillOpenOrUnreadable,
+}
+
 /// Verify that a `pr_open` run has no pending/unresolved branch-update intent (failing closed
 /// on any DB or decoding error) and that its `(stage, attempt, head, published_head)` still
 /// matches the snapshot observed by `watch_open_prs`.
-async fn pr_watch_run_is_unblocked(
+async fn pr_watch_run_gate(
     db: &OrderUpWriteDb,
     run_id: &str,
     attempt: i64,
     expected_head: Option<&str>,
     expected_published_head: Option<&str>,
-) -> bool {
+) -> PrWatchRunGate {
     match db.pending_pr_branch_update(run_id, attempt).await {
-        Ok(Some(_)) => return false,
+        Ok(Some(_)) => return PrWatchRunGate::SkippedStillOpenOrUnreadable,
         Err(err) => {
             tracing::warn!(
                 run_id,
@@ -43,18 +60,24 @@ async fn pr_watch_run_is_unblocked(
                 %err,
                 "failing closed in watch_open_prs: unreadable pending PR branch-update state"
             );
-            return false;
+            return PrWatchRunGate::SkippedStillOpenOrUnreadable;
         }
         Ok(None) => {}
     }
     match db.read_handle().run_by_id(run_id).await {
         Ok(Some(fresh)) => {
-            fresh.stage == "pr_open"
-                && fresh.attempt == attempt
+            if fresh.stage != "pr_open" {
+                PrWatchRunGate::NoLongerOpen
+            } else if fresh.attempt == attempt
                 && fresh.head.as_deref() == expected_head
                 && fresh.published_head.as_deref() == expected_published_head
+            {
+                PrWatchRunGate::Unblocked
+            } else {
+                PrWatchRunGate::SkippedStillOpenOrUnreadable
+            }
         }
-        Ok(None) => false,
+        Ok(None) => PrWatchRunGate::NoLongerOpen,
         Err(err) => {
             tracing::warn!(
                 run_id,
@@ -62,7 +85,7 @@ async fn pr_watch_run_is_unblocked(
                 %err,
                 "failing closed in watch_open_prs: unable to re-verify run state"
             );
-            false
+            PrWatchRunGate::SkippedStillOpenOrUnreadable
         }
     }
 }
@@ -71,6 +94,7 @@ async fn pr_watch_run_is_unblocked(
 #[derive(Debug, Clone)]
 pub struct OwnerChangesObserved {
     pub run_id: String,
+    pub attempt: i64,
     pub identifier: String,
     pub target_id: String,
     pub pr_number: u64,
@@ -85,6 +109,22 @@ pub struct OwnerChangesObserved {
 pub struct PrWatchOutcome {
     pub settled: usize,
     pub owner_changes: Vec<OwnerChangesObserved>,
+    /// True only when every open PR was genuinely refreshed, explicitly invalidated,
+    /// or settled without skipping any open/unreadable PR and no durable taint remains.
+    pub observations_fully_refreshed: bool,
+    /// True when durable `pr_watch_observations_tainted` remains set after this pass
+    /// (for example because a previously tainted open PR was skipped without refresh).
+    pub durable_taint_active: bool,
+}
+
+/// Internal failure returned by [`watch_open_prs_with_locks`] distinguishing
+/// errors that require a global in-memory taint latch (e.g. failed durable taint
+/// persistence or pre-loop DB errors) from per-run failures already isolated in
+/// SQLite via row invalidation or persisted per-run taint.
+pub(crate) struct PrWatchError {
+    pub err: anyhow::Error,
+    pub needs_in_memory_global_taint: bool,
+    pub outcome: PrWatchOutcome,
 }
 
 /// Inspect all runs currently in `pr_open`: settle merged/closed PRs atomically,
@@ -98,7 +138,142 @@ pub async fn watch_open_prs(
     owner: &str,
     now: OffsetDateTime,
 ) -> Result<PrWatchOutcome> {
-    watch_open_prs_with_locks(db, github, tracker, registry, owner, now, None).await
+    watch_open_prs_with_locks(db, github, tracker, registry, owner, now, None)
+        .await
+        .map_err(|e| e.err)
+}
+
+/// Target metadata for fail-closed invalidation of cached PR observations.
+struct ObservationTarget<'a> {
+    run_id: &'a str,
+    attempt: i64,
+    tracked_head: &'a str,
+    pr_url: &'a str,
+    owner: &'a str,
+    observed: &'a str,
+}
+
+#[derive(Default)]
+struct PrWatchPersistenceState {
+    first_err: Option<anyhow::Error>,
+    failed_tainted_runs: BTreeSet<(String, i64)>,
+}
+
+impl PrWatchPersistenceState {
+    fn record_err(&mut self, err: impl Into<anyhow::Error>) {
+        self.first_err.get_or_insert_with(|| err.into());
+    }
+
+    fn record_invalidation_err(
+        &mut self,
+        run_id: &str,
+        attempt: i64,
+        err: impl Into<anyhow::Error>,
+    ) {
+        self.failed_tainted_runs
+            .insert((run_id.to_owned(), attempt));
+        self.record_err(err);
+    }
+
+    fn is_run_invalidation_failed(&self, run_id: &str, attempt: i64) -> bool {
+        self.failed_tainted_runs
+            .iter()
+            .any(|(rid, att)| rid == run_id && *att == attempt)
+    }
+}
+
+fn is_confirmed_observation_write(outcome: ObservationUpsertOutcome) -> bool {
+    matches!(
+        outcome,
+        ObservationUpsertOutcome::Accepted
+            | ObservationUpsertOutcome::IdenticalTie
+            | ObservationUpsertOutcome::InvalidatedConflict
+    )
+}
+
+async fn invalidate_pr_owner_feedback_cache(
+    db: &OrderUpWriteDb,
+    target: &ObservationTarget<'_>,
+    reason: &str,
+    persistence: &mut PrWatchPersistenceState,
+) -> bool {
+    match db
+        .upsert_pr_owner_feedback(UpsertPrOwnerFeedbackRequest {
+            run_id: target.run_id.to_owned(),
+            attempt: target.attempt,
+            head: target.tracked_head.to_owned(),
+            pr_url: target.pr_url.to_owned(),
+            owner: target.owner.to_owned(),
+            observed: target.observed.to_owned(),
+            reviews_json: order_up_core::expediter::INVALID_OWNER_FEEDBACK_JSON.to_owned(),
+        })
+        .await
+    {
+        Ok(outcome) if is_confirmed_observation_write(outcome) => true,
+        Ok(outcome) => {
+            tracing::warn!(
+                run_id = target.run_id,
+                attempt = target.attempt,
+                reason,
+                ?outcome,
+                "watch_open_prs: pr_owner_feedback cache invalidation was not applied"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                run_id = target.run_id,
+                attempt = target.attempt,
+                reason,
+                %err,
+                "watch_open_prs: failed to invalidate pr_owner_feedback cache"
+            );
+            persistence.record_invalidation_err(target.run_id, target.attempt, err);
+            false
+        }
+    }
+}
+
+async fn invalidate_pr_ci_observation_cache(
+    db: &OrderUpWriteDb,
+    target: &ObservationTarget<'_>,
+    reason: &str,
+    persistence: &mut PrWatchPersistenceState,
+) -> bool {
+    match db
+        .upsert_pr_ci_observation(UpsertPrCiObservationRequest {
+            run_id: target.run_id.to_owned(),
+            attempt: target.attempt,
+            head: target.tracked_head.to_owned(),
+            pr_url: target.pr_url.to_owned(),
+            observed: target.observed.to_owned(),
+            checks_json: order_up_core::expediter::INVALID_CI_OBSERVATION_JSON.to_owned(),
+        })
+        .await
+    {
+        Ok(outcome) if is_confirmed_observation_write(outcome) => true,
+        Ok(outcome) => {
+            tracing::warn!(
+                run_id = target.run_id,
+                attempt = target.attempt,
+                reason,
+                ?outcome,
+                "watch_open_prs: pr_ci_observations cache invalidation was not applied"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                run_id = target.run_id,
+                attempt = target.attempt,
+                reason,
+                %err,
+                "watch_open_prs: failed to invalidate pr_ci_observations cache"
+            );
+            persistence.record_invalidation_err(target.run_id, target.attempt, err);
+            false
+        }
+    }
 }
 
 /// Same as [`watch_open_prs`], optionally acquiring the controller's per-PR lock
@@ -111,16 +286,38 @@ pub(crate) async fn watch_open_prs_with_locks(
     owner: &str,
     now: OffsetDateTime,
     pr_locks: Option<&KeyedAsyncLocks<(String, u64)>>,
-) -> Result<PrWatchOutcome> {
-    let open_runs = db.runs_in_stages(&["pr_open"]).await?;
+) -> std::result::Result<PrWatchOutcome, PrWatchError> {
+    let global_err = |err: anyhow::Error| PrWatchError {
+        err,
+        needs_in_memory_global_taint: true,
+        outcome: PrWatchOutcome::default(),
+    };
+    let open_runs = db
+        .runs_in_stages(&["pr_open"])
+        .await
+        .map_err(|e| global_err(e.into()))?;
     let mut settled = 0usize;
     let mut owner_changes: Vec<OwnerChangesObserved> = Vec::new();
+    let obs_rfc3339 = order_up_core::try_format_utc_rfc3339(now).ok_or_else(|| {
+        global_err(
+            order_up_core::OrderUpError::InvalidData("invalid watch_open_prs timestamp".to_owned())
+                .into(),
+        )
+    })?;
     let observed_str = format_utc_seconds(now);
     let now_unix = now.unix_timestamp() as f64;
     let mut cached_projects: Option<BTreeMap<String, i64>> = None;
+    let mut persistence = PrWatchPersistenceState::default();
+    let open_run_keys: BTreeSet<(String, i64)> = open_runs
+        .iter()
+        .map(|run| (run.id.clone(), run.attempt))
+        .collect();
+    let mut handled_run_keys: BTreeSet<(String, i64)> = BTreeSet::new();
+    let mut any_run_skipped = false;
 
     for run in open_runs {
         let Some(ref url) = run.pr_url else {
+            any_run_skipped = true;
             continue;
         };
         let parsed_pr_ref = PrRef::parse_github_pr(url);
@@ -135,7 +332,7 @@ pub(crate) async fn watch_open_prs_with_locks(
             ),
             _ => None,
         };
-        if !pr_watch_run_is_unblocked(
+        match pr_watch_run_gate(
             db,
             &run.id,
             run.attempt,
@@ -144,12 +341,80 @@ pub(crate) async fn watch_open_prs_with_locks(
         )
         .await
         {
-            continue;
+            PrWatchRunGate::Unblocked => {}
+            PrWatchRunGate::NoLongerOpen => {
+                handled_run_keys.insert((run.id.clone(), run.attempt));
+                continue;
+            }
+            PrWatchRunGate::SkippedStillOpenOrUnreadable => {
+                any_run_skipped = true;
+                continue;
+            }
         }
-        let Ok(pr) = github.view_pr(url).await else {
-            continue;
+        let pr = match github.view_pr(url).await {
+            Ok(pr) => pr,
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %run.id,
+                    attempt = run.attempt,
+                    %err,
+                    "watch_open_prs: view_pr failed; invalidating cached PR observations fail-closed"
+                );
+                let tracked_head = run
+                    .published_head
+                    .as_deref()
+                    .or(run.head.as_deref())
+                    .unwrap_or_default();
+                let gate = pr_watch_run_gate(
+                    db,
+                    &run.id,
+                    run.attempt,
+                    run.head.as_deref(),
+                    run.published_head.as_deref(),
+                )
+                .await;
+                if order_up_core::is_valid_git_sha1(tracked_head)
+                    && gate == PrWatchRunGate::Unblocked
+                {
+                    let target = ObservationTarget {
+                        run_id: &run.id,
+                        attempt: run.attempt,
+                        tracked_head,
+                        pr_url: url,
+                        owner,
+                        observed: &obs_rfc3339,
+                    };
+                    let owner_invalidated = invalidate_pr_owner_feedback_cache(
+                        db,
+                        &target,
+                        "view_pr_error",
+                        &mut persistence,
+                    )
+                    .await;
+                    let ci_invalidated = invalidate_pr_ci_observation_cache(
+                        db,
+                        &target,
+                        "view_pr_error",
+                        &mut persistence,
+                    )
+                    .await;
+                    if owner_invalidated
+                        && ci_invalidated
+                        && !persistence.is_run_invalidation_failed(&run.id, run.attempt)
+                    {
+                        handled_run_keys.insert((run.id.clone(), run.attempt));
+                    } else {
+                        any_run_skipped = true;
+                    }
+                } else if gate == PrWatchRunGate::NoLongerOpen {
+                    handled_run_keys.insert((run.id.clone(), run.attempt));
+                } else {
+                    any_run_skipped = true;
+                }
+                continue;
+            }
         };
-        if !pr_watch_run_is_unblocked(
+        match pr_watch_run_gate(
             db,
             &run.id,
             run.attempt,
@@ -158,7 +423,15 @@ pub(crate) async fn watch_open_prs_with_locks(
         )
         .await
         {
-            continue;
+            PrWatchRunGate::Unblocked => {}
+            PrWatchRunGate::NoLongerOpen => {
+                handled_run_keys.insert((run.id.clone(), run.attempt));
+                continue;
+            }
+            PrWatchRunGate::SkippedStillOpenOrUnreadable => {
+                any_run_skipped = true;
+                continue;
+            }
         }
 
         if pr.state == PullRequestState::Open {
@@ -167,24 +440,28 @@ pub(crate) async fn watch_open_prs_with_locks(
                 .as_deref()
                 .or(run.head.as_deref())
                 .unwrap_or_default();
-            if tracked_head.len() != 40 {
+            if !order_up_core::is_valid_git_sha1(tracked_head) {
+                any_run_skipped = true;
                 continue;
             }
             let Some(pr_ref) = parsed_pr_ref else {
+                any_run_skipped = true;
                 continue;
             };
             let Some(profile) = registry.targets.get(&run.target_id) else {
+                any_run_skipped = true;
                 continue;
             };
             if !profile
                 .repository
                 .eq_ignore_ascii_case(pr_ref.repo().path().as_str())
             {
+                any_run_skipped = true;
                 continue;
             }
             let number = pr_ref.number();
 
-            if pr.head_ref_oid.len() == 40 {
+            if order_up_core::is_valid_git_sha1(&pr.head_ref_oid) {
                 let observed_head = pr.head_ref_oid.as_str();
                 let mut current_published_head = run.published_head.clone();
                 if observed_head != tracked_head {
@@ -204,7 +481,10 @@ pub(crate) async fn watch_open_prs_with_locks(
                         Ok(true) => {
                             current_published_head = Some(observed_head.to_owned());
                         }
-                        Ok(false) => continue,
+                        Ok(false) => {
+                            any_run_skipped = true;
+                            continue;
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 run_id = %run.id,
@@ -212,39 +492,177 @@ pub(crate) async fn watch_open_prs_with_locks(
                                 %err,
                                 "failing closed in watch_open_prs: failed to advance published_head"
                             );
+                            persistence.record_err(err);
+                            let stale_target = ObservationTarget {
+                                run_id: &run.id,
+                                attempt: run.attempt,
+                                tracked_head,
+                                pr_url: url,
+                                owner,
+                                observed: &obs_rfc3339,
+                            };
+                            let owner_invalidated = invalidate_pr_owner_feedback_cache(
+                                db,
+                                &stale_target,
+                                "advance_head_error",
+                                &mut persistence,
+                            )
+                            .await;
+                            let ci_invalidated = invalidate_pr_ci_observation_cache(
+                                db,
+                                &stale_target,
+                                "advance_head_error",
+                                &mut persistence,
+                            )
+                            .await;
+                            if owner_invalidated
+                                && ci_invalidated
+                                && !persistence.is_run_invalidation_failed(&run.id, run.attempt)
+                            {
+                                handled_run_keys.insert((run.id.clone(), run.attempt));
+                            } else {
+                                any_run_skipped = true;
+                            }
                             continue;
                         }
                     }
                 }
                 let tracked_head = observed_head;
-                if let Ok(feedback) = github
+                let obs_target = ObservationTarget {
+                    run_id: &run.id,
+                    attempt: run.attempt,
+                    tracked_head,
+                    pr_url: url,
+                    owner,
+                    observed: &obs_rfc3339,
+                };
+                let mut run_obs_unconfirmed = false;
+                let persisted_feedback = match github
                     .owner_reviews(&profile.repository, number, tracked_head, owner)
                     .await
                 {
-                    if !pr_watch_run_is_unblocked(
-                        db,
-                        &run.id,
-                        run.attempt,
-                        run.head.as_deref(),
-                        current_published_head.as_deref(),
-                    )
-                    .await
-                    {
-                        continue;
+                    Ok(feedback) => {
+                        match pr_watch_run_gate(
+                            db,
+                            &run.id,
+                            run.attempt,
+                            run.head.as_deref(),
+                            current_published_head.as_deref(),
+                        )
+                        .await
+                        {
+                            PrWatchRunGate::Unblocked => {}
+                            PrWatchRunGate::NoLongerOpen => {
+                                handled_run_keys.insert((run.id.clone(), run.attempt));
+                                continue;
+                            }
+                            PrWatchRunGate::SkippedStillOpenOrUnreadable => {
+                                any_run_skipped = true;
+                                continue;
+                            }
+                        }
+                        let reviews_json = serde_json::to_string(&feedback.reviews)
+                            .map_err(|e| global_err(e.into()))?;
+                        match db
+                            .upsert_pr_owner_feedback(UpsertPrOwnerFeedbackRequest {
+                                run_id: run.id.clone(),
+                                attempt: run.attempt,
+                                head: tracked_head.to_owned(),
+                                pr_url: url.clone(),
+                                owner: owner.to_owned(),
+                                observed: obs_rfc3339.clone(),
+                                reviews_json,
+                            })
+                            .await
+                        {
+                            Ok(ObservationUpsertOutcome::Accepted) => Some(feedback),
+                            Ok(
+                                outcome @ (ObservationUpsertOutcome::IdenticalTie
+                                | ObservationUpsertOutcome::InvalidatedConflict),
+                            ) => {
+                                tracing::debug!(
+                                    run_id = %run.id,
+                                    attempt = run.attempt,
+                                    ?outcome,
+                                    "watch_open_prs: owner feedback not newly accepted; skipping downstream effects"
+                                );
+                                None
+                            }
+                            Ok(
+                                outcome @ (ObservationUpsertOutcome::UnmatchedRun
+                                | ObservationUpsertOutcome::IgnoredStale),
+                            ) => {
+                                tracing::warn!(
+                                    run_id = %run.id,
+                                    attempt = run.attempt,
+                                    ?outcome,
+                                    "watch_open_prs: owner feedback refresh was not applied; retaining existing taint"
+                                );
+                                run_obs_unconfirmed = true;
+                                None
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    run_id = %run.id,
+                                    attempt = run.attempt,
+                                    %err,
+                                    "watch_open_prs: failed to persist pr_owner_feedback; invalidating cached row fail-closed"
+                                );
+                                persistence.record_err(err);
+                                if !invalidate_pr_owner_feedback_cache(
+                                    db,
+                                    &obs_target,
+                                    "owner_feedback_persistence_error",
+                                    &mut persistence,
+                                )
+                                .await
+                                {
+                                    run_obs_unconfirmed = true;
+                                }
+                                None
+                            }
+                        }
                     }
-                    let reviews_json = serde_json::to_string(&feedback.reviews)?;
-                    let _ = db
-                        .upsert_pr_owner_feedback(UpsertPrOwnerFeedbackRequest {
-                            run_id: run.id.clone(),
-                            attempt: run.attempt,
-                            head: tracked_head.to_owned(),
-                            pr_url: url.clone(),
-                            owner: owner.to_owned(),
-                            observed: observed_str.clone(),
-                            reviews_json,
-                        })
-                        .await;
-
+                    Err(err) => {
+                        tracing::warn!(
+                            run_id = %run.id,
+                            attempt = run.attempt,
+                            %err,
+                            "watch_open_prs: owner_reviews refresh failed; invalidating cached pr_owner_feedback fail-closed"
+                        );
+                        match pr_watch_run_gate(
+                            db,
+                            &run.id,
+                            run.attempt,
+                            run.head.as_deref(),
+                            current_published_head.as_deref(),
+                        )
+                        .await
+                        {
+                            PrWatchRunGate::Unblocked => {}
+                            PrWatchRunGate::NoLongerOpen => {
+                                handled_run_keys.insert((run.id.clone(), run.attempt));
+                                continue;
+                            }
+                            PrWatchRunGate::SkippedStillOpenOrUnreadable => {
+                                any_run_skipped = true;
+                                continue;
+                            }
+                        }
+                        if !invalidate_pr_owner_feedback_cache(
+                            db,
+                            &obs_target,
+                            "owner_reviews_error",
+                            &mut persistence,
+                        )
+                        .await
+                        {
+                            run_obs_unconfirmed = true;
+                        }
+                        None
+                    }
+                };
+                if let Some(feedback) = persisted_feedback {
                     let mut pr_lessons = Vec::new();
                     for review in &feedback.reviews {
                         let explicitness = if review.state.eq_ignore_ascii_case("CHANGES_REQUESTED")
@@ -337,6 +755,7 @@ pub(crate) async fn watch_open_prs_with_locks(
                     if !change_requests.is_empty() {
                         owner_changes.push(OwnerChangesObserved {
                             run_id: run.id.clone(),
+                            attempt: run.attempt,
                             identifier: run.identifier.clone(),
                             target_id: run.target_id.clone(),
                             pr_number: number,
@@ -348,80 +767,189 @@ pub(crate) async fn watch_open_prs_with_locks(
                     }
                 }
 
-                if let Ok(ci_report) = github
+                let persisted_ci_report = match github
                     .required_ci_checks(&profile.repository, number, tracked_head)
                     .await
                 {
-                    if !pr_watch_run_is_unblocked(
-                        db,
-                        &run.id,
-                        run.attempt,
-                        run.head.as_deref(),
-                        current_published_head.as_deref(),
-                    )
-                    .await
-                    {
-                        continue;
-                    }
-                    let mut checks: BTreeMap<String, Value> = BTreeMap::new();
-                    for check in &ci_report.single_job_failures {
-                        let reason = github
-                            .diagnose_ci_failure(&profile.repository, tracked_head, check)
-                            .await
-                            .ok()
-                            .flatten();
-                        let name_clipped = scrub_and_clip_check_name(&check.name);
-                        checks.insert(
-                            check.database_id.to_string(),
-                            json!({
-                                "completed": check.completed_at,
-                                "name": name_clipped,
-                                "url": check.details_url,
-                                "reason": reason.map(|r| r.as_str()),
-                                "retry_after": if reason.is_some() { 0.0 } else { now.unix_timestamp() as f64 + 900.0 },
-                                "active_failure": true,
-                            }),
-                        );
-                    }
-                    // Retain failed checks also when a rerun already exists (for review-escape
-                    // attribution), but mark `active_failure` true only when the group's latest
-                    // check run is still a completed FAILURE with no in-flight rerun.
-                    for jobs in ci_report.groups.values() {
-                        let active_failure_id = latest_active_failure_id(jobs);
-                        for check in jobs.iter().filter(|c| {
-                            c.status == "COMPLETED" && c.conclusion.as_deref() == Some("FAILURE")
-                        }) {
-                            let is_active = active_failure_id == Some(check.database_id);
-                            let safe_name = scrub_and_clip_check_name(&check.name);
-                            checks
-                                .entry(check.database_id.to_string())
-                                .and_modify(|existing| {
-                                    if let Some(obj) = existing.as_object_mut() {
-                                        obj.insert("active_failure".to_owned(), json!(is_active));
-                                    }
-                                })
-                                .or_insert_with(|| {
-                                    json!({
-                                        "completed": check.completed_at,
-                                        "name": safe_name,
-                                        "url": check.details_url,
-                                        "active_failure": is_active,
+                    Ok(ci_report) => {
+                        match pr_watch_run_gate(
+                            db,
+                            &run.id,
+                            run.attempt,
+                            run.head.as_deref(),
+                            current_published_head.as_deref(),
+                        )
+                        .await
+                        {
+                            PrWatchRunGate::Unblocked => {}
+                            PrWatchRunGate::NoLongerOpen => {
+                                handled_run_keys.insert((run.id.clone(), run.attempt));
+                                continue;
+                            }
+                            PrWatchRunGate::SkippedStillOpenOrUnreadable => {
+                                any_run_skipped = true;
+                                continue;
+                            }
+                        }
+                        let mut checks: BTreeMap<String, Value> = BTreeMap::new();
+                        for check in &ci_report.single_job_failures {
+                            let reason = github
+                                .diagnose_ci_failure(&profile.repository, tracked_head, check)
+                                .await
+                                .ok()
+                                .flatten();
+                            let name_clipped = scrub_and_clip_check_name(&check.name);
+                            checks.insert(
+                                check.database_id.to_string(),
+                                json!({
+                                    "completed": check.completed_at,
+                                    "name": name_clipped,
+                                    "url": check.details_url,
+                                    "reason": reason.map(|r| r.as_str()),
+                                    "retry_after": if reason.is_some() { 0.0 } else { now.unix_timestamp() as f64 + 900.0 },
+                                    "active_failure": true,
+                                }),
+                            );
+                        }
+                        // Retain failed checks also when a rerun already exists (for review-escape
+                        // attribution), but mark `active_failure` true only when the group's latest
+                        // check run is still a completed FAILURE with no in-flight rerun.
+                        for jobs in ci_report.groups.values() {
+                            let active_failure_id = latest_active_failure_id(jobs);
+                            for check in jobs.iter().filter(|c| {
+                                c.status == "COMPLETED"
+                                    && c.conclusion.as_deref() == Some("FAILURE")
+                            }) {
+                                let is_active = active_failure_id == Some(check.database_id);
+                                let safe_name = scrub_and_clip_check_name(&check.name);
+                                checks
+                                    .entry(check.database_id.to_string())
+                                    .and_modify(|existing| {
+                                        if let Some(obj) = existing.as_object_mut() {
+                                            obj.insert(
+                                                "active_failure".to_owned(),
+                                                json!(is_active),
+                                            );
+                                        }
                                     })
-                                });
+                                    .or_insert_with(|| {
+                                        json!({
+                                            "completed": check.completed_at,
+                                            "name": safe_name,
+                                            "url": check.details_url,
+                                            "active_failure": is_active,
+                                        })
+                                    });
+                            }
+                        }
+                        let checks_json =
+                            serde_json::to_string(&checks).map_err(|e| global_err(e.into()))?;
+                        match db
+                            .upsert_pr_ci_observation(UpsertPrCiObservationRequest {
+                                run_id: run.id.clone(),
+                                attempt: run.attempt,
+                                head: tracked_head.to_owned(),
+                                pr_url: url.clone(),
+                                observed: obs_rfc3339.clone(),
+                                checks_json,
+                            })
+                            .await
+                        {
+                            Ok(ObservationUpsertOutcome::Accepted) => Some(ci_report),
+                            Ok(
+                                outcome @ (ObservationUpsertOutcome::IdenticalTie
+                                | ObservationUpsertOutcome::InvalidatedConflict),
+                            ) => {
+                                tracing::debug!(
+                                    run_id = %run.id,
+                                    attempt = run.attempt,
+                                    ?outcome,
+                                    "watch_open_prs: CI observation not newly accepted; skipping flaky-rerun investigation"
+                                );
+                                None
+                            }
+                            Ok(
+                                outcome @ (ObservationUpsertOutcome::UnmatchedRun
+                                | ObservationUpsertOutcome::IgnoredStale),
+                            ) => {
+                                tracing::warn!(
+                                    run_id = %run.id,
+                                    attempt = run.attempt,
+                                    ?outcome,
+                                    "watch_open_prs: CI observation refresh was not applied; retaining existing taint"
+                                );
+                                run_obs_unconfirmed = true;
+                                None
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    run_id = %run.id,
+                                    attempt = run.attempt,
+                                    %err,
+                                    "watch_open_prs: failed to persist pr_ci_observations; invalidating cached row fail-closed"
+                                );
+                                persistence.record_err(err);
+                                if !invalidate_pr_ci_observation_cache(
+                                    db,
+                                    &obs_target,
+                                    "ci_observation_persistence_error",
+                                    &mut persistence,
+                                )
+                                .await
+                                {
+                                    run_obs_unconfirmed = true;
+                                }
+                                None
+                            }
                         }
                     }
-                    let checks_json = serde_json::to_string(&checks)?;
-                    let _ = db
-                        .upsert_pr_ci_observation(UpsertPrCiObservationRequest {
-                            run_id: run.id.clone(),
-                            attempt: run.attempt,
-                            head: tracked_head.to_owned(),
-                            pr_url: url.clone(),
-                            observed: observed_str.clone(),
-                            checks_json,
-                        })
-                        .await;
-
+                    Err(err) => {
+                        tracing::warn!(
+                            run_id = %run.id,
+                            attempt = run.attempt,
+                            %err,
+                            "watch_open_prs: required_ci_checks refresh failed; invalidating cached pr_ci_observations fail-closed"
+                        );
+                        match pr_watch_run_gate(
+                            db,
+                            &run.id,
+                            run.attempt,
+                            run.head.as_deref(),
+                            current_published_head.as_deref(),
+                        )
+                        .await
+                        {
+                            PrWatchRunGate::Unblocked => {}
+                            PrWatchRunGate::NoLongerOpen => {
+                                handled_run_keys.insert((run.id.clone(), run.attempt));
+                                continue;
+                            }
+                            PrWatchRunGate::SkippedStillOpenOrUnreadable => {
+                                any_run_skipped = true;
+                                continue;
+                            }
+                        }
+                        if !invalidate_pr_ci_observation_cache(
+                            db,
+                            &obs_target,
+                            "required_ci_checks_error",
+                            &mut persistence,
+                        )
+                        .await
+                        {
+                            run_obs_unconfirmed = true;
+                        }
+                        None
+                    }
+                };
+                if !run_obs_unconfirmed
+                    && !persistence.is_run_invalidation_failed(&run.id, run.attempt)
+                {
+                    handled_run_keys.insert((run.id.clone(), run.attempt));
+                } else {
+                    any_run_skipped = true;
+                }
+                if let Some(ci_report) = persisted_ci_report {
                     // Detect tests that failed on attempt N-1 and passed on rerun N.
                     for jobs in ci_report.groups.values() {
                         let Some(passed) = detect_successful_rerun(jobs) else {
@@ -519,7 +1047,8 @@ pub(crate) async fn watch_open_prs_with_locks(
                                         "failed_job_url": m.failed_job_url,
                                         "passed_job_url": m.passed_job_url,
                                         "attempt": m.attempt,
-                                    }))?;
+                                    }))
+                                    .map_err(|e| global_err(e.into()))?;
 
                                     if cached_projects.is_none() {
                                         if let Ok(projects) = tracker.projects().await {
@@ -580,6 +1109,43 @@ pub(crate) async fn watch_open_prs_with_locks(
                         }
                     }
                 }
+            } else {
+                tracing::warn!(
+                    run_id = %run.id,
+                    attempt = run.attempt,
+                    head_oid_len = pr.head_ref_oid.len(),
+                    "watch_open_prs: invalid PR head_ref_oid; preserving tracked head and invalidating cached PR observations fail-closed"
+                );
+                let target = ObservationTarget {
+                    run_id: &run.id,
+                    attempt: run.attempt,
+                    tracked_head,
+                    pr_url: url,
+                    owner,
+                    observed: &obs_rfc3339,
+                };
+                let owner_invalidated = invalidate_pr_owner_feedback_cache(
+                    db,
+                    &target,
+                    "invalid_head_ref_oid",
+                    &mut persistence,
+                )
+                .await;
+                let ci_invalidated = invalidate_pr_ci_observation_cache(
+                    db,
+                    &target,
+                    "invalid_head_ref_oid",
+                    &mut persistence,
+                )
+                .await;
+                if owner_invalidated
+                    && ci_invalidated
+                    && !persistence.is_run_invalidation_failed(&run.id, run.attempt)
+                {
+                    handled_run_keys.insert((run.id.clone(), run.attempt));
+                } else {
+                    any_run_skipped = true;
+                }
             }
             continue;
         }
@@ -598,6 +1164,45 @@ pub(crate) async fn watch_open_prs_with_locks(
                 pr.closed_at
             },
         ) else {
+            let tracked_head = run
+                .published_head
+                .as_deref()
+                .or(run.head.as_deref())
+                .unwrap_or_default();
+            if order_up_core::is_valid_git_sha1(tracked_head) {
+                let target = ObservationTarget {
+                    run_id: &run.id,
+                    attempt: run.attempt,
+                    tracked_head,
+                    pr_url: url,
+                    owner,
+                    observed: &obs_rfc3339,
+                };
+                let owner_invalidated = invalidate_pr_owner_feedback_cache(
+                    db,
+                    &target,
+                    "terminal_missing_timestamps",
+                    &mut persistence,
+                )
+                .await;
+                let ci_invalidated = invalidate_pr_ci_observation_cache(
+                    db,
+                    &target,
+                    "terminal_missing_timestamps",
+                    &mut persistence,
+                )
+                .await;
+                if owner_invalidated
+                    && ci_invalidated
+                    && !persistence.is_run_invalidation_failed(&run.id, run.attempt)
+                {
+                    handled_run_keys.insert((run.id.clone(), run.attempt));
+                } else {
+                    any_run_skipped = true;
+                }
+            } else {
+                any_run_skipped = true;
+            }
             continue;
         };
 
@@ -627,10 +1232,14 @@ pub(crate) async fn watch_open_prs_with_locks(
                 },
                 delivery,
             )
-            .await?;
+            .await
+            .map_err(|e| global_err(e.into()))?;
 
         if accepted {
             settled += 1;
+            handled_run_keys.insert((run.id.clone(), run.attempt));
+        } else {
+            any_run_skipped = true;
         }
     }
 
@@ -728,10 +1337,128 @@ pub(crate) async fn watch_open_prs_with_locks(
         }
     }
 
-    Ok(PrWatchOutcome {
+    // Reconcile durable PR observation taint:
+    // - Never clear a tainted `(run_id, attempt)` while it is still open and was
+    //   skipped without genuine refresh or explicit invalidation.
+    // - Never clear `Global` taint while any open PR was skipped or failed invalidation.
+    // - Track whether writing durable taint itself failed so the controller latches
+    //   its global in-memory fail-closed guard when SQLite cannot persist taint.
+    let (prev_taint, taint_read_failed) = match db.read_handle().pr_watch_taint_state().await {
+        Ok(state) => (state, false),
+        Err(read_err) => {
+            tracing::warn!(
+                error = %read_err,
+                "watch_open_prs: failed to read durable PR observation taint state; failing closed to global taint"
+            );
+            persistence.record_err(read_err);
+            (PrWatchTaintState::Global, true)
+        }
+    };
+    let next_taint = match &prev_taint {
+        PrWatchTaintState::Global => {
+            if !taint_read_failed
+                && persistence.first_err.is_none()
+                && persistence.failed_tainted_runs.is_empty()
+                && !any_run_skipped
+            {
+                PrWatchTaintState::Clear
+            } else {
+                PrWatchTaintState::Global
+            }
+        }
+        PrWatchTaintState::Clear | PrWatchTaintState::Runs(_) => {
+            let mut runs: BTreeSet<(String, i64)> = match &prev_taint {
+                PrWatchTaintState::Runs(existing) => existing
+                    .iter()
+                    .filter(|key| open_run_keys.contains(*key) && !handled_run_keys.contains(*key))
+                    .cloned()
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            runs.extend(persistence.failed_tainted_runs.iter().cloned());
+            if runs.is_empty() {
+                PrWatchTaintState::Clear
+            } else {
+                PrWatchTaintState::Runs(runs)
+            }
+        }
+    };
+
+    let mut durable_taint_write_failed = false;
+    match &next_taint {
+        PrWatchTaintState::Global => {
+            if prev_taint != PrWatchTaintState::Global || taint_read_failed {
+                if let Err(taint_err) = db
+                    .set_setting(
+                        PR_WATCH_OBSERVATIONS_TAINTED_KEY.to_owned(),
+                        json!({ "tainted": true }),
+                    )
+                    .await
+                {
+                    durable_taint_write_failed = true;
+                    tracing::warn!(
+                        error = %taint_err,
+                        "watch_open_prs: failed to persist durable global PR observation taint marker"
+                    );
+                    persistence.record_err(taint_err);
+                }
+            }
+        }
+        PrWatchTaintState::Runs(runs) => {
+            if prev_taint != next_taint {
+                if let Err(taint_err) = db
+                    .set_setting(
+                        PR_WATCH_OBSERVATIONS_TAINTED_KEY.to_owned(),
+                        encode_pr_watch_taint_runs(runs),
+                    )
+                    .await
+                {
+                    durable_taint_write_failed = true;
+                    tracing::warn!(
+                        error = %taint_err,
+                        "watch_open_prs: failed to persist durable PR observation taint marker"
+                    );
+                    persistence.record_err(taint_err);
+                }
+            }
+        }
+        PrWatchTaintState::Clear => {
+            if prev_taint != PrWatchTaintState::Clear {
+                if let Err(del_err) = db
+                    .delete_setting(PR_WATCH_OBSERVATIONS_TAINTED_KEY.to_owned())
+                    .await
+                {
+                    durable_taint_write_failed = true;
+                    persistence.record_err(del_err);
+                }
+            }
+        }
+    }
+
+    // Never emit `owner_changes` for any run that is tainted in `next_taint`, while
+    // preserving accepted owner changes for unrelated healthy PRs even when another
+    // PR encountered an isolated write failure.
+    owner_changes.retain(|obs| !next_taint.is_run_tainted(&obs.run_id, obs.attempt));
+
+    let outcome = PrWatchOutcome {
         settled,
         owner_changes,
-    })
+        observations_fully_refreshed: !any_run_skipped
+            && !taint_read_failed
+            && persistence.first_err.is_none()
+            && !next_taint.is_any_tainted(),
+        durable_taint_active: next_taint.is_any_tainted(),
+    };
+
+    if let Some(err) = persistence.first_err {
+        return Err(PrWatchError {
+            err,
+            needs_in_memory_global_taint: durable_taint_write_failed || taint_read_failed,
+            outcome,
+        });
+    }
+
+    Ok(outcome)
 }
 
 /// Inspect the oldest due abandoned publication for a late-appearing PR on GitHub.

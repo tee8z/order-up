@@ -27637,6 +27637,7 @@ async fn pr_advance_respects_execution_hold_fail_closed() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            parent_attempt: 1,
             target_id: "demo".to_owned(),
             pr_number: 78,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -27688,6 +27689,7 @@ async fn pr_advance_respects_execution_hold_fail_closed() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            parent_attempt: 1,
             target_id: "demo".to_owned(),
             pr_number: 78,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -27986,6 +27988,7 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            parent_attempt: 1,
             target_id: "demo".to_owned(),
             pr_number: 81,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -28196,9 +28199,50 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
     )
     .await
     .unwrap();
+    let batch_new_81 = order_up_core::pr_advance::review_batch_key(
+        &pr_url.to_ascii_lowercase(),
+        &pr_head,
+        &[8101],
+    );
+    let batch_collision_81 = order_up_core::pr_advance::review_batch_key(
+        &pr_url.to_ascii_lowercase(),
+        &pr_head,
+        &[8102],
+    );
+    let batch_paseo_collision_81 = order_up_core::pr_advance::review_batch_key(
+        &pr_url.to_ascii_lowercase(),
+        &pr_head,
+        &[8103],
+    );
+    let seed_parent_feedback = |run_id: String, review_id: u64, observed: &'static str| {
+        let db = h.db.clone();
+        let head = pr_head.clone();
+        async move {
+            db.upsert_pr_owner_feedback(order_up_db::UpsertPrOwnerFeedbackRequest {
+                run_id,
+                attempt: 1,
+                head,
+                pr_url: pr_url.to_owned(),
+                owner: "operator".to_owned(),
+                observed: observed.to_owned(),
+                reviews_json: json!([{
+                    "id": review_id,
+                    "state": "CHANGES_REQUESTED",
+                    "body": "Please fix",
+                    "submitted_at": "2026-12-29T12:00:00Z",
+                    "comments": []
+                }])
+                .to_string(),
+            })
+            .await
+            .unwrap();
+        }
+    };
+
     // A persisted row belonging to another repository in `run_provenance` whose task_spec
-    // names `example/demo/pull/81` and `batch-new-81` must be ignored by durable recovery
-    // (neither count toward the cap nor suppress `batch-new-81` as AlreadyHandled).
+    // names `example/demo/pull/81` and `batch_new_81` must be ignored by durable recovery
+    // (neither count toward the cap nor suppress `batch_new_81` as AlreadyHandled).
+    seed_parent_feedback(parent_run_id.clone(), 8101, "2026-12-29T12:01:00Z").await;
     let wrong_prov_run_id = uuid::Uuid::new_v4().to_string();
     h.db.insert_run_with_repository(
         order_up_db::InsertRunRequest {
@@ -28213,7 +28257,7 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
             stage_id: String::new(),
             stage_hash: None,
             stage_spec: None,
-            task_spec: Some(valid_auto_spec("batch-new-81")),
+            task_spec: Some(valid_auto_spec(&batch_new_81)),
             feedback_parent: None,
             attach_kind: None,
             initial_stage: "done".to_owned(),
@@ -28227,11 +28271,11 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
     // Reusing that other-repo run_id on collision must also propagate Conflict rather than
     // deduplicating against a contradictory provenance row.
     let mut prov_collision_input = cap_input(
-        "batch-new-81",
+        &batch_new_81,
         "fp-prov-collision-81",
         2,
         60,
-        Some(valid_auto_spec("batch-new-81")),
+        Some(valid_auto_spec(&batch_new_81)),
     );
     prov_collision_input.run_req.run_id = Some(wrong_prov_run_id);
     let prov_collision_req =
@@ -28261,7 +28305,7 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
             "pr_url": pr_url,
             "head_branch": REVISE_BRANCH,
             "queued_head": pr_head,
-            "auto_revise_batch_key": " batch-new-81 ",
+            "auto_revise_batch_key": format!(" {batch_new_81} "),
         }
     })
     .to_string();
@@ -28292,12 +28336,13 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
 
     // Reusing an unrelated existing run_id must propagate Conflict explicitly instead of
     // silently treating it as deduplication and consuming revision budget.
+    seed_parent_feedback(parent_run_id.clone(), 8102, "2026-12-29T12:02:00Z").await;
     let mut collision_input = cap_input(
-        "batch-collision-81",
+        &batch_collision_81,
         "fp-collision-81",
         2,
         60,
-        Some(valid_auto_spec("batch-collision-81")),
+        Some(valid_auto_spec(&batch_collision_81)),
     );
     collision_input.run_req.run_id = Some(parent_run_id.clone());
     let collision_req = order_up_db::AdmitAutoReviseRunRequest::try_new(collision_input).unwrap();
@@ -28362,6 +28407,7 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
     })
     .await
     .unwrap();
+    seed_parent_feedback(bound_parent_id.clone(), 8103, "2026-12-29T12:03:00Z").await;
     h.db.insert_run_with_paseo_binding(
         order_up_db::InsertRunRequest {
             run_id: Some(uuid::Uuid::new_v4().to_string()),
@@ -28386,18 +28432,18 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
             paseo_server_id: "srv_test".to_owned(),
             conversation_agent_id: "agent_collision_81".to_owned(),
             workspace_id: Some("wks_test".to_owned()),
-            submission_id: "auto-revise:batch-paseo-collision-81".to_owned(),
+            submission_id: format!("auto-revise:{batch_paseo_collision_81}"),
             mode: "managed".to_owned(),
         },
     )
     .await
     .unwrap();
     let mut paseo_collision_input = cap_input(
-        "batch-paseo-collision-81",
+        &batch_paseo_collision_81,
         "fp-paseo-collision-81",
         2,
         60,
-        Some(valid_auto_spec("batch-paseo-collision-81")),
+        Some(valid_auto_spec(&batch_paseo_collision_81)),
     );
     paseo_collision_input.parent_run_id = bound_parent_id.clone();
     paseo_collision_input.run_req.feedback_parent = Some(bound_parent_id);
@@ -28421,12 +28467,13 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
         "failed Paseo submission_id collision must not persist a ledger entry"
     );
 
+    seed_parent_feedback(parent_run_id.clone(), 8101, "2026-12-29T12:04:00Z").await;
     let req_cap_1 = order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
-        "batch-new-81",
+        &batch_new_81,
         "fp-new-81a",
         1,
         60,
-        Some(valid_auto_spec("batch-new-81")),
+        Some(valid_auto_spec(&batch_new_81)),
     ))
     .unwrap();
     let outcome_cap_1 = h.db.admit_auto_revise_run(req_cap_1).await.unwrap();
@@ -28440,11 +28487,11 @@ async fn pr_advance_durable_recovery_uses_pr_url_and_ignores_unrelated_tasks() {
 
     // With cap=2, admission succeeds (proving the decoy was NOT counted as a 2nd revision).
     let req_cap_2 = order_up_db::AdmitAutoReviseRunRequest::try_new(cap_input(
-        "batch-new-81",
+        &batch_new_81,
         "fp-new-81b",
         2,
         60,
-        Some(valid_auto_spec("batch-new-81")),
+        Some(valid_auto_spec(&batch_new_81)),
     ))
     .unwrap();
     let outcome_cap_2 = h.db.admit_auto_revise_run(req_cap_2).await.unwrap();
@@ -28575,6 +28622,7 @@ async fn pr_advance_stale_parent_preserves_settled_stage_and_ledger() {
                 initial_summary: "Auto-queued".to_owned(),
             },
             parent_run_id: parent_run_id.clone(),
+            parent_attempt: 1,
             target_id: "demo".to_owned(),
             pr_number: 82,
             normalized_pr_url: pr_url.to_ascii_lowercase(),
@@ -28680,6 +28728,25 @@ async fn expediter_shadow_sweep_classifies_drive_states_and_launches_paseo_threa
     // Seed an open PR with failing CI backdated by 20m.
     let (_main, pr_head) = seed_order_up_pr(&h, 92, REVISE_BRANCH);
     let pr_url = "https://github.com/example/demo/pull/92";
+    *h.github.head_sha.lock().unwrap() = pr_head.clone();
+    {
+        let failing_check = CheckRunSummary {
+            database_id: 101,
+            name: "cargo-test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(old_stamp.clone()),
+            details_url: "https://example.invalid/101".to_owned(),
+            workflow_run_id: Some(77),
+            run_attempt: Some(1),
+        };
+        let mut groups = BTreeMap::new();
+        groups.insert("cargo-test".to_owned(), vec![failing_check.clone()]);
+        *h.github.ci_report.lock().unwrap() = RequiredCiReport {
+            single_job_failures: vec![failing_check],
+            groups,
+        };
+    }
     let pr_run_id = uuid::Uuid::new_v4().to_string();
     h.db.insert_run_with_repository(
         order_up_db::InsertRunRequest {
@@ -28775,6 +28842,814 @@ async fn expediter_shadow_sweep_classifies_drive_states_and_launches_paseo_threa
     let tick3 = h.controller.run_tick(cancel, true).await.unwrap();
     assert_eq!(tick3.expediter_proposals_recorded, 0);
     assert!(h.paseo.replies.lock().unwrap().is_empty());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_total_pr_watch_write_failure_taints_sweeps_until_clean_refresh_recovers() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+    let old_stamp = order_up_core::format_utc_seconds(past);
+    h.db.mutations().clock().pin(Some(past));
+
+    let (_main, pr_head) = seed_order_up_pr(&h, 93, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/93";
+    *h.github.head_sha.lock().unwrap() = pr_head.clone();
+    {
+        let failing_check = CheckRunSummary {
+            database_id: 931,
+            name: "cargo-test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(old_stamp.clone()),
+            details_url: "https://example.invalid/931".to_owned(),
+            workflow_run_id: Some(79),
+            run_attempt: Some(1),
+        };
+        let mut groups = BTreeMap::new();
+        groups.insert("cargo-test".to_owned(), vec![failing_check.clone()]);
+        *h.github.ci_report.lock().unwrap() = RequiredCiReport {
+            single_job_failures: vec![failing_check],
+            groups,
+        };
+    }
+
+    let pr_run_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(pr_run_id.clone()),
+            issue_id: -91093,
+            identifier: "DEMO-93".to_owned(),
+            title: "Open PR with total write failure".to_owned(),
+            instructions: "PR work.".to_owned(),
+            fingerprint: "fp-exp-93".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #93 open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: pr_run_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: pr_run_id.clone(),
+        attempt: 1,
+        head: pr_head,
+        pr_url: pr_url.to_owned(),
+        observed: old_stamp.clone(),
+        checks_json: json!({
+            "931": {
+                "name": "cargo-test",
+                "completed": old_stamp,
+                "url": "https://example.invalid/931",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // Block BOTH pr_ci_observations updates (causing both persistence AND invalidation
+    // to fail) AND durable settings taint writes to verify the controller's in-memory
+    // taint latch prevents stale proposal use across subsequent ticks until refresh recovers.
+    h.db.exec_raw_sql_for_test(
+        "CREATE TRIGGER fail_all_ci_updates_93
+         BEFORE UPDATE ON pr_ci_observations
+         BEGIN
+             SELECT RAISE(ABORT, 'injected total ci failure 93');
+         END;"
+            .to_owned(),
+    )
+    .await
+    .unwrap();
+    h.db.exec_raw_sql_for_test(
+        "CREATE TRIGGER fail_taint_setting_insert_93
+         BEFORE INSERT ON settings
+         WHEN NEW.key = 'pr_watch_observations_tainted'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected taint setting failure 93');
+         END;"
+            .to_owned(),
+    )
+    .await
+    .unwrap();
+
+    // Tick 1: watch_open_prs fails completely -> in-memory taint suppresses stale proposal.
+    let tick1 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick1.expediter_proposals_recorded, 0);
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+
+    // Tick 2: still failing -> next_pr_watch was cleared so watch retries and stays tainted;
+    // stale CI row must still emit zero proposals.
+    let tick2 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick2.expediter_proposals_recorded, 0);
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+
+    // Tick 2b (skipped recovery watch): drop DB triggers, but corrupt `pending_pr_branch_update`
+    // for PR #93 so watch_open_prs returns Ok while skipping PR #93. In-memory taint MUST NOT
+    // clear after a skipped recovery watch, so stale observations remain ineligible.
+    h.db.exec_raw_sql_for_test("DROP TRIGGER fail_all_ci_updates_93;".to_owned())
+        .await
+        .unwrap();
+    h.db.exec_raw_sql_for_test("DROP TRIGGER fail_taint_setting_insert_93;".to_owned())
+        .await
+        .unwrap();
+    let pending_key = order_up_db::controller_store::pending_pr_branch_update_key(&pr_run_id, 1);
+    h.db.set_setting(pending_key.clone(), json!({ "corrupted": true }))
+        .await
+        .unwrap();
+    let tick2b = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(
+        tick2b.expediter_proposals_recorded, 0,
+        "skipped recovery watch with unreadable pending branch update must not clear in-memory taint"
+    );
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+
+    // Tick 3: remove corrupt pending intent -> watch_open_prs genuinely refreshes PR #93,
+    // clears in-memory taint, and records the valid proposal.
+    h.db.delete_setting(pending_key).await.unwrap();
+    let tick3 = h.controller.run_tick(cancel, true).await.unwrap();
+    assert_eq!(tick3.expediter_proposals_recorded, 1);
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_simultaneous_invalidation_and_taint_read_failure_keeps_controller_guarded() {
+    // Part A: `settings` is writable while `pr_watch_taint_state()` returns a read/decode error
+    // simultaneously with a CI invalidation failure. The watcher MUST NOT skip durable global
+    // taint persistence on the global-to-global branch AND MUST latch in-memory taint so stale
+    // evidence stays blocked even if reads recover with no durable taint row.
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let cancel = CancellationToken::new();
+        let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+            &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+        )
+        .unwrap();
+        let profile = &reg.targets["demo"];
+
+        let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+        let old_stamp = order_up_core::format_utc_seconds(past);
+        h.db.mutations().clock().pin(Some(past));
+
+        let (_main, pr_head) = seed_order_up_pr(&h, 94, REVISE_BRANCH);
+        let pr_url = "https://github.com/example/demo/pull/94";
+        *h.github.head_sha.lock().unwrap() = pr_head.clone();
+        {
+            let failing_check = CheckRunSummary {
+                database_id: 941,
+                name: "cargo-test".to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("FAILURE".to_owned()),
+                completed_at: Some(old_stamp.clone()),
+                details_url: "https://example.invalid/941".to_owned(),
+                workflow_run_id: Some(80),
+                run_attempt: Some(1),
+            };
+            let mut groups = BTreeMap::new();
+            groups.insert("cargo-test".to_owned(), vec![failing_check.clone()]);
+            *h.github.ci_report.lock().unwrap() = RequiredCiReport {
+                single_job_failures: vec![failing_check],
+                groups,
+            };
+        }
+
+        let pr_run_id = uuid::Uuid::new_v4().to_string();
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(pr_run_id.clone()),
+                issue_id: -91094,
+                identifier: "DEMO-94".to_owned(),
+                title: "Open PR with simultaneous invalidation and taint-read failure".to_owned(),
+                instructions: "PR work.".to_owned(),
+                fingerprint: "fp-exp-94".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: "PR #94 open.".to_owned(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: pr_run_id.clone(),
+            pr_url: Some(pr_url.to_owned()),
+            published_branch: Some(REVISE_BRANCH.to_owned()),
+            published_head: Some(pr_head.clone()),
+            head: Some(pr_head.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+            run_id: pr_run_id.clone(),
+            attempt: 1,
+            head: pr_head,
+            pr_url: pr_url.to_owned(),
+            observed: old_stamp.clone(),
+            checks_json: json!({
+                "941": {
+                    "name": "cargo-test",
+                    "completed": old_stamp,
+                    "url": "https://example.invalid/941",
+                    "active_failure": true
+                }
+            })
+            .to_string(),
+        })
+        .await
+        .unwrap();
+        h.db.mutations().clock().pin(None);
+
+        // Inject BOTH a CI update failure (failing persistence & invalidation) AND an
+        // unreadable BLOB in `settings["pr_watch_observations_tainted"]` so `pr_watch_taint_state`
+        // returns Err.
+        h.db.exec_raw_sql_for_test(
+            "CREATE TRIGGER fail_all_ci_updates_94
+             BEFORE UPDATE ON pr_ci_observations
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected ci failure 94');
+             END;"
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        h.db.exec_raw_sql_for_test(format!(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('{}', X'deadbeef');",
+            order_up_core::expediter::PR_WATCH_OBSERVATIONS_TAINTED_KEY
+        ))
+        .await
+        .unwrap();
+
+        let tick1 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert_eq!(tick1.expediter_proposals_recorded, 0);
+        assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+        assert_eq!(
+            h.db.setting_value(order_up_core::expediter::PR_WATCH_OBSERVATIONS_TAINTED_KEY)
+                .await
+                .unwrap(),
+            Some(json!({ "tainted": true })),
+            "transient taint-read failure + invalidation failure must still persist durable global taint"
+        );
+
+        // Simulate read recovery where no durable taint row exists in SQLite while PR #94
+        // still skips refresh (corrupt pending intent): in-memory taint MUST keep it guarded.
+        h.db.exec_raw_sql_for_test("DROP TRIGGER fail_all_ci_updates_94;".to_owned())
+            .await
+            .unwrap();
+        h.db.delete_setting(order_up_core::expediter::PR_WATCH_OBSERVATIONS_TAINTED_KEY.to_owned())
+            .await
+            .unwrap();
+        let pending_key =
+            order_up_db::controller_store::pending_pr_branch_update_key(&pr_run_id, 1);
+        h.db.set_setting(pending_key.clone(), json!({ "corrupted": true }))
+            .await
+            .unwrap();
+        let tick2 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert_eq!(
+            tick2.expediter_proposals_recorded, 0,
+            "in-memory taint latch must remain active after read recovery until genuine refresh"
+        );
+        assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+
+        // Clear corrupt pending intent -> genuine refresh clears taint and records 1 proposal.
+        h.db.delete_setting(pending_key).await.unwrap();
+        let tick3 = h.controller.run_tick(cancel, true).await.unwrap();
+        assert_eq!(tick3.expediter_proposals_recorded, 1);
+        assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+
+        close_writer(h.writer).await;
+    }
+
+    // Part B: same simultaneous failure when durable taint persistence is ALSO blocked.
+    {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let cancel = CancellationToken::new();
+        let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+            &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+        )
+        .unwrap();
+        let profile = &reg.targets["demo"];
+
+        let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+        let old_stamp = order_up_core::format_utc_seconds(past);
+        h.db.mutations().clock().pin(Some(past));
+
+        let (_main, pr_head) = seed_order_up_pr(&h, 94, REVISE_BRANCH);
+        let pr_url = "https://github.com/example/demo/pull/94";
+        *h.github.head_sha.lock().unwrap() = pr_head.clone();
+        {
+            let failing_check = CheckRunSummary {
+                database_id: 942,
+                name: "cargo-test".to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some("FAILURE".to_owned()),
+                completed_at: Some(old_stamp.clone()),
+                details_url: "https://example.invalid/942".to_owned(),
+                workflow_run_id: Some(81),
+                run_attempt: Some(1),
+            };
+            let mut groups = BTreeMap::new();
+            groups.insert("cargo-test".to_owned(), vec![failing_check.clone()]);
+            *h.github.ci_report.lock().unwrap() = RequiredCiReport {
+                single_job_failures: vec![failing_check],
+                groups,
+            };
+        }
+
+        let pr_run_id = uuid::Uuid::new_v4().to_string();
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(pr_run_id.clone()),
+                issue_id: -910942,
+                identifier: "DEMO-94B".to_owned(),
+                title: "Open PR with read+write taint failure".to_owned(),
+                instructions: "PR work.".to_owned(),
+                fingerprint: "fp-exp-94b".to_owned(),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "pr_open".to_owned(),
+                initial_summary: "PR #94 open.".to_owned(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: pr_run_id.clone(),
+            pr_url: Some(pr_url.to_owned()),
+            published_branch: Some(REVISE_BRANCH.to_owned()),
+            published_head: Some(pr_head.clone()),
+            head: Some(pr_head.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+            run_id: pr_run_id.clone(),
+            attempt: 1,
+            head: pr_head,
+            pr_url: pr_url.to_owned(),
+            observed: old_stamp.clone(),
+            checks_json: json!({
+                "942": {
+                    "name": "cargo-test",
+                    "completed": old_stamp,
+                    "url": "https://example.invalid/942",
+                    "active_failure": true
+                }
+            })
+            .to_string(),
+        })
+        .await
+        .unwrap();
+        h.db.mutations().clock().pin(None);
+
+        h.db.exec_raw_sql_for_test(
+            "CREATE TRIGGER fail_all_ci_updates_94b
+             BEFORE UPDATE ON pr_ci_observations
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected ci failure 94b');
+             END;"
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        h.db.exec_raw_sql_for_test(format!(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('{}', X'deadbeef');",
+            order_up_core::expediter::PR_WATCH_OBSERVATIONS_TAINTED_KEY
+        ))
+        .await
+        .unwrap();
+        h.db.exec_raw_sql_for_test(
+            "CREATE TRIGGER fail_taint_write_94b
+             BEFORE UPDATE ON settings
+             WHEN NEW.key = 'pr_watch_observations_tainted'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected taint write failure 94b');
+             END;"
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        h.db.exec_raw_sql_for_test(
+            "CREATE TRIGGER fail_taint_insert_94b
+             BEFORE INSERT ON settings
+             WHEN NEW.key = 'pr_watch_observations_tainted'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected taint insert failure 94b');
+             END;"
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+
+        let tick1 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert_eq!(tick1.expediter_proposals_recorded, 0);
+
+        // Recover reads with no durable taint row left in SQLite while skipping refresh.
+        h.db.exec_raw_sql_for_test("DROP TRIGGER fail_all_ci_updates_94b;".to_owned())
+            .await
+            .unwrap();
+        h.db.exec_raw_sql_for_test("DROP TRIGGER fail_taint_write_94b;".to_owned())
+            .await
+            .unwrap();
+        h.db.exec_raw_sql_for_test("DROP TRIGGER fail_taint_insert_94b;".to_owned())
+            .await
+            .unwrap();
+        h.db.delete_setting(order_up_core::expediter::PR_WATCH_OBSERVATIONS_TAINTED_KEY.to_owned())
+            .await
+            .unwrap();
+        let pending_key =
+            order_up_db::controller_store::pending_pr_branch_update_key(&pr_run_id, 1);
+        h.db.set_setting(pending_key.clone(), json!({ "corrupted": true }))
+            .await
+            .unwrap();
+        let tick2 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert_eq!(
+            tick2.expediter_proposals_recorded, 0,
+            "blocked taint write alongside read failure must latch controller in-memory taint"
+        );
+
+        h.db.delete_setting(pending_key).await.unwrap();
+        let tick3 = h.controller.run_tick(cancel, true).await.unwrap();
+        assert_eq!(tick3.expediter_proposals_recorded, 1);
+
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn expediter_isolated_pr_write_failure_preserves_healthy_owner_revision() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+    let old_stamp = order_up_core::format_utc_seconds(past);
+    h.db.mutations().clock().pin(Some(past));
+
+    // Seed PR #96 (healthy) and PR #95 (persistently failing CI write) pointing at the same
+    // valid commit so MockGitHub serves valid views for both open PRs.
+    let (_main, pr_head) = seed_order_up_pr(&h, 96, REVISE_BRANCH);
+    let failing_branch = "order-up/failing-95";
+    git_cmd(
+        &h.bare_repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{failing_branch}"),
+            &pr_head,
+        ],
+    );
+    git_cmd(&h.bare_repo, &["update-ref", "refs/pull/95/head", &pr_head]);
+    register_open_pr(&h.github, 95, failing_branch, &pr_head);
+    *h.github.head_sha.lock().unwrap() = pr_head.clone();
+
+    let pr_url_failing = "https://github.com/example/demo/pull/95";
+    let pr_url_healthy = "https://github.com/example/demo/pull/96";
+
+    let run_failing = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_paseo_binding_and_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(run_failing.clone()),
+            issue_id: -91095,
+            identifier: "DEMO-95".to_owned(),
+            title: "Open PR with persistent CI write failure".to_owned(),
+            instructions: "PR work.".to_owned(),
+            fingerprint: "fp-exp-95".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #95 open.".to_owned(),
+        },
+        order_up_db::CreatePaseoBindingRequest {
+            owner: "operator".to_owned(),
+            paseo_server_id: "srv_test".to_owned(),
+            conversation_agent_id: "agent-conv-95".to_owned(),
+            workspace_id: Some("wks_95".to_owned()),
+            submission_id: "sub-parent-95".to_owned(),
+            mode: "managed".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run_failing.clone(),
+        pr_url: Some(pr_url_failing.to_owned()),
+        published_branch: Some(failing_branch.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: run_failing.clone(),
+        attempt: 1,
+        head: pr_head.clone(),
+        pr_url: pr_url_failing.to_owned(),
+        observed: old_stamp.clone(),
+        checks_json: json!({
+            "951": {
+                "name": "cargo-test",
+                "completed": old_stamp,
+                "url": "https://example.invalid/951",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+
+    let run_healthy = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_paseo_binding_and_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(run_healthy.clone()),
+            issue_id: -91096,
+            identifier: "DEMO-96".to_owned(),
+            title: "Healthy open PR with owner revision request".to_owned(),
+            instructions: "PR work.".to_owned(),
+            fingerprint: "fp-exp-96".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #96 open.".to_owned(),
+        },
+        order_up_db::CreatePaseoBindingRequest {
+            owner: "operator".to_owned(),
+            paseo_server_id: "srv_test".to_owned(),
+            conversation_agent_id: "agent-conv-96".to_owned(),
+            workspace_id: Some("wks_96".to_owned()),
+            submission_id: "sub-parent-96".to_owned(),
+            mode: "managed".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: run_healthy.clone(),
+        pr_url: Some(pr_url_healthy.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // Block ALL updates on PR #95's CI observation row (so both persistence & invalidation fail
+    // for PR #95 only), while owner requests changes on both PRs.
+    h.db.exec_raw_sql_for_test(format!(
+        "CREATE TRIGGER fail_all_ci_updates_95
+         BEFORE UPDATE ON pr_ci_observations
+         WHEN OLD.run_id = '{run_failing}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected persistent ci failure 95');
+         END;"
+    ))
+    .await
+    .unwrap();
+    *h.github.owner_review_summary.lock().unwrap() = OwnerReviewSummary {
+        reviews: vec![order_up_adapters::github::OwnerReview {
+            id: 9601,
+            body: "Please tighten edge-case handling.".to_owned(),
+            submitted_at: "2026-12-30T10:00:00Z".to_owned(),
+            state: "CHANGES_REQUESTED".to_owned(),
+            comments: Vec::new(),
+        }],
+        approved_at: None,
+        ignored_non_owner: 0,
+    };
+
+    let tick = h.controller.run_tick(cancel, true).await.unwrap();
+    assert_eq!(
+        tick.auto_revisions_queued, 1,
+        "isolated write failure on PR #95 must NOT stall healthy PR #96 auto-revision"
+    );
+
+    let active_runs =
+        h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await
+            .unwrap();
+    let revise_runs: Vec<_> = active_runs
+        .iter()
+        .filter(|r| run_task_kind(r.task_spec.as_deref()).as_deref() == Some("pr-revise"))
+        .collect();
+    assert_eq!(revise_runs.len(), 1);
+    assert_eq!(
+        revise_runs[0].feedback_parent.as_deref(),
+        Some(run_healthy.as_str()),
+        "only healthy PR #96 may queue a pr-revise child run; tainted PR #95 must be excluded"
+    );
+
+    assert_eq!(
+        h.db.setting_value(order_up_core::expediter::PR_WATCH_OBSERVATIONS_TAINTED_KEY)
+            .await
+            .unwrap(),
+        Some(json!({
+            "tainted": true,
+            "runs": [{ "run_id": run_failing, "attempt": 1 }]
+        }))
+    );
+    let inputs =
+        h.db.read_handle()
+            .collect_expediter_inputs(&reg)
+            .await
+            .unwrap();
+    let failing_in = inputs
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == run_failing)
+        .unwrap();
+    let healthy_in = inputs
+        .run_inputs
+        .iter()
+        .find(|r| r.run_id == run_healthy)
+        .unwrap();
+    assert!(failing_in.ci_observation_invalid && failing_in.owner_feedback_invalid);
+    assert!(!healthy_in.ci_observation_invalid && !healthy_in.owner_feedback_invalid);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_blob_published_head_in_controller_tick_fails_closed_without_panicking() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+    let old_stamp = order_up_core::format_utc_seconds(past);
+    h.db.mutations().clock().pin(Some(past));
+
+    let (_main, pr_head) = seed_order_up_pr(&h, 97, REVISE_BRANCH);
+    let pr_url = "https://github.com/example/demo/pull/97";
+    *h.github.head_sha.lock().unwrap() = pr_head.clone();
+    {
+        let failing_check = CheckRunSummary {
+            database_id: 971,
+            name: "cargo-test".to_owned(),
+            status: "COMPLETED".to_owned(),
+            conclusion: Some("FAILURE".to_owned()),
+            completed_at: Some(old_stamp.clone()),
+            details_url: "https://example.invalid/971".to_owned(),
+            workflow_run_id: Some(82),
+            run_attempt: Some(1),
+        };
+        let mut groups = BTreeMap::new();
+        groups.insert("cargo-test".to_owned(), vec![failing_check.clone()]);
+        *h.github.ci_report.lock().unwrap() = RequiredCiReport {
+            single_job_failures: vec![failing_check],
+            groups,
+        };
+    }
+
+    let pr_run_id = uuid::Uuid::new_v4().to_string();
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some(pr_run_id.clone()),
+            issue_id: -91097,
+            identifier: "DEMO-97".to_owned(),
+            title: "Open PR with corrupt BLOB published_head".to_owned(),
+            instructions: "PR work.".to_owned(),
+            fingerprint: "fp-exp-97".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "PR #97 open.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: pr_run_id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(pr_head.clone()),
+        head: Some(pr_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: pr_run_id.clone(),
+        attempt: 1,
+        head: pr_head.clone(),
+        pr_url: pr_url.to_owned(),
+        observed: old_stamp.clone(),
+        checks_json: json!({
+            "971": {
+                "name": "cargo-test",
+                "completed": old_stamp,
+                "url": "https://example.invalid/971",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    // Corrupt published_head to a SQLite BLOB: controller tick must NOT panic and must fail
+    // closed with zero Expediter proposals.
+    h.db.exec_raw_sql_for_test(format!(
+        "UPDATE runs SET published_head = X'deadbeef' WHERE id = '{pr_run_id}';"
+    ))
+    .await
+    .unwrap();
+    let tick1 = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert_eq!(tick1.expediter_proposals_recorded, 0);
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+
+    // Repair published_head -> next tick refreshes observations, clears taint, and recovers.
+    h.db.exec_raw_sql_for_test(format!(
+        "UPDATE runs SET published_head = '{pr_head}' WHERE id = '{pr_run_id}';"
+    ))
+    .await
+    .unwrap();
+    let tick2 = h.controller.run_tick(cancel, true).await.unwrap();
+    assert_eq!(tick2.expediter_proposals_recorded, 1);
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
 
     close_writer(h.writer).await;
 }
@@ -29516,6 +30391,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
             },
             terminal_runs_count: 0,
             now_unix: 1000,
+            target_policies: BTreeMap::new(),
         }
     )
     .is_err());
@@ -29535,12 +30411,75 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
             },
             terminal_runs_count: 0,
             now_unix: 1000,
+            target_policies: BTreeMap::new(),
         }
     )
     .is_err());
 
     // 4. Direct writer submission and restored ledger parsing both scrub credential-bearing
-    // proposal/run reasons before persistence and API/Health exposure.
+    // proposal/run reasons before persistence and API/Health exposure (backed by a real run
+    // and valid failing CI observation so writer-side evidence revalidation has no mock bypass).
+    let reg = h.controller.config().load_registry();
+    let profile = &reg.targets["demo"];
+    let sec_head = "a".repeat(40);
+    let sec_pr_url = "https://github.com/example/demo/pull/91";
+    let sec_past = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+    let sec_stamp = order_up_core::format_utc_seconds(sec_past);
+    h.db.mutations().clock().pin(Some(sec_past));
+    h.db.insert_run_with_repository(
+        order_up_db::InsertRunRequest {
+            run_id: Some("r-sec".to_owned()),
+            issue_id: -91099,
+            identifier: "DEMO-SEC".to_owned(),
+            title: "Secret scrub backing run".to_owned(),
+            instructions: "Backing run for writer scrubbing check.".to_owned(),
+            fingerprint: "fp-r-sec-backing".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".to_owned(),
+            initial_summary: "Open PR #91.".to_owned(),
+        },
+        profile.repository.clone(),
+        profile.trusted_forge_authority(),
+    )
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: "r-sec".to_owned(),
+        pr_url: Some(sec_pr_url.to_owned()),
+        published_branch: Some(REVISE_BRANCH.to_owned()),
+        published_head: Some(sec_head.clone()),
+        head: Some(sec_head.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    h.db.upsert_pr_ci_observation(order_up_db::UpsertPrCiObservationRequest {
+        run_id: "r-sec".to_owned(),
+        attempt: 1,
+        head: sec_head.clone(),
+        pr_url: sec_pr_url.to_owned(),
+        observed: sec_stamp.clone(),
+        checks_json: json!({
+            "101": {
+                "name": "cargo-test",
+                "completed": sec_stamp,
+                "url": "https://example.invalid/101",
+                "active_failure": true
+            }
+        })
+        .to_string(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
     h.db.set_setting("execution_hold".to_owned(), json!({ "enabled": false }))
         .await
         .unwrap();
@@ -29551,7 +30490,12 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
     .await
     .unwrap();
     let direct_secret_prop = order_up_core::expediter::ExpediterProposal {
-        fingerprint: "fp-direct-secret".to_owned(),
+        fingerprint: order_up_core::expediter::proposal_fingerprint(
+            order_up_core::expediter::ExpediterActionKind::EnqueueReviseForCi,
+            "r-sec",
+            "pr_open",
+            &format!("attempt:1:ci:{sec_head}:cargo-test"),
+        ),
         run_id: "r-sec".to_owned(),
         identifier: "DEMO-SEC".to_owned(),
         target_id: "demo".to_owned(),
@@ -29585,6 +30529,9 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
             },
             terminal_runs_count: 0,
             now_unix,
+            target_policies: order_up_core::expediter::ExpediterTargetPolicy::map_from_registry(
+                &reg,
+            ),
         })
         .unwrap();
     let outcome = h.db.record_expediter_sweep(direct_req).await.unwrap();
@@ -29718,6 +30665,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
                 },
                 terminal_runs_count: 0,
                 now_unix,
+                target_policies: BTreeMap::new(),
             }
         )
         .is_err());
@@ -29733,6 +30681,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
                 },
                 terminal_runs_count: 0,
                 now_unix,
+                target_policies: BTreeMap::new(),
             }
         )
         .is_err());
@@ -29755,6 +30704,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
                 },
                 terminal_runs_count: 0,
                 now_unix,
+                target_policies: BTreeMap::new(),
             }
         )
         .is_err());
@@ -29908,7 +30858,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         head: head_sha.to_owned(),
         pr_url: pr_url.to_owned(),
         owner: "tee8z".to_owned(),
-        observed: order_up_core::format_utc_seconds(now),
+        observed: order_up_core::format_utc_seconds(now - time::Duration::seconds(5)),
         reviews_json: json!([{
             "id": 42,
             "state": "CHANGES_REQUESTED",
@@ -29975,7 +30925,7 @@ async fn expediter_owner_changes_respects_handled_batch_and_target_opt_out() {
         head: head_sha.to_owned(),
         pr_url: pr_url.to_owned(),
         owner: "tee8z".to_owned(),
-        observed: order_up_core::format_utc_seconds(now + time::Duration::seconds(5)),
+        observed: order_up_core::format_utc_seconds(now),
         reviews_json: json!([{
             "id": 99,
             "state": "CHANGES_REQUESTED",

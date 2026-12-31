@@ -129,6 +129,7 @@ pub(crate) async fn run_expediter_sweep(
     if now_unix <= 0 {
         return Ok(ExpediterPassReport::default());
     }
+    let now_nanos = now.unix_timestamp_nanos();
 
     let registry = config.load_registry();
     let pass_heads = controller.expediter_pass_heads().await?;
@@ -158,15 +159,21 @@ pub(crate) async fn run_expediter_sweep(
         &prev_state.cooldowns,
         &cfg,
         inputs.hold_active,
-        now_unix,
+        now,
     );
 
-    let sweep_req = RecordExpediterSweepRequest::try_new(RecordExpediterSweepInput {
-        config: cfg.clone(),
-        plan,
-        terminal_runs_count: inputs.terminal_runs_count,
-        now_unix,
-    })?;
+    let sweep_req = RecordExpediterSweepRequest::try_new_at_nanos(
+        RecordExpediterSweepInput {
+            config: cfg.clone(),
+            plan,
+            terminal_runs_count: inputs.terminal_runs_count,
+            now_unix,
+            target_policies: order_up_core::expediter::ExpediterTargetPolicy::map_from_registry(
+                &registry,
+            ),
+        },
+        now_nanos,
+    )?;
 
     let recorded = match db.record_expediter_sweep(sweep_req).await? {
         ExpediterSweepOutcome::Recorded(rec) => rec,

@@ -10,20 +10,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use order_up_core::config::ProjectRegistry;
 use order_up_core::expediter::{
-    parse_json_no_duplicate_keys, ExpediterConfig, ExpediterMode, ExpediterProposal,
-    ExpediterState, ExpediterSummary, ExpediterSweepPlan, ExpediterThreadState, OwnerAction,
-    RunDriveInput, WORKSTREAM_EXPEDITER_SETTING_KEY,
+    decode_ci_observation, decode_owner_feedback, evaluate_run_proposal_candidate,
+    parse_json_no_duplicate_keys, parse_pr_watch_tainted_str, sanitize_pr_url, ExpediterConfig,
+    ExpediterMode, ExpediterProposal, ExpediterState, ExpediterSummary, ExpediterSweepPlan,
+    ExpediterTargetPolicy, ExpediterThreadState, OwnerAction, PrWatchTaintState, RunDriveInput,
+    ValidCiObservation, ValidOwnerFeedback, PR_WATCH_OBSERVATIONS_TAINTED_KEY,
+    WORKSTREAM_EXPEDITER_SETTING_KEY,
 };
 use order_up_core::lessons::pr_revise_inputs;
 use order_up_core::pr_advance::{AutoReviseLedger, PR_AUTO_REVISE_SETTING_KEY};
-use order_up_core::settings::EXECUTION_HOLD;
-use order_up_core::{OrderUpError, Result};
+use order_up_core::settings::{parse_execution_hold_str, ExecutionHoldState, EXECUTION_HOLD};
+use order_up_core::{parse_strict_rfc3339_utc, OrderUpError, Result};
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::controller_store::{ControllerStore, ACTIVE_STAGES};
-use crate::store::OrderUpReadStore;
 use crate::write_db::OrderWriteError;
 
 fn db_err(err: sqlx::Error) -> OrderUpError {
@@ -34,18 +35,148 @@ fn normalize_pr_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-fn parse_rfc3339_unix(raw: &str) -> Option<i64> {
-    OffsetDateTime::parse(raw.trim(), &Rfc3339)
-        .ok()
-        .map(OffsetDateTime::unix_timestamp)
-}
-
-async fn setting_raw_text(conn: &mut SqliteConnection, key: &str) -> Result<Option<String>> {
+pub(crate) async fn setting_raw_text(
+    conn: &mut SqliteConnection,
+    key: &str,
+) -> Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)
         .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)
+}
+
+/// Strictly decodes `settings["execution_hold"]` from raw JSON text using the
+/// shared recursive duplicate-key-rejecting parser so input collection, sweep
+/// persistence, and auto-revise admission share identical fail-closed semantics.
+pub(crate) async fn read_execution_hold_strict(
+    conn: &mut SqliteConnection,
+) -> Result<ExecutionHoldState> {
+    let raw = setting_raw_text(conn, EXECUTION_HOLD.as_str()).await?;
+    Ok(parse_execution_hold_str(raw.as_deref()))
+}
+
+/// Strictly decodes `settings["pr_watch_observations_tainted"]` fail-closed.
+/// Unreadable rows fail closed to [`PrWatchTaintState::Global`].
+pub(crate) async fn read_pr_watch_tainted_strict(conn: &mut SqliteConnection) -> PrWatchTaintState {
+    match setting_raw_text(conn, PR_WATCH_OBSERVATIONS_TAINTED_KEY).await {
+        Ok(raw) => parse_pr_watch_tainted_str(raw.as_deref()),
+        Err(_) => PrWatchTaintState::Global,
+    }
+}
+
+/// Strictly resolves a run's tracked PR head (`COALESCE(published_head, head)`),
+/// matching `watch_open_prs` and observation writers exactly:
+/// - Only an absent (`NULL`) `published_head` may fall back to `head`.
+/// - Explicitly empty, padded, non-40-hex, or SQLite-unreadable (BLOB)
+///   `published_head` (or fallback `head`) is rejected fail-closed instead of
+///   trimming or falling back to an older `head`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedTrackedHead {
+    Valid(String),
+    Absent,
+    InvalidOrUnreadable,
+}
+
+pub(crate) fn resolve_tracked_pr_head(row: &sqlx::sqlite::SqliteRow) -> ResolvedTrackedHead {
+    let Ok(published_head) = row.try_get::<Option<String>, _>("published_head") else {
+        return ResolvedTrackedHead::InvalidOrUnreadable;
+    };
+    let Ok(head) = row.try_get::<Option<String>, _>("head") else {
+        return ResolvedTrackedHead::InvalidOrUnreadable;
+    };
+    let raw = match published_head {
+        Some(ph) => ph,
+        None => match head {
+            Some(h) => h,
+            None => return ResolvedTrackedHead::Absent,
+        },
+    };
+    if order_up_core::is_valid_git_sha1(&raw) {
+        ResolvedTrackedHead::Valid(raw)
+    } else {
+        ResolvedTrackedHead::InvalidOrUnreadable
+    }
+}
+
+enum DecodedCiObs {
+    Valid(ValidCiObservation),
+    Invalid,
+}
+
+enum CiObsRow {
+    Matched {
+        head: String,
+        norm_pr_url: String,
+        state: DecodedCiObs,
+    },
+    Corrupt,
+}
+
+fn decode_ci_obs_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> CiObsRow {
+    match (
+        row.try_get::<String, _>("head"),
+        row.try_get::<String, _>("pr_url"),
+    ) {
+        (Ok(obs_head), Ok(obs_pr_url)) => {
+            let observed: Option<String> = row.try_get("observed").ok();
+            let checks_raw: Option<String> = row.try_get("checks").ok();
+            let state = match observed
+                .as_deref()
+                .zip(checks_raw.as_deref())
+                .and_then(|(obs, checks)| decode_ci_observation(obs, checks))
+            {
+                Some(valid) => DecodedCiObs::Valid(valid),
+                None => DecodedCiObs::Invalid,
+            };
+            CiObsRow::Matched {
+                head: obs_head,
+                norm_pr_url: normalize_pr_url(&obs_pr_url),
+                state,
+            }
+        }
+        _ => CiObsRow::Corrupt,
+    }
+}
+
+pub(crate) enum DecodedOwnerFb {
+    Valid(ValidOwnerFeedback),
+    Invalid,
+}
+
+pub(crate) enum OwnerFbRow {
+    Matched {
+        head: String,
+        norm_pr_url: String,
+        state: DecodedOwnerFb,
+    },
+    Corrupt,
+}
+
+pub(crate) fn decode_owner_fb_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> OwnerFbRow {
+    match (
+        row.try_get::<String, _>("head"),
+        row.try_get::<String, _>("pr_url"),
+    ) {
+        (Ok(obs_head), Ok(obs_pr_url)) => {
+            let observed: Option<String> = row.try_get("observed").ok();
+            let reviews_raw: Option<String> = row.try_get("reviews").ok();
+            let state = match observed
+                .as_deref()
+                .zip(reviews_raw.as_deref())
+                .and_then(|(obs, reviews)| decode_owner_feedback(obs, reviews))
+            {
+                Some(valid) => DecodedOwnerFb::Valid(valid),
+                None => DecodedOwnerFb::Invalid,
+            };
+            OwnerFbRow::Matched {
+                head: obs_head,
+                norm_pr_url: normalize_pr_url(&obs_pr_url),
+                state,
+            }
+        }
+        _ => OwnerFbRow::Corrupt,
+    }
 }
 
 /// Strictly decodes `settings["workstream_expediter"]` from raw JSON text
@@ -121,14 +252,12 @@ pub async fn collect_expediter_inputs(
     conn: &mut SqliteConnection,
     registry: &ProjectRegistry,
 ) -> Result<ExpediterSweepInputs> {
-    let read = OrderUpReadStore;
-
-    // 1. Fail-closed `execution_hold` check (active or unreadable => held).
-    let hold_active = match read.setting_typed(conn, &EXECUTION_HOLD).await {
-        Ok(Some(hold)) => hold.enabled,
-        Ok(None) => false,
+    // 1. Fail-closed `execution_hold` check (active, malformed, or duplicate-key => held).
+    let hold_active = match read_execution_hold_strict(conn).await {
+        Ok(state) => state.is_held(),
         Err(_) => true,
     };
+    let pr_watch_tainted = read_pr_watch_tainted_strict(conn).await;
 
     // Read raw JSON text so duplicate keys never silently collapse.
     let existing_state_raw_text = setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await?;
@@ -159,7 +288,7 @@ pub async fn collect_expediter_inputs(
 
     // 4. Load non-terminal, non-cancelled runs.
     let open_rows = sqlx::query(
-        "SELECT id, identifier, target_id, stage, attempt, cancel, updated, created,
+        "SELECT id, identifier, target_id, stage, attempt, cancel, updated,
                 pr_url, published_head, head, task_spec
          FROM runs
          WHERE cancel = 0
@@ -174,11 +303,13 @@ pub async fn collect_expediter_inputs(
     // and `admit_auto_revise_run`).
     let mut active_revise_urls: BTreeSet<String> = BTreeSet::new();
     for row in &open_rows {
-        let stage: String = row.get("stage");
+        let Ok(stage) = row.try_get::<String, _>("stage") else {
+            continue;
+        };
         if !ACTIVE_STAGES.contains(&stage.as_str()) || stage == "pr_open" {
             continue;
         }
-        let task_spec: Option<String> = row.get("task_spec");
+        let task_spec: Option<String> = row.try_get("task_spec").ok().flatten();
         if let Some(rv) = pr_revise_inputs(task_spec.as_deref()) {
             let norm = normalize_pr_url(&rv.pr_url);
             if !norm.is_empty() {
@@ -227,31 +358,19 @@ pub async fn collect_expediter_inputs(
                 .await
                 .map_err(db_err)?;
         for row in q_rows {
-            let rid: String = row.get("run_id");
-            let att: i64 = row.get("attempt");
-            pending_questions.insert((rid, att));
+            if let (Ok(rid), Ok(att)) = (
+                row.try_get::<String, _>("run_id"),
+                row.try_get::<i64, _>("attempt"),
+            ) {
+                pending_questions.insert((rid, att));
+            }
         }
     }
 
-    // 7. Cached PR CI observations (`pr_ci_observations`), decoded strictly (no
-    // duplicate JSON keys, strict boolean `active_failure` when present; absent
-    // legacy marker still counts as active; malformed markers or active entries
-    // without a usable check name preserve an explicit `Invalid` state so matching
-    // runs suppress BOTH `EnqueueReviseForCi` and clean-CI `NudgeOwnerOrAutoLand`).
-    struct ValidCiObs {
-        failed_names: Vec<String>,
-        failed_since_unix: Option<i64>,
-    }
-    enum DecodedCiObs {
-        Valid(ValidCiObs),
-        Invalid,
-    }
-    struct CiObs {
-        head: String,
-        norm_pr_url: String,
-        state: DecodedCiObs,
-    }
-    let mut ci_by_run: BTreeMap<(String, i64), CiObs> = BTreeMap::new();
+    // 7. Cached PR CI observations (`pr_ci_observations`), decoded strictly through
+    // the shared `order_up_core::expediter::decode_ci_observation` boundary without
+    // panicking on corrupt SQLite column types.
+    let mut ci_by_run: BTreeMap<(String, i64), CiObsRow> = BTreeMap::new();
     if has_table(conn, "pr_ci_observations").await? {
         let ci_rows = sqlx::query(
             "SELECT run_id, attempt, head, pr_url, observed, checks FROM pr_ci_observations",
@@ -260,106 +379,74 @@ pub async fn collect_expediter_inputs(
         .await
         .map_err(db_err)?;
         for row in ci_rows {
-            let rid: String = row.get("run_id");
-            let att: i64 = row.get("attempt");
-            let obs_head: String = row.get("head");
-            let obs_pr_url: String = row.get("pr_url");
-            let observed: String = row.get("observed");
-            let checks_raw: String = row.get("checks");
-            let state = match decode_ci_observation_checks(&checks_raw) {
-                Some((failed_names, earliest_completed)) => DecodedCiObs::Valid(ValidCiObs {
-                    failed_names,
-                    failed_since_unix: earliest_completed.or_else(|| parse_rfc3339_unix(&observed)),
-                }),
-                None => DecodedCiObs::Invalid,
+            let (Ok(rid), Ok(att)) = (
+                row.try_get::<String, _>("run_id"),
+                row.try_get::<i64, _>("attempt"),
+            ) else {
+                continue;
             };
-            ci_by_run.insert(
-                (rid, att),
-                CiObs {
-                    head: obs_head.trim().to_owned(),
-                    norm_pr_url: normalize_pr_url(&obs_pr_url),
-                    state,
-                },
-            );
+            ci_by_run.insert((rid, att), decode_ci_obs_sqlite_row(&row));
         }
     }
 
-    // 8. Cached owner review feedback (`pr_owner_feedback`), strictly decoded and
-    // matched against current `tracked_head` and `pr_url`, preserving exact
-    // `CHANGES_REQUESTED` review IDs and an explicit `Invalid` state on malformed
-    // observations so invalid evidence is never mistaken for clean review state.
-    struct ValidOwnerFb {
-        has_changes_requested: bool,
-        changes_requested_review_ids: Vec<u64>,
-    }
-    enum DecodedOwnerFb {
-        Valid(ValidOwnerFb),
-        Invalid,
-    }
-    struct OwnerFbObs {
-        head: String,
-        norm_pr_url: String,
-        state: DecodedOwnerFb,
-    }
-    let mut owner_fb_by_run: BTreeMap<(String, i64), OwnerFbObs> = BTreeMap::new();
+    // 8. Cached owner review feedback (`pr_owner_feedback`), decoded strictly
+    // through `order_up_core::expediter::decode_owner_feedback` (including
+    // `observed`) without panicking on corrupt SQLite column types.
+    let mut owner_fb_by_run: BTreeMap<(String, i64), OwnerFbRow> = BTreeMap::new();
     if has_table(conn, "pr_owner_feedback").await? {
-        let fb_rows =
-            sqlx::query("SELECT run_id, attempt, head, pr_url, reviews FROM pr_owner_feedback")
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(db_err)?;
+        let fb_rows = sqlx::query(
+            "SELECT run_id, attempt, head, pr_url, observed, reviews FROM pr_owner_feedback",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
         for row in fb_rows {
-            let rid: String = row.get("run_id");
-            let att: i64 = row.get("attempt");
-            let obs_head: String = row.get("head");
-            let obs_pr_url: String = row.get("pr_url");
-            let reviews_raw: String = row.get("reviews");
-            let state = match decode_owner_feedback_reviews(&reviews_raw) {
-                Some((has_changes_requested, changes_requested_review_ids)) => {
-                    DecodedOwnerFb::Valid(ValidOwnerFb {
-                        has_changes_requested,
-                        changes_requested_review_ids,
-                    })
-                }
-                None => DecodedOwnerFb::Invalid,
+            let (Ok(rid), Ok(att)) = (
+                row.try_get::<String, _>("run_id"),
+                row.try_get::<i64, _>("attempt"),
+            ) else {
+                continue;
             };
-            owner_fb_by_run.insert(
-                (rid, att),
-                OwnerFbObs {
-                    head: obs_head.trim().to_owned(),
-                    norm_pr_url: normalize_pr_url(&obs_pr_url),
-                    state,
-                },
-            );
+            owner_fb_by_run.insert((rid, att), decode_owner_fb_sqlite_row(&row));
         }
     }
 
-    // 9. Assemble pure `RunDriveInput` entries.
+    // 9. Assemble pure `RunDriveInput` entries without panicking on corrupt rows.
     let mut run_inputs = Vec::with_capacity(open_rows.len());
     for row in open_rows {
-        let run_id: String = row.get("id");
-        let identifier: String = row.get("identifier");
-        let target_id: String = row.get("target_id");
-        let stage: String = row.get("stage");
-        let attempt: i64 = row.get("attempt");
-        let cancel: i64 = row.get("cancel");
-        let updated: String = row.get("updated");
-        let created: String = row.get("created");
-        let pr_url: Option<String> = row.get("pr_url");
-        let published_head: Option<String> = row.get("published_head");
-        let head: Option<String> = row.get("head");
-        let tracked_head = published_head
+        let (Ok(run_id), Ok(identifier), Ok(target_id), Ok(stage), Ok(attempt), Ok(cancel)) = (
+            row.try_get::<String, _>("id"),
+            row.try_get::<String, _>("identifier"),
+            row.try_get::<String, _>("target_id"),
+            row.try_get::<String, _>("stage"),
+            row.try_get::<i64, _>("attempt"),
+            row.try_get::<i64, _>("cancel"),
+        ) else {
+            continue;
+        };
+        let updated: Option<String> = row.try_get("updated").ok();
+        let (pr_url, pr_url_unreadable) = match row.try_get::<Option<String>, _>("pr_url") {
+            Ok(v) => (v, false),
+            Err(_) => (None, true),
+        };
+        let head: Option<String> = row
+            .try_get::<Option<String>, _>("head")
+            .ok()
+            .flatten()
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                head.as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-        let updated_unix = parse_rfc3339_unix(&updated)
-            .or_else(|| parse_rfc3339_unix(&created))
-            .unwrap_or(0);
+            .filter(|s| !s.is_empty());
+        let (tracked_head, head_invalid) = match resolve_tracked_pr_head(&row) {
+            ResolvedTrackedHead::Valid(h) => (Some(h), false),
+            ResolvedTrackedHead::Absent => (None, false),
+            ResolvedTrackedHead::InvalidOrUnreadable => (None, true),
+        };
+        // Strictly parse `runs.updated` without falling back to `runs.created` or
+        // epoch 0; malformed/missing `updated` marks `updated_invalid = true`.
+        let (updated_unix, updated_nanos, updated_invalid) =
+            match updated.as_deref().and_then(parse_strict_rfc3339_utc) {
+                Some(dt) => (dt.unix_timestamp(), Some(dt.unix_timestamp_nanos()), false),
+                None => (0, None, true),
+            };
 
         let norm_pr = pr_url
             .as_deref()
@@ -371,51 +458,109 @@ pub async fn collect_expediter_inputs(
             .as_deref()
             .is_some_and(|u| active_revise_urls.contains(u));
 
-        let (failing_ci_checks, ci_failed_since_unix, ci_observation_invalid) = match (
+        let (
+            failing_ci_checks,
+            ci_failed_since_unix,
+            ci_failed_since_nanos,
+            ci_failed_latest_nanos,
+            ci_observed_nanos,
+            ci_observation_invalid,
+        ) = match (
             ci_by_run.remove(&(run_id.clone(), attempt)),
             tracked_head.as_deref(),
             norm_pr.as_deref(),
         ) {
-            (Some(obs), Some(cur_head), Some(cur_url))
-                if obs.head == cur_head && obs.norm_pr_url == cur_url =>
-            {
-                match obs.state {
-                    DecodedCiObs::Valid(valid) => {
-                        (valid.failed_names, valid.failed_since_unix, false)
-                    }
-                    DecodedCiObs::Invalid => (Vec::new(), None, true),
+            (Some(CiObsRow::Corrupt), _, _) => (Vec::new(), None, None, None, None, true),
+            (
+                Some(CiObsRow::Matched {
+                    head,
+                    norm_pr_url,
+                    state,
+                }),
+                Some(cur_head),
+                Some(cur_url),
+            ) if head == cur_head && norm_pr_url == cur_url => match state {
+                DecodedCiObs::Valid(valid) => {
+                    let earliest_unix = valid
+                        .earliest_completed_nanos
+                        .and_then(|ns| i64::try_from(ns.div_euclid(1_000_000_000)).ok());
+                    (
+                        valid.failed_names,
+                        earliest_unix,
+                        valid.earliest_completed_nanos,
+                        valid.latest_completed_nanos,
+                        Some(valid.observed_nanos),
+                        false,
+                    )
                 }
-            }
-            _ => (Vec::new(), None, false),
+                DecodedCiObs::Invalid => (Vec::new(), None, None, None, None, true),
+            },
+            _ => (Vec::new(), None, None, None, None, false),
         };
-        let (has_unhandled_owner_changes, owner_feedback_invalid) = match (
+        let (
+            has_unhandled_owner_changes,
+            owner_feedback_observed_nanos,
+            owner_feedback_latest_submitted_nanos,
+            owner_feedback_invalid,
+        ) = match (
             owner_fb_by_run.get(&(run_id.clone(), attempt)),
             tracked_head.as_deref(),
             norm_pr.as_deref(),
         ) {
-            (Some(obs), Some(cur_head), Some(cur_url))
-                if obs.head == cur_head && obs.norm_pr_url == cur_url =>
-            {
-                match &obs.state {
-                    DecodedOwnerFb::Valid(valid) if valid.has_changes_requested => {
-                        let batch_already_handled = !auto_revise_budget_unreadable
-                            && !valid.changes_requested_review_ids.is_empty()
-                            && auto_revise_ledger.get(cur_url).is_some_and(|rec| {
-                                let key = order_up_core::pr_advance::review_batch_key(
-                                    cur_url,
-                                    cur_head,
-                                    &valid.changes_requested_review_ids,
-                                );
-                                rec.handled_batches.iter().any(|k| k == &key)
-                            });
-                        (!batch_already_handled, false)
-                    }
-                    DecodedOwnerFb::Valid(_) => (false, false),
-                    DecodedOwnerFb::Invalid => (false, true),
+            (Some(OwnerFbRow::Corrupt), _, _) => (false, None, None, true),
+            (
+                Some(OwnerFbRow::Matched {
+                    head,
+                    norm_pr_url,
+                    state,
+                }),
+                Some(cur_head),
+                Some(cur_url),
+            ) if head == cur_head && norm_pr_url == cur_url => match state {
+                DecodedOwnerFb::Valid(valid) if valid.has_changes_requested => {
+                    let batch_already_handled = !auto_revise_budget_unreadable
+                        && !valid.changes_requested_review_ids.is_empty()
+                        && auto_revise_ledger.get(cur_url).is_some_and(|rec| {
+                            let key = order_up_core::pr_advance::review_batch_key(
+                                cur_url,
+                                cur_head,
+                                &valid.changes_requested_review_ids,
+                            );
+                            rec.handled_batches.iter().any(|k| k == &key)
+                        });
+                    (
+                        !batch_already_handled,
+                        Some(valid.observed_nanos),
+                        valid.latest_submitted_nanos,
+                        false,
+                    )
                 }
-            }
-            _ => (false, false),
+                DecodedOwnerFb::Valid(valid) => (
+                    false,
+                    Some(valid.observed_nanos),
+                    valid.latest_submitted_nanos,
+                    false,
+                ),
+                DecodedOwnerFb::Invalid => (false, None, None, true),
+            },
+            _ => (false, None, None, false),
         };
+        let has_pending_branch_update = if stage == "pr_open" {
+            crate::controller_store::has_pending_pr_branch_update_row(conn, &run_id, attempt)
+                .await
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        let pr_open_metadata_invalid = stage == "pr_open"
+            && (head_invalid
+                || pr_url_unreadable
+                || tracked_head.is_none()
+                || norm_pr.is_none()
+                || pr_watch_tainted.is_run_tainted(&run_id, attempt)
+                || has_pending_branch_update);
+        let ci_observation_invalid = ci_observation_invalid || pr_open_metadata_invalid;
+        let owner_feedback_invalid = owner_feedback_invalid || pr_open_metadata_invalid;
 
         let profile = registry.targets.get(&target_id);
         let auto_bounds_enabled = profile.is_some_and(|p| p.merge.active_auto_bounds().is_some());
@@ -443,8 +588,11 @@ pub async fn collect_expediter_inputs(
             identifier,
             target_id,
             stage,
+            attempt,
             cancel: cancel != 0,
             updated_unix,
+            updated_nanos,
+            updated_invalid,
             pr_url,
             tracked_head,
             reviewed_head: head,
@@ -453,8 +601,13 @@ pub async fn collect_expediter_inputs(
             has_active_revise_run,
             failing_ci_checks,
             ci_failed_since_unix,
+            ci_failed_since_nanos,
+            ci_failed_latest_nanos,
+            ci_observed_nanos,
             ci_observation_invalid,
             has_unhandled_owner_changes,
+            owner_feedback_observed_nanos,
+            owner_feedback_latest_submitted_nanos,
             owner_feedback_invalid,
             auto_revise_enabled,
             auto_revise_cap_reached,
@@ -478,6 +631,9 @@ pub struct RecordExpediterSweepInput {
     pub plan: ExpediterSweepPlan,
     pub terminal_runs_count: u32,
     pub now_unix: i64,
+    /// Per-target policy knobs from the active registry so the sole writer
+    /// re-evaluates exact live proposal reasons with planner precedence.
+    pub target_policies: BTreeMap<String, ExpediterTargetPolicy>,
 }
 
 /// Validated, non-`Clone` admission token consumed by [`record_expediter_sweep`].
@@ -485,6 +641,7 @@ pub struct RecordExpediterSweepInput {
 /// Direct struct construction bypasses validation and fails to compile:
 ///
 /// ```compile_fail
+/// use std::collections::BTreeMap;
 /// use order_up_core::expediter::{ExpediterConfig, ExpediterSweepPlan};
 /// use order_up_db::RecordExpediterSweepRequest;
 ///
@@ -494,6 +651,8 @@ pub struct RecordExpediterSweepInput {
 ///         plan: ExpediterSweepPlan::default(),
 ///         terminal_runs_count: 0,
 ///         now_unix: 1,
+///         now_nanos: 1_000_000_000,
+///         target_policies: BTreeMap::new(),
 ///     };
 /// }
 /// ```
@@ -514,14 +673,28 @@ pub struct RecordExpediterSweepRequest {
     plan: ExpediterSweepPlan,
     terminal_runs_count: u32,
     now_unix: i64,
+    now_nanos: i128,
+    target_policies: BTreeMap<String, ExpediterTargetPolicy>,
 }
 
 impl RecordExpediterSweepRequest {
-    pub fn try_new(mut input: RecordExpediterSweepInput) -> Result<Self> {
+    pub fn try_new(input: RecordExpediterSweepInput) -> Result<Self> {
+        let now_nanos = i128::from(input.now_unix) * 1_000_000_000;
+        Self::try_new_at_nanos(input, now_nanos)
+    }
+
+    /// Builds a validated sweep admission token carrying exact nanosecond
+    /// `now_nanos` (whose whole-second floor must match `input.now_unix`).
+    pub fn try_new_at_nanos(mut input: RecordExpediterSweepInput, now_nanos: i128) -> Result<Self> {
         input.config.validate()?;
         if input.now_unix <= 0 {
             return Err(OrderUpError::InvalidData(
                 "expediter sweep requires positive now_unix".to_owned(),
+            ));
+        }
+        if now_nanos.div_euclid(1_000_000_000) != i128::from(input.now_unix) {
+            return Err(OrderUpError::InvalidData(
+                "expediter sweep `now_nanos` must match `now_unix`".to_owned(),
             ));
         }
         if input.config.mode == ExpediterMode::Off && !input.plan.proposals.is_empty() {
@@ -573,8 +746,388 @@ impl RecordExpediterSweepRequest {
             plan: input.plan,
             terminal_runs_count: input.terminal_runs_count,
             now_unix: input.now_unix,
+            now_nanos,
+            target_policies: input.target_policies,
         })
     }
+}
+
+/// Revalidates one planned proposal against live in-transaction SQLite rows
+/// and carried target policies by rebuilding the live [`RunDriveInput`] and
+/// invoking the shared [`evaluate_run_proposal_candidate`] evaluator.
+///
+/// Guarantees exact agreement with planner precedence, reason strings,
+/// fingerprints, strict tracked-head fallback, taint, ledger readability,
+/// and nanosecond thresholds.
+async fn proposal_has_fresh_writer_evidence(
+    conn: &mut SqliteConnection,
+    cfg: &ExpediterConfig,
+    target_policies: &BTreeMap<String, ExpediterTargetPolicy>,
+    prop: &ExpediterProposal,
+    now_nanos: i128,
+) -> Result<bool> {
+    let run_row = sqlx::query(
+        "SELECT identifier, target_id, stage, attempt, cancel, updated, pr_url, published_head, head
+         FROM runs
+         WHERE id = ?",
+    )
+    .bind(&prop.run_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some(row) = run_row else {
+        return Ok(false);
+    };
+    let (Ok(identifier), Ok(target_id), Ok(stage), Ok(attempt), Ok(cancel)) = (
+        row.try_get::<String, _>("identifier"),
+        row.try_get::<String, _>("target_id"),
+        row.try_get::<String, _>("stage"),
+        row.try_get::<i64, _>("attempt"),
+        row.try_get::<i64, _>("cancel"),
+    ) else {
+        return Ok(false);
+    };
+    if cancel != 0
+        || matches!(
+            stage.as_str(),
+            "done" | "merged" | "closed" | "cancelled" | "superseded" | "abandoned"
+        )
+    {
+        return Ok(false);
+    }
+    if order_up_core::land_queue::scrub_secrets(&identifier) != prop.identifier
+        || order_up_core::land_queue::scrub_secrets(&target_id) != prop.target_id
+    {
+        return Ok(false);
+    }
+
+    let Ok(pr_url) = row.try_get::<Option<String>, _>("pr_url") else {
+        return Ok(false);
+    };
+    let (tracked_head, head_invalid) = match resolve_tracked_pr_head(&row) {
+        ResolvedTrackedHead::Valid(h) => (Some(h), false),
+        ResolvedTrackedHead::Absent => (None, false),
+        ResolvedTrackedHead::InvalidOrUnreadable => (None, true),
+    };
+    let norm_pr = pr_url
+        .as_deref()
+        .map(normalize_pr_url)
+        .filter(|s| !s.is_empty());
+    let live_sanitized_url = pr_url
+        .as_deref()
+        .map(|u| normalize_pr_url(&sanitize_pr_url(u)))
+        .filter(|s| !s.is_empty());
+    let prop_sanitized_url = prop
+        .pr_url
+        .as_deref()
+        .map(|u| normalize_pr_url(&sanitize_pr_url(u)))
+        .filter(|s| !s.is_empty());
+    if prop_sanitized_url != live_sanitized_url {
+        return Ok(false);
+    }
+
+    let updated: Option<String> = row.try_get("updated").ok();
+    let (updated_unix, updated_nanos, updated_invalid) =
+        match updated.as_deref().and_then(parse_strict_rfc3339_utc) {
+            Some(dt) => (dt.unix_timestamp(), Some(dt.unix_timestamp_nanos()), false),
+            None => (0, None, true),
+        };
+
+    // Live pending worker question check for `(run_id, attempt)`.
+    let has_pending_question = if has_table(conn, "run_questions").await? {
+        let cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM run_questions
+             WHERE run_id = ? AND attempt = ? AND status = 'pending'",
+        )
+        .bind(&prop.run_id)
+        .bind(attempt)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        cnt > 0
+    } else {
+        false
+    };
+
+    // Live active Land Queue check (by `run_id` or normalized `pr_url`).
+    let mut in_active_land_queue = false;
+    if has_table(conn, "land_queue").await? {
+        let lq_rows = sqlx::query(
+            "SELECT pr_url, run_id FROM land_queue
+             WHERE state IN ('queued', 'blocked', 'rebasing', 'verifying', 'waiting_checks', 'merging')",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        for lq_row in lq_rows {
+            let Ok(lq_url) = lq_row.try_get::<String, _>("pr_url") else {
+                return Ok(false);
+            };
+            let Ok(lq_rid) = lq_row.try_get::<Option<String>, _>("run_id") else {
+                return Ok(false);
+            };
+            if lq_rid.as_deref() == Some(prop.run_id.as_str())
+                || norm_pr
+                    .as_deref()
+                    .is_some_and(|u| normalize_pr_url(&lq_url) == u)
+            {
+                in_active_land_queue = true;
+                break;
+            }
+        }
+    }
+
+    // Live active `pr-revise` run conflict check for this PR URL.
+    let mut has_active_revise_run = false;
+    if let Some(cur_url) = norm_pr.as_deref() {
+        let active_rows = sqlx::query(
+            "SELECT stage, task_spec
+             FROM runs
+             WHERE cancel = 0 AND stage != 'pr_open'
+               AND stage NOT IN ('done', 'merged', 'closed', 'cancelled', 'superseded', 'abandoned')",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        for active_row in active_rows {
+            let Ok(active_stage) = active_row.try_get::<String, _>("stage") else {
+                return Ok(false);
+            };
+            if !ACTIVE_STAGES.contains(&active_stage.as_str()) {
+                continue;
+            }
+            let Ok(active_spec) = active_row.try_get::<Option<String>, _>("task_spec") else {
+                return Ok(false);
+            };
+            if let Some(rv) = pr_revise_inputs(active_spec.as_deref()) {
+                if normalize_pr_url(&rv.pr_url) == cur_url {
+                    has_active_revise_run = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Live auto-revise ledger decoded strictly from raw text.
+    let (auto_revise_ledger, auto_revise_budget_unreadable) =
+        match setting_raw_text(conn, PR_AUTO_REVISE_SETTING_KEY).await {
+            Ok(None) => (AutoReviseLedger::default(), false),
+            Ok(Some(raw_text)) => match parse_json_no_duplicate_keys(&raw_text)
+                .and_then(|val| AutoReviseLedger::try_parse(Some(&val)))
+            {
+                Ok(parsed) => (parsed, false),
+                Err(_) => (AutoReviseLedger::default(), true),
+            },
+            Err(_) => (AutoReviseLedger::default(), true),
+        };
+
+    let pr_watch_tainted = read_pr_watch_tainted_strict(conn).await;
+
+    // Live CI observation row decoded through the exact shared decoder.
+    let ci_row = if has_table(conn, "pr_ci_observations").await? {
+        sqlx::query(
+            "SELECT head, pr_url, observed, checks
+             FROM pr_ci_observations
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(&prop.run_id)
+        .bind(attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?
+    } else {
+        None
+    };
+    let (
+        failing_ci_checks,
+        ci_failed_since_unix,
+        ci_failed_since_nanos,
+        ci_failed_latest_nanos,
+        ci_observed_nanos,
+        ci_observation_invalid,
+    ) = match (
+        ci_row.as_ref().map(decode_ci_obs_sqlite_row),
+        tracked_head.as_deref(),
+        norm_pr.as_deref(),
+    ) {
+        (Some(CiObsRow::Corrupt), _, _) => (Vec::new(), None, None, None, None, true),
+        (
+            Some(CiObsRow::Matched {
+                head,
+                norm_pr_url,
+                state,
+            }),
+            Some(cur_head),
+            Some(cur_url),
+        ) if head == cur_head && norm_pr_url == cur_url => match state {
+            DecodedCiObs::Valid(valid) => {
+                let earliest_unix = valid
+                    .earliest_completed_nanos
+                    .and_then(|ns| i64::try_from(ns.div_euclid(1_000_000_000)).ok());
+                (
+                    valid.failed_names,
+                    earliest_unix,
+                    valid.earliest_completed_nanos,
+                    valid.latest_completed_nanos,
+                    Some(valid.observed_nanos),
+                    false,
+                )
+            }
+            DecodedCiObs::Invalid => (Vec::new(), None, None, None, None, true),
+        },
+        _ => (Vec::new(), None, None, None, None, false),
+    };
+
+    // Live owner-feedback row decoded through the exact shared decoder.
+    let fb_row = if has_table(conn, "pr_owner_feedback").await? {
+        sqlx::query(
+            "SELECT head, pr_url, observed, reviews
+             FROM pr_owner_feedback
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(&prop.run_id)
+        .bind(attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?
+    } else {
+        None
+    };
+    let (
+        has_unhandled_owner_changes,
+        owner_feedback_observed_nanos,
+        owner_feedback_latest_submitted_nanos,
+        owner_feedback_invalid,
+    ) = match (
+        fb_row.as_ref().map(decode_owner_fb_sqlite_row),
+        tracked_head.as_deref(),
+        norm_pr.as_deref(),
+    ) {
+        (Some(OwnerFbRow::Corrupt), _, _) => (false, None, None, true),
+        (
+            Some(OwnerFbRow::Matched {
+                head,
+                norm_pr_url,
+                state,
+            }),
+            Some(cur_head),
+            Some(cur_url),
+        ) if head == cur_head && norm_pr_url == cur_url => match state {
+            DecodedOwnerFb::Valid(valid) if valid.has_changes_requested => {
+                let batch_already_handled = !auto_revise_budget_unreadable
+                    && !valid.changes_requested_review_ids.is_empty()
+                    && auto_revise_ledger.get(cur_url).is_some_and(|rec| {
+                        let key = order_up_core::pr_advance::review_batch_key(
+                            cur_url,
+                            cur_head,
+                            &valid.changes_requested_review_ids,
+                        );
+                        rec.handled_batches.iter().any(|k| k == &key)
+                    });
+                (
+                    !batch_already_handled,
+                    Some(valid.observed_nanos),
+                    valid.latest_submitted_nanos,
+                    false,
+                )
+            }
+            DecodedOwnerFb::Valid(valid) => (
+                false,
+                Some(valid.observed_nanos),
+                valid.latest_submitted_nanos,
+                false,
+            ),
+            DecodedOwnerFb::Invalid => (false, None, None, true),
+        },
+        _ => (false, None, None, false),
+    };
+
+    let has_pending_branch_update = if stage == "pr_open" {
+        crate::controller_store::has_pending_pr_branch_update_row(conn, &prop.run_id, attempt)
+            .await
+            .unwrap_or(true)
+    } else {
+        false
+    };
+    let pr_open_metadata_invalid = stage == "pr_open"
+        && (head_invalid
+            || tracked_head.is_none()
+            || norm_pr.is_none()
+            || pr_watch_tainted.is_run_tainted(&prop.run_id, attempt)
+            || has_pending_branch_update);
+    let ci_observation_invalid = ci_observation_invalid || pr_open_metadata_invalid;
+    let owner_feedback_invalid = owner_feedback_invalid || pr_open_metadata_invalid;
+
+    let policy = target_policies.get(&target_id);
+    let auto_bounds_enabled = policy.is_some_and(|p| p.auto_bounds_enabled);
+    let auto_revise_enabled = policy.is_some_and(|p| p.auto_revise_on_owner_changes);
+    let auto_revise_cap_reached = match (norm_pr.as_deref(), policy) {
+        (Some(url), Some(p)) if !auto_revise_budget_unreadable => auto_revise_ledger
+            .get(url)
+            .is_some_and(|rec| rec.revisions_queued >= p.max_auto_revisions_per_pr),
+        _ => false,
+    };
+
+    let reviewed_head: Option<String> = row
+        .try_get::<Option<String>, _>("head")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let board = order_up_core::workstreams::StoredBoard::from_setting(
+        setting_raw_text(conn, "order_up_board")
+            .await?
+            .as_deref()
+            .and_then(|raw| parse_json_no_duplicate_keys(raw).ok()),
+    );
+    let publishable = board.publishable_attempts();
+    let owner_action = if has_pending_question {
+        Some(OwnerAction::Question)
+    } else if stage == "publication_attention" {
+        Some(OwnerAction::PublicationAttention)
+    } else if stage == "ready" && publishable.contains(&(prop.run_id.clone(), attempt)) {
+        Some(OwnerAction::Publish)
+    } else {
+        None
+    };
+
+    let live_input = RunDriveInput {
+        run_id: prop.run_id.clone(),
+        identifier,
+        target_id,
+        stage,
+        attempt,
+        cancel: false,
+        updated_unix,
+        updated_nanos,
+        updated_invalid,
+        pr_url,
+        tracked_head,
+        reviewed_head,
+        owner_action,
+        in_active_land_queue,
+        has_active_revise_run,
+        failing_ci_checks,
+        ci_failed_since_unix,
+        ci_failed_since_nanos,
+        ci_failed_latest_nanos,
+        ci_observed_nanos,
+        ci_observation_invalid,
+        has_unhandled_owner_changes,
+        owner_feedback_observed_nanos,
+        owner_feedback_latest_submitted_nanos,
+        owner_feedback_invalid,
+        auto_revise_enabled,
+        auto_revise_cap_reached,
+        auto_revise_budget_unreadable,
+        auto_bounds_enabled,
+    };
+
+    let eval = evaluate_run_proposal_candidate(&live_input, cfg, false, now_nanos);
+    Ok(eval.drive_state == prop.drive_state
+        && eval
+            .candidate
+            .is_some_and(|c| c.action == prop.action && c.fingerprint == prop.fingerprint))
 }
 
 /// Payload returned when [`record_expediter_sweep`] persists a sweep.
@@ -599,8 +1152,6 @@ pub async fn record_expediter_sweep(
     conn: &mut SqliteConnection,
     req: &RecordExpediterSweepRequest,
 ) -> std::result::Result<ExpediterSweepOutcome, OrderWriteError> {
-    let read = OrderUpReadStore;
-
     // 1. Strictly decode raw JSON text (rejecting duplicate keys recursively) so
     // corrupt state fails closed instead of resetting cooldowns or overwriting.
     let raw_text = match setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await {
@@ -621,10 +1172,10 @@ pub async fn record_expediter_sweep(
     };
     state.config = req.config.clone();
 
-    // 2. Re-check `execution_hold` inside the sole-writer transaction (no TOCTOU).
-    let hold_active = match read.setting_typed(conn, &EXECUTION_HOLD).await {
-        Ok(Some(hold)) => hold.enabled,
-        Ok(None) => false,
+    // 2. Re-check `execution_hold` inside the sole-writer transaction using the
+    // shared strict raw-text decoder (no TOCTOU, rejects duplicate JSON keys).
+    let hold_active = match read_execution_hold_strict(conn).await {
+        Ok(state) => state.is_held(),
         Err(_) => true,
     };
 
@@ -635,6 +1186,24 @@ pub async fn record_expediter_sweep(
         .saturating_add(req.terminal_runs_count);
     if hold_active {
         effective_plan.proposals.clear();
+    } else if !effective_plan.proposals.is_empty() {
+        // 3. Revalidate planned proposals against live in-transaction SQLite
+        // evidence and exact fractional grace boundaries before persisting.
+        let mut fresh_proposals = Vec::with_capacity(effective_plan.proposals.len());
+        for prop in effective_plan.proposals {
+            if proposal_has_fresh_writer_evidence(
+                conn,
+                &req.config,
+                &req.target_policies,
+                &prop,
+                req.now_nanos,
+            )
+            .await?
+            {
+                fresh_proposals.push(prop);
+            }
+        }
+        effective_plan.proposals = fresh_proposals;
     }
 
     let new_proposals = state.apply_sweep(&effective_plan, req.now_unix);
@@ -843,87 +1412,6 @@ pub async fn record_expediter_thread(
         .set_setting(conn, WORKSTREAM_EXPEDITER_SETTING_KEY, &encoded)
         .await?;
     Ok(state)
-}
-
-/// Strictly decode `pr_ci_observations.checks`, rejecting duplicate JSON keys,
-/// non-object rows, and malformed `active_failure`/`name`/`completed` types.
-///
-/// - Absent `active_failure` (legacy observations) is treated as an active failure.
-/// - Literal `active_failure: false` suppresses that check entry (recovered rerun).
-/// - Literal `active_failure: true` includes that check entry.
-/// - Any other `active_failure` type (e.g. string `"false"`, `null`, number) returns
-///   `None` so invalid evidence fails closed and suppresses CI revision proposals.
-fn decode_ci_observation_checks(checks_raw: &str) -> Option<(Vec<String>, Option<i64>)> {
-    let parsed = order_up_core::expediter::parse_json_no_duplicate_keys(checks_raw).ok()?;
-    let map = parsed.as_object()?;
-    let mut failed_names = Vec::new();
-    let mut earliest_completed: Option<i64> = None;
-    for entry in map.values() {
-        let obj = entry.as_object()?;
-        let is_active = match obj.get("active_failure") {
-            None | Some(Value::Bool(true)) => true,
-            Some(Value::Bool(false)) => false,
-            Some(_) => return None,
-        };
-        let name = match obj.get("name") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.trim()),
-            Some(_) => return None,
-        };
-        let completed = match obj.get("completed") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(_) => return None,
-        };
-        if !is_active {
-            continue;
-        }
-        // Active failure entries MUST carry a non-empty display name; rejecting
-        // unnamed active entries prevents `{"503":{"active_failure":true}}` from
-        // looking like a clean observation eligible for `NudgeOwnerOrAutoLand`.
-        let trimmed = name.filter(|s| !s.is_empty())?;
-        failed_names.push(trimmed.to_owned());
-        if let Some(comp_ts) = completed.and_then(parse_rfc3339_unix) {
-            earliest_completed = Some(match earliest_completed {
-                Some(cur) => cur.min(comp_ts),
-                None => comp_ts,
-            });
-        }
-    }
-    failed_names.sort();
-    failed_names.dedup();
-    Some((failed_names, earliest_completed))
-}
-
-/// Strictly decode `pr_owner_feedback.reviews`, rejecting duplicate JSON keys,
-/// non-array payloads, non-object entries, missing/blank/non-string `state`,
-/// and missing/non-integer/zero `id` on `CHANGES_REQUESTED` reviews (or
-/// non-integer `id` on any review). Returns `None` on invalid evidence so the
-/// caller marks `owner_feedback_invalid = true` rather than treating malformed
-/// feedback as clean.
-fn decode_owner_feedback_reviews(reviews_raw: &str) -> Option<(bool, Vec<u64>)> {
-    let parsed = order_up_core::expediter::parse_json_no_duplicate_keys(reviews_raw).ok()?;
-    let arr = parsed.as_array()?;
-    let mut has_cr = false;
-    let mut review_ids = BTreeSet::new();
-    for entry in arr {
-        let obj = entry.as_object()?;
-        let state = obj
-            .get("state")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        if state.eq_ignore_ascii_case("CHANGES_REQUESTED") {
-            let id = obj.get("id").and_then(Value::as_u64).filter(|&id| id > 0)?;
-            has_cr = true;
-            review_ids.insert(id);
-        } else if let Some(id_val) = obj.get("id") {
-            if !id_val.is_null() && id_val.as_u64().is_none() {
-                return None;
-            }
-        }
-    }
-    Some((has_cr, review_ids.into_iter().collect()))
 }
 
 #[cfg(test)]

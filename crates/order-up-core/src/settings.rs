@@ -115,6 +115,39 @@ impl ExecutionHoldSetting {
     }
 }
 
+/// Strict fail-closed classification of `settings["execution_hold"]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionHoldState {
+    Clear,
+    Active,
+    Unreadable,
+}
+
+impl ExecutionHoldState {
+    /// Returns `true` whenever the hold is active OR unreadable (fail-closed).
+    pub const fn is_held(self) -> bool {
+        !matches!(self, Self::Clear)
+    }
+}
+
+/// Strictly decodes raw `settings["execution_hold"]` JSON text, rejecting
+/// duplicate object keys recursively (including flattened `extra` fields) and
+/// missing/non-boolean `enabled` so active or corrupt holds fail closed across
+/// planning, sweep persistence, and admission writers.
+pub fn parse_execution_hold_str(raw: Option<&str>) -> ExecutionHoldState {
+    let Some(text) = raw else {
+        return ExecutionHoldState::Clear;
+    };
+    let decoded = crate::expediter::parse_json_no_duplicate_keys(text)
+        .ok()
+        .and_then(|val| serde_json::from_value::<ExecutionHoldSetting>(val).ok());
+    match decoded {
+        Some(hold) if hold.enabled => ExecutionHoldState::Active,
+        Some(_) => ExecutionHoldState::Clear,
+        None => ExecutionHoldState::Unreadable,
+    }
+}
+
 /// Typed payload stored under `settings.key = "paseo_release"`.
 ///
 /// Field-level resilient decoding ensures a `null` or malformed `refused_clients`
@@ -326,6 +359,40 @@ mod tests {
         assert!(serde_json::from_value::<ExecutionHoldSetting>(json!({})).is_err());
         assert!(serde_json::from_value::<ExecutionHoldSetting>(json!({"enabled": "yes"})).is_err());
         assert_eq!(EXECUTION_HOLD.as_str(), "execution_hold");
+    }
+
+    #[test]
+    fn parse_execution_hold_str_rejects_duplicate_keys_and_malformed_rows_fail_closed() {
+        assert_eq!(parse_execution_hold_str(None), ExecutionHoldState::Clear);
+        assert!(!parse_execution_hold_str(None).is_held());
+        assert_eq!(
+            parse_execution_hold_str(Some(r#"{"enabled":false}"#)),
+            ExecutionHoldState::Clear
+        );
+        assert_eq!(
+            parse_execution_hold_str(Some(r#"{"enabled":true,"reason":"ops"}"#)),
+            ExecutionHoldState::Active
+        );
+        assert!(parse_execution_hold_str(Some(r#"{"enabled":true}"#)).is_held());
+
+        for bad in [
+            "",
+            "{not json",
+            "null",
+            "[]",
+            r#"{}"#,
+            r#"{"enabled":"false"}"#,
+            r#"{"enabled":true,"enabled":false}"#,
+            r#"{"enabled":false,"extra":{"a":1,"a":2}}"#,
+        ] {
+            let state = parse_execution_hold_str(Some(bad));
+            assert_eq!(
+                state,
+                ExecutionHoldState::Unreadable,
+                "expected Unreadable for {bad:?}"
+            );
+            assert!(state.is_held());
+        }
     }
 
     #[test]

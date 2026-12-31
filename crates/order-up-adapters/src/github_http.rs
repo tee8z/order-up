@@ -791,6 +791,9 @@ impl GitHub for HttpGitHubClient {
             .and_then(Value::as_str)
             .ok_or_else(|| AdapterError::malformed("Missing pull request head sha"))?
             .to_owned();
+        if !order_up_core::is_valid_git_sha1(&head_ref_oid) {
+            return Err(AdapterError::malformed("Invalid pull request head sha"));
+        }
         let parse_opt = |key: &str| -> AdapterResult<Option<OffsetDateTime>> {
             match raw.get(key) {
                 Some(Value::String(s)) if !s.is_empty() => Ok(Some(parse_rfc3339_utc(s)?)),
@@ -1791,6 +1794,7 @@ mod tests {
     async fn http_pr_lookup_normalizes_only_the_request_path() {
         const CREATED: &str = "https://github.com/Acme/App/pull/42/";
         const OVERFLOW: &str = "https://github.com/acme/overflow/pull/18446744073709551616";
+        const VALID_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let app = Router::new()
             .route(
                 "/repos/acme/app/pulls",
@@ -1805,7 +1809,25 @@ mod tests {
                 get(|| async {
                     Json(json!({
                         "html_url": "https://github.com/ACME/app/pull/42",
-                        "state": "open", "head": {"sha": "abc"}
+                        "state": "open", "head": {"sha": VALID_HEAD}
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/pulls/43",
+                get(|| async {
+                    Json(json!({
+                        "html_url": "https://github.com/ACME/app/pull/43",
+                        "state": "open", "head": {"sha": ""}
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/pulls/44",
+                get(|| async {
+                    Json(json!({
+                        "html_url": "https://github.com/ACME/app/pull/44",
+                        "state": "open", "head": {"sha": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}
                     }))
                 }),
             );
@@ -1827,6 +1849,17 @@ mod tests {
         assert_eq!(url, CREATED);
         let view = client.view_pr(&url).await.unwrap();
         assert_eq!(view.url, "https://github.com/ACME/app/pull/42");
+        assert_eq!(view.head_ref_oid, VALID_HEAD);
+        for bad_url in [
+            "https://github.com/acme/app/pull/43",
+            "https://github.com/acme/app/pull/44",
+        ] {
+            let err = client.view_pr(bad_url).await.unwrap_err();
+            assert!(
+                matches!(err, AdapterError::Malformed { message } if message == "Invalid pull request head sha"),
+                "HTTP view_pr must reject malformed head sha for {bad_url}"
+            );
+        }
 
         let overflow = CreateDraftPrRequest {
             repository: "acme/overflow".into(),

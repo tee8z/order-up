@@ -883,51 +883,8 @@ pub fn parse_pr_url(url: &str) -> AdapterResult<(String, u64)> {
 /// fractional or offset suffixes, and UTC conversions outside canonical years `0000..=9999`
 /// without panicking.
 pub fn parse_rfc3339_utc(raw: &str) -> AdapterResult<OffsetDateTime> {
-    let err = || AdapterError::malformed("Invalid GitHub RFC3339 timestamp");
-    let bytes = raw.as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
-        || !bytes[11..13].iter().all(u8::is_ascii_digit)
-        || !bytes[14..16].iter().all(u8::is_ascii_digit)
-        || !bytes[17..19].iter().all(u8::is_ascii_digit)
-        || bytes[17] > b'5'
-    {
-        return Err(err());
-    }
-    let rest = &bytes[19..];
-    let offset = if rest.first() == Some(&b'.') {
-        let frac_len = rest[1..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if frac_len == 0 || frac_len > 9 {
-            return Err(err());
-        }
-        &rest[1 + frac_len..]
-    } else {
-        rest
-    };
-    let valid_offset = matches!(offset, [b'Z' | b'z'])
-        || (offset.len() == 6
-            && matches!(offset[0], b'+' | b'-')
-            && offset[1].is_ascii_digit()
-            && offset[2].is_ascii_digit()
-            && offset[3] == b':'
-            && offset[4].is_ascii_digit()
-            && offset[5].is_ascii_digit());
-    if !valid_offset {
-        return Err(err());
-    }
-    let parsed = OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| err())?;
-    let utc = parsed.checked_to_offset(UtcOffset::UTC).ok_or_else(err)?;
-    if !(0..=9999).contains(&utc.year()) {
-        return Err(err());
-    }
-    Ok(utc)
+    order_up_core::parse_strict_rfc3339_utc(raw)
+        .ok_or_else(|| AdapterError::malformed("Invalid GitHub RFC3339 timestamp"))
 }
 
 /// Validate a GitHub REST PR payload against expected identity and monotonic timestamps.
@@ -3883,6 +3840,9 @@ impl GitHub for GhCliClient {
             .and_then(Value::as_str)
             .ok_or_else(|| AdapterError::malformed("Missing pull request headRefOid"))?
             .to_string();
+        if !order_up_core::is_valid_git_sha1(&head_ref_oid) {
+            return Err(AdapterError::malformed("Invalid pull request headRefOid"));
+        }
         let parse_opt = |key: &str| -> AdapterResult<Option<OffsetDateTime>> {
             match raw.get(key) {
                 Some(Value::String(s)) if !s.is_empty() => Ok(Some(parse_rfc3339_utc(s)?)),
@@ -4817,7 +4777,7 @@ mod tests {
     #[tokio::test]
     async fn cli_validates_pr_urls_without_rewriting_them() {
         const URL: &str = "https://github.com/Acme/App/pull/42/";
-        struct Gh(&'static str);
+        struct Gh(&'static str, &'static str);
         #[async_trait]
         impl CommandRunner for Gh {
             async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
@@ -4827,7 +4787,7 @@ mod tests {
                         assert_eq!(spec.args[2], URL);
                         json!({
                             "url": "https://github.com/ACME/app/pull/42",
-                            "state": "OPEN", "headRefOid": "abc"
+                            "state": "OPEN", "headRefOid": self.1
                         })
                         .to_string()
                     }
@@ -4845,7 +4805,8 @@ mod tests {
             }
         }
 
-        let client = GhCliClient::new(Arc::new(Gh(URL)));
+        const VALID_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let client = GhCliClient::new(Arc::new(Gh(URL, VALID_HEAD)));
         let request = CreateDraftPrRequest {
             repository: "acme/app".into(),
             base_branch: "main".into(),
@@ -4858,8 +4819,17 @@ mod tests {
         assert_eq!(url, URL);
         let view = client.view_pr(&url).await.unwrap();
         assert_eq!(view.url, "https://github.com/ACME/app/pull/42");
+        assert_eq!(view.head_ref_oid, VALID_HEAD);
+        for bad_head in ["", "abc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            let bad_head_client = GhCliClient::new(Arc::new(Gh(URL, bad_head)));
+            let err = bad_head_client.view_pr(&url).await.unwrap_err();
+            assert!(
+                matches!(err, AdapterError::Malformed { message } if message == "Invalid pull request headRefOid"),
+                "CLI view_pr must reject malformed headRefOid {bad_head:?}"
+            );
+        }
         let invalid = "https://github.com/acme/app/pull/042";
-        let bad_reply = GhCliClient::new(Arc::new(Gh(invalid)));
+        let bad_reply = GhCliClient::new(Arc::new(Gh(invalid, VALID_HEAD)));
         for error in [
             client.view_pr(invalid).await.unwrap_err(),
             bad_reply.create_draft_pr(&request).await.unwrap_err(),

@@ -12,19 +12,127 @@
 //!   determines when to auto-rotate (compact) it cleanly from durable SQLite
 //!   state without ever losing workstream context.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{OrderUpError, Result};
 
 /// Settings key storing [`ExpediterState`] in `runs.sqlite3`.
 pub const WORKSTREAM_EXPEDITER_SETTING_KEY: &str = "workstream_expediter";
+
+/// Canonical invalidation payload persisted into `pr_ci_observations.checks`
+/// when a refresh or same-second conflict fails closed.
+pub const INVALID_CI_OBSERVATION_JSON: &str = r#"{"__invalid__":{"active_failure":"invalid"}}"#;
+
+/// Canonical invalidation payload persisted into `pr_owner_feedback.reviews`
+/// when a refresh or same-second conflict fails closed.
+pub const INVALID_OWNER_FEEDBACK_JSON: &str = r#"{"invalid":true}"#;
+
+/// Settings key tracking fail-closed PR observation taint when both persistence
+/// and in-row invalidation fail during `watch_open_prs`.
+pub const PR_WATCH_OBSERVATIONS_TAINTED_KEY: &str = "pr_watch_observations_tainted";
+
+/// Parsed durable PR observation taint state (`settings["pr_watch_observations_tainted"]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrWatchTaintState {
+    /// No PR observations are tainted.
+    Clear,
+    /// Only the listed `(run_id, attempt)` pairs have un-invalidated stale observations.
+    Runs(BTreeSet<(String, i64)>),
+    /// Legacy global marker, global watch failure, or unreadable/malformed setting:
+    /// treat every `pr_open` run as tainted fail-closed.
+    Global,
+}
+
+impl PrWatchTaintState {
+    pub fn is_run_tainted(&self, run_id: &str, attempt: i64) -> bool {
+        match self {
+            Self::Clear => false,
+            Self::Global => true,
+            Self::Runs(runs) => runs
+                .iter()
+                .any(|(rid, att)| rid == run_id && *att == attempt),
+        }
+    }
+
+    pub fn is_any_tainted(&self) -> bool {
+        !matches!(self, Self::Clear)
+    }
+}
+
+/// Strictly decodes `settings["pr_watch_observations_tainted"]` from raw JSON
+/// text (rejecting duplicate keys recursively). Missing (`None`) or explicit
+/// `{"tainted":false}` is [`PrWatchTaintState::Clear`]; explicit scoped
+/// `{"tainted":true,"runs":[{"run_id":...,"attempt":...}, ...]}` decodes to
+/// [`PrWatchTaintState::Runs`]; `{"tainted":true}` or any malformed/corrupt
+/// payload fails closed to [`PrWatchTaintState::Global`].
+pub fn parse_pr_watch_tainted_str(raw: Option<&str>) -> PrWatchTaintState {
+    let Some(text) = raw else {
+        return PrWatchTaintState::Clear;
+    };
+    let Ok(Value::Object(map)) = parse_json_no_duplicate_keys(text) else {
+        return PrWatchTaintState::Global;
+    };
+    if map.len() == 1 && map.get("tainted") == Some(&Value::Bool(false)) {
+        return PrWatchTaintState::Clear;
+    }
+    if map.len() == 2 && map.get("tainted") == Some(&Value::Bool(true)) {
+        if let Some(Value::Array(items)) = map.get("runs") {
+            let mut runs = BTreeSet::new();
+            let mut all_valid = !items.is_empty();
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    all_valid = false;
+                    break;
+                };
+                if obj.len() != 2 {
+                    all_valid = false;
+                    break;
+                }
+                let run_id = obj.get("run_id").and_then(Value::as_str);
+                let attempt = obj.get("attempt").and_then(Value::as_i64);
+                match (run_id, attempt) {
+                    (Some(rid), Some(att)) if !rid.is_empty() && rid.trim() == rid && att >= 1 => {
+                        runs.insert((rid.to_owned(), att));
+                    }
+                    _ => {
+                        all_valid = false;
+                        break;
+                    }
+                }
+            }
+            if all_valid {
+                return PrWatchTaintState::Runs(runs);
+            }
+        }
+    }
+    PrWatchTaintState::Global
+}
+
+/// Deterministically encodes a non-empty per-run PR observation taint set for
+/// `settings["pr_watch_observations_tainted"]`.
+pub fn encode_pr_watch_taint_runs(runs: &BTreeSet<(String, i64)>) -> Value {
+    let entries: Vec<Value> = runs
+        .iter()
+        .map(|(run_id, attempt)| {
+            let mut obj = Map::new();
+            obj.insert("run_id".to_owned(), Value::String(run_id.clone()));
+            obj.insert("attempt".to_owned(), Value::Number(Number::from(*attempt)));
+            Value::Object(obj)
+        })
+        .collect();
+    let mut root = Map::new();
+    root.insert("tainted".to_owned(), Value::Bool(true));
+    root.insert("runs".to_owned(), Value::Array(entries));
+    Value::Object(root)
+}
 
 /// Fixed, sanitized diagnostic returned by HTTP/API and Health UI surfaces when
 /// `settings["workstream_expediter"]` cannot be decoded strictly (never exposes
@@ -906,6 +1014,203 @@ pub enum OwnerAction {
     Pass,
 }
 
+/// Strictly decoded `pr_ci_observations` row preserving full nanosecond
+/// observation and check-completion instants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidCiObservation {
+    pub observed_nanos: i128,
+    pub failed_names: Vec<String>,
+    /// Earliest completion instant (nanoseconds) among active failing checks.
+    /// `None` iff `failed_names` is empty (clean/recovered observation).
+    pub earliest_completed_nanos: Option<i128>,
+    /// Latest completion instant (nanoseconds) among active failing checks,
+    /// ensuring a future failing check is never masked by an older failure.
+    pub latest_completed_nanos: Option<i128>,
+}
+
+/// Strictly decode `(pr_ci_observations.observed, pr_ci_observations.checks)`
+/// at one shared boundary reused by input collection and sweep/observation writers.
+///
+/// Rejects:
+/// - malformed/non-strict `observed` timestamps
+/// - duplicate JSON keys or non-object payloads/entries
+/// - non-boolean `active_failure` (absent legacy marker counts as active)
+/// - malformed/non-string `completed` timestamps on any check entry
+/// - missing/null `completed` or blank/missing `name` on any active failure
+///   (never substitutes `observed` time for a missing completion timestamp)
+pub fn decode_ci_observation(observed_raw: &str, checks_raw: &str) -> Option<ValidCiObservation> {
+    let observed_nanos = crate::parse_strict_rfc3339_utc(observed_raw)?.unix_timestamp_nanos();
+    let parsed = parse_json_no_duplicate_keys(checks_raw).ok()?;
+    let map = parsed.as_object()?;
+    let mut failed_names = Vec::new();
+    let mut earliest_completed_nanos: Option<i128> = None;
+    let mut latest_completed_nanos: Option<i128> = None;
+    for entry in map.values() {
+        let obj = entry.as_object()?;
+        let is_active = match obj.get("active_failure") {
+            None | Some(Value::Bool(true)) => true,
+            Some(Value::Bool(false)) => false,
+            Some(_) => return None,
+        };
+        let name = match obj.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.trim()),
+            Some(_) => return None,
+        };
+        let completed_nanos = match obj.get("completed") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                Some(crate::parse_strict_rfc3339_utc(s)?.unix_timestamp_nanos())
+            }
+            Some(_) => return None,
+        };
+        if !is_active {
+            continue;
+        }
+        // Active failure entries MUST carry both a non-empty display name and a
+        // valid strict RFC 3339 completion instant so missing/malformed evidence
+        // never substitutes observation time or falls back to run age.
+        let trimmed = name.filter(|s| !s.is_empty())?;
+        let comp_nanos = completed_nanos?;
+        failed_names.push(trimmed.to_owned());
+        earliest_completed_nanos = Some(match earliest_completed_nanos {
+            Some(cur) => cur.min(comp_nanos),
+            None => comp_nanos,
+        });
+        latest_completed_nanos = Some(match latest_completed_nanos {
+            Some(cur) => cur.max(comp_nanos),
+            None => comp_nanos,
+        });
+    }
+    failed_names.sort();
+    failed_names.dedup();
+    Some(ValidCiObservation {
+        observed_nanos,
+        failed_names,
+        earliest_completed_nanos,
+        latest_completed_nanos,
+    })
+}
+
+/// Strictly decoded `pr_owner_feedback` row preserving nanosecond observation
+/// time and exact `CHANGES_REQUESTED` review IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidOwnerFeedback {
+    pub observed_nanos: i128,
+    pub latest_submitted_nanos: Option<i128>,
+    pub has_changes_requested: bool,
+    pub changes_requested_review_ids: Vec<u64>,
+}
+
+/// Strictly decode `(pr_owner_feedback.observed, pr_owner_feedback.reviews)` at
+/// one shared boundary reused by input collection and sweep/observation writers.
+///
+/// Rejects malformed/non-strict `observed` or `submitted_at` timestamps,
+/// duplicate JSON keys, non-array payloads, non-object entries, blank/missing
+/// `state`, and zero/non-integer `id` (or missing `id` on `CHANGES_REQUESTED`).
+pub fn decode_owner_feedback(observed_raw: &str, reviews_raw: &str) -> Option<ValidOwnerFeedback> {
+    let observed_nanos = crate::parse_strict_rfc3339_utc(observed_raw)?.unix_timestamp_nanos();
+    let parsed = parse_json_no_duplicate_keys(reviews_raw).ok()?;
+    let arr = parsed.as_array()?;
+    let mut has_cr = false;
+    let mut review_ids = BTreeSet::new();
+    let mut latest_submitted_nanos: Option<i128> = None;
+    for entry in arr {
+        let obj = entry.as_object()?;
+        let state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        match obj.get("submitted_at") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                let sub_ns = crate::parse_strict_rfc3339_utc(s)?.unix_timestamp_nanos();
+                latest_submitted_nanos =
+                    Some(latest_submitted_nanos.map_or(sub_ns, |prev| prev.max(sub_ns)));
+            }
+            Some(_) => return None,
+        }
+        if state.eq_ignore_ascii_case("CHANGES_REQUESTED") {
+            let id = obj.get("id").and_then(Value::as_u64).filter(|&id| id > 0)?;
+            has_cr = true;
+            review_ids.insert(id);
+        } else if let Some(id_val) = obj.get("id") {
+            if !id_val.is_null() && id_val.as_u64().filter(|&id| id > 0).is_none() {
+                return None;
+            }
+        }
+    }
+    Some(ValidOwnerFeedback {
+        observed_nanos,
+        latest_submitted_nanos,
+        has_changes_requested: has_cr,
+        changes_requested_review_ids: review_ids.into_iter().collect(),
+    })
+}
+
+/// Typed write outcome returned by PR observation upserts (`pr_ci_observations`
+/// and `pr_owner_feedback`) so callers allow downstream side effects only when
+/// fresh incoming evidence was actually accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationUpsertOutcome {
+    /// Incoming observation was persisted as the current row.
+    Accepted,
+    /// Incoming observation matched the existing row's metadata, payload, and UTC second.
+    IdenticalTie,
+    /// Incoming observation had a strictly older UTC second than the stored row and was ignored.
+    IgnoredStale,
+    /// Backing `pr_open` run did not match `(run_id, attempt, tracked_head, pr_url)`.
+    UnmatchedRun,
+    /// Same-second conflict with stored row; persisted explicit invalidation marker.
+    InvalidatedConflict,
+}
+
+/// Shared freshness and equal-second conflict decision used by both
+/// `pr_ci_observations` and `pr_owner_feedback` writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationUpsertDecision {
+    /// No valid prior timestamp, or strictly newer UTC second: write incoming row.
+    AcceptIncoming,
+    /// Strictly older UTC second: keep existing fresher row untouched.
+    IgnoreStale,
+    /// Same UTC second with identical metadata and payload: idempotent no-op.
+    IgnoreIdenticalTie,
+    /// Same UTC second with conflicting metadata or payload: persist explicit
+    /// invalidation marker fail-closed.
+    InvalidateConflict,
+}
+
+/// Decides how an incoming observation with validated UTC `incoming_observed`
+/// reconciles against an existing persisted row's `existing_observed` timestamp.
+///
+/// - Corrupt/unparseable stored `existing_observed` allows a valid incoming
+///   refresh to recover the row (`AcceptIncoming`).
+/// - Strictly newer UTC second overwrites (`AcceptIncoming`).
+/// - Strictly older UTC second is ignored (`IgnoreStale`).
+/// - Same UTC second (`incoming.unix_timestamp() == existing.unix_timestamp()`)
+///   is an idempotent no-op when metadata and payload are identical, and fails
+///   closed (`InvalidateConflict`) whenever they conflict.
+pub fn decide_observation_upsert(
+    existing_observed: Option<&str>,
+    incoming_observed: OffsetDateTime,
+    metadata_and_payload_identical: bool,
+) -> ObservationUpsertDecision {
+    let Some(prev_dt) = existing_observed.and_then(crate::parse_strict_rfc3339_utc) else {
+        return ObservationUpsertDecision::AcceptIncoming;
+    };
+    let incoming_sec = incoming_observed.unix_timestamp();
+    let prev_sec = prev_dt.unix_timestamp();
+    if incoming_sec > prev_sec {
+        ObservationUpsertDecision::AcceptIncoming
+    } else if incoming_sec < prev_sec {
+        ObservationUpsertDecision::IgnoreStale
+    } else if metadata_and_payload_identical {
+        ObservationUpsertDecision::IgnoreIdenticalTie
+    } else {
+        ObservationUpsertDecision::InvalidateConflict
+    }
+}
 /// Snapshot input for classifying a single run into [`ThreadDriveState`] and
 /// evaluating deterministic Shadow Expediter tripwires.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -914,8 +1219,14 @@ pub struct RunDriveInput {
     pub identifier: String,
     pub target_id: String,
     pub stage: String,
+    pub attempt: i64,
     pub cancel: bool,
     pub updated_unix: i64,
+    /// Exact nanosecond `runs.updated` timestamp when parsed strictly from RFC 3339.
+    pub updated_nanos: Option<i128>,
+    /// True when `runs.updated` was missing or failed strict RFC 3339 parsing;
+    /// suppresses age-based proposals instead of falling back to `runs.created`.
+    pub updated_invalid: bool,
     pub pr_url: Option<String>,
     pub tracked_head: Option<String>,
     pub reviewed_head: Option<String>,
@@ -923,18 +1234,31 @@ pub struct RunDriveInput {
     pub in_active_land_queue: bool,
     pub has_active_revise_run: bool,
     pub failing_ci_checks: Vec<String>,
-    /// Earliest completion (or fallback observation) unix timestamp of failing
-    /// checks on `tracked_head`, so repeated 5-minute PR watcher polls do not
-    /// reset CI failure grace.
+    /// Earliest completion whole-second unix timestamp of active failing checks
+    /// on `tracked_head`.
     pub ci_failed_since_unix: Option<i64>,
+    /// Exact nanosecond completion instant of the earliest active failing check,
+    /// preserving fractional grace boundaries (e.g. `10:00:00.900Z` + 600s).
+    pub ci_failed_since_nanos: Option<i128>,
+    /// Exact nanosecond completion instant of the latest active failing check,
+    /// preventing a future failure from being masked by an older one.
+    pub ci_failed_latest_nanos: Option<i128>,
+    /// Exact nanosecond `pr_ci_observations.observed` timestamp for freshness checks.
+    pub ci_observed_nanos: Option<i128>,
     /// True when a matching `pr_ci_observations` row exists for the current head
-    /// and PR URL but failed strict decoding (e.g. duplicate keys or malformed
-    /// `active_failure`); suppresses both CI-revision and clean-CI recommendations.
+    /// and PR URL but failed strict decoding (e.g. duplicate keys, malformed
+    /// `active_failure`, or missing/malformed timestamps); suppresses both
+    /// CI-revision and clean-CI recommendations.
     pub ci_observation_invalid: bool,
     pub has_unhandled_owner_changes: bool,
+    /// Exact nanosecond `pr_owner_feedback.observed` timestamp for freshness checks.
+    pub owner_feedback_observed_nanos: Option<i128>,
+    /// Exact nanosecond latest `submitted_at` timestamp among reviews in
+    /// `pr_owner_feedback.reviews` so future-dated reviews are rejected by instant.
+    pub owner_feedback_latest_submitted_nanos: Option<i128>,
     /// True when a matching `pr_owner_feedback` row exists for the current head
     /// and PR URL but failed strict decoding (e.g. duplicate keys, missing `state`,
-    /// or missing `id` on a `CHANGES_REQUESTED` review); suppresses clean-evidence
+    /// malformed timestamps, or missing/zero `id`); suppresses clean-evidence
     /// recommendations such as `NudgeOwnerOrAutoLand`.
     pub owner_feedback_invalid: bool,
     /// True when `[targets.<id>.pr_advance].auto_revise_on_owner_changes` is enabled
@@ -960,7 +1284,7 @@ impl RunDriveInput {
         }
     }
 
-    fn open_pr(&self) -> Option<String> {
+    pub fn open_pr(&self) -> Option<String> {
         if self.cancel
             || self.stage != "pr_open"
             || self.owner_action == Some(OwnerAction::Question)
@@ -985,14 +1309,75 @@ impl RunDriveInput {
             &self.run_id,
         )
     }
+
+    /// Returns exact nanosecond `updated` timestamp, falling back to whole-second
+    /// `updated_unix` when `updated_nanos` is unset.
+    pub fn effective_updated_nanos(&self) -> i128 {
+        self.updated_nanos
+            .unwrap_or_else(|| i128::from(self.updated_unix) * 1_000_000_000)
+    }
+
+    /// Returns exact nanosecond CI failure start instant, falling back only to
+    /// whole-second `ci_failed_since_unix` for legacy in-memory callers — never
+    /// to observation time or run age.
+    pub fn effective_ci_failed_since_nanos(&self) -> Option<i128> {
+        self.ci_failed_since_nanos.or_else(|| {
+            self.ci_failed_since_unix
+                .map(|s| i128::from(s) * 1_000_000_000)
+        })
+    }
 }
 
+/// Target-level policy knobs carried into the sole-writer revalidator so writer
+/// commit checks re-evaluate live eligibility using the exact planner precedence
+/// and reason/fingerprint construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpediterTargetPolicy {
+    pub auto_revise_on_owner_changes: bool,
+    pub max_auto_revisions_per_pr: u32,
+    pub auto_bounds_enabled: bool,
+}
+
+impl ExpediterTargetPolicy {
+    pub fn from_profile(profile: &crate::config::TargetProfile) -> Self {
+        Self {
+            auto_revise_on_owner_changes: profile.pr_advance.auto_revise_on_owner_changes,
+            max_auto_revisions_per_pr: profile.pr_advance.max_auto_revisions_per_pr,
+            auto_bounds_enabled: profile.merge.active_auto_bounds().is_some(),
+        }
+    }
+
+    pub fn map_from_registry(registry: &crate::config::ProjectRegistry) -> BTreeMap<String, Self> {
+        registry
+            .targets
+            .iter()
+            .map(|(id, profile)| (id.clone(), Self::from_profile(profile)))
+            .collect()
+    }
+}
 /// Pure output of [`evaluate_expediter_sweep`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpediterSweepPlan {
     pub drive_counts: DriveStateCounts,
     pub tracked_runs: Vec<TrackedRunDrive>,
     pub proposals: Vec<ExpediterProposal>,
+}
+
+/// Candidate action, reason text, and canonical fingerprint produced for one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedProposalCandidate {
+    pub action: ExpediterActionKind,
+    pub proposal_reason: String,
+    pub fingerprint: String,
+}
+
+/// Shared per-run classification and optional proposal candidate used by both
+/// [`evaluate_expediter_sweep`] and the sole-writer evidence revalidator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedRunCandidate {
+    pub drive_state: ThreadDriveState,
+    pub reason: String,
+    pub candidate: Option<EvaluatedProposalCandidate>,
 }
 
 fn is_terminal_stage(stage: &str) -> bool {
@@ -1129,7 +1514,7 @@ fn classify_run_drive_state(
     )
 }
 
-fn proposal_fingerprint(
+pub fn proposal_fingerprint(
     action: ExpediterActionKind,
     run_id: &str,
     stage: &str,
@@ -1147,21 +1532,230 @@ fn proposal_fingerprint(
     hex::encode(h.finalize())
 }
 
-/// Pure, deterministic classifier + Shadow Expediter tripwire evaluator.
+/// Sweep evaluation clock accepted by [`evaluate_expediter_sweep`]: accepts
+/// either a whole-second Unix timestamp (`i64`) or a lossless UTC [`OffsetDateTime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepClock {
+    now_nanos: i128,
+}
+
+impl From<i64> for SweepClock {
+    fn from(now_unix: i64) -> Self {
+        Self {
+            now_nanos: i128::from(now_unix) * 1_000_000_000,
+        }
+    }
+}
+
+impl From<OffsetDateTime> for SweepClock {
+    fn from(dt: OffsetDateTime) -> Self {
+        Self {
+            now_nanos: dt.unix_timestamp_nanos(),
+        }
+    }
+}
+
+/// Shared per-run drive classification and proposal candidate evaluation used
+/// by both [`evaluate_expediter_sweep`] and sole-writer revalidation so reason
+/// strings, planner precedence, nanosecond thresholds, and fingerprints stay
+/// identical by construction.
+pub fn evaluate_run_proposal_candidate(
+    input: &RunDriveInput,
+    cfg: &ExpediterConfig,
+    hold_active: bool,
+    now_nanos: i128,
+) -> EvaluatedRunCandidate {
+    let stall_threshold_nanos = i128::from(cfg.stall_threshold_secs) * 1_000_000_000;
+    let ci_grace_nanos = i128::from(cfg.pr_ci_grace_secs) * 1_000_000_000;
+    let review_stale_nanos = i128::from(cfg.pr_review_stale_secs) * 1_000_000_000;
+    let needs_owner_brief_nanos = i128::from(cfg.needs_owner_brief_secs) * 1_000_000_000;
+
+    let ci_evidence_future = input.ci_observed_nanos.is_some_and(|t| t > now_nanos)
+        || input.ci_failed_latest_nanos.is_some_and(|t| t > now_nanos)
+        || input
+            .effective_ci_failed_since_nanos()
+            .is_some_and(|t| t > now_nanos);
+    let owner_evidence_future = input
+        .owner_feedback_observed_nanos
+        .is_some_and(|t| t > now_nanos)
+        || input
+            .owner_feedback_latest_submitted_nanos
+            .is_some_and(|t| t > now_nanos);
+    let ci_invalid = input.ci_observation_invalid || ci_evidence_future;
+    let owner_invalid = input.owner_feedback_invalid || owner_evidence_future;
+
+    let mut effective_input = input.clone();
+    if ci_invalid {
+        effective_input.ci_observation_invalid = true;
+        effective_input.failing_ci_checks.clear();
+    }
+    if owner_invalid {
+        effective_input.owner_feedback_invalid = true;
+        effective_input.has_unhandled_owner_changes = false;
+    }
+    let (drive_state, reason) = classify_run_drive_state(&effective_input, hold_active);
+
+    if cfg.mode == ExpediterMode::Off || hold_active {
+        return EvaluatedRunCandidate {
+            drive_state,
+            reason,
+            candidate: None,
+        };
+    }
+
+    // Invalid or future `runs.updated` never makes age-based work eligible.
+    let age_nanos = if input.updated_invalid {
+        None
+    } else {
+        now_nanos
+            .checked_sub(input.effective_updated_nanos())
+            .filter(|&d| d >= 0)
+    };
+    let candidate = match drive_state {
+        ThreadDriveState::Driving
+            if !input.in_active_land_queue && !input.has_active_revise_run =>
+        {
+            age_nanos
+                .filter(|&elapsed| elapsed >= stall_threshold_nanos)
+                .map(|elapsed| {
+                    let age_secs = (elapsed / 1_000_000_000) as i64;
+                    (
+                        ExpediterActionKind::NudgeOrInspect,
+                        format!(
+                            "Run {} has been in `{}` for {}m without stage movement; inspect worker or nudge.",
+                            input.identifier,
+                            input.stage,
+                            age_secs / 60
+                        ),
+                        format!("attempt:{}:stall:{}", input.attempt, input.updated_unix),
+                    )
+                })
+        }
+        ThreadDriveState::WaitingExternal
+            if input.stage == "pr_open"
+                && !ci_invalid
+                && !owner_invalid
+                && !input.failing_ci_checks.is_empty()
+                && !input.has_active_revise_run
+                && !input.in_active_land_queue =>
+        {
+            // Require an explicit non-future CI failure timestamp past exact
+            // fractional grace; never fall back to run age (`runs.updated`).
+            let ci_age_nanos = input
+                .effective_ci_failed_since_nanos()
+                .and_then(|ts| now_nanos.checked_sub(ts))
+                .filter(|&elapsed| elapsed >= ci_grace_nanos);
+            ci_age_nanos.map(|elapsed| {
+                let ci_age_secs = (elapsed / 1_000_000_000) as i64;
+                let head = input.tracked_head.as_deref().unwrap_or("unknown");
+                let short_head: String = head.chars().take(12).collect();
+                let checks_list = input
+                    .failing_ci_checks
+                    .iter()
+                    .take(3)
+                    .map(|c| crate::land_queue::scrub_secrets(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    ExpediterActionKind::EnqueueReviseForCi,
+                    crate::land_queue::scrub_secrets(&format!(
+                        "Open PR for {} has failing required CI ({checks_list}) on `{short_head}` for {}m with no active revision; propose `pr-revise`.",
+                        input.identifier,
+                        ci_age_secs / 60
+                    )),
+                    format!("ci:{head}:{checks_list}"),
+                )
+            })
+        }
+        ThreadDriveState::WaitingExternal
+            if input.stage == "pr_open"
+                && !ci_invalid
+                && !owner_invalid
+                && input.failing_ci_checks.is_empty()
+                && !input.has_unhandled_owner_changes
+                && !input.has_active_revise_run
+                && !input.in_active_land_queue =>
+        {
+            age_nanos
+                .filter(|&elapsed| elapsed >= review_stale_nanos)
+                .map(|elapsed| {
+                    let age_secs = (elapsed / 1_000_000_000) as i64;
+                    let head = input.tracked_head.as_deref().unwrap_or("unknown");
+                    let hint = if input.auto_bounds_enabled {
+                        "eligible for auto_bounds check / Land Queue enrollment"
+                    } else {
+                        "awaiting owner review or Land Queue enrollment"
+                    };
+                    (
+                        ExpediterActionKind::NudgeOwnerOrAutoLand,
+                        format!(
+                            "Open PR for {} has had no recorded run activity for {}h. No CI failures reported ({hint}).",
+                            input.identifier,
+                            age_secs / 3_600
+                        ),
+                        format!("stale-pr:{head}"),
+                    )
+                })
+        }
+        ThreadDriveState::NeedsOwner => age_nanos
+            .filter(|&elapsed| elapsed >= needs_owner_brief_nanos)
+            .map(|elapsed| {
+                let age_secs = (elapsed / 1_000_000_000) as i64;
+                (
+                    ExpediterActionKind::EmitActionBrief,
+                    format!(
+                        "{} has been waiting {}m. Owner action requested ({reason}).",
+                        input.identifier,
+                        age_secs / 60
+                    ),
+                    if input.owner_action == Some(OwnerAction::Pass) {
+                        format!("pass:{}", input.tracked_head.as_deref().unwrap_or_default())
+                    } else {
+                        format!(
+                            "attempt:{}:needs-owner:{}:{}",
+                            input.attempt, input.updated_unix, reason
+                        )
+                    },
+                )
+            }),
+        _ => None,
+    }
+    .map(|(action, proposal_reason, anchor)| {
+        let pr = input.open_pr();
+        let identity = pr.as_deref().unwrap_or(&input.run_id);
+        let fingerprint = proposal_fingerprint(action, identity, &input.stage, &anchor);
+        EvaluatedProposalCandidate {
+            action,
+            proposal_reason,
+            fingerprint,
+        }
+    });
+
+    EvaluatedRunCandidate {
+        drive_state,
+        reason,
+        candidate,
+    }
+}
+
+/// Pure, deterministic classifier + Shadow Expediter tripwire evaluator with
+/// exact nanosecond grace and age thresholds.
 ///
 /// Zero I/O, zero LLM calls. When `hold_active` is true, runs are still classified
 /// (with queued runs marked `Parked`) and no active-mutation proposals are emitted
-/// (fail-closed).
+/// (fail-closed). Missing, malformed, or future timestamps never make work eligible.
 pub fn evaluate_expediter_sweep(
     inputs: &[RunDriveInput],
     prev_cooldowns: &BTreeMap<String, i64>,
     cfg: &ExpediterConfig,
     hold_active: bool,
-    now_unix: i64,
+    now: impl Into<SweepClock>,
 ) -> ExpediterSweepPlan {
+    let now_nanos = now.into().now_nanos;
     let mut counts = DriveStateCounts::default();
     let mut tracked_runs = Vec::new();
     let mut proposals = Vec::new();
+    let now_unix = i64::try_from(now_nanos.div_euclid(1_000_000_000)).unwrap_or(0);
     let cooldown = cfg.proposal_cooldown_secs as i64;
 
     // Collapse duplicate PR observers before totals, cooldowns and the per-pass cap.
@@ -1186,16 +1780,16 @@ pub fn evaluate_expediter_sweep(
     });
 
     for input in ordered {
-        let (drive_state, reason) = classify_run_drive_state(input, hold_active);
-        counts.inc(drive_state);
-        if drive_state != ThreadDriveState::Done {
+        let eval = evaluate_run_proposal_candidate(input, cfg, hold_active, now_nanos);
+        counts.inc(eval.drive_state);
+        if eval.drive_state != ThreadDriveState::Done {
             let mut tracked = TrackedRunDrive {
                 run_id: input.run_id.clone(),
                 identifier: input.identifier.clone(),
                 target_id: input.target_id.clone(),
                 stage: input.stage.clone(),
-                drive_state,
-                reason: reason.clone(),
+                drive_state: eval.drive_state,
+                reason: eval.reason,
                 updated_at: input.updated_unix,
                 pr_url: input.pr_url.clone(),
             };
@@ -1203,125 +1797,26 @@ pub fn evaluate_expediter_sweep(
             tracked_runs.push(tracked);
         }
 
-        if cfg.mode == ExpediterMode::Off
-            || hold_active
-            || proposals.len() >= cfg.max_proposals_per_pass
-        {
+        if proposals.len() >= cfg.max_proposals_per_pass {
             continue;
         }
 
-        let age = now_unix.saturating_sub(input.updated_unix);
-        let candidate: Option<(ExpediterActionKind, String, String)> = match drive_state {
-            ThreadDriveState::Driving
-                if !input.in_active_land_queue && age >= cfg.stall_threshold_secs as i64 =>
-            {
-                Some((
-                    ExpediterActionKind::NudgeOrInspect,
-                    format!(
-                        "Run {} has been in `{}` for {}m without stage movement; inspect worker or nudge.",
-                        input.identifier,
-                        input.stage,
-                        age / 60
-                    ),
-                    format!("stall:{}", input.updated_unix),
-                ))
-            }
-            ThreadDriveState::WaitingExternal
-                if input.stage == "pr_open"
-                    && !input.ci_observation_invalid
-                    && !input.owner_feedback_invalid
-                    && !input.failing_ci_checks.is_empty()
-                    && !input.has_active_revise_run
-                    && !input.in_active_land_queue =>
-            {
-                let ci_age = input
-                    .ci_failed_since_unix
-                    .map(|ts| now_unix.saturating_sub(ts))
-                    .unwrap_or(age);
-                if ci_age >= cfg.pr_ci_grace_secs as i64 {
-                    let head = input.tracked_head.as_deref().unwrap_or("unknown");
-                    let short_head: String = head.chars().take(12).collect();
-                    let checks_list = input
-                        .failing_ci_checks
-                        .iter()
-                        .take(3)
-                        .map(|c| crate::land_queue::scrub_secrets(c))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    Some((
-                        ExpediterActionKind::EnqueueReviseForCi,
-                        crate::land_queue::scrub_secrets(&format!(
-                            "Open PR for {} has failing required CI ({checks_list}) on `{short_head}` for {}m with no active revision; propose `pr-revise`.",
-                            input.identifier,
-                            ci_age / 60
-                        )),
-                        format!("ci:{head}:{checks_list}"),
-                    ))
-                } else {
-                    None
-                }
-            }
-            ThreadDriveState::WaitingExternal
-                if input.stage == "pr_open"
-                    && !input.ci_observation_invalid
-                    && !input.owner_feedback_invalid
-                    && input.failing_ci_checks.is_empty()
-                    && !input.has_unhandled_owner_changes
-                    && !input.has_active_revise_run
-                    && !input.in_active_land_queue
-                    && age >= cfg.pr_review_stale_secs as i64 =>
-            {
-                let head = input.tracked_head.as_deref().unwrap_or("unknown");
-                let hint = if input.auto_bounds_enabled {
-                    "eligible for auto_bounds check / Land Queue enrollment"
-                } else {
-                    "awaiting owner review or Land Queue enrollment"
-                };
-                Some((
-                    ExpediterActionKind::NudgeOwnerOrAutoLand,
-                    format!(
-                        "Open PR for {} has had no recorded run activity for {}h. No CI failures reported ({hint}).",
-                        input.identifier,
-                        age / 3_600
-                    ),
-                    format!("stale-pr:{head}"),
-                ))
-            }
-            ThreadDriveState::NeedsOwner if age >= cfg.needs_owner_brief_secs as i64 => Some((
-                ExpediterActionKind::EmitActionBrief,
-                format!(
-                    "{} has been waiting {}m. Owner action requested ({reason}).",
-                    input.identifier,
-                    age / 60
-                ),
-                if input.owner_action == Some(OwnerAction::Pass) {
-                    format!("pass:{}", input.tracked_head.as_deref().unwrap_or_default())
-                } else {
-                    format!("needs-owner:{}:{}", input.updated_unix, reason)
-                },
-            )),
-            _ => None,
-        };
-
-        if let Some((action, prop_reason, anchor)) = candidate {
-            let pr = input.open_pr();
-            let identity = pr.as_deref().unwrap_or(&input.run_id);
-            let fp = proposal_fingerprint(action, identity, &input.stage, &anchor);
+        if let Some(cand) = eval.candidate {
             if prev_cooldowns
-                .get(&fp)
+                .get(&cand.fingerprint)
                 .is_some_and(|&prev_at| now_unix.saturating_sub(prev_at) < cooldown)
             {
                 continue;
             }
             let mut proposal = ExpediterProposal {
-                fingerprint: fp,
+                fingerprint: cand.fingerprint,
                 run_id: input.run_id.clone(),
                 identifier: input.identifier.clone(),
                 target_id: input.target_id.clone(),
                 pr_url: input.pr_url.clone(),
-                drive_state,
-                action,
-                reason: prop_reason,
+                drive_state: eval.drive_state,
+                action: cand.action,
+                reason: cand.proposal_reason,
                 proposed_at: now_unix,
             };
             proposal.sanitize_display_fields();
@@ -1460,8 +1955,11 @@ mod tests {
             identifier: format!("DEMO-{run_id}"),
             target_id: "demo".to_owned(),
             stage: stage.to_owned(),
+            attempt: 1,
             cancel: false,
             updated_unix,
+            updated_nanos: None,
+            updated_invalid: false,
             pr_url: None,
             tracked_head: None,
             reviewed_head: None,
@@ -1475,8 +1973,13 @@ mod tests {
             has_active_revise_run: false,
             failing_ci_checks: Vec::new(),
             ci_failed_since_unix: None,
+            ci_failed_since_nanos: None,
+            ci_failed_latest_nanos: None,
+            ci_observed_nanos: None,
             ci_observation_invalid: false,
             has_unhandled_owner_changes: false,
+            owner_feedback_observed_nanos: None,
+            owner_feedback_latest_submitted_nanos: None,
             owner_feedback_invalid: false,
             auto_revise_enabled: true,
             auto_revise_cap_reached: false,
@@ -2355,6 +2858,291 @@ mod tests {
                 drive_counts: None,
                 pending_proposals_count: 0,
             }
+        );
+    }
+
+    #[test]
+    fn fractional_grace_boundary_and_missing_or_future_timestamps_never_make_old_work_eligible() {
+        let cfg = ExpediterConfig::default(); // pr_ci_grace_secs = 600
+        let fail_dt = crate::parse_strict_rfc3339_utc("2026-12-30T10:00:00.900Z").unwrap();
+        let before_boundary = crate::parse_strict_rfc3339_utc("2026-12-30T10:10:00.100Z").unwrap();
+        let at_boundary = crate::parse_strict_rfc3339_utc("2026-12-30T10:10:00.900Z").unwrap();
+        let old_updated = crate::parse_strict_rfc3339_utc("2026-12-30T04:00:00Z").unwrap();
+
+        let mut ci_run = sample_input("ci-frac", "pr_open", old_updated.unix_timestamp());
+        ci_run.updated_nanos = Some(old_updated.unix_timestamp_nanos());
+        ci_run.pr_url = Some("https://github.com/acme/demo/pull/42".to_owned());
+        ci_run.tracked_head = Some("a".repeat(40));
+        ci_run.failing_ci_checks = vec!["cargo-test".to_owned()];
+        ci_run.ci_failed_since_unix = Some(fail_dt.unix_timestamp());
+        ci_run.ci_failed_since_nanos = Some(fail_dt.unix_timestamp_nanos());
+        ci_run.ci_failed_latest_nanos = Some(fail_dt.unix_timestamp_nanos());
+        ci_run.ci_observed_nanos = Some(fail_dt.unix_timestamp_nanos());
+
+        // 599.2s elapsed: MUST withhold even though whole-second difference is 600s.
+        let plan_before = evaluate_expediter_sweep(
+            std::slice::from_ref(&ci_run),
+            &BTreeMap::new(),
+            &cfg,
+            false,
+            before_boundary,
+        );
+        assert!(
+            plan_before.proposals.is_empty(),
+            "must withhold 600s grace proposal at 10:10:00.100Z for 10:00:00.900Z failure"
+        );
+
+        // Exact 600.0s boundary: eligible.
+        let plan_at = evaluate_expediter_sweep(
+            std::slice::from_ref(&ci_run),
+            &BTreeMap::new(),
+            &cfg,
+            false,
+            at_boundary,
+        );
+        assert_eq!(plan_at.proposals.len(), 1);
+        assert_eq!(
+            plan_at.proposals[0].action,
+            ExpediterActionKind::EnqueueReviseForCi
+        );
+
+        // Missing CI failure timestamp MUST NOT fall back to old run age.
+        let mut missing_ci_ts = ci_run.clone();
+        missing_ci_ts.ci_failed_since_unix = None;
+        missing_ci_ts.ci_failed_since_nanos = None;
+        missing_ci_ts.ci_failed_latest_nanos = None;
+        let plan_missing =
+            evaluate_expediter_sweep(&[missing_ci_ts], &BTreeMap::new(), &cfg, false, at_boundary);
+        assert!(
+            plan_missing.proposals.is_empty(),
+            "missing CI completion timestamp must never fall back to run age"
+        );
+
+        // Future latest CI check masked by an older failure MUST suppress proposal.
+        let future_dt = crate::parse_strict_rfc3339_utc("2026-12-30T10:15:00Z").unwrap();
+        let mut future_masked = ci_run.clone();
+        future_masked.ci_failed_latest_nanos = Some(future_dt.unix_timestamp_nanos());
+        let plan_future_masked =
+            evaluate_expediter_sweep(&[future_masked], &BTreeMap::new(), &cfg, false, at_boundary);
+        assert!(plan_future_masked.proposals.is_empty());
+
+        // Future CI observation timestamp suppresses clean-CI NudgeOwnerOrAutoLand too.
+        let mut future_clean =
+            sample_input("clean-future", "pr_open", old_updated.unix_timestamp());
+        future_clean.updated_nanos = Some(old_updated.unix_timestamp_nanos());
+        future_clean.pr_url = Some("https://github.com/acme/demo/pull/43".to_owned());
+        future_clean.tracked_head = Some("b".repeat(40));
+        future_clean.ci_observed_nanos = Some(future_dt.unix_timestamp_nanos());
+        let plan_future_clean =
+            evaluate_expediter_sweep(&[future_clean], &BTreeMap::new(), &cfg, false, at_boundary);
+        assert!(plan_future_clean.proposals.is_empty());
+
+        // Future owner-feedback observation suppresses clean-CI NudgeOwnerOrAutoLand too.
+        let mut future_owner =
+            sample_input("owner-future", "pr_open", old_updated.unix_timestamp());
+        future_owner.updated_nanos = Some(old_updated.unix_timestamp_nanos());
+        future_owner.pr_url = Some("https://github.com/acme/demo/pull/44".to_owned());
+        future_owner.tracked_head = Some("c".repeat(40));
+        future_owner.owner_feedback_observed_nanos = Some(future_dt.unix_timestamp_nanos());
+        let plan_future_owner =
+            evaluate_expediter_sweep(&[future_owner], &BTreeMap::new(), &cfg, false, at_boundary);
+        assert!(plan_future_owner.proposals.is_empty());
+
+        // Invalid or future `runs.updated` suppresses stall/needs-owner/stale-review proposals.
+        let mut bad_updated = sample_input("bad-upd", "coding", 0);
+        bad_updated.updated_invalid = true;
+        let mut future_updated = sample_input("fut-upd", "needs_you", future_dt.unix_timestamp());
+        future_updated.updated_nanos = Some(future_dt.unix_timestamp_nanos());
+        let plan_bad_upd = evaluate_expediter_sweep(
+            &[bad_updated, future_updated],
+            &BTreeMap::new(),
+            &cfg,
+            false,
+            at_boundary,
+        );
+        assert!(plan_bad_upd.proposals.is_empty());
+    }
+
+    #[test]
+    fn shared_observation_decoders_and_equal_second_upsert_rules_enforce_strict_bounds() {
+        let obs_a = "2026-12-30T10:00:00.900Z";
+        let valid_ci = decode_ci_observation(
+            obs_a,
+            r#"{"10":{"name":"cargo-test","completed":"2026-12-30T10:00:00.900Z","active_failure":true}}"#,
+        )
+        .expect("valid active CI failure");
+        assert_eq!(valid_ci.failed_names, vec!["cargo-test"]);
+        assert_eq!(
+            valid_ci.earliest_completed_nanos,
+            Some(
+                crate::parse_strict_rfc3339_utc(obs_a)
+                    .unwrap()
+                    .unix_timestamp_nanos()
+            )
+        );
+
+        // Missing or null `completed` on active failure MUST NOT substitute `observed`.
+        assert!(decode_ci_observation(
+            obs_a,
+            r#"{"10":{"name":"cargo-test","active_failure":true}}"#
+        )
+        .is_none());
+        assert!(decode_ci_observation(
+            obs_a,
+            r#"{"10":{"name":"cargo-test","completed":null,"active_failure":true}}"#
+        )
+        .is_none());
+        // Malformed `completed` or `observed` fails closed.
+        assert!(decode_ci_observation(
+            obs_a,
+            r#"{"10":{"name":"cargo-test","completed":"not-a-time","active_failure":true}}"#
+        )
+        .is_none());
+        assert!(decode_ci_observation(
+            "2026-12-30X10:00:00Z",
+            r#"{"10":{"name":"cargo-test","completed":"2026-12-30T10:00:00Z","active_failure":true}}"#
+        )
+        .is_none());
+        // Recovered inactive check with null `completed` remains valid clean evidence.
+        let recovered = decode_ci_observation(
+            obs_a,
+            r#"{"10":{"name":"cargo-test","completed":null,"active_failure":false}}"#,
+        )
+        .expect("recovered check with null completed");
+        assert!(recovered.failed_names.is_empty());
+        assert_eq!(recovered.earliest_completed_nanos, None);
+
+        // Canonical invalidation sentinels always decode as None (Invalid).
+        assert!(decode_ci_observation(obs_a, INVALID_CI_OBSERVATION_JSON).is_none());
+        assert!(decode_owner_feedback(obs_a, INVALID_OWNER_FEEDBACK_JSON).is_none());
+        assert!(
+            decode_owner_feedback(obs_a, r#"[{"id":0,"state":"COMMENTED"}]"#).is_none(),
+            "zero review ID must fail closed"
+        );
+        assert!(decode_owner_feedback(
+            obs_a,
+            r#"[{"id":5,"state":"COMMENTED","submitted_at":"bad"}]"#
+        )
+        .is_none());
+        let ok_fb = decode_owner_feedback(
+            obs_a,
+            r#"[{"id":5,"state":"CHANGES_REQUESTED","submitted_at":"2026-12-30T10:00:00.500Z"}]"#,
+        )
+        .expect("valid owner feedback");
+        assert!(ok_fb.has_changes_requested);
+        assert_eq!(ok_fb.changes_requested_review_ids, vec![5]);
+        assert_eq!(
+            ok_fb.latest_submitted_nanos,
+            Some(
+                crate::parse_strict_rfc3339_utc("2026-12-30T10:00:00.500Z")
+                    .unwrap()
+                    .unix_timestamp_nanos()
+            )
+        );
+
+        // Future `submitted_at` by exact fractional instant suppresses PR proposals
+        // even when `observed` is non-future; equal instant is accepted.
+        let cfg = ExpediterConfig::default();
+        let old_upd = crate::parse_strict_rfc3339_utc("2026-12-30T04:00:00Z").unwrap();
+        let mut sub_future = sample_input("sub-fut", "pr_open", old_upd.unix_timestamp());
+        sub_future.updated_nanos = Some(old_upd.unix_timestamp_nanos());
+        sub_future.pr_url = Some("https://github.com/acme/demo/pull/45".to_owned());
+        sub_future.tracked_head = Some("d".repeat(40));
+        sub_future.owner_feedback_observed_nanos = Some(
+            crate::parse_strict_rfc3339_utc("2026-12-30T10:10:00.000Z")
+                .unwrap()
+                .unix_timestamp_nanos(),
+        );
+        sub_future.owner_feedback_latest_submitted_nanos = Some(
+            crate::parse_strict_rfc3339_utc("2026-12-30T10:10:00.200Z")
+                .unwrap()
+                .unix_timestamp_nanos(),
+        );
+        sub_future.has_unhandled_owner_changes = true;
+        sub_future.auto_revise_enabled = false;
+        let before_sub = crate::parse_strict_rfc3339_utc("2026-12-30T10:10:00.100Z").unwrap();
+        let at_sub = crate::parse_strict_rfc3339_utc("2026-12-30T10:10:00.200Z").unwrap();
+        assert!(
+            evaluate_expediter_sweep(
+                std::slice::from_ref(&sub_future),
+                &BTreeMap::new(),
+                &cfg,
+                false,
+                before_sub,
+            )
+            .proposals
+            .is_empty(),
+            "future review submitted_at by fractional instant must suppress NeedsOwner/PR proposals"
+        );
+        assert_eq!(
+            evaluate_expediter_sweep(
+                std::slice::from_ref(&sub_future),
+                &BTreeMap::new(),
+                &cfg,
+                false,
+                at_sub,
+            )
+            .proposals
+            .len(),
+            1,
+            "non-future review submitted_at at exact instant must be eligible"
+        );
+
+        // Strict PR observation taint decoder distinguishes Clear, per-run Runs, and fail-closed Global.
+        assert_eq!(parse_pr_watch_tainted_str(None), PrWatchTaintState::Clear);
+        assert_eq!(
+            parse_pr_watch_tainted_str(Some(r#"{"tainted":false}"#)),
+            PrWatchTaintState::Clear
+        );
+        let scoped_runs = BTreeSet::from([("run-a".to_owned(), 1)]);
+        let encoded_scoped = encode_pr_watch_taint_runs(&scoped_runs).to_string();
+        let parsed_scoped = parse_pr_watch_tainted_str(Some(&encoded_scoped));
+        assert_eq!(parsed_scoped, PrWatchTaintState::Runs(scoped_runs));
+        assert!(parsed_scoped.is_run_tainted("run-a", 1));
+        assert!(!parsed_scoped.is_run_tainted("run-a", 2));
+        assert!(!parsed_scoped.is_run_tainted("run-b", 1));
+        for tainted in [
+            r#"{"tainted":true}"#,
+            r#"{"tainted":true,"runs":[]}"#,
+            r#"{"tainted":true,"runs":[{"run_id":"","attempt":1}]}"#,
+            r#"{"tainted":true,"runs":[{"run_id":"r1","attempt":0}]}"#,
+            r#"{"tainted":true,"tainted":false}"#,
+            r#"{"tainted":false,"extra":1}"#,
+            "{}",
+            "{corrupt",
+        ] {
+            assert_eq!(
+                parse_pr_watch_tainted_str(Some(tainted)),
+                PrWatchTaintState::Global,
+                "must fail closed to Global for {tainted}"
+            );
+        }
+
+        // Equal-second tie/conflict decisions across UTC and non-UTC offsets.
+        let t_base = crate::parse_strict_rfc3339_utc("2026-12-30T10:00:00.100Z").unwrap();
+        let t_same_sec = crate::parse_strict_rfc3339_utc("2026-12-30T12:00:00.900+02:00").unwrap();
+        let t_newer = crate::parse_strict_rfc3339_utc("2026-12-30T10:00:01Z").unwrap();
+        let t_older = crate::parse_strict_rfc3339_utc("2026-12-30T09:59:59.999Z").unwrap();
+
+        assert_eq!(
+            decide_observation_upsert(Some("corrupt"), t_base, false),
+            ObservationUpsertDecision::AcceptIncoming
+        );
+        assert_eq!(
+            decide_observation_upsert(Some("2026-12-30T10:00:00.100Z"), t_newer, false),
+            ObservationUpsertDecision::AcceptIncoming
+        );
+        assert_eq!(
+            decide_observation_upsert(Some("2026-12-30T10:00:00.100Z"), t_older, false),
+            ObservationUpsertDecision::IgnoreStale
+        );
+        assert_eq!(
+            decide_observation_upsert(Some("2026-12-30T10:00:00.100Z"), t_same_sec, true),
+            ObservationUpsertDecision::IgnoreIdenticalTie
+        );
+        assert_eq!(
+            decide_observation_upsert(Some("2026-12-30T10:00:00.100Z"), t_same_sec, false),
+            ObservationUpsertDecision::InvalidateConflict
         );
     }
 }

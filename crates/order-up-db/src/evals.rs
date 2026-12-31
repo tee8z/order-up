@@ -1104,8 +1104,8 @@ pub async fn recent_runs_fast(
     };
     let runs: Vec<_> = run_rows
         .iter()
-        .map(crate::controller_store::run_from_row)
-        .collect();
+        .map(crate::controller_store::try_run_from_row)
+        .collect::<Result<Vec<_>>>()?;
     for run in &runs {
         let task_spec = &run.task_spec;
         let task_kind = task_spec

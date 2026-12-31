@@ -23,12 +23,12 @@ use order_up_core::config::{ProjectRegistry, TargetProfile};
 use order_up_core::lessons::PR_REVISE_TASK;
 use order_up_core::model::RunRow;
 use order_up_core::pr_advance::{AutoReviseLedger, PR_AUTO_REVISE_SETTING_KEY};
-use order_up_core::settings::ExecutionHoldSetting;
+pub(crate) use order_up_core::settings::ExecutionHoldState;
 use order_up_db::{
     AdmitAutoReviseRunInput, AdmitAutoReviseRunRequest, AutoReviseAdmitOutcome, InsertRunRequest,
     OrderUpWriteDb, ACTIVE_STAGES,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -42,14 +42,6 @@ const MAX_INLINE_COMMENT_CHARS: usize = 800;
 const MAX_INLINE_COMMENTS: usize = 24;
 const MAX_INSTRUCTIONS_CHARS: usize = 16_000;
 const MAX_TITLE_CHARS: usize = 240;
-
-/// Fail-closed controller hold snapshot passed into [`evaluate_auto_revise`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExecutionHoldState {
-    Clear,
-    Active,
-    Unreadable,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotRevisableSkip {
@@ -97,6 +89,7 @@ pub(crate) enum AutoReviseSkip {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct QueuedAutoRevisePlan {
     parent_run_id: String,
+    parent_attempt: i64,
     target_id: String,
     identifier: String,
     repository: String,
@@ -122,20 +115,6 @@ pub(crate) struct QueuedAutoRevisePlan {
 pub(crate) enum AutoReviseDecision {
     Queue(Box<QueuedAutoRevisePlan>),
     Skip(AutoReviseSkip),
-}
-
-/// Strictly decode `execution_hold` from a stored JSON setting value.
-/// Missing (`None`) is `Clear`; `enabled == true` is `Active`; any malformed payload
-/// (such as `{}` or `{"enabled":"true"}`) fails closed as `Unreadable`.
-pub(crate) fn classify_execution_hold(raw: Option<&Value>) -> ExecutionHoldState {
-    let Some(val) = raw else {
-        return ExecutionHoldState::Clear;
-    };
-    match serde_json::from_value::<ExecutionHoldSetting>(val.clone()) {
-        Ok(hold) if hold.enabled => ExecutionHoldState::Active,
-        Ok(_) => ExecutionHoldState::Clear,
-        Err(_) => ExecutionHoldState::Unreadable,
-    }
 }
 
 pub(crate) use order_up_core::pr_advance::review_batch_key;
@@ -354,6 +333,7 @@ pub(crate) fn evaluate_auto_revise(
 
     AutoReviseDecision::Queue(Box::new(QueuedAutoRevisePlan {
         parent_run_id: observed.run_id.clone(),
+        parent_attempt: observed.attempt,
         target_id: observed.target_id.clone(),
         identifier,
         repository: profile.repository.clone(),
@@ -381,8 +361,10 @@ impl QueuedAutoRevisePlan {
     pub(crate) async fn enqueue(
         self,
         db: &OrderUpWriteDb,
-        now_unix: i64,
+        now: OffsetDateTime,
     ) -> Result<AutoReviseAdmitOutcome> {
+        let now_unix = now.unix_timestamp();
+        let now_nanos = now.unix_timestamp_nanos();
         let run_id = self.run_uuid.to_string();
         let issue_id = synthetic_trackerless_issue_id(self.run_uuid);
         let fingerprint = trackerless_fingerprint(&self.target_id, &self.title, &self.instructions);
@@ -415,22 +397,26 @@ impl QueuedAutoRevisePlan {
         let head_branch = self.head_branch.clone();
         let review_count = self.review_count;
 
-        let admit_req = AdmitAutoReviseRunRequest::try_new(AdmitAutoReviseRunInput {
-            run_req,
-            parent_run_id: self.parent_run_id,
-            target_id: self.target_id,
-            pr_number: self.pr_number,
-            normalized_pr_url: self.normalized_pr_url,
-            head_branch: self.head_branch,
-            tracked_head: self.tracked_head,
-            batch_key: self.batch_key,
-            review_count: self.review_count,
-            max_auto_revisions_per_pr: self.max_auto_revisions_per_pr,
-            auto_revise_cooldown_secs: self.auto_revise_cooldown_secs,
-            repository: self.repository,
-            forge_authority: self.forge_authority,
-            now_unix,
-        })?;
+        let admit_req = AdmitAutoReviseRunRequest::try_new_at_nanos(
+            AdmitAutoReviseRunInput {
+                run_req,
+                parent_run_id: self.parent_run_id,
+                parent_attempt: self.parent_attempt,
+                target_id: self.target_id,
+                pr_number: self.pr_number,
+                normalized_pr_url: self.normalized_pr_url,
+                head_branch: self.head_branch,
+                tracked_head: self.tracked_head,
+                batch_key: self.batch_key,
+                review_count: self.review_count,
+                max_auto_revisions_per_pr: self.max_auto_revisions_per_pr,
+                auto_revise_cooldown_secs: self.auto_revise_cooldown_secs,
+                repository: self.repository,
+                forge_authority: self.forge_authority,
+                now_unix,
+            },
+            now_nanos,
+        )?;
         let outcome = db.admit_auto_revise_run(admit_req).await?;
 
         match &outcome {
@@ -478,8 +464,8 @@ impl QueuedAutoRevisePlan {
 }
 
 async fn read_execution_hold(db: &OrderUpWriteDb) -> ExecutionHoldState {
-    match db.setting_value("execution_hold").await {
-        Ok(val) => classify_execution_hold(val.as_ref()),
+    match db.read_handle().read_execution_hold_strict().await {
+        Ok(state) => state,
         Err(err) => {
             tracing::warn!(
                 %err,
@@ -574,7 +560,7 @@ pub(crate) async fn advance_owner_changes(
             hold,
             now_unix,
         ) {
-            AutoReviseDecision::Queue(plan) => match plan.enqueue(db, now_unix).await {
+            AutoReviseDecision::Queue(plan) => match plan.enqueue(db, now).await {
                 Ok(AutoReviseAdmitOutcome::Queued(q)) if q.newly_inserted => queued += 1,
                 Ok(_) => {}
                 Err(err) => {
@@ -600,7 +586,7 @@ pub(crate) async fn advance_owner_changes(
                     hold,
                     now_unix,
                 ) {
-                    if let Err(err) = plan.enqueue(db, now_unix).await {
+                    if let Err(err) = plan.enqueue(db, now).await {
                         tracing::warn!(
                             run_id = %observed.run_id,
                             pr_number = observed.pr_number,
@@ -687,6 +673,7 @@ mod tests {
     fn sample_observed(head: &str, review_id: u64) -> OwnerChangesObserved {
         OwnerChangesObserved {
             run_id: "parent-run-1".into(),
+            attempt: 1,
             identifier: "DEMO-42".into(),
             target_id: "demo".into(),
             pr_number: 42,
@@ -710,25 +697,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classify_execution_hold_fails_closed_on_malformed_json() {
-        assert_eq!(classify_execution_hold(None), ExecutionHoldState::Clear);
-        assert_eq!(
-            classify_execution_hold(Some(&json!({"enabled": false}))),
-            ExecutionHoldState::Clear
-        );
-        assert_eq!(
-            classify_execution_hold(Some(&json!({"enabled": true}))),
-            ExecutionHoldState::Active
-        );
-        assert_eq!(
-            classify_execution_hold(Some(&json!({}))),
-            ExecutionHoldState::Unreadable
-        );
-        assert_eq!(
-            classify_execution_hold(Some(&json!({"enabled": "true"}))),
-            ExecutionHoldState::Unreadable
-        );
+    #[tokio::test]
+    async fn read_execution_hold_uses_core_strict_decoder_and_rejects_duplicate_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, writer) = OrderUpWriteDb::open(&dir.path().join("hold.sqlite3"), 16, None)
+            .await
+            .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+
+        assert_eq!(read_execution_hold(&db).await, ExecutionHoldState::Clear);
+
+        for (sql, expected, label) in [
+            (
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', '{\"enabled\":false}')",
+                ExecutionHoldState::Clear,
+                "disabled hold",
+            ),
+            (
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', '{\"enabled\":true,\"reason\":\"maintenance\"}')",
+                ExecutionHoldState::Active,
+                "active hold",
+            ),
+            (
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', '{}')",
+                ExecutionHoldState::Unreadable,
+                "missing enabled key",
+            ),
+            (
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', '{\"enabled\":\"true\"}')",
+                ExecutionHoldState::Unreadable,
+                "wrong enabled type",
+            ),
+            (
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', '{\"enabled\":true,\"enabled\":false}')",
+                ExecutionHoldState::Unreadable,
+                "duplicate JSON key",
+            ),
+            (
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', '{corrupt')",
+                ExecutionHoldState::Unreadable,
+                "invalid JSON syntax",
+            ),
+            (
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', X'deadbeef')",
+                ExecutionHoldState::Unreadable,
+                "non-text blob value",
+            ),
+            (
+                "DELETE FROM settings WHERE key = 'execution_hold'",
+                ExecutionHoldState::Clear,
+                "cleared hold",
+            ),
+        ] {
+            db.exec_raw_sql_for_test(sql.to_owned()).await.unwrap();
+            assert_eq!(read_execution_hold(&db).await, expected, "{label}");
+        }
+
+        shutdown.cancel();
+        writer_handle.await.unwrap().unwrap();
     }
 
     #[test]
@@ -754,7 +781,7 @@ mod tests {
         assert_eq!(plan.tracked_head, HEAD_A);
         assert!(plan.instructions.contains("empty-input edge case"));
         assert!(plan.instructions.contains("`src/lib.rs:42`"));
-        let parsed: Value = serde_json::from_str(&plan.task_spec).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&plan.task_spec).unwrap();
         assert_eq!(parsed["inputs"]["kind"], PR_REVISE_TASK);
         assert_eq!(parsed["inputs"]["queued_head"], HEAD_A);
         assert_eq!(parsed["inputs"]["source_run_id"], "parent-run-1");
