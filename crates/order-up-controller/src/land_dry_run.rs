@@ -223,11 +223,7 @@ impl DryRunGitHub {
                 ),
             ));
         }
-        if !info
-            .review_decision
-            .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case("APPROVED"))
-        {
+        if !info.review_decision.is_approved() {
             return Err((
                 RefusalReason::MissingApproval,
                 format!("review decision is {:?}", info.review_decision),
@@ -486,7 +482,7 @@ impl GitHub for DryRunGitHub {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use order_up_adapters::github::LandingChecksSummary;
+    use order_up_adapters::github::{LandingChecksSummary, LandingReviewDecision};
 
     use super::*;
 
@@ -523,7 +519,7 @@ mod tests {
             head_ref_oid: HEAD.into(),
             mergeable: "MERGEABLE".into(),
             merge_state_status: "CLEAN".into(),
-            review_decision: Some("APPROVED".into()),
+            review_decision: LandingReviewDecision::Approved,
             checks: LandingChecksSummary::default(),
             changed_files: Some(1),
             additions: Some(10),
@@ -699,10 +695,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_or_withdrawn_approval_is_refused() {
-        for decision in [None, Some("REVIEW_REQUIRED"), Some("CHANGES_REQUESTED")] {
+    async fn missing_withdrawn_or_invalid_approval_is_refused() {
+        for decision in [
+            LandingReviewDecision::NoneRequired,
+            LandingReviewDecision::ReviewRequired,
+            LandingReviewDecision::ChangesRequested,
+            LandingReviewDecision::Invalid,
+        ] {
             let forge = FakeForge::with(approved_pr());
-            forge.set(|p| p.review_decision = decision.map(str::to_owned));
+            forge.set(|p| p.review_decision = decision);
             let g = guard(&forge, DryRunOptions::default());
             assert_refused(merge(&g, HEAD).await, &g, RefusalReason::MissingApproval);
             assert_eq!(forge.writes.load(Ordering::SeqCst), 0);

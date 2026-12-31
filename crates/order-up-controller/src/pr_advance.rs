@@ -671,7 +671,7 @@ mod tests {
             head_ref_oid: head.into(),
             mergeable: "MERGEABLE".into(),
             merge_state_status: "CLEAN".into(),
-            review_decision: None,
+            review_decision: order_up_adapters::github::LandingReviewDecision::NoneRequired,
             checks: LandingChecksSummary::default(),
             changed_files: None,
             additions: None,

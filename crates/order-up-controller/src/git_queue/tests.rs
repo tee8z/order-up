@@ -774,6 +774,9 @@ async fn unsigned_candidate_stops_even_when_signing_command_claims_success() {
 struct ReadOnlyForge {
     bare: PathBuf,
     pr: Mutex<Value>,
+    raw_graphql_override: Mutex<Option<String>>,
+    queued_prs: Mutex<std::collections::VecDeque<Value>>,
+    status_writes: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -786,12 +789,28 @@ impl CommandRunner for ReadOnlyForge {
         if spec.args[1].ends_with("/status") {
             return Ok(success(r#"{"statuses":[]}"#.to_owned()));
         }
+        if spec.args.first().map(String::as_str) == Some("api")
+            && spec.args.get(1).is_some_and(|a| a.contains("/statuses/"))
+        {
+            self.status_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(success("{}".to_owned()));
+        }
         assert_eq!(&spec.args[..2], ["api", "graphql"]);
         assert!(spec
             .args
             .iter()
             .any(|arg| arg.contains("isCrossRepository")));
-        let mut pr = self.pr.lock().unwrap().clone();
+        if let Some(raw) = self.raw_graphql_override.lock().unwrap().clone() {
+            let head = run(&self.bare, &["rev-parse", "topic"]);
+            return Ok(success(raw.replace("__HEAD__", &head)));
+        }
+        let mut pr = self
+            .queued_prs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| self.pr.lock().unwrap().clone());
         pr["headRefOid"] = json!(run(&self.bare, &["rev-parse", "topic"]));
         Ok(success(
             json!({"data":{"repository":{"pullRequest":pr}}}).to_string(),
@@ -815,10 +834,13 @@ async fn fast_forward_pr() -> (Fixture, i64, Arc<ReadOnlyForge>) {
     let forge = Arc::new(ReadOnlyForge {
         bare: f.bare.clone(),
         pr: Mutex::new(json!({
-            "url":"https://github.com/example/demo/pull/1","state":"OPEN",
+            "url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN",
             "headRefName":"topic","baseRefName":"main","isCrossRepository":false,
-            "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"
+            "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null
         })),
+        raw_graphql_override: Mutex::new(None),
+        queued_prs: Mutex::new(std::collections::VecDeque::new()),
+        status_writes: std::sync::atomic::AtomicUsize::new(0),
     });
     f.deps.github = Arc::new(GhCliClient::new(forge.clone()));
     let EnqueueLandOutcome::Queued(entry) = f
@@ -892,6 +914,168 @@ async fn pr_fast_forward_waits_for_forge_readiness_even_without_reported_checks(
     assert_eq!(advance_pr(&f, id).await.state, LandQueueState::Merged);
     assert_eq!(run(&f.bare, &["rev-parse", "main"]), verified);
     f.stop().await;
+}
+
+#[tokio::test]
+async fn pr_fast_forward_blocks_initial_ambiguous_review_decision_without_any_writes() {
+    let (f, id, forge) = fast_forward_pr().await;
+    std::fs::write(
+        f.deps.config.projects_file.as_ref().unwrap(),
+        "version=2\n[targets.demo]\nname='Demo'\nproject='DEMO'\nrepository='example/demo'\nbranch='main'\nstatus_context='ci/local'\ndeployment='none'\nland='fast-forward'\n",
+    )
+    .unwrap();
+
+    // Inject malformed reviewDecision BEFORE the very first advance_pr call.
+    {
+        forge
+            .pr
+            .lock()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("reviewDecision");
+    }
+    let row = advance_pr(&f, id).await;
+    assert_eq!(row.state, LandQueueState::Queued);
+    assert!(f.verifier.calls.lock().unwrap().is_empty());
+    assert_eq!(run(&f.bare, &["rev-parse", "topic"]), f.head);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    assert_eq!(
+        forge
+            .status_writes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    for bad in [json!(""), json!(123), json!("UNKNOWN"), json!("approved")] {
+        forge.pr.lock().unwrap()["reviewDecision"] = bad;
+        let row = advance_pr(&f, id).await;
+        assert_eq!(row.state, LandQueueState::Queued);
+        assert!(f.verifier.calls.lock().unwrap().is_empty());
+        assert_eq!(run(&f.bare, &["rev-parse", "topic"]), f.head);
+        assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+        assert_eq!(
+            forge
+                .status_writes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    // Restoring explicit null (legitimate no-review policy) prepares and lands cleanly.
+    forge.pr.lock().unwrap()["reviewDecision"] = Value::Null;
+    let waiting = advance_pr(&f, id).await;
+    assert_eq!(waiting.state, LandQueueState::WaitingChecks);
+    let verified = waiting.rebased_head.unwrap();
+    assert_eq!(run(&f.bare, &["rev-parse", "topic"]), verified);
+    assert_eq!(
+        forge
+            .status_writes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(advance_pr(&f, id).await.state, LandQueueState::Merged);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), verified);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn pr_fast_forward_prepare_rejects_refreshed_ambiguous_review_decision_without_writes() {
+    let (f, id, forge) = fast_forward_pr().await;
+    std::fs::write(
+        f.deps.config.projects_file.as_ref().unwrap(),
+        "version=2\n[targets.demo]\nname='Demo'\nproject='DEMO'\nrepository='example/demo'\nbranch='main'\nstatus_context='ci/local'\ndeployment='none'\nland='fast-forward'\n",
+    )
+    .unwrap();
+
+    let initial_valid = forge.pr.lock().unwrap().clone();
+    let mut refreshed_invalid = initial_valid.clone();
+    refreshed_invalid["reviewDecision"] = json!("UNKNOWN");
+    {
+        let mut q = forge.queued_prs.lock().unwrap();
+        q.push_back(initial_valid);
+        q.push_back(refreshed_invalid);
+    }
+
+    let row = advance_pr(&f, id).await;
+    assert_eq!(row.state, LandQueueState::Dequeued);
+    assert_eq!(f.verifier.calls.lock().unwrap().len(), 1);
+    assert_eq!(run(&f.bare, &["rev-parse", "topic"]), f.head);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    assert_eq!(
+        forge
+            .status_writes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn pr_fast_forward_holds_without_writes_on_ambiguous_review_decision() {
+    let (f, id, forge) = fast_forward_pr().await;
+    let verified = advance_pr(&f, id).await.rebased_head.unwrap();
+    let baseline = f.deps.db.get_land_queue_entry(id).await.unwrap().unwrap();
+    assert_eq!(baseline.state, LandQueueState::WaitingChecks);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+
+    // Omitted, empty, non-string, unknown, and non-canonical reviewDecision values must
+    // fail closed with zero git pushes and zero queue state transitions.
+    {
+        forge
+            .pr
+            .lock()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("reviewDecision");
+    }
+    let after_omitted = advance_pr(&f, id).await;
+    assert_eq!(after_omitted.state, LandQueueState::WaitingChecks);
+    assert_eq!(after_omitted.rebased_head, baseline.rebased_head);
+    assert_eq!(after_omitted.reason, baseline.reason);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+
+    for bad in [
+        json!(""),
+        json!(123),
+        json!(true),
+        json!({}),
+        json!("UNKNOWN"),
+        json!("approved"),
+        json!(" APPROVED "),
+    ] {
+        forge.pr.lock().unwrap()["reviewDecision"] = bad;
+        let row = advance_pr(&f, id).await;
+        assert_eq!(row.state, LandQueueState::WaitingChecks);
+        assert_eq!(row.rebased_head, baseline.rebased_head);
+        assert_eq!(row.reason, baseline.reason);
+        assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+    }
+
+    // Legitimate no-review policy (`reviewDecision: null`) still lands cleanly.
+    forge.pr.lock().unwrap()["reviewDecision"] = Value::Null;
+    assert_eq!(advance_pr(&f, id).await.state, LandQueueState::Merged);
+    assert_eq!(run(&f.bare, &["rev-parse", "main"]), verified);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn pr_fast_forward_never_pushes_on_duplicate_key_or_partial_error_review_decision() {
+    for raw_payload in [
+        r#"{"data":{"repository":{"pullRequest":{"url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN","headRefName":"topic","baseRefName":"main","headRefOid":"__HEAD__","isCrossRepository":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"CHANGES_REQUESTED","reviewDecision":"APPROVED"}}}}"#,
+        r#"{"errors":[{"message":"reviewDecision unavailable"}],"data":{"repository":{"pullRequest":{"url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN","headRefName":"topic","baseRefName":"main","headRefOid":"__HEAD__","isCrossRepository":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null}}}}"#,
+    ] {
+        let (f, id, forge) = fast_forward_pr().await;
+        let _verified = advance_pr(&f, id).await.rebased_head.unwrap();
+        assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+
+        *forge.raw_graphql_override.lock().unwrap() = Some(raw_payload.to_owned());
+        let row = advance_pr(&f, id).await;
+        assert_ne!(row.state, LandQueueState::Merged);
+        assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
+        f.stop().await;
+    }
 }
 
 #[tokio::test]

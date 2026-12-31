@@ -180,7 +180,7 @@ mod tests {
             head_ref_oid: HEAD.to_owned(),
             mergeable: "MERGEABLE".to_owned(),
             merge_state_status: "CLEAN".to_owned(),
-            review_decision: None,
+            review_decision: order_up_adapters::github::LandingReviewDecision::NoneRequired,
             checks: LandingChecksSummary::default(),
             changed_files: None,
             additions: None,

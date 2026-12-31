@@ -21,8 +21,8 @@ use order_up_adapters::git::GitOps;
 use order_up_adapters::github::{
     ActionsCheckRun, BranchPrMatch, CheckRunSummary, CiFailureReason, CommitChecksReport,
     CreateDraftPrRequest, FlakyTestMatch, GitHub, LandingChecksSummary, LandingPrInfo,
-    OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod, PullRequestState,
-    PullRequestView, RequiredCiReport,
+    LandingReviewDecision, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod,
+    PullRequestState, PullRequestView, RequiredCiReport,
 };
 use order_up_adapters::notify::{Capability, Notification, NotifyChannel};
 use order_up_adapters::paseo::{
@@ -2201,7 +2201,7 @@ impl GitHub for MockGitHub {
                 head_ref_oid: head_oid,
                 mergeable: "MERGEABLE".to_owned(),
                 merge_state_status: "CLEAN".to_owned(),
-                review_decision: None,
+                review_decision: LandingReviewDecision::NoneRequired,
                 checks: LandingChecksSummary {
                     passed: 1,
                     pending: 0,
@@ -4771,7 +4771,7 @@ fn register_open_pr(gh: &MockGitHub, number: u64, branch: &str, head_oid: &str) 
         is_cross_repository: Some(false),
         mergeable: "MERGEABLE".to_owned(),
         merge_state_status: "CLEAN".to_owned(),
-        review_decision: None,
+        review_decision: LandingReviewDecision::NoneRequired,
         head_ref_name: branch.to_owned(),
         base_ref_name: "main".to_owned(),
         head_ref_oid: head_oid.to_owned(),
@@ -5182,7 +5182,7 @@ async fn land_queue_rebases_verifies_and_merges_pr() {
 }
 
 async fn run_hosted_dry_run_landing(
-    approval: Option<&str>,
+    approval: LandingReviewDecision,
 ) -> (order_up_core::land_queue::LandQueueEntry, TestHarness) {
     let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
@@ -5210,7 +5210,7 @@ async fn run_hosted_dry_run_landing(
         .unwrap()
         .get_mut(&301)
         .unwrap()
-        .review_decision = approval.map(str::to_owned);
+        .review_decision = approval;
     queue_pr(&h, 301).await;
     for _ in 0..4 {
         let _ = h
@@ -5225,7 +5225,7 @@ async fn run_hosted_dry_run_landing(
 
 #[tokio::test]
 async fn hosted_land_dry_run_simulates_one_landing_without_forge_writes() {
-    let (entry, h) = run_hosted_dry_run_landing(Some("APPROVED")).await;
+    let (entry, h) = run_hosted_dry_run_landing(LandingReviewDecision::Approved).await;
     assert_eq!(entry.state, LandQueueState::Dequeued);
     assert!(
         entry.reason.contains("DRY_RUN_SIMULATED") && entry.reason.contains("nothing was merged"),
@@ -5241,7 +5241,7 @@ async fn hosted_land_dry_run_simulates_one_landing_without_forge_writes() {
 
 #[tokio::test]
 async fn hosted_land_dry_run_refuses_unapproved_pr_without_forge_writes() {
-    let (entry, h) = run_hosted_dry_run_landing(None).await;
+    let (entry, h) = run_hosted_dry_run_landing(LandingReviewDecision::NoneRequired).await;
     assert_eq!(entry.state, LandQueueState::Dequeued);
     assert!(
         entry.reason.contains("DRY_RUN_SIMULATED") && entry.reason.contains("refused"),
@@ -5251,6 +5251,174 @@ async fn hosted_land_dry_run_refuses_unapproved_pr_without_forge_writes() {
     assert!(h.github.merged_prs.lock().unwrap().is_empty());
     assert!(h.github.merge_methods.lock().unwrap().is_empty());
     assert!(h.github.statuses.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+
+    // Invalid reviewDecision fails closed before rebase/push/merge even starts.
+    let (entry, h) = run_hosted_dry_run_landing(LandingReviewDecision::Invalid).await;
+    assert_eq!(entry.state, LandQueueState::Queued);
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    assert!(h.github.merge_methods.lock().unwrap().is_empty());
+    assert!(h.github.statuses.lock().unwrap().is_empty());
+    assert!(h.github.comments.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_forge_merge_blocks_initial_and_refreshed_invalid_review_decision_without_writes(
+) {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |_| {},
+    )
+    .await;
+    let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+
+    // Case A: Initial malformed reviewDecision blocks before any branch push, status write, or forge merge,
+    // even when main has moved ahead and a normal tick would rebase and force-push the PR branch.
+    let pr_head_a = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-310",
+        Some(&initial_main),
+        "src/forge_a.rs",
+        "pub fn a() {}\n",
+        "feat: forge a",
+    );
+    let advanced_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        Some(&initial_main),
+        "src/base_move.rs",
+        "pub fn moved() {}\n",
+        "feat: advance main",
+    );
+    register_open_pr(&h.github, 310, "feat/pr-310", &pr_head_a);
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&310)
+        .unwrap()
+        .review_decision = LandingReviewDecision::Invalid;
+    queue_pr(&h, 310).await;
+    for _ in 0..3 {
+        let _ = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    let entry_a = land_entry(&h, 310).await;
+    assert_eq!(entry_a.state, LandQueueState::Queued);
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/pr-310"]),
+        pr_head_a
+    );
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+        advanced_main
+    );
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    assert!(h.github.statuses.lock().unwrap().is_empty());
+    assert!(h.github.comments.lock().unwrap().is_empty());
+
+    // Switching to explicit null (NoneRequired) preserves normal no-review-policy rebase and landing.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&310)
+        .unwrap()
+        .review_decision = LandingReviewDecision::NoneRequired;
+    for _ in 0..4 {
+        let _ = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(land_entry(&h, 310).await.state, LandQueueState::Merged);
+    let merged_numbers = || -> Vec<u64> {
+        h.github
+            .merged_prs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(pr, _)| *pr)
+            .collect()
+    };
+    assert_eq!(merged_numbers(), vec![310]);
+
+    // Case B: Refreshed WaitingChecks inspection returning Invalid must block forge merge_pr.
+    let pr_head_b = push_file_commit(
+        &h.bare_repo,
+        "feat/pr-311",
+        Some(&advanced_main),
+        "src/forge_b.rs",
+        "pub fn b() {}\n",
+        "feat: forge b",
+    );
+    register_open_pr(&h.github, 311, "feat/pr-311", &pr_head_b);
+    {
+        let mut map = h.github.landing_prs.lock().unwrap();
+        let pr = map.get_mut(&311).unwrap();
+        pr.review_decision = LandingReviewDecision::NoneRequired;
+        pr.checks.pending = 1;
+    }
+    queue_pr(&h, 311).await;
+    let _ = h
+        .controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        land_entry(&h, 311).await.state,
+        LandQueueState::WaitingChecks
+    );
+    assert_eq!(merged_numbers(), vec![310]);
+
+    // Checks finish, but refreshed reviewDecision is Invalid -> must hold WaitingChecks with zero merge.
+    {
+        let mut map = h.github.landing_prs.lock().unwrap();
+        let pr = map.get_mut(&311).unwrap();
+        pr.checks.pending = 0;
+        pr.review_decision = LandingReviewDecision::Invalid;
+    }
+    for _ in 0..3 {
+        let _ = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        land_entry(&h, 311).await.state,
+        LandQueueState::WaitingChecks
+    );
+    assert_eq!(merged_numbers(), vec![310]);
+
+    // Restoring legitimate NoneRequired allows forge merge cleanly.
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&311)
+        .unwrap()
+        .review_decision = LandingReviewDecision::NoneRequired;
+    for _ in 0..3 {
+        let _ = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(land_entry(&h, 311).await.state, LandQueueState::Merged);
+    assert_eq!(merged_numbers(), vec![310, 311]);
+
     close_writer(h.writer).await;
 }
 
@@ -6177,6 +6345,226 @@ async fn land_queue_passed_batch_of_three_lands_all_with_single_verifier_run_acr
     assert!(files.contains("src/b3.rs"));
 
     close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn land_queue_batch_stops_at_invalid_second_member_without_stranding_or_bypass() {
+    // Case A: [valid, invalid] stops stacking at ambiguity, lands the valid prefix through the
+    // existing reduced-batch handler (never stranding it in `verifying`), leaves the invalid
+    // second member untouched in `queued` with cleared `batch_id`, produces zero churn/writes on
+    // a second tick, and lands the second member once its review decision becomes valid.
+    {
+        let h = setup_harness_with_batch_size(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            2,
+        )
+        .await;
+        h.github.squash_merge.store(true, Ordering::SeqCst);
+
+        let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let head1 = push_file_commit(
+            &h.bare_repo,
+            "feat/bi1",
+            Some(&initial_main),
+            "src/bi1.rs",
+            "pub fn bi1() -> i32 { 1 }\n",
+            "feat: batch valid prefix",
+        );
+        let head2 = push_file_commit(
+            &h.bare_repo,
+            "feat/bi2",
+            Some(&initial_main),
+            "src/bi2.rs",
+            "pub fn bi2() -> i32 { 2 }\n",
+            "feat: batch invalid second member",
+        );
+        register_open_pr(&h.github, 9110, "feat/bi1", &head1);
+        register_open_pr(&h.github, 9111, "feat/bi2", &head2);
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&9111)
+            .unwrap()
+            .review_decision = order_up_adapters::github::LandingReviewDecision::Invalid;
+
+        for pr in [9110u64, 9111] {
+            h.controller
+                .handle_rpc(json!({
+                    "action": "land_queue_add",
+                    "repository": "example/demo",
+                    "pr_number": pr
+                }))
+                .await
+                .unwrap();
+        }
+
+        let r1 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            r1.land_merged, 1,
+            "valid prefix must land instead of stranding"
+        );
+        assert_eq!(r1.land_dequeued, 0);
+        assert_eq!(land_entry(&h, 9110).await.state, LandQueueState::Merged);
+        let e2_t1 = land_entry(&h, 9111).await;
+        assert_eq!(e2_t1.state, LandQueueState::Queued);
+        assert_eq!(e2_t1.batch_id, None);
+        assert_eq!(
+            git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/bi2"]),
+            head2,
+            "invalid second member must not receive a branch push"
+        );
+        let merged_t1: Vec<u64> = h
+            .github
+            .merged_prs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(merged_t1, vec![9110]);
+        assert!(h.github.comments.lock().unwrap().is_empty());
+        let verifier_calls_t1 = h.verifier.calls.lock().unwrap().len();
+        assert_eq!(verifier_calls_t1, 1);
+        let statuses_t1 = h.github.statuses.lock().unwrap().clone();
+        assert!(
+            statuses_t1.iter().all(|(sha, _)| sha != &head2),
+            "invalid second member must not receive a commit status"
+        );
+
+        // Second tick while PR #9111 remains invalid: zero churn, zero writes, still queued.
+        let r2 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r2.land_merged, 0);
+        assert_eq!(r2.land_dequeued, 0);
+        let e2_t2 = land_entry(&h, 9111).await;
+        assert_eq!(e2_t2.state, LandQueueState::Queued);
+        assert_eq!(e2_t2.batch_id, None);
+        assert_eq!(h.verifier.calls.lock().unwrap().len(), verifier_calls_t1);
+        assert_eq!(h.github.statuses.lock().unwrap().len(), statuses_t1.len());
+        assert_eq!(
+            git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/bi2"]),
+            head2
+        );
+        assert!(h.github.comments.lock().unwrap().is_empty());
+
+        // Control: once PR #9111 reports valid explicit null (`NoneRequired`), it lands cleanly.
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&9111)
+            .unwrap()
+            .review_decision = order_up_adapters::github::LandingReviewDecision::NoneRequired;
+        let r3 = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(r3.land_merged, 1);
+        assert_eq!(r3.land_dequeued, 0);
+        assert_eq!(land_entry(&h, 9111).await.state, LandQueueState::Merged);
+        let merged_t3: Vec<u64> = h
+            .github
+            .merged_prs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(merged_t3, vec![9110, 9111]);
+
+        close_writer(h.writer).await;
+    }
+
+    // Case B: [invalid, valid] must not bypass the invalid first member and must perform zero
+    // verifier runs or forge/git writes across repeated ticks.
+    {
+        let h = setup_harness_with_batch_size(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            2,
+        )
+        .await;
+        h.github.squash_merge.store(true, Ordering::SeqCst);
+
+        let initial_main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let head1 = push_file_commit(
+            &h.bare_repo,
+            "feat/bi3",
+            Some(&initial_main),
+            "src/bi3.rs",
+            "pub fn bi3() -> i32 { 3 }\n",
+            "feat: batch invalid first member",
+        );
+        let head2 = push_file_commit(
+            &h.bare_repo,
+            "feat/bi4",
+            Some(&initial_main),
+            "src/bi4.rs",
+            "pub fn bi4() -> i32 { 4 }\n",
+            "feat: batch valid trailing member",
+        );
+        register_open_pr(&h.github, 9112, "feat/bi3", &head1);
+        register_open_pr(&h.github, 9113, "feat/bi4", &head2);
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&9112)
+            .unwrap()
+            .review_decision = order_up_adapters::github::LandingReviewDecision::Invalid;
+
+        for pr in [9112u64, 9113] {
+            h.controller
+                .handle_rpc(json!({
+                    "action": "land_queue_add",
+                    "repository": "example/demo",
+                    "pr_number": pr
+                }))
+                .await
+                .unwrap();
+        }
+
+        for _ in 0..2 {
+            let r = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(r.land_merged, 0);
+            assert_eq!(r.land_dequeued, 0);
+            for pr in [9112u64, 9113] {
+                let e = land_entry(&h, pr).await;
+                assert_eq!(e.state, LandQueueState::Queued);
+                assert_eq!(e.batch_id, None);
+            }
+            assert!(h.verifier.calls.lock().unwrap().is_empty());
+            assert!(h.github.statuses.lock().unwrap().is_empty());
+            assert!(h.github.comments.lock().unwrap().is_empty());
+            assert!(h.github.merged_prs.lock().unwrap().is_empty());
+            assert_eq!(
+                git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/bi3"]),
+                head1
+            );
+            assert_eq!(
+                git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/bi4"]),
+                head2
+            );
+        }
+
+        close_writer(h.writer).await;
+    }
 }
 
 #[tokio::test]
@@ -31730,6 +32118,972 @@ mod lab_492_skill_consolidate_land_queue {
             "must never post green commit status after rejected pass"
         );
         close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn land_queue_refuses_skill_consolidate_pass_when_refreshed_review_decision_is_invalid() {
+        // Case A: Valid initial review decision (`NoneRequired`) flips to `Invalid` before
+        // post-verify trusted reinspection -> must refuse before binding persistence, before any
+        // `"success"` commit status write, and before merge.
+        {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let h = setup_harness_with_land_config(
+                CoderBehavior::AddFeatureAndTest,
+                MockVerifier::enforcing_integrity_policy()
+                    .with_verification_gate(Arc::clone(&started), Arc::clone(&release)),
+                None,
+                1,
+                1,
+            )
+            .await;
+            let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+            let branch = "order-up/skills-invalid-post-verify";
+            let (head, tree, patch_id) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base),
+                &[("AGENTS.md", "# Invalid post-verify review decision\n", None)],
+                &[],
+                "feat: skills invalid post-verify",
+            );
+            seed_linked_run(
+                &h,
+                321,
+                branch,
+                &base,
+                &head,
+                &tree,
+                Some(&head),
+                &patch_id,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            register_open_pr(&h.github, 321, branch, &head);
+            queue_pr(&h, 321).await;
+
+            let (report, ()) = tokio::join!(
+                async {
+                    h.controller
+                        .run_tick(CancellationToken::new(), true)
+                        .await
+                        .unwrap()
+                },
+                async {
+                    tokio::time::timeout(Duration::from_secs(10), started.notified())
+                        .await
+                        .expect("verifier must start verification phase");
+                    h.github
+                        .landing_prs
+                        .lock()
+                        .unwrap()
+                        .get_mut(&321)
+                        .unwrap()
+                        .review_decision =
+                        order_up_adapters::github::LandingReviewDecision::Invalid;
+                    release.notify_one();
+                }
+            );
+            assert_eq!(
+                report.land_merged, 0,
+                "ambiguous post-verify pass must never merge"
+            );
+            assert_eq!(
+                report.land_dequeued, 1,
+                "ambiguous post-verify pass must dequeue"
+            );
+            let entry = land_entry(&h, 321).await;
+            assert_eq!(entry.state, LandQueueState::Dequeued);
+            assert!(
+                entry.reason.contains("POLICY_REFUSAL"),
+                "expected POLICY_REFUSAL on ambiguous post-verify review decision, got: {}",
+                entry.reason
+            );
+            assert!(
+                h.github.statuses.lock().unwrap().is_empty(),
+                "must never post success commit status after invalid post-verify review decision"
+            );
+            assert!(
+                h.github.merged_prs.lock().unwrap().is_empty(),
+                "must never merge after invalid post-verify review decision"
+            );
+            assert!(
+                h.db.setting_value(&format!("land_skill_verification_binding:{}", entry.id))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "must never persist skill verification binding after invalid post-verify review decision"
+            );
+            close_writer(h.writer).await;
+        }
+
+        // Case B: Valid initial review decision, then post-push GraphQL lag reinspection returns
+        // `Invalid` on the stale replaced OID -> must exit lag retry immediately and refuse before
+        // running the verifier or posting any status.
+        {
+            let h = setup_policy_harness().await;
+            let base0 = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+            let branch = "order-up/skills-invalid-lag-retry";
+            let (h0, tree0, patch0) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base0),
+                &[("AGENTS.md", "# Invalid lag retry review decision\n", None)],
+                &[],
+                "feat: skills invalid lag retry",
+            );
+            seed_linked_run(
+                &h,
+                322,
+                branch,
+                &base0,
+                &h0,
+                &tree0,
+                None,
+                &patch0,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                "INVALID_LAG_MAIN.md",
+                "main moved\n",
+                "docs: advance main for invalid lag test",
+            );
+            register_open_pr(&h.github, 322, branch, &h0);
+            queue_pr(&h, 322).await;
+
+            let post_push_seen = Arc::new(AtomicUsize::new(0));
+            let post_push_seen_c = Arc::clone(&post_push_seen);
+            let h0_c = h0.clone();
+            *h.github.inspect_pr_async_hook.lock().unwrap() =
+                Some(Arc::new(move |_call, mut info| {
+                    let post_push_seen_c = Arc::clone(&post_push_seen_c);
+                    let h0_c = h0_c.clone();
+                    Box::pin(async move {
+                        if info.head_ref_oid != h0_c {
+                            post_push_seen_c.fetch_add(1, Ordering::SeqCst);
+                            info.head_ref_oid = h0_c;
+                            info.review_decision =
+                                order_up_adapters::github::LandingReviewDecision::Invalid;
+                        }
+                        info
+                    })
+                }));
+
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 0);
+            assert_eq!(report.land_dequeued, 1);
+            assert_eq!(
+                post_push_seen.load(Ordering::SeqCst),
+                1,
+                "invalid review decision must stop lag retries on the first post-push read"
+            );
+            assert!(
+                h.verifier.calls.lock().unwrap().is_empty(),
+                "must refuse before invoking verifier when post-push inspection is invalid"
+            );
+            let entry = land_entry(&h, 322).await;
+            assert_eq!(entry.state, LandQueueState::Dequeued);
+            assert!(
+                entry.reason.contains("POLICY_REFUSAL"),
+                "expected POLICY_REFUSAL on invalid lag inspection, got: {}",
+                entry.reason
+            );
+            assert!(h.github.statuses.lock().unwrap().is_empty());
+            assert!(h.github.merged_prs.lock().unwrap().is_empty());
+            assert!(h
+                .db
+                .setting_value(&format!("land_skill_verification_binding:{}", entry.id))
+                .await
+                .unwrap()
+                .is_none());
+            close_writer(h.writer).await;
+        }
+
+        // Case C: Valid control (`NoneRequired` preserved through initial and post-verify checks)
+        // accepts the trusted `skill-consolidate` pass, posts `"success"` status, and merges.
+        {
+            let h = setup_policy_harness().await;
+            let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+            let branch = "order-up/skills-valid-control";
+            let (head, tree, patch_id) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base),
+                &[("AGENTS.md", "# Valid control review decision\n", None)],
+                &[],
+                "feat: skills valid control",
+            );
+            seed_linked_run(
+                &h,
+                323,
+                branch,
+                &base,
+                &head,
+                &tree,
+                Some(&head),
+                &patch_id,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            register_open_pr(&h.github, 323, branch, &head);
+            queue_pr(&h, 323).await;
+
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 1);
+            assert_eq!(report.land_dequeued, 0);
+            assert_eq!(land_entry(&h, 323).await.state, LandQueueState::Merged);
+            assert!(
+                h.github
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(sha, state)| sha == &head && state == "success"),
+                "valid control must post success commit status"
+            );
+            let merged: Vec<u64> = h
+                .github
+                .merged_prs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(n, _)| *n)
+                .collect();
+            assert_eq!(merged, vec![323]);
+            close_writer(h.writer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn land_queue_refuses_invalid_review_after_skill_ordinary_fallback_and_preserves_precedence(
+    ) {
+        let setup_allow_root_agents_harness = |verifier: MockVerifier| async move {
+            setup_harness_with_config(
+                CoderBehavior::AddFeatureAndTest,
+                verifier.with_allow_root_agents_md_edits(true),
+                None,
+                1,
+                1,
+                0,
+                |config| {
+                    let path = config.projects_file.as_ref().unwrap();
+                    let mut text = std::fs::read_to_string(path).unwrap();
+                    text.push_str("allow_root_agents_md_edits = true\n");
+                    std::fs::write(path, text).unwrap();
+                },
+            )
+            .await
+        };
+
+        // Case 1: Linked run is cancelled during post-push inspection (post-inspect DB provenance
+        // becomes `Ordinary`) while live PR returns `Invalid` under `allow_root_agents_md_edits = true`.
+        // Must refuse BEFORE falling back to Ordinary verification, with zero verifier calls, zero
+        // binding creation, zero commit status writes, and zero merges.
+        {
+            let h =
+                setup_allow_root_agents_harness(MockVerifier::enforcing_integrity_policy()).await;
+            let (base_with_agents, _, _) = push_multi_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                &[("AGENTS.md", "# Existing root AGENTS\n", None)],
+                &[],
+                "docs: seed root AGENTS.md",
+            );
+            let branch = "order-up/skills-ord-invalid-post-push";
+            let (h0, tree0, patch0) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base_with_agents),
+                &[(
+                    "AGENTS.md",
+                    "# Existing root AGENTS\nConsolidated rule.\n",
+                    None,
+                )],
+                &[],
+                "feat: update root AGENTS.md",
+            );
+            let run_id = seed_linked_run(
+                &h,
+                324,
+                branch,
+                &base_with_agents,
+                &h0,
+                &tree0,
+                None,
+                &patch0,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                "ORD_INVALID_MAIN.md",
+                "main moved\n",
+                "docs: advance main",
+            );
+            register_open_pr(&h.github, 324, branch, &h0);
+            queue_pr(&h, 324).await;
+
+            let post_push_seen = Arc::new(AtomicUsize::new(0));
+            let post_push_seen_c = Arc::clone(&post_push_seen);
+            let h0_c = h0.clone();
+            let db_c = Arc::clone(&h.db);
+            let run_id_c = run_id.clone();
+            *h.github.inspect_pr_async_hook.lock().unwrap() =
+                Some(Arc::new(move |_call, mut info| {
+                    let post_push_seen_c = Arc::clone(&post_push_seen_c);
+                    let h0_c = h0_c.clone();
+                    let db_c = Arc::clone(&db_c);
+                    let run_id_c = run_id_c.clone();
+                    Box::pin(async move {
+                        if info.head_ref_oid != h0_c {
+                            let n = post_push_seen_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                db_c.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                                    run_id: run_id_c,
+                                    stage: Some("cancelled".into()),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+                                info.review_decision =
+                                    order_up_adapters::github::LandingReviewDecision::Invalid;
+                            }
+                        }
+                        info
+                    })
+                }));
+
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 0);
+            assert_eq!(report.land_dequeued, 1);
+            assert_eq!(post_push_seen.load(Ordering::SeqCst), 1);
+            assert!(
+                h.verifier.calls.lock().unwrap().is_empty(),
+                "must refuse before invoking ordinary verifier when review decision is invalid"
+            );
+            let entry = land_entry(&h, 324).await;
+            assert_eq!(entry.state, LandQueueState::Dequeued);
+            assert!(
+                entry.reason.contains("POLICY_REFUSAL") && entry.reason.contains("ambiguous"),
+                "expected ambiguous POLICY_REFUSAL, got: {}",
+                entry.reason
+            );
+            assert!(h.github.statuses.lock().unwrap().is_empty());
+            assert!(h.github.merged_prs.lock().unwrap().is_empty());
+            assert!(h
+                .db
+                .setting_value(&format!("land_skill_verification_binding:{}", entry.id))
+                .await
+                .unwrap()
+                .is_none());
+            close_writer(h.writer).await;
+        }
+
+        // Case 2: Lag-retry path: call 1 returns stale `h0` (valid) while cancelling linked run in
+        // DB; call 2 returns settled `h1` with `Invalid` under `allow_root_agents_md_edits = true`.
+        // Must refuse after lag retry with zero verifier calls, binding, status, or merge writes.
+        {
+            let h =
+                setup_allow_root_agents_harness(MockVerifier::enforcing_integrity_policy()).await;
+            let (base_with_agents, _, _) = push_multi_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                &[("AGENTS.md", "# Existing root AGENTS\n", None)],
+                &[],
+                "docs: seed root AGENTS.md",
+            );
+            let branch = "order-up/skills-ord-invalid-lag";
+            let (h0, tree0, patch0) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base_with_agents),
+                &[(
+                    "AGENTS.md",
+                    "# Existing root AGENTS\nConsolidated rule.\n",
+                    None,
+                )],
+                &[],
+                "feat: update root AGENTS.md",
+            );
+            let run_id = seed_linked_run(
+                &h,
+                325,
+                branch,
+                &base_with_agents,
+                &h0,
+                &tree0,
+                None,
+                &patch0,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                "ORD_INVALID_LAG_MAIN.md",
+                "main moved\n",
+                "docs: advance main",
+            );
+            register_open_pr(&h.github, 325, branch, &h0);
+            queue_pr(&h, 325).await;
+
+            let post_push_seen = Arc::new(AtomicUsize::new(0));
+            let post_push_seen_c = Arc::clone(&post_push_seen);
+            let h0_c = h0.clone();
+            let db_c = Arc::clone(&h.db);
+            let run_id_c = run_id.clone();
+            *h.github.inspect_pr_async_hook.lock().unwrap() =
+                Some(Arc::new(move |_call, mut info| {
+                    let post_push_seen_c = Arc::clone(&post_push_seen_c);
+                    let h0_c = h0_c.clone();
+                    let db_c = Arc::clone(&db_c);
+                    let run_id_c = run_id_c.clone();
+                    Box::pin(async move {
+                        if info.head_ref_oid != h0_c {
+                            let n = post_push_seen_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                db_c.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                                    run_id: run_id_c,
+                                    stage: Some("cancelled".into()),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+                                info.head_ref_oid = h0_c;
+                            } else {
+                                info.review_decision =
+                                    order_up_adapters::github::LandingReviewDecision::Invalid;
+                            }
+                        }
+                        info
+                    })
+                }));
+
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 0);
+            assert_eq!(report.land_dequeued, 1);
+            assert_eq!(
+                post_push_seen.load(Ordering::SeqCst),
+                2,
+                "expected stale lag read followed by invalid settled read"
+            );
+            assert!(
+                h.verifier.calls.lock().unwrap().is_empty(),
+                "lag-retry ordinary fallback with invalid review decision must not run verifier"
+            );
+            let entry = land_entry(&h, 325).await;
+            assert_eq!(entry.state, LandQueueState::Dequeued);
+            assert!(
+                entry.reason.contains("POLICY_REFUSAL") && entry.reason.contains("ambiguous"),
+                "expected ambiguous POLICY_REFUSAL, got: {}",
+                entry.reason
+            );
+            assert!(h.github.statuses.lock().unwrap().is_empty());
+            assert!(h.github.merged_prs.lock().unwrap().is_empty());
+            assert!(h
+                .db
+                .setting_value(&format!("land_skill_verification_binding:{}", entry.id))
+                .await
+                .unwrap()
+                .is_none());
+            close_writer(h.writer).await;
+        }
+
+        // Case 3: Ordinary-pass control: identical mid-inspect linked-run cancellation under
+        // `allow_root_agents_md_edits = true`, but with valid `NoneRequired` review decision ->
+        // falls back to Ordinary verification (`task_kind = None`), posts `"success"` status, and
+        // merges cleanly (proving Cases 1 & 2 would otherwise pass and post success).
+        {
+            let h =
+                setup_allow_root_agents_harness(MockVerifier::enforcing_integrity_policy()).await;
+            let (base_with_agents, _, _) = push_multi_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                &[("AGENTS.md", "# Existing root AGENTS\n", None)],
+                &[],
+                "docs: seed root AGENTS.md",
+            );
+            let branch = "order-up/skills-ord-valid-control";
+            let (h0, tree0, patch0) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base_with_agents),
+                &[(
+                    "AGENTS.md",
+                    "# Existing root AGENTS\nConsolidated rule.\n",
+                    None,
+                )],
+                &[],
+                "feat: update root AGENTS.md",
+            );
+            let run_id = seed_linked_run(
+                &h,
+                326,
+                branch,
+                &base_with_agents,
+                &h0,
+                &tree0,
+                None,
+                &patch0,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                "ORD_VALID_CTRL_MAIN.md",
+                "main moved\n",
+                "docs: advance main",
+            );
+            register_open_pr(&h.github, 326, branch, &h0);
+            queue_pr(&h, 326).await;
+
+            let cancelled = Arc::new(AtomicUsize::new(0));
+            let cancelled_c = Arc::clone(&cancelled);
+            let h0_c = h0.clone();
+            let db_c = Arc::clone(&h.db);
+            let run_id_c = run_id.clone();
+            *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_call, info| {
+                let cancelled_c = Arc::clone(&cancelled_c);
+                let h0_c = h0_c.clone();
+                let db_c = Arc::clone(&db_c);
+                let run_id_c = run_id_c.clone();
+                Box::pin(async move {
+                    if info.head_ref_oid != h0_c && cancelled_c.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        db_c.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                            run_id: run_id_c,
+                            stage: Some("cancelled".into()),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    info
+                })
+            }));
+
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 1);
+            assert_eq!(report.land_dequeued, 0);
+            assert_eq!(land_entry(&h, 326).await.state, LandQueueState::Merged);
+            let kinds = h.verifier.task_kinds.lock().unwrap().clone();
+            assert_eq!(
+                kinds,
+                vec![None],
+                "valid ordinary-pass control must fall back to Ordinary (task_kind=None)"
+            );
+            assert!(
+                h.github
+                    .statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, state)| state == "success"),
+                "valid ordinary-pass control must post success commit status"
+            );
+            let merged: Vec<u64> = h
+                .github
+                .merged_prs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(n, _)| *n)
+                .collect();
+            assert_eq!(merged, vec![326]);
+            close_writer(h.writer).await;
+        }
+
+        // Case 4: Post-verification reinspection: linked run is cancelled DURING post-verify
+        // inspection (post-inspect DB provenance becomes `Ordinary`) AND review decision flips to
+        // `Invalid` under `allow_root_agents_md_edits = true`.
+        // Must refuse with ambiguous POLICY_REFUSAL before binding persistence, status, or merge.
+        {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let h = setup_allow_root_agents_harness(
+                MockVerifier::enforcing_integrity_policy()
+                    .with_verification_gate(Arc::clone(&started), Arc::clone(&release)),
+            )
+            .await;
+            let (base_with_agents, _, _) = push_multi_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                &[("AGENTS.md", "# Existing root AGENTS\n", None)],
+                &[],
+                "docs: seed root AGENTS.md",
+            );
+            let branch = "order-up/skills-ord-invalid-post-verify";
+            let (head, tree, patch_id) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base_with_agents),
+                &[(
+                    "AGENTS.md",
+                    "# Existing root AGENTS\nConsolidated rule.\n",
+                    None,
+                )],
+                &[],
+                "feat: update root AGENTS.md",
+            );
+            let run_id = seed_linked_run(
+                &h,
+                327,
+                branch,
+                &base_with_agents,
+                &head,
+                &tree,
+                Some(&head),
+                &patch_id,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            register_open_pr(&h.github, 327, branch, &head);
+            queue_pr(&h, 327).await;
+
+            let post_verify_seen = Arc::new(AtomicUsize::new(0));
+            let post_verify_seen_c = Arc::clone(&post_verify_seen);
+            let db_c = Arc::clone(&h.db);
+            let run_id_c = run_id.clone();
+            let (report, ()) = tokio::join!(
+                async {
+                    h.controller
+                        .run_tick(CancellationToken::new(), true)
+                        .await
+                        .unwrap()
+                },
+                async {
+                    tokio::time::timeout(Duration::from_secs(10), started.notified())
+                        .await
+                        .expect("verifier must start verification phase");
+                    *h.github.inspect_pr_async_hook.lock().unwrap() =
+                        Some(Arc::new(move |_call, mut info| {
+                            let post_verify_seen_c = Arc::clone(&post_verify_seen_c);
+                            let db_c = Arc::clone(&db_c);
+                            let run_id_c = run_id_c.clone();
+                            Box::pin(async move {
+                                if post_verify_seen_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    db_c.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                                        run_id: run_id_c,
+                                        stage: Some("cancelled".into()),
+                                        ..Default::default()
+                                    })
+                                    .await
+                                    .unwrap();
+                                    info.review_decision =
+                                        order_up_adapters::github::LandingReviewDecision::Invalid;
+                                }
+                                info
+                            })
+                        }));
+                    release.notify_one();
+                }
+            );
+            assert_eq!(report.land_merged, 0);
+            assert_eq!(report.land_dequeued, 1);
+            assert_eq!(post_verify_seen.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                h.verifier.calls.lock().unwrap().len(),
+                1,
+                "must not run additional verification after post-verify ambiguity"
+            );
+            let entry = land_entry(&h, 327).await;
+            assert_eq!(entry.state, LandQueueState::Dequeued);
+            assert!(
+                entry.reason.contains("POLICY_REFUSAL") && entry.reason.contains("ambiguous"),
+                "expected ambiguous POLICY_REFUSAL on post-verify ordinary+invalid, got: {}",
+                entry.reason
+            );
+            assert!(h.github.statuses.lock().unwrap().is_empty());
+            assert!(h.github.merged_prs.lock().unwrap().is_empty());
+            assert!(h
+                .db
+                .setting_value(&format!("land_skill_verification_binding:{}", entry.id))
+                .await
+                .unwrap()
+                .is_none());
+            close_writer(h.writer).await;
+        }
+
+        // Case 5: Precedence control: queue-entry DB cancellation during post-push inspect beats
+        // `Invalid` review decision (`Cancelled` is preserved rather than overwritten with
+        // `POLICY_REFUSAL`).
+        {
+            let h =
+                setup_allow_root_agents_harness(MockVerifier::enforcing_integrity_policy()).await;
+            let (base_with_agents, _, _) = push_multi_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                &[("AGENTS.md", "# Existing root AGENTS\n", None)],
+                &[],
+                "docs: seed root AGENTS.md",
+            );
+            let branch = "order-up/skills-cancel-beats-invalid";
+            let (h0, tree0, patch0) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base_with_agents),
+                &[(
+                    "AGENTS.md",
+                    "# Existing root AGENTS\nConsolidated rule.\n",
+                    None,
+                )],
+                &[],
+                "feat: update root AGENTS.md",
+            );
+            seed_linked_run(
+                &h,
+                328,
+                branch,
+                &base_with_agents,
+                &h0,
+                &tree0,
+                None,
+                &patch0,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                "CANCEL_PRECEDENCE_MAIN.md",
+                "main moved\n",
+                "docs: advance main",
+            );
+            register_open_pr(&h.github, 328, branch, &h0);
+            queue_pr(&h, 328).await;
+            let entry_id = land_entry(&h, 328).await.id;
+
+            let h0_c = h0.clone();
+            let db_c = Arc::clone(&h.db);
+            *h.github.inspect_pr_async_hook.lock().unwrap() =
+                Some(Arc::new(move |_call, mut info| {
+                    let h0_c = h0_c.clone();
+                    let db_c = Arc::clone(&db_c);
+                    Box::pin(async move {
+                        if info.head_ref_oid != h0_c {
+                            db_c.update_land_queue_state(
+                                order_up_db::UpdateLandQueueStateRequest {
+                                    id: entry_id,
+                                    state: LandQueueState::Cancelled,
+                                    rebased_head: None,
+                                    patch_id: None,
+                                    reason: Some("Cancelled mid-inspect".to_owned()),
+                                    failing_checks: None,
+                                    batch_id: None,
+                                    failure_card: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            info.review_decision =
+                                order_up_adapters::github::LandingReviewDecision::Invalid;
+                        }
+                        info
+                    })
+                }));
+
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 0);
+            assert_eq!(report.land_dequeued, 0);
+            assert!(h.verifier.calls.lock().unwrap().is_empty());
+            let entry = land_entry(&h, 328).await;
+            assert_eq!(entry.state, LandQueueState::Cancelled);
+            assert_eq!(entry.reason, "Cancelled mid-inspect");
+            assert!(h.github.statuses.lock().unwrap().is_empty());
+            assert!(h.github.merged_prs.lock().unwrap().is_empty());
+            assert!(h
+                .db
+                .setting_value(&format!("land_skill_verification_binding:{}", entry.id))
+                .await
+                .unwrap()
+                .is_none());
+            close_writer(h.writer).await;
+        }
+
+        // Case 6: Precedence control: explicit DB head-drift refusal during post-push inspect beats
+        // `Invalid` review decision (preserves the head-drift refusal reason and drifted head).
+        {
+            let drifted_x = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd".to_owned();
+            let h =
+                setup_allow_root_agents_harness(MockVerifier::enforcing_integrity_policy()).await;
+            let (base_with_agents, _, _) = push_multi_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                &[("AGENTS.md", "# Existing root AGENTS\n", None)],
+                &[],
+                "docs: seed root AGENTS.md",
+            );
+            let branch = "order-up/skills-drift-beats-invalid";
+            let (h0, tree0, patch0) = push_multi_file_commit(
+                &h.bare_repo,
+                branch,
+                Some(&base_with_agents),
+                &[(
+                    "AGENTS.md",
+                    "# Existing root AGENTS\nConsolidated rule.\n",
+                    None,
+                )],
+                &[],
+                "feat: update root AGENTS.md",
+            );
+            seed_linked_run(
+                &h,
+                329,
+                branch,
+                &base_with_agents,
+                &h0,
+                &tree0,
+                None,
+                &patch0,
+                &["AGENTS.md"],
+                Some(skill_task_spec("demo")),
+                "pr_open",
+                None,
+                true,
+            )
+            .await;
+            push_file_commit(
+                &h.bare_repo,
+                "main",
+                None,
+                "DRIFT_PRECEDENCE_MAIN.md",
+                "main moved\n",
+                "docs: advance main",
+            );
+            register_open_pr(&h.github, 329, branch, &h0);
+            queue_pr(&h, 329).await;
+            let entry_id = land_entry(&h, 329).await.id;
+
+            let h0_c = h0.clone();
+            let db_c = Arc::clone(&h.db);
+            let drifted_c = drifted_x.clone();
+            *h.github.inspect_pr_async_hook.lock().unwrap() =
+                Some(Arc::new(move |_call, mut info| {
+                    let h0_c = h0_c.clone();
+                    let db_c = Arc::clone(&db_c);
+                    let drifted_c = drifted_c.clone();
+                    Box::pin(async move {
+                        if info.head_ref_oid != h0_c {
+                            db_c.update_land_queue_state(
+                                order_up_db::UpdateLandQueueStateRequest {
+                                    id: entry_id,
+                                    state: LandQueueState::Verifying,
+                                    rebased_head: Some(drifted_c),
+                                    patch_id: None,
+                                    reason: None,
+                                    failing_checks: None,
+                                    batch_id: None,
+                                    failure_card: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            info.review_decision =
+                                order_up_adapters::github::LandingReviewDecision::Invalid;
+                        }
+                        info
+                    })
+                }));
+
+            let report = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.land_merged, 0);
+            assert_eq!(report.land_dequeued, 1);
+            assert!(h.verifier.calls.lock().unwrap().is_empty());
+            let entry = land_entry(&h, 329).await;
+            assert_eq!(entry.state, LandQueueState::Dequeued);
+            assert!(
+                entry.reason.contains("POLICY_REFUSAL")
+                    && entry.reason.contains("live queue effective head drifted"),
+                "expected explicit DB head-drift refusal to take precedence over Invalid, got: {}",
+                entry.reason
+            );
+            assert_eq!(entry.rebased_head.as_deref(), Some(drifted_x.as_str()));
+            assert!(h.github.statuses.lock().unwrap().is_empty());
+            assert!(h.github.merged_prs.lock().unwrap().is_empty());
+            assert!(h
+                .db
+                .setting_value(&format!("land_skill_verification_binding:{}", entry.id))
+                .await
+                .unwrap()
+                .is_none());
+            close_writer(h.writer).await;
+        }
     }
 
     #[tokio::test]

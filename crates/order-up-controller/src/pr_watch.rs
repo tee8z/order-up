@@ -785,12 +785,37 @@ fn latest_active_failure_id(jobs: &[CheckRunSummary]) -> Option<u64> {
     if jobs.is_empty() || jobs.iter().any(|j| j.status != "COMPLETED") {
         return None;
     }
-    // Order primarily by completion timestamp and workflow run identity so a
+    let mut parsed = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let completed_at = match job.completed_at.as_deref() {
+            None => None,
+            Some(raw) => match order_up_adapters::github::parse_rfc3339_utc(raw) {
+                Ok(ts) => Some(ts),
+                Err(_) => {
+                    // Cannot prove chronological order across an invalid completion timestamp:
+                    // keep the latest failing job active rather than falsely clearing it.
+                    return jobs
+                        .iter()
+                        .filter(|j| j.conclusion.as_deref() == Some("FAILURE"))
+                        .max_by_key(|j| {
+                            (
+                                j.workflow_run_id.unwrap_or(0),
+                                j.run_attempt.unwrap_or(0),
+                                j.database_id,
+                            )
+                        })
+                        .map(|j| j.database_id);
+                }
+            },
+        };
+        parsed.push((job, completed_at));
+    }
+    // Order primarily by parsed UTC completion instant and workflow run identity so a
     // newer workflow's attempt 1 outranks an older workflow's attempt 2 on the
     // same commit, while attempts within the same workflow compare by run_attempt.
-    let latest = jobs.iter().max_by_key(|j| {
+    let (latest, _) = parsed.into_iter().max_by_key(|(j, ts)| {
         (
-            j.completed_at.as_deref().unwrap_or(""),
+            *ts,
             j.workflow_run_id.unwrap_or(0),
             j.run_attempt.unwrap_or(0),
             j.database_id,
@@ -952,6 +977,107 @@ mod tests {
     }
 
     #[test]
+    fn latest_active_failure_id_orders_by_utc_instant_across_subseconds_and_offsets() {
+        // Attempt 1 failed at .000Z (canonicalized without fraction), attempt 2 succeeded at .1Z:
+        // UTC instant ordering must treat .1Z as newer than whole-second Z -> recovered.
+        let recovered_same_second = vec![
+            job(
+                10,
+                1,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job(
+                20,
+                2,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:00:00.1Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&recovered_same_second), None);
+
+        // Reverse outcome within the same second: .000Z success followed by .1Z failure -> active.
+        let later_failure_same_second = vec![
+            job(
+                10,
+                1,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+            job(
+                20,
+                2,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00.1Z"),
+            ),
+        ];
+        assert_eq!(
+            latest_active_failure_id(&later_failure_same_second),
+            Some(20)
+        );
+
+        // Later failure at .1Z must outrank earlier success at .000Z even if attempt is lower.
+        let earlier_success_same_second = vec![
+            job(
+                10,
+                1,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T10:00:00.1Z"),
+            ),
+            job(
+                20,
+                2,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:00:00Z"),
+            ),
+        ];
+        assert_eq!(
+            latest_active_failure_id(&earlier_success_same_second),
+            Some(10)
+        );
+
+        // Equivalent UTC instants across offset representations tie-break by workflow/attempt/id.
+        let offset_tie_newer_workflow = vec![
+            job_in_workflow(
+                999,
+                1000,
+                2,
+                "COMPLETED",
+                Some("FAILURE"),
+                Some("2026-12-29T12:00:00.100+02:00"),
+            ),
+            job_in_workflow(
+                100,
+                2000,
+                1,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:00:00.1Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&offset_tie_newer_workflow), None);
+
+        // Malformed completion timestamp fails closed by retaining the failure.
+        let malformed_ts = vec![
+            job(10, 1, "COMPLETED", Some("FAILURE"), Some("not-a-timestamp")),
+            job(
+                20,
+                2,
+                "COMPLETED",
+                Some("SUCCESS"),
+                Some("2026-12-29T10:05:00Z"),
+            ),
+        ];
+        assert_eq!(latest_active_failure_id(&malformed_ts), Some(10));
+    }
+
+    #[test]
     fn scrub_and_clip_check_name_redacts_before_clipping() {
         let raw = format!(
             "deploy API_KEY=super_secret_ci_val_99 ghp_ci_check_token_123456 {}",
@@ -1088,11 +1214,12 @@ mod tests {
         };
 
         use async_trait::async_trait;
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
         use order_up_adapters::error::{AdapterError, AdapterResult};
         use order_up_adapters::github::{
-            BranchPrMatch, CiFailureReason, CreateDraftPrRequest, FlakyTestMatch, LandingPrInfo,
-            OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod, PullRequestView,
-            RequiredCiReport,
+            BranchPrMatch, CiFailureReason, CreateDraftPrRequest, FlakyTestMatch, GhCliClient,
+            LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, PrLifecycleReceipt, PrMergeMethod,
+            PullRequestView, RequiredCiReport,
         };
         use order_up_adapters::tracker::NoopTracker;
         use order_up_db::{
@@ -1753,6 +1880,549 @@ mod tests {
                 "intent created during owner_reviews must suppress owner_changes"
             );
             assert_eq!(count_feedback_and_ci(&db, "run-race-create").await, (0, 0));
+
+            close_writer(writer).await;
+        }
+
+        struct ScriptedGhPages {
+            pages: Mutex<std::collections::VecDeque<String>>,
+        }
+
+        impl ScriptedGhPages {
+            fn new() -> Self {
+                Self {
+                    pages: Mutex::new(std::collections::VecDeque::new()),
+                }
+            }
+
+            fn push_pages(&self, payloads: impl IntoIterator<Item = Value>) {
+                let mut q = self.pages.lock().unwrap();
+                q.clear();
+                for p in payloads {
+                    q.push_back(p.to_string());
+                }
+            }
+        }
+
+        #[async_trait]
+        impl CommandRunner for ScriptedGhPages {
+            async fn run(&self, _spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                let next =
+                    self.pages.lock().unwrap().pop_front().ok_or_else(|| {
+                        AdapterError::malformed("unexpected extra gh page request")
+                    })?;
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: next.into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _max_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        struct CiWatchGitHub {
+            head: String,
+            cli: GhCliClient,
+        }
+
+        #[async_trait]
+        impl GitHub for CiWatchGitHub {
+            async fn view_pr(&self, url: &str) -> AdapterResult<PullRequestView> {
+                Ok(PullRequestView {
+                    url: url.to_owned(),
+                    state: PullRequestState::Open,
+                    head_ref_oid: self.head.clone(),
+                    created_at: None,
+                    merged_at: None,
+                    closed_at: None,
+                })
+            }
+
+            async fn owner_reviews(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _head: &str,
+                _owner: &str,
+            ) -> AdapterResult<OwnerReviewSummary> {
+                Ok(OwnerReviewSummary::default())
+            }
+
+            async fn required_ci_checks(
+                &self,
+                repository: &str,
+                number: u64,
+                head: &str,
+            ) -> AdapterResult<RequiredCiReport> {
+                self.cli.required_ci_checks(repository, number, head).await
+            }
+
+            async fn fetch_pr_lifecycle(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _observed_at: OffsetDateTime,
+            ) -> AdapterResult<PrLifecycleReceipt> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn find_branch_pr(
+                &self,
+                _repository: &str,
+                _base_ref: &str,
+                _branch: &str,
+                _head: &str,
+            ) -> AdapterResult<Option<BranchPrMatch>> {
+                Ok(None)
+            }
+
+            async fn list_open_order_up_prs(
+                &self,
+                _repository: &str,
+            ) -> AdapterResult<Vec<OpenOrderUpPr>> {
+                Ok(Vec::new())
+            }
+
+            async fn create_draft_pr(&self, _req: &CreateDraftPrRequest) -> AdapterResult<String> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn set_commit_status(
+                &self,
+                _repository: &str,
+                _head: &str,
+                _state: &str,
+                _context: &str,
+                _description: &str,
+            ) -> AdapterResult<()> {
+                Ok(())
+            }
+
+            async fn diagnose_ci_failure(
+                &self,
+                _repository: &str,
+                _head: &str,
+                _check: &CheckRunSummary,
+            ) -> AdapterResult<Option<CiFailureReason>> {
+                Ok(None)
+            }
+
+            async fn investigate_flaky_rerun(
+                &self,
+                _repository: &str,
+                _head: &str,
+                _check: &CheckRunSummary,
+            ) -> AdapterResult<Vec<FlakyTestMatch>> {
+                Ok(Vec::new())
+            }
+
+            async fn inspect_pr_for_landing(
+                &self,
+                _repository: &str,
+                _number: u64,
+            ) -> AdapterResult<LandingPrInfo> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn merge_pr(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _expected_head_sha: &str,
+                _method: PrMergeMethod,
+                _commit_body: Option<&str>,
+            ) -> AdapterResult<()> {
+                Err(AdapterError::refused(None, "unexpected"))
+            }
+
+            async fn open_pr_for_head_branch(
+                &self,
+                _repository: &str,
+                _branch: &str,
+            ) -> AdapterResult<Option<u64>> {
+                Ok(None)
+            }
+
+            async fn update_pr_base(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _base: &str,
+            ) -> AdapterResult<()> {
+                Ok(())
+            }
+
+            async fn mark_pr_ready(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _expected_head_sha: &str,
+            ) -> AdapterResult<()> {
+                Ok(())
+            }
+
+            async fn update_pr_body(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _body: &str,
+            ) -> AdapterResult<()> {
+                Ok(())
+            }
+
+            async fn comment_pr(
+                &self,
+                _repository: &str,
+                _number: u64,
+                _body: &str,
+            ) -> AdapterResult<()> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn watch_open_prs_skips_ci_persistence_on_bad_page2_and_persists_valid_report() {
+            let tmp = TempDir::new().unwrap();
+            let (db, writer) = OrderUpWriteDb::open(&tmp.path().join("watch-ci.sqlite"), 16, None)
+                .await
+                .unwrap();
+            let head = "a".repeat(40);
+            let other_head = "b".repeat(40);
+            let base = "c".repeat(40);
+            seed_open_pr_run(&db, "run-watch-ci", &head, &base).await;
+
+            let runner = Arc::new(ScriptedGhPages::new());
+            let gh = CiWatchGitHub {
+                head: head.clone(),
+                cli: GhCliClient::new(runner.clone()),
+            };
+            let fail_node = json!({
+                "__typename": "CheckRun",
+                "databaseId": 500,
+                "name": "cargo-test",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "completedAt": "2026-12-30T21:00:00Z",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/77/job/500",
+                "isRequired": true,
+                "checkSuite": {
+                    "app": { "databaseId": 15368 },
+                    "workflowRun": { "databaseId": 77, "runAttempt": 1 }
+                }
+            });
+            let optional_fail = json!({
+                "__typename": "CheckRun",
+                "databaseId": 502,
+                "name": "optional-lint",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "completedAt": "2026-12-30T21:00:00Z",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/77/job/502",
+                "isRequired": false,
+                "checkSuite": {
+                    "app": { "databaseId": 15368 },
+                    "workflowRun": { "databaseId": 77, "runAttempt": 1 }
+                }
+            });
+            let pass_rerun = json!({
+                "__typename": "CheckRun",
+                "databaseId": 501,
+                "name": "cargo-test",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "completedAt": "2026-12-30T21:05:00Z",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/77/job/501",
+                "isRequired": true,
+                "checkSuite": {
+                    "app": { "databaseId": 15368 },
+                    "workflowRun": { "databaseId": 77, "runAttempt": 2 }
+                }
+            });
+            let make_page = |repo_slug: &str,
+                             pr_num: u64,
+                             pr_head: &str,
+                             has_next: bool,
+                             cursor: Option<&str>,
+                             nodes: Vec<Value>| {
+                json!({
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": repo_slug,
+                            "pullRequest": {
+                                "number": pr_num,
+                                "state": "OPEN",
+                                "headRefOid": pr_head,
+                                "commits": {
+                                    "nodes": [{
+                                        "commit": {
+                                            "oid": pr_head,
+                                            "statusCheckRollup": {
+                                                "contexts": {
+                                                    "pageInfo": {
+                                                        "hasNextPage": has_next,
+                                                        "endCursor": cursor
+                                                    },
+                                                    "nodes": nodes
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                })
+            };
+            let t0 = OffsetDateTime::from_unix_timestamp(1_798_664_500).unwrap();
+
+            // Tick 1: valid page 1 followed by wrong-repository page 2 -> adapter error ->
+            // watch_open_prs must persist ZERO CI observation rows.
+            runner.push_pages([
+                make_page(REPO, 42, &head, true, Some("c1"), vec![fail_node.clone()]),
+                make_page("other/demo", 42, &head, false, None, vec![]),
+            ]);
+            watch_open_prs(&db, &gh, &NoopTracker, &test_registry(), "tee8z", t0)
+                .await
+                .unwrap();
+            let inputs = db
+                .read_handle()
+                .collect_expediter_inputs(&test_registry())
+                .await
+                .unwrap();
+            let entry = inputs
+                .run_inputs
+                .iter()
+                .find(|r| r.run_id == "run-watch-ci")
+                .unwrap();
+            assert!(entry.failing_ci_checks.is_empty());
+            assert_eq!(entry.ci_failed_since_unix, None);
+            assert!(!entry.ci_observation_invalid);
+
+            // Tick 2: clean single-failure report + optional failure -> only required failure persisted.
+            runner.push_pages([make_page(
+                REPO,
+                42,
+                &head,
+                false,
+                None,
+                vec![fail_node.clone(), optional_fail.clone()],
+            )]);
+            watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                t0 + time::Duration::seconds(60),
+            )
+            .await
+            .unwrap();
+            let inputs = db
+                .read_handle()
+                .collect_expediter_inputs(&test_registry())
+                .await
+                .unwrap();
+            let entry = inputs
+                .run_inputs
+                .iter()
+                .find(|r| r.run_id == "run-watch-ci")
+                .unwrap();
+            assert_eq!(entry.failing_ci_checks, vec!["cargo-test".to_owned()]);
+            assert!(entry.ci_failed_since_unix.is_some());
+            assert!(!entry.ci_observation_invalid);
+
+            // Tick 3: page 2 head drift -> adapter conflict error -> existing CI observation
+            // is preserved untouched (never overwritten with empty `{}`).
+            runner.push_pages([
+                make_page(REPO, 42, &head, true, Some("c1"), vec![fail_node.clone()]),
+                make_page(REPO, 42, &other_head, false, None, vec![]),
+            ]);
+            watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                t0 + time::Duration::seconds(120),
+            )
+            .await
+            .unwrap();
+            let inputs = db
+                .read_handle()
+                .collect_expediter_inputs(&test_registry())
+                .await
+                .unwrap();
+            let entry = inputs
+                .run_inputs
+                .iter()
+                .find(|r| r.run_id == "run-watch-ci")
+                .unwrap();
+            assert_eq!(entry.failing_ci_checks, vec!["cargo-test".to_owned()]);
+            assert!(!entry.ci_observation_invalid);
+
+            // Tick 4: failure followed by successful rerun -> active failure cleared cleanly.
+            runner.push_pages([
+                make_page(
+                    REPO,
+                    42,
+                    &head,
+                    true,
+                    Some("c1"),
+                    vec![fail_node, optional_fail],
+                ),
+                make_page(REPO, 42, &head, false, None, vec![pass_rerun]),
+            ]);
+            watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                t0 + time::Duration::seconds(180),
+            )
+            .await
+            .unwrap();
+            let inputs = db
+                .read_handle()
+                .collect_expediter_inputs(&test_registry())
+                .await
+                .unwrap();
+            let entry = inputs
+                .run_inputs
+                .iter()
+                .find(|r| r.run_id == "run-watch-ci")
+                .unwrap();
+            assert!(entry.failing_ci_checks.is_empty());
+            assert!(!entry.ci_observation_invalid);
+
+            // Tick 5: same-second fractional recovery (.000Z failure -> .100Z success) must
+            // persist recovered state despite canonical "Z" > "." lexical order.
+            let same_sec_fail = json!({
+                "__typename": "CheckRun",
+                "databaseId": 600,
+                "name": "cargo-test",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "completedAt": "2026-12-30T21:10:00.000Z",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/78/job/600",
+                "isRequired": true,
+                "checkSuite": {
+                    "app": { "databaseId": 15368 },
+                    "workflowRun": { "databaseId": 78, "runAttempt": 1 }
+                }
+            });
+            let same_sec_pass = json!({
+                "__typename": "CheckRun",
+                "databaseId": 601,
+                "name": "cargo-test",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "completedAt": "2026-12-30T21:10:00.100Z",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/78/job/601",
+                "isRequired": true,
+                "checkSuite": {
+                    "app": { "databaseId": 15368 },
+                    "workflowRun": { "databaseId": 78, "runAttempt": 2 }
+                }
+            });
+            runner.push_pages([make_page(
+                REPO,
+                42,
+                &head,
+                false,
+                None,
+                vec![same_sec_fail, same_sec_pass],
+            )]);
+            watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                t0 + time::Duration::seconds(240),
+            )
+            .await
+            .unwrap();
+            let inputs = db
+                .read_handle()
+                .collect_expediter_inputs(&test_registry())
+                .await
+                .unwrap();
+            let entry = inputs
+                .run_inputs
+                .iter()
+                .find(|r| r.run_id == "run-watch-ci")
+                .unwrap();
+            assert!(entry.failing_ci_checks.is_empty());
+            assert!(!entry.ci_observation_invalid);
+
+            // Tick 6: reverse same-second order (.000Z success -> .100Z failure) must persist
+            // active failure rather than falsely marking recovered.
+            let same_sec_pass_first = json!({
+                "__typename": "CheckRun",
+                "databaseId": 610,
+                "name": "cargo-test",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "completedAt": "2026-12-30T21:11:00.000Z",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/79/job/610",
+                "isRequired": true,
+                "checkSuite": {
+                    "app": { "databaseId": 15368 },
+                    "workflowRun": { "databaseId": 79, "runAttempt": 2 }
+                }
+            });
+            let same_sec_fail_later = json!({
+                "__typename": "CheckRun",
+                "databaseId": 611,
+                "name": "cargo-test",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "completedAt": "2026-12-30T21:11:00.100Z",
+                "detailsUrl": "https://github.com/acme/demo/actions/runs/79/job/611",
+                "isRequired": true,
+                "checkSuite": {
+                    "app": { "databaseId": 15368 },
+                    "workflowRun": { "databaseId": 79, "runAttempt": 3 }
+                }
+            });
+            runner.push_pages([make_page(
+                REPO,
+                42,
+                &head,
+                false,
+                None,
+                vec![same_sec_pass_first, same_sec_fail_later],
+            )]);
+            watch_open_prs(
+                &db,
+                &gh,
+                &NoopTracker,
+                &test_registry(),
+                "tee8z",
+                t0 + time::Duration::seconds(300),
+            )
+            .await
+            .unwrap();
+            let inputs = db
+                .read_handle()
+                .collect_expediter_inputs(&test_registry())
+                .await
+                .unwrap();
+            let entry = inputs
+                .run_inputs
+                .iter()
+                .find(|r| r.run_id == "run-watch-ci")
+                .unwrap();
+            assert_eq!(entry.failing_ci_checks, vec!["cargo-test".to_owned()]);
+            assert!(!entry.ci_observation_invalid);
 
             close_writer(writer).await;
         }

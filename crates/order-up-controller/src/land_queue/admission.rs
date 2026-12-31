@@ -167,6 +167,7 @@ pub(super) async fn advance_waiting_checks(
     let mut ready_evidence =
         match validate_waiting_pr_info(deps, profile, entry, expected_head, &live_info).await? {
             WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+            WaitingPrStatus::AmbiguousReviewDecision => return Ok(AdvanceOutcome::Waiting),
             WaitingPrStatus::PendingChecks => {
                 clear_exec_error_count(deps, entry.id).await;
                 // Revalidate batch receipt even while required checks are pending so a stale
@@ -214,6 +215,7 @@ pub(super) async fn advance_waiting_checks(
                     .await?
                 {
                     WaitingPrStatus::Settled(outcome) => return Ok(outcome),
+                    WaitingPrStatus::AmbiguousReviewDecision => return Ok(AdvanceOutcome::Waiting),
                     WaitingPrStatus::PendingChecks => {
                         clear_exec_error_count(deps, entry.id).await;
                         return Ok(AdvanceOutcome::Waiting);
@@ -384,6 +386,9 @@ pub(super) async fn advance_waiting_checks(
         ForgePolicy::ManualModeExempt
     };
 
+    if live_info.review_decision.is_invalid() {
+        return Ok(AdvanceOutcome::Waiting);
+    }
     let proof = typestate::VerificationBindingProof {
         verified_head,
         base_and_policy,

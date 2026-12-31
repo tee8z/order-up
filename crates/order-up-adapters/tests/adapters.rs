@@ -823,51 +823,61 @@ fn github_ci_classifiers_owner_reviews_and_flakes() {
 async fn gh_cli_client_graphql_pagination_and_billing_diagnosis() {
     let head = "a".repeat(40);
     let page1 = json!({
-        "data": {"repository": {"pullRequest": {
-            "state": "OPEN",
-            "headRefOid": head,
-            "commits": {"nodes": [{"commit": {
-                "oid": head,
-                "statusCheckRollup": {"contexts": {
-                    "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"},
-                    "nodes": [
-                        {
-                            "databaseId": 500,
-                            "name": "ci",
-                            "status": "COMPLETED",
-                            "conclusion": "FAILURE",
-                            "completedAt": "2026-12-09T10:00:00Z",
-                            "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
-                            "isRequired": true,
-                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
-                        },
-                        {
-                            "databaseId": 501,
-                            "name": "third-party",
-                            "status": "COMPLETED",
-                            "conclusion": "FAILURE",
-                            "completedAt": "2026-12-09T10:00:00Z",
-                            "detailsUrl": "https://example.com/1",
-                            "isRequired": true,
-                            "checkSuite": {"app": {"databaseId": 99999}, "workflowRun": null}
-                        }
-                    ]
-                }}
-            }}]}
-        }}}
+        "data": {"repository": {
+            "nameWithOwner": "example/order-up",
+            "pullRequest": {
+                "number": 134,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"},
+                        "nodes": [
+                            {
+                                "__typename": "CheckRun",
+                                "databaseId": 500,
+                                "name": "ci",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:00:00Z",
+                                "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                                "isRequired": true,
+                                "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                            },
+                            {
+                                "__typename": "CheckRun",
+                                "databaseId": 501,
+                                "name": "third-party",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:00:00Z",
+                                "detailsUrl": "https://example.com/1",
+                                "isRequired": true,
+                                "checkSuite": {"app": {"databaseId": 99999}, "workflowRun": null}
+                            }
+                        ]
+                    }}
+                }}]}
+            }
+        }}
     });
     let page2 = json!({
-        "data": {"repository": {"pullRequest": {
-            "state": "OPEN",
-            "headRefOid": head,
-            "commits": {"nodes": [{"commit": {
-                "oid": head,
-                "statusCheckRollup": {"contexts": {
-                    "pageInfo": {"hasNextPage": false, "endCursor": null},
-                    "nodes": []
-                }}
-            }}]}
-        }}}
+        "data": {"repository": {
+            "nameWithOwner": "example/order-up",
+            "pullRequest": {
+                "number": 134,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": []
+                    }}
+                }}]}
+            }
+        }}
     });
     let job_resp = json!({
         "id": 88,
