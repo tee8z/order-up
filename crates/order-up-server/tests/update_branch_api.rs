@@ -104,6 +104,12 @@ struct ScriptedBranchUpdateGitHub {
     inspect_queue: Arc<Mutex<VecDeque<AdapterResult<PrBranchUpdateInfo>>>>,
     default_info: Arc<Mutex<PrBranchUpdateInfo>>,
     update_queue: Arc<Mutex<VecDeque<AdapterResult<PrBranchUpdateAccepted>>>>,
+    pause_preflight: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    mutation_on_preflight: Arc<Mutex<Option<(OrderUpWriteDb, String)>>>,
+    lifecycle_failure: Arc<Mutex<bool>>,
+    lifecycle_time: Arc<Mutex<Option<time::OffsetDateTime>>>,
+    close_error: Arc<Mutex<Option<AdapterError>>>,
+    closes: Arc<Mutex<Vec<(String, u64)>>>,
     update_calls: Arc<Mutex<Vec<(String, u64, String)>>>,
     open_pr_for_base: Arc<Mutex<Option<u64>>>,
     read_only: Arc<Mutex<bool>>,
@@ -115,6 +121,12 @@ impl ScriptedBranchUpdateGitHub {
             inspect_queue: Arc::new(Mutex::new(VecDeque::new())),
             default_info: Arc::new(Mutex::new(info)),
             update_queue: Arc::new(Mutex::new(VecDeque::new())),
+            pause_preflight: Default::default(),
+            mutation_on_preflight: Default::default(),
+            lifecycle_failure: Default::default(),
+            lifecycle_time: Default::default(),
+            close_error: Default::default(),
+            closes: Default::default(),
             update_calls: Arc::new(Mutex::new(Vec::new())),
             open_pr_for_base: Arc::new(Mutex::new(None)),
             read_only: Arc::new(Mutex::new(false)),
@@ -146,7 +158,19 @@ impl GitHub for ScriptedBranchUpdateGitHub {
         _number: u64,
         _observed_at: time::OffsetDateTime,
     ) -> AdapterResult<PrLifecycleReceipt> {
-        Err(AdapterError::refused(None, "unexpected fetch_pr_lifecycle"))
+        if *self.lifecycle_failure.lock().unwrap() {
+            return Err(AdapterError::unavailable("missing close receipt"));
+        }
+        let _observed_at = self.lifecycle_time.lock().unwrap().unwrap_or(_observed_at);
+        Ok(PrLifecycleReceipt {
+            repository: _repository.into(),
+            number: _number,
+            opened_at: _observed_at - time::Duration::hours(1),
+            closed_at: Some(_observed_at),
+            merged_at: None,
+            url: format!("https://github.com/{_repository}/pull/{_number}"),
+            observed_at: _observed_at,
+        })
     }
 
     async fn find_branch_pr(
@@ -284,6 +308,34 @@ impl GitHub for ScriptedBranchUpdateGitHub {
         Ok(self.default_info.lock().unwrap().clone())
     }
 
+    async fn inspect_pr_for_close(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        if self.inspect_queue.lock().unwrap().len() == 1 {
+            let pause = self.pause_preflight.lock().unwrap().take();
+            if let Some(barrier) = pause {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
+        }
+        if self.inspect_queue.lock().unwrap().len() == 2 {
+            let cancel = self.mutation_on_preflight.lock().unwrap().take();
+            if let Some((db, run_id)) = cancel {
+                let snapshot = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+                let err = retry_snapshot(&db, &snapshot).await.unwrap_err();
+                assert!(err.to_string().contains("PR close pending reconciliation"));
+                let err = db.request_cancel(run_id).await.unwrap_err();
+                assert!(err.to_string().contains("PR close pending reconciliation"));
+            }
+        }
+        self.inspect_pr_for_branch_update(repo, number).await
+    }
+    async fn close_pr(&self, repo: &str, number: u64) -> AdapterResult<()> {
+        self.closes.lock().unwrap().push((repo.into(), number));
+        self.close_error.lock().unwrap().take().map_or(Ok(()), Err)
+    }
     async fn update_pr_branch(
         &self,
         repository: &str,
@@ -1900,6 +1952,1587 @@ async fn update_branch_immediate_and_delayed_confirmation_reject_invalid_parent_
             "repeat call after delayed rejection of {label} must stay refused; body={body_2}"
         );
         assert_eq!(h.github.calls().len(), 1);
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn close_pr_requires_owner_exact_publication_and_confirmed_unmerged_state() {
+    let head = "1".repeat(40);
+    let base = "2".repeat(40);
+    let open = base_pr_info(&head, &base, true, Some(0));
+    let h = setup_harness(open.clone()).await;
+    let id = seed_run(
+        &h,
+        &head,
+        &base,
+        "pr_open",
+        &open.head_ref_name,
+        None,
+        None,
+        "",
+    )
+    .await;
+    let body = json!({"action":"close_pr","run_id":id,"head":head});
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    let other = signed_headers(&h.secret, h.other_chat, "sub-close-54321");
+    for headers in [&[][..], &other[..]] {
+        assert_eq!(
+            post_rpc(&h.app, &body, headers).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for (field, value) in [
+        ("pr_url", json!(open.url)),
+        ("head", json!("abc")),
+        ("head", json!(base)),
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = value;
+        assert_eq!(
+            post_rpc(&h.app, &invalid, &owner).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let guard = h
+        .write_db
+        .land_admission("ACME/demo", 42)
+        .lock_owned()
+        .await;
+    assert_eq!(
+        post_rpc(&h.app, &body, &owner).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    drop(guard);
+    for invalid in [
+        PrBranchUpdateInfo {
+            state: PullRequestState::Merged,
+            ..open.clone()
+        },
+        PrBranchUpdateInfo {
+            head_ref_oid: base.clone(),
+            ..open.clone()
+        },
+        PrBranchUpdateInfo {
+            head_ref_name: "order-up/other".into(),
+            ..open.clone()
+        },
+        PrBranchUpdateInfo {
+            number: 41,
+            ..open.clone()
+        },
+        PrBranchUpdateInfo {
+            is_cross_repository: None,
+            ..open.clone()
+        },
+        PrBranchUpdateInfo {
+            in_merge_queue: Some(true),
+            ..open.clone()
+        },
+        PrBranchUpdateInfo {
+            auto_merge_enabled: Some(true),
+            ..open.clone()
+        },
+    ] {
+        h.github
+            .inspect_queue
+            .lock()
+            .unwrap()
+            .push_back(Ok(invalid));
+        assert_eq!(
+            post_rpc(&h.app, &body, &owner).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    // Capture a landing request while the PR is open, then resume it
+    // after close has released the per-PR admission guard.
+    let stale_land = close_land_request(&open, &head, &id);
+    // The head moves between initial inspection and the last pre-write check.
+    h.github.inspect_queue.lock().unwrap().extend([
+        Ok(open.clone()),
+        Ok(PrBranchUpdateInfo {
+            head_ref_oid: base.clone(),
+            ..open.clone()
+        }),
+    ]);
+    assert_eq!(
+        post_rpc(&h.app, &body, &owner).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(h.github.closes.lock().unwrap().is_empty());
+    // A successful PATCH with an open readback must not settle the run.
+    assert_eq!(
+        post_rpc(&h.app, &body, &owner).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get_run_detail(&h.app, &id).await.1["run"]["stage"],
+        "pr_open"
+    );
+    assert!(h
+        .write_db
+        .enqueue_land_pr(stale_land.clone())
+        .await
+        .is_err());
+    h.github
+        .inspect_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(open.clone()), Ok(open.clone())]);
+    *h.github.default_info.lock().unwrap() = PrBranchUpdateInfo {
+        state: PullRequestState::Closed,
+        ..open
+    };
+    for (changed, expected_status) in [(true, "closed"), (false, "already_closed")] {
+        let (status, result) = post_rpc(&h.app, &body, &owner).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["confirmed"], true);
+        assert_eq!(result["status"], expected_status);
+        assert_eq!(result["changed"], changed);
+        assert_eq!(result["run_id"], id);
+        assert_eq!(result["head"], head);
+        assert_eq!(result["merged"], false);
+        assert_eq!(
+            get_run_detail(&h.app, &id).await.1["run"]["stage"],
+            "closed"
+        );
+    }
+    assert!(h.write_db.enqueue_land_pr(stale_land).await.is_err());
+    assert!(h.write_db.active_land_queue().await.unwrap().is_empty());
+    assert_eq!(
+        *h.github.closes.lock().unwrap(),
+        vec![("acme/demo".into(), 42); 2]
+    );
+    assert!(h.github.calls().is_empty());
+    close_writer(h.writer).await;
+}
+
+fn close_land_request(open: &PrBranchUpdateInfo, head: &str, id: &str) -> EnqueueLandRequest {
+    EnqueueLandRequest {
+        repository: "acme/demo".into(),
+        target_id: "demo".into(),
+        pr_number: 42,
+        pr_url: open.url.clone(),
+        branch: open.head_ref_name.clone(),
+        base_branch: "main".into(),
+        queued_head: head.to_owned(),
+        patch_id: None,
+        run_id: Some(id.to_owned()),
+        queued_by: "tee8z".into(),
+        depends_on_pr: None,
+    }
+}
+
+async fn close_fixture(stage: &str) -> (UpdateBranchHarness, Value, EnqueueLandRequest) {
+    let head = "1".repeat(40);
+    let base = "2".repeat(40);
+    let open = base_pr_info(&head, &base, true, Some(0));
+    let h = setup_harness(open.clone()).await;
+    let id = seed_run(&h, &head, &base, stage, &open.head_ref_name, None, None, "").await;
+    (
+        h,
+        json!({"action":"close_pr","run_id":id,"head":head}),
+        close_land_request(&open, &head, &id),
+    )
+}
+
+#[tokio::test]
+async fn close_pr_and_branch_update_exclude_each_other_across_runs_and_restart() {
+    use order_up_db::{PendingPrBranchUpdate, PendingPrBranchUpdateStatus};
+
+    let (h, _, request) = close_fixture("pr_open").await;
+    let run = h
+        .write_db
+        .read_handle()
+        .run_by_id(request.run_id.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let unrelated = PendingPrBranchUpdate {
+        run_id: "sibling".into(),
+        attempt: 1,
+        target_id: run.target_id.clone(),
+        profile_hash: run.profile_hash.clone(),
+        repository: "Acme/Demo".into(),
+        pr_url: "https://github.com/Acme/Demo/pull/43".into(),
+        pr_number: 43,
+        branch: "order-up/other".into(),
+        base_branch: "main".into(),
+        previous_head: request.queued_head.clone(),
+        expected_base_oid: "2".repeat(40),
+        expected_is_draft: true,
+        actor_owner: "tee8z".into(),
+        server_id: "srv_test".into(),
+        conversation_agent_id: h.owner_chat.to_string(),
+        submission_id: "sub-update-12345".into(),
+        status: PendingPrBranchUpdateStatus::Pending,
+        observed_head: None,
+        reason: None,
+    };
+    let conflicts = [
+        PendingPrBranchUpdate {
+            run_id: run.id.clone(),
+            ..unrelated.clone()
+        },
+        PendingPrBranchUpdate {
+            pr_number: 42,
+            pr_url: request.pr_url.clone(),
+            ..unrelated.clone()
+        },
+        PendingPrBranchUpdate {
+            branch: request.branch.clone(),
+            ..unrelated.clone()
+        },
+    ];
+    let db = &h.write_db;
+    for intent in &conflicts {
+        db.create_pending_pr_branch_update(intent.clone())
+            .await
+            .unwrap();
+        let err = db
+            .reserve_pr_close(request.repository.clone(), 42, run.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Close authorization changed"),
+            "{err}"
+        );
+        assert!(!db
+            .has_pending_pr_close(&request.repository, 42, &run)
+            .await
+            .unwrap());
+        db.clear_pending_pr_branch_update(intent.run_id.clone(), intent.attempt)
+            .await
+            .unwrap();
+    }
+
+    let key = order_up_db::controller_store::pending_pr_branch_update_key("sibling", 1);
+    db.set_setting(key.clone(), json!({"run_id":"sibling"}))
+        .await
+        .unwrap();
+    let err = db
+        .reserve_pr_close(request.repository.clone(), 42, run.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Malformed pending"), "{err}");
+    db.delete_setting(key).await.unwrap();
+
+    db.create_pending_pr_branch_update(unrelated.clone())
+        .await
+        .unwrap();
+    assert!(db
+        .reserve_pr_close(request.repository.clone(), 42, run.clone())
+        .await
+        .unwrap());
+    db.clear_pending_pr_branch_update(unrelated.run_id.clone(), unrelated.attempt)
+        .await
+        .unwrap();
+    let path = h.state_dir.join("runs.sqlite3");
+    close_writer(h.writer).await;
+    drop((h.app, h.controller, h.write_db));
+    let (db, writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+    for intent in conflicts {
+        let err = db
+            .create_pending_pr_branch_update(intent)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("PR close pending reconciliation"),
+            "{err}"
+        );
+        assert!(db
+            .list_pending_pr_branch_updates()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    db.create_pending_pr_branch_update(unrelated).await.unwrap();
+    assert!(db
+        .has_pending_pr_close(&request.repository, 42, &run)
+        .await
+        .unwrap());
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn close_pr_failed_readback_blocks_stale_and_restarted_landing() {
+    let (h, body, mut stale) = close_fixture("pr_open").await;
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    let open = h.github.default_info.lock().unwrap().clone();
+    h.github.inspect_queue.lock().unwrap().extend([
+        Ok(open.clone()),
+        Ok(open),
+        Err(AdapterError::unavailable("readback failed")),
+    ]);
+    assert_eq!(
+        post_rpc(&h.app, &body, &owner).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(h.github.closes.lock().unwrap().len(), 1);
+    assert_eq!(
+        get_run_detail(&h.app, body["run_id"].as_str().unwrap())
+            .await
+            .1["run"]["stage"],
+        "pr_open"
+    );
+    assert!(h.write_db.enqueue_land_pr(stale.clone()).await.is_err());
+    let id = stale.run_id.clone().unwrap();
+    let run = h
+        .write_db
+        .read_handle()
+        .run_by_id(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut sibling = stale.clone();
+    h.write_db
+        .mutations()
+        .clock()
+        .pin(Some(datetime!(2026-12-30 18:01:00 UTC)));
+    sibling.run_id = Some(
+        seed_run(
+            &h,
+            &stale.queued_head,
+            &"2".repeat(40),
+            "pr_open",
+            &stale.branch,
+            None,
+            None,
+            "",
+        )
+        .await,
+    );
+    let revisions = [true, false].map(|same_url| revision_request(&h, &stale, same_url));
+    let malformed = [
+        r#"{"inputs":{"kind":"pr-revise"}}"#,
+        r#"{"inputs":{"kind":"pr-revise","kind":"other"}}"#,
+        r#"{"inputs":{"kind":"pr-revise","pr_number":42,"pr_url":"https://github.com/acme/demo/pulls/42","head_branch":"order-up/other"}}"#,
+    ].map(|spec| {
+        let mut req = revision_request(&h, &stale, true);
+        req.feedback_parent = Some(id.clone());
+        req.task_spec = Some(spec.into());
+        req
+    });
+    let mut publisher = revision_request(&h, &stale, true);
+    publisher.task_spec = None;
+    publisher.initial_stage = "publish_queued".into();
+    let publisher = h.write_db.insert_run(publisher).await.unwrap().run_id;
+    let path = h.state_dir.join("runs.sqlite3");
+    close_writer(h.writer).await;
+    drop((h.app, h.controller, h.write_db));
+    let (db, writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+    for req in malformed {
+        let child = req.run_id.clone().unwrap();
+        let err = db.insert_run(req).await.unwrap_err();
+        assert!(err.to_string().contains("Cannot establish"), "{err}");
+        assert!(db.read_handle().run_by_id(&child).await.unwrap().is_none());
+    }
+    let err = db
+        .claim_publication_durable(order_up_db::ClaimPublicationRequest {
+            run_id: publisher.clone(),
+            repository: "Acme/Demo".into(),
+            base_ref: "main".into(),
+            branch: stale.branch.clone(),
+            head: stale.queued_head.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("PR close pending reconciliation"),
+        "{err}"
+    );
+    assert!(db.publication_claim(&publisher).await.unwrap().is_none());
+    let blocked = db
+        .read_handle()
+        .run_by_id(&publisher)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(blocked.stage, "publish_queued");
+    assert!(blocked.published_branch.is_none());
+    for revision in revisions {
+        let id = revision.run_id.clone().unwrap();
+        let err = db.insert_run(revision).await.unwrap_err();
+        assert!(err.to_string().contains("PR close pending reconciliation"));
+        assert!(db.read_handle().run_by_id(&id).await.unwrap().is_none());
+    }
+    assert!(db.enqueue_land_pr(stale.clone()).await.is_err());
+    let late = db
+        .complete_publication_durable(order_up_db::CompletePublicationRequest {
+            run_id: id.clone(),
+            pr_url: "https://github.com/acme/demo/pull/43".into(),
+            summary: "Delayed completion".into(),
+        })
+        .await;
+    assert!(matches!(
+        late,
+        Err(order_up_db::OrderWriteError::Domain(
+            order_up_core::OrderUpError::Conflict(_)
+        ))
+    ));
+    assert_eq!(
+        db.read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pr_url,
+        run.pr_url
+    );
+    assert!(db
+        .has_pending_pr_close("acme/demo", 42, &run)
+        .await
+        .unwrap());
+    for (stage, head) in [
+        ("merged", stale.queued_head.clone()),
+        ("closed", "3".repeat(40)),
+        ("closed", stale.queued_head.clone()),
+    ] {
+        let stamp = order_up_core::format_utc_seconds(datetime!(2026-12-30 18:02:00 UTC));
+        let terminal = order_up_db::RecordTerminalPrRequest {
+            run_id: id.clone(),
+            attempt: run.attempt,
+            expected_stage: "pr_open".into(),
+            expected_pr_url: run.pr_url.clone(),
+            merged_head: Some(head),
+            terminal_stage: stage.into(),
+            pr_url: stale.pr_url.clone(),
+            opened_at: run.created.clone(),
+            finished_at: stamp.clone(),
+        };
+        let receipt = order_up_db::UpsertDeliveryPrRequest {
+            issue_ref: run.identifier.clone(),
+            repository: stale.repository.clone(),
+            number: 42,
+            opened_at: run.created.clone(),
+            merged_at: (stage == "merged").then(|| stamp.clone()),
+            closed_at: Some(stamp.clone()),
+            url: stale.pr_url.clone(),
+            observed_at: stamp,
+        };
+        assert!(!db
+            .settle_terminal_pr(terminal, Some(receipt))
+            .await
+            .unwrap());
+        assert!(db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            "pr_open"
+        );
+        assert!(db.enqueue_land_pr(sibling.clone()).await.is_err());
+    }
+    stale.run_id = None;
+    stale.repository.make_ascii_uppercase();
+    assert!(db.enqueue_land_pr(stale.clone()).await.is_err());
+    assert!(db
+        .enqueue_git(order_up_core::git_queue::GitEnqueue {
+            target: stale.target_id,
+            target_ref: stale.base_branch,
+            source_ref: stale.branch,
+            source_head: stale.queued_head,
+            enqueued_by: stale.queued_by,
+            review_receipt: "{}".into(),
+            approval: None
+        })
+        .await
+        .is_err());
+    assert!(db.active_land_queue().await.unwrap().is_empty());
+    assert!(db.active_git_queue().await.unwrap().is_empty());
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn close_pr_ambiguous_write_survives_refused_retry_until_confirmed() {
+    let (h, body, stale) = close_fixture("pr_open").await;
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    let order_up_db::EnqueueLandOutcome::Queued(entry) =
+        h.write_db.enqueue_land_pr(stale.clone()).await.unwrap()
+    else {
+        panic!("expected fresh entry")
+    };
+    assert!(h
+        .write_db
+        .update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+            id: entry.id,
+            state: order_up_core::land_queue::LandQueueState::Dequeued,
+            rebased_head: Some(entry.queued_head.clone()),
+            patch_id: None,
+            reason: None,
+            failing_checks: None,
+            batch_id: None,
+            failure_card: None
+        })
+        .await
+        .unwrap());
+    let recover = || {
+        h.write_db.requeue_dequeued_land_entry(
+            entry.id,
+            entry.queued_head.clone(),
+            entry.queued_head.clone(),
+            "recover".into(),
+            2,
+        )
+    };
+    for error in [
+        AdapterError::unavailable("lost response"),
+        AdapterError::refused(Some(403), "denied"),
+    ] {
+        *h.github.close_error.lock().unwrap() = Some(error);
+        assert_eq!(
+            post_rpc(&h.app, &body, &owner).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(recover().await.unwrap(), None);
+        assert!(h.write_db.enqueue_land_pr(stale.clone()).await.is_err());
+    }
+    h.github.default_info.lock().unwrap().state = PullRequestState::Closed;
+    let (status, result) = post_rpc(&h.app, &body, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "already_closed");
+    assert_eq!(result["changed"], false);
+    assert_eq!(h.github.closes.lock().unwrap().len(), 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_pr_closes")
+            .fetch_one(h.write_db.readers())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(h.write_db.enqueue_land_pr(stale).await.is_err());
+    assert_eq!(recover().await.unwrap(), None);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn close_pr_definite_first_rejection_preserves_open_run_and_landing() {
+    let (h, body, request) = close_fixture("pr_open").await;
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    *h.github.close_error.lock().unwrap() = Some(AdapterError::refused(Some(403), "denied"));
+    assert_eq!(
+        post_rpc(&h.app, &body, &owner).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get_run_detail(&h.app, body["run_id"].as_str().unwrap())
+            .await
+            .1["run"]["stage"],
+        "pr_open"
+    );
+    h.write_db.enqueue_land_pr(request).await.unwrap();
+    close_writer(h.writer).await;
+}
+
+async fn retry_snapshot(
+    db: &OrderUpWriteDb,
+    run: &order_up_core::model::RunRow,
+) -> Result<(), order_up_db::OrderWriteError> {
+    db.queue_retry(
+        run.id.clone(),
+        5,
+        5,
+        Default::default(),
+        run.profile_hash.clone(),
+        run.fingerprint.clone(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn close_pr_serializes_needs_you_retry_and_cancellation_with_final_preflight() {
+    let (h, body, request) = close_fixture("needs_you").await;
+    let id = request.run_id.unwrap();
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    let open = h.github.default_info.lock().unwrap().clone();
+    *h.github.mutation_on_preflight.lock().unwrap() = Some((h.write_db.clone(), id.clone()));
+    h.github.inspect_queue.lock().unwrap().extend([
+        Ok(open.clone()),
+        Ok(open.clone()),
+        Ok(PrBranchUpdateInfo {
+            state: PullRequestState::Closed,
+            ..open
+        }),
+    ]);
+    let (status, result) = post_rpc(&h.app, &body, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(h.github.mutation_on_preflight.lock().unwrap().is_none());
+    assert_eq!(
+        get_run_detail(&h.app, &id).await.1["run"]["stage"],
+        "closed"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_pr_closes")
+            .fetch_one(h.write_db.readers())
+            .await
+            .unwrap(),
+        0
+    );
+    close_writer(h.writer).await;
+
+    // The opposite ordering must reject even a previously loaded snapshot.
+    for retry in [true, false] {
+        let (h, _, request) = close_fixture("needs_you").await;
+        let id = request.run_id.unwrap();
+        let snapshot = h
+            .write_db
+            .read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        if retry {
+            retry_snapshot(&h.write_db, &snapshot).await.unwrap();
+        } else {
+            h.write_db.request_cancel(id).await.unwrap();
+        }
+        assert!(h
+            .write_db
+            .reserve_pr_close(request.repository, 42, snapshot)
+            .await
+            .is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_pr_closes")
+                .fetch_one(h.write_db.readers())
+                .await
+                .unwrap(),
+            0
+        );
+        close_writer(h.writer).await;
+    }
+}
+
+async fn replacement_run(h: &UpdateBranchHarness) -> String {
+    let id = seed_run(
+        h,
+        &"3".repeat(40),
+        &"2".repeat(40),
+        "failed",
+        "order-up/replacement",
+        None,
+        None,
+        "",
+    )
+    .await;
+    h.write_db
+        .update_run_fields(UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            pr_url: Some("https://github.com/acme/demo/pull/43".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    id
+}
+
+async fn supersede_waiting(h: &UpdateBranchHarness, replacement: &str) -> bool {
+    use order_up_core::needs_you::{NeedsYouResolution, Superseded};
+    let stop = order_up_db::needs_you::waiting(h.write_db.readers())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    h.write_db
+        .reconcile_needs_you(
+            stop,
+            Arc::new(|_| false),
+            order_up_db::needs_you::Observation::Close(NeedsYouResolution::Superseded(
+                Superseded {
+                    replacement_run_id: replacement.into(),
+                    replacement_identifier: "DEMO-99".into(),
+                    replacement_stage: "pr_open".into(),
+                },
+            )),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn close_pr_supersession_before_reservation_rejects_stale_snapshot() {
+    for manual in [true, false] {
+        let (h, body, request) = close_fixture("needs_you").await;
+        let id = request.run_id.unwrap();
+        let snapshot = h
+            .write_db
+            .read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement = replacement_run(&h).await;
+        if manual {
+            assert!(!h
+                .write_db
+                .link_replacement(id.clone(), snapshot.attempt, replacement)
+                .await
+                .unwrap());
+            assert!(h
+                .write_db
+                .is_run_superseded(&id, snapshot.attempt)
+                .await
+                .unwrap());
+        } else {
+            assert!(supersede_waiting(&h, &replacement).await);
+        }
+        assert!(h
+            .write_db
+            .reserve_pr_close(request.repository, 42, snapshot)
+            .await
+            .is_err());
+        let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+        assert_eq!(
+            post_rpc(&h.app, &body, &owner).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(h.github.closes.lock().unwrap().is_empty());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_pr_closes")
+                .fetch_one(h.write_db.readers())
+                .await
+                .unwrap(),
+            0
+        );
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn close_pr_failed_readback_blocks_link_sweep_and_merge_retirement() {
+    let (h, body, stale) = close_fixture("needs_you").await;
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    let id = stale.run_id.clone().unwrap();
+    let run = h
+        .write_db
+        .read_handle()
+        .run_by_id(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement = replacement_run(&h).await;
+    assert_eq!(
+        post_rpc(&h.app, &body, &owner).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(h.github.closes.lock().unwrap().len(), 1);
+    assert!(h
+        .write_db
+        .link_replacement(id.clone(), run.attempt, replacement.clone())
+        .await
+        .is_err());
+    assert!(!supersede_waiting(&h, &replacement).await);
+    assert!(h.write_db.enqueue_land_pr(stale.clone()).await.is_err());
+    // A separate merge on the same PR normally retires stopped siblings.
+    h.write_db
+        .update_run_fields(UpdateRunFieldsRequest {
+            run_id: replacement.clone(),
+            pr_url: run.pr_url.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.write_db
+        .record_run_event(order_up_db::RecordRunEventRequest {
+            run_id: replacement,
+            stage: "merged".into(),
+            summary: "Mock replacement".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.write_db
+            .read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "needs_you"
+    );
+    assert!(!h
+        .write_db
+        .is_run_superseded(&id, run.attempt)
+        .await
+        .unwrap());
+    assert!(h
+        .write_db
+        .has_pending_pr_close("acme/demo", 42, &run)
+        .await
+        .unwrap());
+    assert!(h.write_db.enqueue_land_pr(stale).await.is_err());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn close_pr_recovers_legacy_supersession_read_only_after_restart() {
+    use order_up_controller::paseo_origin::VerifiedPaseoOrigin;
+    use order_up_controller::rpc::{ControllerRpcRequest, TrustedRpcOrigin};
+    use sqlx::Connection;
+    for retired in [true, false] {
+        let (mut h, body, stale) = close_fixture("needs_you").await;
+        let id = stale.run_id.clone().unwrap();
+        let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+        *h.github.close_error.lock().unwrap() = Some(AdapterError::unavailable("lost response"));
+        assert_eq!(
+            post_rpc(&h.app, &body, &owner).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let run = h
+            .write_db
+            .read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        h.write_db
+            .mutations()
+            .clock()
+            .pin(Some(datetime!(2026-12-30 18:01:00 UTC)));
+        let replacement = seed_run(
+            &h,
+            &stale.queued_head,
+            &"2".repeat(40),
+            "pr_open",
+            &stale.branch,
+            None,
+            None,
+            "",
+        )
+        .await;
+        let mut newer = stale.clone();
+        newer.run_id = Some(replacement.clone());
+        let owners = h
+            .write_db
+            .read_handle()
+            .runs_for_canonical_pr("acme/demo", 42)
+            .await
+            .unwrap();
+        assert_eq!(owners[0].id, replacement);
+        assert!(owners[0].created > run.created);
+        let observed = datetime!(2026-12-30 18:02:00 UTC);
+        h.write_db
+            .upsert_delivery_pr(order_up_db::UpsertDeliveryPrRequest {
+                issue_ref: run.identifier.clone(),
+                repository: "acme/demo".into(),
+                number: 42,
+                opened_at: run.created.clone(),
+                merged_at: None,
+                closed_at: None,
+                url: stale.pr_url.clone(),
+                observed_at: order_up_core::format_utc_seconds(observed),
+            })
+            .await
+            .unwrap();
+        // Reproduce the previous writer's persisted event and history stage.
+        h.write_db
+            .append_run_thread_event(order_up_db::paseo_threads::AppendRunThreadEventRequest {
+                run_id: id.clone(),
+                attempt: run.attempt,
+                stage: run.stage.clone(),
+                event_id: format!("legacy-{id}"),
+                kind: if retired {
+                    "superseded"
+                } else {
+                    "replacement_linked"
+                }
+                .into(),
+                summary: "Legacy replacement".into(),
+                payload_json: json!({"replacement_run_id":replacement}).to_string(),
+                record_in_history: false,
+            })
+            .await
+            .unwrap();
+        close_writer(h.writer).await;
+        let path = h.state_dir.join("runs.sqlite3");
+        if retired {
+            let mut conn = sqlx::SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE runs SET stage='closed', summary='Legacy supersession' WHERE id=?")
+                .bind(&id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+        }
+        (h.write_db, h.writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+        let controller = h.restarted_controller();
+        let reconcile = || {
+            controller.handle_rpc_with_origin(
+                ControllerRpcRequest::from_value(body.clone()).unwrap(),
+                TrustedRpcOrigin {
+                    verified_paseo_origin: Some(VerifiedPaseoOrigin {
+                        owner: "tee8z".into(),
+                        server_id: "srv_update_branch_test".into(),
+                        conversation_agent_id: h.owner_chat.to_string(),
+                        workspace_id: Some(format!("wks_{}", h.owner_chat)),
+                        submission_id: "sub-close-12345".into(),
+                    }),
+                    paseo_thread: None,
+                },
+            )
+        };
+        assert!(reconcile().await.is_err());
+        assert!(h.write_db.enqueue_land_pr(stale.clone()).await.is_err());
+        assert!(h.write_db.enqueue_land_pr(newer.clone()).await.is_err());
+        h.github.default_info.lock().unwrap().state = PullRequestState::Merged;
+        assert!(reconcile().await.is_err());
+        assert!(h
+            .write_db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        h.github.default_info.lock().unwrap().state = PullRequestState::Closed;
+        // A newer open receipt must roll back settlement, even for an
+        // already retired run. A tie in the same second favors confirmed closure.
+        *h.github.lifecycle_time.lock().unwrap() = Some(observed - time::Duration::seconds(1));
+        assert!(reconcile().await.is_err());
+        assert!(h
+            .write_db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        assert!(h.write_db.enqueue_land_pr(newer.clone()).await.is_err());
+        assert_eq!(
+            h.write_db
+                .read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            if retired { "closed" } else { "needs_you" }
+        );
+        *h.github.lifecycle_time.lock().unwrap() = Some(observed);
+        let result = reconcile().await.unwrap();
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT closed_at IS NOT NULL AND merged_at IS NULL FROM order_up_delivery_prs
+             WHERE issue_ref=? AND repository='acme/demo' AND number=42"
+        )
+        .bind(&run.identifier)
+        .fetch_one(h.write_db.readers())
+        .await
+        .unwrap());
+        assert_eq!(result["status"], "already_closed");
+        assert_eq!(result["changed"], false);
+        assert_eq!(result["merged"], false);
+        assert_eq!(h.github.closes.lock().unwrap().len(), 1);
+        assert!(!h
+            .write_db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        let settled = h
+            .write_db
+            .read_handle()
+            .run_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.stage, "closed");
+        if retired {
+            assert_eq!(settled.summary, "Legacy supersession");
+        }
+        assert!(h.write_db.enqueue_land_pr(stale).await.is_err());
+        assert!(h.write_db.enqueue_land_pr(newer).await.is_err());
+        assert_eq!(
+            h.write_db
+                .read_handle()
+                .run_by_id(&replacement)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            "pr_open"
+        );
+        assert!(reconcile().await.is_err());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn close_pr_closed_during_preflight_never_patches_or_releases_unconfirmed_landing() {
+    for missing in [true, false] {
+        let (h, body, stale) = close_fixture("pr_open").await;
+        let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+        let open = h.github.default_info.lock().unwrap().clone();
+        h.github.inspect_queue.lock().unwrap().push_back(Ok(open));
+        h.github.default_info.lock().unwrap().state = PullRequestState::Closed;
+        *h.github.lifecycle_failure.lock().unwrap() = missing;
+        let (status, result) = post_rpc(&h.app, &body, &owner).await;
+        if missing {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        } else {
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["status"], "already_closed");
+            assert_eq!(result["changed"], false);
+            assert_eq!(result["merged"], false);
+        }
+        assert!(h.github.closes.lock().unwrap().is_empty());
+        assert!(h.write_db.enqueue_land_pr(stale.clone()).await.is_err());
+        let path = h.state_dir.join("runs.sqlite3");
+        close_writer(h.writer).await;
+        drop((h.app, h.controller, h.write_db));
+        let (db, writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+        let run = db
+            .read_handle()
+            .run_by_id(stale.run_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.stage, if missing { "pr_open" } else { "closed" });
+        assert_eq!(
+            db.has_pending_pr_close("acme/demo", 42, &run)
+                .await
+                .unwrap(),
+            missing
+        );
+        assert!(db.enqueue_land_pr(stale).await.is_err());
+        close_writer(writer).await;
+    }
+}
+
+#[tokio::test]
+async fn close_pr_serializes_new_owner_and_retains_merged_or_unreadable_preflight() {
+    for merged in [true, false] {
+        let (h, body, stale) = close_fixture("pr_open").await;
+        let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+        h.write_db
+            .mutations()
+            .clock()
+            .pin(Some(datetime!(2026-12-30 17:59:00 UTC)));
+        let older = seed_run(
+            &h,
+            &stale.queued_head,
+            &"2".repeat(40),
+            "failed",
+            &stale.branch,
+            None,
+            None,
+            "",
+        )
+        .await;
+        h.write_db
+            .mutations()
+            .clock()
+            .pin(Some(datetime!(2026-12-30 18:01:00 UTC)));
+        let other = replacement_run(&h).await;
+        let open = h.github.default_info.lock().unwrap().clone();
+        let observation = if merged {
+            Ok(PrBranchUpdateInfo {
+                state: PullRequestState::Merged,
+                ..open.clone()
+            })
+        } else {
+            Err(AdapterError::unavailable("interrupted read"))
+        };
+        h.github
+            .inspect_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(open), observation]);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *h.github.pause_preflight.lock().unwrap() = Some(barrier.clone());
+        let publish = || {
+            h.write_db.update_run_fields(UpdateRunFieldsRequest {
+                run_id: other.clone(),
+                pr_url: Some(stale.pr_url.clone()),
+                published_branch: Some(stale.branch.clone()),
+                published_head: Some(stale.queued_head.clone()),
+                head: Some(stale.queued_head.clone()),
+                ..Default::default()
+            })
+        };
+        let transfer = async {
+            barrier.wait().await;
+            let branch_only = h
+                .write_db
+                .update_run_fields(UpdateRunFieldsRequest {
+                    run_id: other.clone(),
+                    stage: Some("pr_open".into()),
+                    published_branch: Some(stale.branch.clone()),
+                    ..Default::default()
+                })
+                .await;
+            assert!(branch_only.is_err());
+            for same_url in [true, false] {
+                let revision = revision_request(&h, &stale, same_url);
+                assert!(h.write_db.insert_run(revision).await.is_err());
+            }
+            let result = publish().await;
+            let durable = h
+                .write_db
+                .complete_publication_durable(order_up_db::CompletePublicationRequest {
+                    run_id: other.clone(),
+                    pr_url: stale.pr_url.clone(),
+                    summary: "Conflicting completion".into(),
+                })
+                .await;
+            let unchanged = h
+                .write_db
+                .complete_publication_durable(order_up_db::CompletePublicationRequest {
+                    run_id: older.clone(),
+                    pr_url: stale.pr_url.clone(),
+                    summary: "Reactivation".into(),
+                })
+                .await;
+            let promoted = h
+                .write_db
+                .update_run_fields(UpdateRunFieldsRequest {
+                    run_id: older.clone(),
+                    stage: Some("pr_open".into()),
+                    ..Default::default()
+                })
+                .await;
+            let event = h
+                .write_db
+                .record_run_event(order_up_db::RecordRunEventRequest {
+                    run_id: older.clone(),
+                    stage: "pr_open".into(),
+                    summary: "Reactivation".into(),
+                    stamp: None,
+                    notice: None,
+                    emit_outbox: false,
+                })
+                .await;
+            barrier.wait().await;
+            (result, durable, unchanged, promoted, event)
+        };
+        let ((status, _), (transfer, durable, unchanged, promoted, event)) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(post_rpc(&h.app, &body, &owner), transfer)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            unchanged,
+            Err(order_up_db::OrderWriteError::Domain(
+                order_up_core::OrderUpError::Conflict(_)
+            ))
+        ));
+        assert!(promoted.is_err());
+        assert!(event.is_err());
+        assert_eq!(
+            h.write_db
+                .read_handle()
+                .run_by_id(&older)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            "failed"
+        );
+        assert!(matches!(
+            durable,
+            Err(order_up_db::OrderWriteError::Domain(
+                order_up_core::OrderUpError::Conflict(_)
+            ))
+        ));
+        assert_eq!(
+            h.write_db
+                .read_handle()
+                .run_by_id(&other)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            "failed"
+        );
+        assert!(transfer
+            .unwrap_err()
+            .to_string()
+            .contains("PR admission already in progress"));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            h.write_db
+                .read_handle()
+                .run_by_id(&other)
+                .await
+                .unwrap()
+                .unwrap()
+                .pr_url
+                .as_deref(),
+            Some("https://github.com/acme/demo/pull/43")
+        );
+        publish().await.unwrap();
+        // With the newer owner published, even an open observation cannot
+        // authorize a second write by the original holder.
+        assert_eq!(
+            post_rpc(&h.app, &body, &owner).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(h.github.closes.lock().unwrap().is_empty());
+        let path = h.state_dir.join("runs.sqlite3");
+        close_writer(h.writer).await;
+        drop((h.app, h.controller, h.write_db));
+        let (db, writer) = OrderUpWriteDb::open(&path, 32, None).await.unwrap();
+        let run = db
+            .read_handle()
+            .run_by_id(stale.run_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        assert!(db.enqueue_land_pr(stale.clone()).await.is_err());
+        assert!(db
+            .enqueue_land_pr(EnqueueLandRequest {
+                run_id: Some(other),
+                ..stale
+            })
+            .await
+            .is_err());
+        close_writer(writer).await;
+    }
+}
+
+fn revision_request(
+    h: &UpdateBranchHarness,
+    pr: &EnqueueLandRequest,
+    same_url: bool,
+) -> InsertRunRequest {
+    let id = Uuid::new_v4().to_string();
+    let spec = json!({"inputs":{
+        "kind":"pr-revise",
+        "pr_number":if same_url {42} else {44},
+        "pr_url":if same_url {pr.pr_url.as_str()} else {"https://github.com/acme/demo/pull/44"},
+        "head_branch": if same_url {"order-up/different"} else {pr.branch.as_str()}
+    }})
+    .to_string();
+    assert!(order_up_core::lessons::pr_revise_inputs(Some(&spec)).is_some());
+    InsertRunRequest {
+        run_id: Some(id.clone()),
+        issue_id: 9001,
+        identifier: "DEMO-9001".into(),
+        title: "Revision".into(),
+        instructions: "Revision".into(),
+        fingerprint: id,
+        target_id: "demo".into(),
+        profile_hash: h.profile.digest(),
+        stage_id: String::new(),
+        stage_hash: None,
+        stage_spec: None,
+        task_spec: Some(spec),
+        feedback_parent: None,
+        attach_kind: None,
+        initial_stage: "queued".into(),
+        initial_summary: "Queued".into(),
+    }
+}
+
+#[tokio::test]
+async fn close_pr_accepts_mixed_case_repository_without_changing_publication() {
+    let (h, body, request) = close_fixture("pr_open").await;
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    let mut open = h.github.default_info.lock().unwrap().clone();
+    open.url = "https://github.com/Acme/Demo/pull/42".into();
+    h.github
+        .inspect_queue
+        .lock()
+        .unwrap()
+        .extend([Ok(open.clone()), Ok(open.clone())]);
+    *h.github.default_info.lock().unwrap() = PrBranchUpdateInfo {
+        state: PullRequestState::Closed,
+        ..open
+    };
+    let (status, result) = post_rpc(&h.app, &body, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["pr_url"], request.pr_url);
+    assert_eq!(h.github.closes.lock().unwrap().len(), 1);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn close_pr_rejects_queued_revision_with_ambiguous_identity() {
+    for task in [
+        r#"{"inputs":{"kind":"pr-revise","pr_number":42}}"#,
+        r#"{"inputs":{"kind":"pr-revise","pr_number":42,"pr_url":"https://github.com/acme/demo/pull/43","head_branch":"order-up/other"}}"#,
+        r#"{"inputs":{"kind":"pr-revise","kind":"other"}}"#,
+    ] {
+        let (h, _, request) = close_fixture("pr_open").await;
+        let run = h
+            .write_db
+            .read_handle()
+            .run_by_id(request.run_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut revision = revision_request(&h, &request, true);
+        revision.task_spec = Some(task.into());
+        h.write_db.insert_run(revision).await.unwrap();
+        let err = h
+            .write_db
+            .reserve_pr_close(request.repository, 42, run.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Cannot establish"), "{err}");
+        assert!(!h
+            .write_db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn close_pr_reservation_rechecks_queued_revision_before_publication() {
+    for same_url in [true, false] {
+        let (h, _, stale) = close_fixture("pr_open").await;
+        let run = h
+            .write_db
+            .read_handle()
+            .run_by_id(stale.run_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = h
+            .write_db
+            .insert_run(revision_request(&h, &stale, same_url))
+            .await
+            .unwrap();
+        assert!(h
+            .write_db
+            .read_handle()
+            .run_by_id(&revision.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pr_url
+            .is_none());
+        assert!(h
+            .write_db
+            .reserve_pr_close(stale.repository, 42, run.clone())
+            .await
+            .is_err());
+        assert!(!h
+            .write_db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn close_pr_rejects_ambiguous_raw_policy_at_reservation() {
+    use sqlx::Connection;
+    for (key, raw) in [
+        ("execution_hold", r#"{"enabled":true,"enabled":false}"#),
+        (
+            "paseo_release",
+            r#"{"running":"v1","verified":"v1","verified_match":false,"verified_match":true,"refused_clients":[]}"#,
+        ),
+        (
+            "paseo_release",
+            r#"{"running":"v1","verified":"v1","verified_match":true,"refused_clients":null}"#,
+        ),
+        (
+            "paseo_release",
+            r#"{"running":"v1","verified":"v1","verified_match":true}"#,
+        ),
+    ] {
+        let (h, body, request) = close_fixture("pr_open").await;
+        let run = h
+            .write_db
+            .read_handle()
+            .run_by_id(request.run_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(h.state_dir.join("runs.sqlite3")),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .bind(key).bind(raw).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+        let err = h
+            .write_db
+            .reserve_pr_close(request.repository, 42, run.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Close authorization changed"),
+            "{err}"
+        );
+        if key == "paseo_release" {
+            assert!(!h.write_db.paseo_permits_pr_mutation().await.unwrap());
+        }
+        let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+        assert_ne!(post_rpc(&h.app, &body, &owner).await.0, StatusCode::OK);
+        assert!(h.github.closes.lock().unwrap().is_empty());
+        assert!(!h
+            .write_db
+            .has_pending_pr_close("acme/demo", 42, &run)
+            .await
+            .unwrap());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn reconcile_pr_close_requires_a_hold_owner_and_verified_closed_head_without_writing() {
+    let (h, body, request) = close_fixture("pr_open").await;
+    let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+    let other = signed_headers(&h.secret, h.other_chat, "sub-close-54321");
+    let run = h
+        .write_db
+        .read_handle()
+        .run_by_id(request.run_id.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut recovery = body.clone();
+    recovery["action"] = json!("reconcile_pr_close");
+    recovery["closed_head"] = json!("4".repeat(40));
+    assert_ne!(post_rpc(&h.app, &recovery, &owner).await.0, StatusCode::OK);
+    *h.github.close_error.lock().unwrap() = Some(AdapterError::unavailable("lost response"));
+    assert_ne!(post_rpc(&h.app, &body, &owner).await.0, StatusCode::OK);
+    let mut info = h.github.default_info.lock().unwrap().clone();
+    info.head_ref_oid = "4".repeat(40);
+    for state in [PullRequestState::Open, PullRequestState::Merged] {
+        info.state = state;
+        *h.github.default_info.lock().unwrap() = info.clone();
+        assert_ne!(post_rpc(&h.app, &recovery, &owner).await.0, StatusCode::OK);
+    }
+    info.state = PullRequestState::Closed;
+    *h.github.default_info.lock().unwrap() = info.clone();
+    assert_ne!(post_rpc(&h.app, &body, &owner).await.0, StatusCode::OK);
+    assert_ne!(post_rpc(&h.app, &recovery, &other).await.0, StatusCode::OK);
+    h.github.inspect_queue.lock().unwrap().extend([
+        Ok(info.clone()),
+        Ok(PrBranchUpdateInfo {
+            head_ref_oid: "5".repeat(40),
+            ..info
+        }),
+    ]);
+    assert_ne!(post_rpc(&h.app, &recovery, &owner).await.0, StatusCode::OK);
+    assert!(h
+        .write_db
+        .has_pending_pr_close("acme/demo", 42, &run)
+        .await
+        .unwrap());
+    let (status, result) = post_rpc(&h.app, &recovery, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["action"], "reconcile_pr_close");
+    assert_eq!(result["closed_head"], recovery["closed_head"]);
+    assert_eq!(result["head"], body["head"]);
+    assert_eq!(result["changed"], false);
+    assert_eq!(result["status"], "already_closed");
+    assert_eq!(h.github.closes.lock().unwrap().len(), 1);
+    assert!(!h
+        .write_db
+        .has_pending_pr_close("acme/demo", 42, &run)
+        .await
+        .unwrap());
+    let settled = h
+        .write_db
+        .read_handle()
+        .run_by_id(&run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.stage, "closed");
+    assert_eq!(settled.published_head, run.published_head);
+    assert!(h.write_db.enqueue_land_pr(request).await.is_err());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn close_pr_rechecks_authorization_after_preflight() {
+    for (key, value) in [
+        ("execution_hold", json!({"enabled":true})),
+        ("paseo_release", json!({"verified_match":false})),
+    ] {
+        let (h, body, request) = close_fixture("pr_open").await;
+        let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+        let open = h.github.default_info.lock().unwrap().clone();
+        h.github
+            .inspect_queue
+            .lock()
+            .unwrap()
+            .extend([Ok(open.clone()), Ok(open)]);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *h.github.pause_preflight.lock().unwrap() = Some(barrier.clone());
+        let pause = async {
+            barrier.wait().await;
+            h.write_db.set_setting(key.into(), value).await.unwrap();
+            barrier.wait().await;
+        };
+        let ((status, _), ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(post_rpc(&h.app, &body, &owner), pause)
+        })
+        .await
+        .expect("preflight never reached");
+        assert_eq!(
+            status,
+            if key == "execution_hold" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::CONFLICT
+            }
+        );
+        assert!(h.github.closes.lock().unwrap().is_empty());
+        assert!(h.write_db.enqueue_land_pr(request).await.is_err());
+        let run = h
+            .write_db
+            .read_handle()
+            .run_by_id(body["run_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(h
+            .write_db
+            .reserve_pr_close("acme/demo".into(), 42, run)
+            .await
+            .is_err());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn close_pr_checks_receipts_across_issue_links() {
+    for merged in [true, false] {
+        let (h, body, request) = close_fixture("pr_open").await;
+        let owner = signed_headers(&h.secret, h.owner_chat, "sub-close-12345");
+        let now = datetime!(2026-12-30 18:02:00 UTC);
+        let stamp = order_up_core::format_utc_seconds(now);
+        h.write_db
+            .upsert_delivery_pr(order_up_db::UpsertDeliveryPrRequest {
+                issue_ref: "OTHER-42".into(),
+                repository: "ACME/DEMO".into(),
+                number: 42,
+                opened_at: stamp.clone(),
+                merged_at: merged.then(|| stamp.clone()),
+                closed_at: None,
+                url: request.pr_url.clone(),
+                observed_at: stamp,
+            })
+            .await
+            .unwrap();
+        h.github.default_info.lock().unwrap().state = PullRequestState::Closed;
+        *h.github.lifecycle_time.lock().unwrap() = Some(now - time::Duration::seconds(1));
+        assert_eq!(
+            post_rpc(&h.app, &body, &owner).await.0,
+            StatusCode::CONFLICT
+        );
+        assert!(h.github.closes.lock().unwrap().is_empty());
+        assert!(h.write_db.enqueue_land_pr(request).await.is_err());
         close_writer(h.writer).await;
     }
 }

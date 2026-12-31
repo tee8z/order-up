@@ -842,3 +842,38 @@ async fn migrator_fills_41_after_43_without_losing_observations_or_invalidation(
     set_url(&mut conn, "https://github.com/Acme/Repo/pull/2").await;
     assert_eq!(observation(&mut conn).await, parsed(1, "2"));
 }
+
+#[tokio::test]
+async fn missing_close_table_on_migrated_storage_blocks_publication_changes() {
+    let mut conn = fresh().await;
+    sqlx::query("DROP TABLE pending_pr_closes")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let req = UpdateRunFieldsRequest {
+        run_id: "r".into(),
+        pr_url: Some("https://github.com/acme/repo/pull/9".into()),
+        ..Default::default()
+    };
+    assert!(ControllerStore::default()
+        .update_run_fields(&mut conn, &req, OffsetDateTime::UNIX_EPOCH)
+        .await
+        .is_err());
+    assert!(ControllerStore::default()
+        .complete_publication(
+            &mut conn,
+            &CompletePublicationRequest {
+                run_id: "r".into(),
+                pr_url: "https://github.com/acme/repo/pull/9".into(),
+                summary: "Delayed".into(),
+            },
+            OffsetDateTime::UNIX_EPOCH
+        )
+        .await
+        .is_err());
+    let original: String = sqlx::query_scalar("SELECT pr_url FROM runs WHERE id='r'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(original, "https://GitHub.com/Acme/Repo/pull/1");
+}

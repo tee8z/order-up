@@ -175,6 +175,31 @@ pub struct PaseoReleaseSetting {
 }
 
 impl PaseoReleaseSetting {
+    /// The display decoder intentionally tolerates malformed fields. Authorize
+    /// writes only from the original, unambiguous persisted record.
+    pub fn permits_pr_mutation(raw: Option<&str>) -> bool {
+        #[derive(Deserialize)]
+        struct Peer {
+            running: String,
+            verified: String,
+            verified_match: bool,
+            refused_clients: Vec<Value>,
+        }
+        let Some(peer) = raw
+            .and_then(|text| crate::expediter::parse_json_no_duplicate_keys(text).ok())
+            .filter(Value::is_object)
+            .and_then(|value| serde_json::from_value::<Peer>(value).ok())
+        else {
+            return false;
+        };
+        let known =
+            |value: &str| !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("unknown");
+        known(&peer.running)
+            && known(&peer.verified)
+            && peer.verified_match
+            && peer.refused_clients.is_empty()
+    }
+
     /// Running Paseo release label, defaulting to `"unknown"`.
     pub fn running_or_unknown(&self) -> &str {
         self.running.as_deref().unwrap_or("unknown")

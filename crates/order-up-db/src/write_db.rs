@@ -131,6 +131,15 @@ pub struct OrderUpWriteDb {
 }
 
 impl OrderUpWriteDb {
+    /// Serialize admission and owner close across clones of the sole writer.
+    pub fn land_admission(&self, repo: &str, number: u64) -> Arc<tokio::sync::Mutex<()>> {
+        self.controller.land_admission(repo, number)
+    }
+
+    pub fn branch_admission(&self, target: &str, branch: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.controller.branch_admission(target, branch)
+    }
+
     /// Opens `runs.sqlite3` read-write with the sole writer and durable WAL
     /// journal, running embedded `sqlx` migrations (supporting forward-compatible
     /// migrations from a later release via [`later_migrator`]).
@@ -154,13 +163,18 @@ impl OrderUpWriteDb {
             inner: observer.unwrap_or_else(|| Arc::new(NoopObserver)),
             commits: tx,
         });
-        let commands = Arc::new(OrderUpDurableCommands::default());
+        let read_store = OrderUpReadStore;
+        let store = OrderUpWriteStore::new(read_store.clone());
+        let controller = ControllerStore::new(read_store.clone(), store.clone());
+        // Replayed publications must use the same per-PR admission locks as
+        // ordinary writer transactions and the owner close RPC.
+        let commands = Arc::new(OrderUpDurableCommands::new(
+            store.clone(),
+            controller.clone(),
+        ));
         let (db, writer) =
             Database::open_durable(options, run_write_migrations, observer, commands).await?;
-        let read_store = OrderUpReadStore;
-        let read = OrderUpReadDb::from_writable(db.clone(), read_store.clone());
-        let store = OrderUpWriteStore::new(read_store.clone());
-        let controller = ControllerStore::new(read_store, store.clone());
+        let read = OrderUpReadDb::from_writable(db.clone(), read_store);
         Ok((
             Self {
                 db,
@@ -190,6 +204,15 @@ impl OrderUpWriteDb {
     /// Exposes the read-only pool (`PRAGMA query_only = ON`).
     pub fn readers(&self) -> &sqlx::SqlitePool {
         self.db.readers()
+    }
+
+    pub async fn paseo_permits_pr_mutation(&self) -> order_up_core::Result<bool> {
+        let mut conn = self
+            .readers()
+            .acquire()
+            .await
+            .map_err(|_| OrderUpError::Database("Cannot read PR mutation policy".into()))?;
+        crate::controller_store::paseo_permits_pr_mutation(&mut conn).await
     }
 
     /// Readiness check on the dedicated health connection and writer readiness flag.
@@ -1381,11 +1404,242 @@ impl OrderUpWriteDb {
         .collect()
     }
 
+    /// Only an existing hold for this exact publication permits read-only
+    /// recovery of a superseded run. It never grants permission to PATCH.
+    pub async fn has_pending_pr_close(
+        &self,
+        repository: &str,
+        number: i64,
+        run: &RunRow,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_pr_closes
+             WHERE repository=? AND pr_number=? AND run_id=? AND target_id=? AND branch=?)",
+        )
+        .bind(repository)
+        .bind(number)
+        .bind(&run.id)
+        .bind(&run.target_id)
+        .bind(&run.published_branch)
+        .fetch_one(self.readers())
+        .await?)
+    }
+
+    /// Only the authenticated close path has verified the exact publication.
+    /// Preserve history if an earlier controller already retired the run.
+    #[sole_writer::write(conn, now)]
+    pub async fn settle_owner_close(
+        &self,
+        expected: RunRow,
+        receipt: UpsertDeliveryPrRequest,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let Some(finished_at) = receipt.closed_at.clone() else {
+            return Ok(false);
+        };
+        if receipt.merged_at.is_some()
+            || expected.identifier != receipt.issue_ref
+            || expected.pr_url.as_ref() != Some(&receipt.url)
+            || expected.head != expected.published_head
+            || !matches!(
+                expected.stage.as_str(),
+                "pr_open" | "needs_you" | "interrupted" | "failed" | "closed"
+            )
+        {
+            return Ok(false);
+        }
+        let released = sqlx::query(
+            "DELETE FROM pending_pr_closes
+             WHERE repository=? AND pr_number=? AND run_id=? AND branch=? AND target_id=?
+             AND EXISTS (SELECT 1 FROM runs r WHERE r.id=pending_pr_closes.run_id
+                AND r.stage=? AND r.cancel=0 AND r.attempt=? AND r.pr_url=?
+                AND r.head=? AND r.published_head=r.head
+                AND r.published_branch=pending_pr_closes.branch AND r.target_id=pending_pr_closes.target_id)",
+        )
+        .bind(&receipt.repository)
+        .bind(receipt.number)
+        .bind(&expected.id)
+        .bind(expected.published_branch)
+        .bind(expected.target_id)
+        .bind(&expected.stage)
+        .bind(expected.attempt)
+        .bind(&receipt.url)
+        .bind(expected.head)
+        .execute(&mut *conn)
+        .await?.rows_affected();
+        if released == 0 {
+            return Ok(false);
+        }
+        self.controller.persist_held_receipt(conn, &receipt).await?;
+        if expected.stage != "closed" {
+            let terminal = RecordTerminalPrRequest {
+                run_id: expected.id,
+                attempt: expected.attempt,
+                expected_stage: expected.stage,
+                expected_pr_url: expected.pr_url,
+                merged_head: None,
+                terminal_stage: "closed".into(),
+                pr_url: receipt.url,
+                opened_at: receipt.opened_at,
+                finished_at,
+            };
+            if !self
+                .controller
+                .record_terminal_pr(conn, &terminal, now)
+                .await?
+            {
+                return Err(OrderUpError::Conflict("Run changed during close".into()).into());
+            }
+        }
+        Ok(true)
+    }
+
+    /// Commit the interlock before contacting GitHub. Only a fresh reservation
+    /// may be released on definite rejection of this particular request.
+    #[sole_writer::write(conn, _now)]
+    pub async fn reserve_pr_close(
+        &self,
+        repository: String,
+        number: i64,
+        expected: RunRow,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        // The builder probe and GitHub preflight can both await external I/O.
+        // Serialize the final persisted policy check with the reservation.
+        if !matches!(
+            crate::expediter::read_execution_hold_strict(conn).await?,
+            order_up_core::settings::ExecutionHoldState::Clear
+        ) || !crate::controller_store::paseo_permits_pr_mutation(conn).await?
+            || crate::controller_store::close_blocked_by_branch_update(
+                conn,
+                &expected,
+                &repository,
+                number,
+            )
+            .await?
+        {
+            return Err(OrderUpError::Conflict("Close authorization changed".into()).into());
+        }
+        // Intake can win the writer queue after the controller's scan but
+        // before reservation. A queued revision may only have task metadata.
+        let url = format!("https://github.com/{repository}/pull/{number}");
+        let same_pr = |value: &str| {
+            value
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&url)
+        };
+        let active = OrderUpReadStore
+            .active_runs_in_stages(conn, crate::ACTIVE_STAGES)
+            .await?;
+        for peer in active.iter().filter(|r| r.id != expected.id) {
+            let same_branch = |branch: &str| {
+                peer.target_id == expected.target_id
+                    && expected.published_branch.as_deref() == Some(branch)
+            };
+            let revision = crate::controller_store::revision_identity(peer.task_spec.as_deref())?;
+            if peer.pr_url.as_deref().is_some_and(same_pr)
+                || peer.published_branch.as_deref().is_some_and(same_branch)
+                || revision.is_some_and(|(pr, branch)| {
+                    peer.feedback_parent.as_deref() == Some(expected.id.as_str())
+                        || same_pr(&pr.canonical_url())
+                        || same_branch(&branch)
+                })
+            {
+                return Err(
+                    OrderUpError::Conflict("Another run owns this PR or branch".into()).into(),
+                );
+            }
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO pending_pr_closes(repository, pr_number, run_id, target_id, branch)
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT(repository, pr_number) DO NOTHING",
+        )
+        .bind(&repository)
+        .bind(number)
+        .bind(&expected.id)
+        .bind(&expected.target_id)
+        .bind(&expected.published_branch)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        // A conflict rolls back the insert in this same writer transaction.
+        let reserved: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_pr_closes p JOIN runs r ON r.id=p.run_id
+             WHERE p.repository=? AND p.pr_number=? AND p.run_id=? AND p.branch=?
+             AND r.published_head=? AND r.published_branch=p.branch AND r.target_id=p.target_id
+             AND r.head=? AND r.pr_url=? AND r.attempt=? AND r.stage=? AND r.cancel=0 AND r.profile_hash=? AND r.identifier=?
+             AND NOT EXISTS (SELECT 1 FROM order_up_delivery_prs o WHERE p.repository=o.repository AND p.pr_number=o.number AND o.merged_at IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM runs other
+                WHERE other.id!=r.id AND other.pr_url IS NOT NULL
+                AND lower(rtrim(other.pr_url,'/'))=lower(r.pr_url)
+                AND (other.created>=r.created OR (other.cancel=0 AND other.stage='pr_open')))
+             AND NOT EXISTS (SELECT 1 FROM run_thread_events e
+                WHERE e.run_id=r.id AND e.attempt=r.attempt
+                AND e.kind IN ('superseded','replacement_linked'))
+             AND NOT EXISTS (SELECT 1 FROM publication_claims c
+                WHERE c.run_id!=r.id AND c.repository=p.repository COLLATE NOCASE AND c.branch=p.branch)
+             AND NOT EXISTS (SELECT 1 FROM land_queue l
+                WHERE ((p.repository=l.repository AND p.pr_number=l.pr_number) OR l.run_id=p.run_id)
+                AND l.state IN ('queued','rebasing','verifying','waiting_checks','merging','blocked'))
+             AND NOT EXISTS (SELECT 1 FROM git_queue g
+                WHERE g.state IN ('queued','building','verifying','landing')
+                AND ((g.target=p.target_id AND g.source_ref=p.branch)
+                     OR json_extract(json_extract(g.request,'$.review_receipt'),'$.run_id')=p.run_id)))",
+        )
+        .bind(repository)
+        .bind(number)
+        .bind(expected.id)
+        .bind(expected.published_branch)
+        .bind(expected.published_head)
+        .bind(expected.head)
+        .bind(expected.pr_url)
+        .bind(expected.attempt)
+        .bind(expected.stage)
+        .bind(expected.profile_hash)
+        .bind(expected.identifier)
+        .fetch_one(conn)
+        .await?;
+        if !reserved {
+            return Err(
+                OrderUpError::Conflict("PR ownership changed or landing is active".into()).into(),
+            );
+        }
+        Ok(inserted == 1)
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn release_rejected_close(
+        &self,
+        run_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::query("DELETE FROM pending_pr_closes WHERE run_id=?")
+            .bind(run_id)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn enqueue_git(
         &self,
         request: GitEnqueue,
     ) -> std::result::Result<GitQueueEntry, OrderWriteError> {
+        let proof = request.parse_review_receipt().ok();
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_pr_closes WHERE (target_id=? AND branch=?) OR run_id=?)
+             OR EXISTS(SELECT 1 FROM runs r WHERE r.id=? AND
+                (r.stage IN ('closed','merged') OR EXISTS (
+                    SELECT 1 FROM order_up_delivery_prs d
+                    WHERE lower(d.url)=lower(rtrim(r.pr_url,'/')) AND (d.closed_at IS NOT NULL OR d.merged_at IS NOT NULL))))",
+        )
+        .bind(&request.target)
+        .bind(&request.source_ref)
+        .bind(proof.as_ref().map(|p| &p.run_id))
+        .bind(proof.as_ref().map(|p| &p.run_id))
+        .fetch_one(&mut *conn)
+        .await?;
+        if blocked {
+            return Err(OrderUpError::Conflict("PR closing or terminal".into()).into());
+        }
         crate::git_queue::enqueue(conn, request, format_utc_seconds(now)).await
     }
 
@@ -1406,8 +1660,23 @@ impl OrderUpWriteDb {
         crate::git_queue::advance(conn, from, entry, format_utc_seconds(now)).await
     }
 
-    #[sole_writer::write(conn, now)]
     pub async fn enqueue_land_pr(
+        &self,
+        req: EnqueueLandRequest,
+    ) -> std::result::Result<EnqueueLandOutcome, OrderWriteError> {
+        let _guard = self
+            .land_admission(&req.repository, req.pr_number)
+            .try_lock_owned()
+            .map_err(|_| {
+                OrderWriteError::Domain(OrderUpError::InvalidInput(
+                    "PR admission already in progress".into(),
+                ))
+            })?;
+        self.enqueue_land_locked(req).await
+    }
+
+    #[sole_writer::write(conn, now)]
+    async fn enqueue_land_locked(
         &self,
         req: EnqueueLandRequest,
     ) -> std::result::Result<EnqueueLandOutcome, OrderWriteError> {
@@ -1994,7 +2263,7 @@ impl OrderUpWriteDb {
             .execute(&mut *conn)
             .await
             .map_err(OrderWriteError::from)?;
-        url_write.finish(conn).await?;
+        url_write.finish(conn, &self.controller).await?;
         Ok(())
     }
 
@@ -2822,19 +3091,36 @@ impl OrderUpWriteDb {
         if self
             .durable_operation_status(cmd.operation_id())
             .await
-            .ok()
-            .flatten()
-            .is_some()
+            .map_err(|_| OrderWriteError::Write(WriteError::OutcomeUnknown))?
+            .is_none()
         {
-            return self.submit_and_wait_durable(cmd).await;
+            self.preflight_publication_claim(&req).await?;
         }
-        // Pre-flight run stage check before journaling so a stale/wrong-stage call
-        // never permanently poisons `pub-claim:{run_id}/{head}` in `write_operation_receipts`.
+        let receipt = self.submit_and_wait_durable(cmd).await?;
+        // A successful replay skips the durable command handler. Serialize
+        // admission with close reservation even if another caller journaled
+        // the same operation between our preflight and submission.
+        self.validate_publication_claim(req).await?;
+        Ok(receipt)
+    }
+
+    async fn preflight_publication_claim(
+        &self,
+        req: &ClaimPublicationRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
         let run = self
             .read_handle()
             .run_by_id(&req.run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        {
+            let mut conn = self.readers().acquire().await?;
+            self.controller
+                .ensure_publication_admission(&mut conn, &run, &req.repository, &req.branch)
+                .await?;
+        }
+        // Pre-flight run stage check before journaling so a stale/wrong-stage call
+        // never permanently poisons `pub-claim:{run_id}/{head}` in `write_operation_receipts`.
         if run.is_cancelled() {
             if run.stage == "publishing" {
                 return Err(OrderWriteError::Domain(OrderUpError::Conflict(
@@ -2853,7 +3139,15 @@ impl OrderUpWriteDb {
                 "This publication request is no longer current".to_owned(),
             )));
         }
-        self.submit_and_wait_durable(cmd).await
+        Ok(())
+    }
+
+    #[sole_writer::write(conn, _now)]
+    async fn validate_publication_claim(
+        &self,
+        req: ClaimPublicationRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller.validate_publication_claim(conn, &req).await
     }
 
     pub async fn complete_publication_durable(

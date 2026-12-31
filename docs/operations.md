@@ -797,3 +797,77 @@ a gate file. Remote verification uses namespace-scoped Kubernetes watches on
 SandboxClaims and Pods. With read-only roles lacking watch permission, the
 existing verification interval bounds the next read. Watch events only trigger
 a fresh ownership and status check.
+
+## Close an Order Up GitHub pull request
+
+Ghost Kitchen should send this request only after the owner explicitly asks to close this exact run at this head.
+Never infer consent from cancellation, review feedback, inactivity or worker output.
+The controller trusts the adapter to capture intent and verifies the signed originating conversation against the run.
+
+Use the same loopback `POST /api/v1/rpc` and signed headers as `update_branch`.
+Send `Content-Type: application/json`, `X-Order-Up-Local: 1`, `X-Order-Up-Origin-Context`, `X-Order-Up-Origin-Proof` and the usual `X-Order-Up-Submission-Id`.
+
+```json
+{"action":"close_pr","run_id":"12345678-1234-4234-8234-123456789abc","head":"0123456789abcdef0123456789abcdef01234567"}
+```
+
+Use the original canonical lowercase non-nil run UUID and full lowercase 40-hex published head.
+Extra fields are rejected. The controller resolves the repository, PR and branch from the run and enrolled target.
+
+```json
+{"ok":true,"action":"close_pr","status":"closed","confirmed":true,"changed":true,"merged":false,"run_id":"12345678-1234-4234-8234-123456789abc","head":"0123456789abcdef0123456789abcdef01234567","branch":"order-up/example","pr_url":"https://github.com/example/demo/pull/42"}
+```
+
+Only report success on HTTP 200 with this confirmed closed, unmerged result for the requested run and head.
+Require `status: "closed"` when `changed: true`.
+If the PR was already closed, reconciliation returns `status: "already_closed"` and `changed: false` without another write.
+Reject any other pairing.
+
+```json
+{"ok":true,"action":"close_pr","status":"already_closed","confirmed":true,"changed":false,"merged":false,"run_id":"12345678-1234-4234-8234-123456789abc","head":"0123456789abcdef0123456789abcdef01234567","branch":"order-up/example","pr_url":"https://github.com/example/demo/pull/42"}
+```
+
+Closure preserves the branch and draft status. It posts no comment.
+GitHub does not condition closure on the SHA. External pushes can race the checks before and after the write.
+On any error or missing confirmation, refresh the run and PR before requesting another action. Never retry automatically.
+
+Before a close, the controller durably blocks landing for the PR and its run.
+A failed readback, missing lifecycle receipt or ambiguous write keeps landing blocked across restarts.
+An explicit owner request can reconcile a verified closure without another write.
+A definite rejection of the first write releases the hold. A rejected retry cannot clear an earlier uncertain result.
+Migration 0046 prevents older controllers from ignoring these holds. Reconcile outstanding closes before rolling back.
+
+A pending close prevents replacement links, automatic retirement, cancellation and retries from invalidating the original run.
+It also blocks manual and automatic revisions for the same parent, PR or target branch.
+Branch updates and closes exclude each other across runs that share a PR or target branch.
+Malformed pending branch updates block close requests until their identity can be established.
+Publication claims and retries must clear the same hold, even when a previous claim succeeded before restart.
+A malformed revision cannot establish that it targets a different PR. Correct the revision metadata before retrying.
+
+If an earlier controller already superseded the run, the original owner can request reconciliation with the same run and head.
+This requires a matching pending close and a verified closed, unmerged PR. It never sends another GitHub write.
+An open, merged or mismatched PR leaves the hold intact. A confirmed close preserves existing retirement history.
+A newer run on the same PR cannot take over the hold. Only the original run can reconcile it through this API.
+A closed PR receipt blocks stale landing requests from the newer run too.
+The controller commits the receipt and releases the hold together. Confirmed closure wins a timestamp tie with an open observation.
+A newer conflicting receipt rolls back reconciliation and leaves the hold intact.
+Background PR observations cannot release the hold. Reconcile through the signed owner request after confirming the original publication.
+
+### Reconcile a changed head
+
+A pending close can outlive a push to the PR branch.
+The original `close_pr` request remains pinned to the original head.
+If the PR is open, the owner must inspect it and decide whether to close it on GitHub.
+Never close a changed head automatically.
+
+Once the owner confirms a closed, unmerged PR, use the original signed conversation and the same headers.
+Supply both the original head and the current closed head.
+
+```json
+{"action":"reconcile_pr_close","run_id":"12345678-1234-4234-8234-123456789abc","head":"0123456789abcdef0123456789abcdef01234567","closed_head":"abcdef0123456789abcdef0123456789abcdef01"}
+```
+
+The controller checks the closed head before and after reading the lifecycle receipt.
+It settles the existing hold without changing the original publication or writing to GitHub.
+Require `action: "reconcile_pr_close"`, matching heads and the confirmed `already_closed` result.
+An open, merged or mismatched PR keeps the hold.

@@ -25,6 +25,9 @@ use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/pending_close.rs"]
+mod pending_close;
+
 async fn setup() -> (TempDir, OrderUpWriteDb, Writer, SqliteConnection) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("runs.sqlite3");
@@ -1525,6 +1528,15 @@ async fn admit_auto_revise_revalidates_parent_identity_live_review_batch_and_act
     // 10. Clear conflict -> valid control admits cleanly.
     sqlx::query("UPDATE runs SET stage = 'done' WHERE id = 'r-active-revise'")
         .execute(&mut conn)
+        .await
+        .unwrap();
+    close_writer(writer).await;
+    drop(db);
+    pending_close::assert_held_after_restart(&_dir, &mut conn, "r-reval", 106, branch, || {
+        build_req("r-reval", 1, &head, branch, &batch_701, "c-ok")
+    })
+    .await;
+    let (db, writer) = OrderUpWriteDb::open(&_dir.path().join("runs.sqlite3"), 32, None)
         .await
         .unwrap();
     let ok = db

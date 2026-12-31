@@ -102,6 +102,33 @@ pub(crate) const PR_READY_STATE_GRAPHQL: &str = r#"query($owner:String!, $name:S
   }
 }"#;
 
+pub(crate) const CLOSE_PR_GRAPHQL: &str = r#"query($owner:String!, $name:String!, $number:Int!) {
+ repository(owner:$owner,name:$name) {
+  defaultBranchRef { name }
+  pullRequest(number:$number) {
+   url number state merged isDraft isCrossRepository headRefName headRefOid baseRefName
+   autoMergeRequest { enabledAt }
+   mergeQueueEntry { id }
+  }
+ }
+}"#;
+
+pub(crate) fn parse_close_pr(parsed: &Value, number: u64) -> AdapterResult<PrBranchUpdateInfo> {
+    let pr = &parsed["data"]["repository"]["pullRequest"];
+    if parsed.get("errors").is_some()
+        || !pr["merged"].is_boolean()
+        || !pr["isDraft"].is_boolean()
+        || pr["number"].as_u64() != Some(number)
+    {
+        return Err(AdapterError::malformed("Missing or ambiguous pull request"));
+    }
+    let info = parse_branch_update_pr_graphql(parsed, number)?;
+    if pr["merged"].as_bool() != Some(info.state == PullRequestState::Merged) {
+        return Err(AdapterError::malformed("Inconsistent PR merge state"));
+    }
+    Ok(info)
+}
+
 pub(crate) const BRANCH_UPDATE_PR_GRAPHQL: &str = r#"query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     defaultBranchRef {
@@ -720,6 +747,22 @@ pub trait GitHub: Send + Sync {
         head: &str,
         check: &CheckRunSummary,
     ) -> AdapterResult<Vec<FlakyTestMatch>>;
+
+    async fn inspect_pr_for_close(
+        &self,
+        _repository: &str,
+        _number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        Err(AdapterError::refused(
+            None,
+            "PR close inspection unsupported",
+        ))
+    }
+
+    /// Close only. The controller verifies ownership and observes the result separately.
+    async fn close_pr(&self, _repository: &str, _number: u64) -> AdapterResult<()> {
+        Err(AdapterError::refused(None, "PR close unsupported"))
+    }
 
     /// Inspect live PR state, draft flag, head/base refs, mergeability, and check rollup
     /// for the per-repo Land Queue.
@@ -2848,9 +2891,24 @@ fn is_valid_http_version(proto: &str) -> bool {
     }
 }
 
+fn close_rejection_status(stdout: &[u8]) -> Option<u16> {
+    let (code, _, _) = parse_gh_response(stdout).ok()?;
+    matches!(code, 401 | 403 | 404 | 422).then_some(code)
+}
+
 fn parse_gh_include_response(stdout: &[u8]) -> AdapterResult<(Vec<String>, &[u8])> {
+    let (status, links, body) = parse_gh_response(stdout)?;
+    if !(200..300).contains(&status) {
+        return Err(AdapterError::malformed(
+            "Unexpected HTTP status line from gh api --include",
+        ));
+    }
+    Ok((links, body))
+}
+
+fn parse_gh_response(stdout: &[u8]) -> AdapterResult<(u16, Vec<String>, &[u8])> {
     let mut pos = 0usize;
-    let mut status_seen = false;
+    let mut status_seen = None;
     let mut link_headers = Vec::new();
     while pos < stdout.len() {
         let Some(rel_nl) = stdout[pos..].iter().position(|&b| b == b'\n') else {
@@ -2865,7 +2923,7 @@ fn parse_gh_include_response(stdout: &[u8]) -> AdapterResult<(Vec<String>, &[u8]
         }
         pos = nl_idx + 1;
 
-        if !status_seen {
+        let Some(status) = status_seen else {
             let status_line = std::str::from_utf8(line).map_err(|_| {
                 AdapterError::malformed("Invalid HTTP status line from gh api --include")
             })?;
@@ -2888,19 +2946,20 @@ fn parse_gh_include_response(stdout: &[u8]) -> AdapterResult<(Vec<String>, &[u8]
             };
             if !is_valid_http_version(proto)
                 || code.len() != 3
-                || !code.starts_with('2')
                 || !code.bytes().all(|b| b.is_ascii_digit())
             {
                 return Err(AdapterError::malformed(
                     "Unexpected HTTP status line from gh api --include",
                 ));
             }
-            status_seen = true;
+            status_seen = Some(code.parse::<u16>().map_err(|_| {
+                AdapterError::malformed("Invalid HTTP status code from gh api --include")
+            })?);
             continue;
-        }
+        };
 
         if line.is_empty() {
-            return Ok((link_headers, &stdout[pos..]));
+            return Ok((status, link_headers, &stdout[pos..]));
         }
 
         if matches!(line.first(), Some(b' ' | b'\t')) {
@@ -4590,6 +4649,33 @@ impl GitHub for GhCliClient {
         verify_mark_pr_ready_response(&mutated)
     }
 
+    async fn inspect_pr_for_close(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        let (owner, name, _) = parse_repo_slug(repository)?;
+        validate_graphql_pr_number(number)?;
+        let parsed = self
+            .run_gh_graphql(
+                vec![
+                    "api".into(),
+                    "graphql".into(),
+                    "-f".into(),
+                    format!("query={CLOSE_PR_GRAPHQL}"),
+                    "-f".into(),
+                    format!("owner={owner}"),
+                    "-f".into(),
+                    format!("name={name}"),
+                    "-F".into(),
+                    format!("number={number}"),
+                ],
+                Duration::from_secs(30),
+            )
+            .await?;
+        crate::github::parse_close_pr(&parsed, number)
+    }
+
     async fn inspect_pr_for_branch_update(
         &self,
         repository: &str,
@@ -4635,6 +4721,39 @@ impl GitHub for GhCliClient {
             }
         }
         Ok(info)
+    }
+
+    async fn close_pr(&self, repository: &str, number: u64) -> AdapterResult<()> {
+        parse_repo_slug(repository)?;
+        validate_graphql_pr_number(number)?;
+        let spec = self.gh_spec(
+            vec![
+                "api".into(),
+                "--include".into(),
+                "--method".into(),
+                "PATCH".into(),
+                format!("repos/{repository}/pulls/{number}"),
+                "-f".into(),
+                "state=closed".into(),
+            ],
+            Duration::from_secs(30),
+        );
+        let out = self.runner.run(spec).await?;
+        if !out.success() {
+            if out.status_code == Some(1) {
+                if let Some(code) = close_rejection_status(&out.stdout) {
+                    return Err(AdapterError::refused(
+                        Some(code),
+                        "GitHub rejected PR close",
+                    ));
+                }
+            }
+            return Err(AdapterError::unavailable("PR close outcome unknown"));
+        }
+        let (_, body) = parse_gh_include_response(&out.stdout)?;
+        serde_json::from_slice::<Value>(body)
+            .map_err(|_| AdapterError::malformed("Invalid PR close response"))?;
+        Ok(())
     }
 
     async fn update_pr_branch(
@@ -4776,6 +4895,110 @@ mod tests {
                 Err(AdapterError::Malformed { message }) => assert_eq!(message, expected, "{html}"),
                 other => panic!("expected malformed for {html}, got {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_close_inspection_checks_arguments_and_duplicate_fields() {
+        struct Gh(bool);
+        #[async_trait]
+        impl CommandRunner for Gh {
+            async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                assert_eq!(
+                    spec.args,
+                    [
+                        "api",
+                        "graphql",
+                        "-f",
+                        &format!("query={CLOSE_PR_GRAPHQL}"),
+                        "-f",
+                        "owner=acme",
+                        "-f",
+                        "name=demo",
+                        "-F",
+                        "number=42"
+                    ]
+                );
+                let response = json!({"data":{"repository":{"pullRequest":{
+                    "number":42, "url":"https://github.com/acme/demo/pull/42",
+                    "headRefName":"order-up/test","headRefOid":"1".repeat(40),
+                    "baseRefName":"main","isDraft":false,"state":"OPEN","merged":false
+                }}}})
+                .to_string();
+                let stdout = if self.0 {
+                    response.replace(r#""merged":false"#, r#""merged":true,"merged":false"#)
+                } else {
+                    response
+                };
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: stdout.into_bytes(),
+                    stderr: vec![],
+                })
+            }
+            async fn run_tail(&self, _: CommandSpec, _: usize) -> AdapterResult<CommandOutput> {
+                unreachable!()
+            }
+        }
+        let inspect = |duplicate| GhCliClient::new(Arc::new(Gh(duplicate)));
+        assert_eq!(
+            inspect(false)
+                .inspect_pr_for_close("acme/demo", 42)
+                .await
+                .unwrap()
+                .state,
+            PullRequestState::Open
+        );
+        assert!(inspect(true)
+            .inspect_pr_for_close("acme/demo", 42)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn cli_close_requires_framed_rejection() {
+        struct Gh(&'static str);
+        #[async_trait]
+        impl CommandRunner for Gh {
+            async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                assert_eq!(
+                    spec.args,
+                    [
+                        "api",
+                        "--include",
+                        "--method",
+                        "PATCH",
+                        "repos/acme/demo/pulls/42",
+                        "-f",
+                        "state=closed"
+                    ]
+                );
+                Ok(CommandOutput {
+                    status_code: Some(1),
+                    stdout: self.0.as_bytes().to_vec(),
+                    stderr: b"gh: denied (HTTP 403)".to_vec(),
+                })
+            }
+            async fn run_tail(&self, _: CommandSpec, _: usize) -> AdapterResult<CommandOutput> {
+                unreachable!()
+            }
+        }
+        let client = GhCliClient::new(Arc::new(Gh("")));
+        for (repo, number) in [("acme/..", 42), ("acme/demo", 0), ("acme/demo", u64::MAX)] {
+            assert!(client.close_pr(repo, number).await.is_err());
+        }
+        for (raw, expected) in [
+            ("HTTP/2.0 403 Forbidden\r\n\r\n{}", Some(403)),
+            ("HTTP/1.1 422 Invalid\n\n{}", Some(422)),
+            ("HTTP/2.0 403", None),
+            ("HTTP/2.0 502 Bad Gateway\n\n{}", None),
+            ("", None),
+        ] {
+            let err = GhCliClient::new(Arc::new(Gh(raw)))
+                .close_pr("acme/demo", 42)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), expected);
         }
     }
 
@@ -5260,6 +5483,28 @@ mod tests {
             ),
             Err(AdapterError::Malformed { .. })
         ));
+    }
+
+    #[test]
+    fn close_inspection_preserves_merged_state_and_refuses_inconsistent_evidence() {
+        let mut response = json!({"data":{"repository":{"pullRequest":{
+            "number":42, "url":"https://github.com/acme/demo/pull/42",
+            "headRefName":"order-up/test","headRefOid":"1".repeat(40),
+            "baseRefName":"main","isDraft":false,"state":"OPEN","merged":false
+        }}}});
+        assert_eq!(
+            parse_close_pr(&response, 42).unwrap().state,
+            PullRequestState::Open
+        );
+        response["data"]["repository"]["pullRequest"]["merged"] = json!(true);
+        assert!(parse_close_pr(&response, 42).is_err());
+        response["data"]["repository"]["pullRequest"]["state"] = json!("MERGED");
+        assert_eq!(
+            parse_close_pr(&response, 42).unwrap().state,
+            PullRequestState::Merged
+        );
+        response["data"]["repository"]["pullRequest"]["merged"] = Value::Null;
+        assert!(parse_close_pr(&response, 42).is_err());
     }
 
     #[test]
