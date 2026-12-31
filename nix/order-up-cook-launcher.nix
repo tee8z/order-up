@@ -7,7 +7,7 @@ let
     mkdir -p "$out/bin"
     $CC -O2 -Wall -Werror ${./order-up-cook-ipc.c} -o "$out/bin/order-up-cook-ipc"
   '';
-  tools = [ pkgs.bashInteractive pkgs.coreutils pkgs.gitMinimal pkgs.ripgrep pkgs.gnugrep pkgs.gnused pkgs.findutils pkgs.diffutils pkgs.bubblewrap pkgs.socat pkgs.inotify-tools ];
+  tools = [ pkgs.bashInteractive pkgs.coreutils pkgs.gitMinimal pkgs.ripgrep pkgs.gnugrep pkgs.gnused pkgs.findutils pkgs.diffutils pkgs.bubblewrap pkgs.socat pkgs.inotify-tools pkgs.rustfmt ];
 
   managedCodex = pkgs.writeText "order-up-codex-config.toml" ''
     sandbox_mode = "workspace-write"
