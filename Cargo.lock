@@ -1865,6 +1865,7 @@ dependencies = [
 name = "order-up-server"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
  "ctor",
@@ -1887,6 +1888,9 @@ dependencies = [
  "reqwest",
  "ring",
  "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sole-writer",
@@ -1896,6 +1900,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",

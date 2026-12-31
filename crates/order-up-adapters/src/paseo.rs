@@ -66,10 +66,11 @@ pub fn former_label(key: &str) -> Option<&'static str> {
 
 /// Terminal provider failure category permitting cooldown + failover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderFailure {
     Authentication,
     Quota,
+    ModelDowngrade,
 }
 
 impl ProviderFailure {
@@ -77,8 +78,197 @@ impl ProviderFailure {
         match self {
             Self::Authentication => "authentication",
             Self::Quota => "quota",
+            Self::ModelDowngrade => "model_downgrade",
         }
     }
+}
+
+/// Canonical model base identity for comparing a requested model against an
+/// upstream-served `modelVersion` or Paseo runtime model string.
+///
+/// Strips resource prefixes (`models/`, `publishers/google/models/`), optional
+/// context/routing suffixes (`[1m]`, `:nitro`), an optional leading `gemini-`
+/// prefix (Google's `modelVersion` can report `3.1-flash-lite-05-2026` without
+/// `gemini-`), and trailing non-tier qualifiers (effort levels such as `-high`
+/// / `-xhigh`, release tags such as `-preview` / `-latest`, and date/revision
+/// snapshots such as `-05-2026` / `-2026-05-01` / `-001`).
+///
+/// Tier tokens (`-lite`, `-mini`, `-nano`, `-flash`, `-pro`, `-ultra`, `-neon`,
+/// `-carbon`, `-argon`, `-hydrogen`) are never stripped, so downgrading from
+/// `gemini-4-neon-high` to `3.1-flash-lite-05-2026` or from `gemini-2.5-flash`
+/// to `gemini-2.5-flash-lite` always produces distinct bases.
+pub fn canonical_model_base(raw: &str) -> String {
+    let tail = raw.trim().rsplit('/').next().unwrap_or("").trim();
+    let lower = tail.to_ascii_lowercase();
+    let without_ctx = match lower.rfind('[') {
+        Some(idx) if lower.ends_with(']') => &lower[..idx],
+        _ => lower.as_str(),
+    };
+    let without_route = match without_ctx.rsplit_once(':') {
+        Some((
+            prefix,
+            "nitro" | "free" | "floor" | "online" | "extended" | "thinking" | "beta",
+        )) => prefix,
+        _ => without_ctx,
+    };
+    let mut base = without_route
+        .strip_prefix("gemini-")
+        .unwrap_or(without_route);
+
+    loop {
+        let before = base;
+        for suffix in [
+            "-minimal",
+            "-low",
+            "-medium",
+            "-high",
+            "-xhigh",
+            "-max",
+            "-thinking",
+            "-tiered",
+            "-preview",
+            "-exp",
+            "-latest",
+            "-stable",
+            "-beta",
+            "-alpha",
+        ] {
+            if let Some(stripped) = base.strip_suffix(suffix) {
+                if !stripped.is_empty() {
+                    base = stripped;
+                }
+            }
+        }
+        if let Some(stripped) = strip_trailing_date_or_revision(base) {
+            base = stripped;
+        }
+        if base == before {
+            break;
+        }
+    }
+    base.to_owned()
+}
+
+fn is_ascii_digits(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_trailing_date_or_revision(s: &str) -> Option<&str> {
+    let parts: Vec<&str> = s.split('-').collect();
+    // -YYYY-MM-DD
+    if parts.len() >= 4
+        && is_ascii_digits(parts[parts.len() - 3], 4)
+        && is_ascii_digits(parts[parts.len() - 2], 2)
+        && is_ascii_digits(parts[parts.len() - 1], 2)
+    {
+        let cut = parts[parts.len() - 3].len()
+            + parts[parts.len() - 2].len()
+            + parts[parts.len() - 1].len()
+            + 3;
+        return (s.len() > cut).then(|| &s[..s.len() - cut]);
+    }
+    // -MM-YYYY, -YYYY-MM, or -MM-DD
+    if parts.len() >= 3 {
+        let a = parts[parts.len() - 2];
+        let b = parts[parts.len() - 1];
+        let two_part_date = (is_ascii_digits(a, 2) && is_ascii_digits(b, 4))
+            || (is_ascii_digits(a, 4) && is_ascii_digits(b, 2))
+            || (is_ascii_digits(a, 2) && is_ascii_digits(b, 2));
+        if two_part_date {
+            let cut = a.len() + b.len() + 2;
+            return (s.len() > cut).then(|| &s[..s.len() - cut]);
+        }
+    }
+    // -YYYYMMDD or -NNN (3-digit revision like -001)
+    if parts.len() >= 2 {
+        let last = parts[parts.len() - 1];
+        if is_ascii_digits(last, 8) || is_ascii_digits(last, 3) {
+            let cut = last.len() + 1;
+            return (s.len() > cut).then(|| &s[..s.len() - cut]);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `served` matches the base model family/tier requested in
+/// `requested`.
+///
+/// Blank inputs return `true` when `requested` is blank (no model pinned) and
+/// `false` when `requested` is non-empty but `served` is blank.
+pub fn model_version_matches(requested: &str, served: &str) -> bool {
+    let req = canonical_model_base(requested);
+    if req.is_empty() {
+        return true;
+    }
+    let got = canonical_model_base(served);
+    if got.is_empty() {
+        return false;
+    }
+    if req.starts_with("model_placeholder_") {
+        return !got.contains("flash-lite");
+    }
+    req == got
+}
+
+/// Returns an explanatory mismatch string when a non-empty `observed` model
+/// diverges from a non-empty `requested` model.
+pub fn observed_model_mismatch(requested: &str, observed: &str) -> Option<String> {
+    let req = requested.trim();
+    let obs = observed.trim();
+    if req.is_empty() || obs.is_empty() || model_version_matches(req, obs) {
+        return None;
+    }
+    Some(format!(
+        "Silent model downgrade rejected: requested {req}, observed {obs}"
+    ))
+}
+
+/// Inspect a Paseo envelope or timeline item for a served/observed model field
+/// that diverges from `requested_model`.
+pub fn envelope_observed_model(value: &Value) -> Option<&str> {
+    value
+        .get("modelVersion")
+        .or_else(|| value.get("model_version"))
+        .or_else(|| value.pointer("/runtimeInfo/modelVersion"))
+        .or_else(|| value.pointer("/runtimeInfo/model"))
+        .or_else(|| value.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Inspect the latest turn's timeline items for any observed `modelVersion` or
+/// `model` metadata that diverges from `requested_model`.
+pub fn provider_turn_model_downgrade(requested_model: &str, items: &[Value]) -> Option<String> {
+    if requested_model.trim().is_empty() {
+        return None;
+    }
+    let turn = items
+        .rsplit(|item| item.get("type").and_then(Value::as_str) == Some("user_message"))
+        .next()
+        .unwrap_or(items);
+    for item in turn.iter().rev() {
+        if let Some(obs) = envelope_observed_model(item) {
+            if let Some(reason) = observed_model_mismatch(requested_model, obs) {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+/// Whether lowercased provider error/notice text names a silent model downgrade
+/// rejection or upstream downgraded-endpoint failure.
+fn names_model_downgrade(lower: &str) -> bool {
+    static DOWNGRADE_RE: OnceLock<Regex> = OnceLock::new();
+    DOWNGRADE_RE
+        .get_or_init(|| {
+            Regex::new(
+                r"\b(silent model downgrade|model_version_mismatch|downgraded_endpoint_exhausted|silently fell back to)\b",
+            )
+            .expect("valid model downgrade regex")
+        })
+        .is_match(lower)
 }
 
 /// Classify a terminal Paseo daemon wait error (`agents.py::failure_reason`).
@@ -103,6 +293,10 @@ pub fn classify_provider_failure(status: &str, message: &str) -> Option<Provider
         return Some(ProviderFailure::Authentication);
     }
 
+    if names_model_downgrade(&lower) {
+        return Some(ProviderFailure::ModelDowngrade);
+    }
+
     if names_quota_limit(&lower) {
         return Some(ProviderFailure::Quota);
     }
@@ -125,15 +319,16 @@ fn names_quota_limit(lower: &str) -> bool {
 /// Longest banner treated as a provider notice rather than model prose.
 const PROVIDER_NOTICE_MAX_CHARS: usize = 400;
 
-/// Classify a coder turn that ended `idle` on a provider usage-limit banner.
+/// Classify a coder turn that ended `idle` on a provider usage-limit or
+/// silent-model-downgrade banner.
 ///
 /// Some providers (the Antigravity CLI) do not fail the turn when the account
-/// runs out of quota. They print a `⚠ Individual quota reached ... Resets in
-/// 20h45m` notice as the final assistant message and go idle, which leaves a
-/// half-edited checkout that verification then misreads. Only a short final
-/// assistant message that starts with the `⚠` banner marker, with no tool call
-/// after it, qualifies. A coder that quotes or discusses quota text in prose
-/// never does.
+/// runs out of quota or when the local `gemini-guard` rejects a silent model
+/// downgrade. They print a `⚠ ...` notice as the final assistant message and go
+/// idle, which leaves a half-edited checkout that verification then misreads.
+/// Only a short final assistant message that starts with the `⚠` banner marker,
+/// with no tool call after it, qualifies. A coder that quotes or discusses
+/// quota or downgrade text in prose never does.
 pub fn provider_limit_notice(items: &[Value]) -> Option<ProviderFailure> {
     // A later user message means the agent was prompted again after the
     // banner, so the banner no longer describes the current turn.
@@ -151,11 +346,16 @@ pub fn provider_limit_notice(items: &[Value]) -> Option<ProviderFailure> {
         .and_then(Value::as_str)?
         .trim()
         .strip_prefix('⚠')?
+        .trim_start_matches('\u{fe0f}')
         .trim_start();
     if banner.chars().count() > PROVIDER_NOTICE_MAX_CHARS {
         return None;
     }
-    names_quota_limit(&banner.to_lowercase()).then_some(ProviderFailure::Quota)
+    let lower = banner.to_lowercase();
+    if names_model_downgrade(&lower) {
+        return Some(ProviderFailure::ModelDowngrade);
+    }
+    names_quota_limit(&lower).then_some(ProviderFailure::Quota)
 }
 
 /// Look up one session label under its `order-up.*` or `kitchen.*` name.
@@ -5372,6 +5572,11 @@ impl Paseo for PaseoCliClient {
         {
             return Err(AdapterError::unavailable(format!("{REVIEW_INTERRUPTED}Paseo did not confirm completion. Check the review session before resuming.")));
         }
+        if let Some(obs) = envelope_observed_model(&raw) {
+            if let Some(reason) = observed_model_mismatch(&req.model, obs) {
+                return Err(AdapterError::refused(None, reason));
+            }
+        }
         let is_direct_verdict = raw.get("agentId").is_none()
             && crate::buzz::ExtractedRemoteReview::parse_for_role(raw.clone(), &req.role).is_some();
         if !self.config.remote_mode || is_direct_verdict {
@@ -5404,6 +5609,18 @@ impl Paseo for PaseoCliClient {
             return Err(AdapterError::malformed(format!(
                 "{REVIEW_INTERRUPTED}review timeline identity mismatch."
             )));
+        }
+        if let Some(reason) = provider_turn_model_downgrade(&req.model, &logs.items) {
+            return Err(AdapterError::refused(None, reason));
+        }
+        if provider_limit_notice(&logs.items) == Some(ProviderFailure::ModelDowngrade) {
+            return Err(AdapterError::refused(
+                None,
+                format!(
+                    "Silent model downgrade rejected during {} review on {}",
+                    req.role, req.model
+                ),
+            ));
         }
         remote_review_result_for_role(&logs.items, &req.role)
     }
@@ -5591,6 +5808,11 @@ impl Paseo for PaseoCliClient {
             args.push(format!("{key}={value}"));
         }
         let raw_payload = self.invoke(args, Duration::from_secs(10 * 60)).await?;
+        if let Some(obs) = envelope_observed_model(&raw_payload) {
+            if let Some(reason) = observed_model_mismatch(&req.model, obs) {
+                return Err(AdapterError::refused(None, reason));
+            }
+        }
         let mut agent_id = raw_payload
             .get("agentId")
             .and_then(Value::as_str)
@@ -6422,6 +6644,114 @@ mod remote_paseo_tests {
             classify_provider_failure("idle", "Individual quota reached."),
             None
         );
+    }
+
+    #[test]
+    fn canonical_model_base_and_downgrade_matching() {
+        assert_eq!(canonical_model_base("gemini-4-neon-high"), "4-neon");
+        assert_eq!(canonical_model_base("gemini-4-neon-xhigh"), "4-neon");
+        assert_eq!(canonical_model_base("gemini-4-neon"), "4-neon");
+        assert_eq!(
+            canonical_model_base("models/gemini-4-neon-05-2026"),
+            "4-neon"
+        );
+        assert_eq!(
+            canonical_model_base("3.1-flash-lite-05-2026"),
+            "3.1-flash-lite"
+        );
+        assert_eq!(
+            canonical_model_base("gemini-3.1-flash-lite-preview"),
+            "3.1-flash-lite"
+        );
+        assert_eq!(
+            canonical_model_base("gemini-4-hydrogen-tiered-high"),
+            "4-hydrogen"
+        );
+
+        assert!(model_version_matches("gemini-4-neon-high", "gemini-4-neon"));
+        assert!(model_version_matches(
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-05-2026"
+        ));
+        assert!(model_version_matches(
+            "gemini-3.1-flash-lite",
+            "3.1-flash-lite-05-2026"
+        ));
+        assert!(model_version_matches(
+            "gemini-2.5-pro",
+            "gemini-2.5-pro-preview-05-06"
+        ));
+
+        // Silent downgrades must fail closed.
+        assert!(!model_version_matches(
+            "gemini-4-neon-high",
+            "3.1-flash-lite-05-2026"
+        ));
+        assert!(!model_version_matches(
+            "gemini-4-neon-high",
+            "gemini-3.1-flash-lite-05-2026"
+        ));
+        assert!(!model_version_matches(
+            "gemini-4-neon-high",
+            "gemini-4-carbon"
+        ));
+        assert!(!model_version_matches(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite"
+        ));
+        assert!(!model_version_matches(
+            "MODEL_PLACEHOLDER_M532",
+            "3.1-flash-lite-05-2026"
+        ));
+        assert!(model_version_matches(
+            "MODEL_PLACEHOLDER_M532",
+            "gemini-4-neon"
+        ));
+    }
+
+    #[test]
+    fn model_downgrade_errors_and_banners_classify_fail_closed() {
+        let msg = "FAILED_PRECONDITION (code 400): Silent model downgrade rejected: requested gemini-4-neon-high, upstream served 3.1-flash-lite-05-2026";
+        assert_eq!(
+            classify_provider_failure("error", msg),
+            Some(ProviderFailure::ModelDowngrade)
+        );
+        assert_eq!(
+            classify_provider_failure("error", "DOWNGRADED_ENDPOINT_EXHAUSTED"),
+            Some(ProviderFailure::ModelDowngrade)
+        );
+        assert_eq!(classify_provider_failure("idle", msg), None);
+
+        let banner = json!({
+            "type": "assistant_message",
+            "text": format!("\n⚠ {msg}\n"),
+        });
+        assert_eq!(
+            provider_limit_notice(&[banner]),
+            Some(ProviderFailure::ModelDowngrade)
+        );
+
+        let mismatched_timeline = vec![
+            json!({"type": "user_message", "text": "implement task"}),
+            json!({
+                "type": "assistant_message",
+                "modelVersion": "3.1-flash-lite-05-2026",
+                "text": "Done."
+            }),
+        ];
+        assert!(
+            provider_turn_model_downgrade("gemini-4-neon-high", &mismatched_timeline).is_some()
+        );
+
+        let matched_timeline = vec![
+            json!({"type": "user_message", "text": "implement task"}),
+            json!({
+                "type": "assistant_message",
+                "modelVersion": "gemini-4-neon",
+                "text": "Done."
+            }),
+        ];
+        assert!(provider_turn_model_downgrade("gemini-4-neon-high", &matched_timeline).is_none());
     }
 
     #[test]

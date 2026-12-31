@@ -38,6 +38,12 @@ async fn main() -> ExitCode {
     } else if args.peek().is_some_and(|arg| arg == "check") {
         args.next();
         order_up_diagnostics::cli::run_cli(args.collect()).await
+    } else if args.peek().is_some_and(|arg| arg == "gemini-guard") {
+        args.next();
+        match order_up_server::gemini_guard::run_cli(args.collect()).await {
+            Ok(code) => return code,
+            Err(err) => Err(err),
+        }
     } else if args.peek().is_some_and(|arg| arg == "trace") {
         args.next();
         let args: Vec<_> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();

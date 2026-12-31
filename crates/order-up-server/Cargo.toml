@@ -9,10 +9,16 @@ description = "Unified order up web UI, loopback JSON API, and Rust controller c
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 axum.workspace = true
 hex.workspace = true
+order-up-adapters = { path = "../order-up-adapters" }
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 subtle = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 order-up-board = { path = "../order-up-board" }
 order-up-code-intel = { path = "../order-up-code-intel" }
 order-up-diagnostics = { path = "../order-up-diagnostics" }
@@ -47,7 +53,6 @@ rustix = { version = "1", features = ["fs"] }
 async-trait.workspace = true
 ctor.workspace = true
 http-body-util.workspace = true
-order-up-adapters = { path = "../order-up-adapters" }
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }
 tracing-subscriber.workspace = true

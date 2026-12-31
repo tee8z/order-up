@@ -9,6 +9,7 @@ pub mod actor;
 pub mod api;
 pub mod delivery_api;
 pub mod fleet;
+pub mod gemini_guard;
 mod health_view;
 pub mod http;
 pub mod metrics;

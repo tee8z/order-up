@@ -1010,7 +1010,7 @@ impl Controller {
             {
                 let reason = val.get("reason").and_then(Value::as_str);
                 let until = val.get("until").and_then(Value::as_f64);
-                if matches!(reason, Some("authentication" | "quota"))
+                if matches!(reason, Some("authentication" | "quota" | "model_downgrade"))
                     && until.is_some_and(|u| u > now_unix)
                 {
                     provider_cooldowns.insert(provider, reason.unwrap().to_owned());
@@ -5492,7 +5492,7 @@ impl Controller {
             {
                 let reason = val.get("reason").and_then(Value::as_str);
                 let until = val.get("until").and_then(Value::as_f64);
-                if matches!(reason, Some("authentication" | "quota"))
+                if matches!(reason, Some("authentication" | "quota" | "model_downgrade"))
                     && until.is_some_and(|u| u > now_unix)
                 {
                     cooldown_set.insert(provider.clone());
