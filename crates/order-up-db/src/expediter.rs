@@ -52,12 +52,23 @@ pub(crate) async fn setting_raw_text(
 
 /// Strictly decodes `settings["execution_hold"]` from raw JSON text using the
 /// shared recursive duplicate-key-rejecting parser so input collection, sweep
-/// persistence, and auto-revise admission share identical fail-closed semantics.
+/// persistence, dispatch preparation, and auto-revise admission share identical
+/// fail-closed semantics.
 pub(crate) async fn read_execution_hold_strict(
     conn: &mut SqliteConnection,
 ) -> Result<ExecutionHoldState> {
     let raw = setting_raw_text(conn, EXECUTION_HOLD.as_str()).await?;
     Ok(parse_execution_hold_str(raw.as_deref()))
+}
+
+/// Fail-closed boolean wrapper over [`read_execution_hold_strict`] reused across
+/// planning (`collect_expediter_inputs`), sweep persistence (`record_expediter_sweep`),
+/// and final dispatch preparation (`prepare_expediter_dispatch`).
+async fn execution_held(conn: &mut SqliteConnection) -> bool {
+    match read_execution_hold_strict(conn).await {
+        Ok(state) => state.is_held(),
+        Err(_) => true,
+    }
 }
 
 /// Strictly decodes `settings["pr_watch_observations_tainted"]` fail-closed.
@@ -183,6 +194,121 @@ pub(crate) fn decode_owner_fb_sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Owner
     }
 }
 
+// Keep the single-flight guard independent of the replaceable sweep ledger. Never expire an
+// uncertain create. A lost response or failed pointer commit requires explicit reconciliation.
+const LAUNCH_GUARD: &str = "workstream_expediter_launch";
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LaunchGuard {
+    Pending(String),
+    Bound(String),
+}
+
+async fn launch_guard(conn: &mut SqliteConnection) -> Result<Option<LaunchGuard>> {
+    setting_raw_text(conn, LAUNCH_GUARD)
+        .await?
+        .map(|raw| {
+            parse_json_no_duplicate_keys(&raw)
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .ok_or_else(|| OrderUpError::InvalidData("invalid Expediter launch guard".into()))
+        })
+        .transpose()
+}
+
+async fn store_guard(
+    controller: &ControllerStore,
+    conn: &mut SqliteConnection,
+    guard: LaunchGuard,
+) -> Result<()> {
+    let value = serde_json::to_value(guard)
+        .map_err(|_| OrderUpError::InvalidData("cannot encode Expediter launch guard".into()))?;
+    controller.set_setting(conn, LAUNCH_GUARD, &value).await
+}
+
+/// Only a committed reservation permits a single first launch.
+#[derive(Debug)]
+pub struct ExpediterLaunchReservation {
+    attempt: uuid::Uuid,
+    config: ExpediterConfig,
+    created_at: i64,
+}
+
+impl ExpediterLaunchReservation {
+    pub fn attempt(&self) -> uuid::Uuid {
+        self.attempt
+    }
+
+    pub fn confirm(self, agent_id: uuid::Uuid) -> Result<RecordExpediterThreadRequest> {
+        let mut req = RecordExpediterThreadRequest::try_new(RecordExpediterThreadInput {
+            config: self.config,
+            expected_ledger: ExpectedExpediterLedger::Existing(None),
+            thread: ExpediterThreadState {
+                agent_id: agent_id.to_string(),
+                created_at: self.created_at,
+                turn_count: 1,
+                last_posted_at: self.created_at,
+                rotations: 0,
+                last_rotated_at: None,
+            },
+        })?;
+        req.launch_attempt = Some(self.attempt);
+        Ok(req)
+    }
+}
+
+#[derive(Debug)]
+pub enum ExpediterDispatch {
+    Launch(ExpediterLaunchReservation),
+    Send(uuid::Uuid),
+    Defer,
+}
+
+/// Last local check after all Paseo lookups. Never hold the SQLite transaction over a CLI call.
+///
+/// Compares `expected` strictly against the durable SQLite `ExpediterState` (never the
+/// historical status projection) and uses the shared strict `execution_hold` decoder.
+pub(crate) async fn prepare_expediter_dispatch(
+    controller: &ControllerStore,
+    conn: &mut SqliteConnection,
+    expected: &ExpediterState,
+) -> std::result::Result<ExpediterDispatch, OrderWriteError> {
+    let Some(raw) = setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await? else {
+        return Ok(ExpediterDispatch::Defer);
+    };
+    let Ok(state) = ExpediterState::try_parse_str(Some(&raw), None) else {
+        return Ok(ExpediterDispatch::Defer);
+    };
+    let Some(created_at) = state.last_sweep_at else {
+        return Ok(ExpediterDispatch::Defer);
+    };
+    if state != *expected
+        || state.config.mode == ExpediterMode::Off
+        || !state.config.paseo_thread_enabled
+        || execution_held(conn).await
+    {
+        return Ok(ExpediterDispatch::Defer);
+    }
+    match (state.thread, launch_guard(conn).await?) {
+        (Some(thread), Some(LaunchGuard::Bound(id))) if thread.agent_id == id => {
+            Ok(ExpediterDispatch::Send(
+                uuid::Uuid::parse_str(&id)
+                    .map_err(|_| OrderUpError::InvalidData("invalid Expediter binding".into()))?,
+            ))
+        }
+        (None, None) => {
+            let attempt = uuid::Uuid::new_v4();
+            store_guard(controller, conn, LaunchGuard::Pending(attempt.to_string())).await?;
+            Ok(ExpediterDispatch::Launch(ExpediterLaunchReservation {
+                attempt,
+                config: state.config,
+                created_at,
+            }))
+        }
+        _ => Ok(ExpediterDispatch::Defer),
+    }
+}
 /// Strictly decodes `settings["workstream_expediter"]` from raw JSON text
 /// (rejecting duplicate keys recursively), returning a fixed sanitized corrupt
 /// marker when present but malformed (never leaking raw parser diagnostics).
@@ -1141,10 +1267,7 @@ pub async fn collect_expediter_inputs(
     registry: &ProjectRegistry,
 ) -> Result<ExpediterSweepInputs> {
     // 1. Fail-closed `execution_hold` check (active, malformed, or duplicate-key => held).
-    let hold_active = match read_execution_hold_strict(conn).await {
-        Ok(state) => state.is_held(),
-        Err(_) => true,
-    };
+    let hold_active = execution_held(conn).await;
 
     // Read raw JSON text so duplicate keys never silently collapse.
     let existing_state_raw_text = setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await?;
@@ -1163,6 +1286,8 @@ pub async fn collect_expediter_inputs(
 /// Unvalidated inputs used to build [`RecordExpediterSweepRequest`].
 #[derive(Debug)]
 pub struct RecordExpediterSweepInput {
+    /// Thread observed in the same snapshot as the inputs to this sweep.
+    pub observed_thread: Option<ExpediterThreadState>,
     pub config: ExpediterConfig,
     pub plan: ExpediterSweepPlan,
     pub terminal_runs_count: u32,
@@ -1183,6 +1308,7 @@ pub struct RecordExpediterSweepInput {
 ///
 /// fn bypass() {
 ///     let _ = RecordExpediterSweepRequest {
+///         observed_thread: None,
 ///         config: ExpediterConfig::default(),
 ///         plan: ExpediterSweepPlan::default(),
 ///         terminal_runs_count: 0,
@@ -1205,6 +1331,7 @@ pub struct RecordExpediterSweepInput {
 /// ```
 #[derive(Debug)]
 pub struct RecordExpediterSweepRequest {
+    observed_thread: Option<ExpediterThreadState>,
     config: ExpediterConfig,
     plan: ExpediterSweepPlan,
     terminal_runs_count: u32,
@@ -1223,6 +1350,9 @@ impl RecordExpediterSweepRequest {
     /// `now_nanos` (whose whole-second floor must match `input.now_unix`).
     pub fn try_new_at_nanos(mut input: RecordExpediterSweepInput, now_nanos: i128) -> Result<Self> {
         input.config.validate()?;
+        if let Some(thread) = &input.observed_thread {
+            thread.validate()?;
+        }
         if input.now_unix <= 0 {
             return Err(OrderUpError::InvalidData(
                 "expediter sweep requires positive now_unix".to_owned(),
@@ -1297,6 +1427,7 @@ impl RecordExpediterSweepRequest {
         }
         Ok(Self {
             config: input.config,
+            observed_thread: input.observed_thread,
             plan: input.plan,
             terminal_runs_count: input.terminal_runs_count,
             now_unix: input.now_unix,
@@ -1479,6 +1610,8 @@ pub struct ExpediterSweepRecorded {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpediterSweepOutcome {
     Recorded(Box<ExpediterSweepRecorded>),
+    /// No sweep applied. Commit any first-observed binding even if the ledger disappeared.
+    ThreadChanged,
     LedgerUnreadable(String),
 }
 
@@ -1487,6 +1620,20 @@ pub async fn record_expediter_sweep(
     conn: &mut SqliteConnection,
     req: &RecordExpediterSweepRequest,
 ) -> std::result::Result<ExpediterSweepOutcome, OrderWriteError> {
+    // Adopt the collection snapshot's legacy ID before the writer rereads the ledger.
+    // A missing or substituted pointer must never turn into first-launch authority.
+    // A pending attempt or established binding always takes precedence.
+    if let Some(thread) = &req.observed_thread {
+        if setting_raw_text(conn, LAUNCH_GUARD).await?.is_none() {
+            store_guard(
+                controller,
+                conn,
+                LaunchGuard::Bound(thread.agent_id.clone()),
+            )
+            .await?;
+        }
+    }
+
     // 1. Strictly decode raw JSON text (rejecting duplicate keys recursively) so
     // corrupt state fails closed instead of resetting cooldowns or overwriting.
     let raw_text = match setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await {
@@ -1505,14 +1652,15 @@ pub async fn record_expediter_sweep(
             ));
         }
     };
+    if state.thread != req.observed_thread {
+        // An error would roll back the binding. Leave the changed ledger untouched.
+        return Ok(ExpediterSweepOutcome::ThreadChanged);
+    }
     state.config = req.config.clone();
 
     // 2. Re-check `execution_hold` inside the sole-writer transaction using the
     // shared strict raw-text decoder (no TOCTOU, rejects duplicate JSON keys).
-    let hold_active = match read_execution_hold_strict(conn).await {
-        Ok(state) => state.is_held(),
-        Err(_) => true,
-    };
+    let hold_active = execution_held(conn).await;
 
     let mut effective_plan = req.plan.clone();
 
@@ -1582,6 +1730,7 @@ pub struct RecordExpediterThreadInput {
 ///
 /// fn bypass(thread: ExpediterThreadState) {
 ///     let _ = RecordExpediterThreadRequest {
+///         launch_attempt: None,
 ///         config: ExpediterConfig::default(),
 ///         expected_ledger: ExpectedExpediterLedger::Absent,
 ///         thread,
@@ -1601,6 +1750,7 @@ pub struct RecordExpediterThreadInput {
 /// ```
 #[derive(Debug)]
 pub struct RecordExpediterThreadRequest {
+    launch_attempt: Option<uuid::Uuid>,
     config: ExpediterConfig,
     expected_ledger: ExpectedExpediterLedger,
     thread: ExpediterThreadState,
@@ -1674,6 +1824,7 @@ impl RecordExpediterThreadRequest {
         }
         Ok(Self {
             config: input.config,
+            launch_attempt: None,
             expected_ledger: input.expected_ledger,
             thread: input.thread,
         })
@@ -1729,6 +1880,21 @@ pub async fn record_expediter_thread(
             parsed
         }
     };
+    // The pointer and guard advance in the same transaction. An unrelated or stale
+    // completion cannot consume another attempt, even if the ledger still says null.
+    match (req.launch_attempt, launch_guard(conn).await?) {
+        (Some(attempt), Some(LaunchGuard::Pending(id))) if attempt.to_string() == id => {
+            store_guard(
+                controller,
+                conn,
+                LaunchGuard::Bound(req.thread.agent_id.clone()),
+            )
+            .await?;
+        }
+        (None, Some(LaunchGuard::Bound(id))) if id == req.thread.agent_id => {}
+        (None, None) => {}
+        _ => return Err(OrderUpError::InvalidData("Expediter launch guard changed".into()).into()),
+    }
     state.thread = Some(req.thread.clone());
     let encoded = serde_json::to_value(&state)
         .map_err(|e| OrderUpError::InvalidData(format!("encode workstream_expediter: {e}")))?;
@@ -1742,6 +1908,91 @@ pub async fn record_expediter_thread(
 mod tests {
     use super::*;
     use crate::OrderUpWriteDb;
+
+    #[tokio::test]
+    async fn expediter_dispatch_refuses_duplicate_and_malformed_raw_holds() {
+        use crate::{store::OrderUpReadStore, write_store::OrderUpWriteStore};
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let controller =
+            ControllerStore::new(OrderUpReadStore, OrderUpWriteStore::new(OrderUpReadStore));
+        let state = ExpediterState {
+            last_sweep_at: Some(100),
+            ..Default::default()
+        };
+        controller
+            .set_setting(
+                &mut conn,
+                WORKSTREAM_EXPEDITER_SETTING_KEY,
+                &serde_json::json!(state),
+            )
+            .await
+            .unwrap();
+        for raw in [
+            r#"{"enabled":true,"enabled":false}"#,
+            r#"{"enabled":false,"extra":{"a":1,"a":2}}"#,
+            r#"{"enabled":"false"}"#,
+            "{}",
+            "null",
+            "{",
+            "[]",
+        ] {
+            sqlx::query("INSERT OR REPLACE INTO settings VALUES ('execution_hold', ?)")
+                .bind(raw)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            assert!(execution_held(&mut conn).await);
+            assert!(matches!(
+                prepare_expediter_dispatch(&controller, &mut conn, &state)
+                    .await
+                    .unwrap(),
+                ExpediterDispatch::Defer
+            ));
+            assert_eq!(launch_guard(&mut conn).await.unwrap(), None);
+        }
+        controller
+            .set_setting(
+                &mut conn,
+                EXECUTION_HOLD.as_str(),
+                &serde_json::json!({"enabled":false}),
+            )
+            .await
+            .unwrap();
+        let ExpediterDispatch::Launch(reservation) =
+            prepare_expediter_dispatch(&controller, &mut conn, &state)
+                .await
+                .unwrap()
+        else {
+            panic!("valid explicit clear should allow one launch");
+        };
+        assert_eq!(
+            launch_guard(&mut conn).await.unwrap(),
+            Some(LaunchGuard::Pending(reservation.attempt().to_string()))
+        );
+        assert!(matches!(
+            prepare_expediter_dispatch(&controller, &mut conn, &state)
+                .await
+                .unwrap(),
+            ExpediterDispatch::Defer
+        ));
+        let different = LaunchGuard::Pending(uuid::Uuid::new_v4().to_string());
+        store_guard(&controller, &mut conn, different)
+            .await
+            .unwrap();
+        let stale = reservation.confirm(uuid::Uuid::new_v4()).unwrap();
+        assert!(record_expediter_thread(&controller, &mut conn, &stale)
+            .await
+            .is_err());
+        assert!(matches!(
+            launch_guard(&mut conn).await.unwrap(),
+            Some(LaunchGuard::Pending(_))
+        ));
+    }
 
     fn sample_thread(
         agent_id: uuid::Uuid,

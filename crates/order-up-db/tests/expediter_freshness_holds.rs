@@ -179,6 +179,7 @@ async fn fractional_grace_and_missing_malformed_future_evidence_across_reader_an
 
     let req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg.clone(),
             plan: plan_at.clone(),
             terminal_runs_count: 0,
@@ -670,6 +671,7 @@ async fn writer_revalidates_fresh_evidence_and_drops_invalidated_proposals() {
 
     let req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg,
             plan,
             terminal_runs_count: 0,
@@ -950,6 +952,7 @@ async fn shared_strict_execution_hold_blocks_planning_sweep_and_auto_revise_admi
 
         let sweep_req = RecordExpediterSweepRequest::try_new_at_nanos(
             RecordExpediterSweepInput {
+                observed_thread: None,
                 config: cfg.clone(),
                 plan: plan.clone(),
                 terminal_runs_count: 0,
@@ -1003,6 +1006,7 @@ async fn shared_strict_execution_hold_blocks_planning_sweep_and_auto_revise_admi
     );
     let clear_sweep = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg,
             plan,
             terminal_runs_count: 0,
@@ -1575,6 +1579,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
     };
     let req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg.clone(),
             plan: ExpediterSweepPlan {
                 drive_counts: DriveStateCounts::default(),
@@ -1640,6 +1645,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         mutated_plan.proposals[0].proposed_at = now_unix;
         let req = RecordExpediterSweepRequest::try_new_at_nanos(
             RecordExpediterSweepInput {
+                observed_thread: None,
                 config: cfg.clone(),
                 plan: mutated_plan,
                 terminal_runs_count: 0,
@@ -1668,6 +1674,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: valid_plan.clone(),
                     terminal_runs_count: 0,
@@ -1693,6 +1700,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: valid_plan.clone(),
                     terminal_runs_count: 0,
@@ -1738,6 +1746,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: valid_plan.clone(),
                     terminal_runs_count: 0,
@@ -1799,6 +1808,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: valid_plan.clone(),
                     terminal_runs_count: 0,
@@ -1844,6 +1854,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: exact_plan.clone(),
                     terminal_runs_count: 0,
@@ -1872,6 +1883,7 @@ async fn record_expediter_sweep_refuses_missing_run_drift_unhandled_owner_change
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg,
                     plan: exact_plan,
                     terminal_runs_count: 0,
@@ -2201,6 +2213,7 @@ async fn pending_question_planner_to_writer_accepts_while_pending_and_rejects_af
     // 1. Writer MUST accept the planner's pending-question proposal while still pending.
     let req_pending = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg.clone(),
             plan: plan.clone(),
             terminal_runs_count: 0,
@@ -2231,6 +2244,7 @@ async fn pending_question_planner_to_writer_accepts_while_pending_and_rejects_af
         .unwrap();
     let req_resolved = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg,
             plan,
             terminal_runs_count: 0,
@@ -2427,6 +2441,7 @@ async fn tracked_head_fallback_only_on_null_published_head_across_expediter_and_
             .record_expediter_sweep(
                 RecordExpediterSweepRequest::try_new_at_nanos(
                     RecordExpediterSweepInput {
+                        observed_thread: None,
                         config: cfg.clone(),
                         plan: baseline_plan.clone(),
                         terminal_runs_count: 0,
@@ -2479,6 +2494,7 @@ async fn tracked_head_fallback_only_on_null_published_head_across_expediter_and_
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: baseline_plan.clone(),
                     terminal_runs_count: 0,
@@ -2532,6 +2548,7 @@ async fn tracked_head_fallback_only_on_null_published_head_across_expediter_and_
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg,
                     plan: null_plan,
                     terminal_runs_count: 0,
@@ -2651,6 +2668,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: cap_plan.clone(),
                     terminal_runs_count: 0,
@@ -2682,6 +2700,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: cap_plan.clone(),
                     terminal_runs_count: 0,
@@ -2726,6 +2745,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: disabled_plan.clone(),
                     terminal_runs_count: 0,
@@ -2750,6 +2770,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: cap_plan,
                     terminal_runs_count: 0,
@@ -2774,6 +2795,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: disabled_plan.clone(),
                     terminal_runs_count: 0,
@@ -2822,6 +2844,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: corrupt_en_plan.clone(),
                     terminal_runs_count: 0,
@@ -2847,6 +2870,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg.clone(),
                     plan: corrupt_en_plan.clone(),
                     terminal_runs_count: 0,
@@ -2875,6 +2899,7 @@ async fn writer_revalidates_exact_target_policy_and_live_auto_revise_reason_prec
         .record_expediter_sweep(
             RecordExpediterSweepRequest::try_new_at_nanos(
                 RecordExpediterSweepInput {
+                    observed_thread: None,
                     config: cfg,
                     plan: corrupt_en_plan,
                     terminal_runs_count: 0,
@@ -3143,6 +3168,7 @@ async fn pending_pr_branch_update_blocks_expediter_planning_and_writer_without_c
         }
         let req = RecordExpediterSweepRequest::try_new_at_nanos(
             RecordExpediterSweepInput {
+                observed_thread: None,
                 config: cfg.clone(),
                 plan: two_pr_plan.clone(),
                 terminal_runs_count: 0,
@@ -3217,6 +3243,7 @@ async fn pending_pr_branch_update_blocks_expediter_planning_and_writer_without_c
     );
     let rec_req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg,
             plan: recovered_plan,
             terminal_runs_count: 0,

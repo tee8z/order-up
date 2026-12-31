@@ -3165,7 +3165,16 @@ impl OrderUpWriteDb {
         crate::expediter::record_expediter_sweep(&self.controller, conn, &req).await
     }
 
-    /// Atomically persists the dedicated auto-rotating Paseo `"Order Up Expediter"`
+    /// Recheck the exact sweep, hold and binding, reserving a first launch before dispatch.
+    #[sole_writer::write(conn)]
+    pub async fn prepare_expediter_dispatch(
+        &self,
+        expected: order_up_core::expediter::ExpediterState,
+    ) -> std::result::Result<crate::ExpediterDispatch, OrderWriteError> {
+        crate::expediter::prepare_expediter_dispatch(&self.controller, conn, &expected).await
+    }
+
+    /// Atomically persists the dedicated Paseo `"Order Up Expediter"`
     /// thread pointer and turn/rotation counters without clobbering concurrent sweep state.
     #[sole_writer::write(conn, _now)]
     pub async fn record_expediter_thread(

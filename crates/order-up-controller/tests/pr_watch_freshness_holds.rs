@@ -885,6 +885,7 @@ async fn watch_open_prs_ci_persistence_failure_invalidates_or_surfaces_error_the
     );
     let stale_req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg.clone(),
             plan: pre_taint_plan.clone(),
             terminal_runs_count: 0,
@@ -2029,6 +2030,7 @@ async fn watch_open_prs_clear_taint_skipped_pending_update_blocks_expediter_unti
 
     let rec_req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg.clone(),
             plan,
             terminal_runs_count: 0,
@@ -2066,6 +2068,7 @@ async fn watch_open_prs_clear_taint_skipped_pending_update_blocks_expediter_unti
     );
     let final_req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
+            observed_thread: None,
             config: cfg,
             plan: rec_plan,
             terminal_runs_count: 0,

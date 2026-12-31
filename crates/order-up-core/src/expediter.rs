@@ -1,5 +1,5 @@
 //! Durable `ThreadDriveState` lifecycle model and deterministic Shadow Workstream
-//! Expediter tripwires, state persistence, and auto-rotating Paseo thread handoff.
+//! Expediter tripwires, state persistence, and persistent Paseo thread handoff.
 //!
 //! Zero-LLM spine:
 //! - Classifies every workstream run into an explicit [`ThreadDriveState`]
@@ -8,9 +8,7 @@
 //! - Evaluates deterministic stall/CI/review tripwires with per-fingerprint
 //!   cooldowns and strict object-only, duplicate-key-rejecting JSON ledger
 //!   decoding (fail-closed on corrupt stored state).
-//! - Tracks an optional dedicated Paseo `"Order Up Expediter"` thread and
-//!   determines when to auto-rotate (compact) it cleanly from durable SQLite
-//!   state without ever losing workstream context.
+//! - Tracks the dedicated Paseo `"Order Up Expediter"` thread across controller restarts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -515,15 +513,14 @@ pub struct ExpediterConfig {
     pub proposal_cooldown_secs: u64,
     #[serde(default = "default_max_proposals_per_pass")]
     pub max_proposals_per_pass: usize,
-    /// Manage one dedicated, auto-rotating Paseo `"Order Up Expediter"` thread
+    /// Manage one dedicated Paseo `"Order Up Expediter"` thread
     /// that receives concise shadow digests and can be queried interactively.
     #[serde(default = "default_true")]
     pub paseo_thread_enabled: bool,
-    /// Rotate (archive and recreate from durable SQLite state) the Expediter
-    /// Paseo thread once it reaches this many controller-posted turns while idle.
+    /// Legacy turn threshold retained for configuration and ledger compatibility.
     #[serde(default = "default_thread_max_turns")]
     pub thread_max_turns: u32,
-    /// Rotate the Expediter Paseo thread once it reaches this age in seconds while idle.
+    /// Legacy age threshold retained for configuration and ledger compatibility.
     #[serde(default = "default_thread_max_age_secs")]
     pub thread_max_age_secs: u64,
 }
@@ -1392,7 +1389,7 @@ impl TrackedRunDrive {
     }
 }
 
-/// Reason why the dedicated Paseo Expediter thread should auto-rotate (compact).
+/// Historical rotation reason. Thresholds no longer trigger controller actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadRotationReason {
     TurnLimitReached,
@@ -1436,11 +1433,9 @@ impl ExpediterThreadState {
         Ok(())
     }
 
-    pub fn needs_rotation(
-        &self,
-        cfg: &ExpediterConfig,
-        now_unix: i64,
-    ) -> Option<ThreadRotationReason> {
+    /// Classify legacy thresholds only. This does not authorize a post or replacement.
+    #[cfg(test)]
+    fn needs_rotation(&self, cfg: &ExpediterConfig, now_unix: i64) -> Option<ThreadRotationReason> {
         if self.turn_count >= cfg.thread_max_turns {
             return Some(ThreadRotationReason::TurnLimitReached);
         }
@@ -1514,12 +1509,11 @@ impl ExpediterState {
                 "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: expected object `cooldowns`"
             )));
         }
-        if let Some(thread_val) = root.get("thread") {
-            if !thread_val.is_null() && !thread_val.is_object() {
-                return Err(OrderUpError::InvalidData(format!(
-                    "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: `thread` must be null or JSON object"
-                )));
-            }
+        // An explicit null means no pointer. A pending launch can still block creation.
+        if !matches!(root.get("thread"), Some(Value::Null | Value::Object(_))) {
+            return Err(OrderUpError::InvalidData(format!(
+                "settings[{WORKSTREAM_EXPEDITER_SETTING_KEY}] decode: `thread` must be null or JSON object"
+            )));
         }
         let Some(tracked) = root.get("tracked_runs").and_then(Value::as_array) else {
             return Err(OrderUpError::InvalidData(format!(
@@ -2950,6 +2944,14 @@ mod tests {
             1,
         );
         assert!(ExpediterState::try_parse_str(Some(&dup_cooldown), None).is_err());
+
+        let mut missing_thread = serde_json::to_value(&absent).unwrap();
+        missing_thread.as_object_mut().unwrap().remove("thread");
+        assert!(ExpediterState::try_parse(Some(&missing_thread), None).is_err());
+        assert_eq!(
+            ExpediterState::try_parse_str(Some(&valid_json), None).unwrap(),
+            absent
+        );
 
         // Non-UUID thread agent_id and invalid thread timestamps must fail closed.
         for bad_thread in [

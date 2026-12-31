@@ -229,9 +229,18 @@ Multiple observations of the same GitHub PR share one external wait and reminder
 A new commit can trigger a new reminder. The thread reports the current snapshot without comparing older counts.
 
 When `paseo_thread_enabled` is `true`, the controller maintains one dedicated `"Order Up Expediter"` Paseo thread (`order-up.role=workstream-expediter`) for status overviews and follow-ups only.
-The controller posts to that thread only when new proposals fire and never interrupts an active turn.
-Once the thread reaches `thread_max_turns` (default `40`) or `thread_max_age_secs` (default 7 days) while idle, the controller opens a fresh thread seeded from SQLite.
-It advances the durable thread pointer once and retains the previous thread without calling unconditional archive.
+Before creating a thread, the controller records a unique attempt in `settings["workstream_expediter_launch"]` and supplies it as the Paseo label `order-up.expediter-attempt`.
+An uncertain create or failed pointer commit leaves that reservation pending across restarts. New proposals cannot trigger another launch.
+Reconciliation requires checking the attempt label, agent ID and ownership before restoring a consistent ledger and binding. Never clear a reservation just because it is old.
+For a legacy thread, the first sweep binds the ID observed during collection. Deleting or replacing the pointer before that write cannot authorize a new launch.
+Later digests target only the bound ID, including after restart. The controller checks ownership, the current pointer and the execution hold.
+Busy, archived, missing or uncertain threads and pending permissions defer delivery. A closed thread also requires explicit Paseo persistence support.
+Automatic follow-ups require a transport that protects owner turns and approvals through prompt dispatch.
+Paseo CLI 0.21.6 confirms queue admission only. A queued prompt can dismiss a Codex plan approval raised when the previous turn ends.
+With this CLI the controller logs a deferral and sends no automatic follow-up, even to an idle thread.
+Shadow proposals and cooldowns continue. A deferred or failed digest leaves the thread ID and turn count unchanged.
+Thread continuity does not guarantee native provider-session persistence or turn completion.
+The controller never replaces or archives the thread. The legacy `thread_max_turns` and `thread_max_age_secs` settings remain accepted and trigger no activity.
 
 Configure or disable the expediter in the controller `config.json`:
 

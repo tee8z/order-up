@@ -26,9 +26,9 @@ use order_up_adapters::github::{
 };
 use order_up_adapters::notify::{Capability, Notification, NotifyChannel};
 use order_up_adapters::paseo::{
-    AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
-    ObserveReviewQuery, ObservedSession, Paseo, ProviderFailure, ProviderInfo, ProviderModel,
-    ReviewInventoryEntry,
+    AgentInspection, AgentLogs, ExpediterDelivery, FindSessionQuery, LaunchCoderRequest,
+    LaunchReviewRequest, ObserveReviewQuery, ObservedSession, Paseo, ProviderFailure, ProviderInfo,
+    ProviderModel, ReviewInventoryEntry,
 };
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, Project, Tracker};
 use order_up_adapters::verifier::{
@@ -619,6 +619,13 @@ struct MockPaseo {
         Mutex<BTreeMap<Uuid, std::result::Result<Option<ObservedSession>, String>>>,
     find_coder_hook: Mutex<Option<FindCoderHook>>,
     expediter_launches: Mutex<Vec<(Uuid, String, String)>>,
+    expediter_persistence: AtomicBool,
+    lose_expediter_response: AtomicBool,
+    expediter_queue: Mutex<Vec<Uuid>>,
+    on_expediter_queued_hook: Mutex<Option<ExpediterLaunchHook>>,
+    on_providers_hook: Mutex<Option<ExpediterLaunchHook>>,
+    send_agent_attempts: Mutex<Vec<Uuid>>,
+    on_expediter_inspect_hook: Mutex<Option<ExpediterLaunchHook>>,
     inspect_agent_calls: Mutex<Vec<Uuid>>,
     inspect_status_overrides: Mutex<BTreeMap<Uuid, String>>,
     inspect_labels_overrides: Mutex<BTreeMap<Uuid, BTreeMap<String, String>>>,
@@ -745,6 +752,13 @@ git diff --cached --binary HEAD
             find_coder_overrides: Mutex::new(BTreeMap::new()),
             find_coder_hook: Mutex::new(None),
             expediter_launches: Mutex::new(Vec::new()),
+            expediter_persistence: AtomicBool::new(false),
+            lose_expediter_response: AtomicBool::new(false),
+            expediter_queue: Mutex::new(Vec::new()),
+            on_expediter_queued_hook: Mutex::new(None),
+            on_providers_hook: Mutex::new(None),
+            send_agent_attempts: Mutex::new(Vec::new()),
+            on_expediter_inspect_hook: Mutex::new(None),
             inspect_agent_calls: Mutex::new(Vec::new()),
             inspect_status_overrides: Mutex::new(BTreeMap::new()),
             inspect_labels_overrides: Mutex::new(BTreeMap::new()),
@@ -788,6 +802,10 @@ impl Paseo for MockPaseo {
     }
 
     async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+        let hook = self.on_providers_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         if let Some(custom) = self.custom_providers.lock().unwrap().clone() {
             return Ok(custom);
         }
@@ -886,6 +904,21 @@ impl Paseo for MockPaseo {
             workspace_id: None,
             background: false,
             labels,
+        })
+    }
+
+    async fn inspect_expediter_agent(
+        &self,
+        id: Uuid,
+    ) -> AdapterResult<order_up_adapters::paseo::ExpediterInspection> {
+        let agent = self.inspect_agent(id).await?;
+        let hook = self.on_expediter_inspect_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+        Ok(order_up_adapters::paseo::ExpediterInspection {
+            agent,
+            supports_session_persistence: self.expediter_persistence.load(Ordering::SeqCst),
         })
     }
 
@@ -1007,11 +1040,41 @@ impl Paseo for MockPaseo {
     }
 
     async fn send_agent(&self, id: Uuid, prompt: &str) -> AdapterResult<()> {
+        self.send_agent_attempts.lock().unwrap().push(id);
         if self.fail_send_agent.load(Ordering::SeqCst) {
             return Err(AdapterError::refused(Some(404), "agent session is gone"));
         }
         self.replies.lock().unwrap().push((id, prompt.to_owned()));
         Ok(())
+    }
+
+    // Synthetic permission-safe transport only. Queue admission and provider dispatch
+    // are separate events. A blocked digest is discarded and cannot run later.
+    async fn deliver_expediter_digest(
+        &self,
+        id: Uuid,
+        prompt: &str,
+    ) -> AdapterResult<ExpediterDelivery> {
+        self.send_agent_attempts.lock().unwrap().push(id);
+        if self.fail_send_agent.load(Ordering::SeqCst) {
+            return Err(AdapterError::refused(Some(404), "agent session is gone"));
+        }
+        self.expediter_queue.lock().unwrap().push(id);
+        let hook = self.on_expediter_queued_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+        let status = self.inspect_status_overrides.lock().unwrap();
+        let pending = self.inspect_pending_permissions_overrides.lock().unwrap();
+        if status
+            .get(&id)
+            .is_some_and(|s| s != "idle" && s != "closed")
+            || pending.get(&id).copied().unwrap_or(false)
+        {
+            return Ok(ExpediterDelivery::Deferred);
+        }
+        self.replies.lock().unwrap().push((id, prompt.to_owned()));
+        Ok(ExpediterDelivery::Dispatched(id))
     }
 
     async fn launch_expediter_thread(
@@ -1044,6 +1107,9 @@ impl Paseo for MockPaseo {
             .lock()
             .unwrap()
             .push((id, req.title.clone(), req.prompt.clone()));
+        if self.lose_expediter_response.swap(false, Ordering::SeqCst) {
+            return Err(AdapterError::unavailable("created but response lost"));
+        }
         Ok(id)
     }
 
@@ -28715,11 +28781,19 @@ async fn expediter_shadow_sweep_classifies_drive_states_and_launches_paseo_threa
     .await
     .unwrap();
 
+    let worker_id = "worker-exp-91".to_owned();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: needs_id.clone(),
+        agent_id: Some(worker_id.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
         run_id: needs_id,
         attempt: 1,
         question_id: None,
-        worker_agent_id: None,
+        worker_agent_id: Some(worker_id),
         prompt: "Which format should the worker use?".into(),
     })
     .await
@@ -29657,546 +29731,84 @@ async fn expediter_blob_published_head_in_controller_tick_fails_closed_without_p
 #[tokio::test]
 async fn expediter_thread_auto_rotates_on_turn_limit_and_defers_while_busy() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
-    let cancel = CancellationToken::new();
-    let old_agent = uuid::Uuid::new_v4();
-    let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
-
-    let seeded = order_up_core::expediter::ExpediterState {
-        config: order_up_core::expediter::ExpediterConfig::default(),
-        last_sweep_at: Some(now_unix - 600),
-        last_summary: Some("0 driving".to_owned()),
-        drive_counts: order_up_core::expediter::DriveStateCounts::default(),
-        tracked_runs: Vec::new(),
-        recent_proposals: Vec::new(),
-        cooldowns: BTreeMap::new(),
-        thread: Some(order_up_core::expediter::ExpediterThreadState {
-            agent_id: old_agent.to_string(),
-            created_at: now_unix - 3_600,
-            turn_count: 40, // at default thread_max_turns
-            last_posted_at: now_unix - 600,
-            rotations: 0,
-            last_rotated_at: None,
-        }),
-    };
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&seeded).unwrap(),
-    )
-    .await
-    .unwrap();
-
-    // 1. A foreign/unlabeled agent pointer must NEVER be messaged or archived.
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(
-        h.paseo.expediter_launches.lock().unwrap().is_empty(),
-        "must not rotate or replace an unowned/unlabeled agent"
+    // Retain the original regression name. Both legacy rotation triggers now require continuity.
+    let id = Uuid::new_v4();
+    *h.paseo.next_expediter_launch_id.lock().unwrap() = Some(id);
+    seed_expediter_proposal(&h, 93).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    let mut state = expediter_state(&h).await;
+    let initial = state.thread.as_ref().unwrap();
+    assert_eq!(initial.agent_id, id.to_string());
+    assert_eq!(
+        h.db.setting_value(EXPEDITER_GUARD).await.unwrap(),
+        Some(json!({"bound":id}))
     );
-    assert!(
-        h.paseo.archived_agents.lock().unwrap().is_empty(),
-        "must NEVER archive an unowned/unlabeled agent"
+    assert_eq!(
+        (
+            initial.turn_count,
+            initial.rotations,
+            initial.last_rotated_at
+        ),
+        (1, 0, None)
     );
-    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
 
-    // 2. Canonical and legacy worker/session labels coexisting with `order-up.role=workstream-expediter`
-    // must NEVER be messaged or archived.
-    for worker_label in [
-        order_up_adapters::paseo::LABEL_RUN,
-        "kitchen.run",
-        order_up_adapters::paseo::LABEL_WATCHER_RUN,
-        order_up_adapters::paseo::LABEL_SESSION,
-        "kitchen.session",
-    ] {
-        let mut worker_labels = BTreeMap::new();
-        worker_labels.insert(
-            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
-            order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
-        );
-        worker_labels.insert(worker_label.to_owned(), "some-worker-id".to_owned());
-        h.paseo
-            .inspect_labels_overrides
-            .lock()
-            .unwrap()
-            .insert(old_agent, worker_labels);
-        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-        assert!(
-            h.paseo.expediter_launches.lock().unwrap().is_empty(),
-            "must reject mixed label `{worker_label}`"
-        );
-        assert!(
-            h.paseo.archived_agents.lock().unwrap().is_empty(),
-            "must NEVER archive mixed label `{worker_label}`"
-        );
-        assert!(h.paseo.replies.lock().unwrap().is_empty());
-    }
-
-    // 3. Assign the genuine dedicated Expediter label (no worker labels).
-    let mut exp_labels = BTreeMap::new();
-    exp_labels.insert(
-        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
-        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
-    );
-    h.paseo
-        .inspect_labels_overrides
-        .lock()
-        .unwrap()
-        .insert(old_agent, exp_labels);
-
-    // 4. Unknown status (`waiting_permission`), active (`running`), idle with pending
-    // permissions, and transient inspect errors must all defer rotation fail-closed.
-    for status in ["running", "waiting_permission"] {
+    // Test each threshold alone. A quiet sweep must not even inspect the agent.
+    for (turns, age, status, number) in [(40, 3600, "idle", 94), (2, 604800, "closed", 95)] {
+        let mut prior = state.thread.clone().unwrap();
+        prior.turn_count = turns;
+        prior.created_at = now - age;
+        prior.last_posted_at = now - 600;
+        prior.rotations = 3;
+        prior.last_rotated_at = Some(prior.created_at);
+        state.thread = Some(prior.clone());
+        set_expediter_state(&h, &state).await;
+        h.paseo.inspect_agent_calls.lock().unwrap().clear();
         h.paseo
             .inspect_status_overrides
             .lock()
             .unwrap()
-            .insert(old_agent, status.to_owned());
-        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-        assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
-        assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
-    }
-    h.paseo
-        .inspect_status_overrides
-        .lock()
-        .unwrap()
-        .insert(old_agent, "idle".to_owned());
-    h.paseo
-        .inspect_pending_permissions_overrides
-        .lock()
-        .unwrap()
-        .insert(old_agent, true);
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
-    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
-    h.paseo
-        .inspect_pending_permissions_overrides
-        .lock()
-        .unwrap()
-        .remove(&old_agent);
-
-    h.paseo
-        .inspect_error_overrides
-        .lock()
-        .unwrap()
-        .insert(old_agent, Some(503));
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
-    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
-    h.paseo
-        .inspect_error_overrides
-        .lock()
-        .unwrap()
-        .remove(&old_agent);
-
-    // 5. Transient `launch_expediter_thread` failure leaves ledger untouched and calls
-    // zero `archive_agent`; next tick retries cleanly.
-    *h.paseo.fail_next_expediter_launch.lock().unwrap() = Some(AdapterError::Unavailable {
-        status: Some(503),
-        retry_after: None,
-        message: "paseo daemon unavailable during rotation".to_owned(),
-    });
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
-    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
-    let after_launch_err = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        after_launch_err
-            .thread
-            .as_ref()
-            .map(|t| t.agent_id.as_str()),
-        Some(old_agent.to_string().as_str())
-    );
-    assert_eq!(after_launch_err.thread.as_ref().unwrap().rotations, 0);
-
-    // 6. Bogus launch response returning the prior `agent_id` fails closed without
-    // advancing the ledger or calling `archive_agent`.
-    *h.paseo.next_expediter_launch_id.lock().unwrap() = Some(old_agent);
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
-    let after_dup_id = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        after_dup_id.thread.as_ref().map(|t| t.agent_id.as_str()),
-        Some(old_agent.to_string().as_str())
-    );
-    assert_eq!(after_dup_id.thread.as_ref().unwrap().rotations, 0);
-    h.paseo.expediter_launches.lock().unwrap().clear();
-
-    // 7. Successful turn-limit retry launches a fresh SQLite-seeded thread, inspects the
-    // old thread exactly once (no pre-archive recheck), makes ZERO `archive_agent` calls,
-    // and advances the ledger once (`rotations: 0 -> 1`).
-    h.paseo.inspect_agent_calls.lock().unwrap().clear();
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(
-        h.paseo.archived_agents.lock().unwrap().is_empty(),
-        "rotation must retain the prior Expediter thread with zero archive_agent calls"
-    );
-    assert_eq!(
-        *h.paseo.inspect_agent_calls.lock().unwrap(),
-        vec![old_agent],
-        "rotation must inspect old_agent once without a second pre-archive recheck"
-    );
-    let launches = h.paseo.expediter_launches.lock().unwrap().clone();
-    assert_eq!(launches.len(), 1);
-    assert_eq!(launches[0].1, "Order Up Expediter");
-    assert!(launches[0]
-        .2
-        .contains("automatically rotated (turn limit reached)"));
-    let new_agent_1 = launches[0].0;
-    assert_ne!(new_agent_1, old_agent);
-
-    let updated = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    let th1 = updated.thread.as_ref().expect("rotated thread recorded");
-    assert_eq!(th1.agent_id, new_agent_1.to_string());
-    assert_eq!(th1.turn_count, 1);
-    assert_eq!(th1.rotations, 1);
-    assert!(th1.last_rotated_at.is_some());
-
-    // Follow-up tick with no new proposals makes zero Paseo calls and keeps rotations == 1.
-    h.paseo.inspect_agent_calls.lock().unwrap().clear();
-    h.paseo.expediter_launches.lock().unwrap().clear();
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(h.paseo.inspect_agent_calls.lock().unwrap().is_empty());
-    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
-    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
-    let settled = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(settled.thread.as_ref(), Some(th1));
-
-    // 8. Age-limit rotation (`created_at >= thread_max_age_secs` ago, low turn count)
-    // retains `new_agent_1`, makes zero `archive_agent` calls, and advances `rotations: 1 -> 2`.
-    let mut aged_state = settled;
-    aged_state.thread = Some(order_up_core::expediter::ExpediterThreadState {
-        agent_id: new_agent_1.to_string(),
-        created_at: now_unix - 604_800,
-        turn_count: 3,
-        last_posted_at: now_unix - 600,
-        rotations: 1,
-        last_rotated_at: Some(now_unix - 604_800),
-    });
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&aged_state).unwrap(),
-    )
-    .await
-    .unwrap();
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(
-        h.paseo.archived_agents.lock().unwrap().is_empty(),
-        "age-limit rotation must retain prior Expediter thread with zero archive_agent calls"
-    );
-    assert_eq!(
-        *h.paseo.inspect_agent_calls.lock().unwrap(),
-        vec![new_agent_1]
-    );
-    let age_launches = h.paseo.expediter_launches.lock().unwrap().clone();
-    assert_eq!(age_launches.len(), 1);
-    assert!(age_launches[0]
-        .2
-        .contains("automatically rotated (age limit reached)"));
-    let new_agent_2 = age_launches[0].0;
-    let after_age = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    let th2 = after_age
-        .thread
-        .as_ref()
-        .expect("age-rotated thread recorded");
-    assert_eq!(th2.agent_id, new_agent_2.to_string());
-    assert_eq!(th2.turn_count, 1);
-    assert_eq!(th2.rotations, 2);
-    assert!(th2.last_rotated_at.is_some());
-
-    // 9. Concurrent ledger drift during `launch_expediter_thread` is refused by CAS so
-    // the stale rotation cannot overwrite or double-advance the ledger.
-    let mut drift_seed = after_age;
-    drift_seed.thread = Some(order_up_core::expediter::ExpediterThreadState {
-        agent_id: new_agent_2.to_string(),
-        created_at: now_unix - 604_800,
-        turn_count: 5,
-        last_posted_at: now_unix - 600,
-        rotations: 2,
-        last_rotated_at: Some(now_unix - 604_800),
-    });
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&drift_seed).unwrap(),
-    )
-    .await
-    .unwrap();
-    let concurrent_agent = uuid::Uuid::new_v4();
-    let concurrent_thread = order_up_core::expediter::ExpediterThreadState {
-        agent_id: concurrent_agent.to_string(),
-        created_at: now_unix,
-        turn_count: 1,
-        last_posted_at: now_unix,
-        rotations: 3,
-        last_rotated_at: Some(now_unix),
-    };
-    let db_for_hook = Arc::clone(&h.db);
-    let mut concurrent_state = drift_seed.clone();
-    concurrent_state.thread = Some(concurrent_thread.clone());
-    *h.paseo.on_expediter_launch_hook.lock().unwrap() = Some(Arc::new(move || {
-        let db_for_hook = Arc::clone(&db_for_hook);
-        let concurrent_val = serde_json::to_value(&concurrent_state).unwrap();
-        Box::pin(async move {
-            db_for_hook
-                .set_setting(
-                    order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-                    concurrent_val,
-                )
-                .await
-                .unwrap();
-        })
-    }));
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
-    let after_drift = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        after_drift.thread,
-        Some(concurrent_thread.clone()),
-        "stale rotation must not overwrite concurrently advanced thread ledger"
-    );
-
-    // 10. Explicit gone (`archived: true`, `closed` without pending permissions, and `404`)
-    // replaces cleanly with zero archive calls; `pending_permissions: true` ALWAYS defers
-    // fail-closed, including when `archived: true` and/or `status == "closed"`.
-    let mut exp_labels_gone = BTreeMap::new();
-    exp_labels_gone.insert(
-        order_up_adapters::paseo::LABEL_ROLE.to_owned(),
-        order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
-    );
-    h.paseo
-        .inspect_labels_overrides
-        .lock()
-        .unwrap()
-        .insert(concurrent_agent, exp_labels_gone);
-    let mut gone_seed = after_drift;
-    gone_seed.thread = Some(order_up_core::expediter::ExpediterThreadState {
-        agent_id: concurrent_agent.to_string(),
-        created_at: now_unix - 3_600,
-        turn_count: 40,
-        last_posted_at: now_unix - 600,
-        rotations: 3,
-        last_rotated_at: Some(now_unix - 3_600),
-    });
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&gone_seed).unwrap(),
-    )
-    .await
-    .unwrap();
-    h.paseo.expediter_launches.lock().unwrap().clear();
-    h.paseo
-        .inspect_pending_permissions_overrides
-        .lock()
-        .unwrap()
-        .insert(concurrent_agent, true);
-    for (status, archived) in [("closed", false), ("idle", true), ("closed", true)] {
+            .insert(id, status.to_owned());
         h.paseo
-            .inspect_status_overrides
-            .lock()
-            .unwrap()
-            .insert(concurrent_agent, status.to_owned());
-        h.paseo
-            .inspect_archived_overrides
-            .lock()
-            .unwrap()
-            .insert(concurrent_agent, archived);
-        let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-        assert!(
-            h.paseo.expediter_launches.lock().unwrap().is_empty(),
-            "status={status} archived={archived} with pending_permissions=true must defer fail-closed"
-        );
+            .expediter_persistence
+            .store(status == "closed", Ordering::SeqCst);
+        assert_eq!(expediter_tick(&h).await, 0);
+        assert!(h.paseo.inspect_agent_calls.lock().unwrap().is_empty());
+        assert_eq!(expediter_state(&h).await.thread.as_ref(), Some(&prior));
+
+        seed_expediter_proposal(&h, number).await;
+        assert_eq!(expediter_tick(&h).await, 1);
+        assert_eq!(*h.paseo.inspect_agent_calls.lock().unwrap(), [id]);
+        state = expediter_state(&h).await;
+        let updated = state.thread.as_ref().unwrap();
+        assert!(updated.last_posted_at >= now);
+        prior.turn_count += 1;
+        prior.last_posted_at = updated.last_posted_at;
+        assert_eq!(updated, &prior);
+        let replies = h.paseo.replies.lock().unwrap();
+        let (target, digest) = replies.last().unwrap();
+        assert_eq!(*target, id);
+        assert!(digest.contains(&format!("DEMO-{number}")));
+        assert!(digest.contains("Workstream state:"));
     }
-    h.paseo
-        .inspect_archived_overrides
-        .lock()
-        .unwrap()
-        .remove(&concurrent_agent);
-    h.paseo
-        .inspect_pending_permissions_overrides
-        .lock()
-        .unwrap()
-        .remove(&concurrent_agent);
-    h.paseo
-        .inspect_status_overrides
-        .lock()
-        .unwrap()
-        .insert(concurrent_agent, "closed".to_owned());
 
-    // Now mark `closed` (without pending permissions) -> replaces and advances rotations 3 -> 4.
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    let closed_launches = h.paseo.expediter_launches.lock().unwrap().clone();
-    assert_eq!(closed_launches.len(), 1);
-    let after_closed = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    let th4 = after_closed
-        .thread
-        .as_ref()
-        .expect("closed replacement recorded");
-    assert_eq!(th4.agent_id, closed_launches[0].0.to_string());
-    assert_eq!(th4.rotations, 4);
-
-    // Mark `th4` as `archived: true` and at turn limit -> replaces cleanly (rotations 4 -> 5).
-    let th4_id = closed_launches[0].0;
-    let mut archived_seed = after_closed;
-    archived_seed.thread = Some(order_up_core::expediter::ExpediterThreadState {
-        agent_id: th4_id.to_string(),
-        created_at: now_unix - 3_600,
-        turn_count: 40,
-        last_posted_at: now_unix - 600,
-        rotations: 4,
-        last_rotated_at: Some(now_unix - 3_600),
-    });
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&archived_seed).unwrap(),
-    )
-    .await
-    .unwrap();
-    h.paseo
-        .inspect_archived_overrides
-        .lock()
-        .unwrap()
-        .insert(th4_id, true);
-    h.paseo.expediter_launches.lock().unwrap().clear();
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
-    let arch_launches = h.paseo.expediter_launches.lock().unwrap().clone();
-    assert_eq!(arch_launches.len(), 1);
-    let th5_id = arch_launches[0].0;
-    let after_arch = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(after_arch.thread.as_ref().unwrap().rotations, 5);
-
-    // Mark `th5` as `404` and at turn limit -> replaces cleanly (rotations 5 -> 6).
-    let mut gone404_seed = after_arch;
-    gone404_seed.thread = Some(order_up_core::expediter::ExpediterThreadState {
-        agent_id: th5_id.to_string(),
-        created_at: now_unix - 3_600,
-        turn_count: 40,
-        last_posted_at: now_unix - 600,
-        rotations: 5,
-        last_rotated_at: Some(now_unix - 3_600),
-    });
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&gone404_seed).unwrap(),
-    )
-    .await
-    .unwrap();
-    h.paseo
-        .inspect_error_overrides
-        .lock()
-        .unwrap()
-        .insert(th5_id, Some(404));
-    h.paseo.expediter_launches.lock().unwrap().clear();
-    let _ = h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    // Reopen the database under a fresh controller. Cooldowns and the same ID survive.
+    let h = restart(h).await;
+    assert_eq!(expediter_tick(&h).await, 0);
+    assert_eq!(expediter_state(&h).await.thread, state.thread);
+    seed_expediter_proposal(&h, 96).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    let resumed = expediter_state(&h).await.thread.unwrap();
+    assert_eq!(resumed.agent_id, id.to_string());
+    assert_eq!((resumed.turn_count, resumed.rotations), (4, 3));
+    assert_eq!(*h.paseo.send_agent_attempts.lock().unwrap(), [id, id, id]);
+    assert_eq!(h.paseo.replies.lock().unwrap().len(), 3);
     assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
-    let th6_id = h.paseo.expediter_launches.lock().unwrap()[0].0;
-    let after_404 = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(after_404.thread.as_ref().unwrap().rotations, 6);
-
-    // 11. Saturated `rotations == u32::MAX` fails closed BEFORE launching a replacement
-    // agent in Paseo (0 launches, 0 archives, ledger untouched).
-    let mut sat_seed = after_404;
-    let sat_thread = order_up_core::expediter::ExpediterThreadState {
-        agent_id: th6_id.to_string(),
-        created_at: now_unix - 3_600,
-        turn_count: 40,
-        last_posted_at: now_unix - 600,
-        rotations: u32::MAX,
-        last_rotated_at: Some(now_unix - 3_600),
-    };
-    sat_seed.thread = Some(sat_thread.clone());
-    h.db.set_setting(
-        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
-        serde_json::to_value(&sat_seed).unwrap(),
-    )
-    .await
-    .unwrap();
-    h.paseo.expediter_launches.lock().unwrap().clear();
-    let _ = h.controller.run_tick(cancel, true).await.unwrap();
-    assert!(
-        h.paseo.expediter_launches.lock().unwrap().is_empty(),
-        "saturated rotations == u32::MAX must fail closed before launching a replacement"
-    );
-    let after_sat = order_up_core::expediter::ExpediterState::try_parse(
-        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
-            .await
-            .unwrap()
-            .as_ref(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(after_sat.thread, Some(sat_thread));
-    assert!(
-        h.paseo.archived_agents.lock().unwrap().is_empty(),
-        "no Expediter rotation or gone-thread replacement path may ever call archive_agent"
-    );
-
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
     close_writer(h.writer).await;
 }
 
-#[tokio::test]
-async fn expediter_initial_launch_refuses_to_recreate_deleted_ledger_mid_flight() {
-    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
-    let cancel = CancellationToken::new();
+async fn seed_expediter_proposal(h: &TestHarness, number: i64) {
     let reg = order_up_core::config::ProjectRegistry::from_toml_str(
         &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
     )
@@ -30209,11 +29821,11 @@ async fn expediter_initial_launch_refuses_to_recreate_deleted_ledger_mid_flight(
     h.db.insert_run_with_repository(
         order_up_db::InsertRunRequest {
             run_id: Some(needs_id.clone()),
-            issue_id: -91099,
-            identifier: "DEMO-99".to_owned(),
-            title: "Stuck needing owner for deleted-ledger CAS test".to_owned(),
+            issue_id: -91000 - number,
+            identifier: format!("DEMO-{number}"),
+            title: "Stuck needing owner".to_owned(),
             instructions: "Waiting on owner decision.".to_owned(),
-            fingerprint: "fp-exp-99-del".to_owned(),
+            fingerprint: format!("fp-exp-{number}"),
             target_id: "demo".to_owned(),
             profile_hash: profile.digest(),
             stage_id: String::new(),
@@ -30230,16 +29842,238 @@ async fn expediter_initial_launch_refuses_to_recreate_deleted_ledger_mid_flight(
     )
     .await
     .unwrap();
+    let worker_id = format!("worker-exp-{number}");
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: needs_id.clone(),
+        agent_id: Some(worker_id.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
         run_id: needs_id,
         attempt: 1,
         question_id: None,
-        worker_agent_id: None,
+        worker_agent_id: Some(worker_id),
         prompt: "Which format should the worker use?".into(),
     })
     .await
     .unwrap();
     h.db.mutations().clock().pin(None);
+}
+
+async fn expediter_state(h: &TestHarness) -> order_up_core::expediter::ExpediterState {
+    let raw =
+        h.db.setting_value(order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+    order_up_core::expediter::ExpediterState::try_parse(Some(&raw), None).unwrap()
+}
+
+async fn set_expediter_state(h: &TestHarness, state: &order_up_core::expediter::ExpediterState) {
+    h.db.set_setting(
+        order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+        serde_json::to_value(state).unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn expediter_tick(h: &TestHarness) -> usize {
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap()
+        .expediter_proposals_recorded
+}
+
+#[tokio::test]
+async fn expediter_existing_thread_defers_without_replacement_or_archive() {
+    use order_up_adapters::paseo::{LABEL_ROLE, LABEL_RUN, LABEL_SESSION, LABEL_WATCHER_RUN};
+    use order_up_core::expediter::{ExpediterState, ExpediterThreadState, EXPEDITER_PASEO_ROLE};
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    seed_expediter_proposal(&h, 97).await;
+    let id = Uuid::new_v4();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let state = ExpediterState {
+        thread: Some(ExpediterThreadState {
+            agent_id: id.to_string(),
+            created_at: now - 604800,
+            turn_count: 40,
+            last_posted_at: now - 600,
+            rotations: u32::MAX,
+            last_rotated_at: Some(now - 604800),
+        }),
+        ..Default::default()
+    };
+    // Restore the same pre-proposal ledger for each control so cooldown never masks a failed guard.
+    async fn deferred(h: &TestHarness, state: &ExpediterState) {
+        set_expediter_state(h, state).await;
+        assert_eq!(expediter_tick(h).await, 1);
+        assert_eq!(expediter_state(h).await.thread, state.thread);
+        assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+        assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+        assert!(h.paseo.replies.lock().unwrap().is_empty());
+    }
+    deferred(&h, &state).await; // Unlabeled.
+    let labels = BTreeMap::from([(LABEL_ROLE.to_owned(), EXPEDITER_PASEO_ROLE.to_owned())]);
+    for key in [
+        LABEL_RUN,
+        "kitchen.run",
+        LABEL_WATCHER_RUN,
+        LABEL_SESSION,
+        "kitchen.session",
+    ] {
+        let mut mixed = labels.clone();
+        mixed.insert(key.to_owned(), "worker".to_owned());
+        h.paseo
+            .inspect_labels_overrides
+            .lock()
+            .unwrap()
+            .insert(id, mixed);
+        deferred(&h, &state).await;
+    }
+    h.paseo
+        .inspect_labels_overrides
+        .lock()
+        .unwrap()
+        .insert(id, labels);
+    for code in [404, 503] {
+        h.paseo
+            .inspect_error_overrides
+            .lock()
+            .unwrap()
+            .insert(id, Some(code));
+        deferred(&h, &state).await;
+    }
+    h.paseo.inspect_error_overrides.lock().unwrap().remove(&id);
+    for (status, archived, pending, persistent) in [
+        ("running", false, false, true),
+        ("waiting_permission", false, false, true),
+        ("waiting_on", false, false, true),
+        ("unknown", false, false, true),
+        ("closed", false, false, false),
+        ("idle", false, true, true),
+        ("closed", false, true, true),
+        ("idle", true, true, true),
+        ("closed", true, true, true),
+        ("idle", true, false, true),
+        ("closed", true, false, true),
+    ] {
+        h.paseo
+            .inspect_status_overrides
+            .lock()
+            .unwrap()
+            .insert(id, status.to_owned());
+        h.paseo
+            .inspect_archived_overrides
+            .lock()
+            .unwrap()
+            .insert(id, archived);
+        h.paseo
+            .inspect_pending_permissions_overrides
+            .lock()
+            .unwrap()
+            .insert(id, pending);
+        h.paseo
+            .expediter_persistence
+            .store(persistent, Ordering::SeqCst);
+        deferred(&h, &state).await;
+    }
+    h.paseo
+        .inspect_archived_overrides
+        .lock()
+        .unwrap()
+        .remove(&id);
+    let mut saturated = state.clone();
+    saturated.thread.as_mut().unwrap().turn_count = u32::MAX;
+    deferred(&h, &saturated).await;
+    let mut future = state.clone();
+    future.thread.as_mut().unwrap().last_posted_at = now + 3600;
+    deferred(&h, &future).await;
+    assert!(h.paseo.send_agent_attempts.lock().unwrap().is_empty());
+
+    // A refused send on a resumable thread must not advance the ledger or fall back to launch.
+    h.paseo.fail_send_agent.store(true, Ordering::SeqCst);
+    deferred(&h, &state).await;
+    assert_eq!(*h.paseo.send_agent_attempts.lock().unwrap(), [id]);
+    h.paseo.fail_send_agent.store(false, Ordering::SeqCst);
+
+    // A hold arriving during inspection still blocks the send.
+    let db = h.db.clone();
+    *h.paseo.on_expediter_inspect_hook.lock().unwrap() = Some(Arc::new(move || {
+        let db = db.clone();
+        Box::pin(async move {
+            db.set_setting("execution_hold".to_owned(), json!({"enabled": true}))
+                .await
+                .unwrap();
+        })
+    }));
+    deferred(&h, &state).await;
+    assert_eq!(*h.paseo.send_agent_attempts.lock().unwrap(), [id]);
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_first_launch_failure_and_concurrent_thread_drift_preserve_ledger() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    seed_expediter_proposal(&h, 98).await;
+    *h.paseo.fail_next_expediter_launch.lock().unwrap() = Some(AdapterError::Unavailable {
+        status: Some(503),
+        retry_after: None,
+        message: "paseo daemon unavailable".to_owned(),
+    });
+    assert_eq!(expediter_tick(&h).await, 1);
+    let mut concurrent = expediter_state(&h).await;
+    assert!(concurrent.thread.is_none());
+    assert_eq!(expediter_tick(&h).await, 0);
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+
+    let h = restart(h).await;
+    seed_expediter_proposal(&h, 100).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+
+    // An independent first launch loses its CAS to a concurrent pointer write.
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    seed_expediter_proposal(&h, 99).await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    concurrent.thread = Some(order_up_core::expediter::ExpediterThreadState {
+        agent_id: Uuid::new_v4().to_string(),
+        created_at: now,
+        turn_count: 1,
+        last_posted_at: now,
+        rotations: 0,
+        last_rotated_at: None,
+    });
+    let db = h.db.clone();
+    let replacement = serde_json::to_value(&concurrent).unwrap();
+    *h.paseo.on_expediter_launch_hook.lock().unwrap() = Some(Arc::new(move || {
+        let db = db.clone();
+        let value = replacement.clone();
+        Box::pin(async move {
+            db.set_setting(
+                order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY.to_owned(),
+                value,
+            )
+            .await
+            .unwrap();
+        })
+    }));
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert_eq!(expediter_state(&h).await.thread, concurrent.thread);
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_initial_launch_refuses_to_recreate_deleted_ledger_mid_flight() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let cancel = CancellationToken::new();
+    seed_expediter_proposal(&h, 99).await;
 
     // Delete `settings["workstream_expediter"]` mid-flight while the initial thread launch
     // is running (after `record_expediter_sweep` committed the row with `thread: None`).
@@ -30267,7 +30101,392 @@ async fn expediter_initial_launch_refuses_to_recreate_deleted_ledger_mid_flight(
         "initial thread write must NOT recreate a ledger deleted mid-flight without its sweep data"
     );
 
+    // The accepted creation could not be recorded. The independent attempt survives
+    // deletion of the ledger and a process restart, even with a new proposal.
+    assert_expediter_creation_fenced(h).await;
+}
+
+const EXPEDITER_GUARD: &str = "workstream_expediter_launch";
+
+async fn assert_expediter_creation_fenced(h: TestHarness) {
+    let guard = h.db.setting_value(EXPEDITER_GUARD).await.unwrap().unwrap();
+    let attempt = Uuid::parse_str(guard["pending"].as_str().unwrap()).unwrap();
+    assert!(!attempt.is_nil());
+    let h = restart(h).await;
+    seed_expediter_proposal(&h, 101).await;
+    assert!(expediter_tick(&h).await > 0);
+    assert!(expediter_state(&h).await.thread.is_none());
+    assert_eq!(
+        h.db.setting_value(EXPEDITER_GUARD).await.unwrap(),
+        Some(guard)
+    );
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+    assert!(h.paseo.send_agent_attempts.lock().unwrap().is_empty());
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
     close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_failed_pointer_commit_stays_reserved_across_restart() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let db = h.db.clone();
+    *h.paseo.on_expediter_launch_hook.lock().unwrap() = Some(Arc::new(move || {
+        let db = db.clone();
+        Box::pin(async move {
+            // The create returns an ID. Fail the next sole-writer commit of pointer + binding.
+            db.mutations().fail_commit_after(0).await;
+        })
+    }));
+    seed_expediter_proposal(&h, 100).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert!(expediter_state(&h).await.thread.is_none());
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+    assert_expediter_creation_fenced(h).await;
+}
+
+#[tokio::test]
+async fn expediter_lost_create_response_stays_reserved_across_restart() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let db = h.db.clone();
+    *h.paseo.on_expediter_launch_hook.lock().unwrap() = Some(Arc::new(move || {
+        let db = db.clone();
+        Box::pin(async move {
+            let guard = db.setting_value(EXPEDITER_GUARD).await.unwrap().unwrap();
+            assert!(
+                guard["pending"].is_string(),
+                "reservation must precede create"
+            );
+        })
+    }));
+    h.paseo
+        .lose_expediter_response
+        .store(true, Ordering::SeqCst);
+    seed_expediter_proposal(&h, 100).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert!(expediter_state(&h).await.thread.is_none());
+    assert_expediter_creation_fenced(h).await;
+}
+
+#[tokio::test]
+async fn expediter_pointer_drift_during_inspection_blocks_stale_delivery() {
+    use order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY as KEY;
+    for delete in [false, true] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        seed_expediter_proposal(&h, 101).await;
+        assert_eq!(expediter_tick(&h).await, 1);
+        let mut state = expediter_state(&h).await;
+        let replacement = Uuid::new_v4();
+        state.thread.as_mut().unwrap().agent_id = replacement.to_string();
+        let db = h.db.clone();
+        *h.paseo.on_expediter_inspect_hook.lock().unwrap() = Some(Arc::new(move || {
+            let db = db.clone();
+            let row = json!(state);
+            Box::pin(async move {
+                if delete {
+                    db.delete_setting(KEY.to_owned()).await.unwrap();
+                } else {
+                    db.set_setting(KEY.to_owned(), row).await.unwrap();
+                }
+            })
+        }));
+        seed_expediter_proposal(&h, 102).await;
+        assert_eq!(expediter_tick(&h).await, 1);
+        let ledger = h.db.setting_value(KEY).await.unwrap();
+        if delete {
+            assert!(ledger.is_none());
+        } else {
+            assert_eq!(
+                ledger.unwrap()["thread"]["agent_id"],
+                replacement.to_string()
+            );
+        }
+        let h = restart(h).await;
+        seed_expediter_proposal(&h, 103).await;
+        assert!(expediter_tick(&h).await > 0);
+        assert!(h.paseo.send_agent_attempts.lock().unwrap().is_empty());
+        assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+        assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn expediter_hold_or_pointer_change_during_provider_resolution_blocks_create() {
+    use order_up_core::expediter::WORKSTREAM_EXPEDITER_SETTING_KEY as KEY;
+    for hold in [
+        Some(json!({"enabled":true})),
+        Some(json!({"enabled":"false"})),
+        None,
+    ] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        seed_expediter_proposal(&h, 104).await;
+        let db = h.db.clone();
+        let changed = Arc::new(AtomicBool::new(false));
+        let invoked = changed.clone();
+        *h.paseo.on_providers_hook.lock().unwrap() = Some(Arc::new(move || {
+            let (db, hold, invoked) = (db.clone(), hold.clone(), invoked.clone());
+            Box::pin(async move {
+                // Other provider lookups may precede the sweep.
+                if db.setting_value(KEY).await.unwrap().is_none()
+                    || invoked.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+                if let Some(value) = hold {
+                    db.set_setting("execution_hold".into(), value)
+                        .await
+                        .unwrap();
+                } else {
+                    db.delete_setting(KEY.to_owned()).await.unwrap();
+                }
+            })
+        }));
+        assert_eq!(expediter_tick(&h).await, 1);
+        assert!(changed.load(Ordering::SeqCst));
+        assert!(h.db.setting_value(EXPEDITER_GUARD).await.unwrap().is_none());
+        assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+        assert!(h.paseo.send_agent_attempts.lock().unwrap().is_empty());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn expediter_owner_turn_and_permission_race_only_use_noninterrupting_queue() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    seed_expediter_proposal(&h, 105).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    let id = h.paseo.expediter_launches.lock().unwrap()[0].0;
+    for (number, status, pending) in [(106, "running", false), (107, "idle", true)] {
+        let paseo = h.paseo.clone();
+        paseo.inspect_status_overrides.lock().unwrap().remove(&id);
+        paseo
+            .inspect_pending_permissions_overrides
+            .lock()
+            .unwrap()
+            .remove(&id);
+        *h.paseo.on_expediter_inspect_hook.lock().unwrap() = Some(Arc::new(move || {
+            let paseo = paseo.clone();
+            Box::pin(async move {
+                paseo
+                    .inspect_status_overrides
+                    .lock()
+                    .unwrap()
+                    .insert(id, status.to_owned());
+                paseo
+                    .inspect_pending_permissions_overrides
+                    .lock()
+                    .unwrap()
+                    .insert(id, pending);
+            })
+        }));
+        seed_expediter_proposal(&h, number).await;
+        assert_eq!(expediter_tick(&h).await, 1);
+        assert_eq!(
+            h.paseo.inspect_status_overrides.lock().unwrap()[&id],
+            status
+        );
+        assert_eq!(
+            h.paseo
+                .inspect_pending_permissions_overrides
+                .lock()
+                .unwrap()[&id],
+            pending
+        );
+    }
+    assert_eq!(*h.paseo.send_agent_attempts.lock().unwrap(), [id, id]);
+    assert_eq!(*h.paseo.expediter_queue.lock().unwrap(), [id, id]);
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    assert_eq!(expediter_state(&h).await.thread.unwrap().turn_count, 1);
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_queued_digest_cannot_dismiss_late_plan_approval() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    seed_expediter_proposal(&h, 108).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    let id = h.paseo.expediter_launches.lock().unwrap()[0].0;
+    let original = expediter_state(&h).await.thread.unwrap();
+
+    // The owner's turn wins the race after an idle inspection.
+    let paseo = h.paseo.clone();
+    *h.paseo.on_expediter_inspect_hook.lock().unwrap() = Some(Arc::new(move || {
+        let paseo = paseo.clone();
+        Box::pin(async move {
+            paseo
+                .inspect_status_overrides
+                .lock()
+                .unwrap()
+                .insert(id, "running".into());
+        })
+    }));
+    // Only after admission, finish the owner's turn with a pending plan approval.
+    let paseo = h.paseo.clone();
+    *h.paseo.on_expediter_queued_hook.lock().unwrap() = Some(Arc::new(move || {
+        let paseo = paseo.clone();
+        Box::pin(async move {
+            assert_eq!(*paseo.expediter_queue.lock().unwrap(), [id]);
+            assert_eq!(
+                paseo.inspect_status_overrides.lock().unwrap()[&id],
+                "running"
+            );
+            paseo
+                .inspect_pending_permissions_overrides
+                .lock()
+                .unwrap()
+                .insert(id, true);
+            paseo
+                .inspect_status_overrides
+                .lock()
+                .unwrap()
+                .insert(id, "idle".into());
+        })
+    }));
+    seed_expediter_proposal(&h, 109).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert!(
+        h.paseo
+            .inspect_pending_permissions_overrides
+            .lock()
+            .unwrap()[&id]
+    );
+    assert!(
+        h.paseo.replies.lock().unwrap().is_empty(),
+        "no new prompt can dismiss the plan"
+    );
+    assert_eq!(expediter_state(&h).await.thread.as_ref(), Some(&original));
+
+    // An independent owner decision clears the plan. No deferred prompt replays.
+    h.paseo
+        .inspect_pending_permissions_overrides
+        .lock()
+        .unwrap()
+        .remove(&id);
+    assert_eq!(expediter_tick(&h).await, 0);
+    assert!(h.paseo.replies.lock().unwrap().is_empty());
+    seed_expediter_proposal(&h, 110).await;
+    assert_eq!(expediter_tick(&h).await, 1);
+    let updated = expediter_state(&h).await.thread.unwrap();
+    assert_eq!(updated.agent_id, original.agent_id);
+    assert_eq!(updated.turn_count, original.turn_count + 1);
+    assert_eq!(*h.paseo.expediter_queue.lock().unwrap(), [id, id]);
+    {
+        let replies = h.paseo.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, id);
+        assert!(replies[0].1.contains("DEMO-110"));
+        assert!(!replies[0].1.contains("DEMO-109"));
+    }
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+    assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_legacy_snapshot_survives_deletion_or_replacement_before_first_write() {
+    use order_up_core::expediter::{
+        evaluate_expediter_sweep, ExpediterState, ExpediterThreadState, EXPEDITER_PASEO_ROLE,
+        WORKSTREAM_EXPEDITER_SETTING_KEY as KEY,
+    };
+    use order_up_db::{
+        ExpediterSweepOutcome, RecordExpediterSweepInput, RecordExpediterSweepRequest,
+    };
+
+    for delete in [true, false] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let original = Uuid::new_v4();
+        let replacement = Uuid::new_v4();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut legacy = ExpediterState {
+            thread: Some(ExpediterThreadState {
+                agent_id: original.to_string(),
+                created_at: now - 3600,
+                last_posted_at: now - 300,
+                turn_count: 4,
+                rotations: 0,
+                last_rotated_at: None,
+            }),
+            ..Default::default()
+        };
+        set_expediter_state(&h, &legacy).await;
+        assert!(h.db.setting_value(EXPEDITER_GUARD).await.unwrap().is_none());
+        seed_expediter_proposal(&h, 111).await;
+        let inputs =
+            h.db.read_handle()
+                .collect_expediter_inputs(&h.controller.config().load_registry())
+                .await
+                .unwrap();
+        let observed =
+            ExpediterState::try_parse_str(inputs.existing_state_raw_text.as_deref(), None).unwrap();
+        assert_eq!(observed.thread, legacy.thread);
+        let plan = evaluate_expediter_sweep(
+            &inputs.run_inputs,
+            &observed.cooldowns,
+            &observed.config,
+            inputs.hold_active,
+            now,
+        );
+        assert!(!plan.proposals.is_empty());
+        let req = RecordExpediterSweepRequest::try_new(RecordExpediterSweepInput {
+            observed_thread: observed.thread,
+            config: observed.config,
+            plan,
+            terminal_runs_count: inputs.terminal_runs_count,
+            now_unix: now,
+            target_policies: order_up_core::expediter::ExpediterTargetPolicy::map_from_registry(
+                &h.controller.config().load_registry(),
+            ),
+        })
+        .unwrap();
+
+        // Interleave exactly between the real read snapshot and the first writer transaction.
+        if delete {
+            h.db.delete_setting(KEY.into()).await.unwrap();
+        } else {
+            legacy.thread.as_mut().unwrap().agent_id = replacement.to_string();
+            set_expediter_state(&h, &legacy).await;
+            // Even a replacement bearing the correct role must not become the binding.
+            h.paseo.inspect_labels_overrides.lock().unwrap().insert(
+                replacement,
+                BTreeMap::from([(
+                    order_up_adapters::paseo::LABEL_ROLE.into(),
+                    EXPEDITER_PASEO_ROLE.into(),
+                )]),
+            );
+        }
+        let before = h.db.setting_value(KEY).await.unwrap();
+        assert_eq!(
+            h.db.record_expediter_sweep(req).await.unwrap(),
+            ExpediterSweepOutcome::ThreadChanged
+        );
+        assert_eq!(h.db.setting_value(KEY).await.unwrap(), before);
+        let binding = Some(json!({"bound":original}));
+        assert_eq!(h.db.setting_value(EXPEDITER_GUARD).await.unwrap(), binding);
+
+        let h = restart(h).await;
+        seed_expediter_proposal(&h, 112).await;
+        assert!(expediter_tick(&h).await > 0);
+        if !delete {
+            assert!(h
+                .paseo
+                .inspect_agent_calls
+                .lock()
+                .unwrap()
+                .contains(&replacement));
+        }
+        // Even a subsequent complete ledger loss must not re-enable creation.
+        h.db.delete_setting(KEY.into()).await.unwrap();
+        let h = restart(h).await;
+        seed_expediter_proposal(&h, 113).await;
+        assert!(expediter_tick(&h).await > 0);
+        assert_eq!(h.db.setting_value(EXPEDITER_GUARD).await.unwrap(), binding);
+        assert!(h.paseo.expediter_launches.lock().unwrap().is_empty());
+        assert!(h.paseo.send_agent_attempts.lock().unwrap().is_empty());
+        assert!(h.paseo.archived_agents.lock().unwrap().is_empty());
+        close_writer(h.writer).await;
+    }
 }
 
 #[tokio::test]
@@ -30325,7 +30544,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
     assert!(!sched_serialized.contains("ghp_sensitive_key_123"));
     assert!(!sched_serialized.contains("ghp_secret_val_456"));
 
-    // 2. Active execution_hold suppresses BOTH eligible proposals AND due thread rotation.
+    // 2. Active execution_hold suppresses proposals and thread updates even at the legacy threshold.
     let old_agent = uuid::Uuid::new_v4();
     let mut exp_labels = BTreeMap::new();
     exp_labels.insert(
@@ -30384,6 +30603,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
     };
     assert!(order_up_db::RecordExpediterSweepRequest::try_new(
         order_up_db::RecordExpediterSweepInput {
+            observed_thread: None,
             config: order_up_core::expediter::ExpediterConfig::default(),
             plan: order_up_core::expediter::ExpediterSweepPlan {
                 drive_counts: order_up_core::expediter::DriveStateCounts::default(),
@@ -30404,6 +30624,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
     ok_prop.proposed_at = 1000;
     assert!(order_up_db::RecordExpediterSweepRequest::try_new(
         order_up_db::RecordExpediterSweepInput {
+            observed_thread: None,
             config: off_cfg,
             plan: order_up_core::expediter::ExpediterSweepPlan {
                 drive_counts: order_up_core::expediter::DriveStateCounts::default(),
@@ -30511,6 +30732,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
     };
     let direct_req =
         order_up_db::RecordExpediterSweepRequest::try_new(order_up_db::RecordExpediterSweepInput {
+            observed_thread: None,
             config: order_up_core::expediter::ExpediterConfig::default(),
             plan: order_up_core::expediter::ExpediterSweepPlan {
                 drive_counts: order_up_core::expediter::DriveStateCounts::default(),
@@ -30661,6 +30883,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
         };
         assert!(order_up_db::RecordExpediterSweepRequest::try_new(
             order_up_db::RecordExpediterSweepInput {
+                observed_thread: None,
                 config: order_up_core::expediter::ExpediterConfig::default(),
                 plan: order_up_core::expediter::ExpediterSweepPlan {
                     drive_counts: order_up_core::expediter::DriveStateCounts::default(),
@@ -30677,6 +30900,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
         bad_id_prop.run_id = bad_token.to_owned();
         assert!(order_up_db::RecordExpediterSweepRequest::try_new(
             order_up_db::RecordExpediterSweepInput {
+                observed_thread: None,
                 config: order_up_core::expediter::ExpediterConfig::default(),
                 plan: order_up_core::expediter::ExpediterSweepPlan {
                     drive_counts: order_up_core::expediter::DriveStateCounts::default(),
@@ -30691,6 +30915,7 @@ async fn expediter_fails_closed_on_execution_hold_and_corrupt_ledger() {
         .is_err());
         assert!(order_up_db::RecordExpediterSweepRequest::try_new(
             order_up_db::RecordExpediterSweepInput {
+                observed_thread: None,
                 config: order_up_core::expediter::ExpediterConfig::default(),
                 plan: order_up_core::expediter::ExpediterSweepPlan {
                     drive_counts: order_up_core::expediter::DriveStateCounts::default(),
@@ -31849,6 +32074,362 @@ async fn expediter_owner_briefs_render_accurately_across_handoff_and_digest() {
     let tick4 = h.controller.run_tick(cancel, true).await.unwrap();
     assert_eq!(tick4.expediter_proposals_recorded, 0);
     assert_eq!(h.paseo.replies.lock().unwrap().len(), 1);
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn expediter_owner_briefs_and_thread_continuity_combined_rehearsal() {
+    use order_up_core::expediter::{
+        evaluate_expediter_sweep, ExpediterState, ExpediterTargetPolicy, ThreadDriveState,
+        WORKSTREAM_EXPEDITER_SETTING_KEY as KEY,
+    };
+    use order_up_db::{
+        ExpediterDispatch, ExpediterSweepOutcome, RecordExpediterSweepInput,
+        RecordExpediterSweepRequest,
+    };
+
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let reg = order_up_core::config::ProjectRegistry::from_toml_str(
+        &std::fs::read_to_string(h._tmp.path().join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    let profile = &reg.targets["demo"];
+    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(25);
+    h.db.mutations().clock().pin(Some(past));
+
+    // Seed two runs with matched pending questions: `stale_id` (will be answered mid-flight)
+    // and `peer_id` (healthy peer that continues receiving digests on the SAME thread).
+    let stale_id = uuid::Uuid::new_v4().to_string();
+    let peer_id = uuid::Uuid::new_v4().to_string();
+    for (rid, issue_id, ident, worker, qid, prompt) in [
+        (
+            &stale_id,
+            -92201,
+            "COMB-STALE",
+            "worker-comb-stale",
+            "q-comb-stale-1",
+            "Keep old retry limit?",
+        ),
+        (
+            &peer_id,
+            -92202,
+            "COMB-PEER",
+            "worker-comb-peer",
+            "q-comb-peer-1",
+            "Approve peer migration?",
+        ),
+    ] {
+        h.db.insert_run_with_repository(
+            order_up_db::InsertRunRequest {
+                run_id: Some(rid.clone()),
+                issue_id,
+                identifier: ident.to_owned(),
+                title: format!("Combined {ident}"),
+                instructions: "Combined rehearsal test.".to_owned(),
+                fingerprint: format!("fp-{ident}"),
+                target_id: "demo".to_owned(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "needs_you".to_owned(),
+                initial_summary: prompt.to_owned(),
+            },
+            profile.repository.clone(),
+            profile.trusted_forge_authority(),
+        )
+        .await
+        .unwrap();
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: rid.clone(),
+            agent_id: Some(worker.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+            question_id: Some(qid.to_owned()),
+            run_id: rid.clone(),
+            attempt: 1,
+            worker_agent_id: Some(worker.to_owned()),
+            prompt: prompt.to_owned(),
+        })
+        .await
+        .unwrap();
+    }
+    h.db.mutations().clock().pin(None);
+
+    // 1. Tick 1 launches ONE Expediter thread (reserving & binding `LAUNCH_GUARD`)
+    //    with accurate live owner briefs for both runs.
+    assert_eq!(expediter_tick(&h).await, 2);
+    let launches = h.paseo.expediter_launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 1);
+    let thread_id = launches[0].0;
+    assert!(launches[0]
+        .2
+        .contains("actionable pending question q-comb-stale-1"));
+    assert!(launches[0]
+        .2
+        .contains("actionable pending question q-comb-peer-1"));
+    assert!(launches[0].2.contains("owner reply eligible"));
+    assert_eq!(
+        h.db.setting_value(EXPEDITER_GUARD).await.unwrap(),
+        Some(json!({"bound": thread_id}))
+    );
+
+    // Final dispatch checks MUST compare durable state, NEVER the historical status projection:
+    // durable state dispatches `Send(thread_id)`, whereas the projected status view defers.
+    let durable_state = expediter_state(&h).await;
+    let status_val =
+        h.db.read_handle()
+            .expediter_status_json()
+            .await
+            .unwrap()
+            .unwrap();
+    let projected_state = ExpediterState::try_parse(Some(&status_val), None).unwrap();
+    assert!(projected_state
+        .recent_proposals
+        .iter()
+        .all(|p| p.reason.contains("historical proposal")
+            && !p.reason.contains("owner reply eligible")));
+    assert!(matches!(
+        h.db.prepare_expediter_dispatch(durable_state.clone()).await.unwrap(),
+        ExpediterDispatch::Send(id) if id == thread_id
+    ));
+    assert!(matches!(
+        h.db.prepare_expediter_dispatch(projected_state)
+            .await
+            .unwrap(),
+        ExpediterDispatch::Defer
+    ));
+
+    // 2. Replace both questions -> plan both -> answer `q-comb-stale-2` & move `stale_id` to
+    //    `coding` BEFORE sole-writer persistence. Sole writer must drop `q-comb-stale-2`
+    //    (zero cooldown, zero audit) while keeping `q-comb-peer-2`, preserving `observed_thread`.
+    h.db.mutations().clock().pin(Some(past));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-comb-stale-2".to_owned()),
+        run_id: stale_id.clone(),
+        attempt: 1,
+        worker_agent_id: Some("worker-comb-stale".to_owned()),
+        prompt: "Stale question answered before commit?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-comb-peer-2".to_owned()),
+        run_id: peer_id.clone(),
+        attempt: 1,
+        worker_agent_id: Some("worker-comb-peer".to_owned()),
+        prompt: "Healthy peer question survives?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let now = time::OffsetDateTime::now_utc();
+    let inputs =
+        h.db.read_handle()
+            .collect_expediter_inputs(&h.controller.config().load_registry())
+            .await
+            .unwrap();
+    let observed =
+        ExpediterState::try_parse_str(inputs.existing_state_raw_text.as_deref(), None).unwrap();
+    let plan = evaluate_expediter_sweep(
+        &inputs.run_inputs,
+        &observed.cooldowns,
+        &observed.config,
+        inputs.hold_active,
+        now,
+    );
+    assert_eq!(plan.proposals.len(), 2);
+    let fp_stale_2 = plan
+        .proposals
+        .iter()
+        .find(|p| p.run_id == stale_id)
+        .unwrap()
+        .fingerprint
+        .clone();
+
+    // Answer `q-comb-stale-2` and move `stale_id` back to `coding` before writer commits.
+    h.db.answer_run_question(order_up_db::AnswerRunQuestionRequest {
+        decision_issue_id: None,
+        run_id: stale_id.clone(),
+        attempt: 1,
+        question_id: "q-comb-stale-2".to_owned(),
+        owner: h.controller.config().owner.clone(),
+        answer: "Keep default".to_owned(),
+        reply_id: None,
+    })
+    .await
+    .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: stale_id.clone(),
+        stage: Some("coding".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let req = RecordExpediterSweepRequest::try_new_at_nanos(
+        RecordExpediterSweepInput {
+            observed_thread: observed.thread,
+            config: observed.config,
+            plan,
+            terminal_runs_count: inputs.terminal_runs_count,
+            now_unix: now.unix_timestamp(),
+            target_policies: ExpediterTargetPolicy::map_from_registry(
+                &h.controller.config().load_registry(),
+            ),
+        },
+        now.unix_timestamp_nanos(),
+    )
+    .unwrap();
+    let ExpediterSweepOutcome::Recorded(rec) = h.db.record_expediter_sweep(req).await.unwrap()
+    else {
+        panic!("expected Recorded sweep with matching observed_thread");
+    };
+    assert_eq!(rec.new_proposals.len(), 1);
+    assert_eq!(rec.new_proposals[0].run_id, peer_id);
+    assert!(!rec.state.cooldowns.contains_key(&fp_stale_2));
+    assert!(!rec
+        .state
+        .recent_proposals
+        .iter()
+        .any(|p| p.fingerprint == fp_stale_2));
+    let stale_tracked = rec
+        .state
+        .tracked_runs
+        .iter()
+        .find(|r| r.run_id == stale_id)
+        .unwrap();
+    assert_eq!(stale_tracked.drive_state, ThreadDriveState::Driving);
+    assert!(stale_tracked.owner_brief.is_none());
+
+    // 3. Restart the controller and verify thread continuity (`SAME` thread reused, zero
+    //    duplicate launches) for healthy peer `q-comb-peer-3`, then verify concurrent strict
+    //    malformed hold AND pointer drift during inspection both defer with zero unsafe sends.
+    let h = restart(h).await;
+    assert_eq!(
+        h.db.setting_value(EXPEDITER_GUARD).await.unwrap(),
+        Some(json!({"bound": thread_id}))
+    );
+    h.paseo.inspect_labels_overrides.lock().unwrap().insert(
+        thread_id,
+        BTreeMap::from([(
+            order_up_adapters::paseo::LABEL_ROLE.to_owned(),
+            order_up_core::expediter::EXPEDITER_PASEO_ROLE.to_owned(),
+        )]),
+    );
+    h.paseo
+        .inspect_status_overrides
+        .lock()
+        .unwrap()
+        .insert(thread_id, "idle".to_owned());
+
+    h.db.mutations().clock().pin(Some(past));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-comb-peer-3".to_owned()),
+        run_id: peer_id.clone(),
+        attempt: 1,
+        worker_agent_id: Some("worker-comb-peer".to_owned()),
+        prompt: "Post-restart same-thread follow-up?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert_eq!(
+        h.paseo.expediter_launches.lock().unwrap().len(),
+        1,
+        "must reuse existing thread across restart with zero duplicate launches"
+    );
+    let replies = h.paseo.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(h.paseo.send_agent_attempts.lock().unwrap().len(), 1);
+    assert_eq!(replies[0].0, thread_id);
+    assert!(replies[0]
+        .1
+        .contains("actionable pending question q-comb-peer-3"));
+    assert!(replies[0].1.contains("owner reply eligible"));
+    assert!(!replies[0].1.contains("q-comb-stale-2"));
+    let after_reuse = expediter_state(&h).await;
+    assert_eq!(after_reuse.thread.as_ref().unwrap().turn_count, 2);
+
+    // 4a. Concurrent malformed `execution_hold` arriving during inspection blocks
+    //     dispatch at `prepare_expediter_dispatch` fail-closed with zero unsafe sends or launches.
+    h.db.mutations().clock().pin(Some(past));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-comb-peer-4".to_owned()),
+        run_id: peer_id.clone(),
+        attempt: 1,
+        worker_agent_id: Some("worker-comb-peer".to_owned()),
+        prompt: "Blocked by concurrent malformed hold?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let db_hold = h.db.clone();
+    *h.paseo.on_expediter_inspect_hook.lock().unwrap() = Some(Arc::new(move || {
+        let db_hold = db_hold.clone();
+        Box::pin(async move {
+            db_hold
+                .set_setting("execution_hold".to_owned(), json!({"enabled": "false"}))
+                .await
+                .unwrap();
+        })
+    }));
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert_eq!(h.paseo.replies.lock().unwrap().len(), 1);
+    assert_eq!(h.paseo.send_agent_attempts.lock().unwrap().len(), 1);
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
+    assert_eq!(
+        expediter_state(&h)
+            .await
+            .thread
+            .as_ref()
+            .unwrap()
+            .turn_count,
+        2
+    );
+
+    // Clear hold cleanly and confirm next pointer drift during inspection also blocks dispatch.
+    h.db.set_setting("execution_hold".to_owned(), json!({"enabled": false}))
+        .await
+        .unwrap();
+    h.db.mutations().clock().pin(Some(past));
+    h.db.create_run_question(order_up_db::CreateRunQuestionRequest {
+        question_id: Some("q-comb-peer-5".to_owned()),
+        run_id: peer_id,
+        attempt: 1,
+        worker_agent_id: Some("worker-comb-peer".to_owned()),
+        prompt: "Blocked by concurrent pointer drift?".to_owned(),
+    })
+    .await
+    .unwrap();
+    h.db.mutations().clock().pin(None);
+
+    let db_clone = h.db.clone();
+    let drifted_id = Uuid::new_v4();
+    let mut drifted_state = expediter_state(&h).await;
+    drifted_state.thread.as_mut().unwrap().agent_id = drifted_id.to_string();
+    *h.paseo.on_expediter_inspect_hook.lock().unwrap() = Some(Arc::new(move || {
+        let db_clone = db_clone.clone();
+        let row = json!(drifted_state);
+        Box::pin(async move {
+            db_clone.set_setting(KEY.to_owned(), row).await.unwrap();
+        })
+    }));
+    assert_eq!(expediter_tick(&h).await, 1);
+    assert_eq!(h.paseo.replies.lock().unwrap().len(), 1);
+    assert_eq!(h.paseo.send_agent_attempts.lock().unwrap().len(), 1);
+    assert_eq!(h.paseo.expediter_launches.lock().unwrap().len(), 1);
 
     close_writer(h.writer).await;
 }
