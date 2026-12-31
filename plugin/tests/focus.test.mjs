@@ -267,3 +267,21 @@ test("legacy stops stay inspectable and cannot mask an actionable approval", asy
   assert.equal(andon.needsYouCount,3);
   assert.equal(sidebarRowCounts(input,{state:legacy,marks:new Map()}).attention,3);
 });
+
+test("optimistic pending choices overlay immediately, batch multiple clicks, and roll back cleanly", async () => {
+  const {applyPendingChoices} = await import("../client/focus-settings.ts");
+  const second = {...update, key:"agent:second", agentId:"second"};
+  const pending = [
+    {id: 1, card: update, choice: "acknowledge", at: now},
+    {id: 2, card: second, choice: "snooze", at: now},
+  ];
+  const base = empty();
+  const overlay = applyPendingChoices(base, "host", legacy, pending);
+  const state = viewerState(overlay, "host", legacy);
+  const model = {cards: [update, second], nowMs: now};
+  assert.equal(focusBoard(model, state.marks, "now").counts.now, 0);
+  assert.equal(focusBoard(model, state.marks, "history").counts.history, 1);
+  assert.equal(focusBoard(model, state.marks, "waiting").counts.waiting, 1);
+  // Clearing failed batch restores the original committed preferences cleanly.
+  assert.equal(applyPendingChoices(base, "host", legacy, []), base);
+});

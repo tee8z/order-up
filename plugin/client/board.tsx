@@ -1,4 +1,4 @@
-import {useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
+import {useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
 import {Pressable, ScrollView, Text, View} from "react-native";
 import {openExternalUrl, useSettings, useAgents, useProjects, useRpc, useWorkspaces,
   type PluginClientContext, type PluginScreenProps} from "@getpaseo/plugin/client";
@@ -24,7 +24,7 @@ import {CatchupBoard} from "./catchup-board";
 import {Expediter} from "./expediter";
 import {FocusStrip} from "./focus-strip";
 import {attentionSources,focusBoard,focusProjects,type Section} from "./focus";
-import {applyChoice,pruneChoices,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice} from "./focus-settings";
+import {applyChoice,applyPendingChoices,pruneChoices,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice,type PendingChoice} from "./focus-settings";
 import {createCatchupStore} from "./catchup-store";
 import {
   buildCatchupBoard,
@@ -360,6 +360,14 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const boardData = shown.data;
   const settings = useSettings(focusSettings);
   const saving = useRef(false);
+  const [pendingChoices, setPendingChoices] = useState<PendingChoice[]>([]);
+  const pendingChoiceId = useRef(0);
+  const pendingResolvers = useRef<Map<number, () => void>>(new Map());
+  const flushingChoices = useRef(false);
+  useEffect(() => () => {
+    for (const resolve of pendingResolvers.current.values()) resolve();
+    pendingResolvers.current.clear();
+  }, []);
   // Bucket wall clock to 10s so clicking project filter chips hits the memoized model.
   const nowMs = Math.floor(Date.now() / 10000) * 10000;
   const hostInfo = useHostInfo(host.id);
@@ -423,15 +431,20 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     nowMs,
   }), [projects, workspaces, agents, boardData, builder.data, gitQueue.data, nowMs]);
 
-  const rows = everyRow<Workstream>(shown.data);
+  const rows = useMemo(() => everyRow<Workstream>(boardData), [boardData]);
   const openHistoryByRun = (runId:string) => {
     const row = rows.find(item => (item.runId === runId || item.laneRuns.includes(runId)) && item.issueRef);
     if (row) setOpened(row);
   };
 
+  const committedPrefs = settings.status === "ready" ? settings.values : null;
+  const effectivePrefs = useMemo(
+    () => applyPendingChoices(committedPrefs ?? {entries:[]}, host.id, catchupSnap.state, pendingChoices),
+    [committedPrefs, host.id, catchupSnap.state, pendingChoices],
+  );
   const {marks:viewerMarks,state:viewerCatchup} = useMemo(() => viewerState(
-    settings.status === "ready" ? settings.values : {entries:[]}, host.id, catchupSnap.state,
-  ), [settings.status === "ready" ? settings.values : null, host.id, catchupSnap.state]);
+    effectivePrefs, host.id, catchupSnap.state,
+  ), [effectivePrefs, host.id, catchupSnap.state]);
 
   // Single source of truth for Now header badges, project filter strip, and Board | List views.
   const unfilteredCatchupModel = useMemo(() => buildCatchupBoard({
@@ -447,12 +460,14 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   }), [model, agents, workspaces, boardData, builder.data, gitQueue.data, viewerCatchup, nowMs]);
 
   const {board: stale, queue} = attentionSources(shown,gitQueue,nowMs);
-  const errors = {
+  const builderError = builder.isError || builder.data?.reachable === false;
+  const viewerError = !!catchupSnap.loadError || !catchupSnap.hasLoaded || settings.status !== "ready";
+  const errors = useMemo(() => ({
     board: stale,
-    builder: builder.isError || builder.data?.reachable === false,
+    builder: builderError,
     queue,
-    viewer: !!catchupSnap.loadError || !catchupSnap.hasLoaded || settings.status !== "ready" || settings.saving,
-  };
+    viewer: viewerError,
+  }), [stale, builderError, queue, viewerError]);
   const warnings = [
     errors.builder && "Builder unavailable · escalation changes paused",
     errors.queue && "Git queue unavailable · approvals paused",
@@ -471,7 +486,8 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     !shown.isFetching && !gitQueue.isFetching && !catchupSnap.loading && !!gitQueue.data?.git_queue &&
     builder.data?.reachable === true && boardData?.needsYouCount === boardData?.needsYou.length;
   useEffect(() => {
-    if (!complete || settings.status !== "ready" || saving.current) return;
+    if (!complete || settings.status !== "ready" || saving.current || settings.saving ||
+        flushingChoices.current || pendingChoices.length > 0) return;
     const keys = new Set(unfilteredCatchupModel.cards.map(card=>card.key));
     // Keep entries for temporarily covered threads and workstreams.
     for (const agent of agents) keys.add("agent:"+agent.id);
@@ -481,36 +497,139 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     saving.current = true;
     void settings.save(next,settings.revision).then(ok=>{ if (!ok) void settings.reload(); })
       .finally(()=>{saving.current=false;});
-  },[complete,boardData?.observed,host.id,settings.status==="ready" ? settings.revision : null]);
+  },[complete,boardData?.observed,host.id,settings.status==="ready" ? settings.revision : null,settings.saving,pendingChoices.length]);
 
-  const focus = focusBoard(unfilteredCatchupModel, viewerMarks, section);
-  const projectSummaries = focusProjects(focus.model,section);
-  const activeFilter = selectedProject && projectSummaries.some(p=>p.key===selectedProject) ? selectedProject : null;
-  const catchupModel = filterCatchupBoardModel(focus.model,activeFilter);
-  const saveChoice = async (card:CatchupCard, choice:Choice) => {
-    if (settings.status !== "ready" || !catchupSnap.state || !viewerWritable(errors,card)) return;
-    if (saving.current) {
-      setNotice("A viewer change is saving. Please try again.");
+  useEffect(() => {
+    if (pendingChoices.length === 0 || settings.status !== "ready" || settings.saving ||
+        flushingChoices.current || saving.current || !catchupSnap.state) return;
+    const batch = pendingChoices;
+    const batchIds = new Set(batch.map(item => item.id));
+    const next = applyPendingChoices(settings.values, host.id, catchupSnap.state, batch);
+    const finishBatch = () => {
+      setPendingChoices(prev => prev.filter(item => !batchIds.has(item.id)));
+      for (const id of batchIds) {
+        pendingResolvers.current.get(id)?.();
+        pendingResolvers.current.delete(id);
+      }
+    };
+    if (next === settings.values) {
+      finishBatch();
       return;
     }
-    const next = applyChoice(settings.values,host.id,catchupSnap.state,card,choice,Date.now());
-    if (next === settings.values) return;
+    flushingChoices.current = true;
     saving.current = true;
-    try {
-      if (!await settings.save(next,settings.revision)) {
+    void settings.save(next, settings.revision).then(async ok => {
+      finishBatch();
+      if (!ok) {
         setNotice("Could not save this viewer change. Refresh and try again.");
         await settings.reload();
       }
-    } finally {
+    }).finally(() => {
+      flushingChoices.current = false;
       saving.current = false;
+    });
+  }, [pendingChoices, settings.status, settings.status === "ready" ? settings.revision : null, settings.saving, host.id, catchupSnap.state]);
+
+  const focus = useMemo(
+    () => focusBoard(unfilteredCatchupModel, viewerMarks, section),
+    [unfilteredCatchupModel, viewerMarks, section],
+  );
+  const projectSummaries = useMemo(
+    () => focusProjects(focus.model, section),
+    [focus.model, section],
+  );
+  const activeFilter = selectedProject && projectSummaries.some(p=>p.key===selectedProject) ? selectedProject : null;
+  const catchupModel = useMemo(
+    () => filterCatchupBoardModel(focus.model, activeFilter),
+    [focus.model, activeFilter],
+  );
+  const deferredCatchupModel = useDeferredValue(catchupModel);
+  const saveChoice = (card:CatchupCard, choice:Choice): Promise<void> => {
+    if (settings.status !== "ready" || !catchupSnap.state || !viewerWritable(errors,card)) {
+      return Promise.resolve();
     }
+    const at = Date.now();
+    const preview = applyChoice(effectivePrefs, host.id, catchupSnap.state, card, choice, at);
+    if (preview === effectivePrefs) return Promise.resolve();
+    const id = ++pendingChoiceId.current;
+    return new Promise<void>(resolve => {
+      pendingResolvers.current.set(id, resolve);
+      setPendingChoices(prev => [...prev, {id, card, choice, at}]);
+    });
   };
+  const checkingKeys = useMemo(() => {
+    if (pendingChoices.length === 0) return catchupSnap.busyKeys;
+    const next = new Set(catchupSnap.busyKeys);
+    for (const item of pendingChoices) next.add(item.card.key);
+    return next;
+  }, [catchupSnap.busyKeys, pendingChoices]);
   // A delayed navigation must still refer to the same committed card on the same host.
   const snapshot = {host:host.id,cards:unfilteredCatchupModel.cards,errors,marks:viewerMarks,saveChoice};
   const committed = useRef(snapshot);
   useLayoutEffect(() => { committed.current = snapshot; });
+  const openUrl = (url:string) => { void openExternalUrl(url).catch(() => {}); };
   const openCard = openAgent ? (agentId:string,card:CatchupCard) =>
     openViewerCard(catchupStore,agentId,card,openAgent,()=>committed.current) : undefined;
+  const handlersRef = useRef({
+    openCard,
+    saveChoice,
+    openTask,
+    openHistoryByRun,
+    openUrl,
+    retry: (runId:string) => retry.mutate(runId),
+    approve: (runId:string, head:string) => approve.mutate({run_id: runId, head}),
+    dismissEscalation: (fp:string) => dismissEscalation.mutate(fp),
+    openBuilderTab,
+    openHealthTab,
+    retryCatchup: () => {
+      void catchupStore.refresh();
+      void shown.refetch();
+      void settings.reload();
+    },
+  });
+  useLayoutEffect(() => {
+    handlersRef.current = {
+      openCard,
+      saveChoice,
+      openTask,
+      openHistoryByRun,
+      openUrl,
+      retry: (runId:string) => retry.mutate(runId),
+      approve: (runId:string, head:string) => approve.mutate({run_id: runId, head}),
+      dismissEscalation: (fp:string) => dismissEscalation.mutate(fp),
+      openBuilderTab,
+      openHealthTab,
+      retryCatchup: () => {
+        void catchupStore.refresh();
+        void shown.refetch();
+        void settings.reload();
+      },
+    };
+  });
+  const hasOpenAgent = Boolean(openAgent);
+  const retryingRunId = retry.isPending ? (retry.variables ?? null) : null;
+  const approvingRunId = approve.isPending ? (approve.variables?.run_id ?? null) : null;
+  const dismissingFingerprint = dismissEscalation.isPending ? (dismissEscalation.variables ?? null) : null;
+  const boardCallbacks = useMemo(() => sourceActions({
+    section,
+    onOpenAgent: hasOpenAgent ? (agentId, card) => handlersRef.current.openCard?.(agentId, card) : undefined,
+    onCheck: card => { void handlersRef.current.saveChoice(card, "acknowledge"); },
+    onSnooze: card => { void handlersRef.current.saveChoice(card, "snooze"); },
+    onUncheck: card => { void handlersRef.current.saveChoice(card, "reopen"); },
+    onRetryCatchup: () => handlersRef.current.retryCatchup(),
+    onOpenTask: issueId => handlersRef.current.openTask(issueId),
+    onOpenHistory: runId => handlersRef.current.openHistoryByRun(runId),
+    onOpenUrl: url => handlersRef.current.openUrl(url),
+    onRetry: runId => handlersRef.current.retry(runId),
+    onApprovePass: (runId, head) => handlersRef.current.approve(runId, head),
+    onDismissEscalation: fp => handlersRef.current.dismissEscalation(fp),
+    onOpenBuilder: () => handlersRef.current.openBuilderTab(),
+    onOpenHealth: project => handlersRef.current.openHealthTab(project),
+    checkingKeys,
+    retryingRunId,
+    approvingRunId,
+    dismissingFingerprint,
+  }, errors), [section, hasOpenAgent, checkingKeys, retryingRunId, approvingRunId, dismissingFingerprint, errors]);
   const hostDisplay = resolveHostDisplayAlias({
     configuredAlias:hostInfo.data?.alias,
     hostLabel:host.label,
@@ -522,7 +641,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const pulse = builderPulse(builder.data);
   const pulseLabel = pulse ? builderPulseLabel(pulse) : null;
   const showBuilderPulse = Boolean(pulse && pulseLabel && pulseLabel !== "idle");
-  const openUrl = (url:string) => { void openExternalUrl(url).catch(() => {}); };
 
   const pad = layout.compact ? 14 : 24;
   const serverLoading = shown.isLoading && !shown.data;
@@ -725,8 +843,9 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           c={c}
         />
 
-        <CatchupBoard key={section + (props.params?.navSeq ?? "")}
-          model={catchupModel}
+        <CatchupBoard
+          resetKey={`${section}:${props.params?.navSeq ?? ""}`}
+          model={deferredCatchupModel}
           compact={layout.compact}
           layout={nowLayout}
           onLayoutChange={setNowLayout}
@@ -736,30 +855,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           catchupHasLoaded={catchupSnap.hasLoaded}
           catchupLoading={catchupSnap.loading}
           c={c}
-          callbacks={sourceActions({
-            section,
-            onOpenAgent: openCard,
-            onCheck: card=>void saveChoice(card,"acknowledge"),
-            onSnooze: card=>void saveChoice(card,"snooze"),
-            onUncheck: card=>void saveChoice(card,"reopen"),
-            onRetryCatchup: () => {
-              void catchupStore.refresh();
-              void shown.refetch();
-              void settings.reload();
-            },
-            onOpenTask: openTask,
-            onOpenHistory: openHistoryByRun,
-            onOpenUrl: openUrl,
-            onRetry: runId => retry.mutate(runId),
-            onApprovePass: (runId, head) => approve.mutate({run_id: runId, head}),
-            onDismissEscalation: fp => dismissEscalation.mutate(fp),
-            onOpenBuilder: openBuilderTab,
-            onOpenHealth: openHealthTab,
-            checkingKeys: catchupSnap.busyKeys,
-            retryingRunId: retry.isPending ? (retry.variables ?? null) : null,
-            approvingRunId: approve.isPending ? (approve.variables?.run_id ?? null) : null,
-            dismissingFingerprint: dismissEscalation.isPending ? (dismissEscalation.variables ?? null) : null,
-          },errors)}
+          callbacks={boardCallbacks}
         />
       </>}
 

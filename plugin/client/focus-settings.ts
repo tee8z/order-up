@@ -21,8 +21,14 @@ export const focusSettings = defineSettings({
   schema: z.object({entries: z.array(preference).default([])}).default({entries: []}),
 });
 
-type Preferences = z.output<typeof focusSettings.schema>;
+export type Preferences = z.output<typeof focusSettings.schema>;
 export type Choice = "acknowledge" | "snooze" | "reopen";
+export type PendingChoice = {
+  readonly id: number;
+  readonly card: CatchupCard;
+  readonly choice: Choice;
+  readonly at: number;
+};
 
 function legacyVersion(state: CatchupState, key: string) {
   return JSON.stringify([state.checked[key], state.checkedAck?.[key], state.watermarks?.[key]]);
@@ -77,6 +83,20 @@ export function applyChoice(values: Preferences, host: string, state: CatchupSta
     entries.push({host,key,mark,reopened:old?.reopened});
   }
   return {entries};
+}
+
+export function applyPendingChoices(
+  values: Preferences,
+  host: string,
+  state: CatchupState | null,
+  pending: readonly PendingChoice[],
+): Preferences {
+  if (!state || pending.length === 0) return values;
+  let current = values;
+  for (const item of pending) {
+    current = applyChoice(current, host, state, item.card, item.choice, item.at);
+  }
+  return current;
 }
 
 export type SourceErrors = {board:boolean; builder:boolean; queue:boolean; viewer:boolean};

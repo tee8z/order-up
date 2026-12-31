@@ -27,9 +27,14 @@ function stableRevision(key:string, value:string):string {
 }
 
 export function revision(card: CatchupCard): string {
-  return stableRevision(card.key,JSON.stringify([card.runId, card.agentId, card.watermarkId, card.activityMs,
+  const isWorkstream = card.key.startsWith("workstream:");
+  const watermark = isWorkstream && typeof card.watermarkId === "string"
+    ? card.watermarkId.replace(/^t:\d+\|?/, "")
+    : card.watermarkId;
+  return JSON.stringify([card.runId, card.agentId, watermark,
+    isWorkstream ? null : card.activityMs,
     card.revision, card.statusLine, card.prUrl, card.passHead, card.statusTone,
-    card.blocks?.map(b => [b.id,b.revision,b.updatedAtMs])]));
+    card.blocks?.map(b => [b.id,b.revision,b.updatedAtMs])]);
 }
 
 export function markCard(marks: Marks, card: CatchupCard, until: number | null): Marks {

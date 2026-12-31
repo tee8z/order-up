@@ -3,7 +3,7 @@
 // Ghost Kitchen (top-level Board with personas + non-software channels) render
 // the exact same layout and interaction model.
 
-import { useMemo, useState } from "react";
+import { memo, useDeferredValue, useMemo, useState } from "react";
 import {attentionLabel,updateLabel} from "./focus";
 import { Pressable, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
@@ -608,7 +608,9 @@ function agingLabelColor(
   return c.foregroundMuted;
 }
 
-function CatchupCardView({
+const INITIAL_BUCKET_CARD_LIMIT = 40;
+
+const CatchupCardView = memo(function CatchupCardView({
   card,
   nowMs,
   compact,
@@ -1041,15 +1043,90 @@ function CatchupCardView({
       )}
     </View>
   );
-}
+});
 
-function DesktopColumns({
+const BucketCardList = memo(function BucketCardList({
+  items,
+  nowMs,
+  compact,
+  showContainer,
+  catchupUnavailable,
+  c,
+  callbacks,
+  resetKey,
+}: {
+  items: readonly CatchupCard[];
+  nowMs: number;
+  compact: boolean;
+  showContainer: boolean;
+  catchupUnavailable: boolean;
+  c: Colors;
+  callbacks: CatchupBoardCallbacks;
+  resetKey?: string;
+}) {
+  const [limitState, setLimitState] = useState({
+    key: resetKey,
+    limit: INITIAL_BUCKET_CARD_LIMIT,
+  });
+  const limit = limitState.key === resetKey ? limitState.limit : INITIAL_BUCKET_CARD_LIMIT;
+  const visible = items.length > limit ? items.slice(0, limit) : items;
+  const remaining = items.length - visible.length;
+  return (
+    <>
+      {visible.map((card) => (
+        <CatchupCardView
+          key={card.key}
+          card={card}
+          nowMs={nowMs}
+          compact={compact}
+          showContainer={showContainer}
+          catchupUnavailable={catchupUnavailable}
+          c={c}
+          callbacks={callbacks}
+        />
+      ))}
+      {remaining > 0 && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Show ${Math.min(remaining, INITIAL_BUCKET_CARD_LIMIT)} more cards`}
+          onPress={() =>
+            setLimitState((prev) => ({
+              key: resetKey,
+              limit:
+                (prev.key === resetKey ? prev.limit : INITIAL_BUCKET_CARD_LIMIT) +
+                INITIAL_BUCKET_CARD_LIMIT,
+            }))
+          }
+          style={({ pressed }) => ({
+            minHeight: 44,
+            justifyContent: "center",
+            alignItems: "center",
+            paddingHorizontal: 12,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: c.border,
+            backgroundColor: c.surface1,
+            marginBottom: 8,
+            opacity: pressed ? 0.72 : 1,
+          })}
+        >
+          <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "700" }}>
+            Show {Math.min(remaining, INITIAL_BUCKET_CARD_LIMIT)} more ({remaining} remaining)
+          </Text>
+        </Pressable>
+      )}
+    </>
+  );
+});
+
+const DesktopColumns = memo(function DesktopColumns({
   byBucket,
   nowMs,
   showContainer,
   catchupUnavailable,
   c,
   callbacks,
+  resetKey,
 }: {
   byBucket: Readonly<Record<CatchupBucket, readonly CatchupCard[]>>;
   nowMs: number;
@@ -1057,6 +1134,7 @@ function DesktopColumns({
   catchupUnavailable: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
+  resetKey?: string;
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
@@ -1112,33 +1190,32 @@ function DesktopColumns({
                 {meta.emptyText}
               </Text>
             ) : (
-              items.map((card) => (
-                <CatchupCardView
-                  key={card.key}
-                  card={card}
-                  nowMs={nowMs}
-                  compact={false}
-                  showContainer={showContainer}
-                  catchupUnavailable={catchupUnavailable}
-                  c={c}
-                  callbacks={callbacks}
-                />
-              ))
+              <BucketCardList
+                items={items}
+                nowMs={nowMs}
+                compact={false}
+                showContainer={showContainer}
+                catchupUnavailable={catchupUnavailable}
+                c={c}
+                callbacks={callbacks}
+                resetKey={resetKey}
+              />
             )}
           </View>
         );
       })}
     </View>
   );
-}
+});
 
-function ListSections({
+const ListSections = memo(function ListSections({
   byBucket,
   nowMs,
   showContainer,
   catchupUnavailable,
   c,
   callbacks,
+  resetKey,
 }: {
   byBucket: Readonly<Record<CatchupBucket, readonly CatchupCard[]>>;
   nowMs: number;
@@ -1146,8 +1223,24 @@ function ListSections({
   catchupUnavailable: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
+  resetKey?: string;
 }) {
-  const [showDone, setShowDone] = useState(callbacks.section==="history");
+  const [doneState, setDoneState] = useState({
+    section: callbacks.section,
+    showDone: callbacks.section === "history",
+  });
+  const showDone =
+    doneState.section === callbacks.section
+      ? doneState.showDone
+      : callbacks.section === "history";
+  const toggleShowDone = () =>
+    setDoneState((prev) => {
+      const current =
+        prev.section === callbacks.section
+          ? prev.showDone
+          : callbacks.section === "history";
+      return { section: callbacks.section, showDone: !current };
+    });
   const activeBuckets = (["needs_you", "ready_to_check", "in_progress"] as const).filter(
     (bucket) => byBucket[bucket].length > 0,
   );
@@ -1180,18 +1273,16 @@ function ListSections({
                 {items.length}
               </Text>
             </View>
-            {items.map((card) => (
-              <CatchupCardView
-                key={card.key}
-                card={card}
-                nowMs={nowMs}
-                compact
-                showContainer={showContainer}
-                catchupUnavailable={catchupUnavailable}
-                c={c}
-                callbacks={callbacks}
-              />
-            ))}
+            <BucketCardList
+              items={items}
+              nowMs={nowMs}
+              compact
+              showContainer={showContainer}
+              catchupUnavailable={catchupUnavailable}
+              c={c}
+              callbacks={callbacks}
+              resetKey={resetKey}
+            />
           </View>
         );
       })}
@@ -1201,7 +1292,7 @@ function ListSections({
             accessibilityRole="button"
             accessibilityState={{ expanded: showDone }}
             accessibilityLabel={`${showDone ? "Hide" : "Show"} ${doneItems.length} done today`}
-            onPress={() => setShowDone((prev) => !prev)}
+            onPress={toggleShowDone}
             style={({ pressed }) => ({
               minHeight: 44,
               flexDirection: "row",
@@ -1223,26 +1314,25 @@ function ListSections({
               {showDone ? "Hide" : "Show"}
             </Text>
           </Pressable>
-          {showDone &&
-            doneItems.map((card) => (
-              <CatchupCardView
-                key={card.key}
-                card={card}
-                nowMs={nowMs}
-                compact
-                showContainer={showContainer}
-                catchupUnavailable={catchupUnavailable}
-                c={c}
-                callbacks={callbacks}
-              />
-            ))}
+          {showDone && (
+            <BucketCardList
+              items={doneItems}
+              nowMs={nowMs}
+              compact
+              showContainer={showContainer}
+              catchupUnavailable={catchupUnavailable}
+              c={c}
+              callbacks={callbacks}
+              resetKey={resetKey}
+            />
+          )}
         </View>
       )}
     </View>
   );
-}
+});
 
-function LaneBlock({
+const LaneBlock = memo(function LaneBlock({
   lane,
   nowMs,
   layout,
@@ -1251,6 +1341,7 @@ function LaneBlock({
   catchupUnavailable,
   c,
   callbacks,
+  resetKey,
 }: {
   lane: CatchupLane;
   nowMs: number;
@@ -1260,6 +1351,7 @@ function LaneBlock({
   catchupUnavailable: boolean;
   c: Colors;
   callbacks: CatchupBoardCallbacks;
+  resetKey?: string;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const showHeader = lane.kind !== "priority";
@@ -1366,35 +1458,31 @@ function LaneBlock({
                         {items.length}
                       </Text>
                     </View>
-                    {items.map((card) => (
-                      <CatchupCardView
-                        key={card.key}
-                        card={card}
-                        nowMs={nowMs}
-                        compact
-                        showContainer={showContainerOnCard}
-                        catchupUnavailable={catchupUnavailable}
-                        c={c}
-                        callbacks={callbacks}
-                      />
-                    ))}
+                    <BucketCardList
+                      items={items}
+                      nowMs={nowMs}
+                      compact
+                      showContainer={showContainerOnCard}
+                      catchupUnavailable={catchupUnavailable}
+                      c={c}
+                      callbacks={callbacks}
+                      resetKey={resetKey}
+                    />
                   </View>
                 );
               })}
             </>
           ) : (
-            phoneCards.map((card) => (
-              <CatchupCardView
-                key={card.key}
-                card={card}
-                nowMs={nowMs}
-                compact
-                showContainer={showContainerOnCard}
-                catchupUnavailable={catchupUnavailable}
-                c={c}
-                callbacks={callbacks}
-              />
-            ))
+            <BucketCardList
+              items={phoneCards}
+              nowMs={nowMs}
+              compact
+              showContainer={showContainerOnCard}
+              catchupUnavailable={catchupUnavailable}
+              c={c}
+              callbacks={callbacks}
+              resetKey={resetKey}
+            />
           )
         ) : layout === "list" ? (
           <ListSections
@@ -1404,6 +1492,7 @@ function LaneBlock({
             catchupUnavailable={catchupUnavailable}
             c={c}
             callbacks={callbacks}
+            resetKey={resetKey}
           />
         ) : (
           <DesktopColumns
@@ -1413,11 +1502,12 @@ function LaneBlock({
             catchupUnavailable={catchupUnavailable}
             c={c}
             callbacks={callbacks}
+            resetKey={resetKey}
           />
         ))}
     </View>
   );
-}
+});
 
 export function CatchupBoard({
   model,
@@ -1432,6 +1522,7 @@ export function CatchupBoard({
   c,
   callbacks,
   containerGroupLabel = "By project",
+  resetKey,
 }: {
   model: CatchupBoardModel;
   compact: boolean;
@@ -1445,9 +1536,32 @@ export function CatchupBoard({
   c: Colors;
   callbacks: CatchupBoardCallbacks;
   containerGroupLabel?: string;
+  resetKey?: string;
 }) {
-  const [phoneFilter, setPhoneFilter] = useState<PhoneFilter>(callbacks.section==="history" ? "done_today" : "catchup");
-  const [userGroupBy, setUserGroupBy] = useState<CatchupGroupBy | null>(null);
+  const defaultPhoneFilter: PhoneFilter = callbacks.section === "history" ? "done_today" : "catchup";
+  const [viewState, setViewState] = useState<{
+    key: string | undefined;
+    phoneFilter: PhoneFilter;
+    userGroupBy: CatchupGroupBy | null;
+  }>({
+    key: resetKey,
+    phoneFilter: defaultPhoneFilter,
+    userGroupBy: null,
+  });
+  const phoneFilter = viewState.key === resetKey ? viewState.phoneFilter : defaultPhoneFilter;
+  const userGroupBy = viewState.key === resetKey ? viewState.userGroupBy : null;
+  const setPhoneFilter = (next: PhoneFilter) =>
+    setViewState((prev) => ({
+      key: resetKey,
+      phoneFilter: next,
+      userGroupBy: prev.key === resetKey ? prev.userGroupBy : null,
+    }));
+  const setUserGroupBy = (next: CatchupGroupBy | null) =>
+    setViewState((prev) => ({
+      key: resetKey,
+      phoneFilter: prev.key === resetKey ? prev.phoneFilter : defaultPhoneFilter,
+      userGroupBy: next,
+    }));
 
   const defaultGroupBy: CatchupGroupBy = compact || layout === "list" || callbacks.section === "now" ? "priority" : "container";
   const effectiveGroupBy: CatchupGroupBy =
@@ -1457,9 +1571,13 @@ export function CatchupBoard({
         ? defaultGroupBy
         : userGroupBy;
 
+  const deferredModel = useDeferredValue(model);
+  const deferredGroupBy = useDeferredValue(effectiveGroupBy);
+  const deferredLayout = useDeferredValue(layout);
+
   const lanes = useMemo(
-    () => groupCatchupCards(model.cards, effectiveGroupBy),
-    [model.cards, effectiveGroupBy],
+    () => groupCatchupCards(deferredModel.cards, deferredGroupBy),
+    [deferredModel.cards, deferredGroupBy],
   );
 
   const groupChoices: ReadonlyArray<{ readonly id: CatchupGroupBy; readonly label: string }> = [
@@ -1881,13 +1999,14 @@ export function CatchupBoard({
           <LaneBlock
             key={lane.key}
             lane={lane}
-            nowMs={model.nowMs}
-            layout={layout}
+            nowMs={deferredModel.nowMs}
+            layout={deferredLayout}
             compact={compact}
             phoneFilter={phoneFilter}
             catchupUnavailable={catchupErrorText != null}
             c={c}
             callbacks={callbacks}
+            resetKey={resetKey}
           />
         ))
       )}
