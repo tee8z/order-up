@@ -21,7 +21,7 @@ const workstream = z.object({
 
 // Each item says why it is here, whose call it is, and what to do about it.
 const attention = z.object({
-  section:z.enum(["now","waiting","maintenance","earlier"]).catch("now").optional(),
+  section:z.enum(["now","stopped","waiting","maintenance","earlier"]).catch("now").optional(),
   key:z.string(), issueRef:z.string().nullable(), issueId:z.number().nullable().optional(),
   title:z.string(), reason:z.string(),
   owner:z.string(), action:z.enum(["retry","queue","publish","decide","open"]),

@@ -181,6 +181,7 @@ test("ORDER_UP_TABS exposes Now, Builder, Evals, Health, and Providers and parse
 
 test("orderUpRowLabel surfaces attention first, then pipeline stages and non-coding work", () => {
   const idle = { coding: 0, gating: 0, queued: 0, blocked: false, exclusive: false };
+  assert.equal(orderUpRowLabel(null, null, "work"), "order up · work · attention count unavailable");
   assert.equal(orderUpRowLabel(0, null), "order up");
   assert.equal(orderUpRowLabel(0, idle), "order up");
   assert.equal(orderUpRowLabel(0, { ...idle, coding: 3 }), "order up · 3 working");

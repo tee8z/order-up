@@ -636,19 +636,28 @@ function resolveProject(
   return ensure("other", "Other");
 }
 
+// Older controllers put fresh failures in Now. A retry affordance alone
+// doesn't mean that a person has been asked to make a decision.
+function runSection(item: Attention): NonNullable<Attention["section"]> {
+  if (item.action === "decide" || item.action === "publish" ||
+      item.stage === "publication_attention") return "now";
+  return item.section && item.section !== "now" ? item.section : "stopped";
+}
+
 function classifyKitchenAttention(item: Attention): {
   signal: "stopped" | "decision";
   badgeLabel: string;
   priority: number;
 } {
   const stage = item.stage ?? "";
-  if (item.action === "decide" && stage === "needs_you") {
+  if (item.action === "decide" && stage !== "watcher_escalation") {
     return { signal: "decision", badgeLabel: "YOUR CALL", priority: 0 };
   }
   if (stage === "watcher_escalation") {
     return { signal: "stopped", badgeLabel: "WATCHER · ESCALATION", priority: 1 };
   }
   if (
+    (stage === "ready" && item.action === "open") ||
     stage === "needs_you" ||
     stage === "failed" ||
     stage === "interrupted" ||
@@ -862,6 +871,7 @@ export function buildAndonBoard(input: {
   // 1. Kitchen runs / tracker decisions from order-up-server (when built).
   if (board && !board.pending) {
     for (const item of board.needsYou) {
+      const section = runSection(item);
       const candidates = [
         ...(item.runId ? agentsByRunId.get(item.runId) ?? [] : []),
         ...(item.issueRef ? agentsByIssueRef.get(item.issueRef) ?? [] : []),
@@ -872,7 +882,7 @@ export function buildAndonBoard(input: {
         if (candidate.status === "error" || (candidate.requiresAttention &&
           (candidate.attentionReason === "permission" || candidate.attentionReason === "error"))) continue;
         consumedAgentIds.add(candidate.id);
-        if (!item.section || item.section === "now") attentionAgentIds.add(candidate.id);
+        if (section === "now" || section === "stopped") attentionAgentIds.add(candidate.id);
       }
       const linkedAgent =
         candidates.find((a) => isAgentWaitingOnOwner(a, builderAgentSet, board)) ??
@@ -904,7 +914,7 @@ export function buildAndonBoard(input: {
       attention.push({
         key: `run:${item.key}`,
         kind: "run",
-        section: item.section,
+        section,
         signal: kindInfo.signal,
         badgeLabel: kindInfo.badgeLabel,
         priority: kindInfo.priority,
@@ -951,6 +961,7 @@ export function buildAndonBoard(input: {
       attention.push({
         key: uniqueKey,
         kind: "stale_gate",
+        section: "stopped",
         signal: "stopped",
         badgeLabel: "STALE GATE",
         priority: 2,
@@ -1005,12 +1016,10 @@ export function buildAndonBoard(input: {
 
     if (!consumedAgentIds.has(agent.id) && isAgentWaitingOnOwner(agent, builderAgentSet, board)) {
       attentionAgentIds.add(agent.id);
-      const isError =
-        agent.status === "error" ||
-        (agent.requiresAttention && agent.attentionReason === "error");
-      const isPermission = agent.attentionReason === "permission";
+      const isPermission = agent.requiresAttention && agent.attentionReason === "permission";
+      const isError = !isPermission && (agent.status === "error" || agent.attentionReason === "error");
       const signal: "stopped" | "decision" = isError ? "stopped" : "decision";
-      const isFinished = agent.attentionReason === "finished";
+      const isFinished = !isError && agent.attentionReason === "finished";
       const badgeLabel = isError ? "STOPPED" : isPermission ? "PERMISSION" : isFinished ? "FINISHED" : "YOUR CALL";
       const priority = isError ? 0 : isPermission ? 1 : 4;
       const reason = isError
@@ -1031,6 +1040,7 @@ export function buildAndonBoard(input: {
       attention.push({
         key: `agent:${agent.id}`,
         kind: "agent",
+        section: isPermission || isFinished ? "now" : "stopped",
         signal,
         badgeLabel,
         priority,
@@ -1159,6 +1169,7 @@ export function buildAndonBoard(input: {
       attention.push({
         key: `witness:${alert.agentId}`,
         kind: "witness",
+        section: "stopped",
         signal: "stopped",
         badgeLabel: alert.kind === "hung" ? "WITNESS · HUNG" : "WITNESS · THRASHING",
         priority: 1,
@@ -1240,7 +1251,7 @@ export function buildAndonBoard(input: {
   for (const card of attention) tileKeys.add(card.projectKey);
   for (const row of inFlight) tileKeys.add(row.projectKey);
 
-  const approvals = visiblePassRows(input.gitQueue, attention.flatMap(c => c.runId ? [c.runId] : []))
+  const approvals = visiblePassRows(input.gitQueue, attention)
     .filter(needsApproval);
   const approvalProjects = approvals.map(row => {
     const project = row.run_id && board?.projects.find(p => p.workstreams.some(w =>

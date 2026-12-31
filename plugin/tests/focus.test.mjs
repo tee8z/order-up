@@ -23,7 +23,7 @@ test("canonical Focus fixture matches the generated Rust copy", () => {
     assert.deepEqual(readFileSync(mirror), canonical);
   }
   assert.equal(createHash("sha256").update(canonical).digest("hex"),
-    "f4231c0822a0f5cf358e7cd983b335f36f0f5427af6972263cd3f75a1a14d30e");
+    "8e4ba5cba0acb2b0b44cce514b75c369e97a67a54762d45cc7e139b70d9b6f60");
 });
 
 test("one API fixture drives tiles, sidebar and disjoint section filters",()=>{
@@ -197,11 +197,15 @@ test("mixed API fixture counts owner actions separately from running work and vi
   assert.deepEqual(focus.counts,fixture.sections);
   assert.equal(andon.projects.reduce((n,p)=>n+p.attentionCount,0),focus.now.attention);
   assert.equal(sidebarAttentionCount(input),focus.now.attention);
-  assert.equal(focus.now.attention,fixture.counts.now+2+1+1);
+  assert.equal(focus.now.attention,fixture.counts.now+1+1);
   assert.deepEqual(focusBoard(model,new Map(),"now").now,{...fixture.viewerCounts,updates:2});
   for(const section of sections) assert.equal(focusBoard(model,marks,section).model.cards.length,fixture.sections[section]);
   assert.ok(focus.model.cards.some(c=>c.key==="agent:permission" && c.statusLine==="PERMISSION"));
-  assert.ok(focus.model.cards.some(c=>c.key==="agent:error" && c.statusTone==="danger"));
+  const stopped = focusBoard(model,marks,"stopped").model;
+  assert.ok(stopped.cards.some(c=>c.key==="agent:error" && c.statusTone==="danger"));
+  assert.ok(stopped.cards.some(c=>c.openBuilder));
+  assert.ok(stopped.cards.some(c=>c.runId==="two" && c.action==="retry"));
+  assert.ok(focus.model.cards.some(c=>c.action==="approve_pass"));
   input.board.needsYou[0].section="future";
   assert.equal(orderUpBoardDocument.parse(input.board).needsYou[0].section,"now");
 });
@@ -223,4 +227,43 @@ test("pruning needs repeated complete reads a day apart and respects other hosts
   const recovered=pruneChoices(first,"host",present,now+86400000,true);
   assert.equal(pruneChoices(recovered,"host",absent,now+172800000,true).entries.length,2);
   assert.deepEqual(pruneChoices(first,"host",absent,now+86400000,true).entries.map(r=>r.host),["other"]);
+});
+
+test("only current board and queue snapshots can supply the personal count", async () => {
+  const {attentionSources} = await import("../client/focus.ts");
+  const snapshot = {isError:false, dataUpdatedAt:now};
+  const board = {...snapshot,data:{observed:new Date(now).toISOString(),pending:false}};
+  const queue = {...snapshot,data:{git_queue:[]}};
+  assert.deepEqual(attentionSources(board,queue,now),{board:false,queue:false});
+  for (const change of [{isError:true},{data:undefined},{dataUpdatedAt:now-61000}]) {
+    assert.equal(attentionSources({...board,...change},queue,now).board,true);
+    assert.equal(attentionSources(board,{...queue,...change},now).queue,true);
+  }
+  assert.equal(attentionSources({...board,data:{...board.data,pending:true}},queue,now).board,true);
+  assert.equal(attentionSources(board,{...queue,data:{}},now).queue,true);
+});
+
+test("legacy stops stay inspectable and cannot mask an actionable approval", async () => {
+  const {sidebarRowCounts} = await import("../client/focus.ts");
+  const items = Array.from({length:156},(_,i)=>({
+    key:String(i),runId:String(i),stage:"needs_you",section:"now",title:"Same title",
+    action:["open","queue","retry"][i%3],reason:"Stopped",issueRef:null
+  }));
+  const approval = {...fixture.gitQueue[0],run_id:"0"};
+  const input = {projects:[],workspaces:[],agents:[],builder:null,nowMs:now,
+    board:{pending:false,projects:[],unfiled:[],needsYou:[
+      ...items,{...items[0],key:"q",runId:"q",action:"decide"},
+      {...items[1],key:"pub",runId:"pub",stage:"ready",action:"publish"},
+      {...items[2],key:"merged",runId:"merged",stage:"ready",action:"open"},
+    ]},
+    gitQueue:[{...approval,can_approve:false},approval,approval,{...approval,run_id:"pub"},
+      {...approval,run_id:"no-head",source_head:""},{...approval,run_id:null},
+      {...approval,run_id:"cancelled",state:"cancelled"}]};
+  const andon = buildAndonBoard(input);
+  const model = buildCatchupBoard({...input,andon});
+  const focused = focusBoard(model,new Map(),"now");
+  assert.deepEqual(focused.model.cards.map(c=>c.action).sort(),["approve_pass","decide","publish"]);
+  assert.equal(focusBoard(model,new Map(),"stopped").model.cards.length,157);
+  assert.equal(andon.needsYouCount,3);
+  assert.equal(sidebarRowCounts(input,{state:legacy,marks:new Map()}).attention,3);
 });

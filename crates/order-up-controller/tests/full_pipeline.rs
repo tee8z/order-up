@@ -19969,6 +19969,79 @@ async fn reviewed_run(h: &TestHarness) -> (String, String) {
 }
 
 #[tokio::test]
+async fn ready_publication_checks_existing_pr_without_changing_the_run() {
+    let head = "a".repeat(40);
+    for (state, tip, unavailable, expected) in [
+        (PullRequestState::Open, head.clone(), false, "publish"),
+        (PullRequestState::Open, "b".repeat(40), false, "open"),
+        (PullRequestState::Merged, head.clone(), false, "open"),
+        (PullRequestState::Closed, head.clone(), false, "open"),
+        (PullRequestState::Open, head.clone(), true, "open"),
+    ] {
+        let h = landing_harness("", false).await;
+        *h.github.pr_state.lock().unwrap() = state;
+        *h.github.head_sha.lock().unwrap() = tip;
+        *h.github.fail_view.lock().unwrap() = unavailable;
+        let id =
+            h.db.insert_run(order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id: 98_300,
+                identifier: "LAB-98300".into(),
+                title: "Already linked".into(),
+                instructions: String::new(),
+                fingerprint: "demo".into(),
+                target_id: "demo".into(),
+                profile_hash: h.controller.config().load_registry().targets["demo"].digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "ready".into(),
+                initial_summary: "Ready".into(),
+            })
+            .await
+            .unwrap()
+            .run_id;
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: id.clone(),
+            head: Some(head.clone()),
+            pr_url: Some("https://github.com/example/demo/pull/123".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let (board, counts) =
+            h.db.read_handle()
+                .focused_workstreams(h.db.now())
+                .await
+                .unwrap();
+        let item = board
+            .needs_you
+            .iter()
+            .find(|item| item["runId"] == id)
+            .unwrap();
+        assert_eq!(item["action"], expected, "{state:?}");
+        assert_eq!(counts.now, usize::from(expected == "publish"));
+        assert_eq!(
+            h.db.read_handle()
+                .run_by_id(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            "ready"
+        );
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
 async fn git_queue_manual_waits_for_the_operator_after_review() {
     let h = landing_harness("", true).await;
     let (id, head) = reviewed_run(&h).await;
@@ -24749,6 +24822,31 @@ async fn paseo_pr_actions_approval_exclusions_leave_the_pass_queue_and_operator_
             .all(|row| row["run_id"].as_str() != Some(bootstrap_id.as_str())),
         "bootstrap verification must remain excluded from The Pass"
     );
+
+    // A later PR observation displaces the reviewed head without changing
+    // the run stage. Only the current head can invite an approval.
+    for (tip, visible) in [("f".repeat(40), false), (head.clone(), true)] {
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: friction_id.clone(),
+            published_head: Some(tip),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let status = h
+            .controller
+            .handle_rpc(json!({"action":"queue_status"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            status["git_queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["run_id"] == *friction_id && row["can_approve"] == true),
+            visible
+        );
+    }
 
     // Paseo approval-mode actions still refuse the friction PR.
     let paseo_err = h

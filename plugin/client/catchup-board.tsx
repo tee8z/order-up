@@ -37,6 +37,12 @@ import { HEAT_LAMP_TINT, passBrassText } from "./pass-ui";
 type Colors = PluginScreenProps["theme"]["colors"];
 type PhoneFilter = "catchup" | CatchupBucket;
 
+function bucketLabel(bucket: CatchupBucket, section: CatchupBoardCallbacks["section"]) {
+  if (section === "history") return "History";
+  if (bucket === "needs_you" && section && section !== "now") return "Stopped";
+  return BUCKET_META[bucket].label;
+}
+
 export type CatchupBoardCallbacks = {
   readonly section?: import("./focus").Section;
   readonly onOpenAgent?: (agentId: string, card: CatchupCard) => void;
@@ -1088,7 +1094,7 @@ function DesktopColumns({
                 accessibilityRole="header"
                 style={{ color: c.foreground, fontSize: 12, fontWeight: "800", letterSpacing: 0.4 }}
               >
-                {callbacks.section==="history" ? "HISTORY" : meta.label.toUpperCase()}
+                {bucketLabel(bucket, callbacks.section).toUpperCase()}
               </Text>
               <Text
                 style={{
@@ -1168,7 +1174,7 @@ function ListSections({
                 style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "800", letterSpacing: 0.7 }}
               >
                 <Text style={{ color: tone }}>● </Text>
-                {callbacks.section==="history" ? "HISTORY" : meta.label.toUpperCase()}
+                {bucketLabel(bucket, callbacks.section).toUpperCase()}
               </Text>
               <Text style={{ color: tone, fontSize: 12, fontWeight: "800", fontVariant: ["tabular-nums"] }}>
                 {items.length}
@@ -1308,7 +1314,7 @@ function LaneBlock({
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
             {lane.counts.needs_you > 0 && (
               <Text style={{ color: c.statusDanger, fontSize: 11.5, fontWeight: "700", marginLeft: 8, fontVariant: ["tabular-nums"] }}>
-                {lane.counts.needs_you} {lane.counts.needs_you === 1 ? "needs" : "need"} you
+                {lane.counts.needs_you} {callbacks.section && callbacks.section !== "now" ? "stopped" : lane.counts.needs_you === 1 ? "needs you" : "need you"}
               </Text>
             )}
             {lane.counts.ready_to_check > 0 && (
@@ -1354,7 +1360,7 @@ function LaneBlock({
                         style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "800", letterSpacing: 0.7 }}
                       >
                         <Text style={{ color: tone }}>● </Text>
-                        {callbacks.section==="history" ? "HISTORY" : meta.label.toUpperCase()}
+                        {bucketLabel(bucket, callbacks.section).toUpperCase()}
                       </Text>
                       <Text style={{ color: tone, fontSize: 12, fontWeight: "800", fontVariant: ["tabular-nums"] }}>
                         {items.length}
@@ -1469,7 +1475,7 @@ export function CatchupBoard({
     readonly tone: "danger" | "warning" | "accent" | "success" | "muted";
   }> = [
     { id: "catchup", label: callbacks.section ? "All cards" : "Catch up", count: model.catchupCount, tone: "accent" },
-    { id: "needs_you", label: "Needs you", count: model.counts.needs_you, tone: "danger" },
+    { id: "needs_you", label: bucketLabel("needs_you", callbacks.section), count: model.counts.needs_you, tone: "danger" },
     { id: "ready_to_check", label: callbacks.section==="now" ? "Updates" : "Check", count: model.counts.ready_to_check, tone: "warning" },
     { id: "in_progress", label: "Active", count: model.counts.in_progress, tone: "accent" },
     { id: "done_today", label: "Done", count: model.counts.done_today, tone: "success" },
