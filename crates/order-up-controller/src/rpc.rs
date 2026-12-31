@@ -438,6 +438,20 @@ pub struct LandQueueStatusRpcRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandQueueResolveFeedbackRpcRequest {
+    pub pr_number: u64,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    pub head_sha: String,
+    pub snapshot_digest: String,
+    pub decision: order_up_core::external_feedback::TrustedResolutionDecision,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PrVerifyRpcRequest {
     pub pr_number: u64,
     #[serde(default)]
@@ -538,6 +552,7 @@ pub enum ControllerRpcRequest {
     LandQueueAdd(LandQueueAddRpcRequest),
     LandQueueRemove(LandQueueRemoveRpcRequest),
     LandQueueStatus(LandQueueStatusRpcRequest),
+    LandQueueResolveFeedback(LandQueueResolveFeedbackRpcRequest),
     PrVerify(PrVerifyRpcRequest),
     BuilderWatcher(Box<BuilderWatcherRpcRequest>),
 }
@@ -627,6 +642,7 @@ impl ControllerRpcRequest {
                 | "land_queue_add"
                 | "land_queue_remove"
                 | "land_queue_status"
+                | "land_queue_resolve_feedback"
                 | "pr_verify"
                 | "builder_watcher"
         )
@@ -653,6 +669,7 @@ impl ControllerRpcRequest {
                 | Self::AbandonPublication(_)
                 | Self::Enqueue(_)
                 | Self::LandQueueAdd(_)
+                | Self::LandQueueResolveFeedback(_)
                 | Self::PrVerify(_)
         )
     }

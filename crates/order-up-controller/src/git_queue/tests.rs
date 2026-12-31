@@ -207,6 +207,7 @@ impl Fixture {
             enforce_signing: true,
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             attempt_ceiling: Default::default(),
+            external_feedback_evaluator: None,
         };
         Self {
             deps,
@@ -777,14 +778,26 @@ struct ReadOnlyForge {
     raw_graphql_override: Mutex<Option<String>>,
     queued_prs: Mutex<std::collections::VecDeque<Value>>,
     status_writes: std::sync::atomic::AtomicUsize,
+    feedback_reads: Mutex<Vec<String>>,
 }
+
+const FEEDBACK_ENDPOINTS: [&str; 3] = [
+    "https://api.github.com/repos/example/demo/pulls/1/reviews?per_page=100",
+    "https://api.github.com/repos/example/demo/pulls/1/comments?per_page=100",
+    "https://api.github.com/repos/example/demo/issues/1/comments?per_page=100",
+];
 
 #[async_trait]
 impl CommandRunner for ReadOnlyForge {
     async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
         if spec.args[..2] == ["api", "--include"] {
             let url = spec.args.last().unwrap();
-            let body = if url.ends_with("/check-runs?per_page=100") {
+            let body = if FEEDBACK_ENDPOINTS.contains(&url.as_str()) {
+                assert_eq!(spec.args.len(), 6);
+                assert_eq!(spec.args[2..5], ["--hostname", "github.com", "--"]);
+                self.feedback_reads.lock().unwrap().push(url.clone());
+                json!([])
+            } else if url.ends_with("/check-runs?per_page=100") {
                 json!({"total_count": 0, "check_runs": []})
             } else {
                 assert!(url.ends_with("/status?per_page=100"));
@@ -836,6 +849,7 @@ async fn fast_forward_pr() -> (Fixture, i64, Arc<ReadOnlyForge>) {
         .insert("demo".into(), f.bare.to_str().unwrap().into());
     let forge = Arc::new(ReadOnlyForge {
         bare: f.bare.clone(),
+        feedback_reads: Mutex::new(Vec::new()),
         pr: Mutex::new(json!({
             "url":"https://github.com/example/demo/pull/1","number":1,"state":"OPEN",
             "isDraft":false,
@@ -915,7 +929,13 @@ async fn pr_fast_forward_waits_for_forge_readiness_even_without_reported_checks(
         assert_eq!(run(&f.bare, &["rev-parse", "main"]), f.base);
     }
     forge.pr.lock().unwrap()["reviewDecision"] = json!("APPROVED");
+    assert!(forge.feedback_reads.lock().unwrap().is_empty());
     assert_eq!(advance_pr(&f, id).await.state, LandQueueState::Merged);
+    // Both admission and the final merge check must inspect every source.
+    assert_eq!(
+        *forge.feedback_reads.lock().unwrap(),
+        FEEDBACK_ENDPOINTS.repeat(2)
+    );
     assert_eq!(run(&f.bare, &["rev-parse", "main"]), verified);
     f.stop().await;
 }
@@ -1084,7 +1104,7 @@ async fn pr_fast_forward_never_pushes_on_duplicate_key_or_partial_error_review_d
 
 #[tokio::test]
 async fn pr_fast_forward_leases_head_then_rechecks_base_before_landing_exact_sha() {
-    let (mut f, id, _) = fast_forward_pr().await;
+    let (mut f, id, forge) = fast_forward_pr().await;
     for state in [
         LandQueueState::WaitingChecks,
         LandQueueState::Queued,
@@ -1093,6 +1113,9 @@ async fn pr_fast_forward_leases_head_then_rechecks_base_before_landing_exact_sha
     ] {
         let row = advance_pr(&f, id).await;
         assert_eq!(row.state, state, "{}", row.reason);
+        if state != LandQueueState::Merged {
+            assert!(forge.feedback_reads.lock().unwrap().is_empty());
+        }
         if state == LandQueueState::WaitingChecks {
             let verified = row.rebased_head.unwrap();
             assert_eq!(run(&f.bare, &["rev-parse", "topic"]), verified);

@@ -325,6 +325,18 @@ impl GitHub for DryRunGitHub {
             .await
     }
 
+    async fn external_pr_feedback(
+        &self,
+        repository: &str,
+        number: u64,
+        head: &str,
+        trusted_logins: &[String],
+    ) -> AdapterResult<order_up_adapters::github::ExternalPrFeedbackSnapshot> {
+        self.inner
+            .external_pr_feedback(repository, number, head, trusted_logins)
+            .await
+    }
+
     async fn investigate_flaky_rerun(
         &self,
         repository: &str,
@@ -627,6 +639,21 @@ mod tests {
             _: &str,
         ) -> AdapterResult<OwnerReviewSummary> {
             unimplemented!()
+        }
+        async fn external_pr_feedback(
+            &self,
+            repository: &str,
+            number: u64,
+            head: &str,
+            _: &[String],
+        ) -> AdapterResult<order_up_adapters::github::ExternalPrFeedbackSnapshot> {
+            order_up_adapters::github::ExternalPrFeedbackSnapshot::new(
+                repository,
+                number,
+                head,
+                Vec::new(),
+                0,
+            )
         }
         async fn investigate_flaky_rerun(
             &self,

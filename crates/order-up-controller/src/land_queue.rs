@@ -73,6 +73,7 @@ use crate::worktree_hygiene::{spawn_post_merge_prune, WorktreeHygieneRuntime};
 
 mod admission;
 use admission::advance_waiting_checks;
+pub mod external_feedback;
 mod fast_forward;
 pub(crate) mod merge_recovery;
 pub mod typestate;
@@ -319,6 +320,9 @@ pub struct LandQueueDeps {
     pub worktree_hygiene: Arc<WorktreeHygieneRuntime>,
     /// Raw attempt bound for conflict recovery (`crate::cook::attempt_ceiling`).
     pub attempt_ceiling: order_up_core::model::AttemptCeiling,
+    /// Optional injected genuinely isolated read-only evaluator for external PR
+    /// feedback (overrides config-driven `BwrapIsolatedFeedbackEvaluator` when set).
+    pub external_feedback_evaluator: Option<Arc<dyn external_feedback::ExternalFeedbackEvaluator>>,
 }
 
 /// Summary of one Land Queue tick across all enrolled repositories.
@@ -915,7 +919,7 @@ async fn process_target_land_queue(
         .iter()
         .find(|e| e.state == LandQueueState::WaitingChecks)
     {
-        match advance_waiting_checks(deps, profile, waiting).await {
+        match advance_waiting_checks(deps, profile, waiting, &cancel).await {
             Ok(AdvanceOutcome::Merged) => report.merged += 1,
             Ok(AdvanceOutcome::Dequeued) => report.dequeued += 1,
             Ok(AdvanceOutcome::Requeued) => report.advanced += 1,
@@ -2064,7 +2068,7 @@ async fn initial_waiting_checks_poll(
     cancel: &CancellationToken,
     context: &str,
 ) -> Result<AdvanceOutcome> {
-    match Box::pin(advance_waiting_checks(deps, profile, updated)).await {
+    match Box::pin(advance_waiting_checks(deps, profile, updated, cancel)).await {
         Ok(outcome) => Ok(outcome),
         Err(err) => Ok(handle_waiting_checks_poll_error(deps, updated, err, cancel, context).await),
     }
@@ -2508,12 +2512,42 @@ async fn requeue_drifted_waiting_batch_entry(
     }
 }
 
+/// A queue tick holds a snapshot of projects.toml. Never authorize a write
+/// from that snapshot if the target changed, disappeared or cannot be read.
+async fn ensure_live_land_target(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+) -> Result<()> {
+    anyhow::ensure!(
+        !crate::builder_watcher::is_builder_reserved(deps.config.builder_slot_helper.as_deref())
+            .await
+            && !deps
+                .db
+                .read_handle()
+                .read_execution_hold_strict()
+                .await?
+                .is_held(),
+        "Execution is paused"
+    );
+    let config = Arc::clone(&deps.config);
+    let registry = tokio::task::spawn_blocking(move || config.try_load_registry())
+        .await?
+        .map_err(|_| anyhow::anyhow!("Target enrollment could not be verified"))?;
+    anyhow::ensure!(
+        registry.targets.get(&entry.target_id) == Some(profile),
+        "Target enrollment changed"
+    );
+    Ok(())
+}
+
 #[tracing::instrument(skip_all, name = "land.forge", fields(entry_id = entry.id, pr = entry.pr_number))]
 async fn land_on_forge(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
     entry: &LandQueueEntry,
     ready_evidence: ReadyPrEvidence,
+    live_info: &LandingPrInfo,
     proof: typestate::VerificationBindingProof,
 ) -> Result<AdvanceOutcome> {
     let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
@@ -2589,26 +2623,25 @@ async fn land_on_forge(
         .and_then(|rebased| rebased.bind_verification(proof))
         .map_err(|err| anyhow::anyhow!("land queue typestate violation: {err}"))?;
 
-    // All checks green and head matches exact verified SHA: atomically guard the
-    // `Merging` transition against `COALESCE(rebased_head, queued_head) = expected_head`
-    // before invoking GitHub merge (never --admin).
-    match deps
-        .db
-        .update_land_queue_state_if_effective_head(
-            UpdateLandQueueStateRequest {
-                id: entry.id,
-                state: LandQueueState::Merging,
-                rebased_head: Some(expected_head.to_owned()),
-                patch_id: None,
-                reason: Some("All checks passed; merging via GitHub.".to_owned()),
-                failing_checks: Some(Vec::new()),
-                batch_id: None,
-                failure_card: None,
-            },
-            expected_head.to_owned(),
-        )
-        .await?
+    let transition = match external_feedback::begin_merge(
+        deps,
+        profile,
+        entry,
+        expected_head,
+        &verified_candidate,
+        live_info,
+    )
+    .await?
     {
+        Ok(transition) => transition,
+        Err(AdvanceOutcome::Waiting) => return Ok(AdvanceOutcome::Waiting),
+        Err(outcome) => {
+            clear_batch_waiting_receipt(deps, entry.id).await;
+            clear_skill_verification_binding(deps, entry.id).await;
+            return Ok(outcome);
+        }
+    };
+    match transition {
         LandQueueHeadGuardOutcome::Updated => {}
         LandQueueHeadGuardOutcome::NotActive => {
             clear_batch_waiting_receipt(deps, entry.id).await;

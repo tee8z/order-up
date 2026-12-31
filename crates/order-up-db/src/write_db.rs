@@ -61,6 +61,47 @@ use crate::write_store::{
 /// Default bounded write queue capacity matching Demo's backpressure discipline.
 pub const DEFAULT_WRITE_CAPACITY: usize = 64;
 
+/// Identity and item versions from the final complete forge read. The
+/// writer decides authorization against the current ledger, even for a
+/// snapshot with zero items (an owner may have held that exact snapshot).
+#[derive(Debug)]
+pub struct FeedbackMergeGuard {
+    pub repository: String,
+    pub pr_number: u64,
+    pub head: String,
+    pub snapshot_digest: String,
+    pub items: Vec<order_up_core::external_feedback::FeedbackItemKey>,
+}
+
+impl FeedbackMergeGuard {
+    fn authorized(
+        &self,
+        ledger: &order_up_core::external_feedback::ExternalFeedbackLedger,
+    ) -> bool {
+        use order_up_core::external_feedback::{
+            is_valid_sha256_hex, is_valid_sha40, ExternalFeedbackDisposition,
+            TrustedResolutionDecision,
+        };
+        if !is_valid_sha40(&self.head) || !is_valid_sha256_hex(&self.snapshot_digest) {
+            return false;
+        }
+        if let Some(resolution) = ledger.resolution_for(&self.head, &self.snapshot_digest) {
+            return resolution.decision == TrustedResolutionDecision::DismissAndAllowMerge;
+        }
+        self.items.iter().all(|key| {
+            key.repository.eq_ignore_ascii_case(&self.repository)
+                && key.pr_number == self.pr_number
+                && key.head_sha.eq_ignore_ascii_case(&self.head)
+                && ledger.records.get(&key.dedup_key()).is_some_and(|record| {
+                    matches!(
+                        record.disposition,
+                        ExternalFeedbackDisposition::Dismissed(_)
+                    )
+                })
+        })
+    }
+}
+
 /// Unified error returned by [`OrderUpWriteDb`] operations.
 #[derive(Debug, Error)]
 pub enum OrderWriteError {
@@ -307,6 +348,69 @@ impl OrderUpWriteDb {
         value: Value,
     ) -> std::result::Result<(), OrderWriteError> {
         self.controller.set_setting(conn, &key, &value).await
+    }
+
+    /// Compare the full ledger under the writer lock. In particular, never erase
+    /// a trusted resolution recorded while an evaluator was running.
+    #[sole_writer::write(conn)]
+    pub async fn replace_feedback_ledger(
+        &self,
+        expected: order_up_core::external_feedback::ExternalFeedbackLedger,
+        next: order_up_core::external_feedback::ExternalFeedbackLedger,
+    ) -> std::result::Result<(), OrderWriteError> {
+        use order_up_core::external_feedback::external_feedback_ledger_key;
+        let current =
+            crate::pr_advance::read_feedback_ledger(conn, &next.repository, next.pr_number).await?;
+        if current != expected || next.trusted_resolutions != current.trusted_resolutions {
+            return Err(OrderWriteError::Domain(OrderUpError::Conflict(
+                "feedback ledger changed during validation".into(),
+            )));
+        }
+        next.validate(&expected.repository, expected.pr_number)?;
+        let key = external_feedback_ledger_key(&next.repository, next.pr_number);
+        let value =
+            serde_json::to_value(next).map_err(|e| OrderUpError::InvalidData(e.to_string()))?;
+        self.controller.set_setting(conn, &key, &value).await?;
+        Ok(())
+    }
+
+    #[sole_writer::write(conn)]
+    pub async fn resolve_feedback(
+        &self,
+        repository: String,
+        pr_number: u64,
+        resolution: order_up_core::external_feedback::TrustedFeedbackResolution,
+    ) -> std::result::Result<(), OrderWriteError> {
+        use order_up_core::external_feedback::external_feedback_ledger_key;
+        // Serialize both directions of the race. Once the merge intent is
+        // durable, the remote operation may already be in flight.
+        let merging: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM land_queue
+             WHERE repository = ? COLLATE NOCASE AND pr_number = ? AND state = 'merging'
+             AND COALESCE(rebased_head, queued_head) = ? COLLATE NOCASE)",
+        )
+        .bind(&repository)
+        .bind(
+            i64::try_from(pr_number)
+                .map_err(|_| OrderUpError::InvalidData("invalid PR number".into()))?,
+        )
+        .bind(&resolution.head_sha)
+        .fetch_one(&mut *conn)
+        .await?;
+        if merging {
+            return Err(
+                OrderUpError::Conflict("merge already in progress for this head".into()).into(),
+            );
+        }
+        let mut ledger =
+            crate::pr_advance::read_feedback_ledger(conn, &repository, pr_number).await?;
+        ledger.record_resolution(resolution)?;
+        ledger.validate(&repository, pr_number)?;
+        let key = external_feedback_ledger_key(&repository, pr_number);
+        let value =
+            serde_json::to_value(ledger).map_err(|e| OrderUpError::InvalidData(e.to_string()))?;
+        self.controller.set_setting(conn, &key, &value).await?;
+        Ok(())
     }
 
     /// Reads, validates/mutates, and persists `settings[key]` atomically inside one
@@ -1800,6 +1904,57 @@ impl OrderUpWriteDb {
         self.controller
             .update_land_queue_state_if_effective_head(conn, &req, &expected_effective_head, now)
             .await
+    }
+
+    /// Only the sole writer may turn final feedback evidence into merge
+    /// intent. None means the ledger no longer authorizes this snapshot.
+    #[sole_writer::write(conn, now)]
+    pub async fn begin_feedback_guarded_merge(
+        &self,
+        req: UpdateLandQueueStateRequest,
+        guard: FeedbackMergeGuard,
+    ) -> std::result::Result<Option<LandQueueHeadGuardOutcome>, OrderWriteError> {
+        if req.state != order_up_core::land_queue::LandQueueState::Merging
+            || req.rebased_head.as_deref() != Some(guard.head.as_str())
+        {
+            return Err(
+                OrderUpError::InvalidData("invalid guarded merge transition".into()).into(),
+            );
+        }
+        let effective_head: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(rebased_head, queued_head) FROM land_queue
+             WHERE id = ? AND state = 'waiting_checks'
+             AND repository = ? COLLATE NOCASE AND pr_number = ?",
+        )
+        .bind(req.id)
+        .bind(&guard.repository)
+        .bind(
+            i64::try_from(guard.pr_number)
+                .map_err(|_| OrderUpError::InvalidData("invalid PR number".into()))?,
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(actual_effective_head) = effective_head else {
+            return Ok(Some(LandQueueHeadGuardOutcome::NotActive));
+        };
+        // Never apply a stale snapshot's hold to a replacement head.
+        if actual_effective_head != guard.head {
+            return Ok(Some(LandQueueHeadGuardOutcome::EffectiveHeadMismatch {
+                actual_effective_head,
+            }));
+        }
+        let authorized =
+            crate::pr_advance::read_feedback_ledger(conn, &guard.repository, guard.pr_number)
+                .await
+                .is_ok_and(|ledger| guard.authorized(&ledger));
+        if !authorized {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.controller
+                .update_land_queue_state_if_effective_head(conn, &req, &guard.head, now)
+                .await?,
+        ))
     }
 
     #[sole_writer::write(conn, _now)]

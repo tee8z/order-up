@@ -24,10 +24,16 @@ pub struct Admission {
     branch: String,
     head: String,
     route: Route,
+    external_feedback: external_feedback::ExternalFeedbackClearance,
 }
 
 impl Admission {
-    fn new(entry: &LandQueueEntry, head: String, route: Route) -> Self {
+    fn new(
+        entry: &LandQueueEntry,
+        head: String,
+        route: Route,
+        external_feedback: external_feedback::ExternalFeedbackClearance,
+    ) -> Self {
         Self {
             entry_id: entry.id,
             repository: entry.repository.clone(),
@@ -35,7 +41,12 @@ impl Admission {
             branch: entry.base_branch.clone(),
             head,
             route,
+            external_feedback,
         }
+    }
+
+    pub(super) fn external_feedback_snapshot_digest(&self) -> &str {
+        self.external_feedback.snapshot_digest()
     }
 
     pub(super) fn permits(
@@ -55,6 +66,7 @@ impl Admission {
             && self.pr_number == pr_number
             && self.branch == branch
             && self.head == head
+            && self.external_feedback.permits(repository, pr_number, head)
             && matches!(
                 (self.route, base),
                 (
@@ -73,6 +85,7 @@ impl Admission {
             branch: "main".into(),
             head: "rebased-sha".into(),
             route: Route::Forge(ForgePolicy::Verified),
+            external_feedback: external_feedback::ExternalFeedbackClearance::fixture(),
         }
     }
 }
@@ -83,6 +96,8 @@ pub(super) struct FastForwardChecks<'a> {
     profile: &'a TargetProfile,
     entry: &'a LandQueueEntry,
     expected_head: &'a str,
+    base_and_policy: &'a typestate::BaseAndPolicyProof,
+    cancel: &'a CancellationToken,
 }
 
 impl<'a> FastForwardChecks<'a> {
@@ -94,17 +109,79 @@ impl<'a> FastForwardChecks<'a> {
         self,
         deps: &LandQueueDeps,
         fresh: &ReadyPrEvidence,
-    ) -> Result<Admission> {
+        live_info: &order_up_adapters::github::LandingPrInfo,
+    ) -> Result<std::result::Result<Admission, AdvanceOutcome>> {
         anyhow::ensure!(
             fresh.head_ref_oid == self.expected_head && fresh.base_ref_name == self.profile.branch,
             "Fast-forward candidate changed after required checks"
         );
         fast_forward::authorize(deps, self.profile, self.entry).await?;
-        Ok(Admission::new(
+        let clearance = match external_feedback::evaluate_for_merge_admission(
+            deps,
+            self.profile,
+            self.entry,
+            self.expected_head,
+            live_info,
+            self.base_and_policy,
+            self.cancel,
+        )
+        .await?
+        {
+            external_feedback::ExternalFeedbackGateOutcome::Cleared(clearance) => clearance,
+            external_feedback::ExternalFeedbackGateOutcome::WaitingPending => {
+                return Ok(Err(AdvanceOutcome::Waiting))
+            }
+            external_feedback::ExternalFeedbackGateOutcome::Settled(outcome) => {
+                return Ok(Err(outcome))
+            }
+        };
+        Ok(Ok(Admission::new(
             self.entry,
             fresh.head_ref_oid.clone(),
             Route::FastForward,
-        ))
+            clearance,
+        )))
+    }
+}
+
+/// A definitive skill refusal must clear the entry and its proofs even
+/// when discovered by the last fast-forward refresh.
+pub(super) async fn settle_skill_admission(
+    deps: &LandQueueDeps,
+    profile: &TargetProfile,
+    entry: &LandQueueEntry,
+    verified_head: &str,
+    skill: SkillAdmissionOutcome,
+) -> Option<AdvanceOutcome> {
+    match skill {
+        SkillAdmissionOutcome::Valid => None,
+        SkillAdmissionOutcome::RequeueForBaseDrift {
+            verified_base,
+            live_base,
+        } => {
+            let err = anyhow::Error::new(AdapterError::conflict(
+                Some(409),
+                format!(
+                    "Base branch was modified from `{}` to `{}` while waiting for checks.",
+                    short(&verified_base),
+                    short(&live_base),
+                ),
+            ));
+            Some(handle_merge_refusal(deps, profile, entry, verified_head, err).await)
+        }
+        SkillAdmissionOutcome::Refuse(reason) => {
+            dequeue_entry(
+                deps,
+                entry,
+                FailureKind::Other,
+                reason.clone(),
+                Vec::new(),
+                true,
+            )
+            .await;
+            merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
+            Some(AdvanceOutcome::Dequeued)
+        }
     }
 }
 
@@ -112,6 +189,7 @@ pub(super) async fn advance_waiting_checks(
     deps: &LandQueueDeps,
     profile: &TargetProfile,
     entry: &LandQueueEntry,
+    cancel: &CancellationToken,
 ) -> Result<AdvanceOutcome> {
     let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
     // A refused merge backs off durably, so a restart or a fast tick cannot hammer GitHub.
@@ -301,43 +379,17 @@ pub(super) async fn advance_waiting_checks(
     // before merge admission (covering BOTH `FastForward` and `Squash`/`Merge` in
     // `Manual` and `Auto` modes) so cancellation, supersession, base drift, or
     // head/PR drift during `WaitingChecks` can never land a stale or invalid skill PR.
-    match revalidate_skill_consolidate_for_merge_admission(
+    let skill = revalidate_skill_consolidate_for_merge_admission(
         deps,
         profile,
         entry,
         &verified_head,
         &live_info,
     )
-    .await?
+    .await?;
+    if let Some(outcome) = settle_skill_admission(deps, profile, entry, &verified_head, skill).await
     {
-        SkillAdmissionOutcome::Valid => {}
-        SkillAdmissionOutcome::RequeueForBaseDrift {
-            verified_base,
-            live_base,
-        } => {
-            let err = anyhow::Error::new(AdapterError::conflict(
-                Some(409),
-                format!(
-                    "Base branch was modified from `{}` to `{}` while waiting for checks.",
-                    short(&verified_base),
-                    short(&live_base),
-                ),
-            ));
-            return Ok(handle_merge_refusal(deps, profile, entry, &verified_head, err).await);
-        }
-        SkillAdmissionOutcome::Refuse(reason) => {
-            dequeue_entry(
-                deps,
-                entry,
-                FailureKind::Other,
-                reason.clone(),
-                Vec::new(),
-                true,
-            )
-            .await;
-            merge_recovery::emit_event(&deps.db, entry, "policy_stopped", reason, true).await;
-            return Ok(AdvanceOutcome::Dequeued);
-        }
+        return Ok(outcome);
     }
 
     if profile.merge.land == LandStrategy::FastForward {
@@ -345,6 +397,8 @@ pub(super) async fn advance_waiting_checks(
             profile,
             entry,
             expected_head,
+            base_and_policy: &base_and_policy,
+            cancel,
         };
         return match fast_forward::land(deps, checks).await {
             Ok(outcome) => Ok(outcome),
@@ -392,9 +446,31 @@ pub(super) async fn advance_waiting_checks(
         ForgePolicy::ManualModeExempt
     };
 
-    if live_info.review_decision.is_invalid() {
+    // A pending or negative review cannot authorize evaluation, even in
+    // manual mode where the forge would also refuse the eventual merge.
+    if !live_info.review_decision.permits_fast_forward() {
         return Ok(AdvanceOutcome::Waiting);
     }
+    let external_feedback_clearance = match external_feedback::evaluate_for_merge_admission(
+        deps,
+        profile,
+        entry,
+        expected_head,
+        &live_info,
+        &base_and_policy,
+        cancel,
+    )
+    .await?
+    {
+        external_feedback::ExternalFeedbackGateOutcome::Cleared(clearance) => clearance,
+        external_feedback::ExternalFeedbackGateOutcome::WaitingPending => {
+            return Ok(AdvanceOutcome::Waiting);
+        }
+        external_feedback::ExternalFeedbackGateOutcome::Settled(outcome) => {
+            return Ok(outcome);
+        }
+    };
+
     let proof = typestate::VerificationBindingProof {
         verified_head,
         base_and_policy,
@@ -402,7 +478,8 @@ pub(super) async fn advance_waiting_checks(
             entry,
             ready_evidence.head_ref_oid.clone(),
             Route::Forge(policy),
+            external_feedback_clearance,
         ),
     };
-    land_on_forge(deps, profile, entry, ready_evidence, proof).await
+    land_on_forge(deps, profile, entry, ready_evidence, &live_info, proof).await
 }

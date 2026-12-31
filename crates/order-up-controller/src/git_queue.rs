@@ -794,7 +794,16 @@ impl std::fmt::Display for RefMismatch {
 }
 impl std::error::Error for RefMismatch {}
 
-impl Candidate<'_> {
+/// The parent and signature were checked before final PR authorization.
+/// Actual source and target leases are still enforced at push time.
+pub(crate) struct PreparedBasePush<'a>(Candidate<'a>);
+
+impl<'a> Candidate<'a> {
+    pub(crate) async fn prepare_base_push(self) -> Result<PreparedBasePush<'a>> {
+        self.check().await?;
+        Ok(PreparedBasePush(self))
+    }
+
     async fn check(&self) -> Result<()> {
         ensure!(
             is_sha(self.head) && is_sha(self.base) && is_sha(self.source),
@@ -937,24 +946,33 @@ test "$source_tip" = "$ORDER_UP_EXPECTED_SOURCE"
         Ok(())
     }
 
-    pub(crate) async fn push_base(&self, target: &str, source: &str) -> Result<()> {
-        self.check().await?;
-        let runner = self.deps.runner.as_ref();
+    async fn push_base(self, target: &str, source: &str) -> Result<()> {
+        self.prepare_base_push()
+            .await?
+            .push_base(target, source)
+            .await
+    }
+}
+
+impl PreparedBasePush<'_> {
+    pub(crate) async fn push_base(self, target: &str, source: &str) -> Result<()> {
+        let candidate = self.0;
+        let runner = candidate.deps.runner.as_ref();
         ensure!(
-            target != source && target == format!("refs/heads/{}", self.profile.branch),
+            target != source && target == format!("refs/heads/{}", candidate.profile.branch),
             "Invalid target ref"
         );
-        if self.deps.config.runtime == RuntimeMode::Remote {
-            self.push(target, source, "base").await?;
-            if tip(runner, self.repo, self.remote, target)
+        if candidate.deps.config.runtime == RuntimeMode::Remote {
+            candidate.push(target, source, "base").await?;
+            if tip(runner, candidate.repo, candidate.remote, target)
                 .await?
                 .as_deref()
-                != Some(self.head)
+                != Some(candidate.head)
             {
                 return Err(RefMismatch::Worker.into());
             }
         } else {
-            self.guarded_push(target, source).await?;
+            candidate.guarded_push(target, source).await?;
         }
         Ok(())
     }

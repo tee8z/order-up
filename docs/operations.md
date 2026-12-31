@@ -613,6 +613,8 @@ Omit `auto_bounds` to remain unrestricted under branch protection.
 Automatic PR revisions on owner `CHANGES_REQUESTED` reviews are enabled by default for open `order-up/*` PRs (cap 2 per PR, 300s cooldown).
 Set `auto_revise_on_owner_changes = false` under `[targets.<id>.pr_advance]` in `projects.toml` to opt out, or adjust `max_auto_revisions_per_pr` (`1..=5`) and `auto_revise_cooldown_secs` (`60..=86400`).
 See [Automatic revision on owner change requests](order-up.md#automatic-revision-on-owner-change-requests) for fail-closed guarantees.
+Land Queue also validates outside GitHub PR feedback before every merge, failing closed when isolated evaluation or evidence is unavailable.
+See [Independent validation of external GitHub PR feedback](order-up.md#independent-validation-of-external-github-pr-feedback) for `external_feedback` settings, `land_queue_resolve_feedback` RPC resolution, and residual GitHub race notes.
 The Workstream Expediter also runs in `shadow` mode by default, tracking `ThreadDriveState` counts on **Health** and retaining one `"Order Up Expediter"` Paseo thread.
 Paseo CLI 0.21.6 can launch that thread. Automatic follow-ups are deferred because queued prompts can dismiss pending plan approvals.
 Set `"expediter": {"mode": "off"}` in `config.json` to disable it, or see [Workstream Expediter](order-up.md#workstream-expediter) for thread continuity and cooldown bounds.

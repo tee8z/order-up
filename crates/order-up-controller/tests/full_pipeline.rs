@@ -128,6 +128,8 @@ use uuid::Uuid;
 
 #[path = "full_pipeline/draft_actions.rs"]
 mod draft_actions;
+#[path = "full_pipeline/external_feedback.rs"]
+mod external_feedback;
 #[path = "full_pipeline/fanout_review.rs"]
 mod fanout_review;
 #[path = "full_pipeline/handoff.rs"]
@@ -1989,6 +1991,8 @@ enum DraftRace {
     Restored,
 }
 
+type FeedbackReadHook = Arc<dyn Fn(&MockGitHub, usize) + Send + Sync>;
+
 type InspectPrAsyncHook = Arc<
     dyn Fn(
             usize,
@@ -2045,6 +2049,13 @@ struct MockGitHub {
     after_comment: Mutex<Option<AfterMergeHook>>,
     merge_script: Mutex<std::collections::VecDeque<MergeScript>>,
     merge_attempts: AtomicUsize,
+    external_feedback_items:
+        Mutex<BTreeMap<u64, Vec<order_up_adapters::github::ExternalFeedbackItem>>>,
+    external_feedback_on_call:
+        Mutex<BTreeMap<usize, Vec<order_up_adapters::github::ExternalFeedbackItem>>>,
+    external_feedback_error: Mutex<Option<String>>,
+    external_feedback_calls: AtomicUsize,
+    feedback_read_hook: Mutex<Option<FeedbackReadHook>>,
 }
 
 impl MockGitHub {
@@ -2096,6 +2107,11 @@ impl MockGitHub {
             after_comment: Mutex::new(None),
             merge_script: Mutex::new(std::collections::VecDeque::new()),
             merge_attempts: AtomicUsize::new(0),
+            external_feedback_items: Mutex::new(BTreeMap::new()),
+            external_feedback_on_call: Mutex::new(BTreeMap::new()),
+            external_feedback_error: Mutex::new(None),
+            external_feedback_calls: AtomicUsize::new(0),
+            feedback_read_hook: Mutex::new(None),
         }
     }
 
@@ -2359,6 +2375,54 @@ impl GitHub for MockGitHub {
         _owner: &str,
     ) -> AdapterResult<OwnerReviewSummary> {
         Ok(self.owner_review_summary.lock().unwrap().clone())
+    }
+
+    async fn external_pr_feedback(
+        &self,
+        repository: &str,
+        number: u64,
+        head: &str,
+        trusted_logins: &[String],
+    ) -> AdapterResult<order_up_adapters::github::ExternalPrFeedbackSnapshot> {
+        let call_num = self.external_feedback_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let hook = self.feedback_read_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(self, call_num);
+        }
+        if let Some(err) = self.external_feedback_error.lock().unwrap().clone() {
+            return Err(AdapterError::malformed(err));
+        }
+        let raw_items = if let Some(override_items) = self
+            .external_feedback_on_call
+            .lock()
+            .unwrap()
+            .get(&call_num)
+            .cloned()
+        {
+            override_items
+        } else {
+            self.external_feedback_items
+                .lock()
+                .unwrap()
+                .get(&number)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut items = Vec::new();
+        let mut ignored = 0usize;
+        for item in raw_items {
+            if trusted_logins
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&item.author))
+            {
+                ignored += 1;
+            } else {
+                items.push(item);
+            }
+        }
+        order_up_adapters::github::ExternalPrFeedbackSnapshot::new(
+            repository, number, head, items, ignored,
+        )
     }
 
     async fn investigate_flaky_rerun(
@@ -2957,6 +3021,7 @@ apps = ["demo"]
         dreams_scheduler_enabled: true,
         quality_scorers_enabled: false,
         job_events: None,
+        external_feedback: Default::default(),
     };
     customize(&mut config);
     let use_sandbox =
@@ -7727,6 +7792,7 @@ deployment = "Manual."
         dreams_scheduler_enabled: true,
         quality_scorers_enabled: false,
         job_events: None,
+        external_feedback: Default::default(),
     };
 
     let issue = Issue {
@@ -8030,6 +8096,7 @@ deployment = "Manual."
         dreams_scheduler_enabled: true,
         quality_scorers_enabled: false,
         job_events: None,
+        external_feedback: Default::default(),
     };
 
     let issue = Issue {
@@ -8540,6 +8607,7 @@ deployment = "Manual."
         dreams_scheduler_enabled: false,
         quality_scorers_enabled: false,
         job_events: None,
+        external_feedback: Default::default(),
     };
 
     let issue = Issue {
@@ -8835,6 +8903,7 @@ deployment = "Manual."
         dreams_scheduler_enabled: false,
         quality_scorers_enabled: false,
         job_events: None,
+        external_feedback: Default::default(),
     };
 
     let issue = Issue {
@@ -9891,6 +9960,7 @@ async fn land_queue_exec_error_retry_accounting_fails_closed_when_settings_write
         enforce_signing: false,
         worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
         attempt_ceiling: Default::default(),
+        external_feedback_evaluator: None,
     };
     let registry = h.controller.config().load_registry();
 
@@ -10552,6 +10622,7 @@ async fn land_queue_merge_persistence_failure_does_not_dequeue_merged_pr() {
         enforce_signing: false,
         worktree_hygiene: Arc::new(order_up_controller::WorktreeHygieneRuntime::new()),
         attempt_ceiling: Default::default(),
+        external_feedback_evaluator: None,
     };
     let registry = h.controller.config().load_registry();
 
@@ -42084,12 +42155,10 @@ mod lab_492_skill_consolidate_land_queue {
     #[tokio::test]
     async fn lab_496_cas_fast_forward_land_inspect_drift() {
         let drifted_x = "f".repeat(40);
-        // Case 4: FastForward merge-time final inspection drift (`fast_forward::land` on Tick 2):
-        // Tick 1 publishes verified candidate `H1` cleanly; on Tick 2, during `fast_forward::land`'s
-        // fresh `inspect_pr_for_landing` (after `advance_waiting_checks` passed), mutate
-        // `land_queue.rebased_head = X` while GitHub truthfully returns `H1`. Must refuse before
-        // pushing `H1` to `main`, clean proof/binding, and preserve `X`.
-        {
+        // Tick 2 inspects at waiting-check admission, when preparing to land,
+        // and after the final feedback read. Exercise drift at each of the
+        // latter two inspections while GitHub still returns the verified head.
+        for drift_at in [2, 3] {
             let h = setup_harness_with_config(
                 CoderBehavior::AddFeatureAndTest,
                 MockVerifier::enforcing_integrity_policy(),
@@ -42164,19 +42233,31 @@ mod lab_492_skill_consolidate_land_queue {
             let published_ff_head = e1.rebased_head.clone().unwrap();
             assert_ne!(published_ff_head, source_head);
 
+            let github = Arc::downgrade(&h.github);
+            let initial_reads = h.github.external_feedback_calls.load(Ordering::SeqCst);
             let land_inspect_seen = Arc::new(AtomicUsize::new(0));
             let land_inspect_seen_c = Arc::clone(&land_inspect_seen);
             let db_c = Arc::clone(&h.db);
             let drifted_c = drifted_x.clone();
             *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_call, info| {
+                let feedback_reads = github
+                    .upgrade()
+                    .unwrap()
+                    .external_feedback_calls
+                    .load(Ordering::SeqCst);
                 let land_inspect_seen_c = Arc::clone(&land_inspect_seen_c);
                 let db_c = Arc::clone(&db_c);
                 let drifted_c = drifted_c.clone();
                 Box::pin(async move {
                     let n = land_inspect_seen_c.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 2 {
-                        // Tick 2 call 1 is `advance_waiting_checks`; call 2 is
-                        // `fast_forward::land` final inspection right before `Merging`.
+                    if n == 3 {
+                        assert_eq!(
+                            feedback_reads,
+                            initial_reads + 2,
+                            "refresh must follow the final feedback page"
+                        );
+                    }
+                    if n == drift_at {
                         db_c.update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
                             id: entry_id,
                             state: LandQueueState::WaitingChecks,
@@ -42199,7 +42280,7 @@ mod lab_492_skill_consolidate_land_queue {
                 .run_tick(CancellationToken::new(), true)
                 .await
                 .unwrap();
-            assert_eq!(land_inspect_seen.load(Ordering::SeqCst), 2);
+            assert_eq!(land_inspect_seen.load(Ordering::SeqCst), 3);
             assert_eq!(
                 r2.land_merged, 0,
                 "drifted fast-forward land must never merge"

@@ -243,6 +243,10 @@ pub struct ControllerConfig {
     /// (disabled by default; fails closed when configured).
     #[serde(default)]
     pub job_events: Option<order_up_adapters::buzz::BuzzJobEventsConfig>,
+    /// Policy and optional OS-isolated read-only evaluator configuration for validating
+    /// untrusted external GitHub PR feedback before Land Queue merges.
+    #[serde(default)]
+    pub external_feedback: order_up_core::external_feedback::ExternalFeedbackConfig,
 }
 
 /// Policy governing automatic bounded coder recovery on transient failures

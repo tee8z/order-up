@@ -25,7 +25,8 @@ use crate::github::{
     parse_strict_graphql_response_bytes, parse_strict_json_page, read_commit_checks,
     test_step_regex, validate_expected_head_sha, validate_graphql_pr_number, validate_pr_lifecycle,
     verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary, CiFailureReason,
-    CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr,
+    CommitChecksReport, CreateDraftPrRequest, ExternalFeedbackAccumulator,
+    ExternalPrFeedbackSnapshot, FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr,
     OwnerReviewSummary, OwnerReviewsAccumulator, PrBranchUpdateAccepted, PrBranchUpdateInfo,
     PrLifecycleReceipt, PrMergeMethod, PullRequestState, PullRequestView, RequiredCiAccumulator,
     RequiredCiPageStep, RequiredCiReport, TestOutcome, BRANCH_PREFIXES, BRANCH_UPDATE_PR_GRAPHQL,
@@ -1158,6 +1159,31 @@ impl GitHub for HttpGitHubClient {
             .await?;
         }
         Ok(parsed.finish())
+    }
+
+    async fn external_pr_feedback(
+        &self,
+        repository: &str,
+        number: u64,
+        head: &str,
+        trusted_logins: &[String],
+    ) -> AdapterResult<ExternalPrFeedbackSnapshot> {
+        let mut acc = ExternalFeedbackAccumulator::new(repository, number, head, trusted_logins)?;
+        let pr_base = format!("repos/{repository}/pulls/{number}");
+        self.paginate_strict(&format!("{pr_base}/reviews?per_page=100"), |page| {
+            acc.ingest_reviews_page(page_array(page)?)
+        })
+        .await?;
+        self.paginate_strict(&format!("{pr_base}/comments?per_page=100"), |page| {
+            acc.ingest_inline_comments_page(page_array(page)?)
+        })
+        .await?;
+        self.paginate_strict(
+            &format!("repos/{repository}/issues/{number}/comments?per_page=100"),
+            |page| acc.ingest_conversation_comments_page(page_array(page)?),
+        )
+        .await?;
+        acc.finish()
     }
 
     async fn investigate_flaky_rerun(

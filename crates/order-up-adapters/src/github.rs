@@ -15,6 +15,7 @@ use crate::command::{run_checked, run_tail_checked, CommandRunner, CommandSpec};
 use crate::error::{AdapterError, AdapterResult};
 use order_up_core::config::RequiredActionsChecks;
 use order_up_core::expediter::parse_json_no_duplicate_keys;
+use order_up_core::external_feedback::{sha256_hex, ExternalFeedbackSourceKind};
 use order_up_core::forge::{PrRef, RepoPath};
 use order_up_core::land_queue::scrub_secrets;
 
@@ -321,6 +322,172 @@ pub struct OwnerReviewSummary {
     pub reviews: Vec<OwnerReview>,
     pub approved_at: Option<String>,
     pub ignored_non_owner: usize,
+}
+
+/// Hard upper bound on active external feedback items collected per PR snapshot.
+/// Exceeding this bound fails closed as incomplete evidence requiring trusted review.
+pub const MAX_EXTERNAL_FEEDBACK_ITEMS: usize = 200;
+
+/// Maximum UTF-8 bytes retained per external feedback item body after hashing its
+/// full validated version digest.
+pub const MAX_EXTERNAL_FEEDBACK_BODY_BYTES: usize = 16 * 1024;
+
+/// Canonical active submitted review state for external PR reviews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExternalReviewState {
+    Approved,
+    ChangesRequested,
+    Commented,
+}
+
+impl ExternalReviewState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "APPROVED",
+            Self::ChangesRequested => "CHANGES_REQUESTED",
+            Self::Commented => "COMMENTED",
+        }
+    }
+}
+
+/// Exact commit binding reported by GitHub for an external feedback item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "binding", rename_all = "snake_case")]
+pub enum FeedbackHeadBinding {
+    ExactCommit { commit_id: String },
+    Unpinned,
+}
+
+impl FeedbackHeadBinding {
+    pub fn commit_id(&self) -> Option<&str> {
+        match self {
+            Self::ExactCommit { commit_id } => Some(commit_id.as_str()),
+            Self::Unpinned => None,
+        }
+    }
+}
+
+/// One strictly validated, bounded untrusted external GitHub feedback item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalFeedbackItem {
+    pub kind: ExternalFeedbackSourceKind,
+    pub id: u64,
+    pub review_id: Option<u64>,
+    pub author: String,
+    pub state: Option<ExternalReviewState>,
+    pub head_binding: FeedbackHeadBinding,
+    pub created_at: String,
+    pub updated_at: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub path: Option<String>,
+    pub line: Option<i64>,
+    pub original_line: Option<i64>,
+    /// SHA-256 hex digest computed over the full validated item fields BEFORE body truncation.
+    pub version_digest: String,
+}
+
+impl ExternalFeedbackItem {
+    /// Compute the deterministic version digest binding exact identity, metadata,
+    /// and the full untrusted body text so any edit invalidates prior decisions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_version_digest(
+        kind: ExternalFeedbackSourceKind,
+        id: u64,
+        review_id: Option<u64>,
+        author_lower: &str,
+        state: Option<ExternalReviewState>,
+        head_binding: &FeedbackHeadBinding,
+        created_at: &str,
+        updated_at: &str,
+        path: Option<&str>,
+        line: Option<i64>,
+        original_line: Option<i64>,
+        full_body: &str,
+    ) -> String {
+        let canonical = serde_json::json!({
+            "kind": kind.as_str(),
+            "id": id,
+            "review_id": review_id,
+            "author": author_lower,
+            "state": state.map(ExternalReviewState::as_str),
+            "commit_id": head_binding.commit_id(),
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "path": path,
+            "line": line,
+            "original_line": original_line,
+            "body": full_body,
+        });
+        sha256_hex(canonical.to_string().as_bytes())
+    }
+}
+
+/// Complete, bounded, strictly validated snapshot of non-trusted external feedback
+/// across submitted PR reviews, inline review comments, and PR conversation comments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalPrFeedbackSnapshot {
+    pub repository: String,
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub items: Vec<ExternalFeedbackItem>,
+    pub ignored_trusted_count: usize,
+    pub snapshot_digest: String,
+}
+
+impl ExternalPrFeedbackSnapshot {
+    pub fn new(
+        repository: &str,
+        pr_number: u64,
+        head_sha: &str,
+        mut items: Vec<ExternalFeedbackItem>,
+        ignored_trusted_count: usize,
+    ) -> AdapterResult<Self> {
+        let repo = validate_repo_slug(repository)?;
+        if pr_number == 0 {
+            return Err(AdapterError::malformed("invalid PR number"));
+        }
+        if !is_valid_commit_sha(head_sha) {
+            return Err(AdapterError::malformed("invalid head commit SHA"));
+        }
+        if items.len() > MAX_EXTERNAL_FEEDBACK_ITEMS {
+            return Err(AdapterError::malformed(
+                "external PR feedback exceeded maximum item bound (incomplete evidence)",
+            ));
+        }
+        let head_lower = head_sha.to_ascii_lowercase();
+        items.sort_by_key(|item| (item.kind.sort_rank(), item.id));
+        let item_refs: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "kind": item.kind.as_str(),
+                    "id": item.id,
+                    "version_digest": item.version_digest,
+                })
+            })
+            .collect();
+        let digest_input = serde_json::json!({
+            "repository": repo,
+            "pr_number": pr_number,
+            "head_sha": head_lower,
+            "items": item_refs,
+        });
+        let snapshot_digest = sha256_hex(digest_input.to_string().as_bytes());
+        Ok(Self {
+            repository: repo,
+            pr_number,
+            head_sha: head_lower,
+            items,
+            ignored_trusted_count,
+            snapshot_digest,
+        })
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.items.is_empty()
+    }
 }
 
 /// Rust test that failed on attempt `N-1` and passed on attempt `N` for the same commit.
@@ -740,6 +907,22 @@ pub trait GitHub: Send + Sync {
         head: &str,
         owner: &str,
     ) -> AdapterResult<OwnerReviewSummary>;
+
+    /// Fetch bounded, strictly validated non-trusted PR feedback across submitted
+    /// PR reviews (including `COMMENTED`), inline review comments, and PR
+    /// conversation comments for the Land Queue merge gate.
+    async fn external_pr_feedback(
+        &self,
+        _repository: &str,
+        _number: u64,
+        _head: &str,
+        _trusted_logins: &[String],
+    ) -> AdapterResult<ExternalPrFeedbackSnapshot> {
+        Err(AdapterError::refused(
+            None,
+            "external PR feedback inspection is not supported by this GitHub client",
+        ))
+    }
 
     async fn investigate_flaky_rerun(
         &self,
@@ -1174,6 +1357,32 @@ fn is_valid_github_login(login: &str) -> bool {
 
 fn is_valid_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_repo_slug(repo: &str) -> AdapterResult<String> {
+    parse_repo_slug(repo)?;
+    Ok(repo.to_ascii_lowercase())
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (raw[..end].to_owned(), true)
+}
+
+// A review may consist only of inline comments. A comment itself needs
+// a body or we cannot establish what evidence was supplied.
+fn required_comment_body(obj: &serde_json::Map<String, Value>) -> AdapterResult<String> {
+    obj.get("body")
+        .and_then(Value::as_str)
+        .filter(|body| !body.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| AdapterError::malformed("missing or invalid external comment body"))
 }
 
 fn optional_json_string(
@@ -1764,6 +1973,554 @@ pub fn reduce_owner_reviews(
         seen_comments.into_values().collect(),
         ignored_non_owner,
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ValidatedExternalReview {
+    Pending(PendingExternalReview),
+    Submitted(SubmittedExternalReview),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingExternalReview {
+    id: u64,
+    login_lower: String,
+    commit_id: Option<String>,
+    body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubmittedExternalReview {
+    id: u64,
+    login_lower: String,
+    state: SubmittedReviewState,
+    commit_id: String,
+    submitted_at_utc: String,
+    updated_at_utc: String,
+    body: String,
+}
+
+impl ValidatedExternalReview {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Pending(r) => r.id,
+            Self::Submitted(r) => r.id,
+        }
+    }
+
+    fn parse_json(row: Value) -> AdapterResult<Self> {
+        let Some(obj) = row.as_object() else {
+            return Err(AdapterError::malformed("invalid external review record"));
+        };
+        let login = obj
+            .get("user")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_github_login(s))
+            .ok_or_else(|| AdapterError::malformed("invalid external review user login"))?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| AdapterError::malformed("invalid external review id"))?;
+        let state_raw = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::malformed("invalid external review state"))?;
+        let body =
+            optional_json_string(obj, "body", "invalid external review body")?.unwrap_or_default();
+        let login_lower = login.to_ascii_lowercase();
+        let is_pending_draft =
+            state_raw == "PENDING" && matches!(obj.get("submitted_at"), None | Some(Value::Null));
+        if is_pending_draft {
+            let commit_id = match obj.get("commit_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if is_valid_commit_sha(s) => Some(s.to_ascii_lowercase()),
+                _ => return Err(AdapterError::malformed("invalid external review commit_id")),
+            };
+            return Ok(Self::Pending(PendingExternalReview {
+                id,
+                login_lower,
+                commit_id,
+                body,
+            }));
+        }
+        let state = SubmittedReviewState::parse(state_raw)
+            .map_err(|_| AdapterError::malformed("invalid external review state"))?;
+        let commit_id = obj
+            .get("commit_id")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_commit_sha(s))
+            .ok_or_else(|| AdapterError::malformed("invalid external review commit_id"))?
+            .to_ascii_lowercase();
+        let submitted_raw = obj
+            .get("submitted_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AdapterError::malformed("invalid external review submitted_at"))?;
+        let submitted_at = parse_rfc3339_utc(submitted_raw)
+            .map_err(|_| AdapterError::malformed("invalid external review submitted_at"))?;
+        let submitted_at_utc = format_canonical_utc_rfc3339(submitted_at)?;
+        let updated_at_utc = match obj.get("updated_at") {
+            None | Some(Value::Null) => submitted_at_utc.clone(),
+            Some(Value::String(s)) if !s.is_empty() => {
+                let ts = parse_rfc3339_utc(s)
+                    .map_err(|_| AdapterError::malformed("invalid external review updated_at"))?;
+                format_canonical_utc_rfc3339(ts)?
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "invalid external review updated_at",
+                ))
+            }
+        };
+        Ok(Self::Submitted(SubmittedExternalReview {
+            id,
+            login_lower,
+            state,
+            commit_id,
+            submitted_at_utc,
+            updated_at_utc,
+            body,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedExternalInlineComment {
+    id: u64,
+    login_lower: String,
+    review_id: Option<u64>,
+    commit_id: Option<String>,
+    created_at_utc: String,
+    updated_at_utc: String,
+    body: String,
+    path: Option<String>,
+    line: Option<i64>,
+    original_line: Option<i64>,
+}
+
+impl ValidatedExternalInlineComment {
+    fn parse_json(row: Value) -> AdapterResult<Self> {
+        let Some(obj) = row.as_object() else {
+            return Err(AdapterError::malformed("invalid external inline comment"));
+        };
+        let login = obj
+            .get("user")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_github_login(s))
+            .ok_or_else(|| AdapterError::malformed("invalid external inline comment user login"))?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| AdapterError::malformed("invalid external inline comment id"))?;
+        let review_id = match obj.get("pull_request_review_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|&rid| rid > 0).ok_or_else(|| {
+                AdapterError::malformed("invalid external inline comment review id")
+            })?),
+        };
+        let commit_id = match obj.get("commit_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if is_valid_commit_sha(s) => Some(s.to_ascii_lowercase()),
+            _ => {
+                return Err(AdapterError::malformed(
+                    "invalid external inline comment commit_id",
+                ));
+            }
+        };
+        let created_raw = obj
+            .get("created_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AdapterError::malformed("invalid external inline comment created_at"))?;
+        let created_at = parse_rfc3339_utc(created_raw)
+            .map_err(|_| AdapterError::malformed("invalid external inline comment created_at"))?;
+        let created_at_utc = format_canonical_utc_rfc3339(created_at)?;
+        let updated_at_utc = match obj.get("updated_at") {
+            None | Some(Value::Null) => created_at_utc.clone(),
+            Some(Value::String(s)) if !s.is_empty() => {
+                let ts = parse_rfc3339_utc(s).map_err(|_| {
+                    AdapterError::malformed("invalid external inline comment updated_at")
+                })?;
+                format_canonical_utc_rfc3339(ts)?
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "invalid external inline comment updated_at",
+                ));
+            }
+        };
+        let body = required_comment_body(obj)?;
+        let path = optional_json_string(obj, "path", "invalid external inline comment path")?;
+        let line = optional_json_i64(obj, "line", "invalid external inline comment line")?;
+        let original_line = optional_json_i64(
+            obj,
+            "original_line",
+            "invalid external inline comment original_line",
+        )?;
+        Ok(Self {
+            id,
+            login_lower: login.to_ascii_lowercase(),
+            review_id,
+            commit_id,
+            created_at_utc,
+            updated_at_utc,
+            body,
+            path,
+            line,
+            original_line,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedConversationComment {
+    id: u64,
+    login_lower: String,
+    created_at_utc: String,
+    updated_at_utc: String,
+    body: String,
+}
+
+impl ValidatedConversationComment {
+    fn parse_json(row: Value) -> AdapterResult<Self> {
+        let Some(obj) = row.as_object() else {
+            return Err(AdapterError::malformed(
+                "invalid external conversation comment",
+            ));
+        };
+        let login = obj
+            .get("user")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_github_login(s))
+            .ok_or_else(|| {
+                AdapterError::malformed("invalid external conversation comment user login")
+            })?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| AdapterError::malformed("invalid external conversation comment id"))?;
+        let created_raw = obj
+            .get("created_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AdapterError::malformed("invalid external conversation comment created_at")
+            })?;
+        let created_at = parse_rfc3339_utc(created_raw).map_err(|_| {
+            AdapterError::malformed("invalid external conversation comment created_at")
+        })?;
+        let created_at_utc = format_canonical_utc_rfc3339(created_at)?;
+        let updated_at_utc = match obj.get("updated_at") {
+            None | Some(Value::Null) => created_at_utc.clone(),
+            Some(Value::String(s)) if !s.is_empty() => {
+                let ts = parse_rfc3339_utc(s).map_err(|_| {
+                    AdapterError::malformed("invalid external conversation comment updated_at")
+                })?;
+                format_canonical_utc_rfc3339(ts)?
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "invalid external conversation comment updated_at",
+                ));
+            }
+        };
+        let body = required_comment_body(obj)?;
+        Ok(Self {
+            id,
+            login_lower: login.to_ascii_lowercase(),
+            created_at_utc,
+            updated_at_utc,
+            body,
+        })
+    }
+}
+
+/// Streaming page-by-page validator and deduplicator for external PR feedback
+/// shared identically by [`GhCliClient`] and [`crate::github_http::HttpGitHubClient`].
+pub(crate) struct ExternalFeedbackAccumulator {
+    repository: String,
+    pr_number: u64,
+    head_lower: String,
+    trusted_logins_lower: BTreeSet<String>,
+    reviews_by_id: BTreeMap<u64, ValidatedExternalReview>,
+    inline_by_id: BTreeMap<u64, ValidatedExternalInlineComment>,
+    conversation_by_id: BTreeMap<u64, ValidatedConversationComment>,
+}
+
+impl ExternalFeedbackAccumulator {
+    pub(crate) fn new(
+        repository: &str,
+        pr_number: u64,
+        head: &str,
+        trusted_logins: &[String],
+    ) -> AdapterResult<Self> {
+        let repo = validate_repo_slug(repository)?;
+        if pr_number == 0 {
+            return Err(AdapterError::malformed("invalid PR number"));
+        }
+        if !is_valid_commit_sha(head) {
+            return Err(AdapterError::malformed("invalid head commit SHA"));
+        }
+        let mut trusted = BTreeSet::new();
+        for login in trusted_logins {
+            if !is_valid_github_login(login) {
+                return Err(AdapterError::malformed("invalid trusted GitHub login"));
+            }
+            trusted.insert(login.to_ascii_lowercase());
+        }
+        Ok(Self {
+            repository: repo,
+            pr_number,
+            head_lower: head.to_ascii_lowercase(),
+            trusted_logins_lower: trusted,
+            reviews_by_id: BTreeMap::new(),
+            inline_by_id: BTreeMap::new(),
+            conversation_by_id: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn ingest_reviews_page(&mut self, rows: Vec<Value>) -> AdapterResult<()> {
+        for row in rows {
+            let record = ValidatedExternalReview::parse_json(row)?;
+            if let Some(prev) = self.reviews_by_id.get(&record.id()) {
+                if prev != &record {
+                    return Err(AdapterError::malformed(
+                        "conflicting duplicate external review id",
+                    ));
+                }
+                continue;
+            }
+            self.reviews_by_id.insert(record.id(), record);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ingest_inline_comments_page(&mut self, rows: Vec<Value>) -> AdapterResult<()> {
+        for row in rows {
+            let comment = ValidatedExternalInlineComment::parse_json(row)?;
+            if let Some(prev) = self.inline_by_id.get(&comment.id) {
+                if prev != &comment {
+                    return Err(AdapterError::malformed(
+                        "conflicting duplicate external inline comment id",
+                    ));
+                }
+                continue;
+            }
+            self.inline_by_id.insert(comment.id, comment);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ingest_conversation_comments_page(
+        &mut self,
+        rows: Vec<Value>,
+    ) -> AdapterResult<()> {
+        for row in rows {
+            let comment = ValidatedConversationComment::parse_json(row)?;
+            if let Some(prev) = self.conversation_by_id.get(&comment.id) {
+                if prev != &comment {
+                    return Err(AdapterError::malformed(
+                        "conflicting duplicate external conversation comment id",
+                    ));
+                }
+                continue;
+            }
+            self.conversation_by_id.insert(comment.id, comment);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> AdapterResult<ExternalPrFeedbackSnapshot> {
+        let mut review_commits: BTreeMap<u64, String> = BTreeMap::new();
+        let mut items: Vec<ExternalFeedbackItem> = Vec::new();
+        let mut ignored_trusted_count = 0usize;
+
+        for (id, review) in self.reviews_by_id {
+            let (login, commit) = match &review {
+                ValidatedExternalReview::Pending(r) => (&r.login_lower, r.commit_id.as_ref()),
+                ValidatedExternalReview::Submitted(r) => (&r.login_lower, Some(&r.commit_id)),
+            };
+            // Inline comments may rely on the parent commit even when the
+            // review body itself is excluded from the snapshot.
+            if let Some(commit) = commit {
+                review_commits.insert(id, commit.clone());
+            }
+            if self.trusted_logins_lower.contains(login) {
+                ignored_trusted_count += 1;
+                continue;
+            }
+            let ValidatedExternalReview::Submitted(review) = review else {
+                continue;
+            };
+            let ext_state = match review.state {
+                SubmittedReviewState::Approved => ExternalReviewState::Approved,
+                SubmittedReviewState::ChangesRequested => ExternalReviewState::ChangesRequested,
+                SubmittedReviewState::Commented => ExternalReviewState::Commented,
+                SubmittedReviewState::Dismissed => continue,
+            };
+            // Always capture CHANGES_REQUESTED even if bodyless; capture COMMENTED and
+            // APPROVED review bodies when non-empty.
+            if ext_state != ExternalReviewState::ChangesRequested && review.body.trim().is_empty() {
+                continue;
+            }
+            let commit_id = review.commit_id;
+            let created_at = review.submitted_at_utc;
+            let updated_at = review.updated_at_utc;
+            let head_binding = FeedbackHeadBinding::ExactCommit { commit_id };
+            let version_digest = ExternalFeedbackItem::compute_version_digest(
+                ExternalFeedbackSourceKind::ReviewBody,
+                review.id,
+                None,
+                &review.login_lower,
+                Some(ext_state),
+                &head_binding,
+                &created_at,
+                &updated_at,
+                None,
+                None,
+                None,
+                &review.body,
+            );
+            let (body, body_truncated) =
+                truncate_utf8_bytes(&review.body, MAX_EXTERNAL_FEEDBACK_BODY_BYTES);
+            items.push(ExternalFeedbackItem {
+                kind: ExternalFeedbackSourceKind::ReviewBody,
+                id: review.id,
+                review_id: None,
+                author: review.login_lower,
+                state: Some(ext_state),
+                head_binding,
+                created_at,
+                updated_at,
+                body,
+                body_truncated,
+                path: None,
+                line: None,
+                original_line: None,
+                version_digest,
+            });
+            if items.len() > MAX_EXTERNAL_FEEDBACK_ITEMS {
+                return Err(AdapterError::malformed(
+                    "external PR feedback exceeded maximum item bound (incomplete evidence)",
+                ));
+            }
+        }
+
+        for comment in self.inline_by_id.into_values() {
+            if self.trusted_logins_lower.contains(&comment.login_lower) {
+                ignored_trusted_count += 1;
+                continue;
+            }
+            let commit_id = comment.commit_id.or_else(|| {
+                comment
+                    .review_id
+                    .and_then(|rid| review_commits.get(&rid).cloned())
+            });
+            let head_binding = match commit_id {
+                Some(commit_id) => FeedbackHeadBinding::ExactCommit { commit_id },
+                None => FeedbackHeadBinding::Unpinned,
+            };
+            let version_digest = ExternalFeedbackItem::compute_version_digest(
+                ExternalFeedbackSourceKind::InlineReviewComment,
+                comment.id,
+                comment.review_id,
+                &comment.login_lower,
+                None,
+                &head_binding,
+                &comment.created_at_utc,
+                &comment.updated_at_utc,
+                comment.path.as_deref(),
+                comment.line,
+                comment.original_line,
+                &comment.body,
+            );
+            let (body, body_truncated) =
+                truncate_utf8_bytes(&comment.body, MAX_EXTERNAL_FEEDBACK_BODY_BYTES);
+            items.push(ExternalFeedbackItem {
+                kind: ExternalFeedbackSourceKind::InlineReviewComment,
+                id: comment.id,
+                review_id: comment.review_id,
+                author: comment.login_lower,
+                state: None,
+                head_binding,
+                created_at: comment.created_at_utc,
+                updated_at: comment.updated_at_utc,
+                body,
+                body_truncated,
+                path: comment.path,
+                line: comment.line,
+                original_line: comment.original_line,
+                version_digest,
+            });
+            if items.len() > MAX_EXTERNAL_FEEDBACK_ITEMS {
+                return Err(AdapterError::malformed(
+                    "external PR feedback exceeded maximum item bound (incomplete evidence)",
+                ));
+            }
+        }
+
+        for comment in self.conversation_by_id.into_values() {
+            if self.trusted_logins_lower.contains(&comment.login_lower) {
+                ignored_trusted_count += 1;
+                continue;
+            }
+            let head_binding = FeedbackHeadBinding::Unpinned;
+            let version_digest = ExternalFeedbackItem::compute_version_digest(
+                ExternalFeedbackSourceKind::ConversationComment,
+                comment.id,
+                None,
+                &comment.login_lower,
+                None,
+                &head_binding,
+                &comment.created_at_utc,
+                &comment.updated_at_utc,
+                None,
+                None,
+                None,
+                &comment.body,
+            );
+            let (body, body_truncated) =
+                truncate_utf8_bytes(&comment.body, MAX_EXTERNAL_FEEDBACK_BODY_BYTES);
+            items.push(ExternalFeedbackItem {
+                kind: ExternalFeedbackSourceKind::ConversationComment,
+                id: comment.id,
+                review_id: None,
+                author: comment.login_lower,
+                state: None,
+                head_binding,
+                created_at: comment.created_at_utc,
+                updated_at: comment.updated_at_utc,
+                body,
+                body_truncated,
+                path: None,
+                line: None,
+                original_line: None,
+                version_digest,
+            });
+            if items.len() > MAX_EXTERNAL_FEEDBACK_ITEMS {
+                return Err(AdapterError::malformed(
+                    "external PR feedback exceeded maximum item bound (incomplete evidence)",
+                ));
+            }
+        }
+
+        ExternalPrFeedbackSnapshot::new(
+            &self.repository,
+            self.pr_number,
+            &self.head_lower,
+            items,
+            ignored_trusted_count,
+        )
+    }
 }
 
 mod commit_checks;
@@ -4328,6 +5085,31 @@ impl GitHub for GhCliClient {
             .await?;
         }
         Ok(parsed.finish())
+    }
+
+    async fn external_pr_feedback(
+        &self,
+        repository: &str,
+        number: u64,
+        head: &str,
+        trusted_logins: &[String],
+    ) -> AdapterResult<ExternalPrFeedbackSnapshot> {
+        let mut acc = ExternalFeedbackAccumulator::new(repository, number, head, trusted_logins)?;
+        let pr_base = format!("repos/{repository}/pulls/{number}");
+        self.paginate_strict(&format!("{pr_base}/reviews?per_page=100"), |page| {
+            acc.ingest_reviews_page(page_array(page)?)
+        })
+        .await?;
+        self.paginate_strict(&format!("{pr_base}/comments?per_page=100"), |page| {
+            acc.ingest_inline_comments_page(page_array(page)?)
+        })
+        .await?;
+        self.paginate_strict(
+            &format!("repos/{repository}/issues/{number}/comments?per_page=100"),
+            |page| acc.ingest_conversation_comments_page(page_array(page)?),
+        )
+        .await?;
+        acc.finish()
     }
 
     async fn investigate_flaky_rerun(
