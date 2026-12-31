@@ -263,6 +263,87 @@ impl Checkout {
     }
 }
 
+/// Inputs for preparing an isolated read-only local Cook review checkout.
+pub(crate) struct ReviewCheckoutRequest<'a> {
+    pub run_id: &'a str,
+    pub attempt: i64,
+    pub repo: &'a Path,
+    pub head: &'a str,
+    pub role: Role,
+    pub session: Uuid,
+}
+
+/// Resolve a local Cook session when running in local mode with a configured
+/// Cook launcher. Returns `Ok(None)` in remote mode or when Cook is disabled.
+pub(crate) fn session_for_runtime(
+    config: &crate::config::ControllerConfig,
+    paseo: &dyn Paseo,
+    run: Uuid,
+    attempt: i64,
+    role: Role,
+    session: Uuid,
+) -> Result<Option<Session>> {
+    if config.is_remote_runtime() {
+        return Ok(None);
+    }
+    paseo
+        .cook_launcher()
+        .map(|launcher| Session::new(launcher, run, attempt, role, session))
+        .transpose()
+}
+
+/// Prepare an isolated read-only local Cook review checkout at exact `head`
+/// when local Cook is active, or return `request.repo` directly with `None`
+/// otherwise. Rejects writable `Role::Implement`.
+pub(crate) async fn prepare_review_checkout(
+    config: &crate::config::ControllerConfig,
+    paseo: &dyn Paseo,
+    request: ReviewCheckoutRequest<'_>,
+) -> Result<(PathBuf, Option<Checkout>)> {
+    ensure!(
+        request.role != Role::Implement,
+        "Review checkouts must not use writable implement role"
+    );
+    let run_uuid = Uuid::parse_str(request.run_id)?;
+    if let Some(cook) = session_for_runtime(
+        config,
+        paseo,
+        run_uuid,
+        request.attempt,
+        request.role,
+        request.session,
+    )? {
+        let checkout = cook.prepare(request.repo, None, request.head).await?;
+        Ok((cook.path, Some(checkout)))
+    } else {
+        Ok((request.repo.to_owned(), None))
+    }
+}
+
+/// Clean up Paseo workspaces and projects associated with prepared local Cook
+/// review checkouts before dropping the checkout guards to remove directories
+/// from disk. Shared `extra_workspace_ids` are archived once on the first
+/// checkout.
+pub(crate) async fn cleanup_review_checkouts(
+    paseo: &dyn Paseo,
+    checkouts: &mut Vec<Checkout>,
+    extra_workspace_ids: &[&str],
+) {
+    let mut cleaned_shared = false;
+    for checkout in checkouts.iter() {
+        if let Some(path) = checkout.path() {
+            let batch_ws = if cleaned_shared {
+                &[][..]
+            } else {
+                extra_workspace_ids
+            };
+            cleanup_paseo_resources(paseo, path, &[], batch_ws).await;
+            cleaned_shared = true;
+        }
+    }
+    checkouts.clear();
+}
+
 /// Best-effort cleanup of Paseo agents, workspaces, and ephemeral projects tied
 /// to a throwaway local cook checkout before `Checkout::drop` deletes the
 /// directory from disk. Prevents lingering cook provider processes and `ENOENT`
@@ -467,139 +548,225 @@ mod tests {
         assert!(!target.path().join("2").exists());
     }
 
+    #[derive(Default)]
+    struct CleanupMockPaseo {
+        launcher: Option<CookLauncher>,
+        stopped: std::sync::Mutex<Vec<Uuid>>,
+        archived_agents: std::sync::Mutex<Vec<Uuid>>,
+        archived_workspaces: std::sync::Mutex<Vec<String>>,
+        archived_workspace_existed: std::sync::Mutex<Vec<(String, bool)>>,
+        deleted_projects: std::sync::Mutex<Vec<String>>,
+        deleted_project_existed: std::sync::Mutex<Vec<(String, bool)>>,
+        seen_cwds: std::sync::Mutex<Vec<PathBuf>>,
+        tracked: std::sync::Mutex<std::collections::BTreeMap<PathBuf, (String, String)>>,
+    }
+
+    impl CleanupMockPaseo {
+        fn with_launcher(launcher: Option<CookLauncher>) -> Self {
+            Self {
+                launcher,
+                ..Self::default()
+            }
+        }
+
+        fn register_checkout(&self, cwd: &Path, ws_id: &str, proj_id: &str) {
+            let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            self.tracked
+                .lock()
+                .unwrap()
+                .insert(canonical, (ws_id.to_owned(), proj_id.to_owned()));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Paseo for CleanupMockPaseo {
+        fn cook_launcher(&self) -> Option<CookLauncher> {
+            self.launcher.clone()
+        }
+        async fn providers(
+            &self,
+        ) -> order_up_adapters::AdapterResult<Vec<order_up_adapters::paseo::ProviderInfo>> {
+            Ok(vec![])
+        }
+        async fn provider_models(
+            &self,
+            _provider: &str,
+        ) -> order_up_adapters::AdapterResult<Vec<order_up_adapters::paseo::ProviderModel>>
+        {
+            Ok(vec![])
+        }
+        async fn inspect_agent(
+            &self,
+            agent_id: Uuid,
+        ) -> order_up_adapters::AdapterResult<order_up_adapters::paseo::AgentInspection> {
+            Ok(order_up_adapters::paseo::AgentInspection {
+                id: agent_id.to_string(),
+                status: "idle".into(),
+                provider: "codex".into(),
+                model: "gpt-6.2-astra".into(),
+                cwd: String::new(),
+                archived: false,
+                pending_permissions: false,
+                last_usage: None,
+                created_at: None,
+                updated_at: None,
+                workspace_id: None,
+                background: false,
+                labels: std::collections::BTreeMap::new(),
+            })
+        }
+        async fn wait_provider_failure(
+            &self,
+            _agent_id: Uuid,
+        ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::paseo::ProviderFailure>>
+        {
+            Ok(None)
+        }
+        async fn stop_agent(&self, agent_id: Uuid) -> order_up_adapters::AdapterResult<()> {
+            self.stopped.lock().unwrap().push(agent_id);
+            Ok(())
+        }
+        async fn stop_run(&self, _run_id: Uuid) -> order_up_adapters::AdapterResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn review_inventory(
+            &self,
+        ) -> order_up_adapters::AdapterResult<Vec<order_up_adapters::paseo::ReviewInventoryEntry>>
+        {
+            Ok(vec![])
+        }
+        async fn review_sessions(
+            &self,
+            _run_id: Uuid,
+            _session: Uuid,
+        ) -> order_up_adapters::AdapterResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn find_coder(
+            &self,
+            _query: &order_up_adapters::paseo::FindSessionQuery,
+        ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::paseo::ObservedSession>>
+        {
+            Ok(None)
+        }
+        async fn observe_review(
+            &self,
+            _query: &order_up_adapters::paseo::ObserveReviewQuery,
+        ) -> order_up_adapters::AdapterResult<Option<order_up_adapters::paseo::ObservedSession>>
+        {
+            Ok(None)
+        }
+        async fn agent_logs(
+            &self,
+            _agent_id: Uuid,
+            _tail: usize,
+        ) -> order_up_adapters::AdapterResult<order_up_adapters::paseo::AgentLogs> {
+            Ok(order_up_adapters::paseo::AgentLogs {
+                agent_id: None,
+                items: vec![],
+            })
+        }
+        async fn launch_coder(
+            &self,
+            _req: &order_up_adapters::paseo::LaunchCoderRequest,
+        ) -> order_up_adapters::AdapterResult<Uuid> {
+            Ok(Uuid::new_v4())
+        }
+        async fn launch_structured_review(
+            &self,
+            _req: &order_up_adapters::paseo::LaunchReviewRequest,
+        ) -> order_up_adapters::AdapterResult<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+        async fn launch_structured_turn(
+            &self,
+            _req: &order_up_adapters::paseo::LaunchStructuredTurnRequest,
+        ) -> order_up_adapters::AdapterResult<order_up_adapters::paseo::StructuredTurnResult>
+        {
+            Ok(order_up_adapters::paseo::StructuredTurnResult {
+                agent_id: None,
+                payload: serde_json::json!({}),
+            })
+        }
+        async fn archive_agent(&self, agent_id: Uuid) -> order_up_adapters::AdapterResult<()> {
+            self.archived_agents.lock().unwrap().push(agent_id);
+            Ok(())
+        }
+        async fn workspaces_for_cwd(
+            &self,
+            cwd: &Path,
+        ) -> order_up_adapters::AdapterResult<Vec<String>> {
+            let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            self.seen_cwds.lock().unwrap().push(canonical.clone());
+            let tracked = self.tracked.lock().unwrap();
+            if tracked.is_empty() {
+                return Ok(vec!["wks_review_1".into(), "wks_review_1".into()]);
+            }
+            Ok(tracked
+                .get(&canonical)
+                .map(|(ws, _)| vec![ws.clone()])
+                .unwrap_or_default())
+        }
+        async fn archive_workspace(
+            &self,
+            workspace_id: &str,
+        ) -> order_up_adapters::AdapterResult<()> {
+            let existed = self
+                .tracked
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, (ws, _))| ws == workspace_id)
+                .map(|(path, _)| path.exists())
+                .unwrap_or(true);
+            self.archived_workspaces
+                .lock()
+                .unwrap()
+                .push(workspace_id.to_owned());
+            self.archived_workspace_existed
+                .lock()
+                .unwrap()
+                .push((workspace_id.to_owned(), existed));
+            Ok(())
+        }
+        async fn projects_for_cwd(
+            &self,
+            cwd: &Path,
+        ) -> order_up_adapters::AdapterResult<Vec<String>> {
+            let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            self.seen_cwds.lock().unwrap().push(canonical.clone());
+            let tracked = self.tracked.lock().unwrap();
+            if tracked.is_empty() {
+                return Ok(vec!["prj_review_1".into(), "prj_review_1".into()]);
+            }
+            Ok(tracked
+                .get(&canonical)
+                .map(|(_, proj)| vec![proj.clone()])
+                .unwrap_or_default())
+        }
+        async fn delete_project(&self, project_id: &str) -> order_up_adapters::AdapterResult<()> {
+            let existed = self
+                .tracked
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, (_, proj))| proj == project_id)
+                .map(|(path, _)| path.exists())
+                .unwrap_or(true);
+            self.deleted_projects
+                .lock()
+                .unwrap()
+                .push(project_id.to_owned());
+            self.deleted_project_existed
+                .lock()
+                .unwrap()
+                .push((project_id.to_owned(), existed));
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn cleanup_paseo_resources_archives_agents_workspaces_and_projects_before_drop() {
-        use async_trait::async_trait;
-        use order_up_adapters::paseo::{
-            AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
-            LaunchStructuredTurnRequest, ObserveReviewQuery, ObservedSession, ProviderFailure,
-            ProviderInfo, ProviderModel, ReviewInventoryEntry, StructuredTurnResult,
-        };
-        use order_up_adapters::AdapterResult;
-        use serde_json::{json, Value};
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct CleanupMockPaseo {
-            stopped: Mutex<Vec<Uuid>>,
-            archived_agents: Mutex<Vec<Uuid>>,
-            archived_workspaces: Mutex<Vec<String>>,
-            deleted_projects: Mutex<Vec<String>>,
-            seen_cwds: Mutex<Vec<PathBuf>>,
-        }
-
-        #[async_trait]
-        impl Paseo for CleanupMockPaseo {
-            async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
-                Ok(vec![])
-            }
-            async fn provider_models(&self, _provider: &str) -> AdapterResult<Vec<ProviderModel>> {
-                Ok(vec![])
-            }
-            async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
-                Ok(AgentInspection {
-                    id: agent_id.to_string(),
-                    status: "idle".into(),
-                    provider: "codex".into(),
-                    model: "gpt-6.2-astra".into(),
-                    cwd: String::new(),
-                    archived: false,
-                    pending_permissions: false,
-                    last_usage: None,
-                    created_at: None,
-                    updated_at: None,
-                    workspace_id: None,
-                    background: false,
-                    labels: std::collections::BTreeMap::new(),
-                })
-            }
-            async fn wait_provider_failure(
-                &self,
-                _agent_id: Uuid,
-            ) -> AdapterResult<Option<ProviderFailure>> {
-                Ok(None)
-            }
-            async fn stop_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
-                self.stopped.lock().unwrap().push(agent_id);
-                Ok(())
-            }
-            async fn stop_run(&self, _run_id: Uuid) -> AdapterResult<Vec<String>> {
-                Ok(vec![])
-            }
-            async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
-                Ok(vec![])
-            }
-            async fn review_sessions(
-                &self,
-                _run_id: Uuid,
-                _session: Uuid,
-            ) -> AdapterResult<Vec<String>> {
-                Ok(vec![])
-            }
-            async fn find_coder(
-                &self,
-                _query: &FindSessionQuery,
-            ) -> AdapterResult<Option<ObservedSession>> {
-                Ok(None)
-            }
-            async fn observe_review(
-                &self,
-                _query: &ObserveReviewQuery,
-            ) -> AdapterResult<Option<ObservedSession>> {
-                Ok(None)
-            }
-            async fn agent_logs(&self, _agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
-                Ok(AgentLogs {
-                    agent_id: None,
-                    items: vec![],
-                })
-            }
-            async fn launch_coder(&self, _req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
-                Ok(Uuid::new_v4())
-            }
-            async fn launch_structured_review(
-                &self,
-                _req: &LaunchReviewRequest,
-            ) -> AdapterResult<Value> {
-                Ok(json!({}))
-            }
-            async fn launch_structured_turn(
-                &self,
-                _req: &LaunchStructuredTurnRequest,
-            ) -> AdapterResult<StructuredTurnResult> {
-                Ok(StructuredTurnResult {
-                    agent_id: None,
-                    payload: json!({}),
-                })
-            }
-            async fn archive_agent(&self, agent_id: Uuid) -> AdapterResult<()> {
-                self.archived_agents.lock().unwrap().push(agent_id);
-                Ok(())
-            }
-            async fn workspaces_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
-                self.seen_cwds.lock().unwrap().push(cwd.to_path_buf());
-                Ok(vec!["wks_review_1".into(), "wks_review_1".into()])
-            }
-            async fn archive_workspace(&self, workspace_id: &str) -> AdapterResult<()> {
-                self.archived_workspaces
-                    .lock()
-                    .unwrap()
-                    .push(workspace_id.to_owned());
-                Ok(())
-            }
-            async fn projects_for_cwd(&self, cwd: &Path) -> AdapterResult<Vec<String>> {
-                self.seen_cwds.lock().unwrap().push(cwd.to_path_buf());
-                Ok(vec!["prj_review_1".into(), "prj_review_1".into()])
-            }
-            async fn delete_project(&self, project_id: &str) -> AdapterResult<()> {
-                self.deleted_projects
-                    .lock()
-                    .unwrap()
-                    .push(project_id.to_owned());
-                Ok(())
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let canonical = std::fs::canonicalize(dir.path()).unwrap();
         let mock = CleanupMockPaseo::default();
@@ -648,5 +815,192 @@ mod tests {
             );
             assert_eq!(err.to_string(), format!("Invalid cook attempt {invalid}"));
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_and_cleanup_review_checkouts_enforce_read_only_identity_permissions_fallback_and_cleanup_order(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("controller.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({ "state": tmp.path().join("state"), "owner": "alice" }).to_string(),
+        )
+        .unwrap();
+        let mut config = crate::config::ControllerConfig::from_json_file(&cfg_path).unwrap();
+
+        let repo = tmp.path().join("source-repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&repo, &["config", "user.name", "Test"]).unwrap();
+        fs::write(repo.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+        let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let cook_root = tmp.path().join("cook-root");
+        fs::create_dir_all(&cook_root).unwrap();
+        let paseo = CleanupMockPaseo::with_launcher(Some(CookLauncher {
+            root: cook_root.clone(),
+            collector: tmp.path().join("collector"),
+        }));
+        let run_uuid = Uuid::new_v4();
+        let run_id = run_uuid.to_string();
+        fn make_req<'a>(
+            run_id: &'a str,
+            attempt: i64,
+            repo: &'a Path,
+            head: &'a str,
+            role: Role,
+            session: Uuid,
+        ) -> ReviewCheckoutRequest<'a> {
+            ReviewCheckoutRequest {
+                run_id,
+                attempt,
+                repo,
+                head,
+                role,
+                session,
+            }
+        }
+
+        // 1) Read-only review helper rejects writable `Role::Implement` without creating a checkout,
+        //    while `session_for_runtime` continues to support coding (`Role::Implement`).
+        let impl_session = Uuid::new_v4();
+        assert!(
+            session_for_runtime(&config, &paseo, run_uuid, 1, Role::Implement, impl_session)
+                .unwrap()
+                .is_some()
+        );
+        assert!(prepare_review_checkout(
+            &config,
+            &paseo,
+            make_req(&run_id, 1, &repo, &head, Role::Implement, impl_session),
+        )
+        .await
+        .is_err());
+        assert!(!cook_root
+            .join(&run_id)
+            .join("1")
+            .join("implement")
+            .join(impl_session.to_string())
+            .exists());
+
+        // 2) `Role::Review` and `Role::SecondReview` preserve exact session identity, read-only
+        //    group permissions (`0o750`, no group/world write bits), and exact HEAD.
+        let mut checkouts = Vec::new();
+        let mut cwds = Vec::new();
+        for (role, role_dir, ws_id, proj_id) in [
+            (Role::Review, "review", "wks_primary", "prj_primary"),
+            (
+                Role::SecondReview,
+                "second-review",
+                "wks_second",
+                "prj_second",
+            ),
+        ] {
+            let session = Uuid::new_v4();
+            let (cwd, guard) = prepare_review_checkout(
+                &config,
+                &paseo,
+                make_req(&run_id, 1, &repo, &head, role, session),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                cwd,
+                cook_root
+                    .join(&run_id)
+                    .join("1")
+                    .join(role_dir)
+                    .join(session.to_string())
+            );
+            assert_ne!(cwd, repo);
+            let mode = fs::symlink_metadata(&cwd).unwrap().permissions().mode();
+            assert_eq!(mode & 0o022, 0);
+            assert_eq!(mode & 0o077, 0o050);
+            assert_eq!(
+                String::from_utf8(git(&cwd, &["rev-parse", "HEAD"]).unwrap())
+                    .unwrap()
+                    .trim(),
+                head
+            );
+            paseo.register_checkout(&cwd, ws_id, proj_id);
+            checkouts.push(guard.expect("local Cook review checkout guard"));
+            cwds.push(cwd);
+        }
+
+        // 3) Cleanup archives shared workspace once + per-checkout workspaces/projects while
+        //    each checkout still exists on disk, then removes all checkout directories.
+        cleanup_review_checkouts(&paseo, &mut checkouts, &["wks_shared_bg"]).await;
+        assert!(checkouts.is_empty());
+        assert!(cwds.iter().all(|p| !p.exists()));
+        let archived = paseo.archived_workspace_existed.lock().unwrap().clone();
+        assert_eq!(
+            archived
+                .iter()
+                .filter(|(ws, _)| ws == "wks_shared_bg")
+                .count(),
+            1,
+            "shared workspace must be archived once across batch: {archived:?}"
+        );
+        assert!(archived.contains(&("wks_primary".into(), true)));
+        assert!(archived.contains(&("wks_second".into(), true)));
+        let deleted = paseo.deleted_project_existed.lock().unwrap().clone();
+        assert!(deleted.contains(&("prj_primary".into(), true)));
+        assert!(deleted.contains(&("prj_second".into(), true)));
+
+        // 4) Bad head, invalid run UUID, and out-of-bounds attempt fail closed with no leftover dir.
+        for (bad_run, bad_attempt, bad_head) in [
+            (
+                run_id.as_str(),
+                1,
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            ),
+            ("not-a-uuid", 1, head.as_str()),
+            (run_id.as_str(), 0, head.as_str()),
+        ] {
+            let sess = Uuid::new_v4();
+            assert!(prepare_review_checkout(
+                &config,
+                &paseo,
+                make_req(bad_run, bad_attempt, &repo, bad_head, Role::Review, sess),
+            )
+            .await
+            .is_err());
+            assert!(!cook_root
+                .join(bad_run)
+                .join(bad_attempt.to_string())
+                .join("review")
+                .join(sess.to_string())
+                .exists());
+        }
+
+        // 5) Cook-disabled and remote runtime fall back to `repo` with `None`.
+        let no_cook_paseo = CleanupMockPaseo::with_launcher(None);
+        let (plain_cwd, plain_guard) = prepare_review_checkout(
+            &config,
+            &no_cook_paseo,
+            make_req(&run_id, 1, &repo, &head, Role::Review, Uuid::new_v4()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain_cwd, repo);
+        assert!(plain_guard.is_none());
+
+        config.runtime = order_up_core::config::RuntimeMode::Remote;
+        let (remote_cwd, remote_guard) = prepare_review_checkout(
+            &config,
+            &paseo,
+            make_req(&run_id, 1, &repo, &head, Role::Review, Uuid::new_v4()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote_cwd, repo);
+        assert!(remote_guard.is_none());
     }
 }

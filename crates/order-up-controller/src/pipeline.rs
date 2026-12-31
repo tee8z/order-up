@@ -1687,13 +1687,14 @@ impl PipelineContext {
         role: crate::cook::Role,
         session: Uuid,
     ) -> Result<Option<crate::cook::Session>> {
-        if self.is_remote_runtime() {
-            return Ok(None);
-        }
-        self.paseo
-            .cook_launcher()
-            .map(|launcher| crate::cook::Session::new(launcher, run, attempt, role, session))
-            .transpose()
+        crate::cook::session_for_runtime(
+            &self.config,
+            self.paseo.as_ref(),
+            run,
+            attempt,
+            role,
+            session,
+        )
     }
 
     fn local_coder(
@@ -1722,14 +1723,23 @@ impl PipelineContext {
         session: Uuid,
         checkouts: &mut Vec<crate::cook::Checkout>,
     ) -> Result<PathBuf> {
-        if let Some(cook) =
-            self.cook_session(Uuid::parse_str(&run.id)?, run.attempt, role, session)?
-        {
-            checkouts.push(cook.prepare(repo, None, head).await?);
-            Ok(cook.path)
-        } else {
-            Ok(repo.to_owned())
+        let (path, checkout) = crate::cook::prepare_review_checkout(
+            &self.config,
+            self.paseo.as_ref(),
+            crate::cook::ReviewCheckoutRequest {
+                run_id: &run.id,
+                attempt: run.attempt,
+                repo,
+                head,
+                role,
+                session,
+            },
+        )
+        .await?;
+        if let Some(checkout) = checkout {
+            checkouts.push(checkout);
         }
+        Ok(path)
     }
 
     pub fn run_work_dir(&self, run_id: &str, attempt: i64) -> PathBuf {
@@ -8949,20 +8959,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await;
             }
             let extra_ws: Vec<&str> = tracked_review_workspace_id.as_deref().into_iter().collect();
-            let mut cleaned_shared = false;
-            for checkout in checkouts.iter() {
-                if let Some(path) = checkout.path() {
-                    let batch_ws = if cleaned_shared {
-                        &[][..]
-                    } else {
-                        &extra_ws[..]
-                    };
-                    crate::cook::cleanup_paseo_resources(self.paseo.as_ref(), path, &[], batch_ws)
-                        .await;
-                    cleaned_shared = true;
-                }
-            }
-            checkouts.clear();
+            crate::cook::cleanup_review_checkouts(self.paseo.as_ref(), checkouts, &extra_ws).await;
         }
 
         review_outcome
@@ -11711,20 +11708,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
         if !checkouts.is_empty() {
             let extra_ws: Vec<&str> = workspace_id.into_iter().collect();
-            let mut cleaned_shared = false;
-            for checkout in checkouts.iter() {
-                if let Some(path) = checkout.path() {
-                    let batch_ws = if cleaned_shared {
-                        &[][..]
-                    } else {
-                        &extra_ws[..]
-                    };
-                    crate::cook::cleanup_paseo_resources(self.paseo.as_ref(), path, &[], batch_ws)
-                        .await;
-                    cleaned_shared = true;
-                }
-            }
-            checkouts.clear();
+            crate::cook::cleanup_review_checkouts(self.paseo.as_ref(), checkouts, &extra_ws).await;
         }
     }
 
