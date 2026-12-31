@@ -15,8 +15,8 @@
 let
   inherit (pkgs) lib;
   useMbx = cacheBackend == "mbx" && mbxPackage != null;
-  browserDriver = import ./kitchen-browser.nix { inherit pkgs source; };
   orderUpVerifier = pkgs.callPackage ./order-up-verifier-package.nix { };
+  browserDriver = import ./kitchen-browser.nix { inherit pkgs orderUpVerifier; };
   baseRuntimePath = "/run/current-system/sw/bin:${lib.makeBinPath [ pkgs.git pkgs.bash pkgs.coreutils pkgs.python3 pkgs.nix pkgs.gnutar pkgs.zstd pkgs.sccache pkgs.clang pkgs.mold ]}";
   expoPath =
     if useMbx

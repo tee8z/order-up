@@ -1,16 +1,10 @@
-{ pkgs, source }:
+{ pkgs, orderUpVerifier }:
 let
   inherit (pkgs) lib;
   fontConfig = pkgs.makeFontsConf {
     fontDirectories = [ pkgs.dejavu_fonts ];
     impureFontDirectories = [ ];
     includes = [ ];
-  };
-  browsers = pkgs.playwright-driver.selectBrowsers {
-    withChromium = false;
-    withFirefox = false;
-    withWebkit = false;
-    withFfmpeg = false;
   };
   isolation = ''
     --unshare-all --die-with-parent --new-session --cap-drop ALL \
@@ -33,7 +27,6 @@ in pkgs.writeShellScript "order-up-evaluate-browser" ''
     --ro-bind "$work" /app --chdir /app \
     --ro-bind ${fontConfig} /etc/fonts/fonts.conf --setenv FONTCONFIG_FILE /etc/fonts/fonts.conf \
     --setenv ORDER_UP_BROWSER_APP ${start} \
-    --setenv ORDER_UP_PLAYWRIGHT_CORE ${pkgs.playwright-driver} \
-    --setenv PLAYWRIGHT_BROWSERS_PATH ${browsers} \
-    -- ${pkgs.nodejs}/bin/node ${source}/browser-driver.cjs "$@"
+    --setenv ORDER_UP_CHROMIUM_BIN ${pkgs.chromium}/bin/chromium \
+    -- ${orderUpVerifier}/bin/order-up-verifier browser-driver "$@"
 ''

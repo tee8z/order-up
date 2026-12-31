@@ -113,7 +113,10 @@
           # The Paseo plugin directory.
           plugin = pkgs.runCommand "order-up-plugin" { } "cp -r ${./plugin} $out";
           verifier = import ./nix/verifier.nix { inherit pkgs; source = ./kitchen; };
-          browser-driver = import ./nix/kitchen-browser.nix { inherit pkgs; source = ./kitchen; };
+          browser-driver = import ./nix/kitchen-browser.nix {
+            inherit pkgs;
+            orderUpVerifier = order-up-verifier;
+          };
           coder-login = import ./nix/order-up-cook-login.nix { inherit pkgs; };
           inherit order-up-board order-up-server order-up-verifier order-up-autodeploy order-up-gate order-up-fleet lab-gate lific;
           paseo = daemon;

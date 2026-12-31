@@ -131,11 +131,11 @@ pub fn valid_step(step: &Value) -> bool {
     if expected_len == 2 && !obj.contains_key("value") {
         return false;
     }
-    for v in obj.values() {
+    for (k, v) in obj {
         let Some(s) = v.as_str() else {
             return false;
         };
-        if s.is_empty() || s.chars().count() > 500 {
+        if s.is_empty() || s.chars().count() > 500 || (k != "value" && s.trim().is_empty()) {
             return false;
         }
     }
@@ -249,7 +249,7 @@ pub fn validate_review_command(payload: &Value, expected: &BTreeSet<String>) -> 
             anyhow!("Expected a declared criterion or up to twelve browser steps starting at a local page")
         })?;
         ensure!(
-            !s.is_empty() && s.chars().count() <= 300,
+            !s.trim().is_empty() && s.chars().count() <= 300,
             "Expected a declared criterion or up to twelve browser steps starting at a local page"
         );
     }
@@ -575,5 +575,29 @@ mod tests {
             &expected
         )
         .is_err());
+
+        // Playwright locators (role=, text=, xpath=, chained >>, pseudo-classes) remain valid.
+        let playwright_app = json!({
+            "start": ["./server"],
+            "ready_url": "http://127.0.0.1:9301/ready",
+            "criteria": {
+                "locators": [
+                    {"open": "/"},
+                    {"fill": "//input[@id='name']", "value": "order up"},
+                    {"click": "form >> role=button[name=\"Save\"]"},
+                    {"expect_text": "p:has-text(\"Saved\")", "value": "Saved"}
+                ]
+            }
+        });
+        validate_app(&playwright_app).unwrap();
+        validate_review_command(
+            &json!({
+                "op": "try",
+                "steps": [{"open": "/"}, {"click": "text=Save"}],
+                "inspect": "data-testid=result"
+            }),
+            &expected,
+        )
+        .unwrap();
     }
 }

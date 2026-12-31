@@ -161,7 +161,9 @@ let
                     )
                     results = list(map(json.loads, response.splitlines()))
                     assert results[0] == results[1] == {"step": 0}, results
-                    assert results[2]["step"] == 0 and "Waiting" in results[2]["text"], results
+                    assert results[2] == {"error": "invalid_input"}, results
+                    assert results[3]["step"] == 0 and "Waiting" in results[3]["text"], results
+                    assert results[4]["step"] == 0 and "Saved OrderUp" in results[4]["text"], results
                 finally:
                     stop_evt.set()
                     with open(fifo, "w") as w:
@@ -175,7 +177,10 @@ in pkgs.testers.runNixOSTest {
   name = "order-up-browser-acceptance";
   nodes.machine = {
     imports = [ kitchenModule ];
-    services.order-up = { enable = true; user = "operator"; };
+    services.order-up = {
+      enable = true;
+      user = "operator";
+    };
     system.stateVersion = "26.05";
     virtualisation.memorySize = 1792;
     services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" ''
@@ -188,7 +193,9 @@ in pkgs.testers.runNixOSTest {
       if touch .git/order-up-browser/forged.json 2>/dev/null; then exit 1; fi
       ask '{"op":"check","criterion":"page"}'
       ask '{"op":"check","criterion":"save"}'
+      ask '{"op":"try","steps":[]}'
       ask '{"op":"try","steps":[{"open":"/"}],"inspect":"#result"}'
+      ask '{"op":"try","steps":[{"open":"/"},{"fill":"//input[@id=\"name\"]","value":"OrderUp"},{"click":"form >> role=button[name=\"Save\"]"},{"expect_text":"p:has-text(\"Saved OrderUp\")","value":"Saved OrderUp"}],"inspect":"text=Saved OrderUp"}'
     '';
     services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     users.users.operator.isNormalUser = true;
