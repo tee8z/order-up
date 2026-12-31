@@ -151,16 +151,22 @@ pub(super) async fn advance_waiting_checks(
                     &required,
                 )
                 .await;
-                checks_report = Some((report, fetched_at));
+                checks_report = Some(Ok((report, fetched_at)));
             }
-            // The gate below re-fetches and propagates; only the recording is
-            // lost, which is what best-effort means.
-            Err(error) => tracing::warn!(
-                repo = entry.repository,
-                pr = entry.pr_number,
-                error = %error,
-                "order-up observed CI: checks fetch failed, timing history has a gap"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    repo = entry.repository,
+                    pr = entry.pr_number,
+                    error = %error,
+                    "order-up observed CI: checks fetch failed, timing history has a gap"
+                );
+                // Never replace malformed evidence with a green read in the
+                // same poll. Other fetch errors still allow the gate to retry.
+                // With no named gate this remains strictly observational.
+                if matches!(error, AdapterError::Malformed { .. }) {
+                    checks_report = Some(Err(error));
+                }
+            }
         }
     }
     let mut live_info = info;
@@ -249,7 +255,7 @@ pub(super) async fn advance_waiting_checks(
         // on the stale answer could dequeue a PR with CHECKS_FAILED that would
         // have passed, which branch protection does not catch. A slow poll pays
         // for a second request; a fast one, the common case, still makes one.
-        let report = match checks_report {
+        let report = match checks_report.transpose()? {
             Some((report, fetched_at)) if fetched_at.elapsed() <= MAX_SHARED_REPORT_AGE => report,
             _ => {
                 deps.github

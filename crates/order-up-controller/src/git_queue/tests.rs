@@ -782,12 +782,15 @@ struct ReadOnlyForge {
 #[async_trait]
 impl CommandRunner for ReadOnlyForge {
     async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
-        if spec.args[..2] == ["api", "--paginate"] {
-            // Read-only observed-CI poll (check-runs): the forge reports no jobs.
-            return Ok(success(String::new()));
-        }
-        if spec.args[1].ends_with("/status") {
-            return Ok(success(r#"{"statuses":[]}"#.to_owned()));
+        if spec.args[..2] == ["api", "--include"] {
+            let url = spec.args.last().unwrap();
+            let body = if url.ends_with("/check-runs?per_page=100") {
+                json!({"total_count": 0, "check_runs": []})
+            } else {
+                assert!(url.ends_with("/status?per_page=100"));
+                json!({"sha": run(&self.bare, &["rev-parse", "topic"]), "state":"pending", "total_count":0, "statuses":[]})
+            };
+            return Ok(success(format!("HTTP/2 200 OK\r\n\r\n{body}")));
         }
         if spec.args.first().map(String::as_str) == Some("api")
             && spec.args.get(1).is_some_and(|a| a.contains("/statuses/"))

@@ -1766,12 +1766,18 @@ pub fn reduce_owner_reviews(
     ))
 }
 
-/// Decode a strict UTF-8 JSON array response page while rejecting duplicate object keys.
-pub(crate) fn parse_strict_json_array_bytes(bytes: &[u8]) -> AdapterResult<Vec<Value>> {
+mod commit_checks;
+pub(crate) use commit_checks::read_commit_checks;
+
+/// Decode the original bytes before any transport or reducer can collapse duplicate keys.
+pub(crate) fn parse_strict_json_page(bytes: &[u8]) -> AdapterResult<Value> {
     let raw = std::str::from_utf8(bytes)
         .map_err(|_| AdapterError::malformed("Invalid UTF-8 JSON response body from GitHub"))?;
-    let page = parse_json_no_duplicate_keys(raw)
-        .map_err(|_| AdapterError::malformed("Invalid owner review JSON from GitHub"))?;
+    parse_json_no_duplicate_keys(raw)
+        .map_err(|_| AdapterError::malformed("Invalid JSON response from GitHub"))
+}
+
+pub(crate) fn page_array(page: Value) -> AdapterResult<Vec<Value>> {
     let Value::Array(arr) = page else {
         return Err(AdapterError::malformed(
             "GitHub paginated endpoint returned non-array",
@@ -2995,64 +3001,70 @@ fn iso_field(run: &Value, key: &str) -> Option<String> {
 /// Parse GitHub REST `/commits/{head}/check-runs` and `/commits/{head}/status`
 /// payloads into a deduplicated [`CommitChecksReport`].
 ///
-/// When a check run or status context appears multiple times (e.g. reruns), the
-/// highest `id` (or latest array entry when ids are equal/absent) wins so reruns
-/// supersede earlier failed attempts. Check runs are keyed by `(name, app id)`, so
-/// another app's run with the same name never supersedes a GitHub Actions run.
+/// Project already validated rows. REST callers must use `read_commit_checks` first.
+/// Reruns supersede older IDs within the same (exact name, app) pair. A legacy
+/// context is independent even when its name matches a check run.
 pub fn parse_commit_checks(
     check_runs_payload: &Value,
     combined_status_payload: Option<&Value>,
 ) -> CommitChecksReport {
-    let mut latest_runs: BTreeMap<(String, Option<u64>), (u64, &Value)> = BTreeMap::new();
-    if let Some(runs) = check_runs_payload
-        .get("check_runs")
-        .and_then(Value::as_array)
-    {
-        for run in runs {
-            let Some(name) = run
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let id = run.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let key = (
-                name.to_owned(),
-                run.pointer("/app/id").and_then(Value::as_u64),
-            );
-            match latest_runs.get(&key) {
-                Some((prev_id, _)) if *prev_id > id => {}
-                _ => {
-                    latest_runs.insert(key, (id, run));
-                }
+    fn rows(v: &Value) -> &[Value] {
+        v.as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+    project_commit_checks(
+        rows(&check_runs_payload["check_runs"]),
+        combined_status_payload
+            .map(|v| rows(&v["statuses"]))
+            .unwrap_or_default(),
+    )
+}
+
+fn project_commit_checks(runs: &[Value], statuses: &[Value]) -> CommitChecksReport {
+    // Only a known app can supersede its own previous attempt. Two missing
+    // app IDs provide no evidence that the runs came from the same source.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Source {
+        App(u64),
+        Unattributed(usize),
+    }
+
+    let mut latest_runs: BTreeMap<(String, Source), (u64, &Value)> = BTreeMap::new();
+    for (index, run) in runs.iter().enumerate() {
+        let Some(name) = run
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let id = run.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let source = run
+            .pointer("/app/id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .map_or(Source::Unattributed(index), Source::App);
+        let key = (name.to_owned(), source);
+        match latest_runs.get(&key) {
+            Some((prev_id, _)) if *prev_id > id => {}
+            _ => {
+                latest_runs.insert(key, (id, run));
             }
         }
     }
 
     let mut report = CommitChecksReport::default();
-    let mut seen_names: BTreeSet<String> = BTreeSet::new();
 
-    for ((name, app_id), (_, run)) in latest_runs {
-        seen_names.insert(name.clone());
-        let status = run
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("queued")
-            .to_ascii_lowercase();
-        let conclusion = run
-            .get("conclusion")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
+    for ((name, source), (_, run)) in latest_runs {
+        let status = run["status"].as_str().unwrap_or("queued");
+        let conclusion = run["conclusion"].as_str();
         let details_url = run.get("details_url").and_then(Value::as_str);
-        if app_id == Some(ACTIONS_APP_ID) && run["name"] == name {
+        if matches!(source, Source::App(ACTIONS_APP_ID)) {
             report.actions_runs.insert(
                 name.clone(),
                 ActionsCheckRun {
                     head_sha: run["head_sha"].as_str().unwrap_or_default().to_owned(),
-                    status: status.clone(),
-                    conclusion: conclusion.clone(),
+                    status: status.to_owned(),
+                    conclusion: conclusion.map(str::to_owned),
                     check_run_id: run.get("id").and_then(Value::as_u64),
                     workflow_run_id: details_url
                         .and_then(|u| url_number_after(u, "/actions/runs/")),
@@ -3066,7 +3078,7 @@ pub fn parse_commit_checks(
             report.pending.push(name);
             continue;
         }
-        match conclusion.as_deref() {
+        match conclusion {
             Some("success" | "neutral" | "skipped") => report.passed.push(name),
             Some(bad) => {
                 let details_url = run
@@ -3104,51 +3116,45 @@ pub fn parse_commit_checks(
         }
     }
 
-    if let Some(statuses) = combined_status_payload
-        .and_then(|v| v.get("statuses"))
-        .and_then(Value::as_array)
-    {
-        for st in statuses {
-            let Some(context) = st
-                .get("context")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if seen_names.contains(context) {
-                continue;
-            }
-            seen_names.insert(context.to_owned());
-            let state = st
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_ascii_lowercase();
-            match state.as_str() {
-                "success" => report.passed.push(context.to_owned()),
-                "pending" => report.pending.push(context.to_owned()),
-                bad => {
-                    let details_url = st
-                        .get("target_url")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let summary = st
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    report.failed.push(FailedCheckDetail {
-                        name: context.to_owned(),
-                        conclusion: bad.to_owned(),
-                        details_url,
-                        summary,
-                    });
-                }
+    let mut seen_names = BTreeSet::new();
+    for st in statuses {
+        let Some(context) = st
+            .get("context")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if !seen_names.insert(context) {
+            continue;
+        }
+        let state = st
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_ascii_lowercase();
+        match state.as_str() {
+            "success" => report.passed.push(context.to_owned()),
+            "pending" => report.pending.push(context.to_owned()),
+            bad => {
+                let details_url = st
+                    .get("target_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let summary = st
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                report.failed.push(FailedCheckDetail {
+                    name: context.to_owned(),
+                    conclusion: bad.to_owned(),
+                    details_url,
+                    summary,
+                });
             }
         }
     }
@@ -3786,13 +3792,9 @@ impl GhCliClient {
         }
     }
 
-    async fn paginate_array_strict<F>(
-        &self,
-        initial_path: &str,
-        mut on_page: F,
-    ) -> AdapterResult<()>
+    async fn paginate_strict<F>(&self, initial_path: &str, mut on_page: F) -> AdapterResult<()>
     where
-        F: FnMut(Vec<Value>) -> AdapterResult<()>,
+        F: FnMut(Value) -> AdapterResult<()>,
     {
         let initial_url = canonical_pagination_url(&format!(
             "{CLI_GITHUB_API_BASE_URL}/{}",
@@ -3825,8 +3827,7 @@ impl GhCliClient {
             let out = run_checked(self.runner.as_ref(), spec).await?;
             let (link_headers, body_bytes) = parse_gh_include_response(&out.stdout)?;
             let link_next = parse_next_link_values(&link_headers, CLI_GITHUB_API_BASE_URL)?;
-            let arr = parse_strict_json_array_bytes(body_bytes)?;
-            on_page(arr)?;
+            on_page(parse_strict_json_page(body_bytes)?)?;
             if let Some(candidate) = link_next {
                 next_url = Some(canonical_pagination_url(&candidate)?);
             }
@@ -4291,14 +4292,14 @@ impl GitHub for GhCliClient {
     ) -> AdapterResult<OwnerReviewSummary> {
         let mut reviews = OwnerReviewsAccumulator::new(head, owner)?;
         let base_endpoint = format!("repos/{repository}/pulls/{number}");
-        self.paginate_array_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
-            reviews.ingest_page(page)
+        self.paginate_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
+            reviews.ingest_page(page_array(page)?)
         })
         .await?;
         let mut parsed = reviews.finish_reviews();
         if parsed.needs_inline_comments() {
-            self.paginate_array_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
-                parsed.ingest_comment_page(page)
+            self.paginate_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
+                parsed.ingest_comment_page(page_array(page)?)
             })
             .await?;
         }
@@ -4757,39 +4758,16 @@ impl GitHub for GhCliClient {
         repository: &str,
         head: &str,
     ) -> AdapterResult<CommitChecksReport> {
-        let check_runs_lines = self
-            .run_gh_lines(
-                vec![
-                    "api".into(),
-                    "--paginate".into(),
-                    format!("repos/{repository}/commits/{head}/check-runs?per_page=100"),
-                    "--jq".into(),
-                    ".check_runs[] | @json".into(),
-                ],
-                Duration::from_secs(30),
-            )
+        read_commit_checks(repository, head, |path| async move {
+            let mut pages = Vec::new();
+            self.paginate_strict(&path, |page| {
+                pages.push(page);
+                Ok(())
+            })
             .await?;
-        let mut runs = Vec::new();
-        for line in check_runs_lines.lines() {
-            if !line.trim().is_empty() {
-                let row: Value = serde_json::from_str(line).map_err(|err| {
-                    AdapterError::malformed(format!("invalid check run JSON line: {err}"))
-                })?;
-                runs.push(row);
-            }
-        }
-        let check_runs = serde_json::json!({ "check_runs": runs });
-        let combined_status = self
-            .run_gh_json(
-                vec![
-                    "api".into(),
-                    format!("repos/{repository}/commits/{head}/status"),
-                ],
-                self.default_timeout,
-                None,
-            )
-            .await?;
-        Ok(parse_commit_checks(&check_runs, Some(&combined_status)))
+            Ok(pages)
+        })
+        .await
     }
 }
 

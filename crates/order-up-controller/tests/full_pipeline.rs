@@ -1950,6 +1950,8 @@ struct MockGitHub {
     ci_report: Mutex<RequiredCiReport>,
     commit_checks_report: Mutex<CommitChecksReport>,
     commit_checks_fail: AtomicBool,
+    commit_checks_errors: Mutex<std::collections::VecDeque<(String, AdapterError)>>,
+    commit_checks_reads: Mutex<Vec<(String, usize)>>,
     owner_review_summary: Mutex<OwnerReviewSummary>,
     flaky_matches: Mutex<Vec<FlakyTestMatch>>,
     bare_repo: Mutex<Option<PathBuf>>,
@@ -1999,6 +2001,8 @@ impl MockGitHub {
             ci_report: Mutex::new(RequiredCiReport::default()),
             commit_checks_report: Mutex::new(CommitChecksReport::default()),
             commit_checks_fail: AtomicBool::new(false),
+            commit_checks_errors: Mutex::default(),
+            commit_checks_reads: Mutex::default(),
             owner_review_summary: Mutex::new(OwnerReviewSummary::default()),
             flaky_matches: Mutex::new(Vec::new()),
             bare_repo: Mutex::new(None),
@@ -2052,6 +2056,16 @@ impl GitHub for MockGitHub {
         _repository: &str,
         head: &str,
     ) -> AdapterResult<CommitChecksReport> {
+        self.commit_checks_reads.lock().unwrap().push((
+            head.to_owned(),
+            self.inspect_pr_calls.load(Ordering::SeqCst),
+        ));
+        {
+            let mut errors = self.commit_checks_errors.lock().unwrap();
+            if errors.front().is_some_and(|(target, _)| target == head) {
+                return Err(errors.pop_front().unwrap().1);
+            }
+        }
         if self.commit_checks_fail.load(Ordering::SeqCst) {
             return Err(AdapterError::unavailable("commit checks unavailable"));
         }
@@ -9843,8 +9857,7 @@ async fn land_queue_exec_error_retry_accounting_fails_closed_when_settings_write
     close_writer(h.writer).await;
 }
 
-#[tokio::test]
-async fn land_queue_named_actions_check_blocks_merge_when_live_job_is_missing() {
+async fn queued_named_check(dry_run: bool) -> (TestHarness, String) {
     let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
         MockVerifier::new(true),
@@ -9855,6 +9868,7 @@ async fn land_queue_named_actions_check_blocks_merge_when_live_job_is_missing() 
         |cfg| {
             cfg.runtime = order_up_core::config::RuntimeMode::Remote;
             cfg.github_write_enabled = true;
+            cfg.land_dry_run = dry_run;
             cfg.remote_ci_required_actions_check = Some("CI Result".into());
         },
     )
@@ -9869,7 +9883,236 @@ async fn land_queue_named_actions_check_blocks_merge_when_live_job_is_missing() 
         "feat: require actions",
     );
     register_open_pr(&h.github, 945, "feat/named-check", &head);
+    if dry_run {
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&945)
+            .unwrap()
+            .review_decision = LandingReviewDecision::Approved;
+    }
     queue_pr(&h, 945).await;
+    (h, head)
+}
+
+fn assert_named_check_no_writes(h: &TestHarness, main: &str, head: &str) {
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]),
+        main
+    );
+    assert_eq!(
+        git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/feat/named-check"]),
+        head
+    );
+    assert_eq!(h.github.set_status_calls.load(Ordering::SeqCst), 0);
+    assert!(h.github.statuses.lock().unwrap().is_empty());
+    assert!(h.github.merged_prs.lock().unwrap().is_empty());
+    assert!(h.github.merge_methods.lock().unwrap().is_empty());
+    assert!(h.github.branch_updates.lock().unwrap().is_empty());
+    assert!(h.github.comments.lock().unwrap().is_empty());
+    assert!(h.verifier.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn named_gate_invalid_review_stops_before_rebase_or_malformed_checks_read() {
+    for dry_run in [false, true] {
+        let (h, head) = queued_named_check(dry_run).await;
+        let main = push_file_commit(
+            &h.bare_repo,
+            "main",
+            None,
+            "src/new.rs",
+            "pub fn new() {}\n",
+            "feat: advance main",
+        );
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&945)
+            .unwrap()
+            .review_decision = LandingReviewDecision::Invalid;
+        h.github.commit_checks_errors.lock().unwrap().push_back((
+            head.clone(),
+            AdapterError::malformed("incomplete commit checks"),
+        ));
+        let before = h.github.inspect_pr_calls.load(Ordering::SeqCst);
+        let tick = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let entry = land_entry(&h, 945).await;
+        assert_eq!((tick.land_merged, tick.land_dequeued), (0, 0));
+        assert_eq!(entry.state, LandQueueState::Queued, "{entry:?}");
+        assert!(!entry.reason.contains("DRY_RUN_SIMULATED"));
+        assert_eq!(h.github.inspect_pr_calls.load(Ordering::SeqCst), before + 1);
+        assert!(h.github.commit_checks_reads.lock().unwrap().is_empty());
+        assert_eq!(h.github.commit_checks_errors.lock().unwrap().len(), 1);
+        assert_named_check_no_writes(&h, &main, &head);
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn named_gate_invalid_review_holds_malformed_then_green_on_initial_and_refreshed_inspection()
+{
+    for (dry_run, refresh) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (h, head) = queued_named_check(dry_run).await;
+        let main = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let entry = land_entry(&h, 945).await;
+        // A waiting batch can predate the named gate. Seed its exact receipt so
+        // the refresh case must revalidate the real base and policy before a
+        // second inspection. New named-gate admissions are singletons.
+        let batch = "prior-batch";
+        assert!(h
+            .db
+            .update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+                id: entry.id,
+                state: LandQueueState::WaitingChecks,
+                rebased_head: Some(head.clone()),
+                patch_id: None,
+                reason: Some("waiting for named checks".into()),
+                failing_checks: None,
+                batch_id: refresh.then(|| Some(batch.to_owned())),
+                failure_card: None,
+            })
+            .await
+            .unwrap());
+        if refresh {
+            let policy = order_up_controller::stages::plan_from_repo_with_fallback(
+                &TokioCommandRunner::new(),
+                &h.bare_repo,
+                &main,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            h.db.set_setting(
+                format!("land_batch_waiting_receipt:{}", entry.id),
+                json!({
+                    "batch_id": batch,
+                    "verified_head": head,
+                    "expected_base_tree": git_stdout(&h.bare_repo, &["rev-parse", "main^{tree}"]),
+                    "policy_hash": policy.hash,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        h.github
+            .commit_checks_report
+            .lock()
+            .unwrap()
+            .actions_runs
+            .insert(
+                "CI Result".into(),
+                observed_actions_run(9001, "completed", Some("success")),
+            );
+        // Each poll gets one observation, after inspection one. Invalid
+        // holds even with green evidence. With approval restored the same
+        // malformed observation must reach the usual retry path, not refetch.
+        for (invalid, malformed) in [(true, true), (true, false), (false, true)] {
+            if malformed {
+                h.github.commit_checks_errors.lock().unwrap().push_back((
+                    head.clone(),
+                    AdapterError::malformed("incomplete commit checks"),
+                ));
+            }
+            let first = h.github.inspect_pr_calls.load(Ordering::SeqCst) + 1;
+            let last = first + usize::from(refresh);
+            *h.github.inspect_pr_async_hook.lock().unwrap() =
+                Some(Arc::new(move |call, mut info| {
+                    Box::pin(async move {
+                        assert_eq!(info.number, 945);
+                        info.review_decision = if invalid && call == last {
+                            LandingReviewDecision::Invalid
+                        } else {
+                            LandingReviewDecision::Approved
+                        };
+                        info
+                    })
+                }));
+            let tick = h
+                .controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            let after = land_entry(&h, 945).await;
+            assert_eq!((tick.land_merged, tick.land_dequeued), (0, 0), "{after:?}");
+            assert_eq!(after.state, LandQueueState::WaitingChecks, "{after:?}");
+            assert!(!after.reason.contains("DRY_RUN_SIMULATED"));
+            if invalid {
+                assert_eq!(after.reason, "waiting for named checks");
+            } else {
+                assert!(after
+                    .reason
+                    .contains("Transient waiting_checks poll error (attempt 1/"));
+                assert!(after.reason.contains("incomplete commit checks"));
+            }
+            assert_eq!(h.github.inspect_pr_calls.load(Ordering::SeqCst), last);
+            assert_eq!(
+                std::mem::take(&mut *h.github.commit_checks_reads.lock().unwrap()),
+                [(head.clone(), first)]
+            );
+            assert!(h.github.commit_checks_errors.lock().unwrap().is_empty());
+            assert_named_check_no_writes(&h, &main, &head);
+        }
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn incomplete_commit_checks_block_named_gate_on_observation_and_refetch_even_in_dry_run() {
+    for (dry_run, refetch) in [(false, false), (false, true), (true, false)] {
+        let (h, head) = queued_named_check(dry_run).await;
+        // A subsequent read would be green. A malformed observation must not
+        // get replaced by that read in the same admission attempt.
+        h.github
+            .commit_checks_report
+            .lock()
+            .unwrap()
+            .actions_runs
+            .insert(
+                "CI Result".into(),
+                observed_actions_run(9001, "completed", Some("success")),
+            );
+        {
+            let mut errors = h.github.commit_checks_errors.lock().unwrap();
+            if refetch {
+                errors.push_back((
+                    head.clone(),
+                    AdapterError::unavailable("transient observation error"),
+                ));
+            }
+            errors.push_back((head, AdapterError::malformed("incomplete commit checks")));
+        }
+        let result = h
+            .controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let entry = land_entry(&h, 945).await;
+        assert!(
+            h.github.commit_checks_errors.lock().unwrap().is_empty(),
+            "{entry:?}"
+        );
+        assert!(
+            entry.reason.contains("incomplete commit checks"),
+            "{entry:?}"
+        );
+        assert_eq!(result.land_merged, 0);
+        assert!(h.github.merged_prs.lock().unwrap().is_empty());
+        assert!(observed_intervals(&h).await.is_empty());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
+async fn land_queue_named_actions_check_blocks_merge_when_live_job_is_missing() {
+    let (h, _) = queued_named_check(false).await;
     // Mock verification passed and the PR has no failing required checks,
     // but the live commit report has no Actions success.
     let result = h
@@ -21199,6 +21442,15 @@ enabled = true
     // Part 2: Qualifying small PR enrolls immediately, then `main` CI turns red BEFORE `merge_pr`:
     // `verify_land_policy_for_merge` catches it right before `merge_pr` and dequeues with
     // `Auto-merge skipped [pause_on_main_red]`, leaving PR Open with zero merges!
+    assert_main_ci_blocks_landing(false).await;
+}
+
+#[tokio::test]
+async fn incomplete_commit_checks_pause_auto_merge_on_main_branch_lookup() {
+    assert_main_ci_blocks_landing(true).await;
+}
+
+async fn assert_main_ci_blocks_landing(incomplete: bool) {
     let h2 = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     *h2.paseo.agent_log_items.lock().unwrap() = vec![json!({
         "type": "assistant_message",
@@ -21251,16 +21503,22 @@ enabled = true
         "qualifying PR must enroll into LandQueue"
     );
 
-    // Flip `main` CI red AFTER enrollment, before LandQueue merges PR #42!
-    h2.github.commit_checks_report.lock().unwrap().failed.push(
-        order_up_adapters::github::FailedCheckDetail {
-            name: "ci/main-test".to_owned(),
-            conclusion: "failure".to_owned(),
-            details_url: None,
-            summary: None,
-        },
-    );
-
+    if incomplete {
+        h2.github.commit_checks_errors.lock().unwrap().push_back((
+            "main".into(),
+            AdapterError::malformed("incomplete commit checks"),
+        ));
+    } else {
+        // Flip `main` CI red AFTER enrollment, before LandQueue merges PR #42!
+        h2.github.commit_checks_report.lock().unwrap().failed.push(
+            order_up_adapters::github::FailedCheckDetail {
+                name: "ci/main-test".to_owned(),
+                conclusion: "failure".to_owned(),
+                details_url: None,
+                summary: None,
+            },
+        );
+    }
     for _ in 0..8 {
         h2.controller
             .run_tick(CancellationToken::new(), true)
@@ -21297,6 +21555,13 @@ enabled = true
         h2.github.merged_prs.lock().unwrap().is_empty(),
         "PR must NOT merge while main CI is red"
     );
+    if incomplete {
+        assert!(h2.github.commit_checks_errors.lock().unwrap().is_empty());
+        assert!(
+            final_entries[0].reason.contains("incomplete commit checks"),
+            "{final_entries:?}"
+        );
+    }
     close_writer(h2.writer).await;
 }
 

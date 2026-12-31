@@ -1348,6 +1348,24 @@ fn shared_corpus() -> Vec<SharedFixture> {
     ]
 }
 
+#[path = "owner_reviews/commit_checks.rs"]
+mod commit_checks;
+
+fn http_fixture_client(base: String) -> HttpGitHubClient {
+    HttpGitHubClient::new(HttpGitHubConfig {
+        api_base_url: base,
+        graphql_url: None,
+        token: Some("test-read-token".to_owned()),
+        read_token_file: None,
+        owner_read_token_files: BTreeMap::new(),
+        repository_write_token_files: BTreeMap::new(),
+        write_token_file: None,
+        timeout: Duration::from_secs(10),
+        read_only: true,
+    })
+    .unwrap()
+}
+
 #[tokio::test]
 async fn owner_reviews_shared_fixture_corpus_matches_across_cli_and_http() {
     for fixture in shared_corpus() {
@@ -1374,18 +1392,7 @@ async fn owner_reviews_shared_fixture_corpus_matches_across_cli_and_http() {
 
         // 2. HTTP transport
         let (base, http_reqs, handle) = spawn_http_fixture_server(fixture.pages.clone()).await;
-        let http = HttpGitHubClient::new(HttpGitHubConfig {
-            api_base_url: base,
-            graphql_url: None,
-            token: Some("test-read-token".to_owned()),
-            read_token_file: None,
-            owner_read_token_files: BTreeMap::new(),
-            repository_write_token_files: BTreeMap::new(),
-            write_token_file: None,
-            timeout: Duration::from_secs(10),
-            read_only: true,
-        })
-        .unwrap();
+        let http = http_fixture_client(base);
         let http_res = http
             .owner_reviews(REPO, PR_NUM, &fixture.head, fixture.owner)
             .await;
