@@ -622,3 +622,124 @@ test("CatchupBoard: mixed Ask + Unstick, Open-thread Ask + approve_pass footer, 
   assert.equal(flattenStyle(approveBtn.props.style).backgroundColor, "transparent");
   renderer.unmount();
 });
+
+const { Expediter } = await import("../client/expediter.tsx");
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function deck(t) {
+  paseoClient.__clearRpcMocks();
+  const items = ["A", "B", "C", "D"].map((runId) => ({
+    runId,
+    action: runId === "C" ? "publish" : "decide",
+    stage: "needs_you",
+    title: "Task " + runId,
+  }));
+  const visible = items.slice(0, 3).concat(items[1]);
+  const renderer = createRenderer(() =>
+    React.createElement(Expediter, { items, visible, c: COLORS, refresh() {}, openTask() {}, openAgent() {} }),
+  );
+  t.after(() => {
+    renderer.unmount();
+    paseoClient.__clearRpcMocks();
+  });
+  const button = (label) =>
+    collectNodes(renderer.render(), (n) => n.props?.accessibilityLabel === label)[0]?.props;
+  const tap = (label) => {
+    const props = button(label);
+    assert.ok(props && !props.disabled, label + " should be actionable");
+    props.onPress();
+  };
+  return { button, tap, render: renderer.render, text: () => nodeText(renderer.render()), visible };
+}
+
+test("Expediter only suggests on review, skips and returns to a draft, sends once and advances", async (t) => {
+  const { tap, button, render, text, visible } = deck(t);
+  const requests = [],
+    replies = [];
+  paseoClient.__setRpcMock("order-up.expediter.question", async ({ runId }) => {
+    requests.push(runId);
+    return {
+      prompt: "Question " + runId,
+      revision: runId,
+      mode: "chat",
+      conversation: "origin",
+      options: [],
+      recommendation: runId === "B" ? "Keep owners" : null,
+    };
+  });
+  paseoClient.__setRpcMock("order-up.expediter.advice", async () => ({
+    answer: "Split the work",
+    reason: "Both are overloaded.",
+  }));
+  paseoClient.__setRpcMock("order-up.expediter.answer", async (input) => {
+    replies.push(input);
+    return "sent";
+  });
+  assert.match(text(), /Review 2 questions/);
+  assert.equal(requests.length, 0);
+  tap("Review 2 questions");
+  render();
+  await tick();
+  assert.match(text(), /Question 1 of 2.*Question A.*Model recommendation.*Split the work.*Both are overloaded/);
+  tap("Write my own");
+  collectNodes(render(), (n) => n.type === "TextInput")[0].props.onChangeText("Change priority");
+  tap("Skip");
+  render();
+  await tick();
+  assert.match(text(), /Question B.*Keep owners/);
+  assert.doesNotMatch(text(), /Change priority/);
+  visible.reverse();
+  assert.match(text(), /Question B/);
+  tap("Previous");
+  render();
+  await tick();
+  assert.equal(collectNodes(render(), (n) => n.type === "TextInput")[0].props.value, "Change priority");
+  assert.deepEqual(replies, []);
+  tap("Cancel");
+  const send = button("Send recommendation");
+  send.onPress();
+  send.onPress();
+  assert.equal(button("Skip").disabled, true);
+  await tick();
+  render();
+  await tick();
+  assert.deepEqual(replies, [{ runId: "A", revision: "A", answer: "Split the work" }]);
+  assert.match(text(), /Sent to the original chat.*Question B/);
+});
+
+test("Expediter stays on a stale question, keeps hosted answers out of direct RPC and treats unbound runs as read only", async (t) => {
+  const { tap, button, render, text } = deck(t);
+  const direct = [];
+  paseoClient.__setRpcMock("order-up.expediter.question", async ({ runId }) => ({
+    prompt: "Question " + runId,
+    revision: runId,
+    mode: runId === "A" ? "direct" : "inspect",
+    conversation: null,
+    direct: runId === "A" ? { kind: "question", questionId: "old" } : null,
+    options: ["Leave as is"],
+  }));
+  paseoClient.__setRpcMock("order-up.expediter.advice", async () => {
+    throw new Error("private detail");
+  });
+  paseoClient.__setRpcMock("order-up.thread.run.reply", async (input) => {
+    direct.push(input);
+    return { status: "stale" };
+  });
+  tap("Review 2 questions");
+  render();
+  await tick();
+  assert.match(text(), /Recommendation unavailable/);
+  tap("Write my own");
+  collectNodes(render(), (n) => n.type === "TextInput")[0].props.onChangeText("  Another answer ");
+  tap("Send answer");
+  await tick();
+  assert.deepEqual(direct, [{ target: { kind: "question", questionId: "old" }, answer: "Another answer" }]);
+  assert.match(text(), /Question A.*question changed/);
+  assert.doesNotMatch(text(), /private detail/);
+  tap("Skip");
+  render();
+  await tick();
+  assert.match(text(), /No linked chat/);
+  assert.equal(button("Write my own"), undefined);
+  assert.equal(button("Send recommendation"), undefined);
+});

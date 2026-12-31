@@ -21,6 +21,7 @@ import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeA
   encodeProjectGroup, encodeWorkspaceGroup} from "./andon-view";
 import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
+import {Expediter} from "./expediter";
 import {FocusStrip} from "./focus-strip";
 import {focusBoard,focusProjects,staleObservation,type Section} from "./focus";
 import {applyChoice,pruneChoices,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice} from "./focus-settings";
@@ -710,6 +711,10 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             ? "Confirm reset of Now choices for all hosts on this device"
             : "Reset invalid Now settings"}</Text>
         </Pressable>}
+        {section === "now" && !stale && <Expediter key={host.id}
+          items={boardData?.needsYou ?? []} visible={catchupModel.byBucket.needs_you}
+          c={c} openAgent={openAgent} openTask={openTask} openHistory={openHistoryByRun}
+          refresh={() => {void shown.refetch();}}/>}
         <ProjectFilterStrip
           projects={projectSummaries}
           selectedKey={activeFilter}

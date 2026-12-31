@@ -1,3 +1,4 @@
+import { registerExpediter } from "./server/expediter";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { orderUpDelivery } from "./shared/delivery";
 import { deliveryTimes } from "./server/delivery";
@@ -87,6 +88,7 @@ import {
   catchupUncheckHandler,
 } from "./server/catchup";
 export default function contribute(server: PluginServerContext) {
+  registerExpediter(server);
   server.handle(kitchenRpc, request);
   server.handle(orderUpDelivery, deliveryTimes);
   server.handle(orderUpSnapshot, decisionBoard);

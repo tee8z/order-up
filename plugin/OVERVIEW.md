@@ -30,6 +30,17 @@ See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fle
 Choose different model families for the Line Cook and Sous Chef. The Head Chef coordinates runs. The Expeditor checks each candidate.
 Production releases require separate approval.
 
+## Review worker questions in Expediter
+
+Open **Now → Expediter → Review questions**. The deck follows the current project filter.
+Each card shows one pending question. Choose **Send recommendation**, select an alternative or write your own reply.
+**Skip** leaves the question open. **Previous** returns to the prior card.
+
+When a suggestion is missing, a read-only decision model receives the scrubbed title, question and options.
+Opening the deck requests advice for the current question and prepares the next card. A model failure leaves manual answers available.
+Hosted replies go through the original chat. The question remains on Now until the worker receives the answer.
+Protected questions require their original discussion. An unlinked task stays read-only.
+
 ## Follow a run in chat
 
 Select **Details** on a managed run card. **Route** shows the stations reached in each

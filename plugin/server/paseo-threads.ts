@@ -1421,7 +1421,7 @@ export function makePaseoReconcileAdapter(
   };
 }
 
-async function fetchRunSnapshot(
+export async function fetchRunSnapshot(
   runId: string,
   env: NodeJS.ProcessEnv = process.env,
   feedbackOnly = false,
