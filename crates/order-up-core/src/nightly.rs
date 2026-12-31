@@ -185,6 +185,10 @@ pub struct NightlySweepState {
     /// Latest sweep-level error summary (bounded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sweep_error: Option<String>,
+    /// Last target preempted by `lab-gate` so the next sweep rotates past it
+    /// instead of starving later due targets on repeated preemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_after_target: Option<String>,
 }
 
 impl NightlySweepState {
@@ -362,6 +366,38 @@ impl NightlySweepState {
             log_path: update.log_path,
         };
         self.targets.insert(update.target_id, state);
+    }
+
+    /// Records that `target_id` was preempted by higher-priority `lab-gate` work so
+    /// the next sweep starts after it without marking `target_id` failed or errored.
+    pub fn record_deferred(&mut self, target_id: &str) {
+        self.resume_after_target = Some(target_id.to_owned());
+    }
+
+    /// Clears any preemption rotation cursor once a sweep completes without deferral.
+    pub fn clear_resume_after(&mut self) -> bool {
+        self.resume_after_target.take().is_some()
+    }
+
+    /// Returns `target_ids` in fair sweep order, rotating past `resume_after_target`
+    /// when a prior pass was preempted.
+    pub fn ordered_target_ids<'a>(
+        &self,
+        target_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<&'a str> {
+        let mut sorted: Vec<&'a str> = target_ids.into_iter().collect();
+        sorted.sort_unstable();
+        let Some(after) = self.resume_after_target.as_deref() else {
+            return sorted;
+        };
+        let split = sorted.partition_point(|id| *id <= after);
+        if split == 0 || split == sorted.len() {
+            return sorted;
+        }
+        let mut rotated = Vec::with_capacity(sorted.len());
+        rotated.extend_from_slice(&sorted[split..]);
+        rotated.extend_from_slice(&sorted[..split]);
+        rotated
     }
 
     /// Records that `target_id` currently declares no runnable `scheduled` stages so it
@@ -543,5 +579,46 @@ mod tests {
         assert!(!st.targets.contains_key("stale-red"));
         assert!(!st.skipped_next_check_unix.contains_key("stale-skip"));
         assert!(!st.retain_enrolled_targets(["demo"]));
+    }
+
+    #[test]
+    fn ordered_target_ids_rotates_fairly_after_preemption() {
+        let mut st = NightlySweepState::default();
+        assert_eq!(
+            st.ordered_target_ids(["gamma", "alpha", "beta"]),
+            vec!["alpha", "beta", "gamma"]
+        );
+
+        st.record_deferred("alpha");
+        assert_eq!(
+            st.ordered_target_ids(["gamma", "alpha", "beta"]),
+            vec!["beta", "gamma", "alpha"]
+        );
+
+        st.record_deferred("beta");
+        assert_eq!(
+            st.ordered_target_ids(["gamma", "alpha", "beta"]),
+            vec!["gamma", "alpha", "beta"]
+        );
+
+        // Cursor at last target wraps cleanly back to start.
+        st.record_deferred("gamma");
+        assert_eq!(
+            st.ordered_target_ids(["gamma", "alpha", "beta"]),
+            vec!["alpha", "beta", "gamma"]
+        );
+
+        // Cursor survives JSON round-trip and clears cleanly.
+        let val = serde_json::to_value(&st).unwrap();
+        let reloaded = NightlySweepState::from_setting(Some(val));
+        assert_eq!(reloaded.resume_after_target.as_deref(), Some("gamma"));
+        assert!(st.clear_resume_after());
+        assert_eq!(st.resume_after_target, None);
+
+        // Legacy persisted JSON without `resume_after_target` loads cleanly and omits the field when unset.
+        let legacy = NightlySweepState::from_setting(Some(serde_json::json!({ "targets": {} })));
+        assert_eq!(legacy.resume_after_target, None);
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("resume_after_target").is_none());
     }
 }

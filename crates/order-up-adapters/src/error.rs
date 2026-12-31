@@ -83,6 +83,11 @@ pub enum AdapterError {
     #[error("{operation} cancelled")]
     Cancelled { operation: String },
 
+    /// A bumpable `lab-gate` verification lease was preempted by higher-priority host work.
+    /// Never evidence about the candidate; defer cleanly and retry when the host is idle.
+    #[error("verification preempted by higher-priority lab-gate work: {reason}")]
+    Preempted { reason: String },
+
     /// Local filesystem or OS error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -133,7 +138,10 @@ impl AdapterError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable { .. } | Self::Timeout { .. } | Self::SandboxInfra { .. }
+            Self::Unavailable { .. }
+                | Self::Timeout { .. }
+                | Self::SandboxInfra { .. }
+                | Self::Preempted { .. }
         )
     }
 

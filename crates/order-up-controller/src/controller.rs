@@ -1869,12 +1869,20 @@ impl Controller {
             self.queue_nightly_regression_fixes(&registry, &outcomes)
                 .await;
         }
+        let deferred = outcomes
+            .iter()
+            .any(|o| matches!(o, crate::nightly::NightlyTargetRunOutcome::Deferred { .. }));
         let now_secs = self.deps.db.now().unix_timestamp();
-        let next_due = state.next_due_unix(
-            registry.targets.keys().map(String::as_str),
-            now_secs,
-            interval,
-        );
+        let next_due = if deferred {
+            const NIGHTLY_PREEMPT_RETRY_SECS: i64 = 60;
+            Some(now_secs.saturating_add(NIGHTLY_PREEMPT_RETRY_SECS.min(interval)))
+        } else {
+            state.next_due_unix(
+                registry.targets.keys().map(String::as_str),
+                now_secs,
+                interval,
+            )
+        };
         self.lock_tick_state().next_nightly_check_unix =
             next_due.or_else(|| Some(now_secs.saturating_add(interval)));
         Ok(outcomes)

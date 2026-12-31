@@ -1914,11 +1914,24 @@ pub trait Verifier: Send + Sync {
     ) -> AdapterResult<VerificationOutcome>;
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestVerifierGateConfig {
+    home: PathBuf,
+    owner: String,
+    memory_limit_gb: Option<usize>,
+    host: Option<order_up_gate::slots::HostMemory>,
+    policy_path: Option<PathBuf>,
+    poll_interval: Duration,
+}
+
 /// Production verifier runner invoking `/run/wrappers/bin/sudo -k -n -u order-up-expo <verifier>`
 /// (or a custom argv in tests).
 #[derive(Debug, Clone)]
 pub struct KitchenCheckRunner {
     command: VerifierCommand,
+    #[cfg(test)]
+    test_gate: Option<TestVerifierGateConfig>,
 }
 
 impl KitchenCheckRunner {
@@ -1932,6 +1945,8 @@ impl KitchenCheckRunner {
         command.resolve()?;
         Ok(Self {
             command: VerifierCommand::SystemLink(command),
+            #[cfg(test)]
+            test_gate: None,
         })
     }
 
@@ -1941,7 +1956,19 @@ impl KitchenCheckRunner {
         }
         Ok(Self {
             command: VerifierCommand::Explicit(argv),
+            #[cfg(test)]
+            test_gate: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_argv_and_test_gate(
+        argv: Vec<String>,
+        gate: TestVerifierGateConfig,
+    ) -> AdapterResult<Self> {
+        let mut runner = Self::with_argv(argv)?;
+        runner.test_gate = Some(gate);
+        Ok(runner)
     }
 
     /// The argv the next probe or run would use.
@@ -1973,6 +2000,7 @@ enum VerifierGateOutcome {
     Finished(VerifierGateFinished),
     TimedOut(VerifierGateTimedOut),
     Cancelled,
+    Bumped,
 }
 
 const VERIFIER_SIGTERM_GRACE: Duration = Duration::from_secs(15);
@@ -2295,14 +2323,105 @@ struct VerifierGateLease {
     limit_s: u64,
     /// Enforced unit `MemoryMax` ceiling (GiB), distinct from the admission reservation.
     memory_limit_gb: Option<usize>,
+    /// Optional `pool/bump-<owner>.json` marker watched when this lease is bumpable.
+    bump_marker: Option<PathBuf>,
     drain_target: Option<TransientVerifierUnit>,
     drain_poll_interval: Duration,
     terminal_recorded: bool,
 }
 
+enum BumpMarkerProbe {
+    Absent,
+    Present(String),
+    IoError(std::io::Error),
+}
+
+fn probe_and_remove_bump_marker(marker: &Path) -> BumpMarkerProbe {
+    let meta = match std::fs::symlink_metadata(marker) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return BumpMarkerProbe::Absent;
+        }
+        Err(err) => return BumpMarkerProbe::IoError(err),
+    };
+    if !meta.file_type().is_file() {
+        return BumpMarkerProbe::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "lab-gate bump marker `{}` is not a regular file",
+                marker.display()
+            ),
+        ));
+    }
+    let raw = match std::fs::read_to_string(marker) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return BumpMarkerProbe::Absent;
+        }
+        Err(err) => return BumpMarkerProbe::IoError(err),
+    };
+    let parsed = match serde_json::from_str::<order_up_gate::slots::BumpMarker>(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return BumpMarkerProbe::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "malformed lab-gate bump marker `{}`: {err}",
+                    marker.display()
+                ),
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(marker);
+    let reason = match parsed {
+        order_up_gate::slots::BumpMarker {
+            by: Some(by),
+            project: Some(project),
+            ..
+        } => format!("yielded to {by} ({project})"),
+        order_up_gate::slots::BumpMarker { by: Some(by), .. } => format!("yielded to {by}"),
+        order_up_gate::slots::BumpMarker {
+            project: Some(project),
+            ..
+        } => format!("yielded to higher-priority work ({project})"),
+        _ => "yielded to higher-priority lab-gate work".to_string(),
+    };
+    BumpMarkerProbe::Present(reason)
+}
+
+async fn wait_for_bump_marker(marker: Option<PathBuf>, poll_interval: Duration) {
+    let Some(marker) = marker else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let interval = poll_interval
+        .min(Duration::from_millis(250))
+        .max(Duration::from_millis(10));
+    loop {
+        match std::fs::symlink_metadata(&marker) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            // Wake on both marker arrival and non-NotFound I/O errors so the caller
+            // inspects and surfaces read/metadata failures distinctly.
+            Ok(_) | Err(_) => return,
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 impl VerifierGateLease {
     fn attach_drain_target(&mut self, transient: TransientVerifierUnit) {
         self.drain_target = Some(transient);
+    }
+
+    fn bump_marker_path(&self) -> Option<PathBuf> {
+        self.bump_marker.clone()
+    }
+
+    fn probe_bump_marker(&self) -> BumpMarkerProbe {
+        match self.bump_marker.as_deref() {
+            Some(marker) => probe_and_remove_bump_marker(marker),
+            None => BumpMarkerProbe::Absent,
+        }
     }
 
     fn record_terminal(&mut self, outcome: VerifierGateOutcome) {
@@ -2355,6 +2474,9 @@ impl VerifierGateLease {
                 order_up_gate::history::CancelledEvent {
                     during: Some(order_up_gate::history::GateLifecyclePhase::Running),
                 },
+            ),
+            VerifierGateOutcome::Bumped => order_up_gate::history::GateHistoryEvent::Bumped(
+                order_up_gate::history::BumpedEvent {},
             ),
         };
         order_up_gate::history::record(&self.home, &self.owner, event);
@@ -2451,6 +2573,19 @@ impl SupervisedVerifier {
 
     fn transient(&self) -> Option<&TransientVerifierUnit> {
         self.transient.as_ref()
+    }
+
+    fn bump_marker_path(&self) -> Option<PathBuf> {
+        self.gate_lease
+            .as_ref()
+            .and_then(VerifierGateLease::bump_marker_path)
+    }
+
+    fn probe_bump_marker(&self) -> BumpMarkerProbe {
+        match self.gate_lease.as_ref() {
+            Some(lease) => lease.probe_bump_marker(),
+            None => BumpMarkerProbe::Absent,
+        }
     }
 
     /// Record that the launcher process has already been reaped so any
@@ -2608,6 +2743,50 @@ where
     }
 }
 
+/// Select a low-priority bumpable classification for scheduled background verifier
+/// sweeps so deploys, releases, hotfixes, and blocked normal PR checks preempt them.
+fn scheduled_gate_classification(
+    policy: &order_up_gate::slots::GatePolicy,
+    base: order_up_gate::slots::Classification,
+) -> order_up_gate::slots::Classification {
+    let default_priority = policy.default_priority();
+    if base.bumpable && base.priority < default_priority {
+        return order_up_gate::slots::Classification {
+            bumps: Vec::new(),
+            ..base
+        };
+    }
+    if let Some(campaign) = policy.classes.get("campaign") {
+        if campaign.bumpable && campaign.units.is_empty() && campaign.priority < default_priority {
+            return order_up_gate::slots::Classification {
+                class: "campaign".to_string(),
+                priority: campaign.priority,
+                bumpable: true,
+                bumps: Vec::new(),
+            };
+        }
+    }
+    if let Some((name, entry)) = policy
+        .classes
+        .iter()
+        .filter(|(_, c)| c.bumpable && c.units.is_empty() && c.priority < default_priority)
+        .min_by_key(|(name, c)| (c.priority, name.as_str()))
+    {
+        return order_up_gate::slots::Classification {
+            class: name.clone(),
+            priority: entry.priority,
+            bumpable: true,
+            bumps: Vec::new(),
+        };
+    }
+    order_up_gate::slots::Classification {
+        class: "scheduled".to_string(),
+        priority: base.priority.min(default_priority).saturating_sub(1),
+        bumpable: true,
+        bumps: Vec::new(),
+    }
+}
+
 /// Acquire a `lab-gate` admission slot before spawning a production verifier
 /// so `order-up-expo` never overlaps with an `--exclusive` builder gate or
 /// exceeds live available host RAM.
@@ -2622,13 +2801,39 @@ async fn acquire_verifier_gate_lease_in(
     host_override: Option<order_up_gate::slots::HostMemory>,
     poll_interval: Duration,
 ) -> AdapterResult<VerifierGateLease> {
+    acquire_verifier_gate_lease_with_policy(
+        home,
+        owner,
+        memory_limit_gb,
+        request,
+        timeout,
+        cancel,
+        host_override,
+        None,
+        poll_interval,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_verifier_gate_lease_with_policy(
+    home: &Path,
+    owner: &str,
+    memory_limit_gb: Option<usize>,
+    request: &VerifierRequest,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    host_override: Option<order_up_gate::slots::HostMemory>,
+    policy_override: Option<&Path>,
+    poll_interval: Duration,
+) -> AdapterResult<VerifierGateLease> {
     use order_up_gate::history::{
         self, AdmittedEvent, CancelledEvent, ErrorEvent, GateHistoryEvent, GateLifecyclePhase,
         QueuedEvent, WaitingEvent,
     };
     use order_up_gate::slots::{
-        classify, gate_admission, gate_budget, gate_request, load_policy, monotonic_ns, AdmitError,
-        RequestedLane, StageContract, DEFAULT_UNMEASURED_MEMORY_GB,
+        bump_marker, classify, gate_admission, gate_budget, gate_request, load_policy,
+        monotonic_ns, AdmitError, RequestedLane, StageContract, DEFAULT_UNMEASURED_MEMORY_GB,
     };
 
     if cancel.is_cancelled() {
@@ -2644,12 +2849,18 @@ async fn acquire_verifier_gate_lease_in(
         });
     }
 
+    let is_scheduled = request.phase == VerifierPhase::Scheduled;
+    let requested_lane = if is_scheduled {
+        RequestedLane::Background
+    } else {
+        RequestedLane::Ordinary
+    };
     let project = verifier_gate_project(request);
     let label = format!("verifier {}", request.phase.as_str());
     let command_summary = format!("order-up-expo ({})", request.phase.as_str());
-    let policy = load_policy(None, false)
+    let policy = load_policy(policy_override, false)
         .unwrap_or_else(|_| order_up_gate::slots::GatePolicy::default_policy());
-    let classification = classify(
+    let base_classification = classify(
         &policy,
         &project,
         std::slice::from_ref(&command_summary),
@@ -2657,13 +2868,18 @@ async fn acquire_verifier_gate_lease_in(
         None,
     )
     .map_err(|err| AdapterError::unavailable(format!("lab-gate policy error: {err}")))?;
+    let classification = if is_scheduled {
+        scheduled_gate_classification(&policy, base_classification)
+    } else {
+        base_classification
+    };
 
     let stage = StageContract {
         mem_per_shard_gb: Some(DEFAULT_UNMEASURED_MEMORY_GB),
         ..StageContract::default()
     };
     let resources = host_override.as_ref().map(|h| (h.cores, h.total_gb));
-    let mut admission = gate_admission(&stage, RequestedLane::Ordinary, resources, &[])
+    let mut admission = gate_admission(&stage, requested_lane, resources, &[])
         .map_err(|err| AdapterError::unavailable(format!("lab-gate admission error: {err}")))?;
     admission.owner = Some(owner.to_string());
     admission.label = Some(label);
@@ -2671,9 +2887,16 @@ async fn acquire_verifier_gate_lease_in(
     admission.timeout_seconds = Some(timeout.as_secs());
     admission.class = Some(classification.class);
     admission.priority = Some(classification.priority);
-    // Verifiers do not watch `pool/bump-<owner>.json`; never advertise bumpable=true.
-    admission.bumpable = Some(false);
-    admission.bumps = Some(classification.bumps);
+    // Only scheduled background sweeps watch `pool/bump-<owner>.json` and opt in to
+    // yielding for blocked higher-priority ordinary PR checks.
+    let bumpable = is_scheduled && classification.bumpable;
+    admission.bumpable = Some(bumpable);
+    admission.yield_to_ordinary = bumpable.then_some(true);
+    admission.bumps = Some(if is_scheduled {
+        Vec::new()
+    } else {
+        classification.bumps
+    });
 
     let order = monotonic_ns();
     let home_owned = home.to_path_buf();
@@ -2745,7 +2968,7 @@ async fn acquire_verifier_gate_lease_in(
                 &home_attempt,
                 &stage_attempt,
                 &project_attempt,
-                RequestedLane::Ordinary,
+                requested_lane,
                 host_attempt,
                 Some(&ticket_path),
                 &[],
@@ -2806,6 +3029,7 @@ async fn acquire_verifier_gate_lease_in(
                     started_at: Instant::now(),
                     limit_s: timeout.as_secs(),
                     memory_limit_gb,
+                    bump_marker: bumpable.then(|| bump_marker(home, owner)),
                     drain_target: None,
                     drain_poll_interval: poll_interval,
                     terminal_recorded: false,
@@ -2940,26 +3164,49 @@ impl Verifier for KitchenCheckRunner {
         let stderr_stdio = Stdio::from(log_file.try_clone()?);
 
         let invocation = resolve_verifier_run_invocation(&argv, limits.timeout).await;
-        let mut gate_lease = match verifier_gate_owner_and_limit(&argv, &invocation) {
-            Some((owner, memory_limit_gb)) => {
-                let home = order_up_gate::builder_slot::home_dir().map_err(|err| {
-                    AdapterError::unavailable(format!("resolve lab-gate home failed: {err}"))
-                })?;
-                Some(
-                    acquire_verifier_gate_lease_in(
-                        &home,
-                        &owner,
-                        memory_limit_gb,
-                        request,
-                        limits.timeout,
-                        &cancel,
-                        None,
-                        VERIFIER_GATE_POLL_INTERVAL,
-                    )
-                    .await?,
+        #[cfg(test)]
+        let test_gate = self.test_gate.clone();
+        #[cfg(not(test))]
+        let test_gate: Option<()> = None;
+        let mut gate_lease = match test_gate {
+            #[cfg(test)]
+            Some(cfg) => Some(
+                acquire_verifier_gate_lease_with_policy(
+                    &cfg.home,
+                    &cfg.owner,
+                    cfg.memory_limit_gb,
+                    request,
+                    limits.timeout,
+                    &cancel,
+                    cfg.host,
+                    cfg.policy_path.as_deref(),
+                    cfg.poll_interval,
                 )
-            }
-            None => None,
+                .await?,
+            ),
+            #[cfg(not(test))]
+            Some(()) => unreachable!(),
+            None => match verifier_gate_owner_and_limit(&argv, &invocation) {
+                Some((owner, memory_limit_gb)) => {
+                    let home = order_up_gate::builder_slot::home_dir().map_err(|err| {
+                        AdapterError::unavailable(format!("resolve lab-gate home failed: {err}"))
+                    })?;
+                    Some(
+                        acquire_verifier_gate_lease_in(
+                            &home,
+                            &owner,
+                            memory_limit_gb,
+                            request,
+                            limits.timeout,
+                            &cancel,
+                            None,
+                            VERIFIER_GATE_POLL_INTERVAL,
+                        )
+                        .await?,
+                    )
+                }
+                None => None,
+            },
         };
 
         if cancel.is_cancelled() {
@@ -2969,6 +3216,31 @@ impl Verifier for KitchenCheckRunner {
             return Err(AdapterError::Cancelled {
                 operation: "verification".into(),
             });
+        }
+        match gate_lease
+            .as_ref()
+            .map(VerifierGateLease::probe_bump_marker)
+            .unwrap_or(BumpMarkerProbe::Absent)
+        {
+            BumpMarkerProbe::Absent => {}
+            BumpMarkerProbe::Present(reason) => {
+                if let Some(lease) = gate_lease {
+                    lease.complete(VerifierGateOutcome::Bumped, true);
+                }
+                return Err(AdapterError::Preempted { reason });
+            }
+            BumpMarkerProbe::IoError(err) => {
+                if let Some(lease) = gate_lease {
+                    lease.complete(
+                        VerifierGateOutcome::Finished(VerifierGateFinished {
+                            exit: None,
+                            memory_peak_bytes: None,
+                        }),
+                        true,
+                    );
+                }
+                return Err(AdapterError::Io(err));
+            }
         }
 
         if let (Some(lease), Some(transient)) = (gate_lease.as_mut(), invocation.transient.as_ref())
@@ -3002,15 +3274,19 @@ impl Verifier for KitchenCheckRunner {
         };
         let mut supervised = SupervisedVerifier::new(child, invocation.transient, gate_lease);
 
+        let bump_marker_path = supervised.bump_marker_path();
+
         if let Some(mut stdin) = supervised.take_stdin() {
             enum StdinOutcome {
                 Done(std::io::Result<()>),
                 Cancelled,
+                Bumped,
                 TimedOut,
             }
             let stdin_outcome = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => StdinOutcome::Cancelled,
+                _ = wait_for_bump_marker(bump_marker_path.clone(), limits.poll_interval) => StdinOutcome::Bumped,
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => StdinOutcome::TimedOut,
                 res = async {
                     stdin.write_all(&request_bytes).await?;
@@ -3049,6 +3325,53 @@ impl Verifier for KitchenCheckRunner {
                         )
                         .await);
                 }
+                StdinOutcome::Bumped => match supervised.probe_bump_marker() {
+                    BumpMarkerProbe::Present(reason) => {
+                        return Err(supervised
+                            .terminate_and_release(
+                                VerifierGateOutcome::Bumped,
+                                &argv[0],
+                                "was preempted by higher-priority lab-gate work during stdin delivery",
+                                AdapterError::Preempted { reason },
+                            )
+                            .await);
+                    }
+                    BumpMarkerProbe::IoError(err) => {
+                        let peak_bytes = supervised
+                            .transient()
+                            .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                        return Err(supervised
+                            .terminate_and_release(
+                                VerifierGateOutcome::Finished(VerifierGateFinished {
+                                    exit: None,
+                                    memory_peak_bytes: peak_bytes,
+                                }),
+                                &argv[0],
+                                "failed while reading lab-gate bump marker during stdin delivery",
+                                AdapterError::Io(err),
+                            )
+                            .await);
+                    }
+                    BumpMarkerProbe::Absent => {
+                        let peak_bytes = supervised
+                            .transient()
+                            .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                        return Err(supervised
+                            .terminate_and_release(
+                                VerifierGateOutcome::Finished(VerifierGateFinished {
+                                    exit: None,
+                                    memory_peak_bytes: peak_bytes,
+                                }),
+                                &argv[0],
+                                "aborted stdin delivery after transient bump marker disappeared",
+                                AdapterError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "lab-gate bump marker disappeared before verification completed stdin delivery",
+                                )),
+                            )
+                            .await);
+                    }
+                },
                 StdinOutcome::TimedOut => {
                     let peak_bytes = supervised
                         .transient()
@@ -3075,6 +3398,7 @@ impl Verifier for KitchenCheckRunner {
                 biased;
                 result = supervised.child_mut().wait() => result.map(Some),
                 _ = cancel.cancelled() => Ok(None),
+                _ = wait_for_bump_marker(bump_marker_path.clone(), limits.poll_interval) => Ok(None),
                 _ = tokio::time::sleep(limits.poll_interval.min(deadline.saturating_duration_since(Instant::now()))) => Ok(None),
             } {
                 Ok(w) => w,
@@ -3193,6 +3517,36 @@ impl Verifier for KitchenCheckRunner {
                         },
                     )
                     .await);
+            }
+
+            match supervised.probe_bump_marker() {
+                BumpMarkerProbe::Absent => {}
+                BumpMarkerProbe::Present(reason) => {
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Bumped,
+                            &argv[0],
+                            "was preempted by higher-priority lab-gate work",
+                            AdapterError::Preempted { reason },
+                        )
+                        .await);
+                }
+                BumpMarkerProbe::IoError(err) => {
+                    let peak_bytes = supervised
+                        .transient()
+                        .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Finished(VerifierGateFinished {
+                                exit: None,
+                                memory_peak_bytes: peak_bytes,
+                            }),
+                            &argv[0],
+                            "failed while reading lab-gate bump marker",
+                            AdapterError::Io(err),
+                        )
+                        .await);
+                }
             }
 
             if Instant::now() >= deadline {
@@ -6996,6 +7350,446 @@ esac
             .unwrap()
             .expect("verifier admission should succeed");
         drop(lease);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_verifier_admits_on_background_lane_yields_on_bump_and_readmits() {
+        use order_up_gate::history::{GateHistoryEvent, GateHistoryRecord, HISTORY_DIR};
+        use order_up_gate::slots::{
+            bump_marker, gate_budget, gate_request, load_policy, AdmitError, GateAdmission,
+            HostMemory, RequestedLane, StageContract, POOL_DIR,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("gate-policy.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+default_class = "normal"
+[classes.deploy]
+priority = 80
+bumps = ["campaign"]
+[classes.normal]
+priority = 50
+[classes.campaign]
+priority = 20
+bumpable = true
+"#,
+        )
+        .unwrap();
+        let policy = load_policy(Some(&policy_path), true).unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+        let owner = "lab-gate-verifier-scheduled-e2e.service";
+
+        let ready_file = dir.path().join("ready");
+        let hold_script = write_exec_script(
+            dir.path(),
+            "hold-scheduled.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch \"{}\"\nsleep 30\n",
+                ready_file.display()
+            ),
+        );
+        let pass_script = write_exec_script(
+            dir.path(),
+            "pass-scheduled.sh",
+            "#!/bin/sh\ncat >/dev/null\necho '{\"passed\":true,\"stages\":[\"nightly\"]}'\n",
+        );
+
+        let mut req = sample_verifier_request("oracle", Some("example/oracle"));
+        req.phase = VerifierPhase::Scheduled;
+        req.expected_stages = vec!["nightly".to_string()];
+
+        let gate_cfg = TestVerifierGateConfig {
+            home: home.path().to_path_buf(),
+            owner: owner.to_string(),
+            memory_limit_gb: Some(28),
+            host: Some(host),
+            policy_path: Some(policy_path.clone()),
+            poll_interval: Duration::from_millis(20),
+        };
+        let hold_runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![hold_script.to_string_lossy().into_owned()],
+            gate_cfg.clone(),
+        )
+        .unwrap();
+
+        let log_path = dir.path().join("scheduled.log");
+        let limits = VerifierLimits {
+            timeout: Duration::from_secs(60),
+            max_log_bytes: 1024 * 1024,
+            poll_interval: Duration::from_millis(20),
+            structured_control: false,
+        };
+        let req_hold = req.clone();
+        let log_hold = log_path.clone();
+        let hold_handle = tokio::spawn(async move {
+            hold_runner
+                .run(&req_hold, &log_hold, limits, CancellationToken::new())
+                .await
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "scheduled verifier child should start and signal readiness"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Verify the active claim is on Background lane with bumpable=true and priority < normal.
+        let pool_dir = home.path().join(POOL_DIR);
+        let claim_raw = std::fs::read_dir(&pool_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("claim-") && n.ends_with(".json"))
+            })
+            .expect("scheduled verifier claim should exist");
+        let claim_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&claim_raw).unwrap()).unwrap();
+        assert_eq!(claim_val["lane"].as_str(), Some("background"));
+        assert_eq!(claim_val["bumpable"].as_bool(), Some(true));
+        assert_eq!(claim_val["yield_to_ordinary"].as_bool(), Some(true));
+        assert_eq!(claim_val["priority"].as_i64(), Some(20));
+
+        // Exclusive deploy request arrives and triggers a bump marker.
+        let deploy_cls = policy.classes.get("deploy").unwrap();
+        let deploy_adm = GateAdmission {
+            owner: Some("example-deploy.service".to_string()),
+            class: Some("deploy".to_string()),
+            priority: Some(deploy_cls.priority),
+            bumpable: Some(false),
+            bumps: Some(deploy_cls.bumps.clone()),
+            ..Default::default()
+        };
+        let deploy_ticket =
+            gate_request(home.path(), "example/deploy", Some(&deploy_adm), None).unwrap();
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        let bump_attempt = gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "example/deploy",
+            RequestedLane::Exclusive,
+            Some(host),
+            Some(deploy_ticket.path()),
+            &[],
+            Some(&deploy_adm),
+        );
+        assert!(
+            matches!(bump_attempt, Err(AdmitError::BumpRequested(_))),
+            "deploy should bump scheduled background sweep, got err={:?}",
+            bump_attempt.err()
+        );
+
+        // Scheduled verifier tears down cleanly and returns AdapterError::Preempted.
+        let hold_res = tokio::time::timeout(Duration::from_secs(5), hold_handle)
+            .await
+            .expect("scheduled verifier should yield promptly after bump marker")
+            .unwrap();
+        match hold_res {
+            Err(AdapterError::Preempted { reason }) => {
+                assert!(
+                    reason.contains("deploy"),
+                    "expected deploy attribution in reason, got: {reason}"
+                );
+            }
+            other => panic!("expected AdapterError::Preempted, got: {other:?}"),
+        }
+        assert!(
+            !bump_marker(home.path(), owner).exists(),
+            "bump marker should be cleaned up on yield"
+        );
+
+        // Deploy now acquires the exclusive slot immediately.
+        let deploy_guard = gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "example/deploy",
+            RequestedLane::Exclusive,
+            Some(host),
+            Some(deploy_ticket.path()),
+            &[],
+            Some(&deploy_adm),
+        )
+        .expect("deploy must admit immediately once scheduled sweep yields");
+
+        // Re-queued scheduled sweep waits behind deploy, then re-admits and passes once deploy drops.
+        let pass_runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![pass_script.to_string_lossy().into_owned()],
+            gate_cfg,
+        )
+        .unwrap();
+        let req_pass = req.clone();
+        let log_pass = dir.path().join("scheduled-resume.log");
+        let pass_limits = VerifierLimits {
+            timeout: Duration::from_secs(60),
+            max_log_bytes: 1024 * 1024,
+            poll_interval: Duration::from_millis(20),
+            structured_control: false,
+        };
+        let resume_handle = tokio::spawn(async move {
+            pass_runner
+                .run(&req_pass, &log_pass, pass_limits, CancellationToken::new())
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !resume_handle.is_finished(),
+            "re-queued scheduled sweep must stay waiting while deploy holds the host"
+        );
+
+        drop(deploy_guard);
+        let resumed = tokio::time::timeout(Duration::from_secs(5), resume_handle)
+            .await
+            .expect("scheduled sweep should re-admit once deploy completes")
+            .unwrap()
+            .expect("resumed scheduled sweep should pass");
+        assert!(matches!(resumed, VerificationOutcome::Passed(_)));
+
+        // Confirm `GateHistoryEvent::Bumped` was recorded in lab-gate history.
+        let hist_dir = home.path().join(HISTORY_DIR);
+        let mut saw_bumped = false;
+        for entry in std::fs::read_dir(&hist_dir).unwrap() {
+            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in content.lines() {
+                if let Some(rec) = GateHistoryRecord::from_json_str_tolerant(line) {
+                    if rec.owner.as_deref() == Some(owner)
+                        && matches!(rec.event, GateHistoryEvent::Bumped(_))
+                    {
+                        saw_bumped = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_bumped, "expected GateHistoryEvent::Bumped record");
+    }
+
+    #[tokio::test]
+    async fn scheduled_verifier_yields_to_ram_constrained_normal_pr_verifier() {
+        use order_up_gate::slots::{bump_marker, HostMemory};
+
+        let home = tempfile::tempdir().unwrap();
+        // 10 GiB available - 3 GiB OS floor = 7 GiB live headroom (< 8 GiB budget),
+        // so a normal PR verifier cannot fit beside a running scheduled sweep without bumping it.
+        let tight_host = HostMemory::fixed(24, 32, 10);
+
+        let mut sched_req = sample_verifier_request("oracle", Some("example/oracle"));
+        sched_req.phase = VerifierPhase::Scheduled;
+        let pr_req = sample_verifier_request("order-up", Some("example/order-up"));
+        let cancel = CancellationToken::new();
+
+        let sched_owner = "lab-gate-verifier-sched-ram.service";
+        let sched_lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            sched_owner,
+            Some(28),
+            &sched_req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(tight_host),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("scheduled sweep should admit on idle pool");
+
+        let home_pr = home.path().to_path_buf();
+        let cancel_pr = cancel.clone();
+        let pr_handle = tokio::spawn(async move {
+            acquire_verifier_gate_lease_in(
+                &home_pr,
+                "lab-gate-verifier-pr-ram.service",
+                Some(28),
+                &pr_req,
+                Duration::from_secs(600),
+                &cancel_pr,
+                Some(tight_host),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        let marker = bump_marker(home.path(), sched_owner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "normal PR verifier should request bump on scheduled sweep when RAM-constrained"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Scheduled sweep yields its lease -> PR verifier admits promptly.
+        assert!(matches!(
+            sched_lease.probe_bump_marker(),
+            BumpMarkerProbe::Present(_)
+        ));
+        sched_lease.complete(VerifierGateOutcome::Bumped, true);
+        let pr_lease = tokio::time::timeout(Duration::from_secs(5), pr_handle)
+            .await
+            .expect("PR verifier should admit once scheduled sweep yields")
+            .unwrap()
+            .expect("PR verifier admission should succeed");
+        pr_lease.complete(
+            VerifierGateOutcome::Finished(VerifierGateFinished {
+                exit: Some(0),
+                memory_peak_bytes: None,
+            }),
+            true,
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_verifier_surfaces_bump_marker_read_error_as_io_not_preemption() {
+        use order_up_gate::history::{GateHistoryEvent, GateHistoryRecord, HISTORY_DIR};
+        use order_up_gate::slots::{
+            bump_marker, gate_budget, HostMemory, RequestedLane, StageContract,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+
+        // Case 1: non-regular directory at bump marker path during live run.
+        let owner_dir = "lab-gate-verifier-marker-dir.service";
+        let ready_file = dir.path().join("ready-dir");
+        let hold_script = write_exec_script(
+            dir.path(),
+            "hold-marker-err.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch \"{}\"\nsleep 30\n",
+                ready_file.display()
+            ),
+        );
+        let mut req = sample_verifier_request("oracle", Some("example/oracle"));
+        req.phase = VerifierPhase::Scheduled;
+        let runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![hold_script.to_string_lossy().into_owned()],
+            TestVerifierGateConfig {
+                home: home.path().to_path_buf(),
+                owner: owner_dir.to_string(),
+                memory_limit_gb: Some(28),
+                host: Some(host),
+                policy_path: None,
+                poll_interval: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let log_path = dir.path().join("marker-dir.log");
+        let limits = VerifierLimits {
+            timeout: Duration::from_secs(60),
+            max_log_bytes: 1024 * 1024,
+            poll_interval: Duration::from_millis(20),
+            structured_control: false,
+        };
+        let req_clone = req.clone();
+        let log_clone = log_path.clone();
+        let handle = tokio::spawn(async move {
+            runner
+                .run(&req_clone, &log_clone, limits, CancellationToken::new())
+                .await
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(Instant::now() < ready_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let dir_marker = bump_marker(home.path(), owner_dir);
+        std::fs::create_dir(&dir_marker).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("marker I/O failure should unwind promptly")
+            .unwrap();
+        assert!(
+            matches!(res, Err(AdapterError::Io(_))),
+            "non-regular bump marker must surface AdapterError::Io, got: {res:?}"
+        );
+        assert!(
+            dir_marker.is_dir(),
+            "non-regular path must not be deleted as a bump marker"
+        );
+        std::fs::remove_dir(&dir_marker).unwrap();
+
+        // Pool claim must have been released after terminating the child on marker I/O error.
+        let excl = gate_budget(
+            home.path(),
+            &StageContract {
+                exclusive: true,
+                ..StageContract::default()
+            },
+            "example/order-up",
+            RequestedLane::Exclusive,
+            Some(host),
+            None,
+            &[],
+            None,
+        )
+        .expect("pool claim must be released after marker I/O teardown");
+        drop(excl);
+
+        // Confirm no false `GateHistoryEvent::Bumped` was recorded for this owner.
+        let hist_dir = home.path().join(HISTORY_DIR);
+        for entry in std::fs::read_dir(&hist_dir).unwrap() {
+            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in content.lines() {
+                if let Some(rec) = GateHistoryRecord::from_json_str_tolerant(line) {
+                    if rec.owner.as_deref() == Some(owner_dir) {
+                        assert!(
+                            !matches!(rec.event, GateHistoryEvent::Bumped(_)),
+                            "marker read failure must not record GateHistoryEvent::Bumped"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Case 2: malformed JSON content is rejected as IoError(InvalidData), not Preempted.
+        let malformed_marker = dir.path().join("bump-malformed.json");
+        std::fs::write(&malformed_marker, "{not valid json").unwrap();
+        match probe_and_remove_bump_marker(&malformed_marker) {
+            BumpMarkerProbe::IoError(err) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            }
+            BumpMarkerProbe::Present(r) => {
+                panic!("malformed bump marker must not be treated as preemption: {r}");
+            }
+            BumpMarkerProbe::Absent => {
+                panic!("existing malformed bump marker must not be treated as absent");
+            }
+        }
+        assert!(
+            malformed_marker.exists(),
+            "malformed marker must not be silently removed as preemption"
+        );
+
+        // Case 3: unreadable regular file (when running non-root) surfaces PermissionDenied IoError.
+        if unsafe { libc::geteuid() } != 0 {
+            let unreadable = dir.path().join("bump-unreadable.json");
+            std::fs::write(&unreadable, r#"{"by":"deploy","at":1.0}"#).unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let probe = probe_and_remove_bump_marker(&unreadable);
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                matches!(probe, BumpMarkerProbe::IoError(ref err) if err.kind() == std::io::ErrorKind::PermissionDenied),
+                "unreadable marker must surface PermissionDenied IoError"
+            );
+            assert!(unreadable.exists());
+        }
     }
 
     #[tokio::test]
