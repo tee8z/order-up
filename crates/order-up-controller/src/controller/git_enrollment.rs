@@ -276,7 +276,7 @@ fn paseo_pr_target_mode(
     if !profile.uses_git_queue() && profile.merge.mode == MergeMode::Review {
         return Ok(PaseoPrTargetMode::Review);
     }
-    if matches!(action, "publish_pr" | "merge_pr")
+    if matches!(action, "publish_pr" | "merge_pr" | "resume_pr")
         && is_person_only_approval_forge_target(owner, profile)
     {
         return Ok(PaseoPrTargetMode::PersonOnlyApproval);
@@ -1203,7 +1203,7 @@ impl Controller {
             (PaseoPrTargetMode::PersonOnlyApproval, "merge_pr") => {
                 self.approve_and_enqueue_pr(&run, &profile, head).await
             }
-            (_, "publish_pr") | (PaseoPrTargetMode::Review, "resume_pr") => {
+            (_, "publish_pr" | "resume_pr") => {
                 let url = run
                     .pr_url
                     .as_deref()
@@ -1759,7 +1759,10 @@ mod tests {
             paseo_pr_target_mode("merge_pr", "operator", &person_approval).unwrap(),
             PaseoPrTargetMode::PersonOnlyApproval
         );
-        assert!(paseo_pr_target_mode("resume_pr", "operator", &person_approval).is_err());
+        assert_eq!(
+            paseo_pr_target_mode("resume_pr", "operator", &person_approval).unwrap(),
+            PaseoPrTargetMode::PersonOnlyApproval
+        );
 
         for (label, profile, owner) in [
             (

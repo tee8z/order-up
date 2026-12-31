@@ -23634,15 +23634,17 @@ async fn paseo_pr_actions_on_person_only_approval_target_promote_eligible_draft_
     assert!(!h.github.landing_prs.lock().unwrap()[&42].is_draft);
     assert!(h.db.active_land_queue().await.unwrap().is_empty());
 
-    // `resume_pr` stays restricted to review-mode forge targets.
+    // `resume_pr` requires a retained draft even on eligible approval targets.
     let resume_err = h
         .controller
         .handle_rpc(json!({"action":"resume_pr","run_id":id,"head":head}))
         .await
         .unwrap_err();
     assert!(
-        resume_err.to_string().contains("review-based merging"),
-        "resume_pr must stay restricted to review mode, got: {resume_err}"
+        resume_err
+            .to_string()
+            .contains("Draft, branch or commit changed"),
+        "resume_pr must reject a promoted PR, got: {resume_err}"
     );
 
     // Unattended tick on `mode = "approval"` must never silently auto-enroll the ready PR.
@@ -24812,6 +24814,28 @@ async fn check_pr_resume(from_other_chat: bool, interruption: &str) {
 }
 async fn exercise_resume(from_other_chat: bool, interruption: &str, dreams: bool) {
     let h = landing_harness("merge='review'", false).await;
+    exercise_resume_on_target(h, from_other_chat, interruption, dreams).await;
+}
+
+#[tokio::test]
+async fn person_only_approval_requires_explicit_resume_after_uncertain_pickup() {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    exercise_resume_on_target(
+        h,
+        true,
+        "Hosted review interrupted: worker pickup unconfirmed.",
+        false,
+    )
+    .await;
+}
+
+async fn exercise_resume_on_target(
+    h: TestHarness,
+    from_other_chat: bool,
+    interruption: &str,
+    dreams: bool,
+) {
     let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
     let branch = "order-up/retained";
     let head = push_file_commit(
@@ -24916,6 +24940,13 @@ async fn exercise_resume(from_other_chat: bool, interruption: &str, dreams: bool
     assert!(h.controller.handle_rpc(request.clone()).await.is_err());
     draft.is_cross_repository = Some(false);
     h.github.landing_prs.lock().unwrap().insert(77, draft);
+    for invalid_head in [&head[..12], "0000000000000000000000000000000000000000"] {
+        assert!(h
+            .controller
+            .handle_rpc(json!({"action":"resume_pr","run_id":id,"head":invalid_head}))
+            .await
+            .is_err());
+    }
     let retry = json!({"action":"retry","run_id":id});
     if dreams {
         let b = h
@@ -25006,6 +25037,12 @@ async fn exercise_resume(from_other_chat: bool, interruption: &str, dreams: bool
     assert_eq!(current.attempt, run.attempt);
     assert_eq!(current.head, run.head);
     assert_eq!(current.agent_id, run.agent_id);
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+    assert_eq!(
+        h.db.rounds_for_run_kind(id, "review").await.unwrap().len(),
+        1
+    );
     if !from_other_chat {
         close_writer(h.writer).await;
         return;
