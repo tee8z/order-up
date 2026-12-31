@@ -586,9 +586,9 @@ approval as `person:<owner>`. Unattended auto-merge stays disabled on approval
 targets.
 
 Review-mode forge targets accept all three actions. Person-only approval forge
-targets also accept `publish_pr` and `merge_pr` when the operator is an
+targets also accept all three when the operator is an
 enrolled approver and `auto_open_pr` is enabled. Manual targets, mixed or
-agent approver targets, Git queue targets and `resume_pr` restrictions stay
+agent approver targets and Git queue targets stay
 unchanged.
 
 - `publish_pr` queues a verified candidate for publication, retries a
@@ -609,7 +609,8 @@ unchanged.
   merge refusal, `merge_pr` recovers it in place: see
   [Merge refusal recovery](#merge-refusal-recovery). Repeat requests for an
   already queued or settled head return a safe refusal.
-- `resume_pr` stays restricted to review-mode forge targets. It can recheck a
+- `resume_pr` works on review targets and eligible person-only approval forge targets.
+  It grants no approval. It can recheck a
   retained draft once after an invalid verdict or an interrupted hosted review.
   It requires a passing quick check and the same task, open draft, branch,
   commit and target policy. Verification and independent review run again on
