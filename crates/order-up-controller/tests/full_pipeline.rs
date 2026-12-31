@@ -15536,6 +15536,7 @@ async fn stored_needs_you_action(h: &TestHarness, id: &str) -> String {
         &h.db.retry_budgets(limits).await.unwrap(),
         &h.controller.config().report_project,
         time::OffsetDateTime::now_utc(),
+        &Default::default(),
     );
     let entry = board
         .needs_you

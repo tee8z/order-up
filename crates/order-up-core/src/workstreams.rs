@@ -449,27 +449,8 @@ fn attention_action(run: &RunRow, budgets: &crate::model::RetryBudgets) -> &'sta
 /// Builds the controller's stored `order_up_board` document from recorded runs and the
 /// enrolled project registry, matching `plugin/shared/workstreams.ts::orderUpBoardDocument`
 /// and [`StoredBoard`].
-pub fn build_stored_board(
-    runs: &[RunRow],
-    registry: &ProjectRegistry,
-    owner: &str,
-    budgets: &crate::model::RetryBudgets,
-    report_project: &str,
-    now: OffsetDateTime,
-) -> StoredBoard {
-    build_stored_board_with_publication_stops(
-        runs,
-        registry,
-        owner,
-        budgets,
-        report_project,
-        now,
-        &BTreeMap::new(),
-    )
-}
-
 /// Keep obsolete or unconfirmed proposals inspectable without inviting publication.
-pub fn build_stored_board_with_publication_stops(
+pub fn build_stored_board(
     runs: &[RunRow],
     registry: &ProjectRegistry,
     owner: &str,
@@ -946,6 +927,7 @@ mod tests {
             &Default::default(),
             "LAB",
             now,
+            &Default::default(),
         );
         assert!(!built.pending);
         assert_eq!(built.needs_you_count, 1);
@@ -961,6 +943,7 @@ mod tests {
             &Default::default(),
             "LAB",
             now,
+            &Default::default(),
         );
         assert_eq!(retired.needs_you[0]["action"], "open");
         assert!(retired.needs_you[0]["reason"]

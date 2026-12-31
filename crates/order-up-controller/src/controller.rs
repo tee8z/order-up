@@ -4299,7 +4299,7 @@ impl Controller {
         let runs = self.deps.db.read_handle().all_runs().await?;
         let registry = self.deps.config.load_registry();
         let stops = self.publication_stops(&runs, &registry).await;
-        let mut stored = order_up_core::workstreams::build_stored_board_with_publication_stops(
+        let mut stored = order_up_core::workstreams::build_stored_board(
             &runs,
             &registry,
             &self.deps.config.owner,
