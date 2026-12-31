@@ -15,7 +15,8 @@ use crate::command::{run_checked, run_tail_checked, CommandRunner, CommandSpec};
 use crate::error::{AdapterError, AdapterResult};
 use order_up_core::config::RequiredActionsChecks;
 use order_up_core::expediter::parse_json_no_duplicate_keys;
-use order_up_core::forge::PrRef;
+use order_up_core::forge::{PrRef, RepoPath};
+use order_up_core::land_queue::scrub_secrets;
 
 /// Maximum number of REST/GraphQL pages followed for a single paginated GitHub read.
 pub(crate) const MAX_PAGINATION_PAGES: usize = 20;
@@ -35,10 +36,10 @@ pub const BRANCH_PREFIXES: [&str; 3] = ["order-up/", "orderup/", "kitchen/"];
 const BILLING_PREFIX: &str = "The job was not started because recent account payments have failed or your spending limit needs to be increased.";
 
 pub(crate) const REQUIRED_CHECKS_GRAPHQL: &str = r#"query($owner:String!, $repo:String!, $number:Int!, $endCursor:String) {
-  repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
-    state headRefOid commits(last:1) { nodes { commit { oid statusCheckRollup {
+  repository(owner:$owner,name:$repo) { nameWithOwner pullRequest(number:$number) {
+    number state headRefOid commits(last:1) { nodes { commit { oid statusCheckRollup {
       contexts(first:50,after:$endCursor) { pageInfo { hasNextPage endCursor }
-        nodes { ... on CheckRun {
+        nodes { __typename ... on CheckRun {
           databaseId name status conclusion completedAt detailsUrl isRequired(pullRequestNumber:$number)
           checkSuite { app { databaseId } workflowRun { databaseId runAttempt } }
         } }
@@ -313,6 +314,57 @@ pub struct LandingChecksSummary {
     pub failed: Vec<String>,
 }
 
+/// Pull request review decision parsed strictly from GitHub's GraphQL `reviewDecision`.
+///
+/// Separates a legitimate `null` (no review requirement / no decision) from missing,
+/// empty, non-string, non-canonical, or unknown values so landing gates fail closed
+/// on ambiguity without changing legitimate no-review policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LandingReviewDecision {
+    /// Explicit GraphQL `null`: no review requirement or decision applies.
+    NoneRequired,
+    /// Explicit verbatim `"APPROVED"`.
+    Approved,
+    /// Explicit verbatim `"CHANGES_REQUESTED"`.
+    ChangesRequested,
+    /// Explicit verbatim `"REVIEW_REQUIRED"`.
+    ReviewRequired,
+    /// Missing key, empty string, non-string, padded/non-canonical, or unrecognized value.
+    Invalid,
+}
+
+impl LandingReviewDecision {
+    /// Parse GitHub GraphQL `pullRequest.reviewDecision` strictly from a PR object.
+    pub(crate) fn parse_graphql(pr: &serde_json::Map<String, Value>) -> Self {
+        match pr.get("reviewDecision") {
+            Some(Value::Null) => Self::NoneRequired,
+            Some(Value::String(s)) => match s.as_str() {
+                "APPROVED" => Self::Approved,
+                "CHANGES_REQUESTED" => Self::ChangesRequested,
+                "REVIEW_REQUIRED" => Self::ReviewRequired,
+                _ => Self::Invalid,
+            },
+            _ => Self::Invalid,
+        }
+    }
+
+    /// True only for an explicit verbatim `"APPROVED"` review decision.
+    pub fn is_approved(self) -> bool {
+        matches!(self, Self::Approved)
+    }
+
+    /// True when fast-forward landing is permitted by review policy: explicit
+    /// `"APPROVED"` or a legitimate no-review-policy `null`.
+    pub fn permits_fast_forward(self) -> bool {
+        matches!(self, Self::NoneRequired | Self::Approved)
+    }
+
+    /// True when `reviewDecision` was missing, empty, non-string, non-canonical, or unknown.
+    pub fn is_invalid(self) -> bool {
+        matches!(self, Self::Invalid)
+    }
+}
+
 /// Live PR metadata fetched by the controller Land Queue before rebasing or merging.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingPrInfo {
@@ -327,7 +379,7 @@ pub struct LandingPrInfo {
     pub head_ref_oid: String,
     pub mergeable: String,
     pub merge_state_status: String,
-    pub review_decision: Option<String>,
+    pub review_decision: LandingReviewDecision,
     pub checks: LandingChecksSummary,
     #[serde(default)]
     pub changed_files: Option<usize>,
@@ -831,51 +883,8 @@ pub fn parse_pr_url(url: &str) -> AdapterResult<(String, u64)> {
 /// fractional or offset suffixes, and UTC conversions outside canonical years `0000..=9999`
 /// without panicking.
 pub fn parse_rfc3339_utc(raw: &str) -> AdapterResult<OffsetDateTime> {
-    let err = || AdapterError::malformed("Invalid GitHub RFC3339 timestamp");
-    let bytes = raw.as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
-        || !bytes[11..13].iter().all(u8::is_ascii_digit)
-        || !bytes[14..16].iter().all(u8::is_ascii_digit)
-        || !bytes[17..19].iter().all(u8::is_ascii_digit)
-        || bytes[17] > b'5'
-    {
-        return Err(err());
-    }
-    let rest = &bytes[19..];
-    let offset = if rest.first() == Some(&b'.') {
-        let frac_len = rest[1..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if frac_len == 0 || frac_len > 9 {
-            return Err(err());
-        }
-        &rest[1 + frac_len..]
-    } else {
-        rest
-    };
-    let valid_offset = matches!(offset, [b'Z' | b'z'])
-        || (offset.len() == 6
-            && matches!(offset[0], b'+' | b'-')
-            && offset[1].is_ascii_digit()
-            && offset[2].is_ascii_digit()
-            && offset[3] == b':'
-            && offset[4].is_ascii_digit()
-            && offset[5].is_ascii_digit());
-    if !valid_offset {
-        return Err(err());
-    }
-    let parsed = OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| err())?;
-    let utc = parsed.checked_to_offset(UtcOffset::UTC).ok_or_else(err)?;
-    if !(0..=9999).contains(&utc.year()) {
-        return Err(err());
-    }
-    Ok(utc)
+    order_up_core::parse_strict_rfc3339_utc(raw)
+        .ok_or_else(|| AdapterError::malformed("Invalid GitHub RFC3339 timestamp"))
 }
 
 /// Validate a GitHub REST PR payload against expected identity and monotonic timestamps.
@@ -1017,29 +1026,27 @@ pub fn detect_successful_rerun(jobs: &[CheckRunSummary]) -> Option<&CheckRunSumm
     if jobs.is_empty() {
         return None;
     }
-    if jobs.iter().any(|job| {
-        job.status != "COMPLETED" || job.completed_at.as_deref().is_none_or(str::is_empty)
-    }) {
-        return None;
-    }
+    let mut parsed_jobs = Vec::with_capacity(jobs.len());
     let mut workflow_ids = BTreeSet::new();
     let mut max_attempt = 0u64;
     for job in jobs {
+        if job.status != "COMPLETED" {
+            return None;
+        }
+        let completed_at = parse_rfc3339_utc(job.completed_at.as_deref()?).ok()?;
         let wf = job.workflow_run_id?;
         let attempt = job.run_attempt?;
         workflow_ids.insert(wf);
         max_attempt = max_attempt.max(attempt);
+        parsed_jobs.push((job, completed_at));
     }
     if workflow_ids.len() != 1 || max_attempt < 2 {
         return None;
     }
-    let latest = jobs
-        .iter()
-        .filter_map(|j| j.completed_at.as_deref())
-        .max()?;
-    let candidates: Vec<&CheckRunSummary> = jobs
-        .iter()
-        .filter(|j| j.completed_at.as_deref() == Some(latest))
+    let latest = parsed_jobs.iter().map(|(_, ts)| *ts).max()?;
+    let candidates: Vec<&CheckRunSummary> = parsed_jobs
+        .into_iter()
+        .filter_map(|(job, ts)| (ts == latest).then_some(job))
         .collect();
     if candidates.len() == 1
         && candidates[0].conclusion.as_deref() == Some("SUCCESS")
@@ -1716,18 +1723,572 @@ pub fn reduce_owner_reviews(
     ))
 }
 
-/// Decode a strict UTF-8 JSON array response page while rejecting duplicate object keys.
-pub(crate) fn parse_strict_json_array_bytes(bytes: &[u8]) -> AdapterResult<Vec<Value>> {
+mod commit_checks;
+pub(crate) use commit_checks::read_commit_checks;
+
+/// Decode the original bytes before any transport or reducer can collapse duplicate keys.
+pub(crate) fn parse_strict_json_page(bytes: &[u8]) -> AdapterResult<Value> {
     let raw = std::str::from_utf8(bytes)
         .map_err(|_| AdapterError::malformed("Invalid UTF-8 JSON response body from GitHub"))?;
-    let page = parse_json_no_duplicate_keys(raw)
-        .map_err(|_| AdapterError::malformed("Invalid owner review JSON from GitHub"))?;
+    parse_json_no_duplicate_keys(raw)
+        .map_err(|_| AdapterError::malformed("Invalid JSON response from GitHub"))
+}
+
+pub(crate) fn page_array(page: Value) -> AdapterResult<Vec<Value>> {
     let Value::Array(arr) = page else {
         return Err(AdapterError::malformed(
             "GitHub paginated endpoint returned non-array",
         ));
     };
     Ok(arr)
+}
+
+/// Validate a `<owner>/<repo>` slug and return the original segments plus canonical [`RepoPath`].
+pub(crate) fn parse_repo_slug(repository: &str) -> AdapterResult<(&str, &str, RepoPath)> {
+    let repo_path = RepoPath::parse(repository)
+        .filter(|path| !path.has_dot_segment())
+        .ok_or_else(|| AdapterError::refused(None, "Invalid repository slug"))?;
+    let (owner, repo) = repository
+        .split_once('/')
+        .ok_or_else(|| AdapterError::refused(None, "Invalid repository slug"))?;
+    Ok((owner, repo, repo_path))
+}
+
+/// Validate a pull request number for GitHub GraphQL `$number: Int!` variables.
+pub(crate) fn validate_graphql_pr_number(number: u64) -> AdapterResult<()> {
+    if number == 0 || number > i32::MAX as u64 {
+        return Err(AdapterError::malformed("Invalid pull request number"));
+    }
+    Ok(())
+}
+
+/// Validate a parsed GitHub GraphQL response envelope, rejecting any non-empty or
+/// malformed `errors` payload (including partial errors alongside `data`) as well
+/// as missing or non-object `data`.
+pub(crate) fn validate_graphql_envelope(body: &Value) -> AdapterResult<()> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| AdapterError::malformed("GitHub GraphQL response is not an object"))?;
+    if let Some(errors) = obj.get("errors") {
+        match errors {
+            Value::Null => {}
+            Value::Array(items) if items.is_empty() => {}
+            Value::Array(items) => {
+                let msg = items
+                    .iter()
+                    .filter_map(|e| e.get("message").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let scrubbed: String = scrub_secrets(&msg).chars().take(300).collect();
+                let detail = if scrubbed.trim().is_empty() {
+                    "GitHub GraphQL returned errors".to_owned()
+                } else {
+                    format!("GitHub GraphQL error: {scrubbed}")
+                };
+                return Err(AdapterError::refused(None, detail));
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "Invalid GraphQL errors field from GitHub",
+                ));
+            }
+        }
+    }
+    if !obj.get("data").is_some_and(Value::is_object) {
+        return Err(AdapterError::malformed(
+            "Missing data object in GraphQL response",
+        ));
+    }
+    Ok(())
+}
+
+/// Decode a strict UTF-8 GraphQL JSON response object while rejecting duplicate
+/// object keys and any present GraphQL `errors` payload (including partial errors
+/// alongside `data`).
+pub(crate) fn parse_strict_graphql_response_bytes(bytes: &[u8]) -> AdapterResult<Value> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| AdapterError::malformed("Invalid UTF-8 GraphQL response from GitHub"))?;
+    let body = parse_json_no_duplicate_keys(raw)
+        .map_err(|_| AdapterError::malformed("Invalid GraphQL JSON from GitHub"))?;
+    validate_graphql_envelope(&body)?;
+    Ok(body)
+}
+
+fn optional_positive_u64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    err_msg: &str,
+) -> AdapterResult<Option<u64>> {
+    match obj.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|&id| id > 0)
+            .map(Some)
+            .ok_or_else(|| AdapterError::malformed(err_msg)),
+        None => Err(AdapterError::malformed(err_msg)),
+    }
+}
+
+/// Validated `CheckRun` node retained across pages before optional/non-Actions filtering
+/// so duplicate `databaseId` entries with conflicting evidence fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedCheckRun {
+    database_id: u64,
+    is_required: bool,
+    app_id: Option<u64>,
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+    completed_at: Option<String>,
+    details_url: Option<String>,
+    workflow_run_id: Option<u64>,
+    run_attempt: Option<u64>,
+}
+
+impl ValidatedCheckRun {
+    fn parse(obj: &serde_json::Map<String, Value>) -> AdapterResult<Self> {
+        let database_id = obj
+            .get("databaseId")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| AdapterError::malformed("Missing or invalid CheckRun databaseId"))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AdapterError::malformed("Missing or blank CheckRun name"))?
+            .to_owned();
+        let is_required = obj
+            .get("isRequired")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| AdapterError::malformed("Missing or invalid CheckRun isRequired"))?;
+        let suite = obj
+            .get("checkSuite")
+            .and_then(Value::as_object)
+            .ok_or_else(|| AdapterError::malformed("Missing or invalid CheckRun checkSuite"))?;
+        let app_id = match suite.get("app") {
+            Some(Value::Null) if !is_required => None,
+            Some(Value::Null) => {
+                return Err(AdapterError::malformed(
+                    "Missing checkSuite.app on required CheckRun",
+                ));
+            }
+            Some(Value::Object(app)) => {
+                let id = app
+                    .get("databaseId")
+                    .and_then(Value::as_u64)
+                    .filter(|&id| id > 0)
+                    .ok_or_else(|| {
+                        AdapterError::malformed("Missing or invalid checkSuite.app.databaseId")
+                    })?;
+                Some(id)
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "Missing or invalid checkSuite.app on CheckRun",
+                ));
+            }
+        };
+        let (workflow_run_id, run_attempt) = match suite.get("workflowRun") {
+            Some(Value::Null) => (None, None),
+            Some(Value::Object(wr)) => (
+                optional_positive_u64(
+                    wr,
+                    "databaseId",
+                    "Missing or invalid checkSuite.workflowRun.databaseId",
+                )?,
+                optional_positive_u64(
+                    wr,
+                    "runAttempt",
+                    "Missing or invalid checkSuite.workflowRun.runAttempt",
+                )?,
+            ),
+            _ => {
+                return Err(AdapterError::malformed(
+                    "Missing or invalid checkSuite.workflowRun on CheckRun",
+                ));
+            }
+        };
+        let is_required_actions = is_required && app_id == Some(ACTIONS_APP_ID);
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::malformed("Missing or invalid CheckRun status"))?;
+        let (conclusion, completed_at) = match status {
+            "COMPLETED" => {
+                let c = obj
+                    .get("conclusion")
+                    .and_then(Value::as_str)
+                    .filter(|c| {
+                        matches!(
+                            *c,
+                            "ACTION_REQUIRED"
+                                | "CANCELLED"
+                                | "FAILURE"
+                                | "NEUTRAL"
+                                | "SKIPPED"
+                                | "STALE"
+                                | "STARTUP_FAILURE"
+                                | "SUCCESS"
+                                | "TIMED_OUT"
+                        )
+                    })
+                    .ok_or_else(|| {
+                        AdapterError::malformed(
+                            "Missing or invalid conclusion on completed CheckRun",
+                        )
+                    })?;
+                let completed = match obj.get("completedAt") {
+                    Some(Value::String(raw)) => {
+                        let utc = parse_rfc3339_utc(raw).map_err(|_| {
+                            AdapterError::malformed("Invalid CheckRun completedAt timestamp")
+                        })?;
+                        let canonical = utc.format(&Rfc3339).map_err(|_| {
+                            AdapterError::malformed("Invalid CheckRun completedAt timestamp")
+                        })?;
+                        Some(canonical)
+                    }
+                    Some(Value::Null) if !is_required_actions => None,
+                    Some(Value::Null) => {
+                        return Err(AdapterError::malformed(
+                            "Missing completedAt on completed required CheckRun",
+                        ));
+                    }
+                    _ => {
+                        return Err(AdapterError::malformed(
+                            "Missing or invalid CheckRun completedAt",
+                        ));
+                    }
+                };
+                (Some(c.to_owned()), completed)
+            }
+            "QUEUED" | "IN_PROGRESS" | "WAITING" | "PENDING" | "REQUESTED" => {
+                if obj.get("conclusion") != Some(&Value::Null) {
+                    return Err(AdapterError::malformed(
+                        "Nonterminal CheckRun must have explicit null conclusion",
+                    ));
+                }
+                if obj.get("completedAt") != Some(&Value::Null) {
+                    return Err(AdapterError::malformed(
+                        "Nonterminal CheckRun must have explicit null completedAt",
+                    ));
+                }
+                (None, None)
+            }
+            _ => {
+                return Err(AdapterError::malformed("Unrecognized CheckRun status"));
+            }
+        };
+        let details_url = match obj.get("detailsUrl") {
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => {
+                return Err(AdapterError::malformed(
+                    "Missing or invalid CheckRun detailsUrl",
+                ));
+            }
+        };
+        Ok(Self {
+            database_id,
+            is_required,
+            app_id,
+            name,
+            status: status.to_owned(),
+            conclusion,
+            completed_at,
+            details_url,
+            workflow_run_id,
+            run_attempt,
+        })
+    }
+
+    fn into_required_actions_summary(self) -> Option<CheckRunSummary> {
+        if !self.is_required || self.app_id != Some(ACTIONS_APP_ID) {
+            return None;
+        }
+        Some(CheckRunSummary {
+            database_id: self.database_id,
+            name: self.name,
+            status: self.status,
+            conclusion: self.conclusion,
+            completed_at: self.completed_at,
+            details_url: self.details_url.unwrap_or_default(),
+            workflow_run_id: self.workflow_run_id,
+            run_attempt: self.run_attempt,
+        })
+    }
+}
+
+/// Control step returned by [`RequiredCiAccumulator::ingest_page`].
+pub(crate) enum RequiredCiPageStep {
+    NextPage(String),
+    Done,
+}
+
+/// Streaming per-page validator and reducer shared by CLI and HTTP `required_ci_checks`.
+///
+/// Validates repository identity, PR number, state, head SHA, commit OID, pagination
+/// cursors, page cap, and every `CheckRun` node (including duplicate-ID conflict detection
+/// before optional/non-Actions filtering) on every page before advancing.
+pub(crate) struct RequiredCiAccumulator {
+    owner: String,
+    repo: String,
+    expected_repo: RepoPath,
+    number: u64,
+    expected_head_lower: String,
+    pages_seen: usize,
+    finished: bool,
+    seen_cursors: BTreeSet<String>,
+    seen_by_id: BTreeMap<u64, ValidatedCheckRun>,
+}
+
+impl RequiredCiAccumulator {
+    pub(crate) fn new(repository: &str, number: u64, head: &str) -> AdapterResult<Self> {
+        let (owner, repo, expected_repo) = parse_repo_slug(repository)?;
+        validate_graphql_pr_number(number)?;
+        if !is_valid_commit_sha(head) {
+            return Err(AdapterError::malformed("Invalid pull request head SHA"));
+        }
+        Ok(Self {
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            expected_repo,
+            number,
+            expected_head_lower: head.to_ascii_lowercase(),
+            pages_seen: 0,
+            finished: false,
+            seen_cursors: BTreeSet::new(),
+            seen_by_id: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn owner_and_repo(&self) -> (&str, &str) {
+        (&self.owner, &self.repo)
+    }
+
+    pub(crate) fn ingest_page(&mut self, page: &Value) -> AdapterResult<RequiredCiPageStep> {
+        if self.finished {
+            return Err(AdapterError::malformed(
+                "Unexpected page after completed GitHub check pagination",
+            ));
+        }
+        if self.pages_seen >= MAX_PAGINATION_PAGES {
+            return Err(AdapterError::malformed(
+                "GitHub check pagination exceeded page cap",
+            ));
+        }
+        validate_graphql_envelope(page)?;
+
+        let repo_obj = page
+            .pointer("/data/repository")
+            .and_then(Value::as_object)
+            .ok_or_else(|| AdapterError::malformed("Missing repository in GraphQL response"))?;
+        let remote_repo = repo_obj
+            .get("nameWithOwner")
+            .and_then(Value::as_str)
+            .and_then(RepoPath::parse)
+            .filter(|path| !path.has_dot_segment())
+            .ok_or_else(|| {
+                AdapterError::malformed("Missing or invalid repository nameWithOwner")
+            })?;
+        if remote_repo != self.expected_repo {
+            return Err(AdapterError::malformed(
+                "GitHub returned another repository",
+            ));
+        }
+
+        let pr = repo_obj
+            .get("pullRequest")
+            .and_then(Value::as_object)
+            .ok_or_else(|| AdapterError::malformed("Missing pullRequest in GraphQL response"))?;
+        let remote_number = pr
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AdapterError::malformed("Missing pullRequest number"))?;
+        if remote_number != self.number {
+            return Err(AdapterError::malformed(
+                "GitHub returned another pull request",
+            ));
+        }
+
+        let state = pr
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::malformed("Missing pullRequest state"))?;
+        match state {
+            "OPEN" => {}
+            "CLOSED" | "MERGED" => {
+                return Err(AdapterError::conflict(None, "PR is no longer open"));
+            }
+            _ => {
+                return Err(AdapterError::malformed(
+                    "Invalid pullRequest state in GraphQL response",
+                ));
+            }
+        }
+
+        let head_ref_oid = pr
+            .get("headRefOid")
+            .and_then(Value::as_str)
+            .filter(|sha| is_valid_commit_sha(sha))
+            .ok_or_else(|| AdapterError::malformed("Missing or invalid pullRequest headRefOid"))?;
+        if !head_ref_oid.eq_ignore_ascii_case(&self.expected_head_lower) {
+            return Err(AdapterError::conflict(
+                None,
+                "PR head changed while reading required CI checks",
+            ));
+        }
+
+        let commit_nodes = pr
+            .get("commits")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("nodes"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| AdapterError::malformed("PR commit unavailable"))?;
+        if commit_nodes.len() != 1 {
+            return Err(AdapterError::malformed("PR commit unavailable"));
+        }
+        let commit = commit_nodes[0]
+            .as_object()
+            .and_then(|n| n.get("commit"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| AdapterError::malformed("PR commit unavailable"))?;
+        let commit_oid = commit
+            .get("oid")
+            .and_then(Value::as_str)
+            .filter(|sha| is_valid_commit_sha(sha))
+            .ok_or_else(|| AdapterError::malformed("Missing or invalid commit oid"))?;
+        if !commit_oid.eq_ignore_ascii_case(&self.expected_head_lower) {
+            return Err(AdapterError::conflict(
+                None,
+                "PR check results are still changing",
+            ));
+        }
+
+        let rollup = match commit.get("statusCheckRollup") {
+            Some(Value::Null) if self.pages_seen == 0 => {
+                self.pages_seen += 1;
+                self.finished = true;
+                return Ok(RequiredCiPageStep::Done);
+            }
+            Some(Value::Null) => {
+                return Err(AdapterError::conflict(
+                    None,
+                    "PR check results changed during pagination",
+                ));
+            }
+            Some(Value::Object(obj)) => obj,
+            _ => {
+                return Err(AdapterError::malformed(
+                    "Missing or invalid statusCheckRollup",
+                ));
+            }
+        };
+
+        let contexts = rollup
+            .get("contexts")
+            .and_then(Value::as_object)
+            .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup contexts"))?;
+        let nodes = contexts
+            .get("nodes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup nodes"))?;
+        let page_info = contexts
+            .get("pageInfo")
+            .and_then(Value::as_object)
+            .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup pageInfo"))?;
+
+        for node in nodes {
+            let obj = node
+                .as_object()
+                .ok_or_else(|| AdapterError::malformed("Malformed GitHub check context node"))?;
+            match obj.get("__typename").and_then(Value::as_str) {
+                Some("StatusContext") => {}
+                Some("CheckRun") => {
+                    let parsed = ValidatedCheckRun::parse(obj)?;
+                    if let Some(existing) = self.seen_by_id.get(&parsed.database_id) {
+                        if existing != &parsed {
+                            return Err(AdapterError::malformed(
+                                "Conflicting duplicate check run databaseId",
+                            ));
+                        }
+                    } else {
+                        self.seen_by_id.insert(parsed.database_id, parsed);
+                    }
+                }
+                _ => {
+                    return Err(AdapterError::malformed(
+                        "Malformed or unrecognized statusCheckRollup context node",
+                    ));
+                }
+            }
+        }
+
+        let has_next = page_info
+            .get("hasNextPage")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                AdapterError::malformed("Missing or invalid GitHub check pagination hasNextPage")
+            })?;
+        self.pages_seen += 1;
+
+        if !has_next {
+            match page_info.get("endCursor") {
+                None | Some(Value::Null) | Some(Value::String(_)) => {
+                    self.finished = true;
+                    return Ok(RequiredCiPageStep::Done);
+                }
+                Some(_) => {
+                    return Err(AdapterError::malformed(
+                        "Invalid GitHub check pagination endCursor",
+                    ));
+                }
+            }
+        }
+
+        let next = page_info
+            .get("endCursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+            .ok_or_else(|| AdapterError::malformed("Incomplete GitHub check pagination"))?;
+        if !self.seen_cursors.insert(next.to_owned()) {
+            return Err(AdapterError::malformed(
+                "Repeated GitHub check pagination cursor",
+            ));
+        }
+        if self.pages_seen >= MAX_PAGINATION_PAGES {
+            return Err(AdapterError::malformed(
+                "GitHub check pagination exceeded page cap",
+            ));
+        }
+        Ok(RequiredCiPageStep::NextPage(next.to_owned()))
+    }
+
+    pub(crate) fn finish(self) -> RequiredCiReport {
+        let mut by_name: BTreeMap<String, Vec<CheckRunSummary>> = BTreeMap::new();
+        for run in self.seen_by_id.into_values() {
+            if let Some(summary) = run.into_required_actions_summary() {
+                by_name
+                    .entry(summary.name.clone())
+                    .or_default()
+                    .push(summary);
+            }
+        }
+        let mut single_job_failures = Vec::new();
+        for jobs in by_name.values() {
+            if jobs.len() == 1
+                && jobs[0].status == "COMPLETED"
+                && jobs[0].conclusion.as_deref() == Some("FAILURE")
+            {
+                single_job_failures.push(jobs[0].clone());
+            }
+        }
+        RequiredCiReport {
+            single_job_failures,
+            groups: by_name,
+        }
+    }
 }
 
 /// Trim HTTP optional whitespace (RFC 9110 OWS: SP and HTAB only).
@@ -2397,64 +2958,70 @@ fn iso_field(run: &Value, key: &str) -> Option<String> {
 /// Parse GitHub REST `/commits/{head}/check-runs` and `/commits/{head}/status`
 /// payloads into a deduplicated [`CommitChecksReport`].
 ///
-/// When a check run or status context appears multiple times (e.g. reruns), the
-/// highest `id` (or latest array entry when ids are equal/absent) wins so reruns
-/// supersede earlier failed attempts. Check runs are keyed by `(name, app id)`, so
-/// another app's run with the same name never supersedes a GitHub Actions run.
+/// Project already validated rows. REST callers must use `read_commit_checks` first.
+/// Reruns supersede older IDs within the same (exact name, app) pair. A legacy
+/// context is independent even when its name matches a check run.
 pub fn parse_commit_checks(
     check_runs_payload: &Value,
     combined_status_payload: Option<&Value>,
 ) -> CommitChecksReport {
-    let mut latest_runs: BTreeMap<(String, Option<u64>), (u64, &Value)> = BTreeMap::new();
-    if let Some(runs) = check_runs_payload
-        .get("check_runs")
-        .and_then(Value::as_array)
-    {
-        for run in runs {
-            let Some(name) = run
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let id = run.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let key = (
-                name.to_owned(),
-                run.pointer("/app/id").and_then(Value::as_u64),
-            );
-            match latest_runs.get(&key) {
-                Some((prev_id, _)) if *prev_id > id => {}
-                _ => {
-                    latest_runs.insert(key, (id, run));
-                }
+    fn rows(v: &Value) -> &[Value] {
+        v.as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+    project_commit_checks(
+        rows(&check_runs_payload["check_runs"]),
+        combined_status_payload
+            .map(|v| rows(&v["statuses"]))
+            .unwrap_or_default(),
+    )
+}
+
+fn project_commit_checks(runs: &[Value], statuses: &[Value]) -> CommitChecksReport {
+    // Only a known app can supersede its own previous attempt. Two missing
+    // app IDs provide no evidence that the runs came from the same source.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Source {
+        App(u64),
+        Unattributed(usize),
+    }
+
+    let mut latest_runs: BTreeMap<(String, Source), (u64, &Value)> = BTreeMap::new();
+    for (index, run) in runs.iter().enumerate() {
+        let Some(name) = run
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let id = run.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let source = run
+            .pointer("/app/id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .map_or(Source::Unattributed(index), Source::App);
+        let key = (name.to_owned(), source);
+        match latest_runs.get(&key) {
+            Some((prev_id, _)) if *prev_id > id => {}
+            _ => {
+                latest_runs.insert(key, (id, run));
             }
         }
     }
 
     let mut report = CommitChecksReport::default();
-    let mut seen_names: BTreeSet<String> = BTreeSet::new();
 
-    for ((name, app_id), (_, run)) in latest_runs {
-        seen_names.insert(name.clone());
-        let status = run
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("queued")
-            .to_ascii_lowercase();
-        let conclusion = run
-            .get("conclusion")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
+    for ((name, source), (_, run)) in latest_runs {
+        let status = run["status"].as_str().unwrap_or("queued");
+        let conclusion = run["conclusion"].as_str();
         let details_url = run.get("details_url").and_then(Value::as_str);
-        if app_id == Some(ACTIONS_APP_ID) && run["name"] == name {
+        if matches!(source, Source::App(ACTIONS_APP_ID)) {
             report.actions_runs.insert(
                 name.clone(),
                 ActionsCheckRun {
                     head_sha: run["head_sha"].as_str().unwrap_or_default().to_owned(),
-                    status: status.clone(),
-                    conclusion: conclusion.clone(),
+                    status: status.to_owned(),
+                    conclusion: conclusion.map(str::to_owned),
                     check_run_id: run.get("id").and_then(Value::as_u64),
                     workflow_run_id: details_url
                         .and_then(|u| url_number_after(u, "/actions/runs/")),
@@ -2468,7 +3035,7 @@ pub fn parse_commit_checks(
             report.pending.push(name);
             continue;
         }
-        match conclusion.as_deref() {
+        match conclusion {
             Some("success" | "neutral" | "skipped") => report.passed.push(name),
             Some(bad) => {
                 let details_url = run
@@ -2506,51 +3073,45 @@ pub fn parse_commit_checks(
         }
     }
 
-    if let Some(statuses) = combined_status_payload
-        .and_then(|v| v.get("statuses"))
-        .and_then(Value::as_array)
-    {
-        for st in statuses {
-            let Some(context) = st
-                .get("context")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if seen_names.contains(context) {
-                continue;
-            }
-            seen_names.insert(context.to_owned());
-            let state = st
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_ascii_lowercase();
-            match state.as_str() {
-                "success" => report.passed.push(context.to_owned()),
-                "pending" => report.pending.push(context.to_owned()),
-                bad => {
-                    let details_url = st
-                        .get("target_url")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let summary = st
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    report.failed.push(FailedCheckDetail {
-                        name: context.to_owned(),
-                        conclusion: bad.to_owned(),
-                        details_url,
-                        summary,
-                    });
-                }
+    let mut seen_names = BTreeSet::new();
+    for st in statuses {
+        let Some(context) = st
+            .get("context")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if !seen_names.insert(context) {
+            continue;
+        }
+        let state = st
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_ascii_lowercase();
+        match state.as_str() {
+            "success" => report.passed.push(context.to_owned()),
+            "pending" => report.pending.push(context.to_owned()),
+            bad => {
+                let details_url = st
+                    .get("target_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let summary = st
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                report.failed.push(FailedCheckDetail {
+                    name: context.to_owned(),
+                    conclusion: bad.to_owned(),
+                    details_url,
+                    summary,
+                });
             }
         }
     }
@@ -2562,12 +3123,24 @@ pub(crate) fn parse_landing_pr_graphql(
     parsed: &Value,
     number: u64,
 ) -> AdapterResult<LandingPrInfo> {
+    validate_graphql_envelope(parsed)?;
     let pr = parsed
         .pointer("/data/repository/pullRequest")
         .filter(|v| v.is_object())
         .ok_or_else(|| AdapterError::malformed("Pull request not found in GraphQL reply"))?;
+    let pr_obj = pr
+        .as_object()
+        .ok_or_else(|| AdapterError::malformed("Pull request not found in GraphQL reply"))?;
+    if pr_obj.get("number").and_then(Value::as_u64) != Some(number) {
+        return Err(AdapterError::malformed(
+            "Pull request number mismatch in GraphQL reply",
+        ));
+    }
 
-    let state_str = pr.get("state").and_then(Value::as_str).unwrap_or("OPEN");
+    let state_str = pr
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::malformed("Missing pull request state"))?;
     let state = match state_str {
         "OPEN" => PullRequestState::Open,
         "MERGED" => PullRequestState::Merged,
@@ -2744,11 +3317,16 @@ pub(crate) fn parse_landing_pr_graphql(
         unresolved_visible + total.saturating_sub(nodes.len())
     });
 
+    let is_draft = pr
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| AdapterError::malformed("Missing or invalid pull request isDraft"))?;
+
     Ok(LandingPrInfo {
         url,
         number,
         state,
-        is_draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        is_draft,
         is_cross_repository: pr.get("isCrossRepository").and_then(Value::as_bool),
         head_ref_name,
         base_ref_name,
@@ -2763,11 +3341,7 @@ pub(crate) fn parse_landing_pr_graphql(
             .and_then(Value::as_str)
             .unwrap_or("UNKNOWN")
             .to_owned(),
-        review_decision: pr
-            .get("reviewDecision")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+        review_decision: LandingReviewDecision::parse_graphql(pr_obj),
         checks,
         changed_files,
         additions,
@@ -2778,6 +3352,21 @@ pub(crate) fn parse_landing_pr_graphql(
         unresolved_review_threads,
         squash_commit_body,
     })
+}
+
+pub(crate) fn parse_landing_pr_for_repo(
+    parsed: &Value,
+    expected_repo: &RepoPath,
+    number: u64,
+) -> AdapterResult<LandingPrInfo> {
+    let info = parse_landing_pr_graphql(parsed, number)?;
+    let pr_ref = parse_pr_ref(&info.url)?;
+    if pr_ref.repo().path() != expected_repo || pr_ref.number() != number {
+        return Err(AdapterError::malformed(
+            "GitHub returned another pull request",
+        ));
+    }
+    Ok(info)
 }
 
 pub(crate) fn validate_expected_head_sha(
@@ -3087,6 +3676,12 @@ impl GhCliClient {
             .map_err(|err| AdapterError::malformed(format!("invalid JSON from gh: {err}")))
     }
 
+    async fn run_gh_graphql(&self, args: Vec<String>, timeout: Duration) -> AdapterResult<Value> {
+        let spec = self.gh_spec(args, timeout);
+        let out = run_checked(self.runner.as_ref(), spec).await?;
+        parse_strict_graphql_response_bytes(&out.stdout)
+    }
+
     async fn run_gh_lines(&self, args: Vec<String>, timeout: Duration) -> AdapterResult<String> {
         let spec = self.gh_spec(args, timeout);
         let out = run_checked(self.runner.as_ref(), spec).await?;
@@ -3159,13 +3754,9 @@ impl GhCliClient {
         }
     }
 
-    async fn paginate_array_strict<F>(
-        &self,
-        initial_path: &str,
-        mut on_page: F,
-    ) -> AdapterResult<()>
+    async fn paginate_strict<F>(&self, initial_path: &str, mut on_page: F) -> AdapterResult<()>
     where
-        F: FnMut(Vec<Value>) -> AdapterResult<()>,
+        F: FnMut(Value) -> AdapterResult<()>,
     {
         let initial_url = canonical_pagination_url(&format!(
             "{CLI_GITHUB_API_BASE_URL}/{}",
@@ -3198,8 +3789,7 @@ impl GhCliClient {
             let out = run_checked(self.runner.as_ref(), spec).await?;
             let (link_headers, body_bytes) = parse_gh_include_response(&out.stdout)?;
             let link_next = parse_next_link_values(&link_headers, CLI_GITHUB_API_BASE_URL)?;
-            let arr = parse_strict_json_array_bytes(body_bytes)?;
-            on_page(arr)?;
+            on_page(parse_strict_json_page(body_bytes)?)?;
             if let Some(candidate) = link_next {
                 next_url = Some(canonical_pagination_url(&candidate)?);
             }
@@ -3255,6 +3845,9 @@ impl GitHub for GhCliClient {
             .and_then(Value::as_str)
             .ok_or_else(|| AdapterError::malformed("Missing pull request headRefOid"))?
             .to_string();
+        if !order_up_core::is_valid_git_sha1(&head_ref_oid) {
+            return Err(AdapterError::malformed("Invalid pull request headRefOid"));
+        }
         let parse_opt = |key: &str| -> AdapterResult<Option<OffsetDateTime>> {
             match raw.get(key) {
                 Some(Value::String(s)) if !s.is_empty() => Ok(Some(parse_rfc3339_utc(s)?)),
@@ -3516,12 +4109,11 @@ impl GitHub for GhCliClient {
         number: u64,
         head: &str,
     ) -> AdapterResult<RequiredCiReport> {
-        let (owner, repo) = repository
-            .split_once('/')
-            .ok_or_else(|| AdapterError::refused(None, "Invalid repository slug"))?;
-
+        let mut acc = RequiredCiAccumulator::new(repository, number, head)?;
+        let (owner, repo) = acc.owner_and_repo();
+        let owner = owner.to_owned();
+        let repo = repo.to_owned();
         let mut cursor: Option<String> = None;
-        let mut by_name: BTreeMap<String, BTreeMap<u64, CheckRunSummary>> = BTreeMap::new();
 
         loop {
             let mut args = vec![
@@ -3540,140 +4132,12 @@ impl GitHub for GhCliClient {
                 args.push("-f".into());
                 args.push(format!("endCursor={c}"));
             }
-            let page = self.run_gh_json(args, self.default_timeout, None).await?;
-            let pr = page
-                .pointer("/data/repository/pullRequest")
-                .ok_or_else(|| {
-                    AdapterError::malformed("Missing pullRequest in GraphQL response")
-                })?;
-            if pr.get("state").and_then(Value::as_str) != Some("OPEN")
-                || pr.get("headRefOid").and_then(Value::as_str) != Some(head)
-            {
-                return Ok(RequiredCiReport::default());
-            }
-            let commit_nodes = pr
-                .pointer("/commits/nodes")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AdapterError::malformed("PR commit unavailable"))?;
-            if commit_nodes.len() != 1 {
-                return Err(AdapterError::malformed("PR commit unavailable"));
-            }
-            let commit = commit_nodes[0]
-                .get("commit")
-                .ok_or_else(|| AdapterError::malformed("PR commit unavailable"))?;
-            if commit.get("oid").and_then(Value::as_str) != Some(head) {
-                return Err(AdapterError::conflict(
-                    None,
-                    "PR check results are still changing",
-                ));
-            }
-            let Some(rollup) = commit.get("statusCheckRollup").filter(|v| !v.is_null()) else {
-                return Ok(RequiredCiReport::default());
-            };
-            let contexts = rollup
-                .get("contexts")
-                .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup contexts"))?;
-            let nodes = contexts
-                .get("nodes")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup nodes"))?;
-
-            for node in nodes {
-                let is_required = node
-                    .get("isRequired")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let app_id = node
-                    .pointer("/checkSuite/app/databaseId")
-                    .and_then(Value::as_u64);
-                if !is_required || app_id != Some(ACTIONS_APP_ID) {
-                    continue;
-                }
-                let Some(database_id) = node.get("databaseId").and_then(Value::as_u64) else {
-                    continue;
-                };
-                let Some(name) = node.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let status = node
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let conclusion = node
-                    .get("conclusion")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let completed_at = node
-                    .get("completedAt")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let details_url = node
-                    .get("detailsUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let workflow_run_id = node
-                    .pointer("/checkSuite/workflowRun/databaseId")
-                    .and_then(Value::as_u64);
-                let run_attempt = node
-                    .pointer("/checkSuite/workflowRun/runAttempt")
-                    .and_then(Value::as_u64);
-
-                by_name.entry(name.to_string()).or_default().insert(
-                    database_id,
-                    CheckRunSummary {
-                        database_id,
-                        name: name.to_string(),
-                        status,
-                        conclusion,
-                        completed_at,
-                        details_url,
-                        workflow_run_id,
-                        run_attempt,
-                    },
-                );
-            }
-
-            let has_next = contexts
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !has_next {
-                break;
-            }
-            let following = contexts
-                .pointer("/pageInfo/endCursor")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            match following {
-                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => {
-                    return Err(AdapterError::malformed(
-                        "Incomplete GitHub check pagination",
-                    ));
-                }
+            let page = self.run_gh_graphql(args, self.default_timeout).await?;
+            match acc.ingest_page(&page)? {
+                RequiredCiPageStep::NextPage(next) => cursor = Some(next),
+                RequiredCiPageStep::Done => return Ok(acc.finish()),
             }
         }
-
-        let mut single_job_failures = Vec::new();
-        let mut groups = BTreeMap::new();
-        for (name, job_map) in by_name {
-            let jobs: Vec<CheckRunSummary> = job_map.into_values().collect();
-            if jobs.len() == 1
-                && jobs[0].status == "COMPLETED"
-                && jobs[0].conclusion.as_deref() == Some("FAILURE")
-            {
-                single_job_failures.push(jobs[0].clone());
-            }
-            groups.insert(name, jobs);
-        }
-
-        Ok(RequiredCiReport {
-            single_job_failures,
-            groups,
-        })
     }
 
     async fn diagnose_ci_failure(
@@ -3793,14 +4257,14 @@ impl GitHub for GhCliClient {
     ) -> AdapterResult<OwnerReviewSummary> {
         let mut reviews = OwnerReviewsAccumulator::new(head, owner)?;
         let base_endpoint = format!("repos/{repository}/pulls/{number}");
-        self.paginate_array_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
-            reviews.ingest_page(page)
+        self.paginate_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
+            reviews.ingest_page(page_array(page)?)
         })
         .await?;
         let mut parsed = reviews.finish_reviews();
         if parsed.needs_inline_comments() {
-            self.paginate_array_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
-                parsed.ingest_comment_page(page)
+            self.paginate_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
+                parsed.ingest_comment_page(page_array(page)?)
             })
             .await?;
         }
@@ -3967,11 +4431,10 @@ impl GitHub for GhCliClient {
         repository: &str,
         number: u64,
     ) -> AdapterResult<LandingPrInfo> {
-        let (owner, name) = repository
-            .split_once('/')
-            .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
+        let (owner, name, expected_repo) = parse_repo_slug(repository)?;
+        validate_graphql_pr_number(number)?;
         let parsed = self
-            .run_gh_json(
+            .run_gh_graphql(
                 vec![
                     "api".into(),
                     "graphql".into(),
@@ -3985,10 +4448,9 @@ impl GitHub for GhCliClient {
                     format!("number={number}"),
                 ],
                 Duration::from_secs(30),
-                None,
             )
             .await?;
-        parse_landing_pr_graphql(&parsed, number)
+        parse_landing_pr_for_repo(&parsed, &expected_repo, number)
     }
 
     async fn merge_pr(
@@ -4092,7 +4554,7 @@ impl GitHub for GhCliClient {
             .split_once('/')
             .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
         let state = self
-            .run_gh_json(
+            .run_gh_graphql(
                 vec![
                     "api".into(),
                     "graphql".into(),
@@ -4106,7 +4568,6 @@ impl GitHub for GhCliClient {
                     format!("number={number}"),
                 ],
                 Duration::from_secs(30),
-                None,
             )
             .await?;
         let (pr_id, is_draft) = parse_pr_ready_state(&state, expected_head_sha)?;
@@ -4114,7 +4575,7 @@ impl GitHub for GhCliClient {
             return Ok(());
         }
         let mutated = self
-            .run_gh_json(
+            .run_gh_graphql(
                 vec![
                     "api".into(),
                     "graphql".into(),
@@ -4124,7 +4585,6 @@ impl GitHub for GhCliClient {
                     format!("id={pr_id}"),
                 ],
                 Duration::from_secs(30),
-                None,
             )
             .await?;
         verify_mark_pr_ready_response(&mutated)
@@ -4139,7 +4599,7 @@ impl GitHub for GhCliClient {
             .split_once('/')
             .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
         let parsed = self
-            .run_gh_json(
+            .run_gh_graphql(
                 vec![
                     "api".into(),
                     "graphql".into(),
@@ -4153,7 +4613,6 @@ impl GitHub for GhCliClient {
                     format!("number={number}"),
                 ],
                 Duration::from_secs(30),
-                None,
             )
             .await?;
         let mut info = parse_branch_update_pr_graphql(&parsed, number)?;
@@ -4264,39 +4723,16 @@ impl GitHub for GhCliClient {
         repository: &str,
         head: &str,
     ) -> AdapterResult<CommitChecksReport> {
-        let check_runs_lines = self
-            .run_gh_lines(
-                vec![
-                    "api".into(),
-                    "--paginate".into(),
-                    format!("repos/{repository}/commits/{head}/check-runs?per_page=100"),
-                    "--jq".into(),
-                    ".check_runs[] | @json".into(),
-                ],
-                Duration::from_secs(30),
-            )
+        read_commit_checks(repository, head, |path| async move {
+            let mut pages = Vec::new();
+            self.paginate_strict(&path, |page| {
+                pages.push(page);
+                Ok(())
+            })
             .await?;
-        let mut runs = Vec::new();
-        for line in check_runs_lines.lines() {
-            if !line.trim().is_empty() {
-                let row: Value = serde_json::from_str(line).map_err(|err| {
-                    AdapterError::malformed(format!("invalid check run JSON line: {err}"))
-                })?;
-                runs.push(row);
-            }
-        }
-        let check_runs = serde_json::json!({ "check_runs": runs });
-        let combined_status = self
-            .run_gh_json(
-                vec![
-                    "api".into(),
-                    format!("repos/{repository}/commits/{head}/status"),
-                ],
-                self.default_timeout,
-                None,
-            )
-            .await?;
-        Ok(parse_commit_checks(&check_runs, Some(&combined_status)))
+            Ok(pages)
+        })
+        .await
     }
 }
 
@@ -4346,7 +4782,7 @@ mod tests {
     #[tokio::test]
     async fn cli_validates_pr_urls_without_rewriting_them() {
         const URL: &str = "https://github.com/Acme/App/pull/42/";
-        struct Gh(&'static str);
+        struct Gh(&'static str, &'static str);
         #[async_trait]
         impl CommandRunner for Gh {
             async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
@@ -4356,7 +4792,7 @@ mod tests {
                         assert_eq!(spec.args[2], URL);
                         json!({
                             "url": "https://github.com/ACME/app/pull/42",
-                            "state": "OPEN", "headRefOid": "abc"
+                            "state": "OPEN", "headRefOid": self.1
                         })
                         .to_string()
                     }
@@ -4374,7 +4810,8 @@ mod tests {
             }
         }
 
-        let client = GhCliClient::new(Arc::new(Gh(URL)));
+        const VALID_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let client = GhCliClient::new(Arc::new(Gh(URL, VALID_HEAD)));
         let request = CreateDraftPrRequest {
             repository: "acme/app".into(),
             base_branch: "main".into(),
@@ -4387,8 +4824,17 @@ mod tests {
         assert_eq!(url, URL);
         let view = client.view_pr(&url).await.unwrap();
         assert_eq!(view.url, "https://github.com/ACME/app/pull/42");
+        assert_eq!(view.head_ref_oid, VALID_HEAD);
+        for bad_head in ["", "abc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            let bad_head_client = GhCliClient::new(Arc::new(Gh(URL, bad_head)));
+            let err = bad_head_client.view_pr(&url).await.unwrap_err();
+            assert!(
+                matches!(err, AdapterError::Malformed { message } if message == "Invalid pull request headRefOid"),
+                "CLI view_pr must reject malformed headRefOid {bad_head:?}"
+            );
+        }
         let invalid = "https://github.com/acme/app/pull/042";
-        let bad_reply = GhCliClient::new(Arc::new(Gh(invalid)));
+        let bad_reply = GhCliClient::new(Arc::new(Gh(invalid, VALID_HEAD)));
         for error in [
             client.view_pr(invalid).await.unwrap_err(),
             bad_reply.create_draft_pr(&request).await.unwrap_err(),

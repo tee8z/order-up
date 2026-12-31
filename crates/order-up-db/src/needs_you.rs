@@ -1,5 +1,5 @@
 //! Snapshot and commit guards for asynchronous owner-stop reconciliation.
-use crate::controller_store::run_from_row;
+use crate::controller_store::try_run_from_row;
 use order_up_core::{model::RunRow, OrderUpError, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
@@ -73,19 +73,19 @@ pub async fn waiting(pool: &sqlx::SqlitePool) -> Result<Vec<Stop>> {
     .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
-    Ok(rows
-        .iter()
+    rows.iter()
         .map(|row| {
-            let run = run_from_row(row);
-            let generation = row.get("generation");
-            let lookup_issue = current_issue(row.get("diagnostic"), &run, generation);
-            Stop {
+            let run = try_run_from_row(row)?;
+            let generation = row.try_get("generation").map_err(db_err)?;
+            let diagnostic: Option<String> = row.try_get("diagnostic").map_err(db_err)?;
+            let lookup_issue = current_issue(diagnostic.as_deref(), &run, generation);
+            Ok(Stop {
                 run,
                 generation,
                 lookup_issue,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]

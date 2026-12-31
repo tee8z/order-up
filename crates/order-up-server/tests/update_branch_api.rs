@@ -232,7 +232,7 @@ impl GitHub for ScriptedBranchUpdateGitHub {
             head_ref_oid: info.head_ref_oid,
             mergeable: info.mergeable,
             merge_state_status: info.merge_state_status,
-            review_decision: None,
+            review_decision: order_up_adapters::github::LandingReviewDecision::NoneRequired,
             checks: LandingChecksSummary::default(),
             changed_files: Some(1),
             additions: Some(1),

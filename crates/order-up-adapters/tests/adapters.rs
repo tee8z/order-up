@@ -25,10 +25,10 @@ use order_up_adapters::notify::{
 use order_up_adapters::paseo::{
     carries_labels, classify_provider_failure, evaluate_verdict, evaluate_verdict_with_decisions,
     merge_dual_query_sessions, recover_verdict, session_label, verdict_schema,
-    verdict_schema_with_decisions, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
-    LaunchStructuredTurnRequest, LaunchWatcherRequest, ObserveReviewQuery, ObservedSession, Paseo,
-    PaseoCliClient, PaseoConfig, ProviderFailure, SessionSummary, LABEL_HEAD, LABEL_REVIEW,
-    LABEL_ROLE, LABEL_RUN, LABEL_SESSION, LABEL_WATCHER_RUN,
+    verdict_schema_with_decisions, ExpediterDelivery, FindSessionQuery, LaunchCoderRequest,
+    LaunchReviewRequest, LaunchStructuredTurnRequest, LaunchWatcherRequest, ObserveReviewQuery,
+    ObservedSession, Paseo, PaseoCliClient, PaseoConfig, ProviderFailure, SessionSummary,
+    LABEL_HEAD, LABEL_REVIEW, LABEL_ROLE, LABEL_RUN, LABEL_SESSION, LABEL_WATCHER_RUN,
 };
 use order_up_adapters::tracker::{
     validate_endpoint, CreateIssueRequest, Issue, LificClient, LificConfig, Project, Tracker,
@@ -823,51 +823,61 @@ fn github_ci_classifiers_owner_reviews_and_flakes() {
 async fn gh_cli_client_graphql_pagination_and_billing_diagnosis() {
     let head = "a".repeat(40);
     let page1 = json!({
-        "data": {"repository": {"pullRequest": {
-            "state": "OPEN",
-            "headRefOid": head,
-            "commits": {"nodes": [{"commit": {
-                "oid": head,
-                "statusCheckRollup": {"contexts": {
-                    "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"},
-                    "nodes": [
-                        {
-                            "databaseId": 500,
-                            "name": "ci",
-                            "status": "COMPLETED",
-                            "conclusion": "FAILURE",
-                            "completedAt": "2026-12-09T10:00:00Z",
-                            "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
-                            "isRequired": true,
-                            "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
-                        },
-                        {
-                            "databaseId": 501,
-                            "name": "third-party",
-                            "status": "COMPLETED",
-                            "conclusion": "FAILURE",
-                            "completedAt": "2026-12-09T10:00:00Z",
-                            "detailsUrl": "https://example.com/1",
-                            "isRequired": true,
-                            "checkSuite": {"app": {"databaseId": 99999}, "workflowRun": null}
-                        }
-                    ]
-                }}
-            }}]}
-        }}}
+        "data": {"repository": {
+            "nameWithOwner": "example/order-up",
+            "pullRequest": {
+                "number": 134,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"},
+                        "nodes": [
+                            {
+                                "__typename": "CheckRun",
+                                "databaseId": 500,
+                                "name": "ci",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:00:00Z",
+                                "detailsUrl": "https://github.com/example/order-up/actions/runs/77/job/88",
+                                "isRequired": true,
+                                "checkSuite": {"app": {"databaseId": 15368}, "workflowRun": {"databaseId": 77, "runAttempt": 1}}
+                            },
+                            {
+                                "__typename": "CheckRun",
+                                "databaseId": 501,
+                                "name": "third-party",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "completedAt": "2026-12-09T10:00:00Z",
+                                "detailsUrl": "https://example.com/1",
+                                "isRequired": true,
+                                "checkSuite": {"app": {"databaseId": 99999}, "workflowRun": null}
+                            }
+                        ]
+                    }}
+                }}]}
+            }
+        }}
     });
     let page2 = json!({
-        "data": {"repository": {"pullRequest": {
-            "state": "OPEN",
-            "headRefOid": head,
-            "commits": {"nodes": [{"commit": {
-                "oid": head,
-                "statusCheckRollup": {"contexts": {
-                    "pageInfo": {"hasNextPage": false, "endCursor": null},
-                    "nodes": []
-                }}
-            }}]}
-        }}}
+        "data": {"repository": {
+            "nameWithOwner": "example/order-up",
+            "pullRequest": {
+                "number": 134,
+                "state": "OPEN",
+                "headRefOid": head,
+                "commits": {"nodes": [{"commit": {
+                    "oid": head,
+                    "statusCheckRollup": {"contexts": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": []
+                    }}
+                }}]}
+            }
+        }}
     });
     let job_resp = json!({
         "id": 88,
@@ -3111,6 +3121,137 @@ async fn hosted_coder_failures_come_from_the_current_identified_turn() {
 }
 
 #[tokio::test]
+async fn expediter_queue_requires_explicit_matching_admission_without_fallback() {
+    let id = Uuid::new_v4();
+    let receipt = json!({
+        "agentId": id, "status": "queued", "activeTurnBehavior": "queue", "message": "queued"
+    });
+    // Even a matching receipt promises admission only. The CLI must leave every
+    // response untouched, including the old success case and all malformed cases.
+    let mut responses = vec![
+        receipt.clone(),
+        json!({"agentId": id, "status": "queued"}),
+        json!([receipt.clone()]),
+        json!([id, "queued", "queue", "queued"]),
+    ];
+    for (field, value) in [
+        ("agentId", json!(Uuid::new_v4())),
+        ("status", json!("sent")),
+        ("status", json!("permission")),
+        ("status", json!("error")),
+        ("activeTurnBehavior", json!("interrupt")),
+        ("activeTurnBehavior", json!("steer")),
+        ("accepted", json!(false)),
+    ] {
+        let mut row = receipt.clone();
+        row[field] = value;
+        responses.push(row);
+    }
+    let duplicate = format!(
+        r#"{{"status":"sent","agentId":"{id}","status":"queued","activeTurnBehavior":"queue","message":"queued"}}"#
+    );
+    for response in responses
+        .into_iter()
+        .map(|v| MockCommandRunner::ok_stdout(v.to_string()))
+        .chain([
+            MockCommandRunner::ok_stdout(duplicate),
+            Err(AdapterError::unavailable("queue unsupported")),
+        ])
+    {
+        let runner = MockCommandRunner::new(vec![response]);
+        let client = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
+        assert_eq!(
+            client
+                .deliver_expediter_digest(id, "synthetic digest")
+                .await
+                .unwrap(),
+            ExpediterDelivery::Deferred
+        );
+        assert!(runner.calls().is_empty());
+        assert_eq!(runner.responses.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn expediter_closed_persistence_requires_explicit_capability_and_no_waiters() {
+    let id = Uuid::new_v4();
+    let inspect = json!({
+        "Id": id, "Status": "closed", "Archived": false, "ArchivedAt": null,
+        "PendingPermissions": [], "Provider": "codex", "Model": "gpt-5.4", "Cwd": "/tmp/work",
+        "Capabilities": {"Persistence": true, "Streaming": false}
+    });
+    let row = json!({
+        "id": id, "status": "closed", "archivedAt": null,
+        "labels": {"order-up.role": "workstream-expediter"}
+    });
+    let client_for = |detail: &Value, entry: &Value| {
+        let runner = MockCommandRunner::new(vec![
+            MockCommandRunner::ok_stdout(detail.to_string()),
+            MockCommandRunner::ok_stdout(json!([entry]).to_string()),
+            MockCommandRunner::ok_stdout(json!({"agentId": id, "status":"queued", "activeTurnBehavior":"queue", "message":"Message queued"}).to_string()),
+        ]);
+        (
+            PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home")),
+            runner,
+        )
+    };
+    let (client, runner) = client_for(&inspect, &row);
+    let checked = client.inspect_expediter_agent(id).await.unwrap();
+    assert_eq!(checked.agent.id, id.to_string());
+    assert_eq!(checked.agent.effective_status(), "closed");
+    assert!(checked.supports_session_persistence);
+    assert_eq!(
+        client
+            .deliver_expediter_digest(id, "synthetic digest")
+            .await
+            .unwrap(),
+        ExpediterDelivery::Deferred
+    );
+    assert_eq!(runner.calls().len(), 2, "inspection only, no send");
+    assert_eq!(runner.responses.lock().unwrap().len(), 1);
+
+    let mut waiting = row.clone();
+    waiting["waitingOn"] = json!(1);
+    let checked = client_for(&inspect, &waiting)
+        .0
+        .inspect_expediter_agent(id)
+        .await
+        .unwrap();
+    assert_eq!(checked.agent.effective_status(), "waiting_on");
+
+    for caps in [
+        json!(null),
+        json!({}),
+        json!(true),
+        json!({"Persistence": false}),
+        json!({"Persistence":"true"}),
+        json!({"Persistence":1}),
+    ] {
+        let mut detail = inspect.clone();
+        detail["Capabilities"] = caps;
+        let checked = client_for(&detail, &row)
+            .0
+            .inspect_expediter_agent(id)
+            .await
+            .unwrap();
+        assert!(!checked.supports_session_persistence);
+    }
+    for key in ["capabilities", "persistence"] {
+        let mut detail = inspect.clone();
+        if key == "capabilities" {
+            detail[key] = json!({"Persistence": false});
+        } else {
+            detail["Capabilities"][key] = json!(false);
+        }
+        assert!(client_for(&detail, &row)
+            .0
+            .inspect_expediter_agent(id)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
 async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_enrich_labels() {
     let agent_id = Uuid::new_v4();
 
@@ -3212,7 +3353,11 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
         ),
     ]);
     let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"));
-    let insp = client.inspect_expediter_agent(agent_id).await.unwrap();
+    let insp = client
+        .inspect_expediter_agent(agent_id)
+        .await
+        .unwrap()
+        .agent;
     assert!(!insp.pending_permissions);
     assert!(!insp.archived);
     assert_eq!(insp.effective_status(), "idle");
@@ -3223,7 +3368,7 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
         Some("workstream-expediter")
     );
 
-    // 4. waitingOn > 0 marks the agent non-idle (`waiting_on`) so rotation/post defers.
+    // 4. waitingOn > 0 marks the agent non-idle (`waiting_on`) so the digest defers.
     let runner = MockCommandRunner::new(vec![
         MockCommandRunner::ok_stdout(inspect_ok.to_string()),
         MockCommandRunner::ok_stdout(
@@ -3240,7 +3385,11 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
         ),
     ]);
     let client = PaseoCliClient::new(runner, PaseoConfig::new("/tmp/home"));
-    let insp = client.inspect_expediter_agent(agent_id).await.unwrap();
+    let insp = client
+        .inspect_expediter_agent(agent_id)
+        .await
+        .unwrap()
+        .agent;
     assert_eq!(insp.effective_status(), "waiting_on");
 
     // 5. Negative cross-check cases fail closed: mismatched ID, missing ls entry,
@@ -3408,7 +3557,8 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
         .inspect_expediter_agent(agent_id)
         .await
         .unwrap();
-    assert_eq!(closed_insp.effective_status(), "closed");
+    assert_eq!(closed_insp.agent.effective_status(), "closed");
+    assert!(!closed_insp.supports_session_persistence);
 
     // 8. Explicitly empty inspect `Labels: {}` conflicts with populated `agent ls` labels
     // and must fail closed instead of silently overwriting.
@@ -3591,6 +3741,7 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
     // 12. Strict launch_expediter_thread must reject duplicate agentId keys,
     // multi-object/empty arrays, and malformed UUIDs with fixed diagnostics.
     let launch_req = order_up_adapters::paseo::LaunchExpediterThreadRequest {
+        attempt: Uuid::new_v4(),
         provider: "codex".to_owned(),
         model: "gpt-5.4".to_owned(),
         mode: "auto".to_owned(),
@@ -3601,29 +3752,40 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
     let id1 = Uuid::new_v4();
     let id2 = Uuid::new_v4();
     for (raw_out, forbidden_secret) in [
+        (json!({"agentId":id1}).to_string(), id1.to_string()),
         (
-            format!(r#"{{"agentId":"{id1}","agentId":"{id2}"}}"#),
+            json!({"agentId":id1, "status":"error"}).to_string(),
+            id1.to_string(),
+        ),
+        (
+            json!({"agentId":Uuid::nil(), "status":"created"}).to_string(),
+            id1.to_string(),
+        ),
+        (
+            format!(r#"{{"agentId":"{id1}","agentId":"{id2}","status":"created"}}"#),
             id2.to_string(),
         ),
         (
-            json!([{"agentId": id1.to_string()}, {"agentId": id2.to_string()}]).to_string(),
+            json!([{"agentId": id1, "status":"created"}, {"agentId": id2, "status":"created"}])
+                .to_string(),
             id1.to_string(),
         ),
         (json!([]).to_string(), "never-present".to_owned()),
         (
-            json!({"agentId": "ghp_bad_launch_id_999"}).to_string(),
+            json!({"agentId": "ghp_bad_launch_id_999", "status":"created"}).to_string(),
             "ghp_bad_launch_id_999".to_owned(),
         ),
         (
-            json!({"agentId": id1.to_string(), "AgentId": id2.to_string()}).to_string(),
+            json!({"agentId": id1.to_string(), "AgentId": id2.to_string(), "status":"created"})
+                .to_string(),
             id2.to_string(),
         ),
         (
-            json!({"agentId": format!(" {id1} ")}).to_string(),
+            json!({"agentId": format!(" {id1} "), "status":"created"}).to_string(),
             id1.to_string(),
         ),
         (
-            json!({"agentId": format!("{id1}\n")}).to_string(),
+            json!({"agentId": format!("{id1}\n"), "status":"created"}).to_string(),
             id1.to_string(),
         ),
     ] {
@@ -3640,12 +3802,10 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
             "launch error leaked `{forbidden_secret}`: {err}"
         );
     }
-    let ok_client = PaseoCliClient::new(
-        MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
-            json!({"agentId": id1.to_string()}).to_string(),
-        )]),
-        PaseoConfig::new("/tmp/home"),
-    );
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok_stdout(
+        json!({"agentId": id1, "status":"running"}).to_string(),
+    )]);
+    let ok_client = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
     assert_eq!(
         ok_client
             .launch_expediter_thread(&launch_req)
@@ -3653,4 +3813,9 @@ async fn inspect_agent_and_expediter_fail_closed_on_ambiguous_permissions_and_en
             .unwrap(),
         id1
     );
+    let label = format!("order-up.expediter-attempt={}", launch_req.attempt);
+    assert!(runner.calls()[0]
+        .args
+        .windows(2)
+        .any(|pair| pair[0] == "--label" && pair[1] == label));
 }

@@ -353,6 +353,9 @@ pub struct TickReport {
     pub prs_settled: usize,
     pub auto_revisions_queued: usize,
     pub expediter_proposals_recorded: usize,
+    pub expediter_actions_executed: usize,
+    pub expediter_actions_deferred: usize,
+    pub expediter_actions_failed: usize,
     pub stations_visited: usize,
     pub offers_created: usize,
     pub land_merged: usize,
@@ -386,6 +389,7 @@ struct TickState {
     station_cursor: String,
     offer_cursor: String,
     next_pr_watch: Option<Instant>,
+    pr_watch_observations_tainted: bool,
     next_rollout_read: Option<Instant>,
     next_pub_watch: Option<Instant>,
     next_metrics: Option<Instant>,
@@ -897,6 +901,7 @@ impl Controller {
                 station_cursor: String::new(),
                 offer_cursor: String::new(),
                 next_pr_watch: None,
+                pr_watch_observations_tainted: false,
                 next_rollout_read: None,
                 next_pub_watch: None,
                 next_metrics: None,
@@ -2993,7 +2998,7 @@ impl Controller {
         };
         if should_watch_prs {
             let reg = self.deps.config.load_registry();
-            match watch_open_prs_with_locks(
+            let (watch_outcome, global_taint_active) = match watch_open_prs_with_locks(
                 &self.deps.db,
                 self.deps.github.as_ref(),
                 self.deps.tracker.as_ref(),
@@ -3005,29 +3010,58 @@ impl Controller {
             .await
             {
                 Ok(watch_out) => {
-                    report.prs_settled = watch_out.settled;
-                    if !watch_out.owner_changes.is_empty() && Self::direct_queue_allowed() {
-                        match crate::pr_advance::advance_owner_changes(
-                            &self.deps.db,
-                            self.deps.github.as_ref(),
-                            &reg,
-                            &watch_out.owner_changes,
-                            now,
-                        )
-                        .await
+                    let global_taint_active = {
+                        let mut st = self.lock_tick_state();
+                        if watch_out.observations_fully_refreshed {
+                            st.pr_watch_observations_tainted = false;
+                        } else if st.pr_watch_observations_tainted || watch_out.durable_taint_active
                         {
-                            Ok(queued) => report.auto_revisions_queued = queued,
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "order-up-controller: open PR auto-revise pass failed"
-                                );
-                            }
+                            // Retain in-memory taint and retry promptly when an earlier
+                            // observation failure has not yet been genuinely refreshed.
+                            st.next_pr_watch = None;
                         }
-                    }
+                        st.pr_watch_observations_tainted
+                    };
+                    (watch_out, global_taint_active)
                 }
-                Err(err) => {
-                    tracing::warn!(error = %err, "order-up-controller: open PR watch failed");
+                Err(watch_err) => {
+                    let global_taint_active = {
+                        let mut st = self.lock_tick_state();
+                        if watch_err.needs_in_memory_global_taint {
+                            st.pr_watch_observations_tainted = true;
+                        }
+                        st.next_pr_watch = None;
+                        st.pr_watch_observations_tainted
+                    };
+                    tracing::warn!(
+                        error = %watch_err.err,
+                        needs_in_memory_global_taint = watch_err.needs_in_memory_global_taint,
+                        "order-up-controller: open PR watch failed"
+                    );
+                    (watch_err.outcome, global_taint_active)
+                }
+            };
+            report.prs_settled = watch_outcome.settled;
+            if !global_taint_active
+                && !watch_outcome.owner_changes.is_empty()
+                && Self::direct_queue_allowed()
+            {
+                match crate::pr_advance::advance_owner_changes(
+                    &self.deps.db,
+                    self.deps.github.as_ref(),
+                    &reg,
+                    &watch_outcome.owner_changes,
+                    now,
+                )
+                .await
+                {
+                    Ok(queued) => report.auto_revisions_queued = queued,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "order-up-controller: open PR auto-revise pass failed"
+                        );
+                    }
                 }
             }
         }
@@ -3385,10 +3419,16 @@ impl Controller {
                 }
                 due
             };
-            if should_sweep_expediter {
+            let pr_watch_tainted = self.lock_tick_state().pr_watch_observations_tainted;
+            if pr_watch_tainted {
+                tracing::warn!(
+                    "order-up-controller: suppressing expediter sweep fail-closed while PR observations are tainted after failed watch_open_prs"
+                );
+            } else if should_sweep_expediter {
                 match crate::expediter::run_expediter_sweep(
                     &self.deps.db,
                     self.deps.paseo.as_ref(),
+                    self.deps.github.as_ref(),
                     self,
                     now,
                 )
@@ -3396,6 +3436,9 @@ impl Controller {
                 {
                     Ok(exp_out) => {
                         report.expediter_proposals_recorded = exp_out.proposals_recorded;
+                        report.expediter_actions_executed = exp_out.actions_executed;
+                        report.expediter_actions_deferred = exp_out.actions_deferred;
+                        report.expediter_actions_failed = exp_out.actions_failed;
                     }
                     Err(err) => {
                         tracing::warn!(

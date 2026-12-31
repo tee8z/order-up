@@ -1104,8 +1104,8 @@ pub async fn recent_runs_fast(
     };
     let runs: Vec<_> = run_rows
         .iter()
-        .map(crate::controller_store::run_from_row)
-        .collect();
+        .map(crate::controller_store::try_run_from_row)
+        .collect::<Result<Vec<_>>>()?;
     for run in &runs {
         let task_spec = &run.task_spec;
         let task_kind = task_spec
@@ -1377,7 +1377,8 @@ pub async fn schedule_snapshot_fast(
             })
         };
         match order_up_core::expediter::ExpediterState::try_parse_str(Some(&raw), None) {
-            Ok(state) => serde_json::to_value(&state).unwrap_or_else(|_| fixed_corrupt()),
+            Ok(state) => serde_json::to_value(state.to_status_projection())
+                .unwrap_or_else(|_| fixed_corrupt()),
             Err(_) => fixed_corrupt(),
         }
     });

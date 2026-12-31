@@ -7,6 +7,11 @@
 
 use std::collections::BTreeSet;
 
+use order_up_core::expediter::{
+    decode_ci_observation, is_unknown_write_outcome_summary, validate_safe_identity,
+    ActiveCiAuthorization, ExpediterConfig, ExpediterMode, ExpediterState,
+    WORKSTREAM_EXPEDITER_SETTING_KEY,
+};
 use order_up_core::forge::{PrRef, RepoPath};
 use order_up_core::lessons::{
     parse_pr_revise_task, pr_review_inputs, pr_revise_inputs, run_task_kind, ParsedPrReviseTask,
@@ -18,7 +23,7 @@ use order_up_core::pr_advance::{
 use order_up_core::OrderUpError;
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::OffsetDateTime;
 
 use crate::controller_store::{
     ControllerStore, InsertRunRequest, RecordRunEventRequest, ACTIVE_STAGES,
@@ -27,7 +32,6 @@ use crate::paseo_threads::{
     binding_for_run, insert_run_with_paseo_binding, CreatePaseoBindingRequest,
 };
 use crate::scorers::record_run_repository_sql;
-use crate::store::OrderUpReadStore;
 use crate::write_db::OrderWriteError;
 
 fn db_err(err: sqlx::Error) -> OrderUpError {
@@ -41,16 +45,16 @@ fn normalize_pr_url(url: &str) -> String {
 /// Strictly validated automatic `pr-revise` task fields shared across admission,
 /// durable `runs`-table recovery, and deduplication/collision checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StrictAutoReviseTask {
-    pr_number: u64,
-    repository: RepoPath,
-    normalized_pr_url: String,
-    head_branch: String,
-    queued_head: String,
-    batch_key: String,
+pub(crate) struct StrictAutoReviseTask {
+    pub(crate) pr_number: u64,
+    pub(crate) repository: RepoPath,
+    pub(crate) normalized_pr_url: String,
+    pub(crate) head_branch: String,
+    pub(crate) queued_head: String,
+    pub(crate) batch_key: String,
 }
 
-fn parse_strict_auto_revise_task(
+pub(crate) fn parse_strict_auto_revise_task(
     task_spec: Option<&str>,
 ) -> order_up_core::Result<StrictAutoReviseTask> {
     let rv = match parse_pr_revise_task(task_spec) {
@@ -146,7 +150,10 @@ fn parse_strict_auto_revise_task(
     })
 }
 
-fn provenance_matches_repo(persisted_repo: Option<&str>, expected_repo: &RepoPath) -> bool {
+pub(crate) fn provenance_matches_repo(
+    persisted_repo: Option<&str>,
+    expected_repo: &RepoPath,
+) -> bool {
     match persisted_repo {
         Some(raw) => RepoPath::parse(raw.trim()).as_ref() == Some(expected_repo),
         None => true,
@@ -196,8 +203,12 @@ async fn existing_run_matches_auto_revise(
     let Some(row) = row else {
         return Ok(false);
     };
-    let existing_spec: Option<String> = row.get("task_spec");
-    let persisted_repo: Option<String> = row.get("repository");
+    let existing_spec: Option<String> = row.try_get("task_spec").map_err(|_| {
+        OrderUpError::InvalidData("corrupt auto-revise deduplication task_spec".to_owned())
+    })?;
+    let persisted_repo: Option<String> = row.try_get("repository").map_err(|_| {
+        OrderUpError::InvalidData("corrupt auto-revise deduplication repository".to_owned())
+    })?;
     Ok(existing_spec.is_some_and(|spec| {
         parse_strict_auto_revise_task(Some(&spec)).is_ok_and(|strict| {
             strict.batch_key == batch_key
@@ -207,11 +218,26 @@ async fn existing_run_matches_auto_revise(
     }))
 }
 
-/// Unvalidated fields used to build a validated [`AdmitAutoReviseRunRequest`].
+/// Expediter Active CI observation and accepted-sweep authorization guard
+/// revalidated atomically inside [`admit_auto_revise_run`] before mutating the
+/// ledger or inserting a child `pr-revise` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpediterCiAdmitGuard {
+    pub sweep_seq: u64,
+    pub expected_last_sweep_at: i64,
+    pub expected_fingerprint: String,
+    pub expected_owner: String,
+    pub expected_failed_identities: Vec<String>,
+    pub ci_grace_secs: u64,
+}
+
+/// Unvalidated fields used to build a validated [`AdmitAutoReviseRunRequest`]
+/// for an owner `CHANGES_REQUESTED` automatic revision.
 #[derive(Debug)]
 pub struct AdmitAutoReviseRunInput {
     pub run_req: InsertRunRequest,
     pub parent_run_id: String,
+    pub parent_attempt: i64,
     pub target_id: String,
     pub pr_number: u64,
     pub normalized_pr_url: String,
@@ -226,10 +252,38 @@ pub struct AdmitAutoReviseRunInput {
     pub now_unix: i64,
 }
 
+/// Unvalidated fields used to build a validated [`AdmitAutoReviseRunRequest`]
+/// for an opt-in Expediter `EnqueueReviseForCi` bounded CI revision.
+#[derive(Debug)]
+pub struct AdmitCiReviseRunInput {
+    pub run_req: InsertRunRequest,
+    pub parent_run_id: String,
+    pub parent_attempt: i64,
+    pub target_id: String,
+    pub pr_number: u64,
+    pub normalized_pr_url: String,
+    pub head_branch: String,
+    pub tracked_head: String,
+    pub batch_key: String,
+    pub ci_guard: ExpediterCiAdmitGuard,
+    pub max_auto_revisions_per_pr: u32,
+    pub auto_revise_cooldown_secs: u64,
+    pub repository: String,
+    pub forge_authority: Option<String>,
+    pub now_unix: i64,
+}
+
+#[derive(Debug)]
+enum AutoReviseTrigger {
+    OwnerChanges { review_count: usize },
+    CiFailure(ExpediterCiAdmitGuard),
+}
+
 /// Validated, evidence-bound, non-`Clone` admission token consumed by
 /// [`admit_auto_revise_run`]. Constructed exclusively through [`Self::try_new`],
-/// guaranteeing policy bounds, consistent automatic `pr-revise` `task_spec`,
-/// exact head pinning, and PR-URL identity before any database write runs.
+/// [`Self::try_new_at_nanos`], or [`Self::try_new_ci_at_nanos`], guaranteeing
+/// policy bounds, consistent automatic `pr-revise` `task_spec`, exact head
+/// pinning, and PR-URL identity before any database write runs.
 ///
 /// Direct construction bypasses validation and fails to compile:
 ///
@@ -240,18 +294,19 @@ pub struct AdmitAutoReviseRunInput {
 ///     let _ = AdmitAutoReviseRunRequest {
 ///         run_req,
 ///         parent_run_id: String::new(),
+///         parent_attempt: 1,
 ///         target_id: String::new(),
 ///         pr_number: 1,
 ///         normalized_pr_url: String::new(),
 ///         head_branch: String::new(),
 ///         tracked_head: String::new(),
 ///         batch_key: String::new(),
-///         review_count: 1,
 ///         max_auto_revisions_per_pr: 1,
 ///         auto_revise_cooldown_secs: 60,
 ///         repository: String::new(),
 ///         forge_authority: None,
 ///         now_unix: 0,
+///         now_nanos: 0,
 ///     };
 /// }
 /// ```
@@ -270,67 +325,191 @@ pub struct AdmitAutoReviseRunInput {
 pub struct AdmitAutoReviseRunRequest {
     run_req: InsertRunRequest,
     parent_run_id: String,
+    parent_attempt: i64,
     target_id: String,
     pr_number: u64,
     normalized_pr_url: String,
     head_branch: String,
     tracked_head: String,
     batch_key: String,
-    review_count: usize,
+    trigger: AutoReviseTrigger,
     max_auto_revisions_per_pr: u32,
     auto_revise_cooldown_secs: u64,
     repository: String,
     forge_authority: Option<String>,
     now_unix: i64,
+    now_nanos: i128,
 }
 
 impl AdmitAutoReviseRunRequest {
     pub fn try_new(input: AdmitAutoReviseRunInput) -> order_up_core::Result<Self> {
-        TargetPrAdvanceConfig {
-            auto_revise_on_owner_changes: true,
-            max_auto_revisions_per_pr: input.max_auto_revisions_per_pr,
-            auto_revise_cooldown_secs: input.auto_revise_cooldown_secs,
-        }
-        .validate()?;
+        let now_nanos = i128::from(input.now_unix) * 1_000_000_000;
+        Self::try_new_at_nanos(input, now_nanos)
+    }
 
-        if input.parent_run_id.trim().is_empty() {
-            return Err(OrderUpError::InvalidData(
-                "auto-revise admission requires non-empty parent_run_id".to_owned(),
-            ));
-        }
-        if input.target_id.trim().is_empty() || input.run_req.target_id != input.target_id {
-            return Err(OrderUpError::InvalidData(
-                "auto-revise admission target_id must match run_req.target_id".to_owned(),
-            ));
-        }
-        if input.run_req.feedback_parent.as_deref() != Some(input.parent_run_id.as_str()) {
-            return Err(OrderUpError::InvalidData(
-                "auto-revise admission feedback_parent must match parent_run_id".to_owned(),
-            ));
-        }
-        if input.run_req.initial_stage != "queued" {
-            return Err(OrderUpError::InvalidData(
-                "auto-revise admission run_req.initial_stage must be `queued`".to_owned(),
-            ));
-        }
+    pub fn try_new_at_nanos(
+        input: AdmitAutoReviseRunInput,
+        now_nanos: i128,
+    ) -> order_up_core::Result<Self> {
         if input.review_count == 0 {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission requires at least one triggering owner review".to_owned(),
             ));
         }
-        let expected_repo = RepoPath::parse(input.repository.trim()).ok_or_else(|| {
+        Self::build_validated(
+            input.run_req,
+            input.parent_run_id,
+            input.parent_attempt,
+            input.target_id,
+            input.pr_number,
+            input.normalized_pr_url,
+            input.head_branch,
+            input.tracked_head,
+            input.batch_key,
+            AutoReviseTrigger::OwnerChanges {
+                review_count: input.review_count,
+            },
+            input.max_auto_revisions_per_pr,
+            input.auto_revise_cooldown_secs,
+            input.repository,
+            input.forge_authority,
+            input.now_unix,
+            now_nanos,
+        )
+    }
+
+    pub fn try_new_ci_at_nanos(
+        mut input: AdmitCiReviseRunInput,
+        now_nanos: i128,
+    ) -> order_up_core::Result<Self> {
+        ExpediterConfig {
+            pr_ci_grace_secs: input.ci_guard.ci_grace_secs,
+            ..ExpediterConfig::default()
+        }
+        .validate()?;
+        if input.ci_guard.sweep_seq == 0 || input.ci_guard.expected_last_sweep_at <= 0 {
+            return Err(OrderUpError::InvalidData(
+                "expediter CI auto-revise requires positive sweep_seq and expected_last_sweep_at"
+                    .to_owned(),
+            ));
+        }
+        let trimmed_owner = input.ci_guard.expected_owner.trim();
+        if trimmed_owner.is_empty() {
+            return Err(OrderUpError::InvalidData(
+                "expediter CI auto-revise requires non-empty expected_owner".to_owned(),
+            ));
+        }
+        input.ci_guard.expected_owner = trimmed_owner.to_owned();
+        let expected_auth = ActiveCiAuthorization {
+            attempt: input.parent_attempt,
+            normalized_pr_url: input.normalized_pr_url.clone(),
+            tracked_head: input.tracked_head.clone(),
+            batch_key: input.batch_key.clone(),
+            failing_identities: input.ci_guard.expected_failed_identities.clone(),
+        };
+        expected_auth.validate()?;
+        if input.ci_guard.expected_fingerprint
+            != expected_auth.expected_fingerprint(&input.parent_run_id)
+        {
+            return Err(OrderUpError::InvalidData(
+                "expediter CI auto-revise expected_fingerprint must match canonical Active authorization"
+                    .to_owned(),
+            ));
+        }
+        Self::build_validated(
+            input.run_req,
+            input.parent_run_id,
+            input.parent_attempt,
+            input.target_id,
+            input.pr_number,
+            input.normalized_pr_url,
+            input.head_branch,
+            input.tracked_head,
+            input.batch_key,
+            AutoReviseTrigger::CiFailure(input.ci_guard),
+            input.max_auto_revisions_per_pr,
+            input.auto_revise_cooldown_secs,
+            input.repository,
+            input.forge_authority,
+            input.now_unix,
+            now_nanos,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_validated(
+        run_req: InsertRunRequest,
+        parent_run_id: String,
+        parent_attempt: i64,
+        target_id: String,
+        pr_number: u64,
+        normalized_pr_url: String,
+        head_branch: String,
+        tracked_head: String,
+        batch_key: String,
+        trigger: AutoReviseTrigger,
+        max_auto_revisions_per_pr: u32,
+        auto_revise_cooldown_secs: u64,
+        repository: String,
+        forge_authority: Option<String>,
+        now_unix: i64,
+        now_nanos: i128,
+    ) -> order_up_core::Result<Self> {
+        TargetPrAdvanceConfig {
+            auto_revise_on_owner_changes: true,
+            max_auto_revisions_per_pr,
+            auto_revise_cooldown_secs,
+        }
+        .validate()?;
+
+        if parent_run_id.trim().is_empty() {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission requires non-empty parent_run_id".to_owned(),
+            ));
+        }
+        if parent_attempt < 1 {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission requires parent_attempt >= 1".to_owned(),
+            ));
+        }
+        if now_nanos.div_euclid(1_000_000_000) != i128::from(now_unix) {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission `now_nanos` must match `now_unix`".to_owned(),
+            ));
+        }
+        if !order_up_core::is_valid_git_sha1(&tracked_head) {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission requires a valid 40-hex tracked_head".to_owned(),
+            ));
+        }
+        if target_id.trim().is_empty() || run_req.target_id != target_id {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission target_id must match run_req.target_id".to_owned(),
+            ));
+        }
+        if run_req.feedback_parent.as_deref() != Some(parent_run_id.as_str()) {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission feedback_parent must match parent_run_id".to_owned(),
+            ));
+        }
+        if run_req.initial_stage != "queued" {
+            return Err(OrderUpError::InvalidData(
+                "auto-revise admission run_req.initial_stage must be `queued`".to_owned(),
+            ));
+        }
+        let expected_repo = RepoPath::parse(repository.trim()).ok_or_else(|| {
             OrderUpError::InvalidData(
                 "auto-revise admission requires valid `<owner>/<name>` repository".to_owned(),
             )
         })?;
-        let Some(expected_pr) = PrRef::parse_github_pr(&input.normalized_pr_url) else {
+        let Some(expected_pr) = PrRef::parse_github_pr(&normalized_pr_url) else {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission requires valid canonical GitHub normalized_pr_url"
                     .to_owned(),
             ));
         };
-        if input.normalized_pr_url != expected_pr.canonical_url()
-            || expected_pr.number() != input.pr_number
+        if normalized_pr_url != expected_pr.canonical_url()
+            || expected_pr.number() != pr_number
             || *expected_pr.repo().path() != expected_repo
         {
             return Err(OrderUpError::InvalidData(
@@ -339,29 +518,29 @@ impl AdmitAutoReviseRunRequest {
             ));
         }
 
-        let strict = parse_strict_auto_revise_task(input.run_req.task_spec.as_deref())?;
-        if strict.pr_number != input.pr_number || strict.repository != expected_repo {
+        let strict = parse_strict_auto_revise_task(run_req.task_spec.as_deref())?;
+        if strict.pr_number != pr_number || strict.repository != expected_repo {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission pr_number/repository mismatch with task_spec".to_owned(),
             ));
         }
-        if strict.normalized_pr_url != input.normalized_pr_url {
+        if strict.normalized_pr_url != normalized_pr_url {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission pr_url mismatch with task_spec".to_owned(),
             ));
         }
-        if strict.head_branch != input.head_branch {
+        if strict.head_branch != head_branch {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission head_branch mismatch with task_spec".to_owned(),
             ));
         }
-        if strict.queued_head != input.tracked_head {
+        if strict.queued_head != tracked_head {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission tracked_head must match automatic task_spec queued_head"
                     .to_owned(),
             ));
         }
-        if strict.batch_key != input.batch_key {
+        if strict.batch_key != batch_key {
             return Err(OrderUpError::InvalidData(
                 "auto-revise admission batch_key must match automatic task_spec batch key"
                     .to_owned(),
@@ -369,20 +548,22 @@ impl AdmitAutoReviseRunRequest {
         }
 
         Ok(Self {
-            run_req: input.run_req,
-            parent_run_id: input.parent_run_id,
-            target_id: input.target_id,
-            pr_number: input.pr_number,
-            normalized_pr_url: input.normalized_pr_url,
-            head_branch: input.head_branch,
-            tracked_head: input.tracked_head,
-            batch_key: input.batch_key,
-            review_count: input.review_count,
-            max_auto_revisions_per_pr: input.max_auto_revisions_per_pr,
-            auto_revise_cooldown_secs: input.auto_revise_cooldown_secs,
-            repository: input.repository,
-            forge_authority: input.forge_authority,
-            now_unix: input.now_unix,
+            run_req,
+            parent_run_id,
+            parent_attempt,
+            target_id,
+            pr_number,
+            normalized_pr_url,
+            head_branch,
+            tracked_head,
+            batch_key,
+            trigger,
+            max_auto_revisions_per_pr,
+            auto_revise_cooldown_secs,
+            repository,
+            forge_authority,
+            now_unix,
+            now_nanos,
         })
     }
 }
@@ -419,11 +600,100 @@ pub enum AutoReviseAdmitOutcome {
     HoldActive,
     HoldUnreadable(String),
     LedgerUnreadable(String),
+    AuthorizationStale,
     ParentStale,
     ConflictingRun(AutoReviseConflict),
+    LandQueueActive(String),
     AlreadyHandled,
     CapReached(AutoReviseCapReached),
     Cooldown(AutoReviseCooldown),
+}
+
+async fn has_blocking_run_question(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    require_table: bool,
+) -> std::result::Result<bool, OrderWriteError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run_questions')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if !exists {
+        return Ok(require_table);
+    }
+    let key_corrupt: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM run_questions
+            WHERE typeof(run_id) != 'text' OR typeof(attempt) != 'integer' OR typeof(status) != 'text'
+         )",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if key_corrupt {
+        return Ok(true);
+    }
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM run_questions WHERE run_id = ? AND attempt = ?")
+            .bind(run_id)
+            .bind(attempt)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    Ok(statuses.iter().any(|s| {
+        s == "pending"
+            || !matches!(
+                s.as_str(),
+                "answered" | "cancelled" | "expired" | "dismissed"
+            )
+    }))
+}
+
+fn parse_strict_pr_url(raw: &str) -> Option<PrRef> {
+    if raw.is_empty() || raw != raw.trim() {
+        return None;
+    }
+    let pr = PrRef::parse(raw)?;
+    if pr.repo().path().has_dot_segment() {
+        return None;
+    }
+    let without_opt_slash = raw.strip_suffix('/').unwrap_or(raw);
+    if without_opt_slash.to_ascii_lowercase() != pr.canonical_url() {
+        return None;
+    }
+    Some(pr)
+}
+
+async fn land_queue_has_required_columns(
+    conn: &mut SqliteConnection,
+) -> std::result::Result<Option<bool>, OrderWriteError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'land_queue')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if !exists {
+        return Ok(None);
+    }
+    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('land_queue')")
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    let has_all = [
+        "repository",
+        "pr_number",
+        "pr_url",
+        "run_id",
+        "state",
+        "branch",
+    ]
+    .iter()
+    .all(|req| cols.iter().any(|c| c == req));
+    Ok(Some(has_all))
 }
 
 pub async fn admit_auto_revise_run(
@@ -432,33 +702,98 @@ pub async fn admit_auto_revise_run(
     req: &AdmitAutoReviseRunRequest,
     now: OffsetDateTime,
 ) -> std::result::Result<AutoReviseAdmitOutcome, OrderWriteError> {
-    let read = OrderUpReadStore;
-
-    // 1. Re-check execution_hold with typed decoding (fail-closed on active or malformed).
-    match read
-        .setting_typed(conn, &order_up_core::settings::EXECUTION_HOLD)
-        .await
-    {
-        Ok(Some(hold)) if hold.enabled => return Ok(AutoReviseAdmitOutcome::HoldActive),
-        Ok(_) => {}
+    // 1. Re-check execution_hold using the shared strict raw-text decoder
+    // (rejecting duplicate JSON keys recursively, fail-closed on active or malformed).
+    match crate::expediter::read_execution_hold_strict(conn).await {
+        Ok(order_up_core::settings::ExecutionHoldState::Clear) => {}
+        Ok(order_up_core::settings::ExecutionHoldState::Active) => {
+            return Ok(AutoReviseAdmitOutcome::HoldActive);
+        }
+        Ok(order_up_core::settings::ExecutionHoldState::Unreadable) => {
+            return Ok(AutoReviseAdmitOutcome::HoldUnreadable(
+                "invalid or duplicate-key execution_hold".to_owned(),
+            ));
+        }
         Err(err) => return Ok(AutoReviseAdmitOutcome::HoldUnreadable(err.to_string())),
     }
 
-    // 2. Strictly parse settings["pr_auto_revise_state"] (fail-closed on corrupt/unreadable).
-    let raw_ledger = match read.setting_json(conn, PR_AUTO_REVISE_SETTING_KEY).await {
-        Ok(val) => val,
-        Err(err) => return Ok(AutoReviseAdmitOutcome::LedgerUnreadable(err.to_string())),
-    };
-    let mut ledger = match AutoReviseLedger::try_parse(raw_ledger.as_ref()) {
-        Ok(parsed) => parsed,
-        Err(err) => return Ok(AutoReviseAdmitOutcome::LedgerUnreadable(err.to_string())),
+    // 2. Strictly parse settings["pr_auto_revise_state"] from raw JSON text
+    // (rejecting duplicate keys recursively; fail-closed on corrupt/unreadable).
+    let raw_ledger =
+        match crate::expediter::setting_raw_text(conn, PR_AUTO_REVISE_SETTING_KEY).await {
+            Ok(val) => val,
+            Err(err) => return Ok(AutoReviseAdmitOutcome::LedgerUnreadable(err.to_string())),
+        };
+    let mut ledger = match raw_ledger.as_deref() {
+        None => AutoReviseLedger::default(),
+        Some(raw_text) => match order_up_core::expediter::parse_json_no_duplicate_keys(raw_text)
+            .and_then(|val| AutoReviseLedger::try_parse(Some(&val)))
+        {
+            Ok(parsed) => parsed,
+            Err(err) => return Ok(AutoReviseAdmitOutcome::LedgerUnreadable(err.to_string())),
+        },
     };
 
-    // 2b. Verify the parent run still owns this exact open PR inside the write
-    // transaction so a settled, cancelled, or retargeted parent is never reopened
-    // by stale admission or cap notification.
+    // 2a. For Active Expediter CI revisions, atomically verify durable current
+    // Active sweep authorization BEFORE any mutation (including before cap
+    // notifications or run insertion). Reject absent, corrupt, disabled,
+    // superseded, already-consumed, or drifted (A->B) authorizations fail-closed.
+    let active_auth_state: Option<(ExpediterState, usize)> = match &req.trigger {
+        AutoReviseTrigger::OwnerChanges { .. } => None,
+        AutoReviseTrigger::CiFailure(ci_guard) => {
+            let Ok(Some(raw_exp)) =
+                crate::expediter::setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await
+            else {
+                return Ok(AutoReviseAdmitOutcome::AuthorizationStale);
+            };
+            let Ok(exp_state) = ExpediterState::try_parse_str(Some(&raw_exp), None) else {
+                return Ok(AutoReviseAdmitOutcome::AuthorizationStale);
+            };
+            if exp_state.config.mode != ExpediterMode::Active
+                || exp_state.sweep_seq != ci_guard.sweep_seq
+                || exp_state.last_sweep_at != Some(ci_guard.expected_last_sweep_at)
+            {
+                return Ok(AutoReviseAdmitOutcome::AuthorizationStale);
+            }
+            let Some(auth_idx) = exp_state.pending_active_proposals.iter().position(|entry| {
+                entry.sweep_seq == ci_guard.sweep_seq
+                    && entry.fingerprint == ci_guard.expected_fingerprint
+                    && entry.run_id == req.parent_run_id
+                    && entry.target_id == req.target_id
+                    && entry.ci_authorization.attempt == req.parent_attempt
+                    && entry.ci_authorization.normalized_pr_url == req.normalized_pr_url
+                    && entry.ci_authorization.tracked_head == req.tracked_head
+                    && entry.ci_authorization.batch_key == req.batch_key
+                    && entry.ci_authorization.failing_identities
+                        == ci_guard.expected_failed_identities
+            }) else {
+                return Ok(AutoReviseAdmitOutcome::AuthorizationStale);
+            };
+            Some((exp_state, auth_idx))
+        }
+    };
+
+    // 2b. Verify PR observations are not tainted for this parent run, no pending/unresolved
+    // or unreadable PR branch-update intent exists for `(parent_run_id, parent_attempt)`,
+    // the parent run still owns this exact open PR (stage, attempt, head, branch, URL),
+    // AND the triggering owner review batch is still live and valid in `pr_owner_feedback`.
+    if crate::expediter::read_pr_watch_tainted_strict(conn)
+        .await
+        .is_run_tainted(&req.parent_run_id, req.parent_attempt)
+    {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
+    if crate::controller_store::has_pending_pr_branch_update_row(
+        conn,
+        &req.parent_run_id,
+        req.parent_attempt,
+    )
+    .await?
+    {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
     let parent_row = sqlx::query(
-        "SELECT stage, cancel, target_id, pr_url, published_branch
+        "SELECT stage, attempt, cancel, target_id, pr_url, published_branch, published_head, head, summary
          FROM runs
          WHERE id = ?",
     )
@@ -466,25 +801,208 @@ pub async fn admit_auto_revise_run(
     .fetch_optional(&mut *conn)
     .await
     .map_err(db_err)?;
-    let parent_valid = parent_row.as_ref().is_some_and(|row| {
-        let stage: String = row.get("stage");
-        let cancel: i64 = row.get("cancel");
-        let target_id: String = row.get("target_id");
-        let pr_url: Option<String> = row.get("pr_url");
-        let published_branch: Option<String> = row.get("published_branch");
-        cancel == 0
-            && stage == "pr_open"
-            && target_id == req.target_id
-            && pr_url
-                .as_deref()
-                .is_some_and(|u| normalize_pr_url(u) == req.normalized_pr_url)
-            && published_branch.as_deref() == Some(req.head_branch.as_str())
-    });
+    let Some(parent_row) = parent_row else {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    };
+    let parent_stage: String = parent_row
+        .try_get("stage")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run stage".to_owned()))?;
+    let parent_attempt: i64 = parent_row
+        .try_get("attempt")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run attempt".to_owned()))?;
+    let parent_cancel: i64 = parent_row
+        .try_get("cancel")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run cancel".to_owned()))?;
+    let parent_target_id: String = parent_row
+        .try_get("target_id")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run target_id".to_owned()))?;
+    let parent_pr_url: Option<String> = parent_row
+        .try_get("pr_url")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run pr_url".to_owned()))?;
+    let parent_branch: Option<String> = parent_row
+        .try_get("published_branch")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run published_branch".to_owned()))?;
+    let parent_summary: String = parent_row
+        .try_get::<Option<String>, _>("summary")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run summary".to_owned()))?
+        .unwrap_or_default();
+    let _parent_published_head: Option<String> = parent_row
+        .try_get("published_head")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run published_head".to_owned()))?;
+    let _parent_head: Option<String> = parent_row
+        .try_get("head")
+        .map_err(|_| OrderUpError::InvalidData("corrupt parent run head".to_owned()))?;
+    let live_tracked_head = match crate::expediter::resolve_tracked_pr_head(&parent_row) {
+        crate::expediter::ResolvedTrackedHead::Valid(h) => Some(h),
+        crate::expediter::ResolvedTrackedHead::Absent
+        | crate::expediter::ResolvedTrackedHead::InvalidOrUnreadable => None,
+    };
+    let parent_valid = parent_cancel == 0
+        && parent_stage == "pr_open"
+        && parent_attempt == req.parent_attempt
+        && parent_target_id == req.target_id
+        && !is_unknown_write_outcome_summary(&parent_summary)
+        && parent_pr_url
+            .as_deref()
+            .is_some_and(|u| normalize_pr_url(u) == req.normalized_pr_url)
+        && parent_branch.as_deref() == Some(req.head_branch.as_str())
+        && live_tracked_head.as_deref() == Some(req.tracked_head.as_str());
     if !parent_valid {
         return Ok(AutoReviseAdmitOutcome::ParentStale);
     }
+    let require_strict_tables = matches!(req.trigger, AutoReviseTrigger::CiFailure(_));
+    if has_blocking_run_question(
+        conn,
+        &req.parent_run_id,
+        req.parent_attempt,
+        require_strict_tables,
+    )
+    .await?
+    {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
+
+    // Revalidate the live triggering evidence inside the write transaction so
+    // replaced observations, withdrawn approvals, concurrent owner changes, or
+    // recovered/un-graced CI never admit a stale revision.
+    let has_owner_fb_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pr_owner_feedback')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if !has_owner_fb_table {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
+    let Some(fb_row) = sqlx::query(
+        "SELECT head, pr_url, owner, observed, reviews
+         FROM pr_owner_feedback
+         WHERE run_id = ? AND attempt = ?",
+    )
+    .bind(&req.parent_run_id)
+    .bind(req.parent_attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?
+    else {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    };
+    let crate::expediter::OwnerFbRow::Matched {
+        head: fb_head,
+        norm_pr_url: fb_url,
+        state: crate::expediter::DecodedOwnerFb::Valid(valid_fb),
+    } = crate::expediter::decode_owner_fb_sqlite_row(&fb_row)
+    else {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    };
+    let fb_timestamps_ok = fb_head == req.tracked_head
+        && fb_url == req.normalized_pr_url
+        && valid_fb.observed_nanos <= req.now_nanos
+        && valid_fb
+            .latest_submitted_nanos
+            .is_none_or(|t| t <= req.now_nanos);
+    if !fb_timestamps_ok {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
+    match &req.trigger {
+        AutoReviseTrigger::OwnerChanges { .. } => {
+            let live_batch_matches = valid_fb.has_changes_requested
+                && !valid_fb.changes_requested_review_ids.is_empty()
+                && order_up_core::pr_advance::review_batch_key(
+                    &req.normalized_pr_url,
+                    &req.tracked_head,
+                    &valid_fb.changes_requested_review_ids,
+                ) == req.batch_key;
+            if !live_batch_matches {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+        }
+        AutoReviseTrigger::CiFailure(ci_guard) => {
+            let Ok(fb_owner) = fb_row.try_get::<String, _>("owner") else {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            };
+            if !fb_owner
+                .trim()
+                .eq_ignore_ascii_case(ci_guard.expected_owner.trim())
+                || valid_fb.has_changes_requested
+            {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+            let has_ci_table: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pr_ci_observations')",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            if !has_ci_table {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+            let Some(ci_row) = sqlx::query(
+                "SELECT head, pr_url, observed, checks
+                 FROM pr_ci_observations
+                 WHERE run_id = ? AND attempt = ?",
+            )
+            .bind(&req.parent_run_id)
+            .bind(req.parent_attempt)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?
+            else {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            };
+            let (Ok(ci_head), Ok(ci_pr_url), Ok(ci_observed), Ok(ci_checks_raw)) = (
+                ci_row.try_get::<String, _>("head"),
+                ci_row.try_get::<String, _>("pr_url"),
+                ci_row.try_get::<String, _>("observed"),
+                ci_row.try_get::<String, _>("checks"),
+            ) else {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            };
+            if ci_head != req.tracked_head || normalize_pr_url(&ci_pr_url) != req.normalized_pr_url
+            {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+            let Some(valid_ci) = decode_ci_observation(&ci_observed, &ci_checks_raw) else {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            };
+            if valid_ci.observed_nanos > req.now_nanos || valid_ci.active_failures.is_empty() {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+            let expected_hashes: BTreeSet<&str> = ci_guard
+                .expected_failed_identities
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let grace_nanos = i128::from(ci_guard.ci_grace_secs) * 1_000_000_000;
+            let mut live_hashes: BTreeSet<String> = BTreeSet::new();
+            for failure in &valid_ci.active_failures {
+                let Some(ref hash) = failure.name_hash else {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                };
+                if failure.completed_nanos > req.now_nanos {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                }
+                if req
+                    .now_nanos
+                    .checked_sub(failure.completed_nanos)
+                    .is_none_or(|elapsed| elapsed < grace_nanos)
+                {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                }
+                live_hashes.insert(hash.clone());
+            }
+            if live_hashes.len() != expected_hashes.len()
+                || !live_hashes
+                    .iter()
+                    .all(|h| expected_hashes.contains(h.as_str()))
+            {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+        }
+    }
 
     // 3. Re-check active-run conflicts inside this write transaction (no TOCTOU window).
+    // Any corrupt active-run column or unreadable JSON task_spec refuses admission fail-closed.
     let active_rows = sqlx::query(
         "SELECT id, identifier, target_id, stage, pr_url, published_branch, task_spec
          FROM runs
@@ -494,19 +1012,34 @@ pub async fn admit_auto_revise_run(
     .await
     .map_err(db_err)?;
     for row in &active_rows {
-        let stage: String = row.get("stage");
+        let stage: String = row
+            .try_get("stage")
+            .map_err(|_| OrderUpError::InvalidData("corrupt active run stage column".to_owned()))?;
         if !ACTIVE_STAGES.contains(&stage.as_str()) {
             continue;
         }
-        let task_spec: Option<String> = row.get("task_spec");
+        let task_spec: Option<String> = row.try_get("task_spec").map_err(|_| {
+            OrderUpError::InvalidData("corrupt active run task_spec column".to_owned())
+        })?;
+        if let Some(raw_spec) = task_spec.as_deref() {
+            order_up_core::expediter::parse_json_no_duplicate_keys(raw_spec).map_err(|_| {
+                OrderUpError::InvalidData("corrupt active run task_spec JSON".to_owned())
+            })?;
+        }
         if pr_review_inputs(task_spec.as_deref()).is_some()
             || run_task_kind(task_spec.as_deref()).as_deref() == Some(PR_REVIEW_TASK)
         {
             continue;
         }
-        let run_pr_url: Option<String> = row.get("pr_url");
-        let run_target_id: String = row.get("target_id");
-        let run_branch: Option<String> = row.get("published_branch");
+        let run_pr_url: Option<String> = row.try_get("pr_url").map_err(|_| {
+            OrderUpError::InvalidData("corrupt active run pr_url column".to_owned())
+        })?;
+        let run_target_id: String = row.try_get("target_id").map_err(|_| {
+            OrderUpError::InvalidData("corrupt active run target_id column".to_owned())
+        })?;
+        let run_branch: Option<String> = row.try_get("published_branch").map_err(|_| {
+            OrderUpError::InvalidData("corrupt active run published_branch column".to_owned())
+        })?;
         let same_url = run_pr_url
             .as_deref()
             .is_some_and(|u| normalize_pr_url(u) == req.normalized_pr_url);
@@ -517,12 +1050,147 @@ pub async fn admit_auto_revise_run(
                 || (run_target_id == req.target_id && rv.head_branch == req.head_branch)
         });
         if same_url || same_branch || queued_revise {
+            let conflict_id: String = row.try_get("id").map_err(|_| {
+                OrderUpError::InvalidData("corrupt conflicting run id column".to_owned())
+            })?;
+            let conflict_identifier: String = row.try_get("identifier").map_err(|_| {
+                OrderUpError::InvalidData("corrupt conflicting run identifier column".to_owned())
+            })?;
             return Ok(AutoReviseAdmitOutcome::ConflictingRun(AutoReviseConflict {
-                run_id: row.get("id"),
-                identifier: row.get("identifier"),
+                run_id: conflict_id,
+                identifier: conflict_identifier,
                 stage,
             }));
         }
+    }
+
+    // 3b. Re-check active/blocked Land Queue ownership inside this same write
+    // transaction using strict `(lower(repository), pr_number)`, `run_id`,
+    // consistent `pr_url`, and `branch` identity checks so a concurrent
+    // enrollment cannot leave the same PR both queued for landing and assigned
+    // a new automatic revision.
+    let expected_repo = RepoPath::parse(req.repository.trim()).ok_or_else(|| {
+        OrderUpError::InvalidData("auto-revise admission invalid repository".to_owned())
+    })?;
+    match land_queue_has_required_columns(conn).await? {
+        None => {
+            if require_strict_tables {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+        }
+        Some(false) => {
+            return Ok(AutoReviseAdmitOutcome::ParentStale);
+        }
+        Some(true) => {
+            let lq_rows = sqlx::query(
+                "SELECT repository, pr_number, pr_url, run_id, state, branch,
+                        typeof(repository) AS repository_type,
+                        typeof(pr_number) AS pr_number_type,
+                        typeof(pr_url) AS pr_url_type,
+                        typeof(run_id) AS run_id_type,
+                        typeof(state) AS state_type,
+                        typeof(branch) AS branch_type
+                 FROM land_queue
+                 WHERE state NOT IN ('merged', 'dequeued', 'cancelled')
+                    OR typeof(state) != 'text'",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            for row in lq_rows {
+                let (
+                    Ok(state_type),
+                    Ok(repo_type),
+                    Ok(num_type),
+                    Ok(url_type),
+                    Ok(run_id_type),
+                    Ok(branch_type),
+                ) = (
+                    row.try_get::<String, _>("state_type"),
+                    row.try_get::<String, _>("repository_type"),
+                    row.try_get::<String, _>("pr_number_type"),
+                    row.try_get::<String, _>("pr_url_type"),
+                    row.try_get::<String, _>("run_id_type"),
+                    row.try_get::<String, _>("branch_type"),
+                )
+                else {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                };
+                if state_type != "text"
+                    || repo_type != "text"
+                    || num_type != "integer"
+                    || url_type != "text"
+                    || (run_id_type != "null" && run_id_type != "text")
+                    || branch_type != "text"
+                {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                }
+                let (
+                    Ok(lq_state),
+                    Ok(lq_repo_raw),
+                    Ok(lq_pr_num_raw),
+                    Ok(lq_pr_url),
+                    Ok(lq_run_id),
+                    Ok(lq_branch),
+                ) = (
+                    row.try_get::<String, _>("state"),
+                    row.try_get::<String, _>("repository"),
+                    row.try_get::<i64, _>("pr_number"),
+                    row.try_get::<String, _>("pr_url"),
+                    row.try_get::<Option<String>, _>("run_id"),
+                    row.try_get::<String, _>("branch"),
+                )
+                else {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                };
+                if !matches!(
+                    lq_state.as_str(),
+                    "queued" | "blocked" | "rebasing" | "verifying" | "waiting_checks" | "merging"
+                ) {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                }
+                if let Some(ref rid) = lq_run_id {
+                    if validate_safe_identity("land_queue.run_id", rid).is_err() {
+                        return Ok(AutoReviseAdmitOutcome::ParentStale);
+                    }
+                }
+                let Some(lq_repo) = RepoPath::parse(&lq_repo_raw).filter(|r| !r.has_dot_segment())
+                else {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                };
+                let Some(lq_pr_num) = u64::try_from(lq_pr_num_raw).ok().filter(|&n| n >= 1) else {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                };
+                let Some(lq_url_ref) = parse_strict_pr_url(&lq_pr_url) else {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                };
+                if *lq_url_ref.repo().path() != lq_repo || lq_url_ref.number() != lq_pr_num {
+                    return Ok(AutoReviseAdmitOutcome::ParentStale);
+                }
+                let same_parent = lq_run_id.as_deref() == Some(req.parent_run_id.as_str());
+                let same_repo_pr = lq_repo == expected_repo && lq_pr_num == req.pr_number;
+                let same_repo_branch = lq_repo == expected_repo && lq_branch == req.head_branch;
+                if same_parent || same_repo_pr || same_repo_branch {
+                    return Ok(AutoReviseAdmitOutcome::LandQueueActive(lq_state));
+                }
+            }
+        }
+    }
+
+    // 3c. For Expediter Active CI admission, verify `parent_run_id` is still the
+    // canonical `pr_open` observer for `normalized_pr_url` inside this write tx
+    // so post-sweep observer replacement during forge inspection defers the
+    // superseded authorization instead of binding a child run to a stale parent.
+    if matches!(req.trigger, AutoReviseTrigger::CiFailure(_))
+        && !crate::expediter::is_canonical_pr_open_observer_in_tx(
+            conn,
+            &req.parent_run_id,
+            &req.normalized_pr_url,
+            req.now_nanos,
+        )
+        .await?
+    {
+        return Ok(AutoReviseAdmitOutcome::AuthorizationStale);
     }
 
     // 4. Collect all currently-open `pr_open` PR URLs so pruning never evicts open PR caps.
@@ -535,11 +1203,12 @@ pub async fn admit_auto_revise_run(
     .await
     .map_err(db_err)?;
     for row in open_rows {
-        if let Ok(url) = row.try_get::<String, _>("pr_url") {
-            let norm = normalize_pr_url(&url);
-            if !norm.is_empty() {
-                open_pr_urls.insert(norm);
-            }
+        let url: String = row
+            .try_get("pr_url")
+            .map_err(|_| OrderUpError::InvalidData("corrupt open run pr_url column".to_owned()))?;
+        let norm = normalize_pr_url(&url);
+        if !norm.is_empty() {
+            open_pr_urls.insert(norm);
         }
     }
 
@@ -547,7 +1216,8 @@ pub async fn admit_auto_revise_run(
     // PR URL (not target_id, so re-enrolling a repo under a new target ID preserves caps),
     // validated through `parse_strict_auto_revise_task` AND matched against any stored
     // `run_provenance.repository` so runs belonging to another repository cannot consume
-    // this PR's budget or suppress its batches.
+    // this PR's budget or suppress its batches. Refuse admission fail-closed on corrupt
+    // SQLite columns, unreadable task_spec JSON, corrupt provenance, or malformed `created`.
     let has_provenance = has_run_provenance_table(conn).await?;
     let mut handled_batches: BTreeSet<String> = BTreeSet::new();
     let mut durable_last_queued_at: i64 = 0;
@@ -556,8 +1226,7 @@ pub async fn admit_auto_revise_run(
             "SELECT r.task_spec, r.created, p.repository
              FROM runs r
              LEFT JOIN run_provenance p ON p.run_id = r.id
-             WHERE r.task_spec IS NOT NULL
-               AND instr(r.task_spec, 'auto_revise_batch_key') > 0",
+             WHERE r.task_spec IS NOT NULL",
         )
         .fetch_all(&mut *conn)
         .await
@@ -566,30 +1235,42 @@ pub async fn admit_auto_revise_run(
         sqlx::query(
             "SELECT task_spec, created, NULL AS repository
              FROM runs
-             WHERE task_spec IS NOT NULL
-               AND instr(task_spec, 'auto_revise_batch_key') > 0",
+             WHERE task_spec IS NOT NULL",
         )
         .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?
     };
     for row in hist_rows {
-        let raw_spec: String = row.get("task_spec");
+        let raw_spec: String = row.try_get("task_spec").map_err(|_| {
+            OrderUpError::InvalidData("corrupt auto-revise history task_spec column".to_owned())
+        })?;
+        order_up_core::expediter::parse_json_no_duplicate_keys(&raw_spec).map_err(|_| {
+            OrderUpError::InvalidData("corrupt auto-revise history task_spec JSON".to_owned())
+        })?;
+        let persisted_repo: Option<String> = row.try_get("repository").map_err(|_| {
+            OrderUpError::InvalidData("corrupt run_provenance.repository column".to_owned())
+        })?;
+        if !raw_spec.contains("auto_revise_batch_key") {
+            continue;
+        }
         let Ok(strict) = parse_strict_auto_revise_task(Some(&raw_spec)) else {
             continue;
         };
         if strict.normalized_pr_url != req.normalized_pr_url {
             continue;
         }
-        let persisted_repo: Option<String> = row.get("repository");
         if !provenance_matches_repo(persisted_repo.as_deref(), &strict.repository) {
             continue;
         }
         handled_batches.insert(strict.batch_key);
-        let created: String = row.get("created");
-        if let Ok(dt) = OffsetDateTime::parse(created.trim(), &Rfc3339) {
-            durable_last_queued_at = durable_last_queued_at.max(dt.unix_timestamp());
-        }
+        let created: String = row.try_get("created").map_err(|_| {
+            OrderUpError::InvalidData("corrupt auto-revise history created column".to_owned())
+        })?;
+        let dt = order_up_core::parse_strict_rfc3339_utc(&created).ok_or_else(|| {
+            OrderUpError::InvalidData("malformed auto-revise history created timestamp".to_owned())
+        })?;
+        durable_last_queued_at = durable_last_queued_at.max(dt.unix_timestamp());
     }
 
     let ledger_rec = ledger.get(&req.normalized_pr_url);
@@ -740,7 +1421,9 @@ pub async fn admit_auto_revise_run(
         }
     };
 
-    // 9. Atomically persist updated ledger (preserving all open PR entries) + parent event.
+    // 9. Atomically persist updated ledger (preserving all open PR entries),
+    // consume the single-use Active sweep authorization if applicable, and
+    // record parent event inside this same SQLite transaction.
     ledger.record_queued(
         req.normalized_pr_url.clone(),
         req.batch_key.clone(),
@@ -754,20 +1437,36 @@ pub async fn admit_auto_revise_run(
         .set_setting(conn, PR_AUTO_REVISE_SETTING_KEY, &next_val)
         .await?;
 
+    if let Some((mut exp_state, auth_idx)) = active_auth_state {
+        exp_state.pending_active_proposals.remove(auth_idx);
+        let next_exp = serde_json::to_value(&exp_state)
+            .map_err(|e| OrderUpError::InvalidData(format!("encode workstream_expediter: {e}")))?;
+        controller
+            .set_setting(conn, WORKSTREAM_EXPEDITER_SETTING_KEY, &next_exp)
+            .await?;
+    }
+
     if newly_inserted {
         let short_run: String = inserted_run_id.chars().take(8).collect();
+        let short_head = &req.tracked_head[..req.tracked_head.len().min(12)];
+        let event_summary = match &req.trigger {
+            AutoReviseTrigger::OwnerChanges { review_count } => format!(
+                "Auto-queued revision run {short_run} for PR #{} ({review_count} owner review(s) on `{short_head}`).",
+                req.pr_number,
+            ),
+            AutoReviseTrigger::CiFailure(guard) => format!(
+                "Expediter auto-queued CI revision run {short_run} for PR #{} ({} failing required check(s) on `{short_head}`).",
+                req.pr_number,
+                guard.expected_failed_identities.len(),
+            ),
+        };
         let _ = controller
             .record_run_event(
                 conn,
                 &RecordRunEventRequest {
                     run_id: req.parent_run_id.clone(),
                     stage: "pr_open".to_owned(),
-                    summary: format!(
-                        "Auto-queued revision run {short_run} for PR #{} ({} owner review(s) on `{}`).",
-                        req.pr_number,
-                        req.review_count,
-                        &req.tracked_head[..req.tracked_head.len().min(12)],
-                    ),
+                    summary: event_summary,
                     stamp: None,
                     notice: None,
                     emit_outbox: false,

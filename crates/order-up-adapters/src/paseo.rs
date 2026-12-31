@@ -2290,6 +2290,23 @@ pub struct AgentInspection {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Only strict Expediter inspection can attest to the CLI persistence capability.
+/// This does not prove a native provider session handle exists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpediterInspection {
+    pub agent: AgentInspection,
+    pub supports_session_persistence: bool,
+}
+
+/// A queued receipt alone cannot attest to the provider's behavior at dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpediterDelivery {
+    /// The adapter preserved owner turns and permissions through actual prompt dispatch.
+    Dispatched(Uuid),
+    /// Permission-safe dispatch was unavailable or blocked. No prompt may run later.
+    Deferred,
+}
+
 impl AgentInspection {
     /// Returns `true` if this agent carries Order Up worker labels.
     pub fn is_order_up_worker(&self) -> bool {
@@ -3477,10 +3494,12 @@ impl LaunchReviewRequest {
     }
 }
 
-/// Request to launch (or re-create after auto-rotation) the dedicated Paseo
+/// Request to launch the initial dedicated Paseo
 /// `"Order Up Expediter"` thread (`order-up.role=workstream-expediter`).
 #[derive(Debug, Clone)]
 pub struct LaunchExpediterThreadRequest {
+    /// Durable first-launch correlation label for reconciliation after an uncertain create.
+    pub attempt: Uuid,
     pub provider: String,
     pub model: String,
     pub mode: String,
@@ -3582,8 +3601,11 @@ pub trait Paseo: Send + Sync {
     /// Inspect an Expediter thread strictly: fails closed on missing/malformed
     /// `PendingPermissions` or `Archived` fields and enriches `labels` from
     /// `agent ls` when `agent inspect` omits them.
-    async fn inspect_expediter_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
-        self.inspect_agent(agent_id).await
+    async fn inspect_expediter_agent(&self, agent_id: Uuid) -> AdapterResult<ExpediterInspection> {
+        Ok(ExpediterInspection {
+            agent: self.inspect_agent(agent_id).await?,
+            supports_session_persistence: false,
+        })
     }
 
     async fn wait_provider_failure(&self, agent_id: Uuid)
@@ -3690,7 +3712,19 @@ pub trait Paseo: Send + Sync {
         ))
     }
 
-    /// Launch (or re-create after auto-rotation) the dedicated Paseo Workstream
+    /// Override only when the transport protects owner turns and permissions at dispatch,
+    /// including permissions raised while a digest waits. Never fall back to worker replies.
+    /// Paseo CLI 0.21.6 deliberately inherits this default: even a queued prompt can dismiss
+    /// a Codex plan approval raised as the previous turn finishes.
+    async fn deliver_expediter_digest(
+        &self,
+        _agent_id: Uuid,
+        _prompt: &str,
+    ) -> AdapterResult<ExpediterDelivery> {
+        Ok(ExpediterDelivery::Deferred)
+    }
+
+    /// Launch the initial dedicated Paseo Workstream
     /// Expediter thread labeled `order-up.role=workstream-expediter`.
     async fn launch_expediter_thread(
         &self,
@@ -4507,7 +4541,7 @@ impl Paseo for PaseoCliClient {
         parse_agent_inspection_object(obj, false)
     }
 
-    async fn inspect_expediter_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+    async fn inspect_expediter_agent(&self, agent_id: Uuid) -> AdapterResult<ExpediterInspection> {
         let raw = self
             .invoke_strict(
                 vec!["agent".into(), "inspect".into(), agent_id.to_string()],
@@ -4659,9 +4693,9 @@ impl Paseo for PaseoCliClient {
 
         // Require explicit `waitingOn` on active/idle rows; preserve compatibility
         // for archived or `closed` rows where Paseo omits `waitingOn`.
-        let is_gone_row = info.archived || info.status.trim().eq_ignore_ascii_case("closed");
+        let may_omit_waiting = info.archived || info.status.trim().eq_ignore_ascii_case("closed");
         match strict_alias_field(entry, &["waitingOn", "WaitingOn"], "waitingOn")? {
-            None if is_gone_row => {}
+            None if may_omit_waiting => {}
             None => {
                 return Err(AdapterError::malformed(
                     "missing waitingOn in paseo agent ls output for live agent",
@@ -4684,7 +4718,7 @@ impl Paseo for PaseoCliClient {
                         ));
                     }
                 };
-                if waiting && info.status.trim().eq_ignore_ascii_case("idle") {
+                if waiting {
                     info.status = "waiting_on".to_owned();
                 }
             }
@@ -4733,7 +4767,20 @@ impl Paseo for PaseoCliClient {
             info.labels = parsed;
         }
 
-        Ok(info)
+        // Stock agent inspect projects supportsSessionPersistence as Capabilities.Persistence.
+        // Do not infer it from a closed status, prior usage, or a matching list row.
+        let supports_session_persistence =
+            match strict_alias_field(obj, &["Capabilities", "capabilities"], "Capabilities")? {
+                Some(Value::Object(caps)) => matches!(
+                    strict_alias_field(caps, &["Persistence", "persistence"], "Persistence")?,
+                    Some(Value::Bool(true))
+                ),
+                _ => false,
+            };
+        Ok(ExpediterInspection {
+            agent: info,
+            supports_session_persistence,
+        })
     }
 
     async fn inspect_origin_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
@@ -5694,6 +5741,8 @@ impl Paseo for PaseoCliClient {
                 "{LABEL_ROLE}={}",
                 order_up_core::expediter::EXPEDITER_PASEO_ROLE
             ),
+            "--label".into(),
+            format!("order-up.expediter-attempt={}", req.attempt),
             "--no-wait".into(),
         ]);
         let raw = self
@@ -5728,9 +5777,21 @@ impl Paseo for PaseoCliClient {
             .ok_or_else(|| {
                 AdapterError::malformed("paseo expediter launch response missing valid agentId")
             })?;
-        Uuid::parse_str(id_str).map_err(|_| {
+        let id = Uuid::parse_str(id_str).map_err(|_| {
             AdapterError::malformed("invalid agentId UUID in expediter launch response")
-        })
+        })?;
+        if id.is_nil()
+            || id_str != id.to_string()
+            || !matches!(
+                obj.get("status").and_then(Value::as_str),
+                Some("created" | "running")
+            )
+            || obj.contains_key("error")
+            || obj.contains_key("Status")
+        {
+            return Err(AdapterError::malformed("unconfirmed Expediter launch"));
+        }
+        Ok(id)
     }
 
     async fn ensure_run_background_workspace(

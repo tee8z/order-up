@@ -817,6 +817,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
             reason: "Private tracked reason".to_owned(),
             updated_at: now - 10,
             pr_url: Some("https://github.com/acme/private/pull/77".to_owned()),
+            owner_brief: None,
         }],
         proposals: vec![ExpediterProposal {
             fingerprint: "fp-shadow-1".to_owned(),
@@ -828,7 +829,9 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
             action: ExpediterActionKind::NudgeOwnerOrAutoLand,
             reason: "Private proposal detail".to_owned(),
             proposed_at: now,
+            owner_brief: None,
         }],
+        active_ci_authorizations: std::collections::BTreeMap::new(),
     };
     state.apply_sweep(&first_plan, now);
     sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
@@ -867,6 +870,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         },
         tracked_runs: Vec::new(),
         proposals: Vec::new(),
+        active_ci_authorizations: std::collections::BTreeMap::new(),
     };
     assert!(state.apply_sweep(&empty_plan, t2).is_empty());
     sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")

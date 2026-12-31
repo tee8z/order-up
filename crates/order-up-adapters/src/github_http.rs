@@ -19,17 +19,18 @@ use tokio::io::AsyncReadExt;
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::github::{
     canonical_pagination_url, classify_ci_billing, classify_ci_runner_image,
-    decode_link_header_bytes, extract_step_test_names, install_step_regex,
-    parse_branch_update_pr_graphql, parse_commit_checks, parse_compare_behind_by,
-    parse_landing_pr_graphql, parse_next_link_values, parse_pr_ready_state, parse_pr_ref,
-    parse_rfc3339_utc, parse_strict_json_array_bytes, test_step_regex, validate_expected_head_sha,
-    validate_pr_lifecycle, verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary,
-    CiFailureReason, CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub,
-    LandingPrInfo, OpenOrderUpPr, OwnerReviewSummary, OwnerReviewsAccumulator,
-    PrBranchUpdateAccepted, PrBranchUpdateInfo, PrLifecycleReceipt, PrMergeMethod,
-    PullRequestState, PullRequestView, RequiredCiReport, TestOutcome, ACTIONS_APP_ID,
-    BRANCH_PREFIXES, BRANCH_UPDATE_PR_GRAPHQL, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES,
-    MARK_PR_READY_GRAPHQL, MAX_PAGINATION_PAGES, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
+    decode_link_header_bytes, extract_step_test_names, install_step_regex, page_array,
+    parse_branch_update_pr_graphql, parse_compare_behind_by, parse_landing_pr_for_repo,
+    parse_next_link_values, parse_pr_ready_state, parse_pr_ref, parse_repo_slug, parse_rfc3339_utc,
+    parse_strict_graphql_response_bytes, parse_strict_json_page, read_commit_checks,
+    test_step_regex, validate_expected_head_sha, validate_graphql_pr_number, validate_pr_lifecycle,
+    verify_mark_pr_ready_response, BranchPrMatch, CheckRunSummary, CiFailureReason,
+    CommitChecksReport, CreateDraftPrRequest, FlakyTestMatch, GitHub, LandingPrInfo, OpenOrderUpPr,
+    OwnerReviewSummary, OwnerReviewsAccumulator, PrBranchUpdateAccepted, PrBranchUpdateInfo,
+    PrLifecycleReceipt, PrMergeMethod, PullRequestState, PullRequestView, RequiredCiAccumulator,
+    RequiredCiPageStep, RequiredCiReport, TestOutcome, BRANCH_PREFIXES, BRANCH_UPDATE_PR_GRAPHQL,
+    LANDING_PR_GRAPHQL, LOG_TAIL_BYTES, MARK_PR_READY_GRAPHQL, MAX_PAGINATION_PAGES,
+    PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
 };
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -478,9 +479,9 @@ impl HttpGitHubClient {
         Ok(all)
     }
 
-    async fn paginate_array_strict<F>(&self, path: &str, mut on_page: F) -> AdapterResult<()>
+    async fn paginate_strict<F>(&self, path: &str, mut on_page: F) -> AdapterResult<()>
     where
-        F: FnMut(Vec<Value>) -> AdapterResult<()>,
+        F: FnMut(Value) -> AdapterResult<()>,
     {
         // GitHub's next links name the repository by ID, so keep the first page's repository.
         let repository = Self::path_repository(path);
@@ -502,8 +503,7 @@ impl HttpGitHubClient {
                 .bytes()
                 .await
                 .map_err(|_| AdapterError::malformed("Invalid JSON response body from GitHub"))?;
-            let arr = parse_strict_json_array_bytes(&bytes)?;
-            on_page(arr)?;
+            on_page(parse_strict_json_page(&bytes)?)?;
             next_url = link_next;
         }
         if next_url.is_some() {
@@ -588,23 +588,11 @@ impl HttpGitHubClient {
                 is_write,
             )
             .await?;
-        let body: Value = resp.json().await.map_err(|e| {
-            AdapterError::malformed(format!("invalid GraphQL JSON from GitHub: {e}"))
-        })?;
-        if let Some(errors) = body.get("errors").and_then(Value::as_array) {
-            if !errors.is_empty() && body.get("data").map(Value::is_null).unwrap_or(true) {
-                let msg = errors
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(AdapterError::refused(
-                    None,
-                    format!("GitHub GraphQL error: {msg}"),
-                ));
-            }
-        }
-        Ok(body)
+        let raw = resp
+            .bytes()
+            .await
+            .map_err(|e| AdapterError::unavailable(format!("read GitHub GraphQL response: {e}")))?;
+        parse_strict_graphql_response_bytes(&raw)
     }
 
     async fn log_tail(&self, path: &str) -> AdapterResult<Vec<u8>> {
@@ -803,6 +791,9 @@ impl GitHub for HttpGitHubClient {
             .and_then(Value::as_str)
             .ok_or_else(|| AdapterError::malformed("Missing pull request head sha"))?
             .to_owned();
+        if !order_up_core::is_valid_git_sha1(&head_ref_oid) {
+            return Err(AdapterError::malformed("Invalid pull request head sha"));
+        }
         let parse_opt = |key: &str| -> AdapterResult<Option<OffsetDateTime>> {
             match raw.get(key) {
                 Some(Value::String(s)) if !s.is_empty() => Ok(Some(parse_rfc3339_utc(s)?)),
@@ -1020,15 +1011,13 @@ impl GitHub for HttpGitHubClient {
         number: u64,
         head: &str,
     ) -> AdapterResult<RequiredCiReport> {
-        let (owner, repo) = repository
-            .split_once('/')
-            .ok_or_else(|| AdapterError::refused(None, "Invalid repository slug"))?;
-
+        let mut acc = RequiredCiAccumulator::new(repository, number, head)?;
+        let (owner, repo) = acc.owner_and_repo();
+        let owner = owner.to_owned();
+        let repo = repo.to_owned();
         let mut cursor: Option<String> = None;
-        let mut by_name: BTreeMap<String, BTreeMap<u64, CheckRunSummary>> = BTreeMap::new();
 
-        let mut hit_page_cap = true;
-        for _ in 0..MAX_PAGINATION_PAGES {
+        loop {
             let vars = json!({
                 "owner": owner,
                 "repo": repo,
@@ -1038,139 +1027,11 @@ impl GitHub for HttpGitHubClient {
             let page = self
                 .graphql(repository, REQUIRED_CHECKS_GRAPHQL, vars)
                 .await?;
-            let pr = page
-                .pointer("/data/repository/pullRequest")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| {
-                    AdapterError::malformed("Missing pullRequest in GraphQL response")
-                })?;
-            if pr.get("state").and_then(Value::as_str) != Some("OPEN")
-                || pr.get("headRefOid").and_then(Value::as_str) != Some(head)
-            {
-                return Ok(RequiredCiReport::default());
-            }
-            let commit_nodes = pr
-                .pointer("/commits/nodes")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AdapterError::malformed("PR commit unavailable"))?;
-            if commit_nodes.len() != 1 {
-                return Err(AdapterError::malformed("PR commit unavailable"));
-            }
-            let commit = commit_nodes[0]
-                .get("commit")
-                .ok_or_else(|| AdapterError::malformed("PR commit unavailable"))?;
-            if commit.get("oid").and_then(Value::as_str) != Some(head) {
-                return Err(AdapterError::conflict(
-                    None,
-                    "PR check results are still changing",
-                ));
-            }
-            let Some(rollup) = commit.get("statusCheckRollup").filter(|v| !v.is_null()) else {
-                return Ok(RequiredCiReport::default());
-            };
-            let contexts = rollup
-                .get("contexts")
-                .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup contexts"))?;
-            let nodes = contexts
-                .get("nodes")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AdapterError::malformed("Missing statusCheckRollup nodes"))?;
-
-            for node in nodes {
-                let is_required = node
-                    .get("isRequired")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let app_id = node
-                    .pointer("/checkSuite/app/databaseId")
-                    .and_then(Value::as_u64);
-                if !is_required || app_id != Some(ACTIONS_APP_ID) {
-                    continue;
-                }
-                let Some(database_id) = node.get("databaseId").and_then(Value::as_u64) else {
-                    continue;
-                };
-                let Some(name) = node.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                by_name.entry(name.to_owned()).or_default().insert(
-                    database_id,
-                    CheckRunSummary {
-                        database_id,
-                        name: name.to_owned(),
-                        status: node
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        conclusion: node
-                            .get("conclusion")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        completed_at: node
-                            .get("completedAt")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        details_url: node
-                            .get("detailsUrl")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        workflow_run_id: node
-                            .pointer("/checkSuite/workflowRun/databaseId")
-                            .and_then(Value::as_u64),
-                        run_attempt: node
-                            .pointer("/checkSuite/workflowRun/runAttempt")
-                            .and_then(Value::as_u64),
-                    },
-                );
-            }
-
-            let has_next = contexts
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !has_next {
-                hit_page_cap = false;
-                break;
-            }
-            let following = contexts
-                .pointer("/pageInfo/endCursor")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            match following {
-                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => {
-                    return Err(AdapterError::malformed(
-                        "Incomplete GitHub check pagination",
-                    ));
-                }
+            match acc.ingest_page(&page)? {
+                RequiredCiPageStep::NextPage(next) => cursor = Some(next),
+                RequiredCiPageStep::Done => return Ok(acc.finish()),
             }
         }
-        if hit_page_cap {
-            return Err(AdapterError::malformed(
-                "GitHub check pagination exceeded page cap",
-            ));
-        }
-
-        let mut single_job_failures = Vec::new();
-        let mut groups = BTreeMap::new();
-        for (name, job_map) in by_name {
-            let jobs: Vec<CheckRunSummary> = job_map.into_values().collect();
-            if jobs.len() == 1
-                && jobs[0].status == "COMPLETED"
-                && jobs[0].conclusion.as_deref() == Some("FAILURE")
-            {
-                single_job_failures.push(jobs[0].clone());
-            }
-            groups.insert(name, jobs);
-        }
-
-        Ok(RequiredCiReport {
-            single_job_failures,
-            groups,
-        })
     }
 
     async fn diagnose_ci_failure(
@@ -1285,14 +1146,14 @@ impl GitHub for HttpGitHubClient {
     ) -> AdapterResult<OwnerReviewSummary> {
         let mut reviews = OwnerReviewsAccumulator::new(head, owner)?;
         let base_endpoint = format!("repos/{repository}/pulls/{number}");
-        self.paginate_array_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
-            reviews.ingest_page(page)
+        self.paginate_strict(&format!("{base_endpoint}/reviews?per_page=100"), |page| {
+            reviews.ingest_page(page_array(page)?)
         })
         .await?;
         let mut parsed = reviews.finish_reviews();
         if parsed.needs_inline_comments() {
-            self.paginate_array_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
-                parsed.ingest_comment_page(page)
+            self.paginate_strict(&format!("{base_endpoint}/comments?per_page=100"), |page| {
+                parsed.ingest_comment_page(page_array(page)?)
             })
             .await?;
         }
@@ -1458,9 +1319,8 @@ impl GitHub for HttpGitHubClient {
         repository: &str,
         number: u64,
     ) -> AdapterResult<LandingPrInfo> {
-        let (owner, name) = repository
-            .split_once('/')
-            .ok_or_else(|| AdapterError::malformed(format!("Invalid repository: {repository}")))?;
+        let (owner, name, expected_repo) = parse_repo_slug(repository)?;
+        validate_graphql_pr_number(number)?;
         let parsed = self
             .graphql(
                 repository,
@@ -1468,7 +1328,7 @@ impl GitHub for HttpGitHubClient {
                 json!({ "owner": owner, "name": name, "number": number }),
             )
             .await?;
-        parse_landing_pr_graphql(&parsed, number)
+        parse_landing_pr_for_repo(&parsed, &expected_repo, number)
     }
 
     async fn merge_pr(
@@ -1658,17 +1518,16 @@ impl GitHub for HttpGitHubClient {
         repository: &str,
         head: &str,
     ) -> AdapterResult<CommitChecksReport> {
-        let runs = self
-            .get_paginated_field(
-                &format!("repos/{repository}/commits/{head}/check-runs?per_page=100"),
-                "check_runs",
-            )
+        read_commit_checks(repository, head, |path| async move {
+            let mut pages = Vec::new();
+            self.paginate_strict(&path, |page| {
+                pages.push(page);
+                Ok(())
+            })
             .await?;
-        let check_runs = json!({ "check_runs": runs });
-        let combined_status = self
-            .get_json(&format!("repos/{repository}/commits/{head}/status"))
-            .await?;
-        Ok(parse_commit_checks(&check_runs, Some(&combined_status)))
+            Ok(pages)
+        })
+        .await
     }
 }
 
@@ -1723,6 +1582,7 @@ async fn read_token(path: &Path, env_label: &str) -> AdapterResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github::parse_landing_pr_graphql;
     use axum::extract::{Path as AxumPath, Query};
     use axum::http::HeaderMap as AxumHeaderMap;
     use axum::response::IntoResponse;
@@ -1740,6 +1600,8 @@ mod tests {
         format!("http://{addr}")
     }
 
+    const TOKEN_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     #[tokio::test]
     async fn projected_token_rotates_across_ci_requests_and_never_falls_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -1750,18 +1612,18 @@ mod tests {
         let destination = path.clone();
         let app = Router::new()
             .route(
-                "/repos/example/app/commits/abc/check-runs",
+                &format!("/repos/example/app/commits/{TOKEN_HEAD}/check-runs"),
                 get(move |headers: AxumHeaderMap| async move {
                     assert_eq!(headers["authorization"], "Bearer first");
                     std::fs::rename(rotated, destination).unwrap();
-                    Json(json!({"check_runs": []}))
+                    Json(json!({"total_count":0,"check_runs": []}))
                 }),
             )
             .route(
-                "/repos/example/app/commits/abc/status",
+                &format!("/repos/example/app/commits/{TOKEN_HEAD}/status"),
                 get(|headers: AxumHeaderMap| async move {
                     assert_eq!(headers["authorization"], "Bearer second");
-                    Json(json!({"statuses": []}))
+                    Json(json!({"sha":TOKEN_HEAD,"state":"pending","total_count":0,"statuses": []}))
                 }),
             );
         let base = spawn_mock_github(app).await;
@@ -1774,7 +1636,10 @@ mod tests {
         assert!(config.token.is_none());
         let client = HttpGitHubClient::new(config.clone()).unwrap();
         assert!(client.is_read_only());
-        client.commit_checks("example/app", "abc").await.unwrap();
+        client
+            .commit_checks("example/app", TOKEN_HEAD)
+            .await
+            .unwrap();
         assert!(client
             .comment_pr("example/app", 1, "blocked")
             .await
@@ -1787,14 +1652,14 @@ mod tests {
         ] {
             std::fs::write(&path, bad).unwrap();
             let err = client
-                .commit_checks("example/app", "abc")
+                .commit_checks("example/app", TOKEN_HEAD)
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), "cannot read GITHUB_READ_TOKEN_FILE");
         }
         std::fs::remove_file(&path).unwrap();
         assert!(client
-            .commit_checks("example/app", "abc")
+            .commit_checks("example/app", TOKEN_HEAD)
             .await
             .unwrap_err()
             .is_retryable());
@@ -1838,7 +1703,7 @@ mod tests {
         let counter = hits.clone();
         let app = Router::new()
             .route(
-                "/repos/example/app/commits/abc/check-runs",
+                &format!("/repos/example/app/commits/{TOKEN_HEAD}/check-runs"),
                 get(move |headers: AxumHeaderMap| {
                     let projected = projected.clone();
                     let counter = counter.clone();
@@ -1863,15 +1728,15 @@ mod tests {
                             )
                                 .into_response();
                         }
-                        Json(json!({"check_runs": []})).into_response()
+                        Json(json!({"total_count":0,"check_runs": []})).into_response()
                     }
                 }),
             )
             .route(
-                "/repos/example/app/commits/abc/status",
+                &format!("/repos/example/app/commits/{TOKEN_HEAD}/status"),
                 get(|headers: AxumHeaderMap| async move {
                     assert_eq!(headers["authorization"], "Bearer second");
-                    Json(json!({"statuses": []}))
+                    Json(json!({"sha":TOKEN_HEAD,"state":"pending","total_count":0,"statuses": []}))
                 }),
             );
         let base = spawn_mock_github(app).await;
@@ -1890,7 +1755,10 @@ mod tests {
     async fn unauthorized_request_retries_once_after_projected_symlink_swap() {
         use std::sync::atomic::Ordering;
         let (_dir, client, hits) = token_rotation_client(true, true).await;
-        client.commit_checks("example/app", "abc").await.unwrap();
+        client
+            .commit_checks("example/app", TOKEN_HEAD)
+            .await
+            .unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
@@ -1900,7 +1768,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (_dir, client, hits) = token_rotation_client(false, true).await;
         let err = client
-            .commit_checks("example/app", "abc")
+            .commit_checks("example/app", TOKEN_HEAD)
             .await
             .unwrap_err();
         assert!(err.is_refused());
@@ -1914,7 +1782,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (_dir, client, hits) = token_rotation_client(true, false).await;
         let err = client
-            .commit_checks("example/app", "abc")
+            .commit_checks("example/app", TOKEN_HEAD)
             .await
             .unwrap_err();
         assert!(err.is_refused());
@@ -1926,6 +1794,7 @@ mod tests {
     async fn http_pr_lookup_normalizes_only_the_request_path() {
         const CREATED: &str = "https://github.com/Acme/App/pull/42/";
         const OVERFLOW: &str = "https://github.com/acme/overflow/pull/18446744073709551616";
+        const VALID_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let app = Router::new()
             .route(
                 "/repos/acme/app/pulls",
@@ -1940,7 +1809,25 @@ mod tests {
                 get(|| async {
                     Json(json!({
                         "html_url": "https://github.com/ACME/app/pull/42",
-                        "state": "open", "head": {"sha": "abc"}
+                        "state": "open", "head": {"sha": VALID_HEAD}
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/pulls/43",
+                get(|| async {
+                    Json(json!({
+                        "html_url": "https://github.com/ACME/app/pull/43",
+                        "state": "open", "head": {"sha": ""}
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/pulls/44",
+                get(|| async {
+                    Json(json!({
+                        "html_url": "https://github.com/ACME/app/pull/44",
+                        "state": "open", "head": {"sha": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}
                     }))
                 }),
             );
@@ -1962,6 +1849,17 @@ mod tests {
         assert_eq!(url, CREATED);
         let view = client.view_pr(&url).await.unwrap();
         assert_eq!(view.url, "https://github.com/ACME/app/pull/42");
+        assert_eq!(view.head_ref_oid, VALID_HEAD);
+        for bad_url in [
+            "https://github.com/acme/app/pull/43",
+            "https://github.com/acme/app/pull/44",
+        ] {
+            let err = client.view_pr(bad_url).await.unwrap_err();
+            assert!(
+                matches!(err, AdapterError::Malformed { message } if message == "Invalid pull request head sha"),
+                "HTTP view_pr must reject malformed head sha for {bad_url}"
+            );
+        }
 
         let overflow = CreateDraftPrRequest {
             repository: "acme/overflow".into(),
@@ -2028,22 +1926,22 @@ mod tests {
             )
             .route(
                 "/repos/example/buzz/commits/{sha}/check-runs",
-                get(|AxumPath(_sha): AxumPath<String>| async move {
+                get(|AxumPath(sha): AxumPath<String>| async move {
                     Json(json!({
                         "total_count": 3,
                         "check_runs": [
-                            { "id": 10, "name": "cargo test", "status": "completed", "conclusion": "failure" },
-                            { "id": 20, "name": "cargo test", "status": "completed", "conclusion": "success" },
-                            { "id": 21, "name": "clippy", "status": "in_progress", "conclusion": null }
+                            { "id": 10, "head_sha":sha, "app":{"id":42}, "name": "cargo test", "status": "completed", "conclusion": "failure" },
+                            { "id": 20, "head_sha":sha, "app":{"id":42}, "name": "cargo test", "status": "completed", "conclusion": "success" },
+                            { "id": 21, "head_sha":sha, "app":{"id":42}, "name": "clippy", "status": "in_progress", "conclusion": null }
                         ]
                     }))
                 }),
             )
             .route(
                 "/repos/example/buzz/commits/{sha}/status",
-                get(|AxumPath(_sha): AxumPath<String>| async move {
+                get(|AxumPath(sha): AxumPath<String>| async move {
                     Json(json!({
-                        "state": "failure",
+                        "sha":sha, "total_count":1,"state": "failure",
                         "statuses": [
                             { "context": "dco", "state": "failure", "description": "Missing Signed-off-by", "target_url": "https://dco.example/1" }
                         ]

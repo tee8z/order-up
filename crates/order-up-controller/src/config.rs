@@ -6172,4 +6172,107 @@ review_model = "maple/kimi-k3-1-pro"
         assert_eq!(sp_review_models_pref.provider, "kitchen-gateway");
         assert_eq!(sp_review_models_pref.model, "gateway/kimi-k3-1-pro");
     }
+
+    #[test]
+    fn controller_config_expediter_defaults_shadow_and_supports_opt_in_active_and_off() {
+        use order_up_core::expediter::ExpediterMode;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().join("state");
+
+        // 1. Omitted `expediter` never auto-enables Active; effective default is Shadow.
+        let default_path = dir.path().join("default.json");
+        std::fs::write(
+            &default_path,
+            serde_json::json!({
+                "state": state_dir,
+                "runtime": "local",
+                "owner": "alice",
+                "repositories": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let default_cfg = ControllerConfig::from_json_file(&default_path).unwrap();
+        assert!(default_cfg.expediter.is_none());
+        assert_eq!(
+            crate::expediter::effective_expediter_config(&default_cfg).mode,
+            ExpediterMode::Shadow
+        );
+
+        // 2. Explicit opt-in `expediter.mode = "active"` loads and validates cleanly.
+        let active_path = dir.path().join("active.json");
+        std::fs::write(
+            &active_path,
+            serde_json::json!({
+                "state": state_dir,
+                "runtime": "local",
+                "owner": "alice",
+                "repositories": {},
+                "expediter": {
+                    "mode": "active",
+                    "sweep_interval_secs": 120,
+                    "pr_ci_grace_secs": 300
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let active_cfg = ControllerConfig::from_json_file(&active_path).unwrap();
+        let eff_active = crate::expediter::effective_expediter_config(&active_cfg);
+        assert_eq!(eff_active.mode, ExpediterMode::Active);
+        assert_eq!(eff_active.sweep_interval_secs, 120);
+        assert_eq!(eff_active.pr_ci_grace_secs, 300);
+
+        // 3. Explicit kill switch `expediter.mode = "off"` loads cleanly.
+        let off_path = dir.path().join("off.json");
+        std::fs::write(
+            &off_path,
+            serde_json::json!({
+                "state": state_dir,
+                "runtime": "local",
+                "owner": "alice",
+                "repositories": {},
+                "expediter": { "mode": "off" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let off_cfg = ControllerConfig::from_json_file(&off_path).unwrap();
+        assert_eq!(
+            crate::expediter::effective_expediter_config(&off_cfg).mode,
+            ExpediterMode::Off
+        );
+
+        // 4. Unknown mode or out-of-range grace fails closed during config load.
+        let bad_mode_path = dir.path().join("bad-mode.json");
+        std::fs::write(
+            &bad_mode_path,
+            serde_json::json!({
+                "state": state_dir,
+                "runtime": "local",
+                "owner": "alice",
+                "repositories": {},
+                "expediter": { "mode": "autonomous" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(ControllerConfig::from_json_file(&bad_mode_path).is_err());
+
+        let bad_grace_path = dir.path().join("bad-grace.json");
+        std::fs::write(
+            &bad_grace_path,
+            serde_json::json!({
+                "state": state_dir,
+                "runtime": "local",
+                "owner": "alice",
+                "repositories": {},
+                "expediter": { "mode": "active", "pr_ci_grace_secs": 5 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(ControllerConfig::from_json_file(&bad_grace_path).is_err());
+    }
 }

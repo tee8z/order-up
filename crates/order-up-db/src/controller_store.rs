@@ -166,6 +166,22 @@ pub fn pending_pr_branch_update_key(run_id: &str, attempt: i64) -> String {
     format!("{PENDING_PR_BRANCH_UPDATE_PREFIX}{run_id}:{attempt}")
 }
 
+/// Returns `true` when any `settings` row exists for `pending_pr_branch_update_key(run_id, attempt)`
+/// (valid unresolved intent, malformed JSON, or BLOB — existence alone fails closed without
+/// speculative payload decoding), propagating SQLite query errors to callers.
+pub(crate) async fn has_pending_pr_branch_update_row(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+) -> Result<bool> {
+    let key = pending_pr_branch_update_key(run_id, attempt);
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)")
+        .bind(&key)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)
+}
+
 /// Lifecycle state of a persisted [`PendingPrBranchUpdate`] intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1983,6 +1999,11 @@ impl ControllerStore {
         observed_head: &str,
         now: OffsetDateTime,
     ) -> Result<bool> {
+        if !order_up_core::is_valid_git_sha1(observed_head) {
+            return Err(OrderUpError::InvalidData(
+                "invalid observed PR head SHA".to_owned(),
+            ));
+        }
         let pending_key = pending_pr_branch_update_key(run_id, attempt);
         let has_pending: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)")
@@ -2148,7 +2169,13 @@ impl ControllerStore {
         .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
-        if previous.as_ref().map(run_from_row).as_ref() != Some(&stop.run) {
+        if previous
+            .as_ref()
+            .map(try_run_from_row)
+            .transpose()?
+            .as_ref()
+            != Some(&stop.run)
+        {
             return Ok(false);
         }
         let previous_summary = &stop.run.summary;
@@ -3189,7 +3216,7 @@ impl ControllerStore {
         .map_err(db_err)?;
 
         for row in rows {
-            let run = run_from_row(&row);
+            let run = try_run_from_row(&row)?;
             if run.feedback_parent.is_some() && run.stage == "publishing" {
                 self.record_run_event(
                     conn,
@@ -3420,7 +3447,7 @@ impl ControllerStore {
 
         let mut coder_stopped = false;
         for row in rows {
-            let run = run_from_row(&row);
+            let run = try_run_from_row(&row)?;
             if owned_run_ids.contains(&run.id)
                 || matches!(
                     run.stage.as_str(),
@@ -4503,60 +4530,260 @@ impl ControllerStore {
         &self,
         conn: &mut SqliteConnection,
         req: &UpsertPrCiObservationRequest,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO pr_ci_observations (run_id, attempt, head, pr_url, observed, checks)
-             SELECT id, attempt, COALESCE(published_head, head), pr_url, ?, ?
+    ) -> Result<(String, order_up_core::expediter::ObservationUpsertOutcome)> {
+        use order_up_core::expediter::{ObservationUpsertDecision, ObservationUpsertOutcome};
+
+        let parsed_observed =
+            order_up_core::parse_strict_rfc3339_utc(&req.observed).ok_or_else(|| {
+                OrderUpError::InvalidData(
+                    "invalid pr_ci_observations observed timestamp".to_owned(),
+                )
+            })?;
+        let canonical_observed = order_up_core::try_format_utc_rfc3339(parsed_observed)
+            .ok_or_else(|| {
+                OrderUpError::InvalidData(
+                    "invalid pr_ci_observations observed timestamp".to_owned(),
+                )
+            })?;
+
+        let run_row = sqlx::query(
+            "SELECT COALESCE(published_head, head) AS tracked_head, pr_url
              FROM runs
-             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'
-             ON CONFLICT(run_id, attempt) DO UPDATE SET
-                 head = excluded.head,
-                 pr_url = excluded.pr_url,
-                 observed = excluded.observed,
-                 checks = excluded.checks
-             WHERE excluded.observed > pr_ci_observations.observed",
+             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'",
         )
-        .bind(&req.observed)
-        .bind(&req.checks_json)
         .bind(&req.run_id)
         .bind(req.attempt)
         .bind(&req.head)
         .bind(&req.pr_url)
-        .execute(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
-        Ok(())
+        let Some(run_row) = run_row else {
+            return Ok((canonical_observed, ObservationUpsertOutcome::UnmatchedRun));
+        };
+        let tracked_head: String = run_row.try_get("tracked_head").map_err(db_err)?;
+        let run_pr_url: String = run_row.try_get("pr_url").map_err(db_err)?;
+
+        let existing = sqlx::query(
+            "SELECT head, pr_url, observed, checks
+             FROM pr_ci_observations
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(&req.run_id)
+        .bind(req.attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO pr_ci_observations (run_id, attempt, head, pr_url, observed, checks)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .bind(&tracked_head)
+                .bind(&run_pr_url)
+                .bind(&canonical_observed)
+                .bind(&req.checks_json)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+                Ok((canonical_observed, ObservationUpsertOutcome::Accepted))
+            }
+            Some(row) => {
+                let existing_head: Option<String> = row.try_get("head").ok();
+                let existing_pr_url: Option<String> = row.try_get("pr_url").ok();
+                let existing_observed: Option<String> = row.try_get("observed").ok();
+                let existing_checks: Option<String> = row.try_get("checks").ok();
+                let identical = existing_head.as_deref() == Some(tracked_head.as_str())
+                    && existing_pr_url.as_deref() == Some(run_pr_url.as_str())
+                    && existing_checks.as_deref() == Some(req.checks_json.as_str());
+                let (next_observed, next_checks, outcome) =
+                    match order_up_core::expediter::decide_observation_upsert(
+                        existing_observed.as_deref(),
+                        parsed_observed,
+                        identical,
+                    ) {
+                        ObservationUpsertDecision::AcceptIncoming => (
+                            canonical_observed.clone(),
+                            req.checks_json.as_str(),
+                            ObservationUpsertOutcome::Accepted,
+                        ),
+                        ObservationUpsertDecision::IgnoreStale => {
+                            return Ok((
+                                canonical_observed,
+                                ObservationUpsertOutcome::IgnoredStale,
+                            ));
+                        }
+                        ObservationUpsertDecision::IgnoreIdenticalTie => {
+                            return Ok((
+                                canonical_observed,
+                                ObservationUpsertOutcome::IdenticalTie,
+                            ));
+                        }
+                        ObservationUpsertDecision::InvalidateConflict => {
+                            let max_dt = existing_observed
+                                .as_deref()
+                                .and_then(order_up_core::parse_strict_rfc3339_utc)
+                                .map_or(parsed_observed, |prev| prev.max(parsed_observed));
+                            let stamped = order_up_core::try_format_utc_rfc3339(max_dt)
+                                .unwrap_or_else(|| canonical_observed.clone());
+                            (
+                                stamped,
+                                order_up_core::expediter::INVALID_CI_OBSERVATION_JSON,
+                                ObservationUpsertOutcome::InvalidatedConflict,
+                            )
+                        }
+                    };
+                sqlx::query(
+                    "UPDATE pr_ci_observations
+                     SET head = ?, pr_url = ?, observed = ?, checks = ?
+                     WHERE run_id = ? AND attempt = ?",
+                )
+                .bind(&tracked_head)
+                .bind(&run_pr_url)
+                .bind(&next_observed)
+                .bind(next_checks)
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+                Ok((next_observed, outcome))
+            }
+        }
     }
 
     pub async fn upsert_pr_owner_feedback(
         &self,
         conn: &mut SqliteConnection,
         req: &UpsertPrOwnerFeedbackRequest,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO pr_owner_feedback (run_id, attempt, head, pr_url, owner, observed, reviews)
-             SELECT id, attempt, COALESCE(published_head, head), pr_url, ?, ?, ?
+    ) -> Result<(String, order_up_core::expediter::ObservationUpsertOutcome)> {
+        use order_up_core::expediter::{ObservationUpsertDecision, ObservationUpsertOutcome};
+
+        let parsed_observed =
+            order_up_core::parse_strict_rfc3339_utc(&req.observed).ok_or_else(|| {
+                OrderUpError::InvalidData("invalid pr_owner_feedback observed timestamp".to_owned())
+            })?;
+        let canonical_observed = order_up_core::try_format_utc_rfc3339(parsed_observed)
+            .ok_or_else(|| {
+                OrderUpError::InvalidData("invalid pr_owner_feedback observed timestamp".to_owned())
+            })?;
+
+        let run_row = sqlx::query(
+            "SELECT COALESCE(published_head, head) AS tracked_head, pr_url
              FROM runs
-             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'
-             ON CONFLICT(run_id, attempt) DO UPDATE SET
-                 head = excluded.head,
-                 pr_url = excluded.pr_url,
-                 owner = excluded.owner,
-                 observed = excluded.observed,
-                 reviews = excluded.reviews
-             WHERE excluded.observed > pr_owner_feedback.observed",
+             WHERE id = ? AND attempt = ? AND COALESCE(published_head, head) = ? AND pr_url = ? AND stage = 'pr_open'",
         )
-        .bind(&req.owner)
-        .bind(&req.observed)
-        .bind(&req.reviews_json)
         .bind(&req.run_id)
         .bind(req.attempt)
         .bind(&req.head)
         .bind(&req.pr_url)
-        .execute(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
-        Ok(())
+        let Some(run_row) = run_row else {
+            return Ok((canonical_observed, ObservationUpsertOutcome::UnmatchedRun));
+        };
+        let tracked_head: String = run_row.try_get("tracked_head").map_err(db_err)?;
+        let run_pr_url: String = run_row.try_get("pr_url").map_err(db_err)?;
+
+        let existing = sqlx::query(
+            "SELECT head, pr_url, owner, observed, reviews
+             FROM pr_owner_feedback
+             WHERE run_id = ? AND attempt = ?",
+        )
+        .bind(&req.run_id)
+        .bind(req.attempt)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        match existing {
+            None => {
+                sqlx::query(
+                    "INSERT INTO pr_owner_feedback (run_id, attempt, head, pr_url, owner, observed, reviews)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .bind(&tracked_head)
+                .bind(&run_pr_url)
+                .bind(&req.owner)
+                .bind(&canonical_observed)
+                .bind(&req.reviews_json)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+                Ok((canonical_observed, ObservationUpsertOutcome::Accepted))
+            }
+            Some(row) => {
+                let existing_head: Option<String> = row.try_get("head").ok();
+                let existing_pr_url: Option<String> = row.try_get("pr_url").ok();
+                let existing_owner: Option<String> = row.try_get("owner").ok();
+                let existing_observed: Option<String> = row.try_get("observed").ok();
+                let existing_reviews: Option<String> = row.try_get("reviews").ok();
+                let identical = existing_head.as_deref() == Some(tracked_head.as_str())
+                    && existing_pr_url.as_deref() == Some(run_pr_url.as_str())
+                    && existing_owner.as_deref() == Some(req.owner.as_str())
+                    && existing_reviews.as_deref() == Some(req.reviews_json.as_str());
+                let (next_observed, next_reviews, outcome) =
+                    match order_up_core::expediter::decide_observation_upsert(
+                        existing_observed.as_deref(),
+                        parsed_observed,
+                        identical,
+                    ) {
+                        ObservationUpsertDecision::AcceptIncoming => (
+                            canonical_observed.clone(),
+                            req.reviews_json.as_str(),
+                            ObservationUpsertOutcome::Accepted,
+                        ),
+                        ObservationUpsertDecision::IgnoreStale => {
+                            return Ok((
+                                canonical_observed,
+                                ObservationUpsertOutcome::IgnoredStale,
+                            ));
+                        }
+                        ObservationUpsertDecision::IgnoreIdenticalTie => {
+                            return Ok((
+                                canonical_observed,
+                                ObservationUpsertOutcome::IdenticalTie,
+                            ));
+                        }
+                        ObservationUpsertDecision::InvalidateConflict => {
+                            let max_dt = existing_observed
+                                .as_deref()
+                                .and_then(order_up_core::parse_strict_rfc3339_utc)
+                                .map_or(parsed_observed, |prev| prev.max(parsed_observed));
+                            let stamped = order_up_core::try_format_utc_rfc3339(max_dt)
+                                .unwrap_or_else(|| canonical_observed.clone());
+                            (
+                                stamped,
+                                order_up_core::expediter::INVALID_OWNER_FEEDBACK_JSON,
+                                ObservationUpsertOutcome::InvalidatedConflict,
+                            )
+                        }
+                    };
+                sqlx::query(
+                    "UPDATE pr_owner_feedback
+                     SET head = ?, pr_url = ?, owner = ?, observed = ?, reviews = ?
+                     WHERE run_id = ? AND attempt = ?",
+                )
+                .bind(&tracked_head)
+                .bind(&run_pr_url)
+                .bind(&req.owner)
+                .bind(&next_observed)
+                .bind(next_reviews)
+                .bind(&req.run_id)
+                .bind(req.attempt)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_err)?;
+                Ok((next_observed, outcome))
+            }
+        }
     }
 
     pub async fn upsert_delivery_pr(
@@ -5132,7 +5359,7 @@ impl ControllerStore {
         }
         sep.push_unseparated(") ORDER BY created, rowid");
         let rows = qb.build().fetch_all(pool).await.map_err(db_err)?;
-        Ok(rows.iter().map(run_from_row).collect())
+        rows.iter().map(try_run_from_row).collect()
     }
 
     pub async fn coding_session(
@@ -7709,36 +7936,36 @@ pub fn verifier_identity(run: &RunRow) -> String {
     serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_owned())
 }
 
-pub(crate) fn run_from_row(r: &sqlx::sqlite::SqliteRow) -> RunRow {
-    RunRow {
-        id: r.get("id"),
-        issue_id: r.get("issue_id"),
-        identifier: r.get("identifier"),
-        title: r.get("title"),
-        instructions: r.get("instructions"),
-        fingerprint: r.get("fingerprint"),
-        stage: r.get("stage"),
-        attempt: r.get("attempt"),
-        created: r.get("created"),
-        updated: r.get("updated"),
-        head: r.get("head"),
-        tree: r.get("tree"),
-        agent_id: r.get("agent_id"),
-        summary: r.get("summary"),
-        pr_url: r.get("pr_url"),
-        cancel: r.get("cancel"),
-        base: r.get("base"),
-        target_id: r.get("target_id"),
-        profile_hash: r.get("profile_hash"),
-        stage_id: r.get("stage_id"),
-        stage_hash: r.get("stage_hash"),
-        stage_spec: r.get("stage_spec"),
-        task_spec: r.get("task_spec"),
-        feedback_parent: r.get("feedback_parent"),
-        published_head: r.get("published_head"),
-        published_branch: r.get("published_branch"),
-        order_id: r.get("order_id"),
-    }
+pub(crate) fn try_run_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<RunRow> {
+    Ok(RunRow {
+        id: r.try_get("id").map_err(db_err)?,
+        issue_id: r.try_get("issue_id").map_err(db_err)?,
+        identifier: r.try_get("identifier").map_err(db_err)?,
+        title: r.try_get("title").map_err(db_err)?,
+        instructions: r.try_get("instructions").map_err(db_err)?,
+        fingerprint: r.try_get("fingerprint").map_err(db_err)?,
+        stage: r.try_get("stage").map_err(db_err)?,
+        attempt: r.try_get("attempt").map_err(db_err)?,
+        created: r.try_get("created").map_err(db_err)?,
+        updated: r.try_get("updated").map_err(db_err)?,
+        head: r.try_get("head").map_err(db_err)?,
+        tree: r.try_get("tree").map_err(db_err)?,
+        agent_id: r.try_get("agent_id").map_err(db_err)?,
+        summary: r.try_get("summary").map_err(db_err)?,
+        pr_url: r.try_get("pr_url").map_err(db_err)?,
+        cancel: r.try_get("cancel").map_err(db_err)?,
+        base: r.try_get("base").map_err(db_err)?,
+        target_id: r.try_get("target_id").map_err(db_err)?,
+        profile_hash: r.try_get("profile_hash").map_err(db_err)?,
+        stage_id: r.try_get("stage_id").map_err(db_err)?,
+        stage_hash: r.try_get("stage_hash").map_err(db_err)?,
+        stage_spec: r.try_get("stage_spec").map_err(db_err)?,
+        task_spec: r.try_get("task_spec").map_err(db_err)?,
+        feedback_parent: r.try_get("feedback_parent").map_err(db_err)?,
+        published_head: r.try_get("published_head").map_err(db_err)?,
+        published_branch: r.try_get("published_branch").map_err(db_err)?,
+        order_id: r.try_get("order_id").map_err(db_err)?,
+    })
 }
 
 use order_up_core::model::RetryCounts;

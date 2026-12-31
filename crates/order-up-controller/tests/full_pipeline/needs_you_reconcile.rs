@@ -717,7 +717,10 @@ async fn completed_issue_cannot_settle_open_draft_or_unavailable_pr() {
             &h,
             "200 OK",
             json!({
-                "html_url":PR_URL, "state":"open", "draft":draft, "head":{"sha":"abcd"}
+                "html_url":PR_URL,
+                "state":"open",
+                "draft":draft,
+                "head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
             }),
         )
         .await;

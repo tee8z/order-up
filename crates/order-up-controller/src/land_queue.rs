@@ -2280,6 +2280,7 @@ struct ReadyPrEvidence {
 enum WaitingPrStatus {
     Settled(AdvanceOutcome),
     PendingChecks,
+    AmbiguousReviewDecision,
     ReadyToMerge(ReadyPrEvidence),
 }
 
@@ -2430,6 +2431,9 @@ async fn validate_waiting_pr_info(
         )
         .await;
         return Ok(WaitingPrStatus::Settled(AdvanceOutcome::Dequeued));
+    }
+    if info.review_decision.is_invalid() {
+        return Ok(WaitingPrStatus::AmbiguousReviewDecision);
     }
     if info.checks.pending > 0 {
         return Ok(WaitingPrStatus::PendingChecks);
@@ -2873,6 +2877,9 @@ async fn handle_merge_refusal_with_live(
             Ok(WaitingPrStatus::Settled(outcome)) => return outcome,
             Ok(WaitingPrStatus::PendingChecks) if failure == MergeFailure::Ambiguous => {
                 failure = MergeFailure::PendingChecks;
+            }
+            Ok(WaitingPrStatus::AmbiguousReviewDecision) if failure == MergeFailure::Ambiguous => {
+                failure = MergeFailure::Transient;
             }
             _ => {}
         }
@@ -3371,6 +3378,9 @@ async fn process_single_entry(
     if profile.merge.land == LandStrategy::FastForward && info.is_cross_repository != Some(false) {
         let error = anyhow::anyhow!("Fast-forward requires a PR branch in the target repository");
         return Ok(fast_forward::stop(deps, entry, error).await);
+    }
+    if info.review_decision.is_invalid() {
+        return Ok(AdvanceOutcome::Waiting);
     }
     let mut current_entry = entry.clone();
     let mut pending_push = load_pending_push_head(deps, entry.id).await;
@@ -4638,6 +4648,9 @@ async fn process_batch(
                 report.merged += 1;
                 continue;
             }
+            if info.review_decision.is_invalid() {
+                break;
+            }
             let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
             if info.state != PullRequestState::Open
                 || info.is_draft
@@ -5176,6 +5189,29 @@ async fn process_batch(
                             ),
                         )
                         .await?;
+                        return Ok(report);
+                    }
+                    if info.review_decision.is_invalid() {
+                        let reason = format!(
+                            "Batch `{}` paused because PR #{} reported an ambiguous review decision.",
+                            &batch_id[..8],
+                            member.entry.pr_number
+                        );
+                        for rem in &stacked[idx..] {
+                            let _ = deps
+                                .db
+                                .update_land_queue_state(UpdateLandQueueStateRequest {
+                                    id: rem.entry.id,
+                                    state: LandQueueState::Queued,
+                                    rebased_head: None,
+                                    patch_id: None,
+                                    reason: Some(reason.clone()),
+                                    failing_checks: None,
+                                    batch_id: Some(None),
+                                    failure_card: None,
+                                })
+                                .await?;
+                        }
                         return Ok(report);
                     }
                     if info.head_ref_oid != member.orig_head {
@@ -6611,6 +6647,7 @@ fn live_pr_identity_matches(
     live_pr.state == PullRequestState::Open
         && !live_pr.is_draft
         && live_pr.is_cross_repository == Some(false)
+        && !live_pr.review_decision.is_invalid()
         && live_pr.head_ref_name == live_entry.branch
         && live_pr.base_ref_name == profile.branch
         && matches_queued_pr(&pr, profile, live_entry)
@@ -6890,17 +6927,36 @@ async fn resolve_trusted_skill_consolidate_task_kind(
     // inspection network await (even when no lag retry occurred) so mid-inspect
     // cancellation, dequeue, supersession, or queue-head/published_head drift
     // can never pass with a stale snapshot.
-    let (live_entry, run) =
+    // Preserve cancellation and explicit DB refusal precedence, then reject an
+    // ambiguous live review decision for both Valid and Ordinary outcomes before
+    // any binding acceptance or Ordinary verification fallback.
+    let post_inspect =
         match load_and_validate_skill_db_provenance(deps, profile, entry, &expected_live_pr_head)
             .await?
         {
-            SkillDbProvenance::Valid(fresh_entry, fresh_run) => (*fresh_entry, *fresh_run),
-            SkillDbProvenance::Ordinary => return Ok(SkillConsolidateResolution::Ordinary),
             SkillDbProvenance::Cancelled => return Ok(SkillConsolidateResolution::Cancelled),
             SkillDbProvenance::Refused(reason) => {
                 return Ok(SkillConsolidateResolution::Refused(reason));
             }
+            SkillDbProvenance::Valid(fresh_entry, fresh_run) => Some((*fresh_entry, *fresh_run)),
+            SkillDbProvenance::Ordinary => None,
         };
+    if live_pr.review_decision.is_invalid() {
+        tracing::warn!(
+            entry_id = initial_live_entry.id,
+            run_id = ?post_inspect.as_ref().map(|(_, run)| run.id.as_str()),
+            pr = initial_live_entry.pr_number,
+            waited,
+            "order-up land queue: refusing landing verification (ambiguous PR review decision)"
+        );
+        return Ok(SkillConsolidateResolution::Refused(
+            "Verification policy changes require manual review: PR review decision is ambiguous"
+                .to_owned(),
+        ));
+    }
+    let Some((live_entry, run)) = post_inspect else {
+        return Ok(SkillConsolidateResolution::Ordinary);
+    };
     if !live_pr_identity_matches(&live_pr, profile, &live_entry)
         || live_pr.head_ref_oid != expected_live_pr_head
     {
@@ -7254,6 +7310,7 @@ pub(super) async fn revalidate_skill_consolidate_for_merge_admission(
     if live_info.state != PullRequestState::Open
         || live_info.is_draft
         || live_info.is_cross_repository != Some(false)
+        || live_info.review_decision.is_invalid()
         || live_info.head_ref_name != live_entry.branch
         || live_info.base_ref_name != profile.branch
         || !matches_queued_pr(&pr, profile, &live_entry)
@@ -8142,6 +8199,9 @@ async fn resume_stack_child(
         .await;
         return Ok(true);
     }
+    if info.review_decision.is_invalid() {
+        return Ok(false);
+    }
     if info.base_ref_name != profile.branch {
         deps.github
             .update_pr_base(&child.repository, child.pr_number, &profile.branch)
@@ -8890,6 +8950,9 @@ async fn process_speculative_train(
             clear_entry_transient_state(&deps.db, entry.id).await;
             report.merged += 1;
             continue;
+        }
+        if info.review_decision.is_invalid() {
+            break;
         }
         let expected_head = entry.rebased_head.as_deref().unwrap_or(&entry.queued_head);
         if info.state != PullRequestState::Open
@@ -10768,7 +10831,7 @@ deployment = "None"
             head_ref_oid: "abc".to_owned(),
             mergeable: "MERGEABLE".to_owned(),
             merge_state_status: "CLEAN".to_owned(),
-            review_decision: None,
+            review_decision: order_up_adapters::github::LandingReviewDecision::NoneRequired,
             checks: LandingChecksSummary::default(),
             changed_files: None,
             additions: None,
@@ -11089,7 +11152,7 @@ deployment = "None"
             head_ref_oid: queued.queued_head.clone(),
             mergeable: "MERGEABLE".into(),
             merge_state_status: "CLEAN".into(),
-            review_decision: None,
+            review_decision: order_up_adapters::github::LandingReviewDecision::NoneRequired,
             checks: Default::default(),
             changed_files: None,
             additions: None,
@@ -11101,6 +11164,14 @@ deployment = "None"
             squash_commit_body: None,
         };
         assert!(live_pr_identity_matches(&live, profile, &queued));
+        live.review_decision = order_up_adapters::github::LandingReviewDecision::Approved;
+        assert!(live_pr_identity_matches(&live, profile, &queued));
+        live.review_decision = order_up_adapters::github::LandingReviewDecision::Invalid;
+        assert!(
+            !live_pr_identity_matches(&live, profile, &queued),
+            "invalid review decision must fail live PR identity check"
+        );
+        live.review_decision = order_up_adapters::github::LandingReviewDecision::NoneRequired;
         // Keep the separate metadata number unchanged so it cannot mask a URL mismatch.
         for url in [
             "https://github.com/o/r/pull/43",

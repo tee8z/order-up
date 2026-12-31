@@ -127,6 +127,21 @@ pub struct AutoReviseLedger {
 }
 
 impl AutoReviseLedger {
+    /// Strictly parse `settings["pr_auto_revise_state"]` from raw SQLite JSON
+    /// text, rejecting duplicate JSON object keys recursively before validating
+    /// schema fields (fail-closed on any corrupt or shadowed budget entry).
+    pub fn try_parse_str(raw_text: Option<&str>) -> crate::Result<Self> {
+        let Some(text) = raw_text else {
+            return Ok(Self::default());
+        };
+        let value = crate::expediter::parse_json_no_duplicate_keys(text).map_err(|_| {
+            crate::OrderUpError::InvalidData(format!(
+                "settings[{PR_AUTO_REVISE_SETTING_KEY}] decode: duplicate or malformed JSON"
+            ))
+        })?;
+        Self::try_parse(Some(&value))
+    }
+
     /// Strictly parse a stored settings JSON value.
     ///
     /// An absent setting (`None`) returns an empty ledger; a present but malformed

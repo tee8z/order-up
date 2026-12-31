@@ -649,6 +649,17 @@ impl OrderUpReadStore {
 
     // --- Runs and evidence ---
 
+    fn try_optional_column<'r, T>(r: &'r sqlx::sqlite::SqliteRow, col: &str) -> Result<Option<T>>
+    where
+        Option<T>: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+    {
+        match r.try_get::<Option<T>, _>(col) {
+            Ok(val) => Ok(val),
+            Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
+            Err(err) => Err(db_err(err)),
+        }
+    }
+
     fn decode_run_row(r: &sqlx::sqlite::SqliteRow) -> Result<RunRow> {
         Ok(RunRow {
             id: r.try_get("id").map_err(db_err)?,
@@ -675,8 +686,8 @@ impl OrderUpReadStore {
             stage_spec: r.try_get("stage_spec").unwrap_or(None),
             task_spec: r.try_get("task_spec").unwrap_or(None),
             feedback_parent: r.try_get("feedback_parent").map_err(db_err)?,
-            published_head: r.try_get("published_head").unwrap_or(None),
-            published_branch: r.try_get("published_branch").unwrap_or(None),
+            published_head: Self::try_optional_column(r, "published_head")?,
+            published_branch: Self::try_optional_column(r, "published_branch")?,
             order_id: r.try_get("order_id").map_err(db_err)?,
         })
     }

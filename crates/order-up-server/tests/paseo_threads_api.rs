@@ -1248,7 +1248,7 @@ approvers = ["person:tee8z"]
                 head_ref_oid: head_1.clone(),
                 mergeable: "MERGEABLE".to_owned(),
                 merge_state_status: "CLEAN".to_owned(),
-                review_decision: None,
+                review_decision: order_up_adapters::github::LandingReviewDecision::NoneRequired,
                 checks: order_up_adapters::github::LandingChecksSummary::default(),
                 changed_files: Some(1),
                 additions: Some(10),

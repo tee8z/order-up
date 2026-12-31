@@ -220,6 +220,10 @@ pub(super) async fn prepare(
         .inspect_pr_for_landing(&entry.repository, entry.pr_number)
         .await?;
     ensure!(
+        !fresh.review_decision.is_invalid(),
+        "PR review decision is ambiguous during verification"
+    );
+    ensure!(
         fresh.state == PullRequestState::Open
             && !fresh.is_draft
             && fresh.is_cross_repository == Some(false)
@@ -389,11 +393,13 @@ pub(super) async fn land(
         // Check readiness after base drift so BEHIND can still trigger a rebuild.
         let ready = fresh.mergeable == "MERGEABLE"
             && fresh.merge_state_status == "CLEAN"
-            && matches!(fresh.review_decision.as_deref(), None | Some("APPROVED"));
+            && fresh.review_decision.permits_fast_forward();
         let ready_evidence =
             match validate_waiting_pr_info(deps, profile, entry, head, &fresh).await? {
                 WaitingPrStatus::Settled(outcome) => return Ok(outcome),
-                WaitingPrStatus::PendingChecks => return Ok(AdvanceOutcome::Waiting),
+                WaitingPrStatus::AmbiguousReviewDecision | WaitingPrStatus::PendingChecks => {
+                    return Ok(AdvanceOutcome::Waiting);
+                }
                 WaitingPrStatus::ReadyToMerge(_) if !ready => return Ok(AdvanceOutcome::Waiting),
                 WaitingPrStatus::ReadyToMerge(evidence) => evidence,
             };

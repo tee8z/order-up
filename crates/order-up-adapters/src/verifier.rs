@@ -4411,6 +4411,44 @@ mod remote_ci_tests {
     }
 
     #[tokio::test]
+    async fn remote_ci_verifier_rejects_incomplete_commit_checks_before_named_success() {
+        let request = make_req(VerifierPhase::Verification);
+        for required_actions_check in [None, Some("CI Result".into())] {
+            let partial = crate::github::read_commit_checks("example/buzz", &request.head, |path| async move {
+                Ok(vec![if path.contains("/check-runs?") {
+                    json!({"total_count": 1, "check_runs": [successful_run()]})
+                } else {
+                    json!({"sha": "a".repeat(40), "total_count": 1, "state": "success", "statuses": []})
+                }])
+            }).await;
+            let green =
+                crate::github::parse_commit_checks(&json!({"check_runs":[successful_run()]}), None);
+            let gh = Arc::new(ScriptedGitHub::new(vec![partial, Ok(green)]));
+            let verifier = RemoteCiVerifier::with_github(
+                gh.clone(),
+                RemoteCiVerifierConfig {
+                    required_actions_check,
+                    ..Default::default()
+                },
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let result = verifier
+                .run(
+                    &request,
+                    &dir.path().join("verify.log"),
+                    VerifierLimits::default(),
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(AdapterError::Malformed { .. })),
+                "{result:?}"
+            );
+            assert_eq!(gh.responses.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn remote_ci_verifier_polls_pending_then_passes() {
         let gh = Arc::new(ScriptedGitHub::new(vec![
             Ok(CommitChecksReport {

@@ -1020,9 +1020,14 @@ fn render_self_correction_and_schedule(
                         .and_then(|v| v.get("disabled"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    @let exp_awaiting_active = exp_raw
+                        .and_then(|v| v.get("awaiting_mode"))
+                        .and_then(Value::as_str)
+                        == Some("active");
                     @let exp_corrupt_msg = exp_raw.and_then(|v| {
                         let is_corrupt = v.get("corrupt").and_then(Value::as_bool) == Some(true)
                             || (!exp_configured_off
+                                && !exp_awaiting_active
                                 && order_up_core::expediter::ExpediterState::try_parse(
                                     Some(v),
                                     None,
@@ -1031,7 +1036,7 @@ fn render_self_correction_and_schedule(
                         is_corrupt
                             .then_some(order_up_core::expediter::CORRUPT_EXPEDITER_LEDGER_MESSAGE)
                     });
-                    @let exp_state = if exp_configured_off || exp_corrupt_msg.is_some() {
+                    @let exp_state = if exp_configured_off || exp_awaiting_active || exp_corrupt_msg.is_some() {
                         None
                     } else {
                         exp_raw.and_then(|v| {
@@ -1042,6 +1047,8 @@ fn render_self_correction_and_schedule(
                         "off"
                     } else if exp_corrupt_msg.is_some() {
                         "corrupt"
+                    } else if exp_awaiting_active {
+                        "active"
                     } else {
                         exp_state
                             .as_ref()
@@ -1090,16 +1097,30 @@ fn render_self_correction_and_schedule(
                                     @if th.rotations > 0 { " · auto-rotated " (th.rotations) "×" }
                                 }
                             }
-                            @if exp_proposals > 0 {
+                            @if exp.config.mode == order_up_core::expediter::ExpediterMode::Active {
+                                @if !exp.recent_actions.is_empty() {
+                                    ul class="small" {
+                                        @for act in exp.recent_actions.iter().take(3) {
+                                            li {
+                                                strong { (act.identifier) }
+                                                " [" (act.action.as_str()) " · " (act.outcome.as_str()) "] — " (act.detail)
+                                            }
+                                        }
+                                    }
+                                }
+                            } @else if exp.config.mode == order_up_core::expediter::ExpediterMode::Shadow && exp_proposals > 0 {
                                 ul class="small" {
                                     @for prop in exp.recent_proposals.iter().take(3) {
+                                        @let prop_detail = order_up_core::expediter::render_expediter_proposal_detail(exp, prop, true);
                                         li {
                                             strong { (prop.identifier) }
-                                            " [" (prop.action.as_str()) "] — " (prop.reason)
+                                            " [" (prop.action.as_str()) "] — " (prop_detail)
                                         }
                                     }
                                 }
                             }
+                        } @else if exp_awaiting_active {
+                            p class="muted small" { "Awaiting first active sweep." }
                         } @else {
                             p class="muted small" { "Awaiting first shadow sweep." }
                         }
@@ -1301,6 +1322,10 @@ pub async fn page(
             snap.health_message = health.message;
             if controller.expediter_mode() == order_up_core::expediter::ExpediterMode::Off {
                 snap.expediter = Some(serde_json::json!({ "disabled": true, "mode": "off" }));
+            } else if controller.expediter_mode() == order_up_core::expediter::ExpediterMode::Active
+                && snap.expediter.is_none()
+            {
+                snap.expediter = Some(serde_json::json!({ "awaiting_mode": "active" }));
             }
         }
     }
@@ -1440,6 +1465,7 @@ mod tests {
 
         let exp = ExpediterState {
             config: ExpediterConfig::default(),
+            sweep_seq: 1,
             last_sweep_at: Some(1_800_000_000),
             last_summary: Some("2 driving · 1 waiting · 1 needs owner · 0 parked".to_owned()),
             drive_counts: DriveStateCounts {
@@ -1460,7 +1486,10 @@ mod tests {
                 action: ExpediterActionKind::EnqueueReviseForCi,
                 reason: "Failing <script> check".to_owned(),
                 proposed_at: 1_800_000_000,
+                owner_brief: None,
             }],
+            recent_actions: Vec::new(),
+            pending_active_proposals: Vec::new(),
             cooldowns: std::collections::BTreeMap::new(),
             thread: Some(ExpediterThreadState {
                 agent_id: "12345678-1234-1234-1234-1234567890ab".to_owned(),
@@ -1566,7 +1595,7 @@ mod tests {
         assert!(!raw_bad_html.contains("ghp_raw_secret_777"));
 
         // Disabled controller mode must render `off` even if older shadow state existed.
-        let mut off_sched = sched;
+        let mut off_sched = sched.clone();
         off_sched.expediter = Some(serde_json::json!({ "disabled": true, "mode": "off" }));
         let off_html = render_self_correction_and_schedule(
             &[],
@@ -1580,5 +1609,194 @@ mod tests {
         )
         .into_string();
         assert!(off_html.contains("Disabled by controller configuration"));
+
+        // Health recent_proposals must neutralize legacy pre-structured `EmitActionBrief`
+        // reply advice, demote historical pending-question proposals (never showing
+        // `owner reply eligible`), and accurately render unknown write outcomes &
+        // independent review findings.
+        use order_up_core::expediter::{
+            ActionablePendingQuestion, OwnerBriefEvidence, OwnerBriefKind, PendingQuestionEvidence,
+        };
+        let mut brief_exp = exp.clone();
+        brief_exp.recent_proposals = vec![
+            ExpediterProposal {
+                fingerprint: "fp-hist-q".to_owned(),
+                run_id: "r-hist-q".to_owned(),
+                identifier: "SYN-Q".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: None,
+                drive_state: ThreadDriveState::NeedsOwner,
+                action: ExpediterActionKind::EmitActionBrief,
+                reason: "stale owner reply eligible".to_owned(),
+                proposed_at: 1_800_000_000,
+                owner_brief: Some(OwnerBriefEvidence {
+                    attempt: 2,
+                    assigned_worker: Some("worker-hist-2".to_owned()),
+                    tracked_head: None,
+                    question_evidence: PendingQuestionEvidence::Actionable(
+                        ActionablePendingQuestion {
+                            attempt: 2,
+                            question_id: "q-hist-1".to_owned(),
+                            worker_agent_id: "worker-hist-2".to_owned(),
+                            prompt_excerpt: Some("Continue with migration?".to_owned()),
+                        },
+                    ),
+                    kind: OwnerBriefKind::PendingWorkerQuestion(ActionablePendingQuestion {
+                        attempt: 2,
+                        question_id: "q-hist-1".to_owned(),
+                        worker_agent_id: "worker-hist-2".to_owned(),
+                        prompt_excerpt: Some("Continue with migration?".to_owned()),
+                    }),
+                }),
+            },
+            ExpediterProposal {
+                fingerprint: "fp-leg-reply".to_owned(),
+                run_id: "r-leg-reply".to_owned(),
+                identifier: "SYN-LEG".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: None,
+                drive_state: ThreadDriveState::NeedsOwner,
+                action: ExpediterActionKind::EmitActionBrief,
+                reason: "stage needs_you requires owner decision or reply".to_owned(),
+                proposed_at: 1_800_000_000,
+                owner_brief: None,
+            },
+            ExpediterProposal {
+                fingerprint: "fp-unk".to_owned(),
+                run_id: "r-unk".to_owned(),
+                identifier: "SYN-UNK".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: None,
+                drive_state: ThreadDriveState::NeedsOwner,
+                action: ExpediterActionKind::EmitActionBrief,
+                reason: "unknown write outcome".to_owned(),
+                proposed_at: 1_800_000_000,
+                owner_brief: Some(OwnerBriefEvidence {
+                    attempt: 1,
+                    assigned_worker: None,
+                    tracked_head: None,
+                    question_evidence: PendingQuestionEvidence::None,
+                    kind: OwnerBriefKind::UnknownWriteOutcome {
+                        detail: Some("write outcome unknown".to_owned()),
+                    },
+                }),
+            },
+        ];
+        let mut brief_sched = sched.clone();
+        brief_sched.expediter =
+            Some(serde_json::to_value(brief_exp.to_status_projection()).unwrap());
+        let brief_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&brief_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(brief_html.contains("historical proposal"));
+        assert!(brief_html.contains("pending question q-hist-1"));
+        assert!(brief_html.contains("recorded in prior sweep"));
+        assert!(brief_html.contains("historical legacy owner-attention record"));
+        assert!(brief_html.contains("prior unknown write outcome preserved for reconciliation"));
+        assert!(!brief_html.contains("owner reply eligible"));
+        assert!(!brief_html.contains("owner decision required"));
+        assert!(!brief_html.contains("requires owner decision or reply"));
+
+        // Independent review finding with unavailable question evidence AND superseded
+        // PR owner-decision proposal must both render explicitly historical on Health
+        // without live reply or owner-decision directives.
+        let pr_head = "c".repeat(40);
+        brief_exp.recent_proposals = vec![
+            ExpediterProposal {
+                fingerprint: "fp-rev".to_owned(),
+                run_id: "r-rev".to_owned(),
+                identifier: "SYN-REV".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: None,
+                drive_state: ThreadDriveState::NeedsOwner,
+                action: ExpediterActionKind::EmitActionBrief,
+                reason: "review finding".to_owned(),
+                proposed_at: 1_800_000_000,
+                owner_brief: Some(OwnerBriefEvidence {
+                    attempt: 3,
+                    assigned_worker: Some("worker-rev-3".to_owned()),
+                    tracked_head: None,
+                    question_evidence: PendingQuestionEvidence::Unavailable,
+                    kind: OwnerBriefKind::IndependentReviewFinding {
+                        verdict: Some("changes".to_owned()),
+                        summary: Some("[major] src/lib.rs:42 — missing error path".to_owned()),
+                    },
+                }),
+            },
+            ExpediterProposal {
+                fingerprint: "fp-pr-dec".to_owned(),
+                run_id: "r-pr-dec".to_owned(),
+                identifier: "SYN-PR".to_owned(),
+                target_id: "demo".to_owned(),
+                pr_url: Some("https://github.com/example/demo/pull/42".to_owned()),
+                drive_state: ThreadDriveState::NeedsOwner,
+                action: ExpediterActionKind::EmitActionBrief,
+                reason: "SYN-PR owner brief (10m): owner decision required".to_owned(),
+                proposed_at: 1_800_000_000,
+                owner_brief: Some(OwnerBriefEvidence {
+                    attempt: 1,
+                    assigned_worker: None,
+                    tracked_head: Some(pr_head),
+                    question_evidence: PendingQuestionEvidence::None,
+                    kind: OwnerBriefKind::OwnerDecision {
+                        summary: Some(
+                            "owner requested changes and automatic revision is disabled for this target"
+                                .to_owned(),
+                        ),
+                    },
+                }),
+            },
+        ];
+        let mut rev_sched = sched;
+        let rev_proj_val = serde_json::to_value(brief_exp.to_status_projection()).unwrap();
+        let rev_proj_str = rev_proj_val.to_string();
+        assert!(!rev_proj_str.contains("owner reply eligible"));
+        assert!(!rev_proj_str.contains("owner decision required"));
+        assert!(rev_proj_str.contains("prior owner-decision notice"));
+        rev_sched.expediter = Some(rev_proj_val);
+        let rev_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&rev_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(rev_html.contains("question evidence unavailable"));
+        assert!(rev_html.contains("prior independent review finding (changes)"));
+        assert!(rev_html.contains("prior owner-decision notice"));
+        assert!(rev_html.contains("cccccccccccc"));
+        assert!(!rev_html.contains("owner reply eligible"));
+        assert!(!rev_html.contains("owner decision required"));
+
+        // Even when given raw unprojected durable `ExpediterState` JSON directly,
+        // Health still renders `OwnerDecision` explicitly historical without live wording.
+        rev_sched.expediter = Some(serde_json::to_value(&brief_exp).unwrap());
+        let raw_rev_html = render_self_correction_and_schedule(
+            &[],
+            None,
+            None,
+            None,
+            None,
+            Some(&rev_sched),
+            &[],
+            false,
+        )
+        .into_string();
+        assert!(raw_rev_html.contains("historical proposal"));
+        assert!(raw_rev_html.contains("prior owner-decision notice"));
+        assert!(!raw_rev_html.contains("owner reply eligible"));
+        assert!(!raw_rev_html.contains("owner decision required"));
     }
 }

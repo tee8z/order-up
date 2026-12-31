@@ -1263,22 +1263,32 @@ impl OrderUpWriteDb {
     pub async fn upsert_pr_ci_observation(
         &self,
         req: UpsertPrCiObservationRequest,
-    ) -> std::result::Result<(), OrderWriteError> {
-        self.controller.upsert_pr_ci_observation(conn, &req).await?;
-        // PR observations can be replaced or deleted at the next poll.
-        crate::review_escapes::forge(conn, &req.run_id, &req.observed).await?;
-        Ok(())
+    ) -> std::result::Result<order_up_core::expediter::ObservationUpsertOutcome, OrderWriteError>
+    {
+        let (observed, outcome) = self.controller.upsert_pr_ci_observation(conn, &req).await?;
+        if outcome == order_up_core::expediter::ObservationUpsertOutcome::Accepted
+            && req.checks_json != order_up_core::expediter::INVALID_CI_OBSERVATION_JSON
+        {
+            // PR observations can be replaced or deleted at the next poll.
+            crate::review_escapes::forge(conn, &req.run_id, &observed).await?;
+        }
+        Ok(outcome)
     }
 
     #[sole_writer::write(conn)]
     pub async fn upsert_pr_owner_feedback(
         &self,
         req: UpsertPrOwnerFeedbackRequest,
-    ) -> std::result::Result<(), OrderWriteError> {
-        self.controller.upsert_pr_owner_feedback(conn, &req).await?;
-        // PR observations can be replaced or deleted at the next poll.
-        crate::review_escapes::forge(conn, &req.run_id, &req.observed).await?;
-        Ok(())
+    ) -> std::result::Result<order_up_core::expediter::ObservationUpsertOutcome, OrderWriteError>
+    {
+        let (observed, outcome) = self.controller.upsert_pr_owner_feedback(conn, &req).await?;
+        if outcome == order_up_core::expediter::ObservationUpsertOutcome::Accepted
+            && req.reviews_json != order_up_core::expediter::INVALID_OWNER_FEEDBACK_JSON
+        {
+            // PR observations can be replaced or deleted at the next poll.
+            crate::review_escapes::forge(conn, &req.run_id, &observed).await?;
+        }
+        Ok(outcome)
     }
 
     #[sole_writer::write(conn)]
@@ -1985,6 +1995,19 @@ impl OrderUpWriteDb {
             .await
             .map_err(OrderWriteError::from)?;
         url_write.finish(conn).await?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[sole_writer::write(conn, _now)]
+    pub async fn exec_raw_sql_for_test(
+        &self,
+        sql: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *conn)
+            .await
+            .map_err(OrderWriteError::from)?;
         Ok(())
     }
 
@@ -3142,7 +3165,16 @@ impl OrderUpWriteDb {
         crate::expediter::record_expediter_sweep(&self.controller, conn, &req).await
     }
 
-    /// Atomically persists the dedicated auto-rotating Paseo `"Order Up Expediter"`
+    /// Recheck the exact sweep, hold and binding, reserving a first launch before dispatch.
+    #[sole_writer::write(conn)]
+    pub async fn prepare_expediter_dispatch(
+        &self,
+        expected: order_up_core::expediter::ExpediterState,
+    ) -> std::result::Result<crate::ExpediterDispatch, OrderWriteError> {
+        crate::expediter::prepare_expediter_dispatch(&self.controller, conn, &expected).await
+    }
+
+    /// Atomically persists the dedicated Paseo `"Order Up Expediter"`
     /// thread pointer and turn/rotation counters without clobbering concurrent sweep state.
     #[sole_writer::write(conn, _now)]
     pub async fn record_expediter_thread(
@@ -3150,6 +3182,17 @@ impl OrderUpWriteDb {
         req: crate::expediter::RecordExpediterThreadRequest,
     ) -> std::result::Result<order_up_core::expediter::ExpediterState, OrderWriteError> {
         crate::expediter::record_expediter_thread(&self.controller, conn, &req).await
+    }
+
+    /// Atomically persists validated opt-in Active Expediter outcome audit records
+    /// into `settings["workstream_expediter"].recent_actions`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_expediter_actions(
+        &self,
+        req: crate::expediter::RecordExpediterActionsRequest,
+    ) -> std::result::Result<Option<order_up_core::expediter::ExpediterState>, OrderWriteError>
+    {
+        crate::expediter::record_expediter_actions(&self.controller, conn, &req).await
     }
 
     #[sole_writer::write(conn, now)]
