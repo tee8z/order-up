@@ -2868,3 +2868,173 @@ test("out-of-order seq 2 deferral and seq 3 delivery preserve watermark so late 
   assert.equal(appended.length, 4);
   assert.equal(acks.length, 2);
 });
+
+async function expediterFixture(t) {
+  const { registerExpediter } = await import("../server/expediter.ts");
+  const handlers = {};
+  registerExpediter({
+    handle(contract, fn) {
+      handlers[contract.name] = fn;
+    },
+  });
+  const live = makeSnapshot({ stage: "needs_you" });
+  const runId = live.run_id;
+  live.pending_question = makePendingQuestion(runId, "decision");
+  const home = mkdtempSync(join(tmpdir(), "expediter-"));
+  const env = { ...process.env };
+  Object.assign(process.env, {
+    PASEO_SERVER_ID: live.binding.paseo_server_id,
+    ORDER_UP_HOSTED_CHAT_REPLIES: "1",
+    HOME: home,
+  });
+  t.after(() => {
+    for (const key of ["PASEO_SERVER_ID", "ORDER_UP_HOSTED_CHAT_REPLIES", "HOME"]) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+  const kitchen = { owner: live.binding.owner, paseo_server_id: live.binding.paseo_server_id };
+  const legacy = { entry: null };
+  const sent = [];
+  const agent = { id: live.binding.conversation_agent_id, status: "idle" };
+  const paseo = {
+    agents: {
+      ref: (id) => ({
+        async refresh() {
+          return { agent };
+        },
+        async send(message, opts) {
+          sent.push({ id, message, opts });
+        },
+      }),
+    },
+  };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.method ?? "GET", "GET");
+    if (url.endsWith("/kitchen")) return Response.json(kitchen);
+    if (legacy.entry && url.endsWith("/workstreams"))
+      return Response.json({
+        pending: false,
+        observed: live.updated,
+        projects: [],
+        unfiled: [],
+        needsYou: [legacy.entry],
+        needsYouCount: 1,
+      });
+    if (url.includes("/runs/" + runId + "?after_seq="))
+      return legacy.entry ? new Response(null, { status: 404 }) : Response.json(live);
+    throw new Error("Unexpected endpoint");
+  });
+  const call = (name, input = {}) => handlers["order-up.expediter." + name]({ runId, ...input }, { paseo });
+  return { call, live, kitchen, paseo, agent, sent, legacy };
+}
+
+test("Expediter binds hosted answers to the current owner, daemon, thread, question and attempt", async (t) => {
+  const { call, live, kitchen, agent, sent } = await expediterFixture(t);
+  const slide = await call("question");
+  assert.equal(slide.mode, "chat");
+  assert.equal(slide.direct, null);
+  const answer = { revision: slide.revision, answer: "Only the two tracked issues." };
+  for (const [obj, key, value] of [
+    [kitchen, "owner", "someone-else"],
+    [kitchen, "paseo_server_id", "other"],
+    [live.binding, "conversation_agent_id", "other"],
+    [live, "attempt", 2],
+    [live.pending_question, "question_id", "new"],
+    [live.pending_question, "prompt", "Different?"],
+    [live, "stage", "coding"],
+    [live.binding, "parent_unavailable", true],
+  ]) {
+    const saved = obj[key];
+    obj[key] = value;
+    assert.equal(await call("answer", answer), "stale", key);
+    obj[key] = saved;
+  }
+  live.pending_question.decision_kind = "release";
+  const protectedSlide = await call("question");
+  assert.equal(protectedSlide.mode, "inspect");
+  assert.equal(await call("answer", { ...answer, revision: protectedSlide.revision }), "stale");
+  delete live.pending_question.decision_kind;
+  agent.status = "running";
+  assert.equal(await call("answer", answer), "busy");
+  agent.status = "idle";
+  assert.deepEqual(sent, []);
+  assert.equal(await call("answer", answer), "sent");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, agent.id);
+  assert.deepEqual(JSON.parse(sent[0].message.split("\n").at(-1)), {
+    arguments: [live.run_id],
+    body: { attempt: 1, question_id: "decision", answer: answer.answer, reply_id: slide.revision },
+  });
+  assert.equal(await call("answer", answer), "busy");
+  assert.equal(sent.length, 1);
+  process.env.ORDER_UP_HOSTED_CHAT_REPLIES = "0";
+  const direct = await call("question");
+  assert.equal(direct.direct.questionId, "decision");
+  assert.equal(await call("answer", answer), "stale");
+});
+
+test("Expediter coalesces model requests, scrubs input and output and never sends advice itself", async (t) => {
+  const { call, live, paseo, sent } = await expediterFixture(t);
+  const calls = [],
+    archived = [];
+  live.pending_question.prompt = "Which fixture in /home/private/example should we use?";
+  paseo.workspaces = {
+    create: async () => ({
+      agents: {
+        create: async (request) => ({
+          async run(input) {
+            calls.push({ request, input });
+            return {
+              status: "idle",
+              lastMessage: JSON.stringify({ answer: "Synthetic", reason: "Avoid /tmp/sensitive", alternatives:["Local", "Staging", "Extra"] }),
+            };
+          },
+          async archive() {
+            archived.push(true);
+          },
+        }),
+      },
+    }),
+  };
+  const { revision } = await call("question");
+  const results = await Promise.all([call("advice", { revision }), call("advice", { revision })]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].request.config.options.sandbox_mode, "read-only");
+  assert.doesNotMatch(calls[0].input, /private/);
+  assert.equal(archived.length, 1);
+  assert.equal(results[0].answer, "Synthetic");
+  assert.deepEqual(results[0].alternatives,["Local","Staging"]);
+  assert.doesNotMatch(results[0].reason, /sensitive/);
+  assert.deepEqual(results[0], results[1]);
+  live.pending_question.question_id = "next";
+  assert.equal(await call("advice", { revision }), null);
+  assert.deepEqual(sent, []);
+});
+
+test("Expediter shows only the current owner's unbound questions and never invents a reply target", async (t) => {
+  const { call, live, kitchen, sent, legacy } = await expediterFixture(t);
+  legacy.entry = {
+    runId: live.run_id,
+    key: "unbound",
+    issueRef: "DEMO-42",
+    owner: kitchen.owner,
+    stage: "needs_you",
+    action: "decide",
+    title: "Legacy",
+    reason: "Which platform?",
+  };
+  const slide = await call("question");
+  assert.equal(slide.prompt, "Which platform?");
+  assert.equal(slide.mode, "inspect");
+  assert.equal(slide.conversation, null);
+  assert.equal(slide.direct, null);
+  assert.equal(await call("answer", { revision: slide.revision, answer: "Mobile" }), "stale");
+  legacy.entry.action = "retry";
+  assert.equal(await call("question"), null);
+  legacy.entry.action = "decide";
+  legacy.entry.owner = "someone-else";
+  assert.equal(await call("question"), null);
+  assert.deepEqual(sent, []);
+});
