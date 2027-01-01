@@ -1,6 +1,6 @@
 import {useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
 import {Pressable, ScrollView, Text, View} from "react-native";
-import {openExternalUrl, useSettings, useAgents, useProjects, useRpc, useWorkspaces,
+import {openExternalUrl, useSettings, useRpc,
   type PluginClientContext, type PluginScreenProps} from "@getpaseo/plugin/client";
 import {useMutation, useQuery, useQueryClient} from "@tanstack/react-query";
 import {orderUpBoard, orderUpWorkstream, type Attempt, type Workstream} from "../shared/workstreams";
@@ -17,8 +17,8 @@ import {
 } from "../shared/catchup";
 import {cleanRpcError, formatCatchupError} from "./board-error";
 import {everyRow, marks, runStageLabel, signal, took} from "./board-view";
-import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeAgentGroup,
-  encodeProjectGroup, encodeWorkspaceGroup} from "./andon-view";
+import {buildAndonBoard} from "./andon-view";
+import {useNowEntities} from "./use-now-entities";
 import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
 import {Expediter} from "./expediter";
@@ -301,18 +301,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
 
   const shown = useQuery({queryKey:boardKey, queryFn:() => boardRpc({}), refetchInterval:15000});
 
-  // Live Paseo entities on this host via memoized groupBy projections.
-  const projectGroups = useProjects({hosts:[host.id], groupBy:encodeProjectGroup});
-  const workspaceGroups = useWorkspaces({
-    hosts:[host.id],
-    where:ws => !ws.background && !ws.archivingAt,
-    groupBy:encodeWorkspaceGroup,
-  });
-  const agentGroups = useAgents({
-    hosts:[host.id],
-    where:agent => !agent.background && agent.status !== "closed",
-    groupBy:encodeAgentGroup,
-  });
+  const {projects, workspaces, agents} = useNowEntities(host.id);
 
   const gitQueue = useQuery({
     queryKey:["order-up.git-queue", host.id],
@@ -380,9 +369,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     setTab("Health");
   };
 
-  const projects = useMemo(() => decodeProjects(projectGroups), [projectGroups]);
-  const workspaces = useMemo(() => decodeWorkspaces(workspaceGroups), [workspaceGroups]);
-  const agents = useMemo(() => decodeAgents(agentGroups), [agentGroups]);
   const liveAgentIds = useMemo(() => new Set(agents.map(a => a.id)), [agents]);
 
   const boardData = shown.data;
@@ -665,7 +651,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   });
   const builderUrl = builder.data?.url ?? hostInfo.data?.boardUrl ?? null;
   const webUrl = hostInfo.data?.webUrl ?? orderUpWebUrl(builderUrl);
-  // Same words and numbers as the sidebar Builder row, on every tab — quiet when idle.
+  // Keep builder capacity separate from the Now card counts.
   const pulse = builderPulse(builder.data);
   const pulseLabel = pulse ? builderPulseLabel(pulse) : null;
   const showBuilderPulse = Boolean(pulse && pulseLabel && pulseLabel !== "idle");

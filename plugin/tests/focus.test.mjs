@@ -289,3 +289,88 @@ test("optimistic pending choices overlay immediately, batch multiple clicks, and
   // Clearing failed batch restores the original committed preferences cleanly.
   assert.equal(applyPendingChoices(base, "host", legacy, []), base);
 });
+
+test("coalesced startup rows split by mounted host even when both discovery requests hang", async () => {
+  const {registerOrderUpRow} = await import("../client/sidebar-registration.ts");
+  const {hostContributionId} = await import("../shared/host.ts");
+  const {__beginRender, __flushEffects} = await import("react");
+  const rows = new Set();
+  const hosts = ["east", "west"];
+  const opened = [];
+  const pending = Promise.withResolvers();
+  const stops = hosts.map(id => registerOrderUpRow({
+    rpc: () => pending.promise,
+    paseo: {hosts:{list:() => pending.promise}},
+    addSidebarHeaderItem(item) {
+      const registration = {...item, host:{id, label:id}, openScreen:() => opened.push(id)};
+      rows.add(registration);
+      return () => rows.delete(registration);
+    },
+  }, props => props.openScreen()));
+  const visible = () => [...new Map([...rows].map(row => [row.id, row])).values()];
+  assert.equal(visible().length, 1);
+  for (let i = 0; i < hosts.length; i++) {
+    const shared = visible().find(item => item.id === "order-up");
+    __beginRender([]);
+    shared.Component(shared);
+    __flushEffects();
+  }
+  pending.resolve({serverId:"late"});
+  await new Promise(setImmediate);
+  assert.equal(rows.size, 2);
+  for (const id of hosts) {
+    const row = visible().find(item => item.id === hostContributionId("order-up", id));
+    assert.equal(row.title, "order up · " + id);
+    row.Component(row);
+  }
+  assert.deepEqual(opened, hosts);
+  stops.forEach(stop => stop());
+  assert.equal(rows.size, 0);
+});
+
+test("sidebar shows Now counts per viewer and suppresses partial totals until recovery", async () => {
+  const {sidebarNowLabel} = await import("../client/plugin-views.ts");
+  const {result} = await import("../shared/contracts.ts");
+  const snapshot = data => ({data, dataUpdatedAt:now, isError:false, isPending:false});
+  const board = snapshot({projects:[],unfiled:[],needsYou:[],pending:false,observed:new Date(now).toISOString()});
+  const queue = snapshot(result.parse({git_queue:[
+    {...fixture.gitQueue[1], run_id:null, state:"merged"},
+    fixture.gitQueue[0],
+  ]}));
+  const agent = {id:"done",workspaceId:"ws",provider:"demo",title:"Done",status:"idle",
+    lastActivityAt:new Date(now).toISOString(),requiresAttention:true,attentionReason:"finished"};
+  const agents = [agent, {...agent,id:"worker",isRunWorker:true,runId:"one"},
+    {...agent,id:"active",requiresAttention:false,status:"running",attentionReason:null}];
+  const entities = {projects:[],workspaces:[],agents};
+  const builder = {data:{...fixture.builder,coding:6,running:3,waiting:2},isLoading:false,isError:false};
+  const state = snapshot(legacy);
+  const settings = {status:"ready",values:empty()};
+  const read = overrides => sidebarNowLabel("east", {
+    board, queue, builder, settings, state, entities, hostId:"east", nowMs:now, ...overrides,
+  });
+  const live = "order up · east · 1 needs attention · 1 working · 1 ready";
+  assert.equal(read(), live);
+  const input = {...entities,board:board.data,builder:builder.data,gitQueue:queue.data.git_queue,nowMs:now};
+  const card = buildCatchupBoard({...input,andon:buildAndonBoard(input)}).cards.find(c=>c.key==="agent:done");
+  const seen = host => ({...settings,values:applyChoice(empty(),host,legacy,card,"acknowledge",now)});
+  assert.equal(read({settings:seen("east")}), "order up · east · 1 needs attention · 1 working");
+  assert.equal(read({settings:seen("west")}), live);
+  for (const [change,reason] of [
+    [{board:{...board,isPending:true}}, "syncing"],
+    [{board:snapshot(undefined)}, "board unavailable"],
+    [{board:{...board,isPending:true},queue:{...queue,isError:true}}, "queue unavailable"],
+    [{builder:{...builder,data:undefined,isLoading:true},board:{...board,isError:true}}, "board unavailable"],
+    [{builder:{...builder,data:undefined,liveStream:true}}, "syncing"],
+    [{builder:{...builder,data:{reachable:false}}}, "builder unavailable"],
+    [{board:snapshot({...board.data,pending:true})}, "board unavailable"],
+    [{board:snapshot({...board.data,observed:new Date(now-181000).toISOString()})}, "board unavailable"],
+    [{queue:{...queue,isError:true}}, "queue unavailable"],
+    [{queue:snapshot({})}, "queue unavailable"],
+    [{queue:{...queue,dataUpdatedAt:now-61000}}, "queue unavailable"],
+    [{state:{...state,isError:true}}, "updates unavailable"],
+    [{state:{...state,dataUpdatedAt:now-61000}}, "updates unavailable"],
+    [{settings:{status:"invalid"}}, "updates unavailable"],
+    [{builder:{...builder,isError:true}}, "builder unavailable"],
+  ]) assert.equal(read(change), "order up · east · " + reason);
+  assert.equal(read(), live);
+});

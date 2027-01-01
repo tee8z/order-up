@@ -257,7 +257,7 @@ const action = z.discriminatedUnion("action", [
 ]);
 export const result = z.object({
   git_queue:z.array(z.object({
-    id:z.number().int().optional(), run_id:z.string().optional(), target:z.string(), target_ref:z.string(),
+    id:z.number().int().optional(), run_id:z.string().nullish(), target:z.string(), target_ref:z.string(),
     source_ref:z.string(), source_head:z.string(), candidate:z.string().nullish(), state:z.string(),
     position:z.number().int().nullish(), can_approve:z.boolean().optional(), can_enqueue:z.boolean().optional(), message:z.string().nullish(),
   })).optional(),

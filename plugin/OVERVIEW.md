@@ -201,7 +201,10 @@ Add live permission requests and actionable Pass approvals. Show agent errors, s
 Count an approval once per run. Skip approvals covered by a current run decision, superseded heads, pending branch updates and changed target policies.
 Git-only targets use the queue for approval. For existing PRs, the board refresh checks publication status, sharing observations across runs for five minutes and retaining confirmed merges.
 Closed, superseded or unconfirmed publication candidates remain available for inspection. These checks only affect presentation.
-The sidebar marks the count unavailable when workstream or queue data is missing or stale.
+Each standalone installation uses its own sidebar row, even if host discovery stalls. Check **Settings → Sidebar** for hidden rows.
+Open the row to see **Now** for that host. With all projects selected, attention, working and ready count the same cards on both surfaces.
+**Builder** shows the separate queue and gate totals.
+While counts load, the row shows **syncing**. If a source fails or the board, queue or viewer snapshot expires, the row identifies the unavailable source and hides partial totals.
 
 The summary API cannot observe local Paseo agents or device preferences. The shared fixture in `tests/fixtures/focus.json` gives two controller actions and four combined actions.
 
