@@ -332,7 +332,7 @@ pub fn quality_scorer_output_schema_json(rubric: &QualityScorerRubric) -> serde_
         .map(|l| serde_json::Value::String(l.label.clone()))
         .collect();
     json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "additionalProperties": false,
         "required": ["label", "reason"],
@@ -2804,18 +2804,36 @@ mod tests {
             (
                 "run-overlong-reason",
                 json!({ "label": "good", "reason": "x".repeat(513) }),
+                "exceeds maxLength",
             ),
             (
                 "run-padded-label",
                 json!({ "label": " good ", "reason": "valid reason" }),
+                "undeclared or non-canonical label",
             ),
             (
                 "run-null-evidence",
                 json!({ "label": "good", "reason": "valid reason", "evidence_refs": null }),
+                "must be an array",
+            ),
+            (
+                "run-score-label-mismatch",
+                json!({
+                    "label": "poor",
+                    "score": 1.0,
+                    "reason": "Score disagrees with discrete rubric label."
+                }),
+                "disagrees with rubric score",
+            ),
+            (
+                "run-whitespace-reason",
+                json!({ "label": "good", "score": 0.75, "reason": "   " }),
+                "must be non-empty",
             ),
         ];
+        let expected_count = cases.len();
 
-        for (run_id, payload) in cases {
+        for (run_id, payload, expected_err) in cases {
             insert_terminal_run(&db, run_id, "merged", true).await;
             let mock = MockJudgePaseo::new(JudgeBehavior::CustomPayload(payload));
             let rep =
@@ -2824,6 +2842,26 @@ mod tests {
                     .unwrap();
             assert_eq!(rep.invalid, 1, "expected Invalid for {run_id}");
             assert_eq!(rep.scored, 0, "must not score {run_id}");
+            let row = db
+                .list_quality_scores(&ListQualityScoresFilter {
+                    target_id: Some("alpha".to_owned()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.run_id == run_id)
+                .expect("persisted invalid row");
+            assert_eq!(row.status, QualityScoreStatus::Invalid);
+            assert!(
+                row.reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(expected_err),
+                "unexpected invalid reason for {run_id}: {:?}",
+                row.reason
+            );
         }
 
         let rows = db
@@ -2834,11 +2872,14 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), expected_count);
         assert!(rows.iter().all(|r| r.status == QualityScoreStatus::Invalid));
         let summary = order_up_core::scorers::summarize_quality_scores(&rows, None);
         assert_eq!(summary.scored_count, 0);
-        assert_eq!(summary.invalid_count, 3);
+        assert_eq!(
+            summary.invalid_count,
+            u64::try_from(expected_count).expect("case count fits u64")
+        );
 
         drop(db);
         shutdown.cancel();
@@ -5738,5 +5779,158 @@ labels = [
         drop(db);
         shutdown.cancel();
         let _ = handle.await;
+    }
+
+    #[test]
+    fn quality_scorer_output_schema_uses_draft_07_and_preserves_strict_contract() {
+        use order_up_core::scorers::ScorerLabel;
+
+        let synthetic_rubric = QualityScorerRubric {
+            id: "synthetic_task_outcome".to_owned(),
+            version: "v1".to_owned(),
+            description: "Synthetic rubric for schema contract verification.".to_owned(),
+            passing_score: 0.7,
+            sampling_rate: None,
+            include_failed_runs: true,
+            labels: vec![
+                ScorerLabel {
+                    label: "good".to_owned(),
+                    score: 1.0,
+                    description: "Clean pass.".to_owned(),
+                },
+                ScorerLabel {
+                    label: "acceptable".to_owned(),
+                    score: 0.7,
+                    description: "Minor friction.".to_owned(),
+                },
+                ScorerLabel {
+                    label: "poor".to_owned(),
+                    score: 0.0,
+                    description: "Failed core criteria.".to_owned(),
+                },
+            ],
+        };
+
+        let default_rubric = order_up_core::scorers::default_quality_rubrics().remove(0);
+
+        for (rubric, expected_labels) in [
+            (&synthetic_rubric, vec!["good", "acceptable", "poor"]),
+            (
+                &default_rubric,
+                vec!["excellent", "good", "mixed", "poor", "failing"],
+            ),
+        ] {
+            let schema = quality_scorer_output_schema_json(rubric);
+            let root_obj = schema.as_object().expect("schema root object");
+            let schema_keys: BTreeSet<&str> = root_obj.keys().map(String::as_str).collect();
+            assert_eq!(
+                schema_keys,
+                BTreeSet::from([
+                    "$schema",
+                    "type",
+                    "additionalProperties",
+                    "required",
+                    "properties",
+                ])
+            );
+            assert_eq!(
+                schema["$schema"],
+                json!("http://json-schema.org/draft-07/schema#")
+            );
+            assert_eq!(schema["type"], json!("object"));
+            assert_eq!(schema["additionalProperties"], json!(false));
+            assert_eq!(schema["required"], json!(["label", "reason"]));
+
+            let props = schema["properties"]
+                .as_object()
+                .expect("root properties object");
+            let root_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+            assert_eq!(
+                root_keys,
+                BTreeSet::from(["label", "score", "reason", "evidence_refs"])
+            );
+
+            assert_eq!(
+                props["label"],
+                json!({
+                    "type": "string",
+                    "enum": expected_labels
+                })
+            );
+            assert_eq!(
+                props["score"],
+                json!({
+                    "type": ["number", "null"],
+                    "minimum": 0.0,
+                    "maximum": 1.0
+                })
+            );
+            assert_eq!(
+                props["reason"],
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                })
+            );
+
+            let ev = &props["evidence_refs"];
+            let ev_keys: BTreeSet<&str> = ev
+                .as_object()
+                .expect("evidence_refs schema object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(ev_keys, BTreeSet::from(["type", "maxItems", "items"]));
+            assert_eq!(ev["type"], json!("array"));
+            assert_eq!(ev["maxItems"], json!(MAX_SCORE_EVIDENCE_REFS));
+
+            let item = &ev["items"];
+            let item_schema_keys: BTreeSet<&str> = item
+                .as_object()
+                .expect("evidence item schema object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                item_schema_keys,
+                BTreeSet::from(["type", "additionalProperties", "required", "properties"])
+            );
+            assert_eq!(item["type"], json!("object"));
+            assert_eq!(item["additionalProperties"], json!(false));
+            assert_eq!(item["required"], json!(["kind", "ref_id"]));
+            let item_props = item["properties"]
+                .as_object()
+                .expect("evidence item properties object");
+            let item_keys: BTreeSet<&str> = item_props.keys().map(String::as_str).collect();
+            assert_eq!(
+                item_keys,
+                BTreeSet::from(["kind", "ref_id", "attempt", "role", "turn_id", "note"])
+            );
+            assert_eq!(
+                item_props["kind"],
+                json!({ "type": "string", "minLength": 1, "maxLength": 48 })
+            );
+            assert_eq!(
+                item_props["ref_id"],
+                json!({ "type": "string", "minLength": 1, "maxLength": 160 })
+            );
+            assert_eq!(
+                item_props["attempt"],
+                json!({ "type": ["integer", "null"] })
+            );
+            assert_eq!(
+                item_props["role"],
+                json!({ "type": ["string", "null"], "maxLength": 48 })
+            );
+            assert_eq!(
+                item_props["turn_id"],
+                json!({ "type": ["string", "null"], "maxLength": 160 })
+            );
+            assert_eq!(
+                item_props["note"],
+                json!({ "type": ["string", "null"], "maxLength": 160 })
+            );
+        }
     }
 }
