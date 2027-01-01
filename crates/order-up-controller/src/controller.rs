@@ -5063,6 +5063,11 @@ impl Controller {
                 self.rpc_paseo_pr("resume_pr", &req, origin.verified_paseo_origin)
                     .await
             }
+            ControllerRpcRequest::VerifyPr(req) => {
+                self.rpc_paseo_pr("verify_pr", &req, origin.verified_paseo_origin)
+                    .await
+            }
+            ControllerRpcRequest::PrStatus(req) => self.rpc_pr_status(&req.run_id).await,
             ControllerRpcRequest::UpdateBranch(req) => {
                 Box::pin(self.rpc_owned_pr(
                     &req,

@@ -11,6 +11,25 @@
 
 The target key in `[targets.demo]` is the `target_id` for API requests. Keep credentials outside the registry.
 
+### Check actions for a retained draft
+
+Read `GET /api/v1/runs/{id}/pr-status` for the observed head, revision owner, permitted actions and reasons for denied actions.
+Refresh the status after ownership or branch changes. A status response grants no permission to change a PR.
+If a revision owns the draft, wait for it to finish. Reconcile a pending close before attempting promotion.
+For tracked work, both recovery actions require the original title and description to match the current issue.
+Refresh after a tracker outage. Queue a fresh run if the task changed.
+
+For an eligible interruption, request `verify_pr` to repeat verification and independent review on the same head without publishing.
+Use `resume_pr` only when the target permits resuming the existing workflow.
+Both actions share a single retry per attempt.
+An infrastructure escalation qualifies only with a recognized checkout failure and no substantive objection.
+An isolated socket path or an ambiguous message still requires review.
+
+For hosted read-only Git review through the direct sandbox manager, configure both `job_events.key_file` and `job_events.state_dir` for scope signing.
+The controller refuses an unsigned review before reserving a sandbox. Ordinary HTTP event delivery can still use ingest credentials alone.
+On a person-only approval target, the draft still requires explicit promotion through `publish_pr` after fresh checks and review.
+A merge requires separate authorization.
+
 ### Publish the independent review
 
 Set `post_review_comment = true` on a target in both registries before queuing a run to post the reviewer and verified commit on publication.

@@ -273,12 +273,26 @@ pub struct JobBindInput<'a> {
     pub session: &'a str,
     pub attempt: &'a str,
     pub project: &'a str,
+    pub read_only: bool,
+    pub review_pr: Option<&'a DirectReviewPrPin>,
 }
 
 /// Format an opaque single-use correlation marker prepended to a hosted Paseo prompt
 /// so `buzz acp-bridge` can call back to `order-up-server` before publishing the mention.
 pub fn format_job_bind_marker(nonce: &str) -> String {
     format!("{JOB_BIND_MARKER_PREFIX}{nonce}{JOB_BIND_MARKER_SUFFIX}")
+}
+
+/// The bridge consumes a binding marker only at the start of the message.
+/// Keep the opaque first line intact when adding transport-specific context.
+pub(crate) fn with_worker_header(body: &str, header: &str) -> String {
+    if body.starts_with(JOB_BIND_MARKER_PREFIX) {
+        return match body.split_once('\n') {
+            Some((marker, rest)) => format!("{marker}\n{header}\n{rest}"),
+            None => format!("{body}\n{header}"),
+        };
+    }
+    format!("{header}\n{body}")
 }
 
 /// Check whether `value` matches the NIP-JE `ScopeIds` character and length rules.
@@ -398,6 +412,39 @@ pub struct DirectPrRevision {
     pub head: String,
 }
 
+/// Controller-pinned read-only PR review target for `POST /v1/jobs/start` and `Op::JobBind`.
+/// Matches `buzz-sandbox-reaper`'s `job_binding::ReviewPrPin` contract (`number > 0`,
+/// exact 40-char lowercase hex `expected_sha`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectReviewPrPin {
+    pub number: u64,
+    pub expected_sha: String,
+}
+
+impl DirectReviewPrPin {
+    pub fn new(number: u64, expected_sha: &str) -> Option<Self> {
+        if !(1..10_000_000_000).contains(&number)
+            || expected_sha.len() != 40
+            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(Self {
+            number,
+            expected_sha: expected_sha.to_ascii_lowercase(),
+        })
+    }
+
+    pub fn is_valid(&self) -> bool {
+        (1..10_000_000_000).contains(&self.number)
+            && self.expected_sha.len() == 40
+            && self
+                .expected_sha
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
 /// Controller-trusted job-event payload for `POST /v1/jobs/start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectJobEventsSpec {
@@ -416,6 +463,10 @@ pub struct DirectJobEventsSpec {
     pub allow_open_revision: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<DirectPrRevision>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_pr: Option<DirectReviewPrPin>,
     #[serde(default = "default_job_event_isolated")]
     pub isolated: bool,
 }
@@ -631,6 +682,12 @@ impl HttpDirectSandboxManagerClient {
                 .is_some_and(|s| !s.trim().is_empty());
         let has_nostr_grant = req.job_events.owner.as_deref().is_some_and(is_hex64)
             && req.job_events.grant.as_ref().is_some_and(|g| !g.is_empty());
+        if req.job_events.read_only && !has_nostr_grant {
+            return Err(AdapterError::refused(
+                None,
+                "read-only Git review requires the controller owner and signed job grant",
+            ));
+        }
         if !has_http_ingest && !has_nostr_grant {
             return Err(AdapterError::refused(
                 None,
@@ -973,7 +1030,21 @@ fn encode_binding(cfg: &BuzzJobEventsConfig, input: &JobBindInput<'_>) -> Adapte
         }
     }
 
-    serde_json::to_vec(&json!({
+    if let Some(pin) = input.review_pr {
+        if !input.read_only || !pin.is_valid() {
+            return Err(AdapterError::refused(
+                None,
+                "review_pr requires read_only=true and a valid PR number + 40-hex lowercase SHA",
+            ));
+        }
+    }
+
+    // Ghost Kitchen's `buzz_sdk::job_events::issuance::Binding` uses
+    // `#[serde(deny_unknown_fields)]` and accepts only these nine top-level
+    // fields. Read-only review flags (`read_only`, `isolated`, `review_pr`)
+    // travel on the direct `POST /v1/jobs/start` `job_events` payload, never
+    // in the `buzz-job-receiver issue` signing input.
+    let payload = json!({
         "producer": input.producer,
         "chat_owner": cfg.chat_owner_pubkey,
         "relay": cfg.relay_url,
@@ -989,8 +1060,9 @@ fn encode_binding(cfg: &BuzzJobEventsConfig, input: &JobBindInput<'_>) -> Adapte
             "attempt": input.attempt,
             "project": input.project,
         }
-    }))
-    .map_err(|e| AdapterError::malformed(format!("serialize job binding JSON: {e}")))
+    });
+    serde_json::to_vec(&payload)
+        .map_err(|e| AdapterError::malformed(format!("serialize job binding JSON: {e}")))
 }
 
 /// Sign the launch scope required by isolated Git without registering a relay
@@ -1006,6 +1078,25 @@ pub async fn sign_direct_job(
         producer: String,
         scope: DirectJobScope,
         grant_tag: Vec<String>,
+    }
+    if req.job_events.read_only
+        && (!req.job_events.isolated
+            || req.job_events.allow_open_revision
+            || req.job_events.revision.is_some()
+            || req.job_events.repository.is_none())
+    {
+        return Err(AdapterError::refused(
+            None,
+            "read-only review direct job requires isolated=true, repository, and no write grants",
+        ));
+    }
+    if let Some(ref pin) = req.job_events.review_pr {
+        if !req.job_events.read_only || !pin.is_valid() {
+            return Err(AdapterError::refused(
+                None,
+                "review_pr requires read_only=true and a valid PR number + 40-hex lowercase SHA",
+            ));
+        }
     }
     let scope = &req.job_events.scope;
     let binding = encode_binding(
@@ -1024,6 +1115,8 @@ pub async fn sign_direct_job(
             session: &scope.session,
             attempt: &scope.attempt,
             project: &scope.project,
+            read_only: req.job_events.read_only,
+            review_pr: req.job_events.review_pr.as_ref(),
         },
     )?;
     let args = vec![
@@ -1057,12 +1150,19 @@ pub async fn sign_direct_job(
 }
 
 /// Issue a durable grant and bind the thread via `buzz-job-receiver bind`.
-/// Fails closed if any input is invalid, the subprocess fails, or `{"ok": true}` is missing.
+/// Fails closed if any input is invalid, read-only review flags are requested
+/// over the unsupported relay bind path, the subprocess fails, or `{"ok": true}` is missing.
 pub async fn bind_job_events(
     runner: &dyn CommandRunner,
     cfg: &BuzzJobEventsConfig,
     input: &JobBindInput<'_>,
 ) -> AdapterResult<()> {
+    if input.read_only || input.review_pr.is_some() {
+        return Err(AdapterError::refused(
+            None,
+            "read-only review jobs require direct sandbox manager launch; relay buzz-job-receiver bind does not support read_only or review_pr",
+        ));
+    }
     let binding_json = encode_binding(cfg, input)?;
     let mut args = vec![
         "bind".to_owned(),
@@ -3049,6 +3149,8 @@ impl Paseo for BuzzRelayClient {
                     session: &session_str,
                     attempt: &attempt_str,
                     project: &project,
+                    read_only: false,
+                    review_pr: None,
                 },
             )
             .await?;
@@ -3092,16 +3194,15 @@ impl Paseo for BuzzRelayClient {
 
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
         let agent = self.agent_for_provider(&req.provider)?;
-        let prompt = format!(
-            "order up independent review `{title}` (run `{run}`, session `{session}`, commit `{head}`, model `{model}`).\n\n\
-             {body}",
+        let header = format!(
+            "order up independent review `{title}` (run `{run}`, session `{session}`, commit `{head}`, model `{model}`).\n",
             title = req.title,
             run = req.run_id,
             session = req.session,
             head = req.head,
             model = req.model,
-            body = req.remote_prompt().await?,
         );
+        let prompt = with_worker_header(&req.remote_prompt().await?, &header);
         let event_id = self
             .send_message(&self.config.channel_id, Some(&agent.pubkey), None, &prompt)
             .await?
@@ -5075,6 +5176,8 @@ mod tests {
                 ingest_token: Some("oue_scoped_token_1".to_owned()),
                 allow_open_revision: false,
                 revision: None,
+                read_only: false,
+                review_pr: None,
                 isolated: true,
             },
             env: BTreeMap::new(),
@@ -5362,5 +5465,329 @@ mod tests {
         assert!(err.to_string().contains("exceeded"), "{err}");
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn read_only_review_job_bind_enforces_exact_sha_isolation_and_no_write_grants() {
+        /// Strict mirror of Ghost Kitchen's `buzz_sdk::job_events::issuance::Binding`
+        /// (`#[serde(deny_unknown_fields)]`, exact nine top-level fields).
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct GhostKitchenIssuanceScope {
+            kitchen: String,
+            run: String,
+            session: String,
+            attempt: String,
+            project: String,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct GhostKitchenIssuanceBinding {
+            producer: String,
+            chat_owner: String,
+            relay: String,
+            namespace: String,
+            channel_id: Uuid,
+            thread_root: String,
+            repository: String,
+            attempt_number: u32,
+            scope: GhostKitchenIssuanceScope,
+        }
+
+        /// Strict mirror of Ghost Kitchen's `direct_jobs::DirectJobEvents` and
+        /// `job_binding::ReviewPrPin` (`#[serde(deny_unknown_fields)]`).
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(deny_unknown_fields)]
+        struct GhostKitchenReviewPrPin {
+            number: u64,
+            expected_sha: String,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct GhostKitchenDirectJobEvents {
+            #[serde(default)]
+            owner: Option<String>,
+            #[serde(default)]
+            grant: Option<Vec<String>>,
+            scope: GhostKitchenIssuanceScope,
+            #[serde(default)]
+            repository: Option<String>,
+            #[serde(default)]
+            ingest_url: Option<String>,
+            #[serde(default)]
+            ingest_token: Option<String>,
+            #[serde(default)]
+            allow_open_revision: Option<bool>,
+            #[serde(default)]
+            revision: Option<Value>,
+            #[serde(default)]
+            parent_pr: Option<Value>,
+            #[serde(default)]
+            read_only: bool,
+            #[serde(default)]
+            review_pr: Option<GhostKitchenReviewPrPin>,
+            #[serde(default)]
+            isolated: bool,
+        }
+
+        let valid_sha = "a".repeat(40);
+        let pin = DirectReviewPrPin::new(306, &valid_sha.to_ascii_uppercase())
+            .expect("valid pin normalizes to lowercase");
+        assert_eq!(pin.number, 306);
+        assert_eq!(pin.expected_sha, valid_sha);
+        assert!(pin.is_valid());
+        assert!(DirectReviewPrPin::new(0, &valid_sha).is_none());
+        assert!(DirectReviewPrPin::new(10_000_000_000, &valid_sha).is_none());
+        assert!(DirectReviewPrPin::new(306, "short").is_none());
+        assert!(DirectReviewPrPin::new(306, &"z".repeat(40)).is_none());
+        assert!(!DirectReviewPrPin {
+            number: 10_000_000_000,
+            expected_sha: valid_sha.clone(),
+        }
+        .is_valid());
+
+        let cfg = BuzzJobEventsConfig {
+            receiver_cli_path: PathBuf::from("/usr/local/bin/buzz-job-receiver"),
+            state_dir: PathBuf::from("/tmp/state"),
+            key_file: PathBuf::from("/tmp/key"),
+            relay_url: "wss://relay.example.com".to_owned(),
+            relay_addr: None,
+            manager_pubkey: "1".repeat(64),
+            chat_owner_pubkey: "2".repeat(64),
+            namespace: "agent-ns-dev".to_owned(),
+            lifetime_secs: 7200,
+            timeout_secs: 30,
+            sandbox_manager_url: None,
+            sandbox_manager_token_file: None,
+            ingest_url: None,
+            developer: None,
+            isolated: true,
+        };
+        let channel_id = Uuid::new_v4().to_string();
+        let thread_root = "b".repeat(64);
+        let producer = "3".repeat(64);
+
+        // Positive: `encode_binding` emits ONLY the exact nine fields accepted by
+        // Ghost Kitchen's `#[serde(deny_unknown_fields)]` `issuance::Binding`.
+        let make_input = |read_only: bool, use_pin: bool| JobBindInput {
+            producer: &producer,
+            channel_id: &channel_id,
+            thread_root: &thread_root,
+            repository: "voltagecloud/ghost-kitchen",
+            attempt_number: 1,
+            kitchen: "kitchen-1",
+            run: "faa0d4cd-8071-4a52-9865-16e62101bfa2",
+            session: "sess-review-1",
+            attempt: "1",
+            project: "ghost-kitchen",
+            read_only,
+            review_pr: use_pin.then_some(&pin),
+        };
+        let encoded =
+            encode_binding(&cfg, &make_input(true, true)).expect("read-only review encodes");
+        let parsed: Value = serde_json::from_slice(&encoded).unwrap();
+        let keys: std::collections::BTreeSet<&str> = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_keys: std::collections::BTreeSet<&str> = [
+            "producer",
+            "chat_owner",
+            "relay",
+            "namespace",
+            "channel_id",
+            "thread_root",
+            "repository",
+            "attempt_number",
+            "scope",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            keys, expected_keys,
+            "encode_binding must stay strictly limited to Ghost Kitchen's nine Binding fields"
+        );
+        let strict_binding: GhostKitchenIssuanceBinding =
+            serde_json::from_slice(&encoded).expect("strict Ghost Kitchen Binding schema");
+        assert_eq!(strict_binding.producer, producer);
+        assert_eq!(strict_binding.chat_owner, cfg.chat_owner_pubkey);
+        assert_eq!(strict_binding.relay, cfg.relay_url);
+        assert_eq!(strict_binding.namespace, cfg.namespace);
+        assert_eq!(strict_binding.channel_id.to_string(), channel_id);
+        assert_eq!(strict_binding.thread_root, thread_root);
+        assert_eq!(strict_binding.repository, "voltagecloud/ghost-kitchen");
+        assert_eq!(strict_binding.attempt_number, 1);
+        assert_eq!(strict_binding.scope.kitchen, "kitchen-1");
+        assert_eq!(
+            strict_binding.scope.run,
+            "faa0d4cd-8071-4a52-9865-16e62101bfa2"
+        );
+        assert_eq!(strict_binding.scope.session, "sess-review-1");
+        assert_eq!(strict_binding.scope.attempt, "1");
+        assert_eq!(strict_binding.scope.project, "ghost-kitchen");
+
+        // Negative: `review_pr` without `read_only: true` fails closed.
+        assert!(encode_binding(&cfg, &make_input(false, true)).is_err());
+
+        // Negative: relay `bind_job_events` fails closed for unsupported read-only
+        // launches (with or without `review_pr`) without invoking `buzz-job-receiver`.
+        let relay_runner = StubBuzzRunner::new(Vec::new());
+        for unsupported in [
+            make_input(true, true),
+            make_input(true, false),
+            make_input(false, true),
+        ] {
+            let err = bind_job_events(&relay_runner, &cfg, &unsupported)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AdapterError::Refused { .. }),
+                "expected Refused for unsupported relay read-only bind, got: {err}"
+            );
+        }
+        assert!(
+            relay_runner.calls.lock().unwrap().is_empty(),
+            "rejected relay read-only bind must never spawn buzz-job-receiver"
+        );
+
+        let base_req = || DirectJobStartRequest {
+            developer: "tee8z".to_owned(),
+            agent_pubkey: producer.clone(),
+            channel_id: channel_id.clone(),
+            thread_root: thread_root.clone(),
+            relay_url: Some(cfg.relay_url.clone()),
+            auth_tag: None,
+            owner_pubkey: Some(cfg.chat_owner_pubkey.clone()),
+            job_events: DirectJobEventsSpec {
+                owner: None,
+                grant: None,
+                scope: DirectJobScope {
+                    kitchen: "kitchen-1".to_owned(),
+                    run: "faa0d4cd-8071-4a52-9865-16e62101bfa2".to_owned(),
+                    session: "sess-review-1".to_owned(),
+                    attempt: "1".to_owned(),
+                    project: "ghost-kitchen".to_owned(),
+                },
+                repository: Some("voltagecloud/ghost-kitchen".to_owned()),
+                ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
+                ingest_token: Some("tok".to_owned()),
+                allow_open_revision: false,
+                revision: None,
+                read_only: true,
+                review_pr: Some(pin.clone()),
+                isolated: true,
+            },
+            env: BTreeMap::new(),
+        };
+
+        // Positive: `sign_direct_job` sends ONLY the 9-field signing payload to
+        // `buzz-job-receiver issue` while preserving `read_only`, `isolated`, and
+        // `review_pr` on the direct `POST /v1/jobs/start` `job_events` payload.
+        let controller_owner = "4".repeat(64);
+        let issue_reply = json!({
+            "owner": controller_owner,
+            "producer": producer,
+            "scope": {
+                "kitchen": "kitchen-1",
+                "run": "faa0d4cd-8071-4a52-9865-16e62101bfa2",
+                "session": "sess-review-1",
+                "attempt": "1",
+                "project": "ghost-kitchen",
+            },
+            "grant_tag": ["scope", controller_owner, "v=1&kitchen=kitchen-1", "sig-hex"]
+        })
+        .to_string();
+        let sign_runner = StubBuzzRunner::new(vec![issue_reply]);
+        let mut signed_req = base_req();
+        sign_direct_job(&sign_runner, &cfg, &mut signed_req)
+            .await
+            .expect("sign_direct_job should succeed for valid read-only review");
+        {
+            let calls = sign_runner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0.first().map(String::as_str), Some("issue"));
+            let issued_binding: GhostKitchenIssuanceBinding = serde_json::from_str(&calls[0].1)
+                .expect("buzz-job-receiver issue stdin must match strict 9-field Binding");
+            assert_eq!(issued_binding.repository, "voltagecloud/ghost-kitchen");
+            assert_eq!(issued_binding.scope.project, "ghost-kitchen");
+        }
+        let wire_payload = serde_json::to_value(&signed_req).unwrap();
+        let direct_events: GhostKitchenDirectJobEvents =
+            serde_json::from_value(wire_payload["job_events"].clone())
+                .expect("direct POST /v1/jobs/start job_events must match Ghost Kitchen schema");
+        assert!(direct_events.read_only);
+        assert!(direct_events.isolated);
+        assert_eq!(
+            direct_events.review_pr,
+            Some(GhostKitchenReviewPrPin {
+                number: 306,
+                expected_sha: valid_sha.clone(),
+            })
+        );
+        assert_eq!(direct_events.allow_open_revision, Some(false));
+        assert!(direct_events.revision.is_none());
+        assert!(direct_events.parent_pr.is_none());
+        assert_eq!(
+            direct_events.owner.as_deref(),
+            Some(controller_owner.as_str())
+        );
+        assert!(direct_events.grant.is_some());
+        assert_eq!(
+            direct_events.repository.as_deref(),
+            Some("voltagecloud/ghost-kitchen")
+        );
+        assert_eq!(
+            direct_events.ingest_url.as_deref(),
+            Some("http://order-up:8741/api/v1/job-events")
+        );
+        assert_eq!(direct_events.ingest_token.as_deref(), Some("tok"));
+        assert_eq!(direct_events.scope.session, "sess-review-1");
+
+        // Negative: `sign_direct_job` rejects write grants, missing repository,
+        // non-isolated read-only jobs, or `review_pr` without `read_only`.
+        let runner = StubBuzzRunner::new(Vec::new());
+        let mut ingest_only = base_req();
+        let err = HttpDirectSandboxManagerClient::validate_start_request(&ingest_only).unwrap_err();
+        assert!(err.to_string().contains("signed job grant"), "{err}");
+        ingest_only.job_events.review_pr = None;
+        assert!(HttpDirectSandboxManagerClient::validate_start_request(&ingest_only).is_err());
+        ingest_only.job_events.read_only = false;
+        HttpDirectSandboxManagerClient::validate_start_request(&ingest_only).unwrap();
+
+        let mut bad_open_rev = base_req();
+        bad_open_rev.job_events.allow_open_revision = true;
+        let mut bad_revision = base_req();
+        bad_revision.job_events.revision = Some(DirectPrRevision {
+            number: 306,
+            branch: "order-up/test".to_owned(),
+            head: valid_sha.clone(),
+        });
+        let mut bad_unisolated = base_req();
+        bad_unisolated.job_events.isolated = false;
+        let mut bad_no_repo = base_req();
+        bad_no_repo.job_events.repository = None;
+        let mut bad_pr_without_ro = base_req();
+        bad_pr_without_ro.job_events.read_only = false;
+
+        for mut rejected in [
+            bad_open_rev,
+            bad_revision,
+            bad_unisolated,
+            bad_no_repo,
+            bad_pr_without_ro,
+        ] {
+            assert!(
+                sign_direct_job(&runner, &cfg, &mut rejected).await.is_err(),
+                "expected sign_direct_job rejection"
+            );
+        }
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "rejected sign_direct_job requests must never invoke buzz-job-receiver"
+        );
     }
 }

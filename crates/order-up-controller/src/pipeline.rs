@@ -361,6 +361,228 @@ async fn stop_and_archive_review_agent(
     }
 }
 
+/// Single-unit hosted review job-event binding handle.
+///
+/// Tracks the single-use bind nonce, whether it targets the direct sandbox
+/// manager, and the SHA-256 hash of ONLY this unit's minted observer token so
+/// cleanup never revokes a healthy sibling reviewer's grant.
+#[derive(Debug)]
+struct HostedReviewJobBind {
+    nonce: String,
+    direct: bool,
+    token_hash: Option<String>,
+}
+
+impl HostedReviewJobBind {
+    /// Withdraw a failed or cancelled review unit's binding: remove any unused
+    /// pending nonce, stop a started direct sandbox (or mark an in-flight start
+    /// cancelled so `finish_direct` stops it on return), and revoke ONLY this
+    /// unit's observer token.
+    async fn withdraw(
+        self,
+        job_binds: &crate::job_events::PendingJobBindStore,
+        manager: Option<&Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>>,
+        db: &OrderUpWriteDb,
+    ) {
+        let stop = job_binds.cancel(&self.nonce);
+        if self.direct {
+            if let (Some(stop), Some(manager)) = (stop, manager) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    manager.stop_job(&stop),
+                )
+                .await;
+            }
+        }
+        if let Some(hash) = self.token_hash {
+            let _ = db.revoke_observer_token(hash).await;
+        }
+    }
+
+    /// Reclaim tracking state for a review unit that has finished cleanly.
+    /// Never stops a running sandbox; revokes ONLY this finished unit's token.
+    async fn release_completed(
+        self,
+        job_binds: &crate::job_events::PendingJobBindStore,
+        db: &OrderUpWriteDb,
+    ) {
+        job_binds.release_completed(&self.nonce);
+        if let Some(hash) = self.token_hash {
+            let _ = db.revoke_observer_token(hash).await;
+        }
+    }
+}
+
+struct ReviewBindContext {
+    config: Arc<ControllerConfig>,
+    db: Arc<OrderUpWriteDb>,
+    job_binds: Arc<crate::job_events::PendingJobBindStore>,
+    direct_sandbox_manager: Option<Arc<dyn order_up_adapters::buzz::DirectSandboxManagerClient>>,
+    run: RunRow,
+    profile: Option<TargetProfile>,
+}
+
+async fn prepare_hosted_review_job_bind_with(
+    ctx: &ReviewBindContext,
+    provider: &str,
+    review_session: Uuid,
+    head: &str,
+    prompt: &mut String,
+) -> Result<Option<HostedReviewJobBind>> {
+    if ctx.config.buzz.is_some() || ctx.config.runtime != order_up_core::config::RuntimeMode::Remote
+    {
+        return Ok(None);
+    }
+    let Some(ref je) = ctx.config.job_events else {
+        return Ok(None);
+    };
+    let profile = ctx.profile.as_ref().ok_or_else(|| {
+        anyhow!("Cannot bind hosted read-only review without an enrolled target profile")
+    })?;
+    let kitchen_id = order_up_db::controller_events::kitchen_id(ctx.db.readers())
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow!("job_events enabled but kitchen_identity is not initialized"))?;
+    let (agent_pubkey, channel_id) =
+        crate::job_events::resolve_buzz_paseo_agent(&ctx.config, provider)?;
+    let project = order_up_adapters::buzz::sanitize_scope_project(
+        Some(ctx.run.target_id.as_str()),
+        &profile.repository,
+    );
+    let pr_number = if let Some(pr_review) = pr_review_inputs(ctx.run.task_spec.as_deref()) {
+        Some(pr_review.pr_number)
+    } else if let Some(url) = ctx.run.pr_url.as_deref() {
+        let Some(pr) = parse_target_pr(url, &profile.repository)? else {
+            bail!("Existing PR belongs to a different repository.");
+        };
+        Some(pr.number())
+    } else {
+        None
+    };
+    let review_pr = match pr_number {
+        Some(number) => Some(
+            order_up_adapters::buzz::DirectReviewPrPin::new(number, head).ok_or_else(|| {
+                anyhow!(
+                    "Cannot bind hosted read-only review_pr without valid PR number and 40-hex head SHA"
+                )
+            })?,
+        ),
+        None => None,
+    };
+    let mut bind = crate::job_events::PendingJobBind::new(
+        agent_pubkey.clone(),
+        channel_id.clone(),
+        kitchen_id.clone(),
+        ctx.run.id.clone(),
+        ctx.run.attempt.max(1) as u32,
+        review_session.to_string(),
+        profile.repository.clone(),
+        project.clone(),
+    )
+    .with_read_only(review_pr.clone());
+
+    let direct = je.uses_direct_sandbox_manager();
+    if !direct {
+        bail!(
+            "hosted read-only review jobs require job_events.sandbox_manager_url (direct sandbox manager launch); relay buzz-job-receiver bind does not support read_only or review_pr"
+        );
+    }
+    let mut token_hash = None;
+    if direct {
+        // The HTTP ingest token authorizes telemetry, not repository access.
+        // Refuse before minting an observer token or exposing a bind marker.
+        if !je.signs_direct_jobs() {
+            bail!("Direct read-only Git review requires signed job scope. Configure job_events.key_file and job_events.state_dir.");
+        }
+        if ctx.direct_sandbox_manager.is_none() {
+            bail!(
+                "job_events.sandbox_manager_url is set but direct sandbox manager client is unavailable"
+            );
+        }
+        let Some(ingest_url) = je
+            .ingest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            bail!("job_events.sandbox_manager_url requires job_events.ingest_url");
+        };
+        const DIRECT_REVIEW_TOKEN_TTL_SECONDS: i64 = 2 * 3600;
+        let minted = ctx
+            .db
+            .mint_observer_token(
+                order_up_db::controller_events::Observer::Gate,
+                profile.repository.clone(),
+                Some(ctx.run.id.clone()),
+                Some(ctx.run.attempt),
+                order_up_db::controller_events::TokenCapability::JobEvents,
+                Some(DIRECT_REVIEW_TOKEN_TTL_SECONDS),
+            )
+            .await
+            .context("mint scoped observer token for direct read-only review launch")?;
+        token_hash = Some(order_up_db::controller_events::observer_token_hash(
+            &minted.token,
+        ));
+        let developer = je
+            .developer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ctx.config.owner.as_str())
+            .to_owned();
+        bind = bind.with_direct_start(order_up_adapters::buzz::DirectJobStartRequest {
+            developer,
+            agent_pubkey,
+            channel_id,
+            thread_root: String::new(),
+            relay_url: (!je.relay_url.trim().is_empty()).then(|| je.relay_url.clone()),
+            auth_tag: None,
+            owner_pubkey: (!je.chat_owner_pubkey.trim().is_empty())
+                .then(|| je.chat_owner_pubkey.clone()),
+            job_events: order_up_adapters::buzz::DirectJobEventsSpec {
+                owner: None,
+                grant: None,
+                scope: order_up_adapters::buzz::DirectJobScope {
+                    kitchen: kitchen_id,
+                    run: ctx.run.id.clone(),
+                    session: review_session.to_string(),
+                    attempt: ctx.run.attempt.max(1).to_string(),
+                    project,
+                },
+                repository: Some(profile.repository.clone()),
+                ingest_url: Some(ingest_url.to_owned()),
+                ingest_token: Some(minted.token),
+                // Read-only review sandboxes must NEVER receive write grants.
+                allow_open_revision: false,
+                revision: None,
+                read_only: true,
+                review_pr,
+                isolated: true,
+            },
+            env: BTreeMap::new(),
+        });
+    }
+    let nonce = match ctx.job_binds.register(bind) {
+        Ok(nonce) => nonce,
+        Err(err) => {
+            if let Some(hash) = token_hash {
+                let _ = ctx.db.revoke_observer_token(hash).await;
+            }
+            return Err(err.into());
+        }
+    };
+    *prompt = format!(
+        "{}\n{prompt}",
+        order_up_adapters::buzz::format_job_bind_marker(&nonce)
+    );
+    Ok(Some(HostedReviewJobBind {
+        nonce,
+        direct,
+        token_hash,
+    }))
+}
+
 struct ReviewUnitTracker<'a> {
     paseo: &'a dyn Paseo,
     db: &'a OrderUpWriteDb,
@@ -375,9 +597,54 @@ struct ReviewUnitTracker<'a> {
     sibling_cancel: &'a CancellationToken,
     session_state: &'a AtomicU8,
     teardown_progress: &'a std::sync::Mutex<ReviewTeardownProgress>,
+    bind_ctx: &'a ReviewBindContext,
+    bind_slot: &'a std::sync::Mutex<Option<HostedReviewJobBind>>,
 }
 
 impl ReviewUnitTracker<'_> {
+    async fn bind_hosted_review(&self, request: &mut LaunchReviewRequest) -> Result<()> {
+        if let Some(bind) = prepare_hosted_review_job_bind_with(
+            self.bind_ctx,
+            self.provider,
+            self.session,
+            &request.head,
+            &mut request.prompt,
+        )
+        .await?
+        {
+            *self.bind_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(bind);
+        }
+        Ok(())
+    }
+
+    async fn withdraw_bind(&self) {
+        let bind = self
+            .bind_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(bind) = bind {
+            bind.withdraw(
+                &self.bind_ctx.job_binds,
+                self.bind_ctx.direct_sandbox_manager.as_ref(),
+                self.db,
+            )
+            .await;
+        }
+    }
+
+    async fn release_bind_completed(&self) {
+        let bind = self
+            .bind_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(bind) = bind {
+            bind.release_completed(&self.bind_ctx.job_binds, self.db)
+                .await;
+        }
+    }
+
     async fn run_cancellable<T>(&self, fut: impl std::future::Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
@@ -387,6 +654,7 @@ impl ReviewUnitTracker<'_> {
     }
 
     async fn mark_cancelled(&self) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
+        self.withdraw_bind().await;
         stop_review_session(
             self.paseo,
             self.db,
@@ -413,6 +681,11 @@ impl ReviewUnitTracker<'_> {
         status: &'static str,
         outcome: Option<&str>,
     ) {
+        if status == "done" {
+            self.release_bind_completed().await;
+        } else {
+            self.withdraw_bind().await;
+        }
         let _ = self
             .db
             .record_worker_session(order_up_db::RecordWorkerSessionRequest {
@@ -454,13 +727,22 @@ fn format_triggered_review_checks_section(
 
 async fn run_primary_review_unit(
     tracker: &ReviewUnitTracker<'_>,
-    request: LaunchReviewRequest,
+    mut request: LaunchReviewRequest,
     repo_buf: PathBuf,
     head_owned: String,
     expected_review_checks: &[String],
     expected_dispute_ids: &[String],
     has_owner_decisions: bool,
 ) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
+    if tracker.sibling_cancel.is_cancelled() {
+        return tracker.mark_cancelled().await;
+    }
+    if let Err(err) = tracker.bind_hosted_review(&mut request).await {
+        tracker
+            .record_terminal(None, "failed", Some("bind_failed"))
+            .await;
+        return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(Err(err)));
+    }
     let Some(launch_res) = tracker
         .run_cancellable(tracker.paseo.launch_structured_review(&request))
         .await
@@ -585,13 +867,22 @@ async fn run_primary_review_unit(
 
 async fn run_second_review_unit(
     tracker: &ReviewUnitTracker<'_>,
-    request: LaunchReviewRequest,
+    mut request: LaunchReviewRequest,
     actor: AgentActor,
     level: crate::config::ReviewIndependence,
     expected_review_checks: &[String],
     expected_dispute_ids: &[String],
     has_owner_decisions: bool,
 ) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
+    if tracker.sibling_cancel.is_cancelled() {
+        return tracker.mark_cancelled().await;
+    }
+    if let Err(err) = tracker.bind_hosted_review(&mut request).await {
+        tracker
+            .record_terminal(None, "failed", Some("bind_failed"))
+            .await;
+        return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Second(Err(err)));
+    }
     let Some(launch_res) = tracker
         .run_cancellable(tracker.paseo.launch_structured_review(&request))
         .await
@@ -673,7 +964,7 @@ async fn run_second_review_unit(
 
 async fn run_specialist_review_unit(
     tracker: &ReviewUnitTracker<'_>,
-    request: LaunchReviewRequest,
+    mut request: LaunchReviewRequest,
     assignment: crate::review_fanout::SpecialistAssignment,
     schema_write_error: Option<String>,
 ) -> crate::fanout::UnitOutcome<ReviewFanoutUnitOutput> {
@@ -696,6 +987,30 @@ async fn run_specialist_review_unit(
                 elapsed_ms: t0.elapsed().as_millis(),
                 usage: None,
                 error: Some(err),
+            },
+        ));
+    }
+
+    if tracker.sibling_cancel.is_cancelled() {
+        return tracker.mark_cancelled().await;
+    }
+    if let Err(err) = tracker.bind_hosted_review(&mut request).await {
+        tracker
+            .record_terminal(None, "failed", Some("bind_failed"))
+            .await;
+        return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Specialist(
+            crate::review_fanout::SpecialistOutcome {
+                lens: assignment.lens,
+                provider: request.provider,
+                model: request.model,
+                bound_agent_id: None,
+                verdict: "error".to_owned(),
+                summary: String::new(),
+                findings: Vec::new(),
+                matched_files: assignment.matched_files,
+                elapsed_ms: t0.elapsed().as_millis(),
+                usage: None,
+                error: Some(err.to_string()),
             },
         ));
     }
@@ -4931,6 +5246,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     head: rev.pr_head.clone(),
                                 }
                             }),
+                            read_only: false,
+                            review_pr: None,
                             isolated: je.isolated,
                         },
                         env: if je.isolated && ordinary {
@@ -7092,6 +7409,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             head_sha: Some(head),
         };
 
+        // A retained draft keeps the same attempt and head. Receipts from the
+        // interrupted round cannot establish that the requested checks ran again.
+        let allow_replay = self.config.can_reuse_verification()
+            && !self.db.has_pr_resume(&run.id, run.attempt).await?;
+
         // Phase 1: run fast `quick` stages first so broken candidates fail fast
         // before reserving heavier `verification` stages. Replay when every
         // quick stage already has a passing receipt for `(head, tree, stage_hash, inputs_digest)`.
@@ -7120,7 +7442,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .list_verifier_stage_receipts(&run.id, head, tree, &policy.hash, "quick")
                 .await
                 .unwrap_or_default();
-            let quick_replayed = self.config.can_reuse_verification()
+            let quick_replayed = allow_replay
                 && quick_stages
                     .iter()
                     .all(|(_, spec)| self.config.can_reuse_stage_verification(Some(spec)))
@@ -7458,7 +7780,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 .await
                 .unwrap_or_default();
             // A local stage receipt cannot prove the named GitHub job still passes.
-            let mut verif_replayed = self.config.can_reuse_verification()
+            let mut verif_replayed = allow_replay
                 && if stages_to_run.is_empty() {
                     self.config.can_reuse_stage_verification(None)
                 } else {
@@ -8160,7 +8482,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     )
                     .await
                     .unwrap_or_default();
-                let rp_replayed = self.config.can_reuse_verification()
+                let rp_replayed = allow_replay
                     && existing_rp.iter().any(|r| {
                         r.stage_name == "regression-proof"
                             && r.outcome == "pass"
@@ -8742,7 +9064,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .cloned();
         let is_skill_consolidate =
             run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK);
+        let resumed_fresh_review = self.db.has_pr_resume(&run.id, run.attempt).await?;
         let exact_review = is_skill_consolidate
+            || resumed_fresh_review
             || target.as_ref().is_some_and(|profile| {
                 profile.uses_git_queue()
                     || (profile.merge.mode != order_up_core::git_queue::MergeMode::Manual
@@ -9477,6 +9801,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let session_states: Arc<[AtomicU8]> = (0..upfront_sessions.len())
             .map(|_| AtomicU8::new(ReviewSessionTerminal::None as u8))
             .collect();
+        let bind_slots: Arc<[std::sync::Mutex<Option<HostedReviewJobBind>>]> = (0
+            ..upfront_sessions.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let bind_ctx = Arc::new(ReviewBindContext {
+            config: self.config.clone(),
+            db: self.db.clone(),
+            job_binds: Arc::clone(&self.job_binds),
+            direct_sandbox_manager: self.direct_sandbox_manager.clone(),
+            run: run.clone(),
+            profile: plan.target.clone(),
+        });
 
         let fanout_outcome = crate::fanout::run_fanout_with_control(
             units,
@@ -9489,11 +9825,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let attempt = run.attempt;
                 let ws_id = workspace_for(&unit.key);
                 let session_states = Arc::clone(&session_states);
+                let bind_slots = Arc::clone(&bind_slots);
+                let bind_ctx = Arc::clone(&bind_ctx);
                 let teardown_progress = Arc::clone(teardown_progress);
                 let expected_checks = Arc::clone(&triggered_check_ids);
                 let expected_disputes = Arc::clone(&active_dispute_ids);
                 async move {
                     let session_state = &session_states[unit.index];
+                    let bind_slot = &bind_slots[unit.index];
                     match unit.input {
                         ReviewFanoutUnitInput::Primary {
                             request,
@@ -9518,6 +9857,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 sibling_cancel: &sibling_cancel,
                                 session_state,
                                 teardown_progress: teardown_progress.as_ref(),
+                                bind_ctx: bind_ctx.as_ref(),
+                                bind_slot,
                             };
                             run_primary_review_unit(
                                 &tracker,
@@ -9553,6 +9894,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 sibling_cancel: &sibling_cancel,
                                 session_state,
                                 teardown_progress: teardown_progress.as_ref(),
+                                bind_ctx: bind_ctx.as_ref(),
+                                bind_slot,
                             };
                             run_second_review_unit(
                                 &tracker,
@@ -9588,6 +9931,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 sibling_cancel: &sibling_cancel,
                                 session_state,
                                 teardown_progress: teardown_progress.as_ref(),
+                                bind_ctx: bind_ctx.as_ref(),
+                                bind_slot,
                             };
                             run_specialist_review_unit(
                                 &tracker,
@@ -9631,6 +9976,22 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             let recorded =
                 ReviewSessionTerminal::from_u8(session_states[idx].load(Ordering::Acquire))
                     .as_str();
+            let leftover_bind = bind_slots[idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(bind) = leftover_bind {
+                if recorded == Some("done") && !cancelled_key_set.contains(active.role.as_str()) {
+                    bind.release_completed(&self.job_binds, &self.db).await;
+                } else {
+                    bind.withdraw(
+                        &self.job_binds,
+                        self.direct_sandbox_manager.as_ref(),
+                        &self.db,
+                    )
+                    .await;
+                }
+            }
             if cancelled_key_set.contains(active.role.as_str()) {
                 if cancel.is_cancelled() || fanout_outcome.promoted_early {
                     if recorded != Some("cancelled") {
@@ -10857,7 +11218,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             });
         }
 
-        let tb_prompt = crate::review_disputes::tie_breaker_prompt(
+        let mut tb_prompt = crate::review_disputes::tie_breaker_prompt(
             base,
             head,
             &run.instructions,
@@ -10865,6 +11226,28 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             owner_decisions_note,
             upheld_disputes,
         );
+        let tb_target = self
+            .config
+            .load_registry()
+            .targets
+            .get(&run.target_id)
+            .cloned();
+        let tb_bind_ctx = ReviewBindContext {
+            config: self.config.clone(),
+            db: self.db.clone(),
+            job_binds: Arc::clone(&self.job_binds),
+            direct_sandbox_manager: self.direct_sandbox_manager.clone(),
+            run: run.clone(),
+            profile: tb_target,
+        };
+        let tb_bind = prepare_hosted_review_job_bind_with(
+            &tb_bind_ctx,
+            &tb_actor.provider,
+            tb_session,
+            head,
+            &mut tb_prompt,
+        )
+        .await?;
         let tb_request = LaunchReviewRequest {
             run_id: run_uuid,
             session: tb_session,
@@ -10885,6 +11268,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let launch_outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                if let Some(bind) = tb_bind {
+                    bind.withdraw(
+                        &self.job_binds,
+                        self.direct_sandbox_manager.as_ref(),
+                        &self.db,
+                    )
+                    .await;
+                }
                 stop_review_session(
                     self.paseo.as_ref(),
                     &self.db,
@@ -10904,6 +11295,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
             res = self.paseo.launch_structured_review(&tb_request) => res,
         };
+
+        if let Some(bind) = tb_bind {
+            if launch_outcome.is_ok() {
+                bind.release_completed(&self.job_binds, &self.db).await;
+            } else {
+                bind.withdraw(
+                    &self.job_binds,
+                    self.direct_sandbox_manager.as_ref(),
+                    &self.db,
+                )
+                .await;
+            }
+        }
 
         let tb_agent_id =
             lookup_review_agent_ids(self.paseo.as_ref(), &run.id, run_uuid, tb_session)
@@ -11455,6 +11859,28 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 review_detail: serde_json::to_string(&executed.review_detail)?,
             })
             .await;
+
+        // The existing draft already has a forge identity. A verify-only request
+        // must never reach publication or conflict republishing after a restart.
+        if run.pr_url.is_some() {
+            let resume = self.db.pr_resume_action(run).await?;
+            let approval_draft = executed.target.as_ref().is_some_and(|target| {
+                target.merge.mode == order_up_core::git_queue::MergeMode::Approval
+            });
+            if resume == Some(order_up_db::controller_store::PrResumeAction::VerifyPr)
+                || (resume.is_some() && approval_draft)
+            {
+                self.db.record_run_event(RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "pr_open".to_owned(),
+                    summary: format!("Verification and independent review passed for `{head}`. The retained draft remains unchanged."),
+                    stamp: None,
+                    notice: None,
+                    emit_outbox: true,
+                }).await?;
+                return Ok(());
+            }
+        }
 
         if let Some((round_id, raw_detail)) = self.db.active_land_conflict(&run.id).await? {
             let ctx: LandConflictContext = serde_json::from_str(&raw_detail)
@@ -14499,5 +14925,456 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn hosted_review_job_bind_lifecycle_cleans_up_without_revoking_healthy_siblings() {
+        use order_up_adapters::buzz::{
+            BuzzJobEventsConfig, DirectJobStartRequest, DirectJobStartResponse,
+            DirectJobStopRequest, DirectJobStopResponse, DirectSandboxManagerClient,
+        };
+        use order_up_adapters::command::{CommandOutput, CommandRunner, CommandSpec};
+        use order_up_adapters::error::AdapterResult;
+        use order_up_core::config::RuntimeMode;
+
+        struct TestGrantIssuer;
+        #[async_trait::async_trait]
+        impl CommandRunner for TestGrantIssuer {
+            async fn run(&self, spec: CommandSpec) -> AdapterResult<CommandOutput> {
+                assert_eq!(spec.args.first().map(String::as_str), Some("issue"));
+                let binding: serde_json::Value =
+                    serde_json::from_slice(spec.stdin.as_deref().unwrap()).unwrap();
+                assert_eq!(binding["read_only"], true);
+                assert_eq!(binding["isolated"], true);
+                assert!(binding.get("ingest_token").is_none());
+                let owner = "7".repeat(64);
+                let issued = serde_json::json!({
+                    "owner": owner, "producer": binding["producer"], "scope": binding["scope"],
+                    "grant_tag": ["scope", owner, "fixture-claims", "fixture-signature"]
+                });
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: serde_json::to_vec(&issued).unwrap(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            async fn run_tail(
+                &self,
+                spec: CommandSpec,
+                _max_bytes: usize,
+            ) -> AdapterResult<CommandOutput> {
+                self.run(spec).await
+            }
+        }
+
+        struct FakeDirectManager {
+            started: std::sync::Mutex<Vec<DirectJobStartRequest>>,
+            stopped: std::sync::Mutex<Vec<DirectJobStopRequest>>,
+            next_id: std::sync::atomic::AtomicU64,
+            gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        }
+
+        #[async_trait::async_trait]
+        impl DirectSandboxManagerClient for FakeDirectManager {
+            async fn start_job(
+                &self,
+                req: &DirectJobStartRequest,
+            ) -> AdapterResult<DirectJobStartResponse> {
+                self.started.lock().unwrap().push(req.clone());
+                if let Some((entered, release)) = &self.gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let idx = self
+                    .next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                Ok(DirectJobStartResponse {
+                    ok: true,
+                    sandbox_name: format!("sb-review-{idx}"),
+                    namespace: "agent-ns-dev".to_owned(),
+                    pod_uid: None,
+                })
+            }
+
+            async fn stop_job(
+                &self,
+                req: &DirectJobStopRequest,
+            ) -> AdapterResult<DirectJobStopResponse> {
+                self.stopped.lock().unwrap().push(req.clone());
+                Ok(DirectJobStopResponse {
+                    ok: true,
+                    sandbox_name: req
+                        .sandbox_name
+                        .clone()
+                        .unwrap_or_else(|| "sb-unknown".to_owned()),
+                    namespace: "agent-ns-dev".to_owned(),
+                    state: "ended".to_owned(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("order-up.db");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 16, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_handle = tokio::spawn(writer.run(writer_cancel.clone()));
+        let db = Arc::new(db);
+
+        let channel_id = Uuid::new_v4().to_string();
+        let primary_pubkey = "a".repeat(64);
+        let specialist_pubkey = "b".repeat(64);
+        let agents_file = tmp.path().join("buzz-paseo-agents.json");
+        std::fs::write(
+            &agents_file,
+            serde_json::json!([
+                { "id": "codex", "label": "Codex", "agent": primary_pubkey, "channel": channel_id },
+                { "id": "claude", "label": "Claude", "agent": specialist_pubkey, "channel": channel_id }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let je_cfg = BuzzJobEventsConfig {
+            receiver_cli_path: PathBuf::from("/usr/local/bin/buzz-job-receiver"),
+            state_dir: tmp.path().join("je-state"),
+            key_file: tmp.path().join("test-signing-key"),
+            relay_url: "wss://relay.example.com".to_owned(),
+            relay_addr: None,
+            manager_pubkey: "1".repeat(64),
+            chat_owner_pubkey: "2".repeat(64),
+            namespace: "agent-ns-dev".to_owned(),
+            lifetime_secs: 7200,
+            timeout_secs: 30,
+            sandbox_manager_url: Some("http://127.0.0.1:9999".to_owned()),
+            sandbox_manager_token_file: Some(tmp.path().join("mgr.tok")),
+            ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
+            developer: Some("tee8z".to_owned()),
+            isolated: true,
+        };
+        let cfg_file = tmp.path().join("controller.json");
+        std::fs::write(
+            &cfg_file,
+            serde_json::json!({
+                "state": tmp.path(),
+                "owner": "tee8z",
+                "runtime": "remote",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = ControllerConfig::from_json_file(&cfg_file).unwrap();
+        config.runtime = RuntimeMode::Remote;
+        config.job_events = Some(je_cfg.clone());
+        config.buzz_agents_file = Some(agents_file);
+        let config = Arc::new(config);
+
+        let profile = order_up_core::config::ProjectRegistry::from_toml_str(
+            "version = 2\n[targets.gk]\nname = 'GK'\nproject = 'GK'\n\
+             repository = 'voltagecloud/ghost-kitchen'\nbranch = 'main'\ndeployment = 'test'\n",
+        )
+        .unwrap()
+        .targets
+        .remove("gk")
+        .unwrap();
+
+        let head = "e".repeat(40);
+        let inserted = db
+            .insert_run(order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id: 306,
+                identifier: "GK-306".into(),
+                title: "Hosted review lifecycle".into(),
+                instructions: "Test hosted review bind cleanup.".into(),
+                fingerprint: "fp-306".into(),
+                target_id: "gk".into(),
+                profile_hash: profile.digest(),
+                stage_id: String::new(),
+                stage_hash: None,
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "reviewing".into(),
+                initial_summary: "Reviewing".into(),
+            })
+            .await
+            .unwrap();
+        db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: inserted.run_id.clone(),
+            head: Some(head.clone()),
+            pr_url: Some("https://github.com/voltagecloud/ghost-kitchen/pull/306".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let run = db
+            .read_handle()
+            .run_by_id(&inserted.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let manager = Arc::new(FakeDirectManager {
+            started: std::sync::Mutex::new(Vec::new()),
+            stopped: std::sync::Mutex::new(Vec::new()),
+            next_id: std::sync::atomic::AtomicU64::new(0),
+            gate: None,
+        });
+        let manager_dyn: Arc<dyn DirectSandboxManagerClient> = manager.clone();
+        let job_binds = Arc::new(crate::job_events::PendingJobBindStore::new());
+        let mut unsigned = (*config).clone();
+        unsigned.job_events.as_mut().unwrap().key_file = PathBuf::new();
+        let mut ctx = ReviewBindContext {
+            config: Arc::new(unsigned),
+            db: db.clone(),
+            job_binds: Arc::clone(&job_binds),
+            direct_sandbox_manager: Some(Arc::clone(&manager_dyn)),
+            run: run.clone(),
+            profile: Some(profile.clone()),
+        };
+
+        let mut unsigned_prompt = "Review".to_string();
+        let denied = prepare_hosted_review_job_bind_with(
+            &ctx,
+            "codex",
+            Uuid::new_v4(),
+            &head,
+            &mut unsigned_prompt,
+        )
+        .await
+        .err()
+        .expect("ingest-only launches cannot provide Git review");
+        assert!(denied.to_string().contains("requires signed job scope"));
+        assert_eq!(unsigned_prompt, "Review");
+        assert!(manager.started.lock().unwrap().is_empty());
+        ctx.config = Arc::clone(&config);
+
+        // 1. Register primary + specialist review binds on the SAME (run_id, attempt).
+        let mut primary_prompt = "Primary review prompt".to_owned();
+        let primary_bind = prepare_hosted_review_job_bind_with(
+            &ctx,
+            "codex",
+            Uuid::new_v4(),
+            &head,
+            &mut primary_prompt,
+        )
+        .await
+        .unwrap()
+        .expect("primary bind");
+        let mut specialist_prompt = "Specialist review prompt".to_owned();
+        let specialist_bind = prepare_hosted_review_job_bind_with(
+            &ctx,
+            "claude",
+            Uuid::new_v4(),
+            &head,
+            &mut specialist_prompt,
+        )
+        .await
+        .unwrap()
+        .expect("specialist bind");
+
+        // Trigger both bind callbacks so both direct sandboxes are started.
+        let runner = TestGrantIssuer;
+        job_binds
+            .bind_thread(
+                &runner,
+                &je_cfg,
+                Some(&manager_dyn),
+                crate::job_events::BindThreadRequest {
+                    nonce: primary_bind.nonce.clone(),
+                    agent: primary_pubkey.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: "c".repeat(64),
+                },
+            )
+            .await
+            .unwrap();
+        job_binds
+            .bind_thread(
+                &runner,
+                &je_cfg,
+                Some(&manager_dyn),
+                crate::job_events::BindThreadRequest {
+                    nonce: specialist_bind.nonce.clone(),
+                    agent: specialist_pubkey.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: "d".repeat(64),
+                },
+            )
+            .await
+            .unwrap();
+
+        let (primary_token, specialist_token) = {
+            let started = manager.started.lock().unwrap();
+            assert_eq!(started.len(), 2);
+            for req in started.iter() {
+                let owner = req.job_events.owner.as_deref().expect("signed owner");
+                let grant = req.job_events.grant.as_ref().expect("signed scope");
+                assert_eq!(grant[0], "scope");
+                assert_eq!(grant[1], owner);
+                assert!(req.job_events.read_only);
+                assert!(req.job_events.isolated);
+                assert!(!req.job_events.allow_open_revision);
+                assert!(req.job_events.revision.is_none());
+                assert!(req.env.is_empty());
+                assert_eq!(
+                    req.job_events
+                        .review_pr
+                        .as_ref()
+                        .map(|p| (p.number, p.expected_sha.as_str())),
+                    Some((306, head.as_str()))
+                );
+            }
+            (
+                started[0].job_events.ingest_token.clone().unwrap(),
+                started[1].job_events.ingest_token.clone().unwrap(),
+            )
+        };
+
+        let is_active = |raw_token: &str| {
+            let pool = db.readers().clone();
+            let tok = raw_token.to_owned();
+            let now = db.now();
+            async move {
+                order_up_db::controller_events::resolve_observer_token(&pool, &tok, now)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+
+        assert!(is_active(&primary_token).await);
+        assert!(is_active(&specialist_token).await);
+
+        // 2. Specialist fails/cancels: withdraw MUST stop ONLY `sb-review-2` and revoke
+        //    ONLY specialist's token, preserving healthy primary sandbox & observer grant.
+        specialist_bind
+            .withdraw(&job_binds, Some(&manager_dyn), &db)
+            .await;
+        {
+            let stopped = manager.stopped.lock().unwrap();
+            assert_eq!(stopped.len(), 1);
+            assert_eq!(stopped[0].sandbox_name.as_deref(), Some("sb-review-2"));
+        }
+        assert!(!is_active(&specialist_token).await);
+        assert!(
+            is_active(&primary_token).await,
+            "withdrawing a sibling must NOT revoke healthy primary observer grant"
+        );
+
+        // 3. Primary completes cleanly: release_completed must NOT call stop_job on a
+        //    healthy job, and revokes ONLY primary's token after completion.
+        primary_bind.release_completed(&job_binds, &db).await;
+        assert_eq!(manager.stopped.lock().unwrap().len(), 1);
+        assert!(!is_active(&primary_token).await);
+
+        // 4. In-flight callback cancelled before start_job returns: finish_direct must
+        //    stop the sandbox automatically once start_job resolves.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let blocking_mgr = Arc::new(FakeDirectManager {
+            started: std::sync::Mutex::new(Vec::new()),
+            stopped: std::sync::Mutex::new(Vec::new()),
+            next_id: std::sync::atomic::AtomicU64::new(10),
+            gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        });
+        let blocking_dyn: Arc<dyn DirectSandboxManagerClient> = blocking_mgr.clone();
+        let blocking_ctx = ReviewBindContext {
+            config: Arc::clone(&config),
+            db: Arc::clone(&db),
+            job_binds: Arc::clone(&job_binds),
+            direct_sandbox_manager: Some(Arc::clone(&blocking_dyn)),
+            run: run.clone(),
+            profile: Some(profile.clone()),
+        };
+        let mut inflight_prompt = "In-flight review".to_owned();
+        let inflight_bind = prepare_hosted_review_job_bind_with(
+            &blocking_ctx,
+            "codex",
+            Uuid::new_v4(),
+            &head,
+            &mut inflight_prompt,
+        )
+        .await
+        .unwrap()
+        .expect("inflight bind");
+        let bind_nonce = inflight_bind.nonce.clone();
+        let jb_clone = Arc::clone(&job_binds);
+        let je_clone = je_cfg.clone();
+        let mgr_clone = Arc::clone(&blocking_dyn);
+        let pubkey_clone = primary_pubkey.clone();
+        let chan_clone = channel_id.clone();
+        let bind_task = tokio::spawn(async move {
+            let runner = TestGrantIssuer;
+            jb_clone
+                .bind_thread(
+                    &runner,
+                    &je_clone,
+                    Some(&mgr_clone),
+                    crate::job_events::BindThreadRequest {
+                        nonce: bind_nonce,
+                        agent: pubkey_clone,
+                        channel_id: chan_clone,
+                        thread_root: "f".repeat(64),
+                    },
+                )
+                .await
+        });
+        entered.notified().await;
+        // Withdraw while `start_job` is blocked in flight.
+        inflight_bind
+            .withdraw(&job_binds, Some(&blocking_dyn), &db)
+            .await;
+        release.notify_one();
+        let bind_res = bind_task.await.unwrap();
+        assert!(bind_res.is_err(), "withdrawn in-flight bind must fail");
+        let inflight_token = blocking_mgr.started.lock().unwrap()[0]
+            .job_events
+            .ingest_token
+            .clone()
+            .unwrap();
+        {
+            let stopped = blocking_mgr.stopped.lock().unwrap();
+            assert_eq!(stopped.len(), 1);
+            assert_eq!(stopped[0].sandbox_name.as_deref(), Some("sb-review-11"));
+        }
+        assert!(!is_active(&inflight_token).await);
+
+        // 5. Unsupported relay-only read-only review launch fails closed before registration.
+        let mut relay_only_config = (*config).clone();
+        if let Some(ref mut je) = relay_only_config.job_events {
+            je.sandbox_manager_url = None;
+            je.sandbox_manager_token_file = None;
+        }
+        let relay_ctx = ReviewBindContext {
+            config: Arc::new(relay_only_config),
+            db: Arc::clone(&db),
+            job_binds: Arc::clone(&job_binds),
+            direct_sandbox_manager: None,
+            run: run.clone(),
+            profile: Some(profile.clone()),
+        };
+        let mut relay_prompt = "Relay review prompt".to_owned();
+        let relay_err = prepare_hosted_review_job_bind_with(
+            &relay_ctx,
+            "codex",
+            Uuid::new_v4(),
+            &head,
+            &mut relay_prompt,
+        )
+        .await
+        .expect_err("relay-only read-only review bind must fail closed");
+        assert!(
+            relay_err
+                .to_string()
+                .contains("relay buzz-job-receiver bind does not support read_only"),
+            "unexpected error: {relay_err}"
+        );
+        assert_eq!(relay_prompt, "Relay review prompt");
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
     }
 }

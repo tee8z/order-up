@@ -5175,15 +5175,7 @@ impl Paseo for PaseoCliClient {
     async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
         let prompt = if self.config.remote_mode {
             let worker_header = format!("[order-up-worker run={} role=implement]", req.run_id);
-            let prefixed_body = if req.prompt.starts_with(crate::buzz::JOB_BIND_MARKER_PREFIX) {
-                if let Some((marker_line, rest)) = req.prompt.split_once('\n') {
-                    format!("{marker_line}\n{worker_header}\n{rest}")
-                } else {
-                    format!("{}\n{worker_header}", req.prompt)
-                }
-            } else {
-                format!("{worker_header}\n{}", req.prompt)
-            };
+            let prefixed_body = crate::buzz::with_worker_header(&req.prompt, &worker_header);
             format!(
                 "{prefixed_body}\n\n\
                  Ending the turn ends this coding attempt. Do not end with a progress update or wait for a background notification. \
@@ -5305,12 +5297,8 @@ impl Paseo for PaseoCliClient {
             }
         };
         let prompt = if self.config.remote_mode {
-            format!(
-                "[order-up-worker run={} role={}]\n{}",
-                req.run_id,
-                req.role,
-                req.remote_prompt().await?,
-            )
+            let header = format!("[order-up-worker run={} role={}]", req.run_id, req.role);
+            crate::buzz::with_worker_header(&req.remote_prompt().await?, &header)
         } else {
             req.prompt.clone()
         };

@@ -640,6 +640,59 @@ impl OrderUpWriteDb {
             .await
     }
 
+    pub async fn check_pr_resume_eligibility(
+        &self,
+        expected: &RunRow,
+    ) -> order_up_core::Result<crate::controller_store::PrResumeEligibility> {
+        self.controller
+            .check_pr_resume_eligibility(self.db.readers(), expected)
+            .await
+    }
+
+    pub async fn has_pr_resume(&self, run_id: &str, attempt: i64) -> order_up_core::Result<bool> {
+        self.controller
+            .has_pr_resume(self.db.readers(), run_id, attempt)
+            .await
+    }
+
+    /// Recover authority from the committed round, never from the current RPC or a worker.
+    pub async fn pr_resume_action(
+        &self,
+        run: &RunRow,
+    ) -> order_up_core::Result<Option<crate::controller_store::PrResumeAction>> {
+        use crate::controller_store::PrResumeAction;
+        let invalid = || {
+            order_up_core::OrderUpError::InvalidData(
+                "Ambiguous retained PR resume evidence".to_owned(),
+            )
+        };
+        let rows = self.rounds_for_run_kind(&run.id, "pr_resume").await?;
+        let mut matching = rows.iter().filter(|row| row.attempt == run.attempt);
+        let Some(row) = matching.next() else {
+            return Ok(None);
+        };
+        if matching.next().is_some()
+            || row.head.is_none()
+            || row.head != run.head
+            || row.outcome.as_deref() != Some("queued")
+            || row.round != 1
+        {
+            return Err(invalid());
+        }
+        // Historical receipts had no action. They cannot authorize automatic publication.
+        let Some(raw) = row.detail.as_deref() else {
+            return Ok(Some(PrResumeAction::VerifyPr));
+        };
+        let value =
+            order_up_core::expediter::parse_json_no_duplicate_keys(raw).map_err(|_| invalid())?;
+        match value.as_object().ok_or_else(invalid)?.get("action") {
+            None => Ok(Some(PrResumeAction::VerifyPr)),
+            Some(action) => serde_json::from_value(action.clone())
+                .map(Some)
+                .map_err(|_| invalid()),
+        }
+    }
+
     #[sole_writer::write(conn, now)]
     pub async fn resume_pr_verification(
         &self,
@@ -647,7 +700,30 @@ impl OrderUpWriteDb {
         observer: Option<crate::paseo_threads::ResumeObserver>,
     ) -> std::result::Result<(), OrderWriteError> {
         self.controller
-            .resume_pr_verification(conn, &expected, observer.as_ref(), now)
+            .resume_pr_verification(
+                conn,
+                &expected,
+                observer.as_ref(),
+                crate::controller_store::PrResumeAction::ResumePr,
+                now,
+            )
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn verify_retained_pr(
+        &self,
+        expected: RunRow,
+        observer: Option<crate::paseo_threads::ResumeObserver>,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .resume_pr_verification(
+                conn,
+                &expected,
+                observer.as_ref(),
+                crate::controller_store::PrResumeAction::VerifyPr,
+                now,
+            )
             .await
     }
 
@@ -1402,6 +1478,26 @@ impl OrderUpWriteDb {
         .into_iter()
         .map(crate::git_queue::decode)
         .collect()
+    }
+
+    /// A mutation must respect a close held by any run for this PR or branch.
+    /// Reconciliation still requires the exact publication below.
+    pub async fn pr_action_blocked_by_close(
+        &self,
+        repository: &str,
+        number: u64,
+        run: &RunRow,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let mut conn = self.readers().acquire().await?;
+        Ok(crate::controller_store::pr_mutation_blocked_by_close(
+            &mut conn,
+            Some(&run.id),
+            &repository.to_ascii_lowercase(),
+            number,
+            &run.target_id,
+            run.published_branch.as_deref().unwrap_or_default(),
+        )
+        .await?)
     }
 
     /// Only an existing hold for this exact publication permits read-only
@@ -3373,6 +3469,17 @@ impl OrderUpWriteDb {
             crate::controller_events::revoke_tokens_for_run(conn, &run_id, attempt, &revoked_at)
                 .await?,
         )
+    }
+
+    /// Revokes a single observer token by its SHA-256 `token_hash`, preserving
+    /// sibling review units' observer grants on the same `(run_id, attempt)`.
+    #[sole_writer::write(conn, now)]
+    pub async fn revoke_observer_token(
+        &self,
+        token_hash: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let revoked_at = format_utc_seconds(now);
+        Ok(crate::controller_events::revoke_token_by_hash(conn, &token_hash, &revoked_at).await?)
     }
 
     #[sole_writer::write(conn, now)]

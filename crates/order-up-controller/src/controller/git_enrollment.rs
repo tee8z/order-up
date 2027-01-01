@@ -253,6 +253,227 @@ fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
 enum PaseoPrTargetMode {
     Review,
     PersonOnlyApproval,
+    /// Read-only verification on draft-only or manual-merge forge targets (`verify_pr`).
+    /// Never grants publication, promotion (`publish_pr`), or merge (`merge_pr`) authority.
+    ReadOnlyVerify,
+}
+
+fn is_readonly_verify_action(action: &str) -> bool {
+    action == "verify_pr"
+}
+
+/// Structured policy denial naming the exact bound, required actor, and next
+/// permitted operation for `GET /api/v1/runs/{id}/pr-status`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PolicyDenialDetail {
+    code: &'static str,
+    bound: String,
+    reason: String,
+    required_actor: &'static str,
+    next_action: &'static str,
+}
+
+// Revision admission creates a different writer, even when the status query
+// names the current owner. Only a successful read can establish no conflict.
+fn revision_owner_for_status(
+    snapshot: order_up_core::Result<Vec<RunRow>>,
+    target: &str,
+    url: &str,
+    branch: &str,
+) -> Result<Option<Value>> {
+    let runs = snapshot.context("Active revision ownership unavailable")?;
+    Ok(
+        crate::pr_revise::conflicting_revision_owner(&runs, None, target, url, branch).map(
+            |owner| {
+                json!({
+                    "run_id": owner.id,
+                    "identifier": owner.identifier,
+                    "stage": owner.stage,
+                })
+            },
+        ),
+    )
+}
+
+fn pending_close_denial() -> PolicyDenialDetail {
+    PolicyDenialDetail {
+        code: "pending_pr_close",
+        bound: "pr.close".to_owned(),
+        reason: "A pull request close is pending for this run.".to_owned(),
+        required_actor: "operator",
+        next_action: "reconcile_pr_close",
+    }
+}
+
+impl PolicyDenialDetail {
+    fn to_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "bound": self.bound,
+            "reason": self.reason,
+            "required_actor": self.required_actor,
+            "next_action": self.next_action,
+        })
+    }
+}
+
+fn named_buzz_review_denial<T, E>(
+    lookup: std::result::Result<Option<T>, E>,
+) -> Option<PolicyDenialDetail> {
+    match lookup {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(PolicyDenialDetail {
+            code: "named_buzz_review",
+            bound: "buzz.review".to_owned(),
+            reason: "Named Buzz review runs require draft publication and cannot use approval-mode Paseo PR promotion or merge."
+                .to_owned(),
+            required_actor: "human_owner",
+            next_action: "review_or_merge_manually_on_github",
+        }),
+        Err(_) => Some(PolicyDenialDetail {
+            code: "buzz_review_lookup_failed",
+            bound: "buzz.review".to_owned(),
+            reason: "Could not verify named Buzz review binding for this run.".to_owned(),
+            required_actor: "operator",
+            next_action: "refresh_pr_status",
+        }),
+    }
+}
+
+fn land_queue_lookup_failed_denial() -> PolicyDenialDetail {
+    PolicyDenialDetail {
+        code: "land_queue_lookup_failed",
+        bound: "land_queue".to_owned(),
+        reason: "Could not verify land queue state for this PR.".to_owned(),
+        required_actor: "operator",
+        next_action: "refresh_pr_status",
+    }
+}
+
+fn land_queue_entries_denial<E>(
+    lookup: std::result::Result<Vec<LandQueueEntry>, E>,
+    run_id: &str,
+    head: &str,
+) -> Option<PolicyDenialDetail> {
+    let entries = match lookup {
+        Ok(entries) => entries,
+        Err(_) => return Some(land_queue_lookup_failed_denial()),
+    };
+    let already_in_land_queue = entries.iter().any(|e| {
+        e.state.is_active() || (e.run_id.as_deref() == Some(run_id) && e.queued_head == head)
+    });
+    if already_in_land_queue {
+        Some(PolicyDenialDetail {
+            code: "already_in_land_queue",
+            bound: "land_queue".to_owned(),
+            reason: "This reviewed head is already queued or settled in The Pass.".to_owned(),
+            required_actor: "operator",
+            next_action: "inspect_land_queue",
+        })
+    } else {
+        None
+    }
+}
+
+fn is_valid_commit_sha(head: &str) -> bool {
+    head.len() == 40 && head.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn live_pr_matches_run_head(
+    pr: &LandingPrInfo,
+    run: &RunRow,
+    profile: &TargetProfile,
+    url: &str,
+    number: u64,
+    head: &str,
+    expected_draft: bool,
+) -> bool {
+    pr.state == PullRequestState::Open
+        && pr.is_draft == expected_draft
+        && pr.number == number
+        && pr.is_cross_repository == Some(false)
+        && pr.url == url
+        && pr.base_ref_name == profile.branch
+        && pr.head_ref_oid == head
+        && run.published_branch.as_deref() == Some(pr.head_ref_name.as_str())
+}
+
+fn explain_target_action_denial(
+    action: &str,
+    owner: &str,
+    profile: &TargetProfile,
+) -> PolicyDenialDetail {
+    if profile.uses_git_queue() {
+        return PolicyDenialDetail {
+            code: "git_queue_target",
+            bound: "land=fast-forward".to_owned(),
+            reason: format!(
+                "Action `{action}` is only supported on forge PR targets; `{}` uses a local Git queue.",
+                profile.repository
+            ),
+            required_actor: "operator",
+            next_action: "use_git_queue_actions",
+        };
+    }
+    if !profile.auto_open_pr && profile.merge.mode != MergeMode::Review {
+        return PolicyDenialDetail {
+            code: "draft_only_repository",
+            bound: "auto_open_pr=false".to_owned(),
+            reason: format!(
+                "Action `{action}` is blocked because `{}` is configured as a draft-only repository (auto_open_pr = false).",
+                profile.repository
+            ),
+            required_actor: "human_owner",
+            next_action: "promote_or_merge_manually_on_github",
+        };
+    }
+    match profile.merge.mode {
+        MergeMode::Manual => PolicyDenialDetail {
+            code: "manual_merge_repository",
+            bound: "merge.mode=manual".to_owned(),
+            reason: format!(
+                "Action `{action}` is blocked because `{}` requires manual human merges (merge.mode = manual).",
+                profile.repository
+            ),
+            required_actor: "human_owner",
+            next_action: "merge_manually_on_github",
+        },
+        MergeMode::Approval => {
+            if person(owner, profile).is_none() {
+                PolicyDenialDetail {
+                    code: "owner_approval_required",
+                    bound: "merge.approvers".to_owned(),
+                    reason: format!(
+                        "Action `{action}` is blocked because operator `{owner}` is not an enrolled person approver for `{}`.",
+                        profile.repository
+                    ),
+                    required_actor: "enrolled_approver",
+                    next_action: "request_enrolled_approver",
+                }
+            } else {
+                PolicyDenialDetail {
+                    code: "approval_policy_not_person_only",
+                    bound: "merge.approvers".to_owned(),
+                    reason: format!(
+                        "Action `{action}` is blocked because `{}` approval policy includes non-person approvers.",
+                        profile.repository
+                    ),
+                    required_actor: "human_owner",
+                    next_action: "merge_manually_on_github",
+                }
+            }
+        }
+        MergeMode::Review => PolicyDenialDetail {
+            code: "unsupported_action",
+            bound: "action".to_owned(),
+            reason: format!(
+                "Action `{action}` is not permitted for `{}`.",
+                profile.repository
+            ),
+            required_actor: "operator",
+            next_action: "check_pr_status",
+        },
+    }
 }
 
 fn is_person_only_approval_forge_target(owner: &str, profile: &TargetProfile) -> bool {
@@ -276,10 +497,15 @@ fn paseo_pr_target_mode(
     if !profile.uses_git_queue() && profile.merge.mode == MergeMode::Review {
         return Ok(PaseoPrTargetMode::Review);
     }
-    if matches!(action, "publish_pr" | "merge_pr" | "resume_pr")
-        && is_person_only_approval_forge_target(owner, profile)
+    if matches!(
+        action,
+        "publish_pr" | "merge_pr" | "resume_pr" | "verify_pr"
+    ) && is_person_only_approval_forge_target(owner, profile)
     {
         return Ok(PaseoPrTargetMode::PersonOnlyApproval);
+    }
+    if is_readonly_verify_action(action) && !profile.uses_git_queue() {
+        return Ok(PaseoPrTargetMode::ReadOnlyVerify);
     }
     bail!("Paseo PR actions require a forge target with review-based merging");
 }
@@ -794,6 +1020,17 @@ impl Controller {
                 .is_none(),
             "A pull request branch update is pending or unresolved for this run; refresh before acting on this PR."
         );
+        if let Some(url) = run.pr_url.as_deref() {
+            if let Ok(pr_ref) = pr_for_repository(url, &profile.repository) {
+                let repo = pr_ref.repo().path().as_str();
+                if let Ok(num) = i64::try_from(pr_ref.number()) {
+                    ensure!(
+                        !self.deps.db.has_pending_pr_close(repo, num, run).await?,
+                        "A pull request close is pending for this run; reconcile before acting on this PR."
+                    );
+                }
+            }
+        }
         if !profile.uses_git_queue() {
             return self.enroll_pr(run, &profile, request).await;
         }
@@ -973,6 +1210,17 @@ impl Controller {
                 .is_none(),
             "A pull request branch update is pending or unresolved for this run; refresh before acting on this PR."
         );
+        if let Some(url) = run.pr_url.as_deref() {
+            if let Ok(pr_ref) = pr_for_repository(url, &profile.repository) {
+                let repo = pr_ref.repo().path().as_str();
+                if let Ok(num) = i64::try_from(pr_ref.number()) {
+                    ensure!(
+                        !self.deps.db.has_pending_pr_close(repo, num, run).await?,
+                        "A pull request close is pending for this run; reconcile before acting on this PR."
+                    );
+                }
+            }
+        }
         let used = recovery::recovery_requests(&self.deps.db, entry.id).await;
         ensure!(
             used < recovery::MAX_RECOVERY_REQUESTS,
@@ -1144,20 +1392,21 @@ impl Controller {
             .git_target(&run.target_id)
             .context("Target not enrolled")?;
         let target_mode = paseo_pr_target_mode(action, &self.deps.config.owner, &profile)?;
+        let readonly_verify = is_readonly_verify_action(action);
         ensure!(
             run.head.as_deref() == Some(head)
                 && !run.is_cancelled()
                 && run.profile_hash == profile.digest(),
             "Run, policy or source head changed"
         );
-        if target_mode == PaseoPrTargetMode::PersonOnlyApproval {
+        if target_mode == PaseoPrTargetMode::PersonOnlyApproval && !readonly_verify {
             ensure!(
                 !is_approval_paseo_excluded_task(&run),
                 "Draft-only or review-only runs cannot use approval-mode Paseo PR actions"
             );
         }
         let cfg = &self.deps.config;
-        if cfg.runtime == order_up_core::config::RuntimeMode::Remote {
+        if cfg.runtime == order_up_core::config::RuntimeMode::Remote && !readonly_verify {
             ensure!(
                 cfg.github_write_enabled && cfg.remote_ci_require_checks,
                 "Hosted PR actions require GitHub writes and required CI checks"
@@ -1175,6 +1424,11 @@ impl Controller {
                 .is_none(),
             "A pull request branch update is pending or unresolved for this run; refresh before acting on this PR."
         );
+        if let Some(url) = run.pr_url.as_deref() {
+            if let Ok(pr_ref) = pr_for_repository(url, &profile.repository) {
+                self.require_pr_not_closing(&run, &pr_ref).await?;
+            }
+        }
         match (target_mode, action) {
             (PaseoPrTargetMode::Review, "publish_pr") if run.stage != "pr_open" => {
                 self.buzz_intake().require_review(&run.id, head).await?;
@@ -1203,7 +1457,7 @@ impl Controller {
             (PaseoPrTargetMode::PersonOnlyApproval, "merge_pr") => {
                 self.approve_and_enqueue_pr(&run, &profile, head).await
             }
-            (_, "publish_pr" | "resume_pr") => {
+            (_, "publish_pr" | "resume_pr" | "verify_pr") => {
                 let url = run
                     .pr_url
                     .as_deref()
@@ -1211,24 +1465,26 @@ impl Controller {
                 let pr_ref = pr_for_repository(url, &profile.repository)?;
                 let repo = pr_ref.repo().path().as_str();
                 let number = pr_ref.number();
-                let _guard = self.draft_edit_locks.lock((repo.to_owned(), number)).await;
+                let _guard = self
+                    .draft_edit_locks
+                    .lock((repo.to_ascii_lowercase(), number))
+                    .await;
+                // A close can finish ambiguously while this action waits for the lock.
+                self.require_pr_not_closing(&run, &pr_ref).await?;
                 let pr = self
                     .deps
                     .github
                     .inspect_pr_for_landing(repo, number)
                     .await?;
                 ensure!(
-                    pr.state == PullRequestState::Open
-                        && pr.is_draft
-                        && pr.number == number
-                        && pr.is_cross_repository == Some(false)
-                        && pr.url == url
-                        && pr.base_ref_name == profile.branch
-                        && pr.head_ref_oid == head
-                        && run.published_branch.as_deref() == Some(pr.head_ref_name.as_str()),
+                    live_pr_matches_run_head(&pr, &run, &profile, url, number, head, true),
                     "Draft, branch or commit changed. Refresh the original run."
                 );
                 if action == "publish_pr" {
+                    ensure!(
+                        target_mode != PaseoPrTargetMode::ReadOnlyVerify,
+                        "Draft-only or manual-merge targets cannot promote PRs via publish_pr"
+                    );
                     Self::exact_proof(&self.deps.db, &run, &profile, head).await?;
                     let pipeline = self.pipeline_context();
                     if profile.post_review_comment {
@@ -1264,6 +1520,7 @@ impl Controller {
                             "Target policy changed or is no longer eligible before promotion"
                         );
                     }
+                    self.require_pr_not_closing(&run, &pr_ref).await?;
                     self.deps.github.mark_pr_ready(repo, number, head).await?;
                     self.deps
                         .db
@@ -1277,23 +1534,61 @@ impl Controller {
                         .await?;
                     return Ok(json!({"status":"ready_for_review","head":head,"pr_url":pr.url}));
                 }
-                if run.issue_id > 0 {
-                    let issue = self.deps.tracker.issue(run.issue_id, None).await?;
-                    ensure!(
-                        super::issue_fingerprint(&issue) == run.fingerprint,
-                        "The task changed. Queue a new run."
-                    );
-                }
+                self.check_resume_issue(&run)
+                    .await
+                    .map_err(|d| anyhow::anyhow!(d.reason))?;
                 let observer = origin.map(|o| order_up_db::paseo_threads::ResumeObserver {
                     owner: o.owner,
                     server_id: o.server_id,
                     agent_id: o.conversation_agent_id,
                 });
-                self.deps.db.resume_pr_verification(run, observer).await?;
+                if readonly_verify {
+                    self.deps.db.verify_retained_pr(run, observer).await?;
+                } else {
+                    self.deps.db.resume_pr_verification(run, observer).await?;
+                }
                 Ok(json!({"status":"verification_queued","head":head,"pr_url":pr.url}))
             }
             _ => bail!("Unsupported PR action"),
         }
+    }
+
+    async fn require_pr_not_closing(&self, run: &RunRow, pr: &PrRef) -> Result<()> {
+        ensure!(
+            !self
+                .deps
+                .db
+                .pr_action_blocked_by_close(pr.repo().path().as_str(), pr.number(), run)
+                .await?,
+            "A pull request close is pending for this run; reconcile before acting on this PR."
+        );
+        Ok(())
+    }
+
+    async fn check_resume_issue(&self, run: &RunRow) -> Result<(), PolicyDenialDetail> {
+        if run.issue_id <= 0 {
+            return Ok(());
+        }
+        let (code, reason, next_action) = match self.deps.tracker.issue(run.issue_id, None).await {
+            Ok(issue) if super::issue_fingerprint(&issue) == run.fingerprint => return Ok(()),
+            Ok(_) => (
+                "issue_changed",
+                "The task changed. Queue a new run.",
+                "enqueue_fresh_run",
+            ),
+            Err(_) => (
+                "issue_unavailable",
+                "Cannot confirm the current task. Refresh before resuming.",
+                "refresh_pr_status",
+            ),
+        };
+        Err(PolicyDenialDetail {
+            code,
+            bound: "run.fingerprint".to_owned(),
+            reason: reason.to_owned(),
+            required_actor: "operator",
+            next_action,
+        })
     }
 
     async fn approve_and_enqueue_pr(
@@ -1421,6 +1716,848 @@ impl Controller {
             "pr_url": pr.url,
             "approved_by": actor
         }))
+    }
+
+    /// Authoritative, read-only PR status and action-specific policy evaluation for `run_pr`.
+    /// Every entry in `permitted_actions` is gated by the same preconditions enforced by
+    /// `apply_pr_action`, `approve_and_enqueue_pr`, and `resume_pr_verification`.
+    pub(super) async fn rpc_pr_status(&self, run_id: &str) -> Result<Value> {
+        ensure!(!run_id.trim().is_empty(), "Missing required field `run_id`");
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(run_id)
+            .await?
+            .context("Run not found")?;
+        let observed_at = order_up_core::format_utc_seconds(self.deps.db.now());
+        let profile = self.git_target(&run.target_id);
+        let owner = &self.deps.config.owner;
+
+        let mut permitted_actions: Vec<&'static str> = Vec::new();
+        let mut denied_actions = serde_json::Map::new();
+
+        let (pr_meta, pr_ref_parsed, land_entry_lookup, active_writer, github_status) =
+            match (profile.as_ref(), run.pr_url.as_deref()) {
+                (Some(prof), Some(url)) => match pr_for_repository(url, &prof.repository) {
+                    Ok(pr_ref) => {
+                        let repo = pr_ref.repo().path().as_str();
+                        let number = pr_ref.number();
+                        let gh = match self.deps.github.inspect_pr_for_landing(repo, number).await {
+                            Ok(info) => (Some(info), "ok"),
+                            Err(_) => (None, "unavailable"),
+                        };
+                        let lq = self
+                            .deps
+                            .db
+                            .latest_land_entry_for_pr(repo, number)
+                            .await
+                            .map_err(|_| ());
+                        let branch =
+                            gh.0.as_ref()
+                                .map(|i| i.head_ref_name.as_str())
+                                .or(run.published_branch.as_deref())
+                                .unwrap_or("");
+                        let conflict = revision_owner_for_status(
+                            self.deps
+                                .db
+                                .runs_in_stages(order_up_db::ACTIVE_STAGES)
+                                .await,
+                            &run.target_id,
+                            url,
+                            branch,
+                        )?;
+                        (gh.0, Some(pr_ref), lq, conflict, gh.1)
+                    }
+                    Err(_) => (None, None, Ok(None), None, "repository_mismatch"),
+                },
+                (Some(_), None) => (None, None, Ok(None), None, "no_pr"),
+                (None, _) => (None, None, Ok(None), None, "target_not_enrolled"),
+            };
+
+        let expected_head = run.head.as_deref();
+        let observed_head = pr_meta.as_ref().map(|i| i.head_ref_oid.as_str());
+        let head_matches = match (expected_head, observed_head) {
+            (Some(exp), Some(obs)) => Value::Bool(exp == obs),
+            _ => Value::Null,
+        };
+
+        let routed_key = run.head.as_deref().map(|h| routed_setting_key(&run.id, h));
+        let routed_bound: Option<Value> = match routed_key {
+            Some(ref k) => self.deps.db.setting_value(k).await.ok().flatten(),
+            None => None,
+        };
+
+        if let Some(ref prof) = profile {
+            let cfg = &self.deps.config;
+            let remote_writes_blocked = cfg.runtime == order_up_core::config::RuntimeMode::Remote
+                && !(cfg.github_write_enabled && cfg.remote_ci_require_checks);
+            let paused = self.git_paused().await.unwrap_or(true);
+            let pending_branch_update = self
+                .deps
+                .db
+                .pending_pr_branch_update(&run.id, run.attempt)
+                .await
+                .map(|v| v.is_some())
+                .unwrap_or(true);
+            let pending_pr_close = match pr_ref_parsed.as_ref() {
+                Some(pr_ref) => self.require_pr_not_closing(&run, pr_ref).await.is_err(),
+                None => false,
+            };
+
+            // Evaluate `revise_draft` capability.
+            if pending_pr_close {
+                denied_actions.insert("revise_draft".to_owned(), pending_close_denial().to_json());
+            } else if let Some(ref conflict) = active_writer {
+                denied_actions.insert(
+                    "revise_draft".to_owned(),
+                    PolicyDenialDetail {
+                        code: "active_writer_conflict",
+                        bound: "revision.lease".to_owned(),
+                        reason: format!(
+                            "An active run ({}) currently owns this PR.",
+                            conflict["identifier"].as_str().unwrap_or("unknown")
+                        ),
+                        required_actor: "operator",
+                        next_action: "wait_for_active_writer",
+                    }
+                    .to_json(),
+                );
+            } else if let Some(ref info) = pr_meta {
+                match crate::pr_revise::check_revisable_pr(
+                    info,
+                    &prof.repository,
+                    &prof.branch,
+                    pr_ref_parsed
+                        .as_ref()
+                        .context("Missing PR identity")?
+                        .number(),
+                ) {
+                    Ok(()) => permitted_actions.push("revise_draft"),
+                    Err(reason) => {
+                        denied_actions.insert(
+                            "revise_draft".to_owned(),
+                            PolicyDenialDetail {
+                                code: "pr_not_revisable",
+                                bound: "pr_revise".to_owned(),
+                                reason,
+                                required_actor: "operator",
+                                next_action: "enqueue_fresh_run",
+                            }
+                            .to_json(),
+                        );
+                    }
+                }
+            }
+
+            // Evaluate `resume_pr` and `verify_pr` first so `publish_pr` / `merge_pr`
+            // denials can recommend `resume_pr` when and only when it is permitted.
+            // Both actions must use a single snapshot of the current tracker issue.
+            let recovery_check = tokio::sync::OnceCell::new();
+            let resume_denial = self
+                .evaluate_resume_or_verify_pr_eligibility(
+                    "resume_pr",
+                    &run,
+                    prof,
+                    owner,
+                    pr_meta.as_ref(),
+                    pr_ref_parsed.as_ref(),
+                    github_status,
+                    remote_writes_blocked,
+                    paused,
+                    pending_branch_update,
+                    pending_pr_close,
+                    &recovery_check,
+                )
+                .await;
+            let resume_permitted = match resume_denial {
+                None => {
+                    permitted_actions.push("resume_pr");
+                    true
+                }
+                Some(denial) => {
+                    denied_actions.insert("resume_pr".to_owned(), denial.to_json());
+                    false
+                }
+            };
+
+            let verify_denial = self
+                .evaluate_resume_or_verify_pr_eligibility(
+                    "verify_pr",
+                    &run,
+                    prof,
+                    owner,
+                    pr_meta.as_ref(),
+                    pr_ref_parsed.as_ref(),
+                    github_status,
+                    false,
+                    paused,
+                    pending_branch_update,
+                    pending_pr_close,
+                    &recovery_check,
+                )
+                .await;
+            match verify_denial {
+                None => permitted_actions.push("verify_pr"),
+                Some(denial) => {
+                    denied_actions.insert("verify_pr".to_owned(), denial.to_json());
+                }
+            }
+
+            let buzz_review_denial =
+                named_buzz_review_denial(self.deps.db.buzz_review(&run.id).await);
+
+            let publish_denial = self
+                .evaluate_publish_pr_eligibility(
+                    &run,
+                    prof,
+                    owner,
+                    pr_meta.as_ref(),
+                    pr_ref_parsed.as_ref(),
+                    github_status,
+                    buzz_review_denial.as_ref(),
+                    remote_writes_blocked,
+                    paused,
+                    pending_branch_update,
+                    pending_pr_close,
+                    resume_permitted,
+                )
+                .await;
+            let publish_permitted = match publish_denial {
+                None => {
+                    permitted_actions.push("publish_pr");
+                    true
+                }
+                Some(denial) => {
+                    denied_actions.insert("publish_pr".to_owned(), denial.to_json());
+                    false
+                }
+            };
+
+            let land_entry_ref = land_entry_lookup
+                .as_ref()
+                .map(|entry| entry.as_ref())
+                .map_err(|_| ());
+            let merge_denial = self
+                .evaluate_merge_pr_eligibility(
+                    &run,
+                    prof,
+                    owner,
+                    pr_meta.as_ref(),
+                    pr_ref_parsed.as_ref(),
+                    land_entry_ref,
+                    github_status,
+                    buzz_review_denial.as_ref(),
+                    routed_bound.as_ref(),
+                    remote_writes_blocked,
+                    paused,
+                    pending_branch_update,
+                    pending_pr_close,
+                    publish_permitted,
+                    resume_permitted,
+                )
+                .await;
+            match merge_denial {
+                None => permitted_actions.push("merge_pr"),
+                Some(denial) => {
+                    denied_actions.insert("merge_pr".to_owned(), denial.to_json());
+                }
+            }
+        }
+
+        let repository_policy = profile.as_ref().map(|p| {
+            json!({
+                "repository": p.repository,
+                "branch": p.branch,
+                "merge_mode": format!("{:?}", p.merge.mode).to_ascii_lowercase(),
+                "auto_open_pr": p.auto_open_pr,
+                "draft_only": !p.auto_open_pr || p.merge.mode == MergeMode::Manual,
+                "uses_git_queue": p.uses_git_queue(),
+                "approvers": p.merge.approvers,
+                "auto_bounds_enabled": p.merge.active_auto_bounds().is_some(),
+                "post_review_comment": p.post_review_comment,
+            })
+        });
+
+        let pr_section = match pr_meta {
+            Some(ref info) => json!({
+                "number": info.number,
+                "url": info.url,
+                "state": info.state.as_str().to_ascii_lowercase(),
+                "draft": info.is_draft,
+                "head_branch": info.head_ref_name,
+                "observed_head": info.head_ref_oid,
+                "expected_head": expected_head,
+                "head_matches": head_matches,
+                "base_branch": info.base_ref_name,
+                "mergeable": info.mergeable,
+                "merge_state_status": info.merge_state_status,
+                "review_decision": info.review_decision,
+                "checks": {
+                    "passed": info.checks.passed,
+                    "pending": info.checks.pending,
+                    "failed": info.checks.failed,
+                },
+                "all_commits_signed": info.all_commits_signed,
+                "unresolved_review_threads": info.unresolved_review_threads,
+            }),
+            None => Value::Null,
+        };
+
+        let land_queue_section = land_entry_lookup.ok().flatten().map(|e| {
+            json!({
+                "id": e.id,
+                "state": e.state.as_str(),
+                "queued_head": e.queued_head,
+                "reason": e.reason,
+            })
+        });
+
+        Ok(json!({
+            "id": run.id,
+            "identifier": run.identifier,
+            "attempt": run.attempt,
+            "stage": run.stage,
+            "head": run.head,
+            "pr_url": run.pr_url,
+            "target_id": run.target_id,
+            "repository": profile.as_ref().map(|p| p.repository.as_str()),
+            "published_branch": run.published_branch,
+            "github_status": github_status,
+            "pr": pr_section,
+            "land_queue": land_queue_section,
+            "repository_policy": repository_policy,
+            "active_revision_owner": active_writer,
+            "auto_merge_routing": routed_bound,
+            "permitted_actions": permitted_actions,
+            "denied_actions": denied_actions,
+            "observed_at": observed_at,
+            "source": "controller",
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_common_pr_action_guards(
+        action: &str,
+        run: &RunRow,
+        profile: &TargetProfile,
+        owner: &str,
+        remote_writes_blocked: bool,
+        paused: bool,
+        pending_branch_update: bool,
+        pending_pr_close: bool,
+    ) -> std::result::Result<(PaseoPrTargetMode, String), PolicyDenialDetail> {
+        let mode = paseo_pr_target_mode(action, owner, profile)
+            .map_err(|_| explain_target_action_denial(action, owner, profile))?;
+        if run.is_cancelled() {
+            return Err(PolicyDenialDetail {
+                code: "run_cancelled",
+                bound: "run.cancel".to_owned(),
+                reason: "Run was cancelled.".to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_new_run",
+            });
+        }
+        let Some(head) = run.head.as_deref().filter(|h| is_valid_commit_sha(h)) else {
+            return Err(PolicyDenialDetail {
+                code: "missing_head",
+                bound: "run.head".to_owned(),
+                reason: "Run does not have a valid 40-hex candidate commit SHA.".to_owned(),
+                required_actor: "operator",
+                next_action: "check_pr_status",
+            });
+        };
+        if run.profile_hash != profile.digest() {
+            return Err(PolicyDenialDetail {
+                code: "policy_changed",
+                bound: "run.profile_hash".to_owned(),
+                reason: "Target policy changed since this run was created.".to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_new_run",
+            });
+        }
+        if mode == PaseoPrTargetMode::PersonOnlyApproval
+            && !is_readonly_verify_action(action)
+            && is_approval_paseo_excluded_task(run)
+        {
+            return Err(PolicyDenialDetail {
+                code: "draft_only_task",
+                bound: "task.kind".to_owned(),
+                reason: "Draft-only or review-only runs cannot use approval-mode Paseo PR actions."
+                    .to_owned(),
+                required_actor: "human_owner",
+                next_action: "review_or_merge_manually_on_github",
+            });
+        }
+        if remote_writes_blocked {
+            return Err(PolicyDenialDetail {
+                code: "hosted_writes_disabled",
+                bound: "runtime.github_write_enabled".to_owned(),
+                reason: "Hosted PR actions require GitHub writes and required CI checks."
+                    .to_owned(),
+                required_actor: "operator",
+                next_action: "check_controller_config",
+            });
+        }
+        if paused {
+            return Err(PolicyDenialDetail {
+                code: "execution_paused",
+                bound: "controller.paused".to_owned(),
+                reason: "Execution is on hold or the builder is reserved.".to_owned(),
+                required_actor: "operator",
+                next_action: "resume_execution_hold",
+            });
+        }
+        if pending_branch_update {
+            return Err(PolicyDenialDetail {
+                code: "pending_branch_update",
+                bound: "pr.update_branch".to_owned(),
+                reason: "A pull request branch update is pending or unresolved for this run."
+                    .to_owned(),
+                required_actor: "operator",
+                next_action: "refresh_pr_status",
+            });
+        }
+        if pending_pr_close {
+            return Err(pending_close_denial());
+        }
+        Ok((mode, head.to_owned()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_resume_or_verify_pr_eligibility(
+        &self,
+        action: &str,
+        run: &RunRow,
+        profile: &TargetProfile,
+        owner: &str,
+        pr_meta: Option<&LandingPrInfo>,
+        pr_ref: Option<&PrRef>,
+        github_status: &str,
+        remote_writes_blocked: bool,
+        paused: bool,
+        pending_branch_update: bool,
+        pending_pr_close: bool,
+        recovery_check: &tokio::sync::OnceCell<Option<PolicyDenialDetail>>,
+    ) -> Option<PolicyDenialDetail> {
+        let (_mode, head) = match Self::evaluate_common_pr_action_guards(
+            action,
+            run,
+            profile,
+            owner,
+            remote_writes_blocked,
+            paused,
+            pending_branch_update,
+            pending_pr_close,
+        ) {
+            Ok(v) => v,
+            Err(denial) => return Some(denial),
+        };
+        let (Some(url), Some(pr_ref)) = (run.pr_url.as_deref(), pr_ref) else {
+            return Some(PolicyDenialDetail {
+                code: "missing_draft_pr",
+                bound: "run.pr_url".to_owned(),
+                reason: "Use the original run with an existing draft PR.".to_owned(),
+                required_actor: "operator",
+                next_action: "check_pr_status",
+            });
+        };
+        let Some(pr) = pr_meta else {
+            return Some(PolicyDenialDetail {
+                code: "github_unavailable",
+                bound: "github.status".to_owned(),
+                reason: format!("Live GitHub PR status is unavailable ({github_status})."),
+                required_actor: "operator",
+                next_action: "refresh_pr_status",
+            });
+        };
+        if !live_pr_matches_run_head(pr, run, profile, url, pr_ref.number(), &head, true) {
+            return Some(PolicyDenialDetail {
+                code: "draft_or_head_changed",
+                bound: "pr.head".to_owned(),
+                reason: "Draft, branch or commit changed. Refresh the original run.".to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_fresh_run",
+            });
+        }
+        recovery_check
+            .get_or_init(|| async {
+                if let Err(err) = self.deps.db.check_pr_resume_eligibility(run).await {
+                    return Some(PolicyDenialDetail {
+                        code: "resume_ineligible",
+                        bound: "run.review_recovery".to_owned(),
+                        reason: err.to_string(),
+                        required_actor: "operator",
+                        next_action: "check_pr_status",
+                    });
+                }
+                self.check_resume_issue(run).await.err()
+            })
+            .await
+            .clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_publish_pr_eligibility(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        owner: &str,
+        pr_meta: Option<&LandingPrInfo>,
+        pr_ref: Option<&PrRef>,
+        github_status: &str,
+        buzz_review_denial: Option<&PolicyDenialDetail>,
+        remote_writes_blocked: bool,
+        paused: bool,
+        pending_branch_update: bool,
+        pending_pr_close: bool,
+        resume_permitted: bool,
+    ) -> Option<PolicyDenialDetail> {
+        let (mode, head) = match Self::evaluate_common_pr_action_guards(
+            "publish_pr",
+            run,
+            profile,
+            owner,
+            remote_writes_blocked,
+            paused,
+            pending_branch_update,
+            pending_pr_close,
+        ) {
+            Ok(v) => v,
+            Err(denial) => return Some(denial),
+        };
+        if mode == PaseoPrTargetMode::PersonOnlyApproval {
+            if let Some(denial) = buzz_review_denial {
+                return Some(denial.clone());
+            }
+        }
+        let next_if_resumable = if resume_permitted {
+            "resume_pr"
+        } else {
+            "enqueue_fresh_run"
+        };
+
+        if run.stage != "pr_open" {
+            if mode == PaseoPrTargetMode::PersonOnlyApproval {
+                return Some(PolicyDenialDetail {
+                    code: "stage_not_pr_open",
+                    bound: "run.stage".to_owned(),
+                    reason: format!(
+                        "Approval targets cannot promote via publish_pr from stage `{}`; only an existing reviewed draft PR in pr_open can be promoted.",
+                        run.stage
+                    ),
+                    required_actor: "operator",
+                    next_action: next_if_resumable,
+                });
+            }
+            // Review mode: `queue_publish` only accepts `ready` (non-feedback) or `publication_attention`.
+            let can_queue = (run.stage == "ready" && run.feedback_parent.is_none())
+                || run.stage == "publication_attention";
+            if !can_queue {
+                return Some(PolicyDenialDetail {
+                    code: "stage_not_publishable",
+                    bound: "run.stage".to_owned(),
+                    reason: format!(
+                        "Run in stage `{}` cannot be published via publish_pr.",
+                        run.stage
+                    ),
+                    required_actor: "operator",
+                    next_action: next_if_resumable,
+                });
+            }
+            if let Err(err) = self.buzz_intake().require_review(&run.id, &head).await {
+                return Some(PolicyDenialDetail {
+                    code: "missing_review_proof",
+                    bound: "review.proof".to_owned(),
+                    reason: err.to_string(),
+                    required_actor: "operator",
+                    next_action: next_if_resumable,
+                });
+            }
+            return None;
+        }
+
+        if let Some(denial) = buzz_review_denial {
+            return Some(denial.clone());
+        }
+        let (Some(url), Some(pr_ref)) = (run.pr_url.as_deref(), pr_ref) else {
+            return Some(PolicyDenialDetail {
+                code: "missing_draft_pr",
+                bound: "run.pr_url".to_owned(),
+                reason: "Use the original run with an existing draft PR.".to_owned(),
+                required_actor: "operator",
+                next_action: "check_pr_status",
+            });
+        };
+        let Some(pr) = pr_meta else {
+            return Some(PolicyDenialDetail {
+                code: "github_unavailable",
+                bound: "github.status".to_owned(),
+                reason: format!("Live GitHub PR status is unavailable ({github_status})."),
+                required_actor: "operator",
+                next_action: "refresh_pr_status",
+            });
+        };
+        if pr.state == PullRequestState::Open && !pr.is_draft && pr.head_ref_oid == head {
+            return Some(PolicyDenialDetail {
+                code: "pr_already_ready",
+                bound: "pr.draft".to_owned(),
+                reason: "PR is already promoted and ready for review.".to_owned(),
+                required_actor: "human_owner",
+                next_action: "merge_pr",
+            });
+        }
+        if !live_pr_matches_run_head(pr, run, profile, url, pr_ref.number(), &head, true) {
+            return Some(PolicyDenialDetail {
+                code: "stale_revision",
+                bound: "pr.head".to_owned(),
+                reason: "Draft, branch or commit changed. Refresh the original run.".to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_fresh_run",
+            });
+        }
+        if let Err(err) = Self::exact_proof(&self.deps.db, run, profile, &head).await {
+            return Some(PolicyDenialDetail {
+                code: "missing_review_proof",
+                bound: "review.proof".to_owned(),
+                reason: err.to_string(),
+                required_actor: "operator",
+                next_action: next_if_resumable,
+            });
+        }
+        None
+    }
+
+    async fn evaluate_dequeued_recovery_denial(
+        &self,
+        entry: &LandQueueEntry,
+        profile: &TargetProfile,
+        url: &str,
+        pr: &LandingPrInfo,
+    ) -> Option<PolicyDenialDetail> {
+        use crate::land_queue::merge_recovery as recovery;
+        let reason = entry
+            .failure_card
+            .as_ref()
+            .map(|c| c.summary.as_str())
+            .unwrap_or(entry.reason.as_str());
+        if !recovery::recoverable_reason(reason) {
+            return Some(PolicyDenialDetail {
+                code: "dequeued_not_recoverable",
+                bound: "land_queue.recovery".to_owned(),
+                reason: "The landing was dequeued for a reason that needs a fix or fresh review before merging."
+                    .to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_fresh_run",
+            });
+        }
+        let Some(rebased) = entry.rebased_head.as_deref() else {
+            return Some(PolicyDenialDetail {
+                code: "dequeued_not_recoverable",
+                bound: "land_queue.recovery".to_owned(),
+                reason: "No controller rebase was recorded for this dequeued landing.".to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_fresh_run",
+            });
+        };
+        if entry.patch_id.is_none() {
+            return Some(PolicyDenialDetail {
+                code: "dequeued_not_recoverable",
+                bound: "land_queue.recovery".to_owned(),
+                reason: "No patch identity was recorded for this dequeued landing.".to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_fresh_run",
+            });
+        }
+        let used = recovery::recovery_requests(&self.deps.db, entry.id).await;
+        if used >= recovery::MAX_RECOVERY_REQUESTS {
+            return Some(PolicyDenialDetail {
+                code: "recovery_limit_reached",
+                bound: "land_queue.recovery".to_owned(),
+                reason: format!(
+                    "Recovery limit reached ({used} of {}). A person must inspect the PR and queue it again.",
+                    recovery::MAX_RECOVERY_REQUESTS
+                ),
+                required_actor: "human_owner",
+                next_action: "inspect_land_queue",
+            });
+        }
+        if !(pr.url == url
+            && pr.state == PullRequestState::Open
+            && !pr.is_draft
+            && pr.is_cross_repository == Some(false)
+            && pr.base_ref_name == profile.branch
+            && pr.head_ref_name == entry.branch
+            && pr.head_ref_oid == rebased)
+        {
+            return Some(PolicyDenialDetail {
+                code: "stale_revision",
+                bound: "pr.head".to_owned(),
+                reason: "PR head or branch no longer matches the controller's recorded rebase for recovery."
+                    .to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_fresh_run",
+            });
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_merge_pr_eligibility(
+        &self,
+        run: &RunRow,
+        profile: &TargetProfile,
+        owner: &str,
+        pr_meta: Option<&LandingPrInfo>,
+        pr_ref: Option<&PrRef>,
+        land_entry_lookup: std::result::Result<Option<&LandQueueEntry>, ()>,
+        github_status: &str,
+        buzz_review_denial: Option<&PolicyDenialDetail>,
+        routed_bound: Option<&Value>,
+        remote_writes_blocked: bool,
+        paused: bool,
+        pending_branch_update: bool,
+        pending_pr_close: bool,
+        publish_permitted: bool,
+        resume_permitted: bool,
+    ) -> Option<PolicyDenialDetail> {
+        let (mode, head) = match Self::evaluate_common_pr_action_guards(
+            "merge_pr",
+            run,
+            profile,
+            owner,
+            remote_writes_blocked,
+            paused,
+            pending_branch_update,
+            pending_pr_close,
+        ) {
+            Ok(v) => v,
+            Err(denial) => return Some(denial),
+        };
+        if self.deps.config.land_dry_run {
+            return Some(PolicyDenialDetail {
+                code: "land_dry_run",
+                bound: "controller.land_dry_run".to_owned(),
+                reason: "Landing is in dry-run mode. No live merge can be requested.".to_owned(),
+                required_actor: "operator",
+                next_action: "check_controller_config",
+            });
+        }
+        if let Some(routed) = routed_bound {
+            return Some(PolicyDenialDetail {
+                code: "policy_bound_human_merge_required",
+                bound: routed["bound"].as_str().unwrap_or("auto_bounds").to_owned(),
+                reason: routed["reason"]
+                    .as_str()
+                    .unwrap_or("Auto-merge bound requires human merge.")
+                    .to_owned(),
+                required_actor: "human_owner",
+                next_action: "merge_manually_on_github",
+            });
+        }
+        let next_if_resumable = if resume_permitted {
+            "resume_pr"
+        } else {
+            "enqueue_fresh_run"
+        };
+        if let Some(denial) = buzz_review_denial {
+            return Some(denial.clone());
+        }
+        if mode == PaseoPrTargetMode::PersonOnlyApproval && run.stage != "pr_open" {
+            return Some(PolicyDenialDetail {
+                code: "stage_not_pr_open",
+                bound: "run.stage".to_owned(),
+                reason: format!(
+                    "Approval targets cannot merge via merge_pr from stage `{}`; only an eligible reviewed PR in pr_open can be approved and enqueued.",
+                    run.stage
+                ),
+                required_actor: "operator",
+                next_action: next_if_resumable,
+            });
+        }
+        if let Err(err) = Self::exact_proof(&self.deps.db, run, profile, &head).await {
+            return Some(PolicyDenialDetail {
+                code: "missing_review_proof",
+                bound: "review.proof".to_owned(),
+                reason: err.to_string(),
+                required_actor: "operator",
+                next_action: next_if_resumable,
+            });
+        }
+        let (Some(url), Some(pr_ref)) = (run.pr_url.as_deref(), pr_ref) else {
+            return Some(PolicyDenialDetail {
+                code: "missing_pr",
+                bound: "run.pr_url".to_owned(),
+                reason: "Use the original run with an existing PR.".to_owned(),
+                required_actor: "operator",
+                next_action: "check_pr_status",
+            });
+        };
+        let Some(pr) = pr_meta else {
+            return Some(PolicyDenialDetail {
+                code: "github_unavailable",
+                bound: "github.status".to_owned(),
+                reason: format!("Live GitHub PR status is unavailable ({github_status})."),
+                required_actor: "operator",
+                next_action: "refresh_pr_status",
+            });
+        };
+        if pr.state == PullRequestState::Open && pr.is_draft {
+            return Some(PolicyDenialDetail {
+                code: "pr_is_draft",
+                bound: "pr.draft".to_owned(),
+                reason: "PR is still a draft. Promote it with publish_pr before requesting human approval.".to_owned(),
+                required_actor: "operator",
+                next_action: if publish_permitted {
+                    "publish_pr"
+                } else {
+                    next_if_resumable
+                },
+            });
+        }
+        if mode == PaseoPrTargetMode::PersonOnlyApproval {
+            let repo = pr_ref.repo().path().as_str();
+            let number = pr_ref.number();
+            let latest_entry = match land_entry_lookup {
+                Ok(entry) => entry,
+                Err(()) => return Some(land_queue_lookup_failed_denial()),
+            };
+            if let Some(entry) = latest_entry.filter(|entry| {
+                entry.run_id.as_deref() == Some(run.id.as_str())
+                    && entry.queued_head == head
+                    && entry.state == order_up_core::land_queue::LandQueueState::Dequeued
+            }) {
+                return self
+                    .evaluate_dequeued_recovery_denial(entry, profile, url, pr)
+                    .await;
+            }
+            if !live_pr_matches_run_head(pr, run, profile, url, pr_ref.number(), &head, false) {
+                return Some(PolicyDenialDetail {
+                    code: "stale_revision",
+                    bound: "pr.head".to_owned(),
+                    reason: "PR head or branch changed from the reviewed commit.".to_owned(),
+                    required_actor: "operator",
+                    next_action: "enqueue_fresh_run",
+                });
+            }
+            let entries_lookup = self
+                .deps
+                .db
+                .read_handle()
+                .list_land_queue(Some(repo), Some(number), None, false, 1)
+                .await;
+            return land_queue_entries_denial(entries_lookup, &run.id, &head);
+        }
+        if !live_pr_matches_run_head(pr, run, profile, url, pr_ref.number(), &head, false) {
+            return Some(PolicyDenialDetail {
+                code: "stale_revision",
+                bound: "pr.head".to_owned(),
+                reason: "PR head or branch changed from the reviewed commit.".to_owned(),
+                required_actor: "operator",
+                next_action: "enqueue_fresh_run",
+            });
+        }
+        None
     }
 
     pub(super) async fn rpc_git_enqueue(
@@ -1661,6 +2798,24 @@ mod tests {
     use order_up_adapters::error::AdapterError;
 
     #[test]
+    fn revision_status_distinguishes_unavailable_ownership_from_no_owner() {
+        let status = |snapshot| {
+            revision_owner_for_status(
+                snapshot,
+                "demo",
+                "https://github.com/acme/demo/pull/7",
+                "order-up/demo",
+            )
+        };
+        let unavailable = order_up_core::OrderUpError::Database("private diagnostic".into());
+        assert_eq!(
+            status(Err(unavailable)).unwrap_err().to_string(),
+            "Active revision ownership unavailable"
+        );
+        assert_eq!(status(Ok(Vec::new())).unwrap(), None);
+    }
+
+    #[test]
     fn enrollment_binds_the_normalized_pr_to_the_configured_repository() {
         let url = "https://github.com/Acme/Tool.Kit/pull/42/";
         let pr = pr_for_repository(url, "ACME/tool.kit").unwrap();
@@ -1845,6 +3000,132 @@ mod tests {
                     "{label} ({action}) unexpectedly returned: {err}"
                 );
             }
+            if profile.uses_git_queue() {
+                assert!(
+                    paseo_pr_target_mode("verify_pr", owner, &profile).is_err(),
+                    "{label} (verify_pr) must refuse git queue target"
+                );
+            } else {
+                assert_eq!(
+                    paseo_pr_target_mode("verify_pr", owner, &profile).unwrap(),
+                    PaseoPrTargetMode::ReadOnlyVerify,
+                    "{label} (verify_pr) must map to ReadOnlyVerify on forge target"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn named_buzz_review_denial_fails_closed_on_binding_and_lookup_error() {
+        assert_eq!(named_buzz_review_denial::<(), &str>(Ok(None)), None);
+
+        let bound = named_buzz_review_denial::<(), &str>(Ok(Some(())))
+            .expect("existing named buzz_review must deny");
+        assert_eq!(bound.code, "named_buzz_review");
+        assert_eq!(bound.bound, "buzz.review");
+        assert_eq!(bound.required_actor, "human_owner");
+
+        let err = named_buzz_review_denial::<(), &str>(Err("sqlite locked: /private/path.db"))
+            .expect("buzz_review lookup failure must fail closed");
+        assert_eq!(err.code, "buzz_review_lookup_failed");
+        assert_eq!(err.bound, "buzz.review");
+        assert_eq!(err.required_actor, "operator");
+        assert_eq!(err.next_action, "refresh_pr_status");
+        assert!(
+            !err.reason.contains("/private/path.db") && !err.reason.contains("sqlite"),
+            "lookup failure denial must not leak raw DB diagnostics: {}",
+            err.reason
+        );
+    }
+
+    #[test]
+    fn land_queue_entries_denial_fails_closed_on_lookup_error_and_detects_active_or_settled() {
+        use order_up_core::land_queue::LandQueueState;
+
+        let make_entry =
+            |run_id: Option<&str>, queued_head: &str, state: LandQueueState| LandQueueEntry {
+                id: 7,
+                repository: "example/demo".into(),
+                target_id: "demo".into(),
+                pr_number: 42,
+                pr_url: "https://github.com/example/demo/pull/42".into(),
+                branch: "order-up/feat".into(),
+                base_branch: "main".into(),
+                queued_head: queued_head.into(),
+                rebased_head: None,
+                patch_id: None,
+                run_id: run_id.map(str::to_owned),
+                state,
+                reason: String::new(),
+                failing_checks: Vec::new(),
+                failure_card: None,
+                batch_id: None,
+                queued_by: "person:operator".into(),
+                queued_at: "2027-01-01T00:00:00Z".into(),
+                updated_at: "2027-01-01T00:00:00Z".into(),
+                depends_on_pr: None,
+                stack_base: None,
+            };
+
+        let head = "a".repeat(40);
+        let other_head = "b".repeat(40);
+
+        let err = land_queue_entries_denial::<&str>(
+            Err("database disk image is malformed"),
+            "run-1",
+            &head,
+        )
+        .expect("land queue lookup error must fail closed");
+        assert_eq!(err.code, "land_queue_lookup_failed");
+        assert_eq!(err.bound, "land_queue");
+        assert_eq!(err.next_action, "refresh_pr_status");
+        assert!(
+            !err.reason.contains("malformed"),
+            "lookup failure denial must not leak raw DB diagnostics: {}",
+            err.reason
+        );
+
+        assert_eq!(
+            land_queue_entries_denial::<&str>(Ok(Vec::new()), "run-1", &head),
+            None
+        );
+
+        let active = land_queue_entries_denial::<&str>(
+            Ok(vec![make_entry(
+                Some("other-run"),
+                &other_head,
+                LandQueueState::Queued,
+            )]),
+            "run-1",
+            &head,
+        )
+        .expect("active land queue entry must deny");
+        assert_eq!(active.code, "already_in_land_queue");
+        assert_eq!(active.bound, "land_queue");
+
+        let settled_same_head = land_queue_entries_denial::<&str>(
+            Ok(vec![make_entry(
+                Some("run-1"),
+                &head,
+                LandQueueState::Merged,
+            )]),
+            "run-1",
+            &head,
+        )
+        .expect("settled entry for same run and head must deny");
+        assert_eq!(settled_same_head.code, "already_in_land_queue");
+
+        assert_eq!(
+            land_queue_entries_denial::<&str>(
+                Ok(vec![make_entry(
+                    Some("run-1"),
+                    &other_head,
+                    LandQueueState::Dequeued,
+                )]),
+                "run-1",
+                &head,
+            ),
+            None
+        );
     }
 }

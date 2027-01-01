@@ -34,6 +34,7 @@ pub mod pr_advance;
 pub mod provider_onboarding;
 pub mod repair_events;
 pub mod review_disputes;
+pub mod review_recovery;
 pub mod rounds;
 pub mod runtime_trace;
 pub mod sandbox;

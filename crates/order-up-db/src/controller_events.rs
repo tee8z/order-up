@@ -2284,6 +2284,39 @@ pub(crate) async fn mint_token(
     })
 }
 
+/// Compute the persisted SHA-256 hash for a minted observer token so callers
+/// can track and revoke a single unit's token without storing the raw secret.
+pub fn observer_token_hash(token: &str) -> String {
+    token_hash(token)
+}
+
+/// Revoke a single observer token by its persisted `token_hash` without
+/// affecting sibling review units sharing the same `(run_id, attempt)`.
+pub(crate) async fn revoke_token_by_hash(
+    conn: &mut SqliteConnection,
+    hash: &str,
+    revoked_at: &str,
+) -> Result<bool, order_up_core::OrderUpError> {
+    if !has_table(conn, "controller_event_tokens")
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(false);
+    }
+    let res = sqlx::query(
+        "UPDATE controller_event_tokens
+         SET revoked_at = ?
+         WHERE token_hash = ?
+           AND revoked_at IS NULL",
+    )
+    .bind(revoked_at)
+    .bind(hash)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub(crate) async fn revoke_tokens_for_run(
     conn: &mut SqliteConnection,
     run_id: &str,

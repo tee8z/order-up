@@ -7,6 +7,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
+use order_up_adapters::tracker::{CreateIssueRequest, Issue, Project, Tracker};
+use order_up_adapters::{AdapterError, AdapterResult};
 use order_up_board::units::Units;
 use order_up_board::web::Config as BuilderConfig;
 use order_up_controller::paseo_origin::{
@@ -1030,6 +1032,54 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
     close_writer(writer).await;
 }
 
+// A retained tracker-backed run needs a real issue snapshot for recovery.
+// Any mutation of that issue during a status request is a test failure.
+struct ApprovalTracker(std::sync::Mutex<Option<Issue>>);
+
+#[async_trait::async_trait]
+impl Tracker for ApprovalTracker {
+    async fn projects(&self) -> AdapterResult<Vec<Project>> {
+        Ok(vec![Project {
+            id: 1,
+            identifier: "GK".into(),
+            name: None,
+        }])
+    }
+
+    async fn issues(&self) -> AdapterResult<Vec<Issue>> {
+        Ok(self.0.lock().unwrap().iter().cloned().collect())
+    }
+
+    async fn issue(&self, id: i64, _: Option<&[Project]>) -> AdapterResult<Issue> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|issue| issue.id == id)
+            .cloned()
+            .ok_or_else(|| AdapterError::refused(Some(404), "issue unavailable"))
+    }
+
+    async fn comment(&self, _: i64, _: &str) -> AdapterResult<Value> {
+        panic!("unexpected tracker comment")
+    }
+    async fn update_status(&self, _: i64, _: i64, _: &str) -> AdapterResult<Issue> {
+        panic!("unexpected tracker status change")
+    }
+    async fn create_issue(&self, _: &CreateIssueRequest) -> AdapterResult<Issue> {
+        panic!("unexpected tracker issue creation")
+    }
+    async fn resolve(&self, _: &str) -> AdapterResult<Value> {
+        panic!("unexpected tracker resolution")
+    }
+    async fn link(&self, _: &str, _: &str) -> AdapterResult<Value> {
+        panic!("unexpected tracker link")
+    }
+    async fn created_with(&self, _: i64, _: &str, _: &str, _: &str) -> AdapterResult<Vec<Issue>> {
+        Ok(Vec::new())
+    }
+}
+
 #[derive(Clone)]
 struct StubApprovalPrGitHub {
     pr: Arc<std::sync::Mutex<order_up_adapters::github::LandingPrInfo>>,
@@ -1274,6 +1324,8 @@ approvers = ["person:tee8z"]
     cfg.github_write_enabled = true;
     cfg.remote_ci_require_checks = true;
     let mut deps = ControllerDeps::production(cfg, Arc::new(write_db.clone())).unwrap();
+    let tracker = Arc::new(ApprovalTracker(std::sync::Mutex::new(None)));
+    deps.tracker = tracker.clone();
     deps.github = Arc::new(stub_github.clone());
     let controller = Arc::new(Controller::new(deps));
 
@@ -1508,6 +1560,186 @@ approvers = ["person:tee8z"]
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].queued_by, "person:tee8z");
     assert_eq!(active[0].queued_head, head_1);
+
+    // 5. Verify `GET /api/v1/runs/{id}/pr-status` aligns advertised actions with RPC preconditions
+    //    for a `needs_you` run after a verified `missing_socket` reviewer escalation.
+    let issue: Issue = serde_json::from_value(json!({
+        "id": 901, "identifier": "GK-306", "project_id": 1, "title": "Infra escalate PR",
+        "description": "Repro GK #306", "status": "active"
+    }))
+    .unwrap();
+    let infra_run = write_db
+        .insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: issue.id,
+            identifier: issue.identifier.clone(),
+            title: issue.title.clone(),
+            instructions: issue.description.clone().unwrap(),
+            fingerprint: order_up_controller::controller::issue_fingerprint(&issue),
+            target_id: "demo".into(),
+            profile_hash: profile.digest(),
+            stage_id: String::new(),
+            stage_hash: Some("stage-hash".into()),
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "needs_you".into(),
+            initial_summary: "The independent review needs attention.\nmissing_socket".into(),
+        })
+        .await
+        .unwrap();
+    let infra_id = infra_run.run_id;
+    let infra_branch = "order-up/gk-306";
+    let infra_url = "https://github.com/acme/demo/pull/42";
+    write_db
+        .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: infra_id.clone(),
+            base: Some("b".repeat(40)),
+            head: Some(head_1.clone()),
+            tree: Some("c".repeat(40)),
+            pr_url: Some(infra_url.into()),
+            published_branch: Some(infra_branch.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let saved_pr = stub_github.pr.lock().unwrap().clone();
+    {
+        let mut pr = stub_github.pr.lock().unwrap();
+        pr.is_draft = true;
+        pr.head_ref_name = infra_branch.into();
+        pr.head_ref_oid = head_1.clone();
+    }
+    let infra_row = write_db
+        .read_handle()
+        .run_by_id(&infra_id)
+        .await
+        .unwrap()
+        .unwrap();
+    write_db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: infra_id.clone(),
+            attempt: infra_row.attempt,
+            round: 1,
+            kind: "quick".into(),
+            head: Some(head_1.clone()),
+            started: infra_row.updated.clone(),
+            finished: Some(infra_row.updated.clone()),
+            outcome: Some("pass".into()),
+            detail: None,
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+    write_db
+        .record_round(order_up_db::RecordRoundRequest {
+            run_id: infra_id.clone(),
+            attempt: infra_row.attempt,
+            round: 1,
+            kind: "review".into(),
+            head: Some(head_1.clone()),
+            started: infra_row.updated.clone(),
+            finished: Some(infra_row.updated.clone()),
+            outcome: Some("escalate".into()),
+            detail: Some(
+                json!({
+                    "verdict": {
+                        "verdict": "escalate",
+                        "findings": [{
+                            "severity": "blocker",
+                            "file": "",
+                            "line": 0,
+                            "summary": "buzz-job-git failed with missing_socket"
+                        }],
+                        "test_integrity": {
+                            "weakened": false,
+                            "hardcoded_or_special_cased": false,
+                            "notes": ""
+                        },
+                        "within_task_scope": true
+                    }
+                })
+                .to_string(),
+            ),
+            reviewer_provider: Some("codex".into()),
+        })
+        .await
+        .unwrap();
+
+    // The same HTTP endpoint must deny both actions while tracker evidence
+    // is missing or stale, then advertise them on the unmodified task.
+    let mut changed = issue.clone();
+    changed.description = Some("Different acceptance criteria".into());
+    for (record, denial) in [
+        (None, "issue_unavailable"),
+        (Some(changed), "issue_changed"),
+    ] {
+        *tracker.0.lock().unwrap() = record;
+        let (st, denied) = send_req(
+            &app,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/runs/{infra_id}/pr-status"))
+                .header(header::HOST, "127.0.0.1:4173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        for action in ["resume_pr", "verify_pr"] {
+            assert_eq!(denied["denied_actions"][action]["code"], denial, "{denied}");
+            assert!(!denied["permitted_actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(action)));
+        }
+    }
+    *tracker.0.lock().unwrap() = Some(issue);
+    let (st, pr_status) = send_req(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/runs/{infra_id}/pr-status"))
+            .header(header::HOST, "127.0.0.1:4173")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={pr_status}");
+    assert_eq!(pr_status["id"], infra_id);
+    assert_eq!(pr_status["source"], "controller");
+    assert_eq!(pr_status["github_status"], "ok");
+    let actions: Vec<&str> = pr_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(actions.contains(&"resume_pr"), "pr_status={pr_status}");
+    assert!(actions.contains(&"verify_pr"), "pr_status={pr_status}");
+    assert!(!actions.contains(&"publish_pr"), "pr_status={pr_status}");
+    assert!(!actions.contains(&"merge_pr"), "pr_status={pr_status}");
+    assert_eq!(
+        pr_status["denied_actions"]["publish_pr"]["code"],
+        "stage_not_pr_open"
+    );
+    assert_eq!(
+        pr_status["denied_actions"]["merge_pr"]["code"],
+        "stage_not_pr_open"
+    );
+
+    let (st, pub_err) = send_req(
+        &app,
+        loopback_post(
+            "/api/v1/rpc",
+            &json!({"action": "publish_pr", "run_id": infra_id, "head": head_1}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={pub_err}");
+    *stub_github.pr.lock().unwrap() = saved_pr;
 
     let receipt_raw = write_db
         .setting_value(&format!(
