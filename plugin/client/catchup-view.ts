@@ -292,10 +292,10 @@ function firstPrUrl(prs: readonly string[] | null | undefined): string | null {
   return null;
 }
 
-function prShortLabel(url: string | null): string | null {
+function prShortLabel(url: string | null, fallback: string | null): string | null {
   if (!url) return null;
   const match = /\/pull\/(\d+)/.exec(url);
-  return match ? `PR #${match[1]}` : "PR open";
+  return match ? `PR #${match[1]}` : fallback;
 }
 
 export function normalizeProjectKey(label: string): string {
@@ -783,7 +783,7 @@ export function buildCatchupBoard(input: {
     });
   }
 
-  // 4. Open PR / review workstreams & merged/live workstreams from today.
+  // 4. Open PRs, active reviews and today's completed workstreams.
   for (const { projectKey, projectLabel, row } of allWorkstreams) {
     if (projectFilter && projectKey !== projectFilter) continue;
     if (row.runId && coveredRunIds.has(row.runId)) continue;
@@ -797,10 +797,12 @@ export function buildCatchupBoard(input: {
     );
     const { checkedAtMs, checkedWatermarkId } = lookupCheckedState(catchupState, [key]);
 
-    if (stage === "review" || stage === "pr") {
+    // Both verdicts finish a standalone review. Neither tells us the PR's state.
+    const completedReview = stage === "review" && row.status === "done";
+    if (!completedReview && (stage === "review" || stage === "pr")) {
       if (row.issueRef) coveredIssueRefs.add(row.issueRef);
       if (row.runId) coveredRunIds.add(row.runId);
-      const prTag = prShortLabel(prUrl);
+      const prTag = prShortLabel(prUrl, "PR open");
       const watermarkId = buildCardWatermarkId({
         activityMs: movedMs,
         stage,
@@ -851,40 +853,48 @@ export function buildCatchupBoard(input: {
       continue;
     }
 
-    if ((stage === "merged" || stage === "live") && movedMs >= dayStartMs) {
+    if ((completedReview || stage === "merged" || stage === "live") && movedMs >= dayStartMs) {
       if (row.issueRef) coveredIssueRefs.add(row.issueRef);
       if (row.runId) coveredRunIds.add(row.runId);
-      const prTag = prShortLabel(prUrl);
+      const prTag = prShortLabel(prUrl, completedReview ? null : "PR open");
       cards.push({
         key,
         bucket: "done_today",
         priority: 5,
         containerKey: projectKey,
         containerLabel: projectLabel,
-        actor: { name: stage === "live" ? "Live" : "Merged", badge: prTag, kind: "station" },
         title: row.title,
         subtitle: null,
         context: row.issueRef,
-        statusLine:
-          stage === "live" && row.deployedTo
+        ...(completedReview ? {
+          actor: { name: "Review complete", badge: prTag, kind: "station" },
+          statusLine: prTag ? `${prTag} · Review complete` : "Review complete",
+          statusTone: "muted",
+          receipt: null,
+          receiptSource: null,
+          checkedAtMs: null,
+        } as const : {
+          actor: { name: stage === "live" ? "Live" : "Merged", badge: prTag, kind: "station" },
+          statusLine: stage === "live" && row.deployedTo
             ? `Live on ${row.deployedTo}`
             : prTag
               ? `${prTag} · Merged`
               : "Merged today",
-        statusTone: "success",
-        receipt: row.deployedTo
-          ? `Deployed to ${row.deployedTo}.`
-          : prTag
-            ? `${prTag} merged to default branch.`
-            : "Completed today.",
-        receiptSource: "status",
+          statusTone: "success",
+          receipt: row.deployedTo
+            ? `Deployed to ${row.deployedTo}.`
+            : prTag
+              ? `${prTag} merged to default branch.`
+              : "Completed today.",
+          receiptSource: "status",
+          checkedAtMs,
+        } as const),
         activityMs: movedMs,
         workStartedAtMs: null,
         waitingSinceMs: null,
         ageText: formatAgeMs(movedMs, nowMs),
         unseen: false,
         canCheck: false,
-        checkedAtMs,
         agentId: null,
         runId: row.runId,
         issueRef: row.issueRef,
