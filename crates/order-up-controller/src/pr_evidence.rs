@@ -434,7 +434,13 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         rows.push(("`lint-proof`".to_owned(), status, detail_text));
     }
 
-    // Browser acceptance criteria verdicts from verifier_result.
+    // Browser acceptance criteria verdicts & sanitized visual QA artifact refs from verifier_result.
+    let browser_visual_refs: Vec<order_up_core::visual_qa::BrowserVisualArtifactRef> =
+        verifier_result
+            .as_ref()
+            .and_then(|v| v.get("browser_visual_refs"))
+            .and_then(|raw| serde_json::from_value(raw.clone()).ok())
+            .unwrap_or_default();
     if let Some(browser_obj) = verifier_result
         .as_ref()
         .and_then(|v| v.get("browser"))
@@ -449,10 +455,29 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         for (criterion, step) in sorted {
             let status = if step == 0 { "PASS" } else { "FAIL" };
             checks.insert(format!("browser/{criterion}"), status);
+            let crit_frames: Vec<&order_up_core::visual_qa::BrowserVisualArtifactRef> =
+                browser_visual_refs
+                    .iter()
+                    .filter(|r| r.criterion == criterion)
+                    .collect();
+            let detail = if crit_frames.is_empty() {
+                format!("`step: {step}`")
+            } else {
+                let dims = crit_frames
+                    .iter()
+                    .rev()
+                    .find_map(|r| r.width.zip(r.height))
+                    .map(|(w, h)| format!(" ({w}×{h})"))
+                    .unwrap_or_default();
+                format!(
+                    "`step: {step}` · {} visual frame(s){dims}",
+                    crit_frames.len()
+                )
+            };
             rows.push((
                 format!("`browser` · `{}`", sanitize_cell(criterion)),
                 status,
-                format!("`step: {step}`"),
+                detail,
             ));
         }
     }
@@ -737,6 +762,31 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
     out.push_str("| Check | Status | Details |\n| --- | --- | --- |\n");
     for (check, status, details) in rows {
         out.push_str(&format!("| {check} | {status} | {details} |\n"));
+    }
+
+    if !browser_visual_refs.is_empty() {
+        out.push_str("\n### Visual Browser QA Evidence\n\n");
+        out.push_str("| Criterion | Outcome | Frame | Format | Artifact |\n| --- | --- | --- | --- | --- |\n");
+        for item in browser_visual_refs
+            .iter()
+            .take(order_up_core::visual_qa::MAX_VISUAL_ARTIFACTS_PER_RUN)
+        {
+            let dims = match (item.width, item.height) {
+                (Some(w), Some(h)) => format!("{w}×{h}"),
+                _ => "—".to_owned(),
+            };
+            let sha_prefix = &item.sha256[..item.sha256.len().min(12)];
+            out.push_str(&format!(
+                "| `{}` | {} | `{}` (step {}) | `{}` ({dims}, {} B) | `{}` (`sha256:{sha_prefix}`) |\n",
+                sanitize_cell(&item.criterion),
+                item.outcome.as_str().to_ascii_uppercase(),
+                item.kind.as_str(),
+                item.step,
+                item.mime.as_str(),
+                item.byte_len,
+                sanitize_cell(&item.artifact_id),
+            ));
+        }
     }
 
     render_acceptance(&mut out, instructions, &checks, input.evidence_unavailable);
@@ -2015,6 +2065,80 @@ mod tests {
             body.contains(
                 "Scheduled test-suite weeding cleanup proposals always open as draft PRs"
             ),
+            "body:\n{body}"
+        );
+    }
+
+    #[test]
+    fn renders_visual_browser_qa_evidence_refs_without_raw_bytes_or_paths() {
+        let records = PrEvidenceRecords {
+            rounds: vec![],
+            verifier_inputs: None,
+            verifier_result: Some(
+                json!({
+                    "phase": "verification",
+                    "browser": { "checkout-flow": 0 },
+                    "browser_visual_refs": [
+                        {
+                            "artifact_id": "vis-0123456789abcdef01234567",
+                            "criterion": "checkout-flow",
+                            "step": 1,
+                            "kind": "keyframe",
+                            "outcome": "pass",
+                            "mime": "image/jpeg",
+                            "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                            "byte_len": 12400,
+                            "width": 1280,
+                            "height": 720
+                        },
+                        {
+                            "artifact_id": "vis-fedcba9876543210fedcba98",
+                            "criterion": "checkout-flow",
+                            "step": 3,
+                            "kind": "final",
+                            "outcome": "pass",
+                            "mime": "image/jpeg",
+                            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                            "byte_len": 15800,
+                            "width": 1280,
+                            "height": 720
+                        }
+                    ]
+                })
+                .to_string(),
+            ),
+        };
+        let body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Update checkout UI",
+                identifier: "UI-7",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Staging",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(2),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
+            },
+            "[AC-ui] Checkout renders cleanly [check:browser/checkout-flow]",
+        );
+        assert!(
+            body.contains(
+                "| `browser` · `checkout-flow` | PASS | `step: 0` · 2 visual frame(s) (1280×720) |"
+            ),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains("### Visual Browser QA Evidence"),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains("| `checkout-flow` | PASS | `final` (step 3) | `image/jpeg` (1280×720, 15800 B) | `vis-fedcba9876543210fedcba98` (`sha256:222222222222`) |"),
             "body:\n{body}"
         );
     }

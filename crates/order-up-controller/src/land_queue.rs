@@ -8668,6 +8668,7 @@ async fn try_queue_land_conflict_recovery(
         Some(BOOTSTRAP_VERIFICATION_TASK)
             | Some(order_up_core::lessons::LINT_GRADUATION_TASK)
             | Some(order_up_core::lessons::TEST_WEEDING_TASK)
+            | Some(order_up_core::lessons::POST_STAGING_REVERT_TASK)
             | Some(order_up_core::lessons::PR_REVISE_TASK)
     ) {
         return None;
@@ -11378,6 +11379,7 @@ deployment = "None"
                     nightly: Default::default(),
                     pr_advance: Default::default(),
                     scorers: Default::default(),
+                    post_staging_revert: Default::default(),
                 }
             };
 

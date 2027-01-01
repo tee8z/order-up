@@ -339,6 +339,8 @@ pub struct RunThreadSnapshot {
     pub runtime_trace: Option<order_up_core::runtime_trace::RuntimeTraceSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_trace_round_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_evidence: Option<order_up_core::visual_qa::BrowserVisualSummary>,
     pub attempts: Vec<RunWorkerSession>,
     pub events: Vec<RunThreadEvent>,
     pub latest_seq: i64,
@@ -1943,6 +1945,11 @@ pub(crate) async fn snapshot_for_view(
             None => (None, None),
         }
     };
+    let visual_evidence = if delivery {
+        None
+    } else {
+        crate::visual_artifacts::latest_run_visual_summary(conn, run_id).await?
+    };
 
     Ok(Some(RunThreadSnapshot {
         reconciliation_issue: crate::needs_you::lookup_issue(conn, &run).await?,
@@ -1953,6 +1960,7 @@ pub(crate) async fn snapshot_for_view(
         },
         runtime_trace,
         runtime_trace_round_id,
+        visual_evidence,
         shares: if delivery {
             Vec::new()
         } else {

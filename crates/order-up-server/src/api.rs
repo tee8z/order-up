@@ -1433,6 +1433,127 @@ pub async fn paseo_thread_run_runtime_trace(
     }
 }
 
+fn visual_artifact_image_response(
+    artifact: order_up_db::visual_artifacts::StoredVisualArtifact,
+) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, artifact.meta.mime.as_str()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        artifact.bytes,
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/runs/{id}/visual-artifacts` — sanitized visual browser QA
+/// metadata list for run `id`'s active attempt and head.
+pub async fn run_visual_artifacts(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_visual_artifacts(&id).await {
+        Ok(artifacts) => {
+            let summary = order_up_core::visual_qa::summarize_visual_artifacts(artifacts.clone());
+            json_ok(serde_json::json!({
+                "run_id": id,
+                "summary": summary,
+                "artifacts": artifacts,
+            }))
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/runs/{id}/visual-artifacts/{artifact_id}` — serves a single
+/// validated raster screenshot (`image/jpeg` or `image/png`) with strict headers.
+pub async fn run_visual_artifact_bytes(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path((id, artifact_id)): Path<(String, String)>,
+) -> Response {
+    match state.db.run_visual_artifact(&id, &artifact_id).await {
+        Ok(Some(artifact)) => visual_artifact_image_response(artifact),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("visual artifact {artifact_id} for run {id}")),
+        ),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/paseo/threads/runs/{id}/visual-artifacts` — read-only Paseo run
+/// card drill-down returning sanitized metadata and bounded raster `data_url` previews.
+pub async fn paseo_thread_run_visual_artifacts(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_thread_snapshot(&id, i64::MAX).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_error(&state, OrderUpError::NotFound(format!("bound run {id}"))),
+        Err(err) => return api_error(&state, err),
+    }
+    match state.db.run_visual_artifacts_with_bytes(&id).await {
+        Ok(items) => {
+            let refs: Vec<_> = items.iter().map(|i| i.meta.clone()).collect();
+            let summary = order_up_core::visual_qa::summarize_visual_artifacts(refs);
+            let previews: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|item| {
+                    let b64 = order_up_core::visual_qa::encode_base64(&item.bytes);
+                    let data_url = format!("data:{};base64,{b64}", item.meta.mime.as_str());
+                    serde_json::json!({
+                        "artifact_id": item.meta.artifact_id,
+                        "criterion": item.meta.criterion,
+                        "step": item.meta.step,
+                        "kind": item.meta.kind,
+                        "outcome": item.meta.outcome,
+                        "mime": item.meta.mime,
+                        "sha256": item.meta.sha256,
+                        "byte_len": item.meta.byte_len,
+                        "width": item.meta.width,
+                        "height": item.meta.height,
+                        "data_url": data_url,
+                    })
+                })
+                .collect();
+            json_ok(serde_json::json!({
+                "run_id": id,
+                "summary": summary,
+                "artifacts": previews,
+            }))
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/paseo/threads/runs/{id}/visual-artifacts/{artifact_id}` — serves
+/// a single raster screenshot for a Paseo-bound run.
+pub async fn paseo_thread_run_visual_artifact_bytes(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path((id, artifact_id)): Path<(String, String)>,
+) -> Response {
+    match state.db.run_thread_snapshot(&id, i64::MAX).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_error(&state, OrderUpError::NotFound(format!("bound run {id}"))),
+        Err(err) => return api_error(&state, err),
+    }
+    match state.db.run_visual_artifact(&id, &artifact_id).await {
+        Ok(Some(artifact)) => visual_artifact_image_response(artifact),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("visual artifact {artifact_id} for run {id}")),
+        ),
+        Err(err) => api_error(&state, err),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct AttemptTranscriptQuery {
     #[serde(default)]

@@ -7137,7 +7137,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         expected_stages: &[String],
         verif_digests: &[(String, String)],
         verif_elapsed_u64: u64,
-        ev: order_up_adapters::verifier::VerificationEvidence,
+        mut ev: order_up_adapters::verifier::VerificationEvidence,
         extra_review_note: Option<&str>,
     ) -> Result<()> {
         let verif_elapsed_ms = verif_elapsed_u64.min(i64::MAX as u64) as i64;
@@ -7159,6 +7159,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             Some(&stage_name),
         );
         let _ = self.db.record_phase_telemetry(entries).await;
+        let visual_refs = self
+            .persist_and_strip_browser_visual(run, head, &mut ev)
+            .await;
         let ev_json = serde_json::to_string(&ev)?;
         self.db
             .record_verifier_result(run.id.clone(), run.attempt, generation, ev_json)
@@ -7245,6 +7248,60 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     crate::pairing::scan_history(&self.db, &self.git, &run.target_id, repo).await
                 {
                     tracing::warn!(%err, "post-merge review history scan failed");
+                }
+                if trigger == "post-staging-deploy" {
+                    let reg = self.config.load_registry();
+                    if let Some(profile) = reg.targets.get(&run.target_id) {
+                        if profile.post_staging_revert.enabled {
+                            let trace_headline = self
+                                .db
+                                .read_handle()
+                                .run_runtime_trace(&run.id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|t| t.trace_diff.summary.headline);
+                            let fail_line = ev
+                                .tail
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or(stage_name)
+                                .to_owned();
+                            let revert_ctx =
+                                crate::post_staging_revert::PostStagingFailureContext {
+                                    offending_sha: head.to_owned(),
+                                    offending_pr_url: run.pr_url.clone(),
+                                    offending_run_id: Some(run.id.clone()),
+                                    failing_stage: stage_name.to_owned(),
+                                    failing_trigger: trigger.to_owned(),
+                                    failing_receipt_id: None,
+                                    failing_summary: fail_line,
+                                    trace_diff_headline: trace_headline,
+                                    visual_artifacts: visual_refs.clone(),
+                                };
+                            if let Err(err) =
+                                crate::post_staging_revert::maybe_open_post_staging_draft_revert(
+                                    &self.config,
+                                    &self.db,
+                                    &self.git,
+                                    self.github.as_ref(),
+                                    &self.runner,
+                                    self.enforce_signing,
+                                    &run.target_id,
+                                    profile,
+                                    &revert_ctx,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    %err,
+                                    target = %run.target_id,
+                                    stage = %stage_name,
+                                    "post-staging draft revert PR evaluation failed"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7382,7 +7439,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         );
         let _ = self.db.record_phase_telemetry(entries).await;
         let serialized = match maybe_ev {
-            Some(ev) => {
+            Some(mut ev) => {
+                let _ = self
+                    .persist_and_strip_browser_visual(run, head, &mut ev)
+                    .await;
                 let ev_json = serde_json::to_string(&ev)?;
                 // Persist passing verifier evidence immediately so a crash
                 // during Phase 3 can replay Phase 2 without losing evidence.
@@ -7412,6 +7472,36 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         )
         .await;
         Ok(serialized)
+    }
+
+    async fn persist_and_strip_browser_visual(
+        &self,
+        run: &RunRow,
+        head: &str,
+        ev: &mut order_up_adapters::verifier::VerificationEvidence,
+    ) -> Vec<order_up_core::visual_qa::BrowserVisualArtifactRef> {
+        let payloads = std::mem::take(&mut ev.browser_visual);
+        if payloads.is_empty() {
+            return ev.browser_visual_refs.clone();
+        }
+        match self
+            .db
+            .record_browser_visual_artifacts(run.id.clone(), run.attempt, head.to_owned(), payloads)
+            .await
+        {
+            Ok(refs) => {
+                ev.browser_visual_refs = refs.clone();
+                refs
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    run_id = %run.id,
+                    "failed to persist browser visual QA artifacts"
+                );
+                Vec::new()
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12625,6 +12715,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     | FRICTION_UPKEEP_TASK
                     | LINT_GRADUATION_TASK
                     | TEST_WEEDING_TASK
+                    | order_up_core::lessons::POST_STAGING_REVERT_TASK
             )
         ) {
             return Ok(false);
@@ -13248,6 +13339,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     | FRICTION_UPKEEP_TASK
                     | LINT_GRADUATION_TASK
                     | TEST_WEEDING_TASK
+                    | order_up_core::lessons::POST_STAGING_REVERT_TASK
             )
         );
         let auto_promote = profile.auto_open_pr && !named_review && !is_draft_only_task;
@@ -14977,6 +15069,8 @@ mod tests {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: Vec::new(),
+            browser_visual_refs: Vec::new(),
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),

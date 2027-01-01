@@ -1978,6 +1978,8 @@ impl Verifier for MockVerifier {
                 browser_error: None,
                 browser: None,
                 browser_checkout: None,
+                browser_visual: Vec::new(),
+                browser_visual_refs: Vec::new(),
                 skipped_stages: Vec::new(),
                 phase_durations_ms: BTreeMap::new(),
                 skipped_phases: Vec::new(),
@@ -2007,6 +2009,8 @@ impl Verifier for MockVerifier {
                 browser_error: None,
                 browser: None,
                 browser_checkout: None,
+                browser_visual: Vec::new(),
+                browser_visual_refs: Vec::new(),
                 skipped_stages: Vec::new(),
                 phase_durations_ms: BTreeMap::new(),
                 skipped_phases: Vec::new(),
@@ -48494,6 +48498,240 @@ max_removed_tests_per_pr = 5
             .unwrap();
         assert_eq!(s7.findings_found, 3);
         assert_eq!(s7.queued_runs.len(), 1);
+
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn post_staging_failure_opens_deduped_draft_revert_pr_and_respects_boundaries() {
+        let h = setup_harness(CoderBehavior::AddRoutineUpkeepFiles, true).await;
+        let t0 = time::macros::datetime!(2026-12-20 12:00 UTC);
+        h.db.mutations().clock().pin(Some(t0));
+
+        // Seed a fresh commit onto the bare remote so `post_staging_revert` can revert it cleanly.
+        let seed_dir = h.state_dir.join("seed-post-staging");
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_DATE", "2026-12-20T11:30:00+00:00")
+                .env("GIT_COMMITTER_DATE", "2026-12-20T11:30:00+00:00")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let clone_out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "clone",
+                "-q",
+                h.bare_repo.to_str().unwrap(),
+                seed_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success());
+
+        std::fs::write(seed_dir.join("staging_ui.txt"), "broken checkout layout\n").unwrap();
+        git_in(&seed_dir, &["add", "staging_ui.txt"]);
+        git_in(
+            &seed_dir,
+            &[
+                "-c",
+                "user.name=Dev",
+                "-c",
+                "user.email=dev@example.invalid",
+                "commit",
+                "-qm",
+                "feat(ui): adjust checkout spacing",
+            ],
+        );
+        let offending_sha = git_in(&seed_dir, &["rev-parse", "HEAD"]);
+        git_in(&seed_dir, &["push", "-q", "origin", "main"]);
+
+        let failure_ctx = order_up_controller::post_staging_revert::PostStagingFailureContext {
+            offending_sha: offending_sha.clone(),
+            offending_pr_url: Some("https://github.com/example/demo/pull/99".to_owned()),
+            offending_run_id: Some("run-99".to_owned()),
+            failing_stage: "staging-smoke".to_owned(),
+            failing_trigger: "post-staging-deploy".to_owned(),
+            failing_receipt_id: Some(777),
+            failing_summary: "Checkout submit button missing after staging deploy".to_owned(),
+            trace_diff_headline: Some("new error span ui::checkout".to_owned()),
+            visual_artifacts: vec![order_up_core::visual_qa::BrowserVisualArtifactRef {
+                artifact_id: "vis-0123456789abcdef01234567".to_owned(),
+                criterion: "checkout-flow".to_owned(),
+                step: 2,
+                kind: order_up_core::visual_qa::VisualArtifactKind::Failure,
+                outcome: order_up_core::visual_qa::VisualArtifactOutcome::Fail,
+                mime: order_up_core::visual_qa::VisualArtifactMime::Jpeg,
+                sha256: "e".repeat(64),
+                byte_len: 12_345,
+                width: Some(1280),
+                height: Some(720),
+            }],
+        };
+
+        // 1. Disabled by default: skips cleanly without touching GitHub.
+        let disabled = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedDisabled
+        );
+
+        // 2. Production target refuses even when opted in.
+        let projects_path = h.controller.config().projects_file.clone().unwrap();
+        let orig_projects = std::fs::read_to_string(&projects_path).unwrap();
+        let prod_base: String = orig_projects
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("deployment =") {
+                    "deployment = \"Production\""
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prod_projects = format!(
+            "{prod_base}\n[targets.demo.post_staging_revert]\nenabled = true\nmax_age_hours = 24\ncooldown_hours = 4\n"
+        );
+        std::fs::write(&projects_path, &prod_projects).unwrap();
+        let prod_blocked = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            prod_blocked,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedProductionProtected
+        );
+
+        // 3. Opted-in staging target opens a clean DRAFT revert PR linked to receipt/trace/visuals.
+        let staging_projects = format!(
+            "{orig_projects}\n[targets.demo.post_staging_revert]\nenabled = true\nmax_age_hours = 24\ncooldown_hours = 4\n"
+        );
+        std::fs::write(&projects_path, &staging_projects).unwrap();
+        let opened = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        let (run_id, pr_url, branch) = match opened {
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::OpenedDraftPr(
+                opened,
+            ) => (opened.run_id, opened.pr_url, opened.branch),
+            other => panic!("expected OpenedDraftPr, got {other:?}"),
+        };
+        assert!(branch.starts_with("revert/post-staging-"));
+        assert!(pr_url.contains("/pull/"));
+
+        let stored =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            order_up_core::lessons::run_task_kind(stored.task_spec.as_deref()).as_deref(),
+            Some(order_up_core::lessons::POST_STAGING_REVERT_TASK)
+        );
+        assert_eq!(stored.stage, "pr_open");
+        assert_eq!(stored.pr_url.as_deref(), Some(pr_url.as_str()));
+        assert!(stored
+            .instructions
+            .contains("Draft only — human approval required"));
+        assert!(stored.instructions.contains("`#777`"));
+        assert!(stored.instructions.contains("new error span ui::checkout"));
+        assert!(stored.instructions.contains("vis-0123456789abcdef01234567"));
+
+        // 4. Repeat failure on the same commit is deduped.
+        let deduped = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            deduped,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedDeduped(
+                order_up_controller::post_staging_revert::DedupedSkip {
+                    existing_run_id: run_id.clone()
+                }
+            )
+        );
+
+        // 5. A second distinct commit within cooldown_hours is rate-limited.
+        std::fs::write(seed_dir.join("staging_ui2.txt"), "second change\n").unwrap();
+        git_in(&seed_dir, &["add", "staging_ui2.txt"]);
+        git_in(
+            &seed_dir,
+            &[
+                "-c",
+                "user.name=Dev",
+                "-c",
+                "user.email=dev@example.invalid",
+                "commit",
+                "-qm",
+                "feat(ui): second tweak",
+            ],
+        );
+        let second_sha = git_in(&seed_dir, &["rev-parse", "HEAD"]);
+        git_in(&seed_dir, &["push", "-q", "origin", "main"]);
+
+        let mut second_ctx = failure_ctx.clone();
+        second_ctx.offending_sha = second_sha;
+        let cooled = h
+            .controller
+            .handle_post_staging_failure("demo", second_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            cooled,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedCooldown(
+                order_up_controller::post_staging_revert::CooldownSkip { cooldown_hours: 4 }
+            )
+        );
+
+        // 6. Once cooldown_hours elapse, a second distinct commit opens a second draft
+        //    revert PR cleanly EVEN WHILE the first revert run remains open at `pr_open`.
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(5)));
+        let second_opened = h
+            .controller
+            .handle_post_staging_failure("demo", second_ctx)
+            .await
+            .unwrap();
+        match second_opened {
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::OpenedDraftPr(
+                opened2,
+            ) => {
+                assert_ne!(opened2.run_id, run_id);
+                let stored2 =
+                    h.db.read_handle()
+                        .run_by_id(&opened2.run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(stored2.stage, "pr_open");
+                assert!(stored2.pr_url.is_some());
+            }
+            other => panic!("expected second OpenedDraftPr after cooldown, got {other:?}"),
+        }
 
         close_writer(h.writer).await;
     }

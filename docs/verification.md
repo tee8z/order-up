@@ -252,3 +252,19 @@ During Dreams sweeps, the controller scans the frozen base tree read-only alongs
 When findings surface, the controller deduplicates by audit fingerprint and opens a bounded **draft** `test-weeding` cleanup PR (`never` auto-merged).
 The pipeline still rejects added skips, enforces `max_removed_tests_per_pr` and `protected_paths`, requires full verification plus independent review, and reports before/after test counts and wall-clock runtime on the draft PR.
 Updating `.order-up.toml` requires a separately reviewed CI policy PR.
+
+## Visual Browser QA Evidence
+
+The Rust CDP browser driver captures bounded JPEG screenshots for declared browser criteria.
+Each criterion records up to three frames, including final or failing states.
+Screenshots are validated for JPEG/PNG magic bytes, SHA-256 digests, and strict byte caps.
+Raw bytes stay in SQLite and never enter PR descriptions or local-path links.
+PR descriptions and Paseo run cards display sanitized artifact references, dimensions, and previews.
+
+## Opt-In Post-Staging Draft Revert PRs
+
+Targets can opt in via `[targets.<id>.post_staging_revert]` with `enabled = true`.
+When a `post-staging-deploy` stage fails on a newly landed commit, Order Up prepares a clean revert branch.
+Order Up opens a draft PR linking the failing stage, receipt, runtime trace diff, and screenshots.
+Draft revert PRs never auto-promote, never auto-merge, and leave all production release gates untouched.
+Production-deployed targets, merge commits, revert commits, stale commits, and conflicting reverts are skipped cleanly.

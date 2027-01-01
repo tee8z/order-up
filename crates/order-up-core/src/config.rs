@@ -485,6 +485,59 @@ pub struct TargetProfile {
     /// Disabled by default so targets opt in explicitly for shadow scoring.
     #[serde(default)]
     pub scorers: TargetScorersConfig,
+    /// Opt-in post-staging-deploy failure -> draft revert PR policy.
+    /// Disabled by default; never auto-merges or triggers production rollbacks.
+    #[serde(default)]
+    pub post_staging_revert: PostStagingRevertConfig,
+}
+
+const fn default_post_staging_revert_max_age_hours() -> u32 {
+    24
+}
+
+const fn default_post_staging_revert_cooldown_hours() -> u32 {
+    4
+}
+
+/// Opt-in per-target policy allowing Order Up to open a clean **draft** revert PR
+/// when a configured `post-staging-deploy` verification fails on a newly landed change.
+///
+/// Hard boundary: draft PRs only — never auto-merges and never triggers production
+/// rollbacks or release workflows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostStagingRevertConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_post_staging_revert_max_age_hours")]
+    pub max_age_hours: u32,
+    #[serde(default = "default_post_staging_revert_cooldown_hours")]
+    pub cooldown_hours: u32,
+}
+
+impl Default for PostStagingRevertConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_age_hours: default_post_staging_revert_max_age_hours(),
+            cooldown_hours: default_post_staging_revert_cooldown_hours(),
+        }
+    }
+}
+
+impl PostStagingRevertConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=168).contains(&self.max_age_hours) {
+            return Err(OrderUpError::Config(
+                "post_staging_revert.max_age_hours must be between 1 and 168".to_owned(),
+            ));
+        }
+        if !(1..=168).contains(&self.cooldown_hours) {
+            return Err(OrderUpError::Config(
+                "post_staging_revert.cooldown_hours must be between 1 and 168".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl TargetProfile {
@@ -604,6 +657,7 @@ impl TargetProfile {
         self.nightly.validate()?;
         self.pr_advance.validate()?;
         self.scorers.validate()?;
+        self.post_staging_revert.validate()?;
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
                 "Invalid project target ID: {key}"
