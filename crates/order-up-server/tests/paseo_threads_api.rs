@@ -984,6 +984,142 @@ async fn paseo_thread_http_binding_security_dedup_reply_ack_and_transcript() {
         1
     );
 
+    // 9b. Visual browser QA artifacts surface in RunThreadSnapshot and read-only
+    //     metadata/preview/binary endpoints with strict raster security headers.
+    let jpeg_bytes = vec![
+        0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x09, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        0xff, 0xd9,
+    ];
+    let visual_payload = order_up_core::visual_qa::build_visual_payload(
+        "checkout-flow".to_owned(),
+        2,
+        order_up_core::visual_qa::VisualArtifactKind::Final,
+        order_up_core::visual_qa::VisualArtifactOutcome::Pass,
+        order_up_core::visual_qa::VisualArtifactMime::Jpeg,
+        &jpeg_bytes,
+    )
+    .unwrap();
+    let visual_refs = write_db
+        .record_browser_visual_artifacts(run_id.clone(), 1, "b".repeat(40), vec![visual_payload])
+        .await
+        .unwrap();
+    assert_eq!(visual_refs.len(), 1);
+    let art_id = visual_refs[0].artifact_id.clone();
+
+    let (st, snap_with_visual) = send_req(
+        &app,
+        loopback_get(&format!("/api/v1/paseo/threads/runs/{run_id}")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap_with_visual["visual_evidence"]["criterion_count"], 1);
+    assert_eq!(snap_with_visual["visual_evidence"]["artifact_count"], 1);
+    assert_eq!(
+        snap_with_visual["visual_evidence"]["artifacts"][0]["artifact_id"],
+        art_id
+    );
+
+    let (st, visual_list) = send_req(
+        &app,
+        loopback_get(&format!(
+            "/api/v1/paseo/threads/runs/{run_id}/visual-artifacts"
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "visual_list={visual_list}");
+    assert_eq!(visual_list["artifacts"][0]["artifact_id"], art_id);
+    assert!(visual_list["artifacts"][0]["data_url"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("data:image/jpeg;base64,"));
+
+    let (st, pub_visual) = send_req(
+        &app,
+        loopback_get(&format!("/api/v1/runs/{run_id}/visual-artifacts")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pub_visual["artifacts"][0]["artifact_id"], art_id);
+
+    let raw_resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        loopback_get(&format!(
+            "/api/v1/paseo/threads/runs/{run_id}/visual-artifacts/{art_id}"
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw_resp.status(), StatusCode::OK);
+    assert_eq!(
+        raw_resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "image/jpeg"
+    );
+    assert_eq!(
+        raw_resp
+            .headers()
+            .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        raw_resp
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        "default-src 'none'"
+    );
+    let body_bytes = axum::body::to_bytes(raw_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(body_bytes.as_ref(), jpeg_bytes.as_slice());
+
+    // Advancing runs.head must hide BOTH summary AND direct byte fetch for superseded artifacts.
+    write_db
+        .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run_id.clone(),
+            stage: None,
+            head: Some("c".repeat(40)),
+            tree: None,
+            base: None,
+            stage_hash: None,
+            agent_id: None,
+            summary: None,
+            pr_url: None,
+            published_head: None,
+            published_branch: None,
+        })
+        .await
+        .unwrap();
+    let stale_resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        loopback_get(&format!(
+            "/api/v1/paseo/threads/runs/{run_id}/visual-artifacts/{art_id}"
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::NOT_FOUND);
+    // Restore head back to None/b* so subsequent runtime_trace assertions in this test stay unaffected.
+    write_db
+        .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: run_id.clone(),
+            stage: None,
+            head: Some("b".repeat(40)),
+            tree: None,
+            base: None,
+            stage_hash: None,
+            agent_id: None,
+            summary: None,
+            pr_url: None,
+            published_head: None,
+            published_branch: None,
+        })
+        .await
+        .unwrap();
+
     // A newer passing regression_proof round without trace_diff must suppress
     // the older round's trace rather than falling back to stale evidence.
     write_db

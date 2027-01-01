@@ -2891,6 +2891,33 @@ impl Controller {
         Ok(summary)
     }
 
+    /// Evaluate a failing `post-staging-deploy` observation for `target_id` and,
+    /// when opted in (`profile.post_staging_revert.enabled`), open a clean **draft**
+    /// revert PR linked to the failing receipt, runtime trace diff, and screenshots.
+    pub async fn handle_post_staging_failure(
+        &self,
+        target_id: &str,
+        ctx: crate::post_staging_revert::PostStagingFailureContext,
+    ) -> Result<crate::post_staging_revert::PostStagingRevertOutcome> {
+        let reg = self.deps.config.load_registry();
+        let profile = reg
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("unknown target `{target_id}`"))?;
+        crate::post_staging_revert::maybe_open_post_staging_draft_revert(
+            &self.deps.config,
+            &self.deps.db,
+            &self.deps.git,
+            self.deps.github.as_ref(),
+            &self.deps.runner,
+            self.deps.enforce_signing,
+            target_id,
+            profile,
+            &ctx,
+        )
+        .await
+    }
+
     /// Prune expired uncorroborated coder friction complaints and triage corroborated
     /// clusters for one target into either bounded draft `upkeep` runs or deduped
     /// `kitchen-proposed` owner-decision issues (OUOSS-38).

@@ -1975,6 +1975,48 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn run_visual_artifacts(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<order_up_core::visual_qa::BrowserVisualArtifactRef>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::visual_artifacts::list_browser_visual_artifacts_for_run(snap.conn(), run_id)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_visual_artifacts_with_bytes(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::visual_artifacts::StoredVisualArtifact>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::visual_artifacts::list_browser_visual_artifacts_with_bytes_for_run(
+            snap.conn(),
+            run_id,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_visual_artifact(
+        &self,
+        run_id: &str,
+        artifact_id: &str,
+    ) -> Result<Option<crate::visual_artifacts::StoredVisualArtifact>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::visual_artifacts::get_browser_visual_artifact_for_run(
+            snap.conn(),
+            run_id,
+            artifact_id,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
     pub async fn run_thread_snapshots_for_server(
         &self,
         paseo_server_id: Option<&str>,

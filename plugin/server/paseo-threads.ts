@@ -25,8 +25,10 @@ import {
   orderUpThreadRunRuntimeTrace,
   orderUpThreadRunSnapshot,
   orderUpThreadRunSubscribe,
+  orderUpThreadRunVisualArtifacts,
   runRuntimeTraceSchema,
   runThreadSnapshotSchema,
+  runVisualArtifactsSchema,
   currentFeedback,
   matchesShare,
   protectedQuestion,
@@ -2122,6 +2124,18 @@ export function registerPaseoThreads(server: PluginServerContext, env: NodeJS.Pr
       throw new Error(extractErrorMessage(reply.body, `Could not read runtime trace diff (HTTP ${reply.status}).`));
     }
     return runRuntimeTraceSchema.parse(JSON.parse(reply.body));
+  });
+
+  server.handle(orderUpThreadRunVisualArtifacts, async ({ runId }, { paseo }) => {
+    reconciler.attach(paseo);
+    const reply = await orderUpGet(
+      `/api/v1/paseo/threads/runs/${encodeURIComponent(runId)}/visual-artifacts`,
+      { timeoutMs: 15_000, maxBytes: 768 * 1024, env },
+    );
+    if (reply.status !== 200) {
+      throw new Error(extractErrorMessage(reply.body, `Could not read visual browser QA artifacts (HTTP ${reply.status}).`));
+    }
+    return runVisualArtifactsSchema.parse(JSON.parse(reply.body));
   });
 
   // Trusted daemon hook: captures verified (owner, server_id, agent_id, workspace_id)

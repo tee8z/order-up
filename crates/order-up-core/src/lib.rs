@@ -45,6 +45,7 @@ pub mod stations;
 pub mod subscription;
 pub mod test_health;
 pub mod usage;
+pub mod visual_qa;
 pub mod workstreams;
 
 pub use actor::{permits, Actor, Decider};

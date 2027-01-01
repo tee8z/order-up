@@ -22,7 +22,7 @@ use order_up_core::{
     land_queue::LandQueueEntry,
     lessons::{
         run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK,
-        PR_REVIEW_TASK, TEST_WEEDING_TASK,
+        POST_STAGING_REVERT_TASK, PR_REVIEW_TASK, TEST_WEEDING_TASK,
     },
     model::RunRow,
 };
@@ -238,6 +238,7 @@ fn is_approval_paseo_excluded_task(run: &RunRow) -> bool {
                 | FRICTION_UPKEEP_TASK
                 | LINT_GRADUATION_TASK
                 | TEST_WEEDING_TASK
+                | POST_STAGING_REVERT_TASK
                 | PR_REVIEW_TASK
         )
     )
@@ -247,7 +248,12 @@ fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
     !run.is_cancelled()
         && !matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK | TEST_WEEDING_TASK)
+            Some(
+                BOOTSTRAP_VERIFICATION_TASK
+                    | LINT_GRADUATION_TASK
+                    | TEST_WEEDING_TASK
+                    | POST_STAGING_REVERT_TASK
+            )
         )
         && if profile.uses_git_queue() {
             run.stage == "ready"
@@ -3388,6 +3394,20 @@ mod tests {
                     "kind": TEST_WEEDING_TASK,
                     "target_id": "demo",
                     "audit_fingerprint": "f".repeat(64),
+                }
+            })
+            .to_string(),
+        );
+        assert!(is_approval_paseo_excluded_task(&run));
+        assert!(!eligible(&run, &profile));
+
+        // Post-staging draft revert PRs are also strictly draft-only and excluded.
+        run.task_spec = Some(
+            json!({
+                "inputs": {
+                    "kind": POST_STAGING_REVERT_TASK,
+                    "offending_sha": "a".repeat(40),
+                    "failing_stage": "staging-smoke",
                 }
             })
             .to_string(),

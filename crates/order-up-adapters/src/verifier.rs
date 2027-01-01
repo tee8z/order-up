@@ -39,6 +39,11 @@ pub const MAX_CONTROL_RECORD_BYTES: usize = 4096;
 /// carrying bounded `spanshot` runtime trace evidence (`<= 96 KiB` plus control envelope).
 pub const MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES: usize = 128 * 1024;
 
+/// Maximum byte size accepted for a verifier control record carrying bounded
+/// visual browser QA screenshots.
+pub const MAX_BROWSER_VISUAL_CONTROL_RECORD_BYTES: usize =
+    order_up_core::visual_qa::MAX_BROWSER_VISUAL_CONTROL_RECORD_BYTES;
+
 /// Maximum retained UTF-8 byte length of the sanitized diagnostic tail.
 pub const MAX_DIAGNOSTIC_TAIL_BYTES: usize = 12 * 1024;
 
@@ -852,6 +857,14 @@ pub struct VerificationEvidence {
     pub browser_error: Option<String>,
     pub browser: Option<BTreeMap<String, i64>>,
     pub browser_checkout: Option<String>,
+    /// Bounded visual screenshots returned by the verifier; stripped into
+    /// `browser_visual_artifacts` before persisting `verifier_results` JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_visual: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>,
+    /// Sanitized metadata references persisted in `verifier_results` JSON and
+    /// surfaced in PR evidence and Paseo run cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_visual_refs: Vec<order_up_core::visual_qa::BrowserVisualArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_stages: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1483,6 +1496,12 @@ struct WireControlRecord {
         deserialize_with = "deserialize_non_null_if_present"
     )]
     browser_checkout: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    browser_visual: Option<Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skipped_stages: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1722,6 +1741,64 @@ impl WireControlRecord {
         )?
         .into_parts();
 
+        let browser_visual = match self.browser_visual {
+            None => Vec::new(),
+            Some(items) => {
+                let (Some(expected_browser), Some(observed_map)) =
+                    (request.browser.as_ref(), browser.as_ref())
+                else {
+                    return Err(AdapterError::malformed(
+                        "Unexpected browser_visual in verifier result",
+                    ));
+                };
+                if browser_error.is_some() {
+                    return Err(AdapterError::malformed(
+                        "Unexpected browser_visual alongside browser_error",
+                    ));
+                }
+                order_up_core::visual_qa::validate_visual_payloads(
+                    &items,
+                    &expected_browser.criteria_max_steps,
+                )
+                .map_err(|reason| {
+                    AdapterError::malformed(format!(
+                        "Invalid browser_visual in verifier result: {reason}"
+                    ))
+                })?;
+                for item in &items {
+                    let Some(&obs_step) = observed_map.get(&item.criterion) else {
+                        return Err(AdapterError::malformed(
+                            "Invalid browser_visual criterion missing from observations",
+                        ));
+                    };
+                    let expected_outcome = if obs_step == 0 {
+                        order_up_core::visual_qa::VisualArtifactOutcome::Pass
+                    } else {
+                        order_up_core::visual_qa::VisualArtifactOutcome::Fail
+                    };
+                    if item.outcome != expected_outcome {
+                        return Err(AdapterError::malformed(
+                            "Invalid browser_visual outcome mismatch",
+                        ));
+                    }
+                    let valid_kind = match (obs_step == 0, item.kind) {
+                        (true, order_up_core::visual_qa::VisualArtifactKind::Failure) => false,
+                        (false, order_up_core::visual_qa::VisualArtifactKind::Final) => false,
+                        (false, order_up_core::visual_qa::VisualArtifactKind::Failure) => {
+                            item.step as i64 == obs_step
+                        }
+                        _ => true,
+                    };
+                    if !valid_kind {
+                        return Err(AdapterError::malformed(
+                            "Invalid browser_visual kind/step mismatch for criterion outcome",
+                        ));
+                    }
+                }
+                items
+            }
+        };
+
         let skipped_stages = validate_bounded_strings(
             self.skipped_stages,
             32,
@@ -1896,6 +1973,8 @@ impl WireControlRecord {
             browser_error,
             browser,
             browser_checkout,
+            browser_visual,
+            browser_visual_refs: Vec::new(),
             skipped_stages,
             phase_durations_ms,
             skipped_phases,
@@ -1959,6 +2038,8 @@ fn parse_requested_acceptance_tests(request: &VerifierRequest) -> AdapterResult<
 fn control_record_limit(request: &VerifierRequest) -> usize {
     if request.phase == VerifierPhase::RegressionProof {
         MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES
+    } else if request.browser.is_some() {
+        MAX_BROWSER_VISUAL_CONTROL_RECORD_BYTES
     } else {
         MAX_CONTROL_RECORD_BYTES
     }
@@ -3850,6 +3931,8 @@ impl RemoteCiVerifier {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: Vec::new(),
+            browser_visual_refs: Vec::new(),
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),
@@ -3879,6 +3962,8 @@ impl RemoteCiVerifier {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: Vec::new(),
+            browser_visual_refs: Vec::new(),
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),
@@ -7243,6 +7328,135 @@ esac
     }
 
     #[test]
+    fn parse_control_record_validates_browser_visual_artifacts_and_rejects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("visual.log");
+        let log_body = b"browser visual ok\n";
+        std::fs::write(&log_path, log_body).unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+
+        let head = "c".repeat(40);
+        let hint = BrowserCheckoutHint {
+            criteria_max_steps: BTreeMap::from([("home".into(), 2)]),
+        };
+        let req = VerifierRequest {
+            head: head.clone(),
+            phase: VerifierPhase::Verification,
+            target_id: Some("demo".into()),
+            expected_stages: vec![BROWSER_STAGE_NAME.into()],
+            part: None,
+            browser: Some(hint),
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: None,
+            payload: serde_json::Map::new(),
+        };
+        let jpeg = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x09, 0x00, 0x10, 0x01, 0x01, 0x11,
+            0x00, 0xff, 0xd9,
+        ];
+        let payload = order_up_core::visual_qa::build_visual_payload(
+            "home".to_owned(),
+            2,
+            order_up_core::visual_qa::VisualArtifactKind::Final,
+            order_up_core::visual_qa::VisualArtifactOutcome::Pass,
+            order_up_core::visual_qa::VisualArtifactMime::Jpeg,
+            &jpeg,
+        )
+        .unwrap();
+
+        let pass_rec = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser": { "home": 0 },
+            "browser_checkout": "1",
+            "browser_visual": [payload],
+        });
+        let ev = parse_control_record(
+            pass_rec.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req,
+            0,
+        )
+        .unwrap();
+        assert_eq!(ev.browser_visual.len(), 1);
+        assert_eq!(ev.browser_visual[0].criterion, "home");
+        assert_eq!(ev.browser_visual[0].width, Some(16));
+        assert_eq!(ev.browser_visual[0].height, Some(9));
+
+        // Outcome mismatch (pass artifact on failed criterion) must be rejected.
+        let mut mismatch_payload = ev.browser_visual[0].clone();
+        mismatch_payload.outcome = order_up_core::visual_qa::VisualArtifactOutcome::Fail;
+        let bad_outcome = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser": { "home": 0 },
+            "browser_checkout": "1",
+            "browser_visual": [mismatch_payload],
+        });
+        assert!(matches!(
+            parse_control_record(
+                bad_outcome.to_string().as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req,
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        // Kind mismatch (`failure` frame on passing criterion) must be rejected.
+        let mut bad_kind_payload = ev.browser_visual[0].clone();
+        bad_kind_payload.kind = order_up_core::visual_qa::VisualArtifactKind::Failure;
+        let bad_kind = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser": { "home": 0 },
+            "browser_checkout": "1",
+            "browser_visual": [bad_kind_payload],
+        });
+        assert!(matches!(
+            parse_control_record(
+                bad_kind.to_string().as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req,
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        // Non-browser request carrying browser_visual must be rejected.
+        let mut non_browser_req = req.clone();
+        non_browser_req.browser = None;
+        let unexpected = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser_visual": [ev.browser_visual[0]],
+        });
+        assert!(matches!(
+            parse_control_record(
+                unexpected.to_string().as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &non_browser_req,
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    #[test]
     fn verifier_request_result_format_wire_compatibility() {
         let req = VerifierRequest {
             head: "d".repeat(40),
@@ -7295,6 +7509,7 @@ esac
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: None,
             skipped_stages: Some(vec!["wasm".into()]),
             phase_durations_ms: Some(BTreeMap::from([("gate/rust".into(), 420)])),
             skipped_phases: Some(vec!["gate/ui".into()]),

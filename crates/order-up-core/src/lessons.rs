@@ -62,6 +62,11 @@ const fn default_true() -> bool {
     true
 }
 
+/// Task kind identifier for opt-in post-staging failure draft revert PRs.
+/// Strictly draft-only: never auto-promoted, never auto-merged, and never
+/// triggers production rollbacks.
+pub const POST_STAGING_REVERT_TASK: &str = "post-staging-revert";
+
 /// Task kind identifier for read-only independent pull request review runs
 /// (no coding agent, no branch push, and no commit SHA required).
 pub const PR_REVIEW_TASK: &str = "pr-review";
@@ -688,6 +693,72 @@ pub fn regression_fix_inputs(task_spec: Option<&str>) -> Option<RegressionFixInp
         test,
         report,
     })
+}
+
+/// Structured inputs persisted in `runs.task_spec` for an opt-in post-staging
+/// failure draft revert PR (`POST_STAGING_REVERT_TASK`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostStagingRevertInputs {
+    pub offending_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_run_id: Option<String>,
+    pub failing_stage: String,
+    pub failing_trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_receipt_id: Option<i64>,
+    pub failing_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_diff_headline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visual_artifacts: Vec<crate::visual_qa::BrowserVisualArtifactRef>,
+}
+
+/// Extracts [`PostStagingRevertInputs`] from a `post-staging-revert` `runs.task_spec` payload.
+pub fn post_staging_revert_inputs(task_spec: Option<&str>) -> Option<PostStagingRevertInputs> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(POST_STAGING_REVERT_TASK) {
+        return None;
+    }
+    let parsed: PostStagingRevertInputs = serde_json::from_value(inputs.clone()).ok()?;
+    let sha = parsed.offending_sha.trim();
+    if sha.len() != 40
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || parsed.failing_stage.trim().is_empty()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Deterministic synthetic issue UUID scoped per `(target_id, offending_sha)` so
+/// multiple open post-staging draft revert PRs on distinct commits never collide
+/// on the `one_open_issue` partial unique index.
+pub fn post_staging_revert_issue_uuid(target_id: &str, offending_sha: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("order-up:post-staging-revert:issue:{target_id}:{offending_sha}").as_bytes(),
+    )
+    .hyphenated()
+    .to_string()
+}
+
+/// Deterministic run UUID for one `(target_id, offending_sha)` post-staging draft revert PR.
+pub fn post_staging_revert_run_id(target_id: &str, offending_sha: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("order-up:post-staging-revert:run:{target_id}:{offending_sha}").as_bytes(),
+    )
+    .hyphenated()
+    .to_string()
 }
 
 /// Renders a structured, bounded markdown consolidation brief from unconsolidated

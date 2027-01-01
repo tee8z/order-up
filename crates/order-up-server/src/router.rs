@@ -157,6 +157,14 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/runs/{id}/runtime-trace",
             get(api::run_runtime_trace),
         )
+        .route(
+            "/api/v1/runs/{id}/visual-artifacts",
+            get(api::run_visual_artifacts),
+        )
+        .route(
+            "/api/v1/runs/{id}/visual-artifacts/{artifact_id}",
+            get(api::run_visual_artifact_bytes),
+        )
         .route("/api/v1/runs/{id}/checkpoints", get(api::run_checkpoints))
         .route("/api/v1/runs/{id}/shares", post(api::post_run_share))
         .route(
@@ -176,6 +184,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/paseo/threads/runs/{id}/runtime-trace",
             get(api::paseo_thread_run_runtime_trace),
+        )
+        .route(
+            "/api/v1/paseo/threads/runs/{id}/visual-artifacts",
+            get(api::paseo_thread_run_visual_artifacts),
+        )
+        .route(
+            "/api/v1/paseo/threads/runs/{id}/visual-artifacts/{artifact_id}",
+            get(api::paseo_thread_run_visual_artifact_bytes),
         )
         .route(
             "/api/v1/paseo/threads/runs/{id}/ack",

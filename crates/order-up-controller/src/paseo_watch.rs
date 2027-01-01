@@ -808,6 +808,7 @@ mod tests {
             nightly: Default::default(),
             pr_advance: Default::default(),
             scorers: Default::default(),
+            post_staging_revert: Default::default(),
         }
     }
 
